@@ -14,6 +14,9 @@ CollectMode=inactive
 Type=exec
 # OVR-19/STO-13: private per-deployment config; no credentials in this unit.
 EnvironmentFile=%h/.config/provisiond/%i-engine.env
+# SEC-3, pvr-w6nq: the database address (it can carry the password) comes from this mode-0600 file,
+# never the environment file, whose invalid text systemd repeats in the journal. A missing file fails.
+LoadCredential=database-url:%h/.config/provisiond/%i-engine-database-url
 # STO-13: operator changes current only while both units are stopped/masked.
 ExecStart=%h/.local/lib/provisiond/current/bin/engine
 # STO-55/OPS-47: exits go to the bounded external supervisor.

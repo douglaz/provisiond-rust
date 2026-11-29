@@ -2178,6 +2178,37 @@ The attribution-only correction separately ran the iteration check on the same u
 
 The documents, evidence and tracker update recording the owner-ordered second canonical result ran the iteration check on unchanged operational bytes: exit 1 / 602.379761834 seconds at port base 25500, first attempt, no timing-class rerun. W7 passed; controls failed only for the older pvr-aqm variant, whose child exited 0 without the intended negative failure. The recognizer correctly rejected it; owned cleanup passed. This is not a demonstrated checkout-deadline or timing-window failure, so no timing-class rerun was used. Both full canonical results remain recorded separately above; no third full canonical invocation occurred. See [validation](../evidence/startup/validation.json).
 
+### D-73. The shipped units pass the database address as a systemd credential
+
+**Owner decision 2026-11-29 (pvr-w6nq), implementation choices local.** On a systemd 262 user
+manager, an environment file whose `PROVISIOND_DATABASE_URL` value is not valid UTF-8 is refused
+before the component starts (unit result `resources`), and systemd's own warning
+`<file>:<line>: invalid UTF-8 value for key PROVISIOND_DATABASE_URL: '<value>', ignoring.` repeats
+the value, with each invalid byte shown as U+FFFD, on every start. The owner chose to move the
+address out of the environment file. Each shipped unit now loads
+`LoadCredential=database-url:%h/.config/provisiond/%i-<component>-database-url`, and
+`entry::database_url` reads `$CREDENTIALS_DIRECTORY/database-url` when it exists.
+
+- `LoadCredential=ID:PATH` dates from systemd 247, and the systemd 262 manual documents
+  `$CREDENTIALS_DIRECTORY` for user services as well as system services. The units already need
+  254 for `RestartSteps=` and `RestartMaxDelaySec=`, so the minimum is unchanged. With an absolute
+  path, a missing file is fatal (`status=243/CREDENTIALS`), so the shipped units never start
+  without the credential.
+- A credential that is present decides alone. If the environment also sets the address, startup
+  refuses with a fixed message naming the setting and the credential. A silent choice would leave
+  the secret in the file systemd parses, and the two sources could disagree.
+- With no credentials directory, or no `database-url` in it, the environment setting is read as
+  before. This covers development, tests and the shell-sourced `APP_ENV`/`MIGRATOR_ENV` commands
+  in `docs/release.md`. Under a unit, the recovery child the engine starts inherits the credentials
+  directory and reads the same credential.
+- A read or decode failure names the credential and the setting, never any part of the value
+  (SEC-3). One trailing newline is dropped, because editors usually add one.
+- Operator tokens stay in the environment.
+  [API-4](https://github.com/douglaz/provisiond/blob/ac37c7cae5d3ff746515137774a4cdd5a3531375/04-api-contract.md#L133)
+  says they "MUST be supplied through the
+  environment, named — not valued — by the configuration", and the units cannot name a credential
+  for an operator-chosen `token_env`.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)

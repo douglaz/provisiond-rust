@@ -25,7 +25,7 @@ fn local_store_with_write_limit(
         env::var("PROVISIOND_PROFILE").as_deref() == Ok("local-simulator"),
         "pre-conformance prototype requires PROVISIOND_PROFILE=local-simulator"
     );
-    let connection = read_setting("PROVISIOND_DATABASE_URL")?
+    let connection = database_url()?
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid database connection configuration"))?;
     Store::new(
@@ -56,10 +56,60 @@ fn local_store_with_write_limit(
 // The database address setting can carry the database password, so a setting error names the
 // setting and never repeats its value.
 fn read_setting(name: &str) -> Result<String> {
-    env::var(name).map_err(|error| match error {
+    setting(name, env::var(name))
+}
+fn setting(name: &str, value: Result<String, env::VarError>) -> Result<String> {
+    value.map_err(|error| match error {
         env::VarError::NotPresent => anyhow::anyhow!("missing {name}"),
         env::VarError::NotUnicode(_) => not_unicode(name),
     })
+}
+
+const DATABASE_SETTING: &str = "PROVISIOND_DATABASE_URL";
+/// The credential `deploy/systemd/` units load with `LoadCredential=database-url:...`.
+const DATABASE_CREDENTIAL: &str = "database-url";
+
+/// SEC-3, pvr-w6nq: the shipped units pass the database address as a systemd credential, because
+/// systemd itself repeats an environment-file value that is not valid UTF-8 in the journal. Without
+/// that credential (development, tests, a shell that sources a settings file) the environment
+/// setting is read as before.
+fn database_url() -> Result<String> {
+    let credential = env::var_os("CREDENTIALS_DIRECTORY")
+        .map(|directory| std::fs::read(std::path::Path::new(&directory).join(DATABASE_CREDENTIAL)));
+    database_address(credential, env::var(DATABASE_SETTING))
+}
+/// A credential that is present wins only alone: an address also left in the environment refuses
+/// startup, so the operator removes it from the file systemd parses. Errors name the credential and
+/// the setting, never any part of the value. One trailing newline is not part of the address.
+fn database_address(
+    credential: Option<std::io::Result<Vec<u8>>>,
+    environment: Result<String, env::VarError>,
+) -> Result<String> {
+    let bytes = match credential {
+        None => return setting(DATABASE_SETTING, environment),
+        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return setting(DATABASE_SETTING, environment);
+        }
+        Some(Err(error)) => anyhow::bail!(
+            "credential {DATABASE_CREDENTIAL} ({DATABASE_SETTING}) cannot be read: {}",
+            error.kind()
+        ),
+        Some(Ok(bytes)) => bytes,
+    };
+    ensure!(
+        matches!(environment, Err(env::VarError::NotPresent)),
+        "{DATABASE_SETTING} is set in the environment and as credential {DATABASE_CREDENTIAL}; \
+         remove it from the environment file"
+    );
+    let mut address = String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "credential {DATABASE_CREDENTIAL} ({DATABASE_SETTING}) is not valid UTF-8 text"
+        )
+    })?;
+    if address.ends_with('\n') {
+        address.pop();
+    }
+    Ok(address)
 }
 
 /// SEC-3: the fixed error for a setting that is not valid UTF-8 names the setting only.
@@ -179,5 +229,77 @@ mod tests {
         assert_eq!(token, "valid");
         let error = named("TEST_OPERATOR_TOKEN", Err(VarError::NotPresent)).unwrap_err();
         assert_eq!(format!("{error:#}"), "environment variable not found");
+    }
+
+    /// SEC-3, pvr-w6nq: the database address credential is named, never repeated, and decides
+    /// alone; without it the environment setting is read as before.
+    #[test]
+    fn database_address_credential_is_named_without_its_value() {
+        use std::io::{Error, ErrorKind};
+        let word = b"inventedsampleword";
+        let unset = || Err(VarError::NotPresent);
+        let shown = |error: anyhow::Error| {
+            let shown = [format!("{error:#}"), format!("{error:?}")];
+            for text in &shown {
+                assert!(
+                    !text.contains("inventedsampleword"),
+                    "value exposed: {text}"
+                );
+                assert!(!text.contains('\u{fffd}') && !text.contains("\\x"));
+            }
+            shown[0].clone()
+        };
+        for value in [
+            [b"\xff\xfe".as_slice(), word].concat(),
+            [word.as_slice(), b"\xff\xfe"].concat(),
+            [b"\xff".as_slice(), word, b"\xfe"].concat(),
+        ] {
+            let error = database_address(Some(Ok(value)), unset()).unwrap_err();
+            assert_eq!(
+                shown(error),
+                "credential database-url (PROVISIOND_DATABASE_URL) is not valid UTF-8 text"
+            );
+        }
+        let error = database_address(Some(Err(Error::from(ErrorKind::PermissionDenied))), unset())
+            .unwrap_err();
+        assert_eq!(
+            shown(error),
+            "credential database-url (PROVISIOND_DATABASE_URL) cannot be read: permission denied"
+        );
+        // Both present: refused, whatever either holds, and neither value is repeated.
+        for environment in [
+            Ok("host=127.0.0.1 password=inventedsampleword".to_owned()),
+            Err(VarError::NotUnicode(OsString::from_vec(
+                [word.as_slice(), b"\xff"].concat(),
+            ))),
+        ] {
+            let error = database_address(Some(Ok(word.to_vec())), environment).unwrap_err();
+            assert_eq!(
+                shown(error),
+                "PROVISIOND_DATABASE_URL is set in the environment and as credential database-url; \
+                 remove it from the environment file"
+            );
+        }
+        // A valid credential is the address; one trailing newline is dropped.
+        for value in [
+            "host=127.0.0.1 dbname=postgres",
+            "host=127.0.0.1 dbname=postgres\n",
+        ] {
+            let address = database_address(Some(Ok(value.into())), unset()).unwrap();
+            assert_eq!(address, "host=127.0.0.1 dbname=postgres");
+        }
+        // No credentials directory, or no such credential in it: the environment setting as before.
+        for credential in [None, Some(Err(Error::from(ErrorKind::NotFound)))] {
+            let address = database_address(credential, Ok("host=127.0.0.1".into())).unwrap();
+            assert_eq!(address, "host=127.0.0.1");
+        }
+        let error = database_address(None, unset()).unwrap_err();
+        assert_eq!(shown(error), "missing PROVISIOND_DATABASE_URL");
+        let invalid = OsString::from_vec([word.as_slice(), b"\xff"].concat());
+        let error = database_address(None, Err(VarError::NotUnicode(invalid))).unwrap_err();
+        assert_eq!(
+            shown(error),
+            "PROVISIOND_DATABASE_URL is not valid UTF-8 text"
+        );
     }
 }

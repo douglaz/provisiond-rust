@@ -91,3 +91,86 @@ fn invalid_utf8_settings_are_named_without_exposing_values() {
         }
     }
 }
+
+/// SEC-3, pvr-w6nq: every entry reads the database address from systemd's credentials directory
+/// when the credential is there, and names it without repeating a value that is not valid UTF-8.
+#[test]
+fn invalid_utf8_database_credential_is_named_without_exposing_it() {
+    use std::process::Stdio;
+
+    let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("database-credential-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("credentials directory");
+    std::fs::write(
+        directory.join("database-url"),
+        b"host=127.0.0.1 port=9 user=app password=\xffSAMPLEVALUE\xfe dbname=postgres",
+    )
+    .expect("credential");
+    for (name, path, args) in [
+        ("api", env!("CARGO_BIN_EXE_api"), &[][..]),
+        ("engine", env!("CARGO_BIN_EXE_engine"), &[]),
+        ("migrate", env!("CARGO_BIN_EXE_migrate"), &[]),
+        ("recovery", env!("CARGO_BIN_EXE_recovery"), &["report"]),
+    ] {
+        let output = Command::new(path)
+            .args(args)
+            .env_clear()
+            .env("PROVISIOND_PROFILE", "local-simulator")
+            .env("CREDENTIALS_DIRECTORY", &directory)
+            .env("PROVISIOND_STANDBY_NAME", "provisiond_sync")
+            .env("PROVISIOND_STANDBY_ROLE", "replicator")
+            .env("PROVISIOND_STANDBY_ADDRESS", "127.0.0.1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|err| panic!("{name} failed to spawn: {err}"));
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        for (stream, bytes) in [("stdout", &output.stdout), ("stderr", &output.stderr)] {
+            // No 8-byte piece of the word, and neither invalid byte.
+            let piece = |piece: &[u8]| bytes.windows(8).any(|bytes| bytes == piece);
+            assert!(
+                !b"SAMPLEVALUE".windows(8).any(piece) && !bytes.iter().any(|b| *b >= 0xfe),
+                "{name} exposed the credential on {stream}"
+            );
+        }
+        let expected = format!(
+            "provisiond {name}: credential database-url (PROVISIOND_DATABASE_URL) is not valid UTF-8 text"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.lines().any(|line| line == expected),
+            "{name}: {stderr}"
+        );
+    }
+    std::fs::remove_dir_all(&directory).expect("remove credentials directory");
+}
+
+/// pvr-w6nq: the shipped units load the database address as a credential, never from their
+/// environment files, and the runbook says how to provide it.
+#[test]
+fn shipped_units_pass_the_database_address_as_a_credential() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for component in ["api", "engine"] {
+        let unit = std::fs::read_to_string(
+            root.join(format!("deploy/systemd/provisiond-{component}@.service")),
+        )
+        .expect("unit file");
+        let settings: Vec<&str> = unit.lines().filter(|l| !l.starts_with('#')).collect();
+        let credential = format!(
+            "LoadCredential=database-url:%h/.config/provisiond/%i-{component}-database-url"
+        );
+        assert!(
+            settings.contains(&credential.as_str()),
+            "{component}: {credential}"
+        );
+        assert!(
+            settings
+                .iter()
+                .all(|l| !l.contains("PROVISIOND_DATABASE_URL") && !l.starts_with("Environment=")),
+            "{component} unit must not carry the database address"
+        );
+    }
+    let runbook = std::fs::read_to_string(root.join("docs/release.md")).expect("runbook");
+    assert!(
+        runbook.contains("local-api-database-url") && runbook.contains("local-engine-database-url")
+    );
+}
