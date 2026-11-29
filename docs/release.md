@@ -36,7 +36,38 @@ follow-up passed. [Validation](../evidence/w8/validation.json) retains both resu
    change both unit names and event filenames to match the templates' `%i` specifier.
 
    Template configuration files are `%h/.config/provisiond/local-engine.env` and
-   `local-api.env`; the application connection uses `app`, the migrator connection uses
+   `local-api.env`.
+
+   The units take the database address (`PROVISIOND_DATABASE_URL`, which can carry the password)
+   only as a systemd credential, never from those files (SEC-3, pvr-w6nq). Put each component's
+   address alone in `%h/.config/provisiond/local-engine-database-url` and
+   `local-api-database-url`, mode 0600, written with an editor or a command that does not print
+   it (under `umask 077`, never with shell tracing); one trailing newline is ignored. Each unit's
+   `LoadCredential=database-url:...` copies its file into the unit's credentials directory, where
+   the component reads it. A missing file fails the start with `status=243/CREDENTIALS`. A
+   component that finds the address both in its environment and as the credential refuses to
+   start and names the setting, never its value. `APP_ENV` and `MIGRATOR_ENV` below are sourced
+   by the shell, not by systemd, and keep their addresses.
+
+   Keep secrets out of the `.env` files. systemd itself refuses an environment file holding a
+   value that is not valid UTF-8 text, and its journal warning then repeats that whole value
+   before provisiond runs; provisiond cannot change that message.
+
+   **Moving from the old layout** (the address in the `.env` files): with both units stopped, copy
+   each address into its credential file as above. Copy it as the value systemd decodes under the
+   `EnvironmentFile=` quoting rules in `systemd.exec(5)`, without the enclosing quotes and escapes.
+   If `APP_ENV` or `MIGRATOR_ENV` names one of these `.env` files, first give it a separate mode-0600
+   shell file that keeps its address, because the step 6 schema checks and migrate still read it
+   there. Then remove the whole `PROVISIOND_DATABASE_URL=` assignment from both `.env` files, every
+   line of it and nothing else, so no part of the password stays behind. The assignment ends only
+   at a line break that is outside every `'`- or `"`-quoted segment and not escaped by a backslash:
+   - a value can hold several quoted segments, one after another;
+   - each quoted segment can span lines;
+   - an unquoted line ending in an odd number of backslashes continues on the next line.
+
+   Install the new units, run `systemctl --user daemon-reload`, then start them as in step 6.
+
+   The application connection uses `app`, the migrator connection uses
    `migrator`. Keep files mode 0600, outside the repository. Preserve all existing profile,
    standby identity, parameters, simulator and startup-wait settings. `APP_ENV` supplies the
    application store settings for schema checks. `MIGRATOR_ENV` supplies the same store
@@ -223,5 +254,9 @@ follow-up passed. [Validation](../evidence/w8/validation.json) retains both resu
    Schema 5 tightens attachment ownership and disallows schema-4 binaries. Rollback means an
    older binary against the current schema only when it declares support and preserves every
    guard; never run a down migration. Past a contract step use STO-54 restore/incident recovery.
-   All migrations are transactional and use no CONCURRENTLY statement: STO-12's invalid-index
+   A binary from before pvr-w6nq reads the database address only from the environment and
+   ignores the credential, so under the current units it fails to start with `missing
+   PROVISIOND_DATABASE_URL`. Rolling back to one also means its own units and the address back in
+   its `.env` files, with the exposure step 1 describes; check that before stopping the current
+   release. All migrations are transactional and use no CONCURRENTLY statement: STO-12's invalid-index
    and nontransactional crash-resume path is not exercised by this release.
