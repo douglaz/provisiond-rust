@@ -2263,8 +2263,12 @@ OPS-33 and STO-54 own those delays and are unchanged, as is everything under `sr
 - One forced case per site, by test setup alone: `w6_episode_order_wide_window` (a 30 s sample before
   the step), `w6_channels_skipped_passes` (an incomplete first search, then a sample that makes the
   next passes skip it), `w6_channels_aged_wait_end` (wait end aged 61 s after `lost()`) and
-  `w7_lossy_widened` (a sample 30 s past the window after the first pass). The two W6 cases that add a
-  sample run on their own provider account, since a sample stays for the rest of the phase.
+  `w7_lossy_widened` (a sample 30 s past the window after the first pass). The three forced W6 cases run
+  on their own provider account, since a sample, theirs or one their operations record, stays for the
+  rest of the phase. Each case then removes its account's status row: assignment, pending reads,
+  OPS-33 and account passes all require that row and only the account's insert trigger creates it, so
+  a later case that resets every account's flags (as `w6_r5` does) cannot reach it. The whole W6 phase
+  (`--jobs 1 --seed 20261124`) then exited 0 in 645 s.
 - Focused runs, `python3 tests/postgres/harness.py --phase w6|w7 --case CASE` in a capped unit at port
   base 25500, 2026-11-30: on master `e9fb168` with only the forced cases and their setup added, each
   forced case exited 1 at its site (the 20 s `wait_status`, "two later passes searched it again" after
