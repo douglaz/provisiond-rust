@@ -2277,6 +2277,41 @@ OPS-33 and STO-54 own those delays and are unchanged, as is everything under `sr
   took 51 to 119 s each as focused runs, harness setup included. Raw records stay outside the
   repository.
 
+### D-76. The checks phase stops its replication receivers with a repeated SIGTERM under one limit
+
+**Measured 2026-11-30 (pvr-7evs).** The DB-05 duplicate-name step (`replication_negatives`) sent
+its isolated `pg_receivewal --no-loop --synchronous` one SIGTERM after the "got 2" refusal and
+waited 5 s; in full suites the receiver was sometimes still there. This is a test-fixture stop; no
+pinned clause governs it, and the DB-05 refusal, its "got 2" assertion and the product are unchanged.
+
+- Cause, by a controlled comparison on PostgreSQL 18.6: with every receiver fsync delayed 1 s by
+  fault injection and SIGTERM sent during the fsync that follows a write, one SIGTERM was acted on
+  only when the receiver's next `select` returned, at its 10 s status interval or when the server
+  next sent data (exits after 12.99 s, 13.79 s and 3.82 s); one SIGTERM per second ended that wait
+  (4.07 s, three times, the rest being the stop's own delayed fsyncs). Natural captures under disk
+  load in the run's own unit (12 loaded checks phases) matched it twice: at 5 s the receiver slept
+  in `pselect6` with no signal pending, had logged nothing, its sender had everything flushed, and
+  it exited after 8.15 s and 13.92 s. Slow fsyncs come from ordered-data writeback on this ext4
+  host; that they caused the earlier suite failures is a reading, not measured there. With the
+  repeat in place, in three of eight loaded checks phases the duplicate receiver ignored the first
+  SIGTERM and exited 64 ms after the second.
+- `stop_receiver` (`tests/postgres/scenarios.py`) sends SIGTERM once a second until the receiver
+  exits, under one absolute limit of 60 s (`RECEIVER_STOP_LIMIT_SECONDS`, the harness's own
+  `postgres_stop_wait_seconds`). A receiver still present after 5 s has its state recorded
+  (`/proc` status, wait channel, syscall and I/O, its TCP connection and queues, its log tail, and
+  the primary's `pg_stat_replication` and `pg_stat_activity` rows for its name); one still present
+  at the limit, or seen to exit only after it, fails the step with every recorded state. Nothing
+  kills it there; cleanup's
+  existing terminate-then-kill runs only after the failure. The non-designated step's
+  `bootstrap_backup` receiver used the same one-SIGTERM, 5 s pattern and shares the weakness, so it
+  uses the same stop.
+- `--phase checks --case receiver_slow_exit` is the regression case: test setup holds the
+  duplicate receiver stopped (SIGSTOP) for 8 s across its SIGTERM, so it exits past the old 5 s;
+  the step still sees the refusal, records the stopped state and passes under the limit, and the
+  case checks that no hold, process, sender or slot remains. It does not reproduce the `select`
+  race itself, which needs fsync fault injection. The full suite's checks phase does not run it.
+  On master with only the hold and the case added it fails at the 5 s wait with `TimeoutExpired`.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)
