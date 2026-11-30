@@ -531,38 +531,104 @@ def exit_accounting(w):
 def complete_search(w,p,op,account):
     """OPS-27/29: the first complete (authoritative) search of op traced by engine p.
     A refused channel read leaves a search incomplete; it resolves nothing and the
-    operation stays pending, so every later pass searches it again (reconciliation.rs:
-    pending loop, then each account's pass, which traces account_pass_complete). The
-    first passes may skip op silently inside its PRV-36 window, which no pass count
-    bounds, so counting starts at op's first search. A pass searches op before its
-    account passes, so the third account_pass_complete for op's account after that
-    search means two later passes each searched op again; the trace is read in order,
-    so a search after that cutoff is not accepted. 120 s is a liveness guard only."""
+    operation stays pending (reconciliation.rs: each pass runs the pending loop, then
+    each account's pass, which traces account_pass_complete). A pass searches op
+    before its account passes, so an account_pass_complete for op's account ends a
+    pass. pvr-lr4r: PRV-36 skips op silently in any pass inside its effective window,
+    which is recomputed every pass and widens when another operation's observation is
+    recorded, while that pass's account pass still completes. So a pass counts only
+    when it traced a search of op: the third counted pass means op's first search and
+    two later searches were all incomplete; the trace is read in order, so a search
+    after that cutoff is not accepted. 120 s is a liveness guard only."""
     end=time.monotonic()+120
     while True:
-        exited=p.poll() is not None;searches=[];passes=0
+        exited=p.poll() is not None;searches=[];passes=0;skipped=0;searched=False
         for e in events(p):
             if e.get('event')=='resolution_search' and e.get('operation')==op:
-                if e['evidence']['authoritative'] is True:return e,searches
-                searches.append(e)
+                if e['evidence']['authoritative'] is True:
+                    w.h.event('w6_complete_search',operation=op,counted_passes=passes,pass_bound=3,skipped_passes=skipped,
+                        incomplete_searches=len(searches),liveness_guard_seconds=120,elapsed_seconds=120-(end-time.monotonic()))
+                    return e,searches
+                searches.append(e);searched=True
             elif searches and e.get('event')=='account_pass_complete' and e.get('provider_account')==account:
-                passes+=1
+                if not searched:
+                    skipped+=1;continue
+                passes+=1;searched=False
                 if passes==3:break
         stop=('two later passes searched it again without a complete search' if passes==3
             else 'engine exited' if exited else '120 s liveness guard' if time.monotonic()>=end else None)
-        assert stop is None,f"no complete two-channel search: {stop}; incomplete searches={[e['evidence'] for e in searches]}"
+        assert stop is None,(f"no complete two-channel search: {stop}; incomplete searches={[e['evidence'] for e in searches]}"
+            f"; later passes that did not search it={skipped}")
         time.sleep(.05)
 
-def channels(w):
+
+def skipped_passes(w,p,op,account,**complete):
+    """pvr-lr4r forcing, test setup only: once op's first search (made incomplete by the
+    caller's proof) is traced, record one sample on op's account 25 s longer than op's age
+    since its wait end, as another operation's slow observation would. The effective window
+    then exceeds op's age, so PRV-36 skips op in the next passes (two fit even at about 11 s
+    a pass) while the account's own pass still completes; the complete two-channel proof is
+    restored for the search after."""
+    import uuid
+    from harness import eventually
+    eventually(lambda:[e for e in events(p,'resolution_search') if e['operation']==op])
+    w.h.sql(f"INSERT INTO provisiond.provider_observations SELECT provider_account,'{uuid.uuid4()}',clock_timestamp()-(clock_timestamp()-COALESCE(mutation_wait_ended_at,updated_at)+interval '25 seconds'),clock_timestamp() FROM provisiond.operations WHERE id='{op}' AND provider_account='{account}'")
+    w.h.event('w6_forced_window',operation=op,sample_seconds='age since wait end plus 25',basis='one recorded sample widens the account window after the first search; declaration and ordinary bounds unchanged')
+    proof(w,op,**complete)
+
+
+def skips_observed(w,p,op,account):
+    """pvr-lr4r forcing check: the forced condition really occurred before the complete search,
+    read from the engine trace apart from complete_search: an incomplete first search, then at
+    least two passes of op's account that did not search op (enough for the earlier count)."""
+    incomplete=skipped=0;searched=False
+    for e in events(p):
+        if e.get('event')=='resolution_search' and e.get('operation')==op:
+            if e['evidence']['authoritative'] is True:break
+            incomplete+=1;searched=True
+        elif incomplete and e.get('event')=='account_pass_complete' and e.get('provider_account')==account:
+            skipped+=not searched;searched=False
+    w.h.event('w6_forced_skips',operation=op,incomplete_searches=incomplete,skipped_passes=skipped)
+    assert incomplete>=1 and skipped>=2,('forced skipped passes did not occur before the complete search',incomplete,skipped)
+
+
+def pass_finished(w,p,op,account):
+    """pvr-jp4o forcing: let the pass that traced op's complete search reach its account
+    pass, so that pass's OPS-33 step, which follows the searches (reconciliation.rs), has
+    run before the engine stops."""
+    from harness import eventually
+    def finished():
+        found=False
+        for e in events(p):
+            if e.get('event')=='resolution_search' and e.get('operation')==op and e['evidence']['authoritative'] is True:found=True
+            elif found and e.get('event')=='account_pass_complete' and e.get('provider_account')==account:return True
+    eventually(finished)
+
+def channels(w,force=None):
     t,_,op,hold=lost(w,'all-channels',search='normal')
+    if force=='aged':
+        # pvr-jp4o forcing: the setup since lost() set wait end took past OPS-33's 60 s negative window.
+        w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
+        w.h.event('w6_fixture_clock',operation=op,negative_seconds=60,elapsed_seconds=61,basis='forced: setup since lost() outlasts the negative window')
     original=json.loads(w.h.sql(f"SELECT descriptor FROM provisiond.provider_accounts WHERE account='{t['account']}'"))
     w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(dict(original,channels=['orders','alternate'])),t['account']))
     resource=next(e['value'] for e in external(w,op) if e['stage']=='resource_created')
     other=dict(resource,channel='alternate',external_id=resource['external_id']+'-independent-candidate')
     proof(w,op,channels={'orders':[resource],'alternate':[other]})
-    p=w.start_engine();hold.unlink();seen,incomplete=complete_search(w,p,op,t['account']);w.stop_engine()
+    if force=='skipped':proof(w,op,channels={'orders':[resource],'alternate':[other]},incomplete_channel='alternate')
+    # pvr-jp4o, OPS-33/PRV-36: the commitment closes 60 s after wait end, and the first search
+    # waits the effective window from it. Set it just before this engine starts, as before the
+    # incomplete-channel step below, so setup time since lost() counts against neither.
+    w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp() WHERE id='{op}'")
+    w.h.event('w6_fixture_clock',operation=op,negative_seconds=60,elapsed_seconds=0,basis='wait end set just before the two-channel engine start; ordinary bounds unchanged')
+    p=w.start_engine();hold.unlink()
+    if force=='skipped':skipped_passes(w,p,op,t['account'],channels={'orders':[resource],'alternate':[other]})
+    seen,incomplete=complete_search(w,p,op,t['account'])
+    if force=='skipped':skips_observed(w,p,op,t['account'])
+    if force=='aged':pass_finished(w,p,op,t['account'])
+    w.stop_engine()
     # Report what the complete search and the stopped engine left, so a failure is diagnosable.
-    # OPS-33 may close the commitment 60 s after wait end; it must still be open here so the
+    # OPS-33 closes the commitment 60 s after wait end; it must still be open here so the
     # incomplete-channel step below is the one that closes it.
     state=snapshot(w,op);machines=state['machines'];commitment=state['commitment']['state'];earlier=[e['evidence'] for e in incomplete]
     assert seen['evidence']['matches']==2 and not machines and commitment=='open' and not pending(w,op)['machines'],(
@@ -606,6 +672,10 @@ SCENARIOS.update(RETAINED_TARGETS)
 from w6_read_stamps import READ_STAMPS
 CASES[CASES.index('w6_channels')+1:CASES.index('w6_channels')+1]=list(READ_STAMPS)
 SCENARIOS.update(READ_STAMPS)
+from w6_forced_waits import CHANNELS_FORCED,EPISODE_FORCED
+CASES[CASES.index('w6_read_stamps')+1:CASES.index('w6_read_stamps')+1]=list(CHANNELS_FORCED)
+CASES[CASES.index('w6_episode_order')+1:CASES.index('w6_episode_order')+1]=list(EPISODE_FORCED)
+SCENARIOS.update(CHANNELS_FORCED);SCENARIOS.update(EPISODE_FORCED)
 
 def w6(h,case=None,defect=None):
     global eventually,http

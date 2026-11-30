@@ -630,7 +630,7 @@ def dispatch(args):
     # STO-7/54, PRV-36: isolate recorded fixed-window histories from competing
     # backup I/O. The serial W6 phase upgrades only around default_hooks;
     # focused default_hooks and the non-exact control start with all tokens.
-    exclusive=(args.phase=='w7' and args.case in ('w7_lossy','w7_reporting')
+    exclusive=(args.phase=='w7' and args.case in ('w7_lossy','w7_lossy_widened','w7_reporting')
         or args.phase=='w6' and args.case=='w6_default_hooks' or args.defect=='w6_non_exact')
     slot=worker_slot(exclusive=exclusive);alone=slot.__enter__()
     try:h=Harness(args.phase,args.seed)
