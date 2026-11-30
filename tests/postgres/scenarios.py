@@ -173,7 +173,9 @@ def negative_cancel(h,p,pid):
     h.commands.append(dict(command=['psql','isolated fixture transaction'],exit_status=status))
 
 
-def check_scenarios(h):
+def check_scenarios(h,case=None):
+    if case=='receiver_slow_exit':
+        return receiver_slow_exit(h)
     prepare(h)
     p=Probe(h)
     admitted=p.command('admit')['value']['session']
@@ -314,31 +316,173 @@ def check_scenarios(h):
     h.results.append(dict(test='checks-no-client-cancel',result='pass',observed_cancel_packets=0))
 
 
-def replication_negatives(h):
+def receiver(h,name,role='replicator'):
     # Isolated replication-protocol stream, explicitly not a second physical standby.
-    def receiver(name,role='replicator'):
-        path=h.root/f'wal-stream-{len(h.extra)}'
-        path.mkdir()
-        h.owned_extra_paths=getattr(h,'owned_extra_paths',[])+[path]
-        log=(h.root/f'wal-stream-{len(h.extra)}.log').open('w')
-        cap_check()
-        p=subprocess.Popen(['pg_receivewal','--no-loop','--synchronous','-D',str(path),
-                            '-d',f'host=127.0.0.1 port={h.ports[0]} user={role} application_name={name}'],
-                           env=h.env,stdout=log,stderr=log)
-        log.close()
-        h.extra.append(p)
-        p.recorded_command=dict(command=p.args,exit_status=None)
-        h.commands.append(p.recorded_command)
-        return p
-    duplicate=receiver('provisiond_sync')
+    path=h.root/f'wal-stream-{len(h.extra)}'
+    path.mkdir()
+    h.owned_extra_paths=getattr(h,'owned_extra_paths',[])+[path]
+    log_path=h.root/f'wal-stream-{len(h.extra)}.log'
+    log=log_path.open('w')
+    cap_check()
+    p=subprocess.Popen(['pg_receivewal','--no-loop','--synchronous','-D',str(path),
+                        '-d',f'host=127.0.0.1 port={h.ports[0]} user={role} application_name={name}'],
+                       env=h.env,stdout=log,stderr=log)
+    log.close()
+    p.log_path=log_path
+    h.extra.append(p)
+    p.recorded_command=dict(command=p.args,exit_status=None)
+    h.commands.append(p.recorded_command)
+    return p
+
+
+# pvr-7evs: the one absolute limit on a receiver's exit after SIGTERM, as long as the harness's
+# own server stop wait (postgres_stop_wait_seconds): the receiver's stop makes up to three fsyncs,
+# and a setup fsync over 20 s is recorded on this host (docs/decisions.md). A receiver still
+# present at this limit fails its step, with its recorded states in the failure.
+RECEIVER_STOP_LIMIT_SECONDS=60
+# The earlier fixed wait; a receiver still present after it has its state recorded.
+RECEIVER_STOP_RECORD_SECONDS=5
+TCP_STATES={'01':'ESTABLISHED','04':'FIN_WAIT1','05':'FIN_WAIT2','06':'TIME_WAIT','07':'CLOSE',
+            '08':'CLOSE_WAIT','09':'LAST_ACK','0A':'LISTEN','0B':'CLOSING'}
+
+
+def receiver_state(h,p,name,signalled):
+    """pvr-7evs: what a receiver that has not exited after SIGTERM is doing: its process state
+    and wait channel, its replication connection, and the primary's sender for its name."""
+    state=dict(elapsed_seconds=round(time.monotonic()-signalled,3),pid=p.pid,exit_status=p.poll())
+    proc=Path(f'/proc/{p.pid}')
+    def status():
+        keep=('State','SigPnd','ShdPnd','SigBlk','SigCgt','voluntary_ctxt_switches','nonvoluntary_ctxt_switches')
+        return {k:v.strip() for k,v in (line.split(':',1) for line in (proc/'status').read_text().splitlines() if ':' in line) if k in keep}
+    def connection():
+        inodes={link.split('[',1)[1].rstrip(']') for link in (os.readlink(fd) for fd in (proc/'fd').iterdir())
+                if link.startswith('socket:[')}
+        rows=[]
+        for table in ('tcp','tcp6'):
+            for line in (proc/'net'/table).read_text().splitlines()[1:]:
+                f=line.split()
+                if f[9] in inodes:
+                    tx,rx=f[4].split(':')
+                    rows.append(dict(local_port=int(f[1].rsplit(':',1)[1],16),remote_port=int(f[2].rsplit(':',1)[1],16),
+                                     tcp_state=TCP_STATES.get(f[3],f[3]),send_queue=int(tx,16),receive_queue=int(rx,16)))
+        return rows
+    readers=dict(status=status,wchan=lambda:(proc/'wchan').read_text(),
+                 syscall=lambda:(proc/'syscall').read_text().split()[:2],
+                 io=lambda:dict(line.split(': ') for line in (proc/'io').read_text().splitlines()),
+                 connection=connection,
+                 log_tail=lambda:p.log_path.read_text(errors='backslashreplace').splitlines()[-4:],
+                 senders=lambda:json.loads(h.sql(
+                     "SELECT coalesce(json_agg(json_build_object('pid',r.pid,'client_port',r.client_port,'state',r.state,"
+                     "'sent_lsn',r.sent_lsn,'write_lsn',r.write_lsn,'flush_lsn',r.flush_lsn,'sync_state',r.sync_state,"
+                     "'reply_age_ms',round(extract(epoch FROM clock_timestamp()-r.reply_time)*1000),"
+                     "'wait_event_type',a.wait_event_type,'wait_event',a.wait_event,'backend_state',a.state) ORDER BY r.pid),'[]')::text "
+                     f"FROM pg_stat_replication r JOIN pg_stat_activity a USING (pid) WHERE r.application_name='{name}'")))
+    for key,read in readers.items():
+        try:
+            state[key]=read()
+        except Exception as e:
+            state[key]=f'unreadable: {type(e).__name__}: {e}'
+    return state
+
+
+def stop_receiver(h,p,name):
+    """pvr-7evs: SIGTERM once a second until the receiver exits, under RECEIVER_STOP_LIMIT_SECONDS.
+    pg_receivewal --synchronous acts on a SIGTERM that arrives during its post-write fsync only
+    when its next select returns, which can be its 10 s status interval; a repeated SIGTERM ends
+    that select (packet 7evs findings). The state of a receiver still present after
+    RECEIVER_STOP_RECORD_SECONDS is recorded; one still present at the limit fails the step with
+    every recorded state. Nothing kills it here."""
+    signalled=time.monotonic()
+    p.terminate()
+    signals=1
+    h.event('receiver_stop_requested',application_name=name,pid=p.pid,signal='SIGTERM',
+            limit_seconds=RECEIVER_STOP_LIMIT_SECONDS)
+    states=[]
+    for tick in range(1,RECEIVER_STOP_LIMIT_SECONDS+1):
+        try:
+            status=p.wait(timeout=max(0,signalled+tick-time.monotonic()))
+            break
+        except subprocess.TimeoutExpired:
+            if tick in (RECEIVER_STOP_RECORD_SECONDS,RECEIVER_STOP_LIMIT_SECONDS):
+                states.append(receiver_state(h,p,name,signalled))
+                h.event('receiver_exit_pending',application_name=name,signals=signals,**states[-1])
+            if tick<RECEIVER_STOP_LIMIT_SECONDS:
+                p.send_signal(signal.SIGTERM) # skipped by Popen once the exit is reaped
+                signals+=1
+    else:
+        raise AssertionError(f'receiver {name} (PID {p.pid}) still present {RECEIVER_STOP_LIMIT_SECONDS} s after SIGTERM; '
+                             f'recorded states: {json.dumps(states)}')
+    waited=time.monotonic()-signalled
+    elapsed=round(waited,3)
+    p.recorded_command['exit_status']=status
+    h.event('receiver_stopped',application_name=name,pid=p.pid,exit_status=status,elapsed_seconds=elapsed,
+            signals=signals,limit_seconds=RECEIVER_STOP_LIMIT_SECONDS,recorded_states=len(states))
+    if waited>RECEIVER_STOP_LIMIT_SECONDS:
+        raise AssertionError(f'receiver {name} (PID {p.pid}) seen to exit only {elapsed} s after SIGTERM, past the '
+                             f'{RECEIVER_STOP_LIMIT_SECONDS} s limit; recorded states: {json.dumps(states)}')
+    return elapsed
+
+
+# pvr-7evs forcing, test setup only, used only by the receiver_slow_exit case: seconds the
+# duplicate receiver is held stopped just before its SIGTERM, past the earlier fixed 5 s wait.
+RECEIVER_HOLD_SECONDS=8
+
+
+def hold_receiver(h,p,seconds):
+    """Hold the receiver stopped (SIGSTOP) so that it acts on the SIGTERM that follows only when
+    the hold ends (SIGCONT). Cleanup's background stop ends a hold early, so none outlives its run."""
+    os.kill(p.pid,signal.SIGSTOP)
+    eventually(lambda: Path(f'/proc/{p.pid}/stat').read_text().split(') ',1)[1].startswith('T '))
+    release=threading.Event()
+    def hold():
+        release.wait(seconds)
+        p.send_signal(signal.SIGCONT)
+        h.event('receiver_hold_released',pid=p.pid,hold_seconds=seconds,early=release.is_set())
+    thread=threading.Thread(target=hold)
+    thread.start()
+    p.hold=(release,thread)
+    h.background=getattr(h,'background',[])+[p.hold]
+    h.event('receiver_hold_started',pid=p.pid,hold_seconds=seconds)
+
+
+def duplicate_name(h,hold=0):
+    # DB-05 (STO-7, CNF-56): a second sender under the designated name refuses admission.
+    duplicate=receiver(h,'provisiond_sync')
     eventually(lambda: h.sql("SELECT count(*) FROM pg_stat_replication WHERE application_name='provisiond_sync'")=='2')
     q=Probe(h)
     failure=q.command('admit',ok=False)
     assert 'got 2' in failure['error'],failure
     q.finish()
-    duplicate.terminate()
-    duplicate.wait(timeout=5)
+    if hold:
+        hold_receiver(h,duplicate,hold)
+    stop_receiver(h,duplicate,'provisiond_sync')
     h.event('replication_protocol_negative_complete',case='duplicate name',physical_standbys=1)
+    return duplicate
+
+
+def receiver_slow_exit(h):
+    """pvr-7evs regression: the DB-05 duplicate-name step with the receiver's exit after SIGTERM
+    forced past the earlier fixed 5 s wait by test setup alone (hold_receiver). The step still sees
+    the refusal with "got 2", waits for the exit under the one absolute limit and records the
+    receiver's state. Nothing the case started remains: hold, process, sender or slot."""
+    prepare(h)
+    duplicate=duplicate_name(h,hold=RECEIVER_HOLD_SECONDS)
+    release,thread=duplicate.hold
+    release.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive() and duplicate.poll() is not None
+    eventually(lambda: h.sql("SELECT count(*) FROM pg_stat_replication WHERE application_name='provisiond_sync'")=='1')
+    assert h.sql('SELECT count(*) FROM pg_replication_slots')=='0'
+    stopped=[e for e in h.events if e['event']=='receiver_stopped' and e['pid']==duplicate.pid]
+    pending=[e for e in h.events if e['event']=='receiver_exit_pending' and e['pid']==duplicate.pid]
+    assert stopped and stopped[0]['elapsed_seconds']>RECEIVER_STOP_RECORD_SECONDS,(stopped,pending)
+    assert pending and pending[0]['status']['State'].startswith('T'),pending
+    h.results.append(dict(test='DB-05-duplicate-slow-exit',result='pass',elapsed_seconds=stopped[0]['elapsed_seconds'],
+                          injection=f'duplicate receiver held stopped {RECEIVER_HOLD_SECONDS} s across its SIGTERM; test setup only'))
+
+
+def replication_negatives(h):
+    duplicate_name(h)
     h.results.append(dict(test='DB-05-duplicate',result='pass',injection='isolated pg_receivewal protocol connection; not another physical standby'))
     # Cold admission completes while the designated standby is healthy. The
     # longer backup-prefix observation below exercises the same Session::check
@@ -346,7 +490,7 @@ def replication_negatives(h):
     q=Probe(h)
     q.command('admit')
     pause_standby(h)
-    wrong=receiver('bootstrap_backup')
+    wrong=receiver(h,'bootstrap_backup')
     eventually(lambda: h.sql("SELECT count(*) FROM pg_stat_replication WHERE application_name='bootstrap_backup' AND flush_lsn IS NOT NULL")=='1')
     writer,pid=fixture_write_wait(h,56)
     negative_cancel(h,writer,pid)
@@ -400,8 +544,7 @@ def replication_negatives(h):
     assert 'deadline' in failure['error'],failure
     assert not any(e.get('event')=='session_admitted' for e in q.events[marker:])
     q.finish()
-    wrong.terminate()
-    wrong.wait(timeout=5)
+    stop_receiver(h,wrong,'bootstrap_backup')
     resume_standby(h)
     backup_wait_started=time.monotonic()
     status=backup.wait(timeout=h.config['bootstrap_command_seconds'])
@@ -416,7 +559,7 @@ def replication_negatives(h):
     h.sql('ALTER ROLE observer REPLICATION')
     h.stop('standby')
     # HBA grants replication only to replicator: authentication/role spoof fails.
-    fake=receiver('provisiond_sync','observer')
+    fake=receiver(h,'provisiond_sync','observer')
     status=fake.wait(timeout=5)
     assert status!=0
     q=Probe(h)
