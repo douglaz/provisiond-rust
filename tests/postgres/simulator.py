@@ -23,7 +23,23 @@ def main():
     args=ap.parse_args()
     args.root.mkdir(exist_ok=True)
     events=args.root/'effects.jsonl'
-    lock=threading.RLock()
+    class JournalLock:
+        # pvr-rjtp: the journal's one re-entrant lock. The fsyncs record() queues run once this
+        # thread's outermost hold ends, so no request waits behind another's fsync, including a
+        # line written inside a wider hold (an order's resource_created, /control).
+        def __init__(self):self.lock=threading.RLock();self.held=threading.local()
+        def __enter__(self):
+            self.lock.acquire();depth=getattr(self.held,'depth',0)
+            if depth==0:self.held.pending=[]
+            self.held.depth=depth+1
+        def __exit__(self,*_):
+            self.held.depth-=1;pending=self.held.pending if self.held.depth==0 else []
+            self.lock.release()
+            if pending:
+                with events.open('a') as f:
+                    started=time.monotonic_ns();os.fsync(f.fileno());synced=time.monotonic_ns()
+                for entry in pending:entry.update(fsync_started_ns=started,synced_ns=synced)
+    lock=JournalLock()
     state=dict(mode='normal',offers={},settlements=[],resources={},orders={},keys={},cancelled=[],evidence={})
     sequence=0
     if events.exists():
@@ -36,14 +52,37 @@ def main():
             if e['stage']=='resource_deleted':state['resources'].pop(e['resource'],None)
             if e['stage']=='rail_observation':state['settlements'].append(e['value'])
             if e['stage']=='invoice_cancelled':state['cancelled'].append(e['destination'])
+    # pvr-rjtp/pvr-apuu timing journal: one line per request in timing.jsonl, written after the
+    # connection closes, so a read's segments lie end to end with the engine's read-failure trace:
+    # accepted (the server's accept), handler (headers parsed), each journal write (lock asked,
+    # held, written and flushed, and synced; a line that is fsynced also stamps the fsync call's
+    # start, so synced minus that is the fsync alone), each reply write (headers and body), and
+    # closed. effects.jsonl keeps its stages, order and fields.
+    timings={};current=threading.local();timing_lock=threading.Lock();late_lock=threading.Lock()
+    def late(point):
+        # Test-only: one read named by /control late_read waits here once. Off unless armed.
+        timing=getattr(current,'timing',None);armed=timing and timing.get('late')
+        if armed and armed['point']==point and 'started_ns' not in armed:
+            armed['started_ns']=time.monotonic_ns();time.sleep(armed['seconds']);armed['finished_ns']=time.monotonic_ns()
     def record(stage,**value):
         nonlocal sequence
+        called=time.monotonic_ns()
+        # pvr-rjtp: under disk load a read's own journal writes took up to 2.9 s and held it past the
+        # engine's 1 s bound. What a GET (a read) journals is observation that no startup replays, so
+        # it is written and flushed but not fsynced; a later fsync of the file still covers it.
+        # Other lines are fsynced when the lock's outermost hold ends (JournalLock). Lines still
+        # reach the file in sequence order, under the lock.
         with lock:
             sequence+=1
             e=dict(sequence=sequence,timestamp=time.time(),monotonic_ns=time.monotonic_ns(),stage=stage,**value)
-            with events.open('a') as f:
-                f.write(json.dumps(e,sort_keys=True)+'\n');f.flush();os.fsync(f.fileno())
-            return e
+            with events.open('a') as f:f.write(json.dumps(e,sort_keys=True)+'\n');f.flush()
+            late('journal')
+            entry=dict(sequence=e['sequence'],stage=stage,called_ns=called,locked_ns=e['monotonic_ns'],written_ns=time.monotonic_ns())
+            if getattr(current,'durable',True):lock.held.pending.append(entry)
+            else:entry['synced_ns']=entry['written_ns']
+        timing=getattr(current,'timing',None)
+        if timing is not None:timing['journal'].append(entry)
+        return e
     # W4 independent-effect evidence for OPS-27/PRV-26: force both orders
     # through acceptance before allocation, then both allocations before creation.
     # No lock is held while waiting; ordinary simulator invocations have no barrier.
@@ -65,13 +104,27 @@ def main():
         def do_GET(self):self.dispatch()
         def do_POST(self):self.dispatch()
         def reply(self,value):
-            data=json.dumps(value).encode()
-            self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.send_header('Connection','close');self.end_headers()
-            try:self.wfile.write(data);self.wfile.flush();return True
-            except (BrokenPipeError,ConnectionResetError):return False
+            data=json.dumps(value).encode();started=time.monotonic_ns();delivered=None
+            try:
+                self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.send_header('Connection','close');self.end_headers()
+                try:late('reply');self.wfile.write(data);self.wfile.flush();delivered=True
+                except (BrokenPipeError,ConnectionResetError):delivered=False
+            finally:
+                # The stamp covers the headers too; a failed header write still raises, as before.
+                # `after` places the reply in the handler's order: the journal writes made before it.
+                timing=getattr(current,'timing',None)
+                if timing is not None:timing['reply'].append(dict(started_ns=started,finished_ns=time.monotonic_ns(),delivered=delivered,after=len(timing['journal'])))
+            return delivered
         def dispatch(self):
+            timing=current.timing=timings.get(self.request);current.durable=self.command!='GET'
+            if timing is not None:timing.update(handler_ns=time.monotonic_ns(),method=self.command,path=self.path)
             body=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))) or b'{}')
             if self.path=='/control':
+                if 'late_read' in body and body['late_read'] is not None and (body['late_read'].get('point') not in ('receive','journal','reply')
+                        or not isinstance(body['late_read'].get('path'),str) or not isinstance(body['late_read'].get('seconds'),(int,float))):
+                    self.reply({'refused':'late_read needs a path, seconds and a point: receive, journal or reply'});return
+                with late_lock:
+                    if 'late_read' in body:state['late_read']=body['late_read']
                 with lock:
                     if body.get('clear'):state['settlements']=[]
                     if 'evidence' in body:
@@ -98,8 +151,15 @@ def main():
                         state['settlements'].append(value);record('rail_observation',value=value)
                 self.reply({'ok':True});return
             if self.path=='/inspect':
+                called=time.monotonic_ns()
+                # The copy is taken under the lock; parsing the whole log happens after release.
                 with lock:
-                    snapshot={'events':list(map(json.loads,events.read_text().splitlines())) if events.exists() else [],'resources':dict(state['resources']),'keys':dict(state['keys'])}
+                    locked=time.monotonic_ns()
+                    text=events.read_text() if events.exists() else ''
+                    resources,keys=dict(state['resources']),dict(state['keys'])
+                released=time.monotonic_ns()
+                snapshot={'events':list(map(json.loads,text.splitlines())),'resources':resources,'keys':keys}
+                if timing is not None:timing['lock']=dict(called_ns=called,locked_ns=locked,released_ns=released,events=len(snapshot['events']))
                 self.reply(snapshot);return
             if self.path=='/cancel':
                 invoice=body['invoice']
@@ -115,6 +175,14 @@ def main():
                 self.reply(state['settlements']);return
             operation=body.get('operation')
             identity=dict(command=operation,account=body.get('account'),correlator=body.get('correlator'),path=self.path,resolution=body.get('resolution',False))
+            with late_lock:
+                armed=state.get('late_read')
+                if armed and armed['path']==self.path and armed.get('operation',operation)==operation:state['late_read']=None
+                else:armed=None
+            if timing is not None:
+                timing.update(command=operation,account=body.get('account'),channel=body.get('channel'),resolution=body.get('resolution',False))
+                if armed:timing['late']=dict(point=armed['point'],seconds=armed['seconds'])
+            late('receive')
             record('request_received',**identity)
             # PRV-13b/OVR-19 test tooling only: one attributed request, after
             # readiness. Observe peer EOF while withholding the response, so the
@@ -300,7 +368,17 @@ def main():
                 if self.reply(reply):record('delete_response_returned',gone=reply.get('gone',False),**identity)
                 return
             self.reply({'error':{'kind':'unsupported','message':'test route unsupported','retryable':False,'details':{'accepted':False}}})
-    server=ThreadingHTTPServer(('127.0.0.1',args.port),Handler)
+    class Server(ThreadingHTTPServer):
+        def process_request(self,request,client_address):
+            timings[request]=dict(accepted_ns=time.monotonic_ns(),accepted_unix_ns=time.time_ns(),journal=[],reply=[])
+            super().process_request(request,client_address)
+        def shutdown_request(self,request):
+            super().shutdown_request(request)
+            timing=timings.pop(request,None)
+            if timing is not None and 'path' in timing:
+                timing['closed_ns']=time.monotonic_ns()
+                with timing_lock,(args.root/'timing.jsonl').open('a') as f:f.write(json.dumps(timing,sort_keys=True)+'\n')
+    server=Server(('127.0.0.1',args.port),Handler)
     print(json.dumps({'event':'simulator_listening','port':args.port,'kind':args.kind}),flush=True)
     server.serve_forever()
 
