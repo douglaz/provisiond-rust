@@ -2209,6 +2209,40 @@ address out of the environment file. Each shipped unit now loads
   environment, named — not valued — by the configuration", and the units cannot name a credential
   for an operator-chosen `token_env`.
 
+### D-74. Provider reads that miss their bound are traced; simulator reads skip the journal fsync
+
+**Measured 2026-11-29 (pvr-rjtp, pvr-apuu).** Three W6 stops had a simulator read refused at the
+engine's 1 s read bound although the simulator journalled its answer within milliseconds, and the
+records could not say where the second went. No pinned clause governs trace fields; OVR-19 owns the
+deadline and is unchanged, as are the bound, the refusal and every retry and resolution rule.
+
+- `Client::call` (`src/provider.rs`) adds one trace event, `provider_read_failed`, when a GET read's
+  transport fails or misses its bound: path, operation, account, channel, resolution flag, the wire
+  kind, the client's own error (`timeout`, `connect_refused`, `reset`, `eof`, `io`,
+  `invalid_reply`), the bound, the send and give-up times (wall-clock microseconds) and the elapsed
+  time. Identifiers only; never a request body or credential. No existing trace line changes.
+- The provider simulator writes `timing.jsonl` beside `effects.jsonl`: per request, its accept,
+  handler start, each journal write (lock asked, held, written, synced), each reply write and its
+  close, so one read's stamps lie end to end with the engine's. `effects.jsonl` keeps its stages,
+  order and fields. A `/control` `late_read` delays one named read at `receive`, `journal` or
+  `reply`; it is off unless a test arms it, and the product binaries have no such path.
+- Under disk load in the run's own unit (CPU spinners, small fsync writers and large unsynced
+  writers), a W6 `/constraints` read was refused at 1.005 s: the simulator accepted it 0.2 ms after
+  the engine sent it, then spent 294 ms and 2,856 ms writing its `request_received` and
+  `read_only` lines (open, write, flush and fsync, one interval each), with no lock wait. Under a
+  lighter mix (load average 34-51 on 32 cores) every read over 100 ms, worst 416 ms, was likewise
+  its own journal writes. So a GET's journal lines, which no startup replays, are now flushed but
+  not fsynced; other lines are fsynced when the lock's outermost hold ends (an order's
+  `resource_created` and `/control` lines are written inside a wider hold), still written in
+  sequence order under it; and `/inspect` parses the log after releasing the lock instead of under
+  it. Under the lighter mix the slowest read then took 9 ms. That comparison, with the fsync the
+  only cost removed from a GET's journal write, is the evidence that the fsync took the time. A
+  fsynced line's timing entry now also stamps the fsync call's start (`fsync_started_ns`), so from
+  then to `synced_ns` is the fsync alone.
+- `w6_read_stamps` is the regression case: one withheld and three delayed `/offers` reads are
+  refused at the bound, and the stamps name the segment that took the time. On master with only the
+  case added it fails at the engine-record assertion.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)

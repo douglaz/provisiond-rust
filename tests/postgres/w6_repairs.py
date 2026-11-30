@@ -206,10 +206,28 @@ def auth_stop(w):
         before=len(w.external()['events']);w.provider_control(authentication_fault=fault)
         p=w.start_engine()
         eventually(lambda:any(e['stage']=='authentication_rejected' and e['account']==account and e['path']==endpoint for e in w.external()['events'][before:]))
+        def lost_rejection(message):
+            """pvr-apuu: when the engine traced fewer rejections for the credential than the simulator
+            journalled (credential_result traces each one it receives), name that condition, with the
+            engine's failed reads of the site (provider_read_failed, src/provider.rs) as evidence."""
+            trace=events(p)
+            got=sum(e.get('event')=='provider_credentials_rejected' and e.get('provider_account')==account for e in trace)
+            journalled=sum(e['stage']=='authentication_rejected' and e['account']==account for e in w.external()['events'][before:])
+            if got>=journalled:return None
+            reads=[e for e in trace if e.get('event')=='provider_read_failed' and e.get('provider_account')==account
+                   and e.get('path')==endpoint and ('operation' not in fault or e.get('operation')==fault['operation'])]
+            return (f'{message}; the engine never received {journalled-got} of the {journalled} credential rejections'
+                    f' the simulator journalled for {endpoint} of {account}; its failed reads of that site: {reads}')
+        def waited(check,seconds):
+            try:return eventually(check,seconds=seconds)
+            except AssertionError as error:
+                named=lost_rejection(str(error))
+                if named:raise AssertionError(named) from error
+                raise
         if site=='/search':
             original=snapshot(w,op);assert original['commitment']['reserved_sats']==43
             w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
-            eventually(lambda:snapshot(w,op)['commitment']['state']=='closed')
+            waited(lambda:snapshot(w,op)['commitment']['state']=='closed',20)
             assert snapshot(w,op)['operation']['status']=='needs_reconciliation'
         # PRV-41/OPS-32: one engine pass reads pending operations, then each healthy
         # account in catalog order, so the healthy account's pass is due later in the
@@ -227,11 +245,12 @@ def auth_stop(w):
                 passes[e.get('provider_account')]=passes.get(e.get('provider_account'),0)+1
                 if passes[e.get('provider_account')]==3:return 'pass ended'
             if p.poll() is not None:return 'engine exited'
-        time.sleep(2.4);healthy=eventually(healthy_pass,seconds=120);w.stop_engine();observed=w.external()['events'][before:]
+        time.sleep(2.4);healthy=waited(healthy_pass,120);w.stop_engine();observed=w.external()['events'][before:]
         failed=[e for e in observed if e['stage']=='authentication_rejected' and e['account']==account]
         state=w.h.sql(f"SELECT status FROM provisiond.provider_account_status WHERE provider_account='{account}'")
         w.h.event('w6_authentication_stop_activated',site=site,fault=fault,credential_status=state,provider=observed,trace=events(p))
-        assert len(failed)==1 and state=='credentials_rejected','R5 PRV-41 one terminal authentication failure per credential'
+        assert len(failed)==1 and state=='credentials_rejected',(lost_rejection('R5 PRV-41 one terminal authentication failure per credential')
+            or 'R5 PRV-41 one terminal authentication failure per credential')
         assert any(e.get('event')=='provider_credentials_rejected' and e.get('provider_account')==account and e.get('path')==endpoint
                    or e.get('event')=='resolution_read_refused' and e.get('kind')=='authentication' for e in events(p))
         if 'operation' in fault:assert failed[0]['command']==fault['operation'],'authentication fault must hit the selected read site'

@@ -603,6 +603,9 @@ SCENARIOS.update(FINAL_REPAIRS)
 from w6_retired_targets import RETAINED_TARGETS
 CASES[CASES.index(next(iter(BLOCKING))):CASES.index(next(iter(BLOCKING)))]=list(RETAINED_TARGETS)
 SCENARIOS.update(RETAINED_TARGETS)
+from w6_read_stamps import READ_STAMPS
+CASES[CASES.index('w6_channels')+1:CASES.index('w6_channels')+1]=list(READ_STAMPS)
+SCENARIOS.update(READ_STAMPS)
 
 def w6(h,case=None,defect=None):
     global eventually,http

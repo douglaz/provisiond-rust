@@ -31,13 +31,22 @@ impl Client {
                 json!({"accepted":null}),
             )
         })?;
-        self.call_entered(d, path, v).await
+        self.bounded(d, path, v, Some(component)).await
     }
     pub(crate) async fn call_entered(
         &self,
         d: &Value,
         path: &str,
         v: &Value,
+    ) -> Result<Value, Error> {
+        self.bounded(d, path, v, None).await
+    }
+    async fn bounded(
+        &self,
+        d: &Value,
+        path: &str,
+        v: &Value,
+        component: Option<&Component>,
     ) -> Result<Value, Error> {
         // PRV-13b/OVR-19: the mutation and its confirming read are separate
         // sequential waits, each bounded by its own priced descriptor term.
@@ -57,6 +66,9 @@ impl Client {
             Duration::from_secs(d["call_seconds"].as_u64().unwrap_or(1))
         };
 
+        let sent = std::time::SystemTime::now();
+        let started = std::time::Instant::now();
+        let request = v;
         let v = http::call(
             self.address,
             if read { "GET" } else { "POST" },
@@ -66,12 +78,26 @@ impl Client {
         )
         .await
         .map_err(|e| {
+            let kind = if format!("{e:#}").contains("deadline") {
+                "timeout"
+            } else {
+                "network"
+            };
+            // OVR-19 diagnostics only: when a read misses its bound or its transport
+            // fails, record when it was sent, when the engine gave up and the client's
+            // own error kind. Identifiers only; never a request body or credential.
+            if let Some(component) = component.filter(|_| read) {
+                let gave_up = std::time::SystemTime::now();
+                component.trace(json!({"event":"provider_read_failed","path":path,
+                    "operation":request["operation"],"provider_account":request["account"],
+                    "channel":request["channel"],"resolution":request["resolution"] == true,
+                    "kind":kind,"client_error":client_error(&e),
+                    "bound_ms":bound.as_millis() as u64,"sent_unix_us":unix_us(sent),
+                    "gave_up_unix_us":unix_us(gave_up),
+                    "elapsed_us":started.elapsed().as_micros() as u64}));
+            }
             Error::new(
-                if format!("{e:#}").contains("deadline") {
-                    "timeout"
-                } else {
-                    "network"
-                },
+                kind,
                 "simulator response unavailable",
                 true,
                 json!({"accepted":null}),
@@ -245,5 +271,28 @@ impl Client {
             "conflict", "native price moved", true,
             json!({"reason":"price_moved","shortfall_native":shortfall,"currency":current["currency"]}),
         )))
+    }
+}
+fn unix_us(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
+}
+/// The transport's own failure, for the read-failure trace: the deadline, a refused
+/// connection, a reset or early end of the stream, other I/O, or an unusable reply.
+fn client_error(e: &anyhow::Error) -> &'static str {
+    use std::io::ErrorKind::*;
+    if e.chain().any(|c| c.is::<tokio::time::error::Elapsed>()) {
+        return "timeout";
+    }
+    match e
+        .chain()
+        .find_map(|c| c.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind)
+    {
+        Some(ConnectionRefused) => "connect_refused",
+        Some(ConnectionReset | ConnectionAborted | BrokenPipe) => "reset",
+        Some(UnexpectedEof) => "eof",
+        Some(_) => "io",
+        None => "invalid_reply",
     }
 }

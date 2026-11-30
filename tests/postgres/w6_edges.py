@@ -6,12 +6,27 @@ import time
 from datetime import datetime,timezone,timedelta
 
 
+def created(w,suffix):
+    """w6.create, keeping a create that never reaches succeeded in the failure record (pvr-rjtp):
+    its final status and error, and any provider read the engine traced as failed for it."""
+    from w5 import admit
+    w.stop_engine();_,_,op=admit(w,suffix)
+    w.provider_control(mode='normal');w.start_engine()
+    try:w.wait_status(op,'succeeded')
+    except AssertionError as error:
+        final=json.loads(w.h.sql(f"SELECT jsonb_build_object('status',status,'error',error) FROM provisiond.operations WHERE id='{op}'"))
+        reads=[e for e in w.events('engine','provider_read_failed') if e.get('operation')==op]
+        w.h.event('w6_create_not_succeeded',operation=op,status=final['status'],error=final['error'],read_failures=reads)
+        raise AssertionError(f"create {op} did not reach succeeded: status={final['status']} error={final['error']} failed reads={reads}") from error
+    w.stop_engine()
+    return op
+
+
 def measurement(w):
-    from w6 import create
     from w5 import external
     samples=[]
     for i in range(20):
-        _,op,_=create(w,'allocation-sample-'+str(i))
+        op=created(w,'allocation-sample-'+str(i))
         facts=external(w,op)
         accepted=next(e for e in facts if e['stage']=='accepted')
         allocated=next(e for e in facts if e['stage']=='resource_created')
