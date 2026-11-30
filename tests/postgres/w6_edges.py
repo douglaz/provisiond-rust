@@ -42,7 +42,50 @@ def measurement(w):
         boundary='durably recorded independent acceptance to resource creation; request-to-observation retained separately')
 
 
-def episode_order(w):
+def window_wait(w,op,status,allowance=20,cap=180):
+    """pvr-8y4k, PRV-36/STO-53: wait for a status that only op's resolution read can set. The engine
+    takes that read once the account's effective visibility window, max(declared, longest recorded
+    dispatch-to-observation), has passed since op's wait end (reconcile_delete, reconciliation.rs),
+    and a recorded sample can widen the window at any time. Each poll re-reads the window; the wait
+    allows `allowance` seconds after the later of its own start and the current eligible instant,
+    never less than the earlier fixed wait of `allowance` seconds. `cap` seconds from the start is
+    the one absolute limit, however far the window widens."""
+    import subprocess
+    started=time.monotonic();since='clock_timestamp()';state=None
+    while True:
+        # The one absolute limit: no poll starts after it (one begun inside it may still succeed,
+        # as in harness.eventually).
+        assert time.monotonic()-started<cap,(f"{op} not {status} within the {cap} s limit",state)
+        try:state=json.loads(w.h.sql(f"""SELECT jsonb_build_object('status',o.status,'now',clock_timestamp(),'since',{since},
+            'wait_end',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_seconds',v.seconds,
+            'eligible_at',COALESCE(o.mutation_wait_ended_at,o.updated_at)+v.seconds*interval '1 second',
+            'over',clock_timestamp()>=greatest({since},COALESCE(o.mutation_wait_ended_at,o.updated_at)+v.seconds*interval '1 second')+{allowance}*interval '1 second')
+            FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account
+            CROSS JOIN LATERAL (SELECT greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),
+              COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p
+                WHERE p.provider_account=o.provider_account),0)) AS seconds) v WHERE o.id='{op}'"""))
+        except (subprocess.SubprocessError,OSError):
+            # As harness.eventually does, a failed poll is retried, within the absolute limit.
+            time.sleep(.05);continue
+        since=f"'{state['since']}'::timestamptz"
+        if state['status']==status:
+            w.h.event('w6_window_wait',operation=op,status=status,allowance_seconds=allowance,cap_seconds=cap,
+                elapsed_seconds=time.monotonic()-started,**{k:state[k] for k in ('since','now','wait_end','effective_seconds','eligible_at')})
+            return state
+        assert not state['over'],(f"{op} not {status} within {allowance} s of its current eligible instant",state)
+        time.sleep(.05)
+
+
+def wide_window(w,op,seconds=30):
+    """pvr-8y4k forcing, test setup only: record one dispatch-to-observation sample of `seconds` on
+    op's account, as a slow create would, so its effective window exceeds the earlier fixed 20 s
+    wait. Samples are append-only (STO-53), so the case runs on its own account."""
+    import uuid
+    w.h.sql(f"INSERT INTO provisiond.provider_observations SELECT provider_account,'{uuid.uuid4()}',clock_timestamp()-{seconds}*interval '1 second',clock_timestamp() FROM provisiond.operations WHERE id='{op}'")
+    w.h.event('w6_forced_window',operation=op,sample_seconds=seconds,basis='one recorded sample widens the account window; declaration and ordinary bounds unchanged')
+
+
+def episode_order(w,widen=False,suffix=''):
     from w6 import create,operator,operation_state,proof
     from core import core_probe
     from harness import eventually
@@ -69,7 +112,7 @@ def episode_order(w):
     op=w.h.sql(f"SELECT current_operation_id FROM provisiond.episodes WHERE id='{episode}'")
     fail=w.control/'fail-step-101';fail.touch();w.start_engine();w.wait_status(op,'failed');w.stop_engine();fail.unlink()
     assert operation_state(w,op)['machine']['destroy_committed'] is None
-    retried=operator(w,f'/v1/episodes/{episode}/actions/retry',{'reason':'never-fenced test'},'never-fenced-retry')
+    retried=operator(w,f'/v1/episodes/{episode}/actions/retry',{'reason':'never-fenced test'},'never-fenced-retry'+suffix)
     fresh=retried['current_operation_id'];w.start_engine();w.wait_status(fresh,'succeeded');w.stop_engine()
     assert operation_state(w,fresh)['episodes'][-1]['state']=='closed'
     assert not external(w,fresh),'never-fenced operator origin alone must not force destruction'
@@ -81,7 +124,8 @@ def episode_order(w):
     barrier=w.h.root/'provider/hold-reconciliation';barrier.touch()
     proof(w,op,delete='acceptance_not_applied');w.start_engine();w.wait_status(op,'needs_reconciliation')
     assert next(e for e in operation_state(w,op)['episodes'] if e['id']==episode)['state']=='uncertain'
-    w.stop_engine();w.start_engine();barrier.unlink();w.wait_status(op,'failed');w.stop_engine()
+    if widen:wide_window(w,op)
+    w.stop_engine();w.start_engine();barrier.unlink();window_wait(w,op,'failed');w.stop_engine()
     stalled=operation_state(w,op)
     assert next(e for e in stalled['episodes'] if e['id']==episode)['state']=='stalled'
     # No timer retry may issue another deletion while stalled.
@@ -91,7 +135,7 @@ def episode_order(w):
     from workflow import http
     def action(verb):
         body={'operator_ref':'race-keep'} if verb=='keep' else {'reason':'race retry'}
-        return http(w.h.ports[7],'POST',f'/v1/episodes/{episode}/actions/{verb}',body,w.operator_tokens[0],'race-'+verb)
+        return http(w.h.ports[7],'POST',f'/v1/episodes/{episode}/actions/{verb}',body,w.operator_tokens[0],'race-'+verb+suffix)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         results=list(pool.map(action,['keep','retry']))
     assert sorted(r[0] for r in results)==[200,409]
@@ -100,20 +144,20 @@ def episode_order(w):
     if current['state']!='closed':
         fresh=current['current_operation_id'];proof(w,fresh,delete='reject')
         w.start_engine();w.wait_status(fresh,'failed');w.stop_engine()
-        operator(w,f'/v1/episodes/{episode}/actions/keep',{'operator_ref':'race-finish'},'race-finish-key')
+        operator(w,f'/v1/episodes/{episode}/actions/keep',{'operator_ref':'race-finish'},'race-finish-key'+suffix)
     w.h.event('w6_causal_trace',scenario=w.case,operation=op,boundary='concurrent reason join; ordered funded abort; never-fenced retry; uncertain-not_applied-stalled; no timer retry; keep/retry race',snapshot=operation_state(w,op),race_statuses=[r[0] for r in results],provider=external(w,op))
     for verb in ('abandoned','applied'):
         p=core_probe(w.h);p.command('engine_start');episode=p.command('join_cleanup '+machine)['value']['episodes'][0];p.finish()
         op=w.h.sql(f"SELECT current_operation_id FROM provisiond.episodes WHERE id='{episode}'")
         barrier.touch();proof(w,op,delete='acceptance_applied' if verb=='applied' else 'unknown')
         w.start_engine();w.wait_status(op,'needs_reconciliation');w.stop_engine()
-        operator(w,f'/v1/operations/{op}/actions/resolve',{'resolution':verb,'operator_ref':'episode-'+verb},'episode-resolve-'+verb)
+        operator(w,f'/v1/operations/{op}/actions/resolve',{'resolution':verb,'operator_ref':'episode-'+verb},'episode-resolve-'+verb+suffix)
         final=operation_state(w,op)
         closed=next(e for e in final['episodes'] if e['id']==episode)
         assert closed['state']=='closed' and closed['close_reason']==('resource_gone' if verb=='applied' else 'abandoned')
         assert final['machine']['destroy_committed'] is None
         for action,body in [('retry',{'reason':'late retry'}),('keep',{'operator_ref':'late-keep'})]:
-            operator(w,f'/v1/episodes/{episode}/actions/{action}',body,'closed-'+verb+'-'+action,status=409)
+            operator(w,f'/v1/episodes/{episode}/actions/{action}',body,'closed-'+verb+'-'+action+suffix,status=409)
         w.start_engine();barrier.unlink();time.sleep(1.2);w.stop_engine()
         assert next(e for e in operation_state(w,op)['episodes'] if e['id']==episode)==closed,'a permanent episode close must survive later attempts and account observations'
         w.h.event('w6_causal_trace',scenario=w.case,operation=op,boundary='uncertain episode '+verb+' closes permanently; late keep/retry refused',snapshot=operation_state(w,op),provider=external(w,op))

@@ -2243,6 +2243,40 @@ deadline and is unchanged, as are the bound, the refusal and every retry and res
   refused at the bound, and the stamps name the segment that took the time. On master with only the
   case added it fails at the engine-record assertion.
 
+### D-75. Test waits that depend on the engine's own delay follow it, under one absolute limit
+
+**Measured 2026-11-30 (pvr-8y4k, pvr-lr4r, pvr-jp4o, pvr-5rl).** Four test waits could fail a correct
+run: a fixed wait or pass count fell short when the engine's own delay had legitimately grown or a pass
+had legitimately skipped the operation. PRV-36 (the effective window is `max(declared, max(observed))`
+and no resolution read precedes it), STO-53 (samples are append-only, so a window only widens),
+OPS-33 and STO-54 own those delays and are unchanged, as is everything under `src/`.
+
+- `w6_episode_order`: the wait for the suspended tenant's delete to become failed re-reads the
+  account's current effective window on every poll and allows 20 s after the later of its start and
+  the current eligible instant (never less than the earlier 20 s), with 180 s as its one limit.
+- `w6_channels`: the pass cutoff counts an account pass only when that pass traced a search of the
+  operation; the 120 s liveness guard and engine-exit stop are kept. The scenario sets the
+  operation's wait end just before the two-channel engine start, so setup time no longer counts
+  against OPS-33's 60 s; after eligibility the margin is still 60 s minus the effective window.
+- `w7_lossy`: the second-pass wait ends 20 s after the later of the first read and each read's current
+  `absence_not_before`, with the 180 s limit from the first read kept.
+- One forced case per site, by test setup alone: `w6_episode_order_wide_window` (a 30 s sample before
+  the step), `w6_channels_skipped_passes` (an incomplete first search, then a sample that makes the
+  next passes skip it), `w6_channels_aged_wait_end` (wait end aged 61 s after `lost()`) and
+  `w7_lossy_widened` (a sample 30 s past the window after the first pass). The three forced W6 cases run
+  on their own provider account, since a sample, theirs or one their operations record, stays for the
+  rest of the phase. Each case then removes its account's status row: assignment, pending reads,
+  OPS-33 and account passes all require that row and only the account's insert trigger creates it, so
+  a later case that resets every account's flags (as `w6_r5` does) cannot reach it. The whole W6 phase
+  (`--jobs 1 --seed 20261124`) then exited 0 in 645 s.
+- Focused runs, `python3 tests/postgres/harness.py --phase w6|w7 --case CASE` in a capped unit at port
+  base 25500, 2026-11-30: on master `e9fb168` with only the forced cases and their setup added, each
+  forced case exited 1 at its site (the 20 s `wait_status`, "two later passes searched it again" after
+  one search, `commitment=closed`, the lossy fixture's `eventually`); with the change, the four forced
+  cases and the plain `w6_episode_order`, `w6_channels` and `w7_lossy` each exited 0. The forced cases
+  took 51 to 119 s each as focused runs, harness setup included. Raw records stay outside the
+  repository.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)

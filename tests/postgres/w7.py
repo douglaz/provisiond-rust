@@ -20,6 +20,8 @@ CASES.append('w7_legacy_upgrade')
 CASES.extend(['w7_parent_retirement','w7_caller_grace','w7_coherent_rates'])
 CASES.append('w7_attachment_order')
 CASES.extend(['w7_expired_replay','w7_reporting_progress'])
+# pvr-5rl: w7_lossy again, with a sample recorded after its first complete pass.
+CASES.append('w7_lossy_widened')
 
 def record(w):
     return json.loads(w.h.sql("SELECT COALESCE((SELECT to_jsonb(r) FROM provisiond.recovery_incidents r WHERE closed_at IS NULL),'null'::jsonb)::text"))
@@ -318,7 +320,7 @@ def supersession(w):
     assert all(current_generations[k]==v+1 for k,v in json.loads(generations).items())
     h.event('w7_causal_trace',scenario=w.case,incident=id,predecessor=before,after=record(w),credential_bump_repeated_for_new_event=True)
 
-def lossy(w):
+def lossy(w,widen=False):
     h=w.h
     # The backup deliberately inherits a completed but still-open predecessor.
     # History replacement must supersede it, just as a second promotion does.
@@ -421,9 +423,11 @@ def lossy(w):
     barrier.unlink();w.start_engine()
     account=residual_before['provider_account']
     eventually(lambda:h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{id}' AND provider_account='{account}'")=='1')
-    def account_observation():
+    def account_observation(since='transaction_timestamp()'):
         # STO-53/54, PRV-36: read the persisted max, including the real
         # restored correlator's dispatch-to-observation latency. Never age it.
+        # pvr-5rl: wait_over says whether 20 s have passed since the later of
+        # `since` and this read's absence_not_before, under its current window.
         return json.loads(h.sql(f"""
             SELECT jsonb_build_object('incident',p.incident_id,'account',p.provider_account,
                 'machine_id',m.id,'external_id',m.external_id,
@@ -436,7 +440,9 @@ def lossy(w):
                 'remaining_seconds',greatest(0,extract(epoch FROM
                     p.first_completed_at+v.seconds*interval '1 second'-transaction_timestamp())),
                 'absence_after_window',m.state_observed_at>=p.first_completed_at+v.seconds*interval '1 second',
-                'second_pass_after_window',p.second_completed_at>=p.first_completed_at+v.seconds*interval '1 second')
+                'second_pass_after_window',p.second_completed_at>=p.first_completed_at+v.seconds*interval '1 second',
+                'since',{since},'wait_over',transaction_timestamp()>=greatest({since},
+                    p.first_completed_at+v.seconds*interval '1 second')+interval '20 seconds')
             FROM provisiond.recovery_account_passes p
             JOIN provisiond.provider_accounts a ON a.account=p.provider_account
             JOIN provisiond.machines m ON m.id='{residual_machine}' AND m.provider_account=p.provider_account
@@ -448,24 +454,44 @@ def lossy(w):
                 COALESCE(sample.seconds,0)) AS seconds) v
             WHERE p.incident_id='{id}' AND p.provider_account='{account}'
         """))
-    first=account_observation()
+    first=account_observation();started=time.monotonic()
     h.event('w7_lossy_account_window',phase='first_complete_pass',**first)
     assert first['machine']==before_absence and first['machine']['state']!='deleted','STO-54 first complete account pass must record no absence'
     assert first['second_completed_at'] is None,'STO-54 first complete pass must precede an eligible second pass'
-    # Wait from this incident/account's first completed pass plus its actual
-    # effective window, with 20 seconds for scheduling/completion. The absolute
-    # 180-second fixture cap prevents a widening window or a stalled sweep from
-    # making the scenario unbounded. Polling performs reads only.
-    wait_seconds=min(180,float(first['remaining_seconds'])+20)
+    if widen:
+        # pvr-5rl forcing, test setup only: a create's observation recorded after the first
+        # snapshot, 30 s longer than its window, as a slow create would leave (STO-53).
+        h.sql(f"INSERT INTO provisiond.provider_observations VALUES('{account}','{uuid.uuid4()}',clock_timestamp()-{float(first['effective_seconds'])+30}*interval '1 second',clock_timestamp())")
+        h.event('w7_lossy_forced_window',account=account,sample_seconds=float(first['effective_seconds'])+30,
+            basis='one sample recorded after the first complete pass widens the account window; declaration and ordinary bounds unchanged')
+    # Wait from this incident/account's first completed pass plus its effective
+    # window, with 20 seconds for scheduling/completion. pvr-5rl: a later recorded
+    # sample can widen that window, so every read re-derives it: the wait ends 20 s
+    # after the later of the first read and the read's current absence_not_before. The
+    # absolute 180-second fixture cap from the first read prevents a widening window
+    # or a stalled sweep from making the scenario unbounded. Polling performs reads only.
+    since=f"'{first['now']}'::timestamptz"
     def later_absence():
-        observed=account_observation()
-        if observed['machine']['state']!='deleted':return False
-        assert observed['absence_after_window'],'STO-54 absence must be observed after the effective window'
-        if observed['second_completed_at'] is None:return False
-        assert observed['second_pass_after_window'],'STO-54 only a later eligible complete pass may record absence'
-        return observed
-    second=eventually(later_absence,seconds=wait_seconds)
-    h.event('w7_lossy_account_window',phase='later_complete_pass',wait_seconds=wait_seconds,**second)
+        observed=account_observation(since)
+        if observed['machine']['state']=='deleted':
+            assert observed['absence_after_window'],'STO-54 absence must be observed after the effective window'
+            if observed['second_completed_at'] is not None:
+                assert observed['second_pass_after_window'],'STO-54 only a later eligible complete pass may record absence'
+                return observed
+        assert not observed['wait_over'],('STO-54 later complete pass not observed within 20 s of its current window',observed)
+        return False
+    while True:
+        # The one absolute limit, 180 s from the first read: no poll starts after it (one begun
+        # inside it may still succeed, as in harness.eventually).
+        assert time.monotonic()-started<180,'STO-54 later complete pass not observed within the 180 s limit'
+        try:second=later_absence()
+        except (subprocess.SubprocessError,OSError):
+            # As harness.eventually does, a failed poll is retried, within the absolute limit.
+            second=False
+        if second:break
+        time.sleep(.05)
+    h.event('w7_lossy_account_window',phase='later_complete_pass',allowance_seconds=20,cap_seconds=180,
+        elapsed_seconds=time.monotonic()-started,**second)
     w.wait_status(known_op,'succeeded');w.stop_engine()
     assert w.status(op)=='needs_reconciliation','OPS-27 missing restored correlator must remain operator-owned'
     assert len([e for e in w.external()['events'] if e.get('stage')=='accepted' and e.get('command')==op])==1
@@ -1141,7 +1167,8 @@ def w7(h,case=None,defect=None):
         for name in ([case] if case else CASES):
             w.case=name
             {'w7_ordinary':ordinary,'w7_rebuild':rebuild,'w7_lossless':lossless,'w7_continuation':continuation,'w7_supersession':supersession,'w7_lossy':lossy,
-             'w7_markers':markers,'w7_grace':grace,'w7_paused':paused,'w7_close':close_case,'w7_reporting':reporting,'w7_default_hooks':default_hooks,'w7_interruptions':interruptions,'w7_credentials':credentials,'w7_legacy_upgrade':legacy_upgrade,'w7_parent_retirement':parent_retirement,'w7_caller_grace':caller_grace,'w7_coherent_rates':coherent_rates,'w7_attachment_order':attachment_order,'w7_expired_replay':expired_replay,'w7_reporting_progress':reporting_progress}[name](w)
+             'w7_markers':markers,'w7_grace':grace,'w7_paused':paused,'w7_close':close_case,'w7_reporting':reporting,'w7_default_hooks':default_hooks,'w7_interruptions':interruptions,'w7_credentials':credentials,'w7_legacy_upgrade':legacy_upgrade,'w7_parent_retirement':parent_retirement,'w7_caller_grace':caller_grace,'w7_coherent_rates':coherent_rates,'w7_attachment_order':attachment_order,'w7_expired_replay':expired_replay,'w7_reporting_progress':reporting_progress,
+             'w7_lossy_widened':lambda w:lossy(w,widen=True)}[name](w)
             h.results.append(dict(test=name,result='pass'))
         expected=[case] if case else CASES
         h.event('w7_inventory_complete',required=expected,observed=[r['test'] for r in h.results if r['test'] in CASES])
