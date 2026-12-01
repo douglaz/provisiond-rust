@@ -2354,9 +2354,9 @@ limit could pass. This is test code only; no pinned clause changes and nothing u
     held poll, and at 6.00 s when the late poll returned. `w6_episode_order`,
     `w6_episode_order_wide_window`, `w7_lossy` and `w7_lossy_widened` exited 0 (16.7 s, 45.1 s,
     34.4 s and 67.3 s), their waits accepting successes seen at 1.1 s, 30.1 s, 10.6 s and 41.9 s.
-  - The tested test files are those of this commit. Raw records, outside the repository:
-    `/var/tmp/provisiond-manager/packet-ytnq/dev/10-hook-failing`, `dev/5-no-recheck`,
-    `dev/6-no-timeout`, `dev/9-plus-one` and `dev/11-candidate-passing` under that folder.
+  - The tested test files are those of this commit. Raw records are kept outside the repository,
+    in the packet's development-run folders `dev/10-hook-failing`, `dev/5-no-recheck`,
+    `dev/6-no-timeout`, `dev/9-plus-one` and `dev/11-candidate-passing`.
 - Added suite time: about 18 s in the W6 phase and one exclusive W7 child of about 47 s (it runs
   alone, like `w7_lossy`), measured as focused runs with harness setup.
 
