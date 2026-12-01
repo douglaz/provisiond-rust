@@ -198,10 +198,14 @@ class Harness:
             assert r.returncode == 0, f'{cmd[0]} exited {r.returncode}: {r.stderr}'
         return r
 
-    def sql(self, sql, node='primary', role='administrator', ok=True):
-        port = self.nodes[node]['port']
+    def sql(self, sql, node='primary', role='administrator', ok=True, timeout=12, port=None):
+        # pvr-ytnq: a wait under an absolute limit passes the time left to it as `timeout`.
+        # `port` is test setup only: it sends the statement through the harness proxy instead,
+        # in plaintext as the proxy requires (the components connect with sslmode=disable too).
+        database = 'postgres' if port is None else 'dbname=postgres sslmode=disable gssencmode=disable'
+        port = self.nodes[node]['port'] if port is None else port
         return self.run(['psql','-XAt','-v','ON_ERROR_STOP=1','-h','127.0.0.1',
-                         '-p',str(port),'-U',role,'-d','postgres'], sql=sql, ok=ok, timeout=12).stdout.strip()
+                         '-p',str(port),'-U',role,'-d',database], sql=sql, ok=ok, timeout=timeout).stdout.strip()
 
     def init(self):
         data = self.root / 'primary'
@@ -631,7 +635,7 @@ def dispatch(args):
     # STO-7/54, PRV-36: isolate recorded fixed-window histories from competing
     # backup I/O. The serial W6 phase upgrades only around default_hooks;
     # focused default_hooks and the non-exact control start with all tokens.
-    exclusive=(args.phase=='w7' and args.case in ('w7_lossy','w7_lossy_widened','w7_reporting')
+    exclusive=(args.phase=='w7' and args.case in ('w7_lossy','w7_lossy_widened','w7_lossy_late_poll','w7_reporting')
         or args.phase=='w6' and args.case=='w6_default_hooks' or args.defect=='w6_non_exact')
     slot=worker_slot(exclusive=exclusive);alone=slot.__enter__()
     try:h=Harness(args.phase,args.seed)
