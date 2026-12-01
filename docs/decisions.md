@@ -2312,6 +2312,54 @@ pinned clause governs it, and the DB-05 refusal, its "got 2" assertion and the p
   race itself, which needs fsync fault injection. The full suite's checks phase does not run it.
   On master with only the hold and the case added it fails at the 5 s wait with `TimeoutExpired`.
 
+### D-77. The two D-75 window waits accept no success from a poll that ended after their limit
+
+**Measured 2026-12-01 (pvr-ytnq).** `window_wait` (`tests/postgres/w6_edges.py`) and the W7 lossy
+second-pass wait (`later_pass` in `tests/postgres/w7.py`) checked their absolute limit only before a
+poll started. A poll begun just inside it ran under the harness's fixed 12 s psql timeout, and a
+success it returned was accepted even when it ended after the limit, so a run too slow for the
+limit could pass. This is test code only; no pinned clause changes and nothing under `src/` does.
+
+- Each poll now gets the time left to the limit as its psql timeout (`Harness.sql` takes an
+  optional `timeout`, default 12 s, so every other caller is unchanged), and the limit is checked
+  again after each poll, before its result is judged. A wait past its limit fails with its
+  existing message and records the limit applied and when its last poll began and ended
+  (`w6_window_wait_limit`, `w7_lossy_wait_limit`). The 180 s limits, the 20 s allowance and every
+  W6 and STO-54 assertion and message are kept; `harness.eventually` is unchanged.
+- Forcing, test setup only (`late_poll`, `tests/postgres/w6_forced_waits.py`): each wait runs
+  with a 5 s limit passed through its own `cap` (the ordinary cases keep 180 s), and its first
+  poll begins inside that limit and reads the awaited success, already recorded, twice. First,
+  through the harness proxy (`Harness.sql` takes an optional `port`; the statement then connects
+  in plaintext, as the components do through the proxy), whose reply is held until 8 s: the wait
+  must fail with its limit message well before 8 s, which only the remaining-time timeout does.
+  Then the reply comes at once but the poll returns at 6 s (the wait's statements only): the wait
+  must refuse it, which only the re-check does, and must have given that poll no more than the time
+  left as its psql timeout. The gate, the held connection and its server
+  session are gone before the case goes on. `w6_window_wait_late_poll` awaits a delete's success
+  on its own provider account, retired afterwards as in D-75; `w7_lossy_late_poll` runs
+  `w7_lossy` and then the same second-pass wait again. A wait that returns fails the case with
+  "the wait accepted a success its poll returned after the 5 s limit".
+- Runs, 2026-12-01, each the packet driver in its own capped unit at port base 25500 running
+  `python3 tests/postgres/harness.py --phase w6|w7 --case CASE --seed 20261124` one case at a time:
+  - Base `52f5a26` plus only the forcing hook and the two cases (`--expect failing`): driver exit
+    0 in 95.3 s; both forced cases exited 1 with that message, the held poll returning the success
+    at 8.0 s (15.7 s and 42.0 s per case, harness setup included).
+  - This change with the re-check removed: both forced cases exited 1 with that message at the
+    second forcing (the poll returned at 6.0 s and was accepted). With the remaining-time timeout
+    replaced by the old fixed 12 s: both exited 1 with "the limit did not end the held poll" (the
+    wait took 8.0 s). With each poll given one second more than the time left: both exited 1 with
+    "a poll was given more than the time left to the limit".
+  - This change (passing mode): driver exit 0 in 276.6 s. The forced cases exited 0 (18.2 s and
+    46.5 s): each wait failed with its limit message at 5.06 s and 5.00 s when the timeout ended the
+    held poll, and at 6.00 s when the late poll returned. `w6_episode_order`,
+    `w6_episode_order_wide_window`, `w7_lossy` and `w7_lossy_widened` exited 0 (16.7 s, 45.1 s,
+    34.4 s and 67.3 s), their waits accepting successes seen at 1.1 s, 30.1 s, 10.6 s and 41.9 s.
+  - The tested test files are those of this commit. Raw records, outside the repository:
+    `/var/tmp/provisiond-manager/packet-ytnq/dev/10-hook-failing`, `dev/5-no-recheck`,
+    `dev/6-no-timeout`, `dev/9-plus-one` and `dev/11-candidate-passing` under that folder.
+- Added suite time: about 18 s in the W6 phase and one exclusive W7 child of about 47 s (it runs
+  alone, like `w7_lossy`), measured as focused runs with harness setup.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)

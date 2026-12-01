@@ -42,20 +42,27 @@ def measurement(w):
         boundary='durably recorded independent acceptance to resource creation; request-to-observation retained separately')
 
 
-def window_wait(w,op,status,allowance=20,cap=180):
+def window_wait(w,op,status,allowance=20,cap=180,port=None):
     """pvr-8y4k, PRV-36/STO-53: wait for a status that only op's resolution read can set. The engine
     takes that read once the account's effective visibility window, max(declared, longest recorded
     dispatch-to-observation), has passed since op's wait end (reconcile_delete, reconciliation.rs),
     and a recorded sample can widen the window at any time. Each poll re-reads the window; the wait
     allows `allowance` seconds after the later of its own start and the current eligible instant,
     never less than the earlier fixed wait of `allowance` seconds. `cap` seconds from the start is
-    the one absolute limit, however far the window widens."""
+    the one absolute limit, however far the window widens. pvr-ytnq: no poll runs past it (each
+    poll's psql timeout is the time left), and a success counts only from a poll that ended inside
+    it. `port` is test setup only: it sends the polls through the harness proxy."""
     import subprocess
-    started=time.monotonic();since='clock_timestamp()';state=None
+    started=time.monotonic();since='clock_timestamp()';state=None;poll=None
+    def left():
+        # The one absolute limit: the time left to it, or the wait fails with its limit message,
+        # whatever the last poll returned.
+        elapsed=time.monotonic()-started
+        if elapsed<cap:return cap-elapsed
+        w.h.event('w6_window_wait_limit',operation=op,status=status,cap_seconds=cap,elapsed_seconds=elapsed,last_poll=poll)
+        raise AssertionError((f"{op} not {status} within the {cap} s limit",state))
     while True:
-        # The one absolute limit: no poll starts after it (one begun inside it may still succeed,
-        # as in harness.eventually).
-        assert time.monotonic()-started<cap,(f"{op} not {status} within the {cap} s limit",state)
+        timeout=min(12,left());poll=dict(began_seconds=time.monotonic()-started,timeout_seconds=timeout)
         try:state=json.loads(w.h.sql(f"""SELECT jsonb_build_object('status',o.status,'now',clock_timestamp(),'since',{since},
             'wait_end',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_seconds',v.seconds,
             'eligible_at',COALESCE(o.mutation_wait_ended_at,o.updated_at)+v.seconds*interval '1 second',
@@ -63,10 +70,13 @@ def window_wait(w,op,status,allowance=20,cap=180):
             FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account
             CROSS JOIN LATERAL (SELECT greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),
               COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p
-                WHERE p.provider_account=o.provider_account),0)) AS seconds) v WHERE o.id='{op}'"""))
+                WHERE p.provider_account=o.provider_account),0)) AS seconds) v WHERE o.id='{op}'""",timeout=timeout,port=port))
         except (subprocess.SubprocessError,OSError):
             # As harness.eventually does, a failed poll is retried, within the absolute limit.
+            poll.update(ended_seconds=time.monotonic()-started,failed=True)
             time.sleep(.05);continue
+        poll.update(ended_seconds=time.monotonic()-started,status=state['status'])
+        left()
         since=f"'{state['since']}'::timestamptz"
         if state['status']==status:
             w.h.event('w6_window_wait',operation=op,status=status,allowance_seconds=allowance,cap_seconds=cap,
