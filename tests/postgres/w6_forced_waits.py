@@ -37,6 +37,39 @@ def aged_wait_end(w):
     finally:retire(w,'sim-aged-wait-end',saved)
 
 
+def unsearched_close(w):
+    """pvr-4fyf: the account's effective window exceeds the incomplete-channel step's aged wait end,
+    so the step's engine closes the commitment through OPS-33 with no search of the incomplete proof;
+    the step must refuse that run with its message. The forcing ends the scenario after that step.
+    On its own account, retired afterwards, as the forced sample stays. The account gets back its
+    one-channel descriptor; op stays unresolved with its commitment closed, which no later pass reads,
+    as every pending read, OPS-33 step and account pass needs the account's removed status row."""
+    import json
+    from w5 import events,snapshot
+    from w6 import UNSEARCHED,channels
+    account='sim-unsearched-close'
+    saved=dedicated_account(w,account);refused=None
+    try:
+        try:channels(w,force='unsearched')
+        except AssertionError as error:refused=error
+        forced=[e for e in w.h.events if e['event']=='w6_forced_window' and e.get('account')==account]
+        assert forced,('forcing: the step never widened the window',str(refused))
+        op=forced[-1]['operation']
+        # The step's engine is the last one the scenario started: the forcing ends it after the step.
+        p=[c for c in w.children if getattr(c,'name',None)=='engine'][-1]
+        searches=[e['evidence'] for e in events(p,'resolution_search') if e['operation']==op]
+        commitment=snapshot(w,op)['commitment']['state']
+        w.h.event('w6_forced_unsearched_close',operation=op,searches=searches,commitment=commitment,
+            refused=str(refused) if refused else None)
+        assert not searches and commitment=='closed',('forcing: the step\'s engine searched op, or the commitment is open',searches,commitment)
+        assert refused is not None,'the incomplete-channel step passed with no search of the incomplete proof by its engine'
+        assert UNSEARCHED in str(refused),('the step failed, but not with its no-search message',str(refused))
+    finally:
+        w.stop_engine()
+        w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(dict(w.descriptor,account=account)),account))
+        retire(w,account,saved)
+
+
 def wide_window(w):
     """pvr-8y4k: the account's effective window exceeds the earlier fixed 20 s wait for the
     suspended tenant's delete to become failed; on its own account, retired afterwards, as
@@ -131,5 +164,6 @@ def late_window_poll(w):
     finally:retire(w,'sim-late-window-poll',saved)
 
 
-CHANNELS_FORCED={'w6_channels_skipped_passes':skipped_passes,'w6_channels_aged_wait_end':aged_wait_end}
+CHANNELS_FORCED={'w6_channels_skipped_passes':skipped_passes,'w6_channels_aged_wait_end':aged_wait_end,
+                 'w6_channels_unsearched_close':unsearched_close}
 EPISODE_FORCED={'w6_episode_order_wide_window':wide_window,'w6_window_wait_late_poll':late_window_poll}

@@ -2360,6 +2360,70 @@ limit could pass. This is test code only; no pinned clause changes and nothing u
 - Added suite time: about 18 s in the W6 phase and one exclusive W7 child of about 47 s (it runs
   alone, like `w7_lossy`), measured as focused runs with harness setup.
 
+### D-78. The W6 incomplete-channel step requires its engine's search of the incomplete proof
+
+**Measured 2026-12-01 (pvr-4fyf).** In `w6_channels` the step after the two-channel check posts a
+proof whose `alternate` channel is incomplete, ages the operation's wait end by 61 s, starts an
+engine, waits for the commitment to close and asserts the operation is unresolved. OPS-33 closes
+the commitment once 60 s have passed since wait end, with no read
+(`src/engine/reconciliation.rs:284-294`), while PRV-36 skips the read as long as the operation's age
+is inside the account's effective window (`reconciliation.rs:509-512`; the window, line 265, is the
+wider of the declared one and the longest recorded sample, and samples are append-only, STO-53).
+So both assertions could pass with no search of the incomplete proof. This is test code only; no
+pinned clause changes and nothing under `src/` does.
+
+- The step reads the trace of the engine it started, in order, up to that engine's first
+  `account_pass_complete` for the operation's account (the pass that closed the commitment, which
+  traces its account passes only after its OPS-33 step), and requires a `resolution_search` of the
+  operation whose evidence is not authoritative with no matches, with no refused read of its
+  `orders` channel since the engine's previous search of it. Because that evidence names no channel
+  (and a search that read none has the same shape), the alternate read must also show: the engine
+  traced a refused read of the `alternate` channel since that previous search, or the provider
+  simulator's journal holds a non-authoritative reply to a resolution search of the operation after
+  the incomplete proof was posted and before the commitment's `closed_at` (under this proof only the
+  `alternate` reply is non-authoritative; later passes search the operation again). That engine starts after the proof is posted and is the only one running
+  then; searches by earlier engines are not read. Without one the step fails with "the commitment
+  closed with no search of the incomplete-channel proof by the engine started for this step". It
+  records the search it relied on (`w6_incomplete_channel_search`). The closed-commitment wait (the
+  harness's 20 s `eventually`), the unresolved assertion and every other W6 assertion are kept; no
+  wait was added, because the search precedes the close in the same pass.
+- Nothing bounds the window, so the step now ages the wait end by the larger of 61 s and the
+  account's current effective window plus 1 s (rounded up), read with the engine's own expression
+  just before the engine starts. The engine computes the window once per pass, before that pass's
+  searches, so a sample another operation records later in the pass cannot cause the skip. In the
+  three full W6 phases recorded by the pvr-ytnq tests-back runs, the step's account (`sim-a`) had a
+  widest sample of 5.5 s, 5.8 s and 5.0 s there, while `sim-b` reached 121 to 134 s later in the
+  same phases.
+- Forcing, test setup only: `wider_window` (`tests/postgres/w6.py`) records, after the step has
+  aged the wait end and before its engine starts, one sample 60 s longer than the operation's age,
+  and the forcing ends the scenario after the step. `w6_channels_unsearched_close`
+  (`tests/postgres/w6_forced_waits.py`) runs it on its own provider account, retired afterwards as
+  in D-75, with the account's one-channel descriptor written back. It checks that the step's engine
+  traced no search of the operation and the commitment closed, then requires the step's failure
+  with its message. The operation stays unresolved with its commitment closed on the retired
+  account, where no pending read, OPS-33 step or account pass reaches it.
+- Runs, 2026-12-01, each the packet driver in its own capped unit at port base 25500 running
+  `python3 tests/postgres/harness.py --phase w6 --case CASE --seed 20261124` one case at a time,
+  with Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1 and cargo 1.97.0:
+  - Base `723ce04` plus only the forcing hook and the forced case (`--expect failing`): driver exit
+    0 in 90.8 s; the forced case exited 1 with "the incomplete-channel step passed with no search
+    of the incomplete proof by its engine" (19.2 s), its record showing no search of the operation
+    by the step's engine and the commitment closed.
+  - This change (passing mode): driver exit 0 in 167.6 s. `w6_channels_unsearched_close` exited 0
+    (13.5 s), the step having failed with its message with no search traced; `w6_channels`,
+    `w6_channels_skipped_passes` and `w6_channels_aged_wait_end` exited 0 (17.3 s, 52.6 s and
+    37.2 s), each step relying on an incomplete search (not authoritative, no matches) at an age of
+    61 s, with the simulator's non-authoritative reply for the operation after the proof and before
+    the close.
+  - This change with a 90 s sample recorded on the account before the step reads the window
+    (development copy only): the same four cases exited 0, the steps ageing the wait end by 91 and
+    92 s and the three plain ones relying on an incomplete search.
+  - The tested test files are those of this commit. Raw records are kept outside the repository,
+    in the packet's development-run folders `dev/12-hook-failing`, `dev/13-candidate-passing` and
+    `dev/11-wide-before`.
+- Added suite time: one W6 case of about 11-19 s as a focused run with harness setup. It does not wait
+  out the 60 s negative window: like the ordinary step, it ages the wait end.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)
