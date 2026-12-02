@@ -62,10 +62,15 @@ follow-up passed. [Validation](../evidence/w8/validation.json) retains both resu
    refuses to start, naming the setting and never the token, when a token is shorter than 24
    bytes, is not valid UTF-8 text, cannot be read, is set both in the environment and as a file,
    or equals another identity's token, when a token file's token ends with white space (a second
-   newline or a carriage return included), which no request can carry, and when a file
-   in the directory matches no authority entry's setting name. The environment stays a source for
-   a start whose supervisor delivers no credential files (development and tests); under these
-   units, use the directory.
+   newline or a carriage return included) or holds a line break (CR or LF) anywhere else, which no
+   request can carry, and when a file in the directory matches no authority entry's setting name.
+   The environment stays a source for a start whose supervisor delivers no credential files
+   (development and tests); under these units, use the directory.
+
+   Every component reads a credential only from the absolute directory systemd names in
+   `CREDENTIALS_DIRECTORY`. An empty or relative value is treated as unset (pvr-qe54): the database
+   address and the operator tokens are then read from the environment, never from files in the
+   working directory.
 
    Keep every secret out of the `.env` files. systemd parses them before provisiond starts and
    writes a line it refuses or skips into its journal, value included: a value that is not valid

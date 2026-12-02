@@ -2533,6 +2533,118 @@ supersedes D-73's last bullet: one fixed unit line can carry operator-chosen nam
   `tools/check.sh`); the `w4_round2.startup` arms run in the workflow phase, not in the iteration
   check, and add about 0.2 s there.
 
+### D-80. A file token with a line break is refused, and only an absolute credentials directory counts
+
+**Owner decision 2026-12-02 (pvr-yy3j, with pvr-qe54 folded in), implementation choices local.**
+Two follow-ups of D-79's review. D-79's decisions stand; this record says what changed in the code.
+
+- **A line break in a file token (pvr-yy3j).** After the one-trailing-newline rule and the
+  white-space check, `operator::token` refuses a file token that holds CR or LF anywhere, at its
+  start or inside it, with `credential operator-tokens_<name> (<name>) holds a line break, which no
+  request can carry`. That message names the setting and the credential, never any part of the
+  token (SEC-3). The reason: a request carries the token in `Authorization: Bearer <token>`
+  ([API-3](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L84)),
+  `http::read` ends a header line at CR LF, and an HTTP field value may hold neither CR nor LF, so
+  such a token loaded but its operator could never authenticate, and nothing said why. A file
+  that ends in CR LF is refused by the white-space check as before, with the same message. White
+  space at the start, a leading space included, stays part of the token.
+  - D-79's "Newline" bullet names only trailing white space as refused, and its "Messages" list
+    lacks this message. Both now hold with this refusal added.
+  - Environment tokens are unchanged. [API-4](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L135)
+    requires the one-source rule, the floor and the duplicate check from both sources, and nothing
+    about line breaks. D-79 keeps an environment value as it is so that a deployment that starts
+    today still starts.
+- **An empty or relative `CREDENTIALS_DIRECTORY` (pvr-qe54).** `entry::credentials_directory` is
+  now the one rule for both credential readers, `entry::database_url` and `Authority::load`. It
+  returns the directory only when the value is an absolute path. An empty or relative value is
+  treated as unset, so the database address and every operator token are read from the
+  environment as before. The check that refuses a token file no entry names runs only with that
+  same directory.
+  - Before, both readers joined their file name onto any value. An empty value made them read
+    `./database-url` and `./operator-tokens_<name>` from the working directory. The unnamed-file
+    check then listed an empty path, got "not found" and passed.
+  - The choice: API-4 allows a credential file "that the deployment's supervisor delivers", and
+    D-73 and D-79 read the credential "when it exists" and the environment otherwise. Neither text
+    forces refusing the value or ignoring it, so this follows the bead's acceptance: treated as
+    unset.
+  - systemd only ever sets an absolute path, so the shipped units behave exactly as before.
+  - D-79's "Source" bullet (and D-73's matching sentence) say the file under
+    `$CREDENTIALS_DIRECTORY` is read "when it exists". That now holds only for an absolute value.
+- **Tests.** Two tests in `api::operator::tests`:
+  - `a_file_token_holding_a_line_break_is_refused`: a leading CR LF, an inner CR LF, a lone inner
+    CR and a lone inner LF, plus a leading CR and a leading LF. Each is refused by that message,
+    which holds no piece of the invented token. A trailing CR LF keeps its white-space refusal. A
+    well-formed token and one with a leading space still load, and an environment token is used as
+    it is.
+  - `an_empty_or_relative_credentials_directory_is_unset`, in both `api::operator::tests` and
+    `entry::tests`: the real `Authority::load` or `database_url` runs in a child process of the
+    test binary (`entry::child`). The child's working directory holds a token file, a token file
+    no entry names, or a `database-url`, at the top and under `credentials/`. The values tried are
+    `""`, `credentials` and `./credentials`, each with and without the environment setting. The
+    child must read the environment, or refuse the setting as missing. A control with an absolute
+    directory must read its file.
+  - The entry test also checks the rule on `""`, relative values, an unset value and an absolute
+    path.
+- **Runs, 2026-12-02,** on base `a403cf7` plus this change before commit (the tested files are
+  those of this change). The tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1,
+  cargo 1.97.0 and a systemd 262 user manager.
+  - `nix develop --command bash tools/check.sh` exited 0 in 39.8 s. Rerun after the last edit to
+    `docs/release.md`, which `tests/entry_points.rs` reads, it exited 0 in 13.4 s with the build
+    already done.
+  - `cargo test --locked --lib api::operator::tests` exited 0 (twelve tests), and
+    `cargo test --locked --lib entry::tests` exited 0 (three tests).
+  - The base with only the three new tests added exited 101. Each test failed at its own
+    assertion:
+    - the line-break test: "startup must be refused", because the base loads a leading CR LF;
+    - the operator test: the base read the working directory's token file and refused it as also
+      set in the environment;
+    - the entry test: the base read the working directory's `database-url` and refused it as also
+      set in the environment.
+  - `python3 tests/postgres/harness.py --phase workflow --case w4_api_startup --seed 20261202`
+    exited 0 in 55.3 s.
+  - The packet's live driver ran each mode against the shipped API unit's user-unit copy:
+    - failing mode on the base exited 0 in 54.2 s (33.4 s on an earlier copy of the driver). The
+      base started with a CR LF token file, and a request with that token was refused. With
+      `CREDENTIALS_DIRECTORY` empty, the base read a token file in the unit's working directory
+      and accepted its token.
+    - passing mode on this change exited 0 in 264.6 s, with all 103 checks held:
+      - a token file with CR LF before the token, or in the middle of it, refused the start by
+        name;
+      - with `CREDENTIALS_DIRECTORY` empty or relative and no environment token, the start was
+        refused as `missing operator token TOKEN_A`;
+      - a token file ending in a space and a newline was still refused by the white-space rule;
+      - with it empty or relative and an environment token, only the environment token
+        authenticated, and the working directory's tokens were refused;
+      - with it empty or relative, a `database-url` in the working directory was not read, and the
+        API started with the environment's address;
+      - every step of D-79's passing journey still held;
+      - no form of any made-up value was in the started units' logs or the run's files;
+      - nothing was left behind.
+    - The driver's added unit template differs from the shipped unit only by dropping its
+      `LoadCredential=` lines and setting `WorkingDirectory=`.
+    - The recorded runs. The driver is not a file of this repository. Each run was its own capped
+      user unit of the service manager (systemd 262), whose command was
+      `python3 -I <driver> <base checkout> <out> --expect failing` in failing mode and
+      `python3 -I <driver> <candidate checkout> <out>` in passing mode. In those commands:
+      - `<driver>` is the packet's driver, sha256
+        `063bc77d3d582942371581461f78e3557932ecdf4c797c3bfa220d16bd072010`;
+      - `<base checkout>` is a clean checkout of `a403cf7`;
+      - `<candidate checkout>` is a clean checkout of `5577a05`, the commit that holds this change;
+      - `<out>` is a new run folder, where the run writes `summary.json`.
+
+      The runs:
+      - `b1`: failing mode on `a403cf7`, started 2026-12-02T17:27:54Z. Unit exit 0, verdict pass,
+        4 checks, 28.5 s.
+      - `a1`: passing mode on `5577a05`, started 2026-12-02T17:28:26Z, the first and only recorded
+        run. Unit exit 0, verdict pass, 103 checks, 243.5 s.
+
+      Their raw records, the summaries included, are kept outside the repository, like the other raw
+      logs, in the packet's run folders `b1` and `a1`.
+  - Raw records are kept outside the repository, in the packet's run folders `u1-operator`,
+    `u1-entry`, `c2-check`, `c3-check`, `red1`, `f1` and the driver folders `d1` to `d4`.
+- Added iteration time: under one second. The three new unit tests run in `tools/check.sh`, and
+  each child process finishes in milliseconds. No harness case was added.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)
