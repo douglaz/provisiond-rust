@@ -20,7 +20,7 @@ import time
 import traceback
 import tomllib
 
-SPEC = 'ac37c7cae5d3ff746515137774a4cdd5a3531375'
+SPEC = '948115098169b1c6ca88ce00671d3088d4061d1e'
 # The caller's capped unit and its private, owned run directory (outside git and /tmp).
 ROOT = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
 UNIT = os.environ['PROVISIOND_HARNESS_UNIT']
