@@ -604,6 +604,58 @@ def pass_finished(w,p,op,account):
             elif found and e.get('event')=='account_pass_complete' and e.get('provider_account')==account:return True
     eventually(finished)
 
+
+UNSEARCHED='the commitment closed with no search of the incomplete-channel proof by the engine started for this step'
+
+
+def incomplete_search(w,p,op,account):
+    """pvr-4fyf, OPS-27/29/33: the search of op traced by engine p that read the incomplete-channel
+    proof, or None, with the evidence of every search of op p traced before it stopped reading. p
+    started after that proof was posted, and op's age is past OPS-33's 60 s for all of p's life, so
+    p's first complete pass closes the commitment after its pending loop, and only then traces its
+    account passes (reconcile, reconciliation.rs). So p's trace is read in order up to its first
+    account_pass_complete for op's account: a later search could follow the close. A search counts
+    when its evidence is not authoritative and has no matches: the proof answers the orders channel
+    completely and empty, so only the alternate channel's incomplete reply or a refused read takes
+    authority away, provided p traced no refused read of op's orders channel since its previous
+    search of op. The search's evidence names no channel, and a search that never read a channel
+    (reconcile_create's correlator guard, reconciliation.rs:514-535) has the same shape, so the
+    alternate read must also show: p traced a refused read of op's alternate channel since its
+    previous search of op, or the simulator journal holds a non-authoritative reply to a resolution
+    search of op after the incomplete proof was posted and before the commitment closed (its wall
+    clock stamp against the commitment's closed_at, set by OPS-33's release; later passes search op
+    again). Only p runs after that proof, and under this proof only the alternate channel's reply is
+    non-authoritative (simulator.py /search). Read just after the close is seen, everything p traced
+    before the close is there."""
+    journal=w.external()['events']
+    closed=float(w.h.sql(f"SELECT extract(epoch FROM c.closed_at) FROM provisiond.commitments c JOIN provisiond.operations o ON o.commitment_id=c.id WHERE o.id='{op}'"))
+    proofs=[e for e in journal if e['stage']=='evidence_control_activated' and e['value'].get('operation')==op]
+    posted=proofs[-1]['sequence'] if proofs and proofs[-1]['value'].get('incomplete_channel')=='alternate' else None
+    replied=posted is not None and any(e['stage']=='resolution_evidence_returned' and e.get('command')==op
+        and e['sequence']>posted and e['authoritative'] is False and e['timestamp']<closed for e in journal)
+    refused=set();searches=[]
+    for e in events(p):
+        if e.get('event')=='resolution_read_refused' and e.get('operation')==op:refused.add(e.get('channel'))
+        elif e.get('event')=='resolution_search' and e.get('operation')==op:
+            searches.append(e['evidence'])
+            if (e['evidence']['authoritative'] is False and e['evidence']['matches']==0 and 'orders' not in refused
+                    and (replied or 'alternate' in refused)):
+                return e['evidence'],searches,dict(incomplete_reply=replied,refused=sorted(refused))
+            refused=set()
+        elif e.get('event')=='account_pass_complete' and e.get('provider_account')==account:break
+    return None,searches,dict(incomplete_reply=replied,refused=sorted(refused))
+
+
+def wider_window(w,op,account):
+    """pvr-4fyf forcing, test setup only: once the incomplete-channel step has aged op's wait end,
+    record one sample on op's account 60 s longer than op's age since its wait end, as another
+    operation's slow observation would. The effective window then exceeds op's age for the step's
+    engine, past OPS-33's 60 s, so that engine closes the commitment while PRV-36 skips the read."""
+    import uuid
+    w.h.sql(f"INSERT INTO provisiond.provider_observations SELECT provider_account,'{uuid.uuid4()}',clock_timestamp()-(clock_timestamp()-mutation_wait_ended_at+interval '60 seconds'),clock_timestamp() FROM provisiond.operations WHERE id='{op}' AND provider_account='{account}'")
+    w.h.event('w6_forced_window',operation=op,account=account,sample_seconds='age since wait end plus 60',basis='one recorded sample widens the account window after the step read it; declaration and ordinary bounds unchanged')
+
+
 def channels(w,force=None):
     t,_,op,hold=lost(w,'all-channels',search='normal')
     if force=='aged':
@@ -635,9 +687,22 @@ def channels(w,force=None):
         f"complete two-channel search: matches={seen['evidence']['matches']} machines={machines} commitment={commitment} evidence={seen['evidence']} earlier incomplete searches={earlier}")
     checkpoint(w,op,'union across both channels before cardinality; one purchase, independently seeded second candidate',evidence=seen['evidence'],incomplete_searches=earlier)
     proof(w,op,channels={'orders':[],'alternate':[]},incomplete_channel='alternate')
-    w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
-    w.start_engine();eventually(lambda:snapshot(w,op)['commitment']['state']=='closed');w.stop_engine()
+    # pvr-4fyf, OPS-33/PRV-36: OPS-33 closes the commitment 60 s after wait end with no read, while
+    # PRV-36 forbids the read inside the account's effective window, which no bound keeps below 61 s
+    # (samples only widen it, STO-53). Age the wait end past both, the window read now with no engine
+    # running, so the first pass of the engine below is due to search op before it closes the commitment.
+    aged=int(w.h.sql(f"SELECT greatest(61,ceil(greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))::bigint+1) FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account WHERE o.id='{op}'"))
+    w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-{aged}*interval '1 second' WHERE id='{op}'")
+    w.h.event('w6_fixture_clock',operation=op,negative_seconds=60,elapsed_seconds=aged,basis='past the negative window and the effective window read before the incomplete-channel engine start; ordinary bounds unchanged')
+    if force=='unsearched':wider_window(w,op,t['account'])
+    p=w.start_engine();eventually(lambda:snapshot(w,op)['commitment']['state']=='closed')
+    search,searches,alternate=incomplete_search(w,p,op,t['account'])
+    w.stop_engine()
+    w.h.event('w6_incomplete_channel_search',operation=op,aged_seconds=aged,search=search,searches=searches,alternate=alternate)
+    assert search,(f"{UNSEARCHED}: OPS-33 closed it while PRV-36 skipped the read; searches of op that engine traced "
+        f"before its first pass of op's account ended={searches}; alternate channel evidence={alternate}")
     assert pending(w,op)['operation']['resolution'] is None,'incomplete channel cannot establish absence'
+    if force=='unsearched':return
     proof(w,op,channels={'orders':[resource],'alternate':[dict(resource,channel='alternate')]})
     hold_step=w.control/'hold-step-101';hold_step.touch();w.start_engine();w.wait_status(op,'succeeded');w.stop_engine();hold_step.unlink()
     assert len(snapshot(w,op)['machines'])==1,'same external identity across channels deduplicates before cardinality'
