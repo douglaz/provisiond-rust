@@ -2622,6 +2622,24 @@ Two follow-ups of D-79's review. D-79's decisions stand; this record says what c
       - nothing was left behind.
     - The driver's added unit template differs from the shipped unit only by dropping its
       `LoadCredential=` lines and setting `WorkingDirectory=`.
+    - The recorded runs. The driver is not a file of this repository. Each run was its own capped
+      user unit of the service manager (systemd 262), whose command was
+      `python3 -I <driver> <base checkout> <out> --expect failing` in failing mode and
+      `python3 -I <driver> <candidate checkout> <out>` in passing mode. In those commands:
+      - `<driver>` is the packet's driver, sha256
+        `063bc77d3d582942371581461f78e3557932ecdf4c797c3bfa220d16bd072010`;
+      - `<base checkout>` is a clean checkout of `a403cf7`;
+      - `<candidate checkout>` is a clean checkout of `5577a05`, the commit that holds this change;
+      - `<out>` is a new run folder, where the run writes `summary.json`.
+
+      The runs:
+      - `b1`: failing mode on `a403cf7`, started 2026-12-02T17:27:54Z. Unit exit 0, verdict pass,
+        4 checks, 28.5 s.
+      - `a1`: passing mode on `5577a05`, started 2026-12-02T17:28:26Z, the first and only recorded
+        run. Unit exit 0, verdict pass, 103 checks, 243.5 s.
+
+      Their raw records, the summaries included, are kept outside the repository, like the other raw
+      logs, in the packet's run folders `b1` and `a1`.
   - Raw records are kept outside the repository, in the packet's run folders `u1-operator`,
     `u1-entry`, `c2-check`, `c3-check`, `red1`, `f1` and the driver folders `d1` to `d4`.
 - Added iteration time: under one second. The three new unit tests run in `tools/check.sh`, and
