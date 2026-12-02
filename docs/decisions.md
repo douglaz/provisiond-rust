@@ -2645,6 +2645,103 @@ Two follow-ups of D-79's review. D-79's decisions stand; this record says what c
 - Added iteration time: under one second. The three new unit tests run in `tools/check.sh`, and
   each child process finishes in milliseconds. No harness case was added.
 
+### D-81. The attachment-conflict refusal carries the listed reason state
+
+**Project decision 2026-12-02 (pvr-ogl2).** The question was whether the 409 reason of this
+refusal is fixed in the code, by returning a reason the specification already lists, or by
+amending the specification's list. The recorded answer: "Q20 = A. Return the listed generic reason
+state for this 409 and update the one test; no spec change." The pin and the specification are
+unchanged.
+
+- **What changed.** When an operation's outcome names a provider machine whose external id is
+  already attached to another create, `Transaction::land_create` (`src/store/business.rs`) refuses
+  with `conflict` and `details` `{"reason":"state"}`. Before, the reason was
+  `external_id_attached`, which the `conflict` row of
+  [WIR-9a](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L126)
+  does not list; `"state"` is one of the values it lists. Nothing else about the refusal changed:
+  - the kind stays `conflict`, the status 409 and `retryable` false;
+  - no `details` key was added;
+  - the message stays "external id is already attached to another operation", which holds no
+    credential, key, signed URL or provider response
+    ([API-25](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L1253));
+  - the guard is unchanged: no fee or unit debit, no partial attachment, and the first create
+    keeps its machine.
+- **Where it reaches a caller.** The operator route `POST /v1/operations/{id}/actions/resolve`
+  propagates the store's refusal as it is (`src/api/operator.rs`); only its comment changed. The
+  engine's settlement path and automatic reconciliation (`src/store/reconciliation.rs`) call the
+  same `land_create`. No code reads this reason: the engine and the API tell store refusals apart
+  by type and `kind` only, so no other code needed a change and no distinction had to be kept by
+  other means. What pvr-0b0 describes on the engine paths is unchanged.
+- **What a caller loses and keeps.** Software can no longer tell from `details` that the refusal
+  was about an identity that belongs to another create; the reason is the same generic `state` as
+  other state conflicts. It keeps the 409 `conflict`, `retryable` false, the plain message for a
+  person, and an unchanged state: reading both operations shows the first one attached to the
+  machine and the second still unresolved, and no ledger entry was added. A repeat of the same call
+  gets the same refusal.
+- **Records of their day.** D-70's sentence that the operator receives reason
+  `external_id_attached` was true when written and is replaced by this record. The committed
+  evidence under `evidence/w8/` that holds the old value is a record of its runs and is unchanged.
+  In the conformance map, the LDG-32/OPS-27 row keeps that evidence and points to a separate
+  WIR-9a row, `implemented`, which names the focused run `f1` as the one that shows `state`.
+- **Test.** `tests/postgres/w6_continuation.py`, case `w6_attachment_conflict`: each refused
+  attempt, in the same-tenant and the other-tenant scope, must be 409 with kind `conflict` and
+  `details` exactly `{"reason":"state"}`; it still requires unchanged state, no new debit and no
+  stored receipt. Its `w8_operator_attachment_conflict_observed` event records the wire value
+  `state`. No other harness case reaches this refusal. The two other cases that make an operator
+  observed resolution name the operation's own machine: `w6_operator` (`tests/postgres/w6.py`)
+  expects 200, and its repeat with a new key gets the route's own `conflict` `state` refusal
+  ("request conflicts with stored state") because the operation is already resolved; the W7 case
+  (`tests/postgres/w7.py`) expects 200.
+- **Runs, 2026-12-02,** on base `ee11ca2` plus this change before commit (the tested files are
+  those of this change). The tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1,
+  cargo 1.97.0 and a systemd 262 user manager.
+  - `nix develop --command bash tools/check.sh` exited 0 in 35.0 s on the code and test change
+    (`c1-check`), and exited 0 again in 13.1 s, with the build already done, on the whole change
+    with these records (`c5-check`). It reads neither `docs/decisions.md` nor
+    `docs/conformance-map.md`.
+  - The packet's pin and conformance check, a script kept outside the repository, run as
+    `python3 -I <pincheck> <specification clone> <candidate checkout> <base checkout>`, exited 0
+    in 0.1 s. It checks `spec-lock.json` and the pin constants against the pin, that every pinned
+    citation in `docs/conformance-map.md` and `docs/decisions.md` lands on an existing line, that
+    WIR-9a's `conflict` row lists `state` and not `external_id_attached`, and that no file under
+    `src/` or `tests/postgres/` holds the old value. `python3 -m py_compile` on the changed harness file
+    exited 0.
+  - `cargo test --locked --lib api::operator::tests` exited 0 (twelve tests), and
+    `cargo test --locked --lib store::` exited 0 (four tests; `src/store/business.rs` has none).
+    `cargo build --bins --locked` exited 0.
+  - `python3 tests/postgres/harness.py --phase w6 --case w6_attachment_conflict --seed 20261202`,
+    in its own capped user unit with port base 25500, exited 0 in 49.2 s: both scopes, two
+    attempts each, reason `state`.
+  - The same command on the base with only the test change applied exited 1 in 48.9 s, at the
+    changed assertion: the reply was 409 `conflict` with reason `external_id_attached`.
+  - The live driver checks the operator's journey over HTTP, reading the listed reasons from
+    WIR-9a's `conflict` row at the pin. The driver is not a file of this repository. Each run is its
+    own capped user unit of the service manager, whose command is
+    `python3 -I <driver> <base checkout> <out> --expect failing` in failing mode and
+    `python3 -I <driver> <candidate checkout> <out>` in passing mode, where `<driver>` is the
+    packet's driver and `<out>` a new run folder that receives `summary.json`. In passing mode the
+    driver also requires the attachment message and `retryable` false, because the route's own
+    `conflict` `state` refusal differs from this one only in its message. Development runs on this
+    change before commit, with driver sha256
+    `a6efb331261e9720a2a3122b2a3888f4848c7d19e60fcc55bdc923c0c3cd7d74`:
+    - failing mode on the base: verdict pass, 5 checks, 10.6 s (`d10`);
+    - passing mode on this change: verdict pass, 9 checks, 11.4 s (`d11`);
+    - passing mode on the base: verdict fail, 9 checks with one failed, the reason check, 10.6 s
+      (`d12`), which shows the check can fail;
+    - passing mode stopped 8 s in, during the harness's own cleanup: verdict fail on the stop
+      signal and the interrupted cleanup, and no process, listener or file of the run left behind
+      (`d13`, 10.1 s). An earlier copy of the driver stopped the same way mid-journey also failed
+      and left nothing (`d9`).
+  - The recorded runs are `b1` (failing mode on a clean checkout of the base) and `a1` (passing
+    mode on a clean checkout of the commit that holds this change). They are made after this record
+    was written and were not run when it was written.
+  - Raw records, the driver's summaries included, are kept outside the repository, in the packet's
+    run folders `c1-check`, `c5-check`, `p6-pincheck`, `y3-pycompile`, `k1-build`,
+    `u1-operator`, `u1-store`, `f1`, `red1`, the driver folders `d10` to `d13` (earlier development
+    runs `d1` to `d9` used earlier copies of the driver), and `b1` and `a1`.
+- Added iteration time: none measurable. No case or test was added; the changed assertion compares
+  values the existing case already reads.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)

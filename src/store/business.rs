@@ -480,6 +480,8 @@ impl Transaction {
         let rows=self.rows("INSERT INTO provisiond.machines(tenant_id,provider_account,external_id,offer_id,kind,state,install_strategies,billing_unit_seconds,declared_cancellation_bound,earliest_cancellation_date) VALUES($1,$2,$3,$4,$5,'running',$6::text::jsonb,$7,$8::text::timestamptz,$9::text::timestamptz) ON CONFLICT(provider_account,external_id) DO NOTHING RETURNING id::text",&[&c.tenant,&account,&external_id,&offer_id,&machine_kind,&strategies,&seconds,&declared,&earliest_date]).await?;
         // OPS-27/LDG-32: an account/external identity belongs to one create,
         // including within the same tenant. Resolve before posting any money.
+        // WIR-9a: the refusal carries the listed generic conflict reason
+        // "state" (D-81); the message says what happened in plain words.
         let machine: String = if let Some(row) = rows.first() {
             row.get(0)
         } else {
@@ -491,7 +493,7 @@ impl Transaction {
                         "conflict",
                         "external id is already attached to another operation",
                         false,
-                        json!({"reason":"external_id_attached"}),
+                        json!({"reason":"state"}),
                     )
                 })?
                 .get(0)
