@@ -303,12 +303,13 @@ def attached_conflict(w):
                     debit=sum(-entry['amount_sats'] for entry in after[1]['ledger'] if entry['operation_id']==target and entry['kind'] in ('setup_fee_debit','first_unit_debit'))
                     w.h.event('w8_operator_attachment_conflict_attempt',owner=owner,target=target,scope=scope,attempt=attempt+1,status=code,new_fee_unit_debits=debit)
                     assert code==409, 'OPS-27 observed resolution must refuse another operation identity before debit'
-                    assert reply['error']['details']['reason']=='external_id_attached', 'OPS-27 observed resolution must clearly refuse another operation identity'
+                    # WIR-9a/D-81: the listed generic conflict reason, and no other details key.
+                    assert reply['error']['kind']=='conflict' and reply['error']['details']=={'reason':'state'}, ('OPS-27 observed resolution must refuse another operation identity with a WIR-9a conflict reason',reply)
                     assert after==before, 'OPS-27 conflicting observed resolution must post no fee/unit debit or partial attachment'
                     assert w.h.sql(f"SELECT count(*) FROM provisiond.idempotency_records WHERE key='{key}'")=='0'
                 assert w.external()==provider
                 one_purchase(w,owner);one_purchase(w,target)
-                w.h.event('w8_operator_attachment_conflict_observed',owner=owner,target=target,scope=scope,machine=machine,reason='external_id_attached',state_unchanged=True,fee_unit_debits=0,attempts=2)
+                w.h.event('w8_operator_attachment_conflict_observed',owner=owner,target=target,scope=scope,machine=machine,reason='state',state_unchanged=True,fee_unit_debits=0,attempts=2)
                 trace(w,target,'observed operator identity belongs to another create; refused before debit',owner_state=before[0],target_state=before[1])
             finally:hold.unlink(missing_ok=True)
     finally:
