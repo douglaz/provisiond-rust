@@ -174,3 +174,37 @@ fn shipped_units_pass_the_database_address_as_a_credential() {
         runbook.contains("local-api-database-url") && runbook.contains("local-engine-database-url")
     );
 }
+
+/// API-4, pvr-vu57: the shipped API unit delivers operator tokens as credential files from one
+/// fixed directory, and the runbook says how to fill it and how to move existing tokens there.
+#[test]
+fn shipped_api_unit_passes_operator_tokens_as_credentials() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let unit = std::fs::read_to_string(root.join("deploy/systemd/provisiond-api@.service"))
+        .expect("unit file");
+    let settings: Vec<&str> = unit.lines().filter(|l| !l.starts_with('#')).collect();
+    assert!(
+        settings.contains(
+            &"LoadCredential=operator-tokens:%h/.config/provisiond/%i-api-operator-tokens/"
+        )
+    );
+    assert!(
+        settings
+            .iter()
+            .all(|l| !l.starts_with("Environment=") && !l.starts_with("SetCredential")),
+        "the API unit must not carry a token value"
+    );
+    let engine = std::fs::read_to_string(root.join("deploy/systemd/provisiond-engine@.service"))
+        .expect("unit file");
+    assert!(!engine.contains("operator-tokens"));
+    let runbook = std::fs::read_to_string(root.join("docs/release.md")).expect("runbook");
+    for text in [
+        "local-api-operator-tokens",
+        "Moving operator tokens out of the environment file",
+        // The command an operator copies, whole on one line.
+        "\n      journalctl --user --grep 'invalid UTF-8 value for key|Ignoring invalid environment \
+         assignment'\n",
+    ] {
+        assert!(runbook.contains(text), "runbook: {text}");
+    }
+}

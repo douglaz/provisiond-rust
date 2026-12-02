@@ -49,9 +49,61 @@ follow-up passed. [Validation](../evidence/w8/validation.json) retains both resu
    start and names the setting, never its value. `APP_ENV` and `MIGRATOR_ENV` below are sourced
    by the shell, not by systemd, and keep their addresses.
 
-   Keep secrets out of the `.env` files. systemd itself refuses an environment file holding a
-   value that is not valid UTF-8 text, and its journal warning then repeats that whole value
-   before provisiond runs; provisiond cannot change that message.
+   Operator tokens are used only when the operator listener is on (`PROVISIOND_OPERATOR_LISTEN`);
+   each entry of the `PROVISIOND_OPERATOR_AUTHORITY` file names its token by `token_env` (API-4).
+   Under these units each token is a file in the mode-0700 directory
+   `%h/.config/provisiond/local-api-operator-tokens/`, named exactly after its `token_env` (ASCII
+   letters, digits and `_`, not starting with a digit), mode 0600, holding the token alone and
+   written as the address above, without printing it. One trailing newline is ignored. A
+   `token_env` that is not such a name is read from the environment only. The API unit's
+   `LoadCredential=operator-tokens:...` delivers each file unparsed as
+   `operator-tokens_<token_env>`. Create the directory even when the listener is off, and leave it
+   empty then: a missing directory fails the API start with `status=243/CREDENTIALS`. The API
+   refuses to start, naming the setting and never the token, when a token is shorter than 24
+   bytes, is not valid UTF-8 text, cannot be read, is set both in the environment and as a file,
+   or equals another identity's token, when a token file's token ends with white space (a second
+   newline or a carriage return included), which no request can carry, and when a file
+   in the directory matches no authority entry's setting name. The environment stays a source for
+   a start whose supervisor delivers no credential files (development and tests); under these
+   units, use the directory.
+
+   Keep every secret out of the `.env` files. systemd parses them before provisiond starts and
+   writes a line it refuses or skips into its journal, value included: a value that is not valid
+   UTF-8 text (`<file>:<line>: invalid UTF-8 value for key <name>: '<value>', ignoring.`) and an
+   assignment whose name is not valid (`Ignoring invalid environment assignment '<line>'`).
+   provisiond cannot change or redact those messages.
+
+   **Moving operator tokens out of the environment file** (tokens in `local-api.env`):
+   1. Do all of this with the API unit stopped, before the first start of the new release, a start
+      that fails included. For each `token_env` in the authority file, put its token in its file in
+      the token directory as above, copied as the value systemd decodes (as for the address). A
+      token whose line systemd refused or skipped never reached provisiond and is disclosed: do not
+      copy it, give it a new value (step 3).
+   2. Remove every operator token assignment from every environment file systemd parses for the
+      API unit (`local-api.env` and any `EnvironmentFile=` a drop-in adds), every line of it by the
+      rules below, malformed lines included, and every other line systemd refuses or skips. The
+      API's refusal of a name set both ways runs only after systemd has parsed the file, so it
+      cannot protect a line systemd logs. Comments and blank lines need no action.
+   3. Search the journal for tokens already exposed, with this command and the same without
+      `--user` where you can read it, for lines that name an API environment file:
+
+      ```sh
+      journalctl --user --grep 'invalid UTF-8 value for key|Ignoring invalid environment assignment'
+      ```
+
+      Every token that was on such a line is
+      disclosed whether or not it moves now: replace it with a new random value in its file and give
+      the new value to its users. Tokens are read only at startup, so the old value stays valid on
+      every API instance that started with it: restart or stop each one.
+   4. Mind retention and forwarding: the journal keeps an entry until rotation removes it, the
+      on-disk journal can be readable by groups such as `wheel` or `adm`, and anything forwarded to
+      syslog or a remote collector keeps its own copy, which this procedure cannot remove. A
+      disclosed token stays disclosed while any copy exists.
+   5. Remove the old values from everything a restart or a rollback can read again: older `.env`
+      copies, backups and the previous release's configuration. A rollback to a release that reads
+      tokens only from the environment needs them back in `local-api.env`: put back only tokens
+      that were never disclosed, as well-formed lines, and remove them again before this release
+      starts, because a name set both ways refuses its start.
 
    **Moving from the old layout** (the address in the `.env` files): with both units stopped, copy
    each address into its credential file as above. Copy it as the value systemd decodes under the

@@ -1,5 +1,10 @@
 //! API-4/5/27/48/64/68, WIR-34/35/51/55: isolated operator authority.
 use super::*;
+use std::{
+    ffi::OsString,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 
 pub(super) struct Authority {
     pub address: SocketAddr,
@@ -26,40 +31,10 @@ impl Authority {
         let address = http::loopback(&address)?;
         let path = crate::entry::var("PROVISIOND_OPERATOR_AUTHORITY")?;
         let config: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        let mut principals = Vec::new();
-        let mut names = std::collections::BTreeSet::new();
-        let mut digests = std::collections::BTreeSet::new();
-        for entry in config
-            .as_array()
-            .context("operator authority must be a list")?
-        {
-            ensure!(
-                entry.as_object().is_some_and(|o| o.len() == 3),
-                "operator authority fields"
-            );
-            let principal = entry["principal"]
-                .as_str()
-                .filter(|s| opaque(s))
-                .context("opaque operator principal required")?;
-            // SEC-3: a token setting error names the setting, never its value.
-            let token = crate::entry::var(
-                entry["token_env"]
-                    .as_str()
-                    .context("token environment name")?,
-            )?;
-            ensure!(token.len() >= 24, "operator token too short");
-            let digest = wire::digest(token.as_bytes());
-            ensure!(
-                names.insert(principal.to_owned()) && digests.insert(digest.clone()),
-                "duplicate operator principal or token"
-            );
-            principals.push((
-                principal.into(),
-                digest,
-                entry["admin"].as_bool().context("operator admin flag")?,
-            ));
-        }
-        ensure!(!principals.is_empty(), "empty operator authority");
+        let directory = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+        let principals = principals(&config, directory.as_deref(), &|name: &str| {
+            std::env::var_os(name)
+        })?;
         Ok(Some(Self {
             address,
             principals,
@@ -74,6 +49,163 @@ impl Authority {
             .map(|(id, _, admin)| (id.as_str(), *admin))
     }
 }
+/// The prefix of each credential the shipped API unit's
+/// `LoadCredential=operator-tokens:<directory>/` delivers: systemd names every file of the token
+/// directory `operator-tokens_<file name>`, and the file name is the entry's `token_env` (D-79).
+const TOKEN_CREDENTIAL: &str = "operator-tokens_";
+/// API-4: "A minimum length MUST be enforced at startup (24 bytes is a reasonable floor)".
+const TOKEN_FLOOR: usize = 24;
+
+/// One process environment read, by name.
+type Environment<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+/// API-4 (amended 2026-12-01), SEC-2, SEC-3, D-79: the operator principals and their token digests.
+/// Each token comes from exactly one source, the environment or a credential file in `directory`,
+/// named by the entry's `token_env`. The floor and the duplicate check apply whichever source each
+/// token came from. Every refusal names the setting, never any part of a token.
+fn principals(
+    config: &Value,
+    directory: Option<&Path>,
+    environment: Environment,
+) -> Result<Vec<(String, String, bool)>> {
+    let mut principals = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    let mut digests = BTreeMap::new();
+    for entry in config
+        .as_array()
+        .context("operator authority must be a list")?
+    {
+        ensure!(
+            entry.as_object().is_some_and(|o| o.len() == 3),
+            "operator authority fields"
+        );
+        let principal = entry["principal"]
+            .as_str()
+            .filter(|s| opaque(s))
+            .context("opaque operator principal required")?;
+        let setting = entry["token_env"]
+            .as_str()
+            .context("token environment name")?;
+        let token = token(setting, directory, environment)?;
+        ensure!(
+            token.len() >= TOKEN_FLOOR,
+            "operator token {setting} is shorter than {TOKEN_FLOOR} bytes"
+        );
+        let digest = wire::digest(token.as_bytes());
+        drop(token);
+        ensure!(
+            names.insert(principal.to_owned()),
+            "duplicate operator principal {principal}"
+        );
+        if let Some(earlier) = digests.insert(digest.clone(), setting) {
+            if earlier == setting {
+                anyhow::bail!("operator token {setting} is named by more than one authority entry");
+            }
+            anyhow::bail!("operator tokens {earlier} and {setting} are the same token");
+        }
+        principals.push((
+            principal.into(),
+            digest,
+            entry["admin"].as_bool().context("operator admin flag")?,
+        ));
+    }
+    ensure!(!principals.is_empty(), "empty operator authority");
+    if let Some(directory) = directory {
+        // Only a setting name is looked up as a file, so only it can name one.
+        unnamed_token_credentials(directory, |name| {
+            setting_name(name) && digests.values().any(|setting| *setting == name)
+        })?;
+    }
+    Ok(principals)
+}
+
+/// API-4: one token, from the credential file `operator-tokens_<setting>` when the supervisor
+/// delivered it, otherwise from the environment setting. A name present in both refuses startup
+/// before the file's content is judged. One trailing newline in a file is not part of the token.
+fn token(setting: &str, directory: Option<&Path>, environment: Environment) -> Result<String> {
+    // D-79: the name becomes part of a path only when it is a plain setting name, which rules out
+    // `/`, `.`, `..` and every other path component. Any other name cannot name a credential file
+    // and is read from the environment, as before.
+    let Some(directory) = directory.filter(|_| setting_name(setting)) else {
+        return environment_token(setting, environment);
+    };
+    let credential = format!("{TOKEN_CREDENTIAL}{setting}");
+    let content = match std::fs::read(directory.join(&credential)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return environment_token(setting, environment);
+        }
+        content => content,
+    };
+    ensure!(
+        environment(setting).is_none(),
+        "{setting} is set in the environment and as credential {credential}; \
+         remove it from the environment file"
+    );
+    let bytes = content.map_err(|error| {
+        anyhow::anyhow!(
+            "credential {credential} ({setting}) cannot be read: {}",
+            error.kind()
+        )
+    })?;
+    let mut token = String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!("credential {credential} ({setting}) is not valid UTF-8 text")
+    })?;
+    if token.ends_with('\n') {
+        token.pop();
+    }
+    // D-79: the HTTP parser trims white space from the end of a header value (`http::read`), so a
+    // token that ends with any (a second newline or a carriage return included) could never
+    // authenticate; refuse it by name instead. White space at the start survives after `Bearer `.
+    ensure!(
+        token.trim_end() == token,
+        "credential {credential} ({setting}) ends with white space, which no request can carry"
+    );
+    Ok(token)
+}
+
+/// SEC-3: as `entry::var`, a value that is not valid UTF-8 becomes the fixed error naming the
+/// setting, and the value is dropped unread.
+fn environment_token(setting: &str, environment: Environment) -> Result<String> {
+    environment(setting)
+        .with_context(|| format!("missing operator token {setting}"))?
+        .into_string()
+        .map_err(|_| crate::entry::not_unicode(setting))
+}
+
+fn setting_name(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// D-79: a token credential that no authority entry names refuses startup, so a misspelt file name
+/// is not silently left unused. Other credentials in the directory are not ours to judge.
+fn unnamed_token_credentials(directory: &Path, named: impl Fn(&str) -> bool) -> Result<()> {
+    let entries = match std::fs::read_dir(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries.map_err(|error| {
+            anyhow::anyhow!("credentials directory cannot be listed: {}", error.kind())
+        })?,
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            anyhow::anyhow!("credentials directory cannot be listed: {}", error.kind())
+        })?;
+        let file = entry.file_name();
+        let Some(setting) = file.as_bytes().strip_prefix(TOKEN_CREDENTIAL.as_bytes()) else {
+            continue;
+        };
+        ensure!(
+            std::str::from_utf8(setting).is_ok_and(&named),
+            "credential {} matches no operator authority entry's setting name; name it in the \
+             authority or remove its file",
+            file.to_string_lossy()
+        );
+    }
+    Ok(())
+}
+
 fn opaque(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
@@ -644,5 +776,467 @@ impl State {
         )?;
         tx.rows("INSERT INTO provisiond.idempotency_records(scope_kind,scope_id,key,fingerprint,resource_kind,resource_id,status,response_body,expires_at) VALUES('tenant',$1,$2,$3,'operation',$4::text::uuid,202,$5::text::jsonb,transaction_timestamp()+$6::bigint*interval '1 second') RETURNING resource_id",&[&tenant,&key,&fingerprint,&id,&response.to_string(),&self.p.n("receipt_seconds")]).await?;
         Ok((202, response))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    // Invented words, no credentials. Every token is at least the 24-byte floor.
+    const FILE_A: &str = "inventedfiletokenalpha-0123456789";
+    const FILE_B: &str = "inventedfiletokenbravo-0123456789";
+    const ENV_C: &str = "inventedenvtokencharlie-012345678";
+    // Every invented value that has text holds this word, so a refusal that repeats one is caught;
+    // invalid bytes are caught as U+FFFD or an escape.
+    const WORD: &str = "invented";
+
+    /// A private credentials directory, removed when dropped.
+    struct Directory(PathBuf);
+    impl Directory {
+        fn new(case: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "provisiond-operator-tokens-{}-{case}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("credentials directory");
+            Self(path)
+        }
+        fn put(&self, name: &str, bytes: &[u8]) -> &Self {
+            std::fs::write(self.0.join(name), bytes).expect("credential");
+            self
+        }
+    }
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn authority(entries: &[(&str, &str)]) -> Value {
+        Value::Array(
+            entries
+                .iter()
+                .enumerate()
+                .map(|(i, (principal, setting))| {
+                    json!({"principal":principal,"token_env":setting,"admin":i == 0})
+                })
+                .collect(),
+        )
+    }
+    fn load(
+        entries: &[(&str, &str)],
+        directory: Option<&Directory>,
+        environment: &[(&str, OsString)],
+    ) -> Result<Vec<(String, String, bool)>> {
+        let lookup = |name: &str| {
+            environment
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        };
+        principals(
+            &authority(entries),
+            directory.map(|d| d.0.as_path()),
+            &lookup,
+        )
+    }
+    fn text(value: &str) -> OsString {
+        value.into()
+    }
+    /// The refusal, checked to hold no token, no piece of an invented word and no decoded or
+    /// escaped invalid byte, in both its display and debug forms.
+    fn refusal(result: Result<Vec<(String, String, bool)>>) -> String {
+        let error = result.expect_err("startup must be refused");
+        let shown = [format!("{error:#}"), format!("{error:?}")];
+        for text in &shown {
+            assert!(!text.contains(WORD), "value exposed: {text}");
+            assert!(
+                !text.contains('\u{fffd}') && !text.contains("\\x"),
+                "{text}"
+            );
+        }
+        shown[0].clone()
+    }
+    fn digests(loaded: &[(String, String, bool)]) -> Vec<(&str, &str)> {
+        loaded
+            .iter()
+            .map(|(p, d, _)| (p.as_str(), d.as_str()))
+            .collect()
+    }
+
+    /// API-4, CNF-81: the environment alone, as before the credential-file source.
+    #[test]
+    fn tokens_from_the_environment_alone() {
+        let environment = [("TOKEN_A", text(FILE_A)), ("TOKEN_C", text(ENV_C))];
+        let entries = [("operator-a", "TOKEN_A"), ("operator-c", "TOKEN_C")];
+        for directory in [None, Some(Directory::new("environment-alone"))] {
+            let loaded = load(&entries, directory.as_ref(), &environment).unwrap();
+            assert_eq!(
+                digests(&loaded),
+                [
+                    ("operator-a", wire::digest(FILE_A.as_bytes()).as_str()),
+                    ("operator-c", wire::digest(ENV_C.as_bytes()).as_str())
+                ]
+            );
+            assert!(loaded[0].2 && !loaded[1].2);
+        }
+    }
+
+    /// API-4, CNF-81: credential files alone; one trailing newline is not part of the token.
+    #[test]
+    fn tokens_from_credential_files_alone() {
+        let directory = Directory::new("files-alone");
+        directory
+            .put("operator-tokens_TOKEN_A", FILE_A.as_bytes())
+            .put("operator-tokens_TOKEN_B", format!("{FILE_B}\n").as_bytes())
+            .put("database-url", b"not an operator token");
+        let entries = [("operator-a", "TOKEN_A"), ("operator-b", "TOKEN_B")];
+        let loaded = load(&entries, Some(&directory), &[]).unwrap();
+        assert_eq!(
+            digests(&loaded),
+            [
+                ("operator-a", wire::digest(FILE_A.as_bytes()).as_str()),
+                ("operator-b", wire::digest(FILE_B.as_bytes()).as_str())
+            ]
+        );
+    }
+
+    /// CNF-81: one startup that mixes the two sources authenticates a token from each.
+    #[test]
+    fn one_start_mixes_the_two_sources() {
+        let directory = Directory::new("mixed");
+        directory.put("operator-tokens_TOKEN_A", FILE_A.as_bytes());
+        let entries = [("operator-a", "TOKEN_A"), ("operator-c", "TOKEN_C")];
+        let loaded = load(&entries, Some(&directory), &[("TOKEN_C", text(ENV_C))]).unwrap();
+        assert_eq!(
+            digests(&loaded),
+            [
+                ("operator-a", wire::digest(FILE_A.as_bytes()).as_str()),
+                ("operator-c", wire::digest(ENV_C.as_bytes()).as_str())
+            ]
+        );
+    }
+
+    /// API-4: a name present in both sources fails startup, whatever either holds and before the
+    /// file's content is judged.
+    #[test]
+    fn a_name_in_both_sources_is_refused() {
+        let invalid = OsString::from_vec(b"inventedbytes\xff\xfe-0123456789abcdef".to_vec());
+        for (case, content) in [
+            ("both-valid", Some(FILE_A.as_bytes())),
+            (
+                "both-invalid-file",
+                Some(b"inventedbytes\xff-0123456789abcdef".as_slice()),
+            ),
+            ("both-short-file", Some(b"inventedtiny".as_slice())),
+            ("both-unreadable-file", None),
+        ] {
+            for environment in [text(ENV_C), invalid.clone(), text("inventedtiny")] {
+                let directory = Directory::new(case);
+                match content {
+                    Some(content) => {
+                        directory.put("operator-tokens_TOKEN_A", content);
+                    }
+                    None => std::fs::create_dir(directory.0.join("operator-tokens_TOKEN_A"))
+                        .expect("unreadable credential"),
+                }
+                let result = load(
+                    &[("operator-a", "TOKEN_A")],
+                    Some(&directory),
+                    &[("TOKEN_A", environment)],
+                );
+                assert_eq!(
+                    refusal(result),
+                    "TOKEN_A is set in the environment and as credential operator-tokens_TOKEN_A; \
+                     remove it from the environment file",
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// API-4, CNF-81: the same token for two identities fails startup, whichever source each came
+    /// from, and the refusal names both settings.
+    #[test]
+    fn a_duplicate_token_is_refused_across_and_within_sources() {
+        let directory = Directory::new("duplicates");
+        directory
+            .put("operator-tokens_TOKEN_A", format!("{FILE_A}\n").as_bytes())
+            .put("operator-tokens_TOKEN_B", FILE_A.as_bytes());
+        let across = load(
+            &[("operator-a", "TOKEN_A"), ("operator-c", "TOKEN_C")],
+            Some(&directory),
+            &[("TOKEN_C", text(FILE_A))],
+        );
+        assert_eq!(
+            refusal(across),
+            "operator tokens TOKEN_A and TOKEN_C are the same token"
+        );
+        let files = load(
+            &[("operator-a", "TOKEN_A"), ("operator-b", "TOKEN_B")],
+            Some(&directory),
+            &[],
+        );
+        assert_eq!(
+            refusal(files),
+            "operator tokens TOKEN_A and TOKEN_B are the same token"
+        );
+        let environment = load(
+            &[("operator-c", "TOKEN_C"), ("operator-d", "TOKEN_D")],
+            None,
+            &[("TOKEN_C", text(ENV_C)), ("TOKEN_D", text(ENV_C))],
+        );
+        assert_eq!(
+            refusal(environment),
+            "operator tokens TOKEN_C and TOKEN_D are the same token"
+        );
+        let shared = load(
+            &[("operator-c", "TOKEN_C"), ("operator-d", "TOKEN_C")],
+            None,
+            &[("TOKEN_C", text(ENV_C))],
+        );
+        assert_eq!(
+            refusal(shared),
+            "operator token TOKEN_C is named by more than one authority entry"
+        );
+        let principal = load(
+            &[("operator-c", "TOKEN_C"), ("operator-c", "TOKEN_D")],
+            None,
+            &[("TOKEN_C", text(ENV_C)), ("TOKEN_D", text(FILE_B))],
+        );
+        assert_eq!(
+            refusal(principal),
+            "duplicate operator principal operator-c"
+        );
+    }
+
+    /// API-4, CNF-81: the 24-byte floor holds for each source; the dropped newline does not count.
+    #[test]
+    fn the_length_floor_holds_for_each_source() {
+        let short = "invented-short-23-bytes";
+        assert_eq!(short.len(), TOKEN_FLOOR - 1);
+        let enough = "invented-short-24-bytes!";
+        assert_eq!(enough.len(), TOKEN_FLOOR);
+        let refused = "operator token TOKEN_A is shorter than 24 bytes";
+        let environment = load(
+            &[("operator-a", "TOKEN_A")],
+            None,
+            &[("TOKEN_A", text(short))],
+        );
+        assert_eq!(refusal(environment), refused);
+        for (case, content, accepted) in [
+            ("floor-short", short.to_owned(), false),
+            ("floor-short-newline", format!("{short}\n"), false),
+            ("floor-empty", String::new(), false),
+            ("floor-newline-only", "\n".to_owned(), false),
+            ("floor-exact", enough.to_owned(), true),
+            ("floor-exact-newline", format!("{enough}\n"), true),
+        ] {
+            let directory = Directory::new(case);
+            directory.put("operator-tokens_TOKEN_A", content.as_bytes());
+            let result = load(&[("operator-a", "TOKEN_A")], Some(&directory), &[]);
+            if accepted {
+                assert_eq!(
+                    result.unwrap()[0].1,
+                    wire::digest(enough.as_bytes()),
+                    "{case}"
+                );
+            } else {
+                assert_eq!(refusal(result), refused, "{case}");
+            }
+        }
+        let environment = load(
+            &[("operator-a", "TOKEN_A")],
+            None,
+            &[("TOKEN_A", text(enough))],
+        );
+        assert_eq!(environment.unwrap()[0].1, wire::digest(enough.as_bytes()));
+    }
+
+    /// D-79: exactly one trailing newline is dropped. White space left at the end, which no request
+    /// can carry (the HTTP parser trims the end of header values), refuses startup by name.
+    #[test]
+    fn only_one_trailing_newline_is_dropped() {
+        let directory = Directory::new("newline-one");
+        directory.put("operator-tokens_TOKEN_A", format!("{FILE_A}\n").as_bytes());
+        let loaded = load(&[("operator-a", "TOKEN_A")], Some(&directory), &[]).unwrap();
+        assert_eq!(loaded[0].1, wire::digest(FILE_A.as_bytes()));
+        // White space inside or at the start stays part of the token: a request carries it after
+        // `Bearer `.
+        for token in [
+            "invented token-with inner space".to_owned(),
+            format!(" {FILE_A}"),
+            format!("\t{FILE_A}"),
+        ] {
+            directory.put("operator-tokens_TOKEN_A", format!("{token}\n").as_bytes());
+            let loaded = load(&[("operator-a", "TOKEN_A")], Some(&directory), &[]).unwrap();
+            assert_eq!(loaded[0].1, wire::digest(token.as_bytes()), "{token:?}");
+        }
+        for (case, content) in [
+            ("newline-two", format!("{FILE_A}\n\n")),
+            ("newline-crlf", format!("{FILE_A}\r\n")),
+            ("newline-cr", format!("{FILE_A}\r")),
+            ("newline-space", format!("{FILE_A} ")),
+            ("newline-tab", format!("{FILE_A}\t\n")),
+        ] {
+            let directory = Directory::new(case);
+            directory.put("operator-tokens_TOKEN_A", content.as_bytes());
+            assert_eq!(
+                refusal(load(&[("operator-a", "TOKEN_A")], Some(&directory), &[])),
+                "credential operator-tokens_TOKEN_A (TOKEN_A) ends with white space, which no \
+                 request can carry",
+                "{case}"
+            );
+        }
+        // The environment value is used as it is, as before.
+        let environment = load(
+            &[("operator-a", "TOKEN_A")],
+            None,
+            &[("TOKEN_A", text(&format!("{FILE_A}\n")))],
+        );
+        assert_eq!(
+            environment.unwrap()[0].1,
+            wire::digest(format!("{FILE_A}\n").as_bytes())
+        );
+    }
+
+    /// SEC-3, pvr-vu57: a token whose bytes are not valid UTF-8 text is refused from either source
+    /// with a message that names the setting, and no byte or piece of it appears in the message.
+    /// The file route also delivers a valid credential first, so the refusal is about content that
+    /// was read, not a missing source.
+    #[test]
+    fn a_token_that_is_not_text_is_refused_without_its_bytes() {
+        for (case, value) in [
+            (
+                "bytes-before",
+                b"\xff\xfeinventedbytes-0123456789abcdef".to_vec(),
+            ),
+            (
+                "bytes-after",
+                b"inventedbytes-0123456789abcdef\xff\xfe".to_vec(),
+            ),
+            (
+                "bytes-around",
+                b"\xffinventedbytes-0123456789abcdef\xfe".to_vec(),
+            ),
+            ("bytes-only", vec![0xff; 32]),
+            (
+                "bytes-newline",
+                b"inventedbytes-0123456789abcdef\xc3\n".to_vec(),
+            ),
+        ] {
+            let directory = Directory::new(case);
+            directory
+                .put("operator-tokens_TOKEN_A", FILE_A.as_bytes())
+                .put("operator-tokens_TOKEN_B", &value);
+            let entries = [("operator-a", "TOKEN_A"), ("operator-b", "TOKEN_B")];
+            let file = load(&entries, Some(&directory), &[]);
+            assert_eq!(
+                refusal(file),
+                "credential operator-tokens_TOKEN_B (TOKEN_B) is not valid UTF-8 text",
+                "{case}"
+            );
+            let environment = load(
+                &entries,
+                None,
+                &[
+                    ("TOKEN_A", text(FILE_A)),
+                    ("TOKEN_B", OsString::from_vec(value)),
+                ],
+            );
+            assert_eq!(
+                refusal(environment),
+                "TOKEN_B is not valid UTF-8 text",
+                "{case}"
+            );
+        }
+    }
+
+    /// D-79: an unreadable credential and a missing token are refused by name; a name that is not
+    /// a setting name is never used in a path.
+    #[test]
+    fn file_cases_and_names_are_refused_by_name() {
+        let directory = Directory::new("unreadable");
+        std::fs::create_dir(directory.0.join("operator-tokens_TOKEN_A")).expect("directory");
+        assert_eq!(
+            refusal(load(&[("operator-a", "TOKEN_A")], Some(&directory), &[])),
+            "credential operator-tokens_TOKEN_A (TOKEN_A) cannot be read: is a directory"
+        );
+        let directory = Directory::new("missing");
+        assert_eq!(
+            refusal(load(&[("operator-a", "TOKEN_A")], Some(&directory), &[])),
+            "missing operator token TOKEN_A"
+        );
+        assert_eq!(
+            refusal(load(&[("operator-a", "TOKEN_A")], None, &[])),
+            "missing operator token TOKEN_A"
+        );
+        // A name that is not a setting name never becomes part of a path: with or without a
+        // credentials directory it is read from the environment, as before.
+        for name in [
+            "../TOKEN_A",
+            "TOKEN/A",
+            ".",
+            "..",
+            "",
+            "1TOKEN",
+            "TOKEN-A",
+            "TOKEN A",
+        ] {
+            for directory in [Some(&directory), None] {
+                let loaded = load(&[("operator-a", name)], directory, &[(name, text(ENV_C))]);
+                assert_eq!(
+                    loaded.unwrap()[0].1,
+                    wire::digest(ENV_C.as_bytes()),
+                    "{name:?}"
+                );
+            }
+        }
+        // So a token file under such a name is never read; it names no entry and is refused.
+        let directory = Directory::new("not-a-setting-name");
+        directory.put("operator-tokens_TOKEN-A", FILE_B.as_bytes());
+        std::fs::create_dir(directory.0.join("operator-tokens_..")).expect("directory");
+        directory.put("operator-tokens_../TOKEN_A", FILE_B.as_bytes());
+        for name in ["TOKEN-A", "../TOKEN_A"] {
+            assert!(
+                refusal(load(
+                    &[("operator-a", name)],
+                    Some(&directory),
+                    &[(name, text(ENV_C))]
+                ))
+                .ends_with(
+                    "matches no operator authority entry's setting name; name it in the \
+                     authority or remove its file"
+                ),
+                "{name:?}"
+            );
+        }
+    }
+
+    /// D-79: a token credential no entry names refuses startup; other credentials are ignored.
+    #[test]
+    fn a_token_credential_no_entry_names_is_refused() {
+        let directory = Directory::new("unnamed");
+        directory
+            .put("operator-tokens_TOKEN_A", FILE_A.as_bytes())
+            .put("operator-tokens_TOKEN_TYPO", FILE_B.as_bytes())
+            .put("database-url", b"not an operator token");
+        assert_eq!(
+            refusal(load(&[("operator-a", "TOKEN_A")], Some(&directory), &[])),
+            "credential operator-tokens_TOKEN_TYPO matches no operator authority entry's setting \
+             name; name it in the authority or remove its file"
+        );
+        // A token credential an entry names passes beside a token from the environment.
+        let directory = Directory::new("unnamed-other");
+        directory.put("operator-tokens_TOKEN_A", FILE_A.as_bytes());
+        let loaded = load(
+            &[("operator-a", "TOKEN_A"), ("operator-c", "TOKEN_C")],
+            Some(&directory),
+            &[("TOKEN_C", text(ENV_C))],
+        );
+        assert_eq!(loaded.unwrap().len(), 2);
     }
 }

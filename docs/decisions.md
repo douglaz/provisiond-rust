@@ -1,7 +1,7 @@
 # Implementation decisions
 
 This file records implementation and operating choices the pinned specification
-(`douglaz/provisiond@ac37c7cae5d3ff746515137774a4cdd5a3531375`) leaves open. A decision here never
+(`douglaz/provisiond@948115098169b1c6ca88ce00671d3088d4061d1e`) leaves open. A decision here never
 creates or changes a provisiond requirement. If a choice turns out to need a requirement change, stop
 the affected path and raise it against the specification instead.
 
@@ -2423,6 +2423,115 @@ pinned clause changes and nothing under `src/` does.
     `dev/11-wide-before`.
 - Added suite time: one W6 case of about 11-19 s as a focused run with harness setup. It does not wait
   out the 60 s negative window: like the ordinary step, it ages the wait end.
+
+### D-79. Operator tokens may come from a credential file, and the shipped API unit delivers them so
+
+**Owner decision 2026-12-02 (pvr-vu57), implementation choices local.** Asked whether the move of
+the pin and the code change should be one packet, the owner answered "Q12: A, with the mechanical
+re-pin as its own commit inside the same PR". The pin moved to `9481150`, where
+[API-4](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L135)
+lets an operator token come "through the environment or as a credential file that the deployment's
+supervisor delivers to the process without parsing its content, and in either case named — not
+valued — by the configuration", says "Each token MUST come from exactly one source: a name present in
+both MUST fail startup", and applies the floor and the duplicate check "whichever source each came
+from". The reason, measured on a systemd 262 user manager before the amendment: systemd parses the
+API's environment file before provisiond starts and repeats a refused line in its journal, token
+included, for a value that is not valid UTF-8 and for an assignment whose name is not valid. This
+supersedes D-73's last bullet: one fixed unit line can carry operator-chosen names.
+
+- **Unit.** `deploy/systemd/provisiond-api@.service` adds
+  `LoadCredential=operator-tokens:%h/.config/provisiond/%i-api-operator-tokens/`. With a directory,
+  systemd delivers each file in it as the credential `operator-tokens_<file name>`, unparsed; the
+  file name is the entry's `token_env`. A missing directory fails the start with
+  `status=243/CREDENTIALS`, so `docs/release.md` has the operator create it, empty when the listener
+  is off. The environment-file comment no longer says the unit holds no credentials.
+- **Source.** For each authority entry, `operator::token` reads
+  `$CREDENTIALS_DIRECTORY/operator-tokens_<token_env>` when it exists, else the environment setting,
+  as D-73 does for the database address. A name present in both refuses startup before the file's
+  content is judged, also when the file cannot be read or the environment value is not text (the
+  amended text; the drafting notes' outline judged the file first). With no credentials directory,
+  or no such file, the environment is read as before.
+- **Floor and duplicates.** The 24-byte floor applies to the token as used, after the newline rule.
+  The duplicate check compares digests across every entry, whichever source each came from; the
+  refusal names both settings, and one setting named by two entries has its own message.
+- **Newline.** One trailing `\n` in a file is not part of the token (D-73's rule for the address; an
+  editor adds the newline). The HTTP parser trims white space from the end of a header value
+  (`http::read`), so a file token that still ends with white space, a second newline or a `\r`
+  included, could never authenticate: it refuses startup by name instead. White space at the start
+  survives after `Bearer ` and stays part of the token. An environment value is used as it
+  is, as before, so a deployment that starts today still starts.
+- **Unnamed token file.** A credential `operator-tokens_<name>` whose name is not the setting name of
+  an entry refuses startup, naming the file, so a misspelt file name is not left silently unused.
+  Other credentials, such as `database-url`, are not judged. Nothing is read when the operator
+  listener is off.
+- **Name before path.** `token_env` becomes part of a path only when it is a setting name (ASCII
+  letters, digits and `_`, not starting with a digit), which rules out `/`, `.` and `..`. Any other
+  name cannot name a credential file and is read from the environment as before, with or without a
+  credentials directory, so such a deployment keeps working; a token file under such a name is
+  never read and is refused as unnamed.
+- **File cases.** An empty file fails the floor. A file that is not valid UTF-8 is refused as "not
+  valid UTF-8 text" and never decoded lossily, because the token arrives in an HTTP header (D-73's
+  choice for the address). An unreadable file is refused with the error kind only. A token in
+  neither source is refused as `missing operator token <name>` (it was the unnamed
+  `environment variable not found`).
+- **Messages (SEC-3).** Each names the setting and, for a file, the credential, never any part of a
+  token: `credential operator-tokens_<name> (<name>) is not valid UTF-8 text`, `... cannot be read:
+  <kind>`, `... ends with white space, which no request can carry`, `credential <file>
+  matches no operator authority entry's setting name; ...`, `<name> is set in the environment and as
+  credential operator-tokens_<name>; remove it from the environment file`, `operator token <name> is
+  shorter than 24 bytes`, `operator tokens <a> and
+  <b> are the same token`, `operator token <name> is named by more than one authority entry`,
+  `duplicate operator principal <principal>`, and the environment's unchanged `<name> is not valid
+  UTF-8 text`. The token is dropped once hashed; only its digest is kept (SEC-2).
+- **Unchanged.** Provider credentials stay environment-only (OVR-7, SEC-1). The authority file format,
+  the operator listener and every earlier refusal are unchanged.
+- **Release notes.** `docs/release.md` gives the token directory and the move of existing tokens:
+  remove every token line from every environment file systemd parses for the API, malformed lines
+  included, before the first start of the new release; search the journal for the two systemd
+  messages and replace every token they exposed, restarting each API that started with it; mind
+  journal retention and forwarding; remove old values from what a restart or rollback reads again.
+- **Tests.** Ten unit tests in `api::operator::tests` (each source alone, a mixed start, a name in
+  both, duplicates across and within sources, the floor from each source, the newline rule, bytes that
+  are not text, the file and name cases, an unnamed token file), each refusal checked to hold no
+  piece of an invented value, no U+FFFD and no escape; `shipped_api_unit_passes_operator_tokens_as_credentials`;
+  and two arms of `w4_round2.startup` that start the real binary with a credentials directory and
+  check its captured stdout and stderr for the invented words and the invalid bytes.
+- **Runs, 2026-12-02,** on base `f49e5ef` plus this change before commit (the tested files are those
+  of this change), Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1, cargo 1.97.0 and a
+  systemd 262 user manager. systemd 260, the version the unit's profile names: not run.
+  - `nix develop --command bash tools/check.sh` exited 0, on the move of the pin alone and on the
+    whole change; `cargo test --locked --lib api::operator::tests` exited 0 (ten tests).
+  - `python3 tests/postgres/harness.py --phase workflow --case w4_api_startup --seed 20261202`
+    exited 0 in 67.5 s, and in 68.8 s and 52.2 s after the review's repairs; both credential arms
+    recorded no exposed value. The same command on the base with only the new arms added exited 1
+    at the arm's own assertion (`credential-not-text`): the base ignores the credential file and
+    fails on the missing setting instead.
+  - With each of six rules broken in turn (the both-sources check moved after the read, the value
+    added to the not-text message, the newline rule removed, the white-space check, the unnamed-file
+    check and the name check disabled), its unit test failed at its assertion.
+  - Every existing case that starts the API with operator tokens: `--phase controls --case
+    w6_controls` and `--case w7_controls` (`--jobs 2`) exited 0 in 127.3 s and 160.8 s after the
+    repairs (131.2 s and 161.3 s before). `--phase w6` exited 0 in 822.6 s.
+    `--phase w7` at the default six jobs exited 1 twice, in 359.6 s (`w7_interruptions`: "fault never
+    activated: store COMMIT"; `w7_lossy_late_poll`: the recovery binary's whole pool checkout
+    deadline elapsed) and in 453.3 s (17 cases, nearly all that same checkout deadline in the API,
+    engine or recovery, with the machine's load average near 39 from unrelated jobs). Both first
+    failures exited 0 as focused cases, and `--phase w7 --jobs 1` exited 0 in 550.5 s. No failure
+    involved an operator token; the two default-jobs results are recorded as failed and
+    inconclusive, not as passes.
+  - The packet's live driver, which starts the shipped unit's copy as a user unit, exited 0 in
+    failing mode on the base in 22.4 s (the made-up token was in the started unit's log), and in
+    passing mode on this change in 147.7 s with all 62 checks held: tokens from files, from the
+    environment and from both in one start authenticate; a name in both, a duplicate across sources,
+    a short token and bytes that are not text each refuse the start by name; no form of any made-up
+    token was in the started units' logs, their events or the run's files; nothing was left behind.
+    A run stopped after 50 s cleaned up and failed its verdict; a run that was not its unit's main
+    process started nothing, signalled nothing and failed.
+  - Raw records are kept outside the repository, in the packet's run folders `f1` to `f6`, `c1`,
+    `red1`, `mutations` to `mutations-3` and the driver folders `d9` to `d12`.
+- Added iteration time: about one second (ten unit tests and one unit-file test in
+  `tools/check.sh`); the `w4_round2.startup` arms run in the workflow phase, not in the iteration
+  check, and add about 0.2 s there.
 
 ### D-6 provisional W2 parameters — measured local prototype
 

@@ -1,6 +1,6 @@
 # Scope
 
-Specification pin: `douglaz/provisiond@ac37c7cae5d3ff746515137774a4cdd5a3531375` (see
+Specification pin: `douglaz/provisiond@948115098169b1c6ca88ce00671d3088d4061d1e` (see
 `spec-lock.json`). The pinned requirement bodies own every behavioural rule. This file records what
 this repository does and does not claim; it adds no requirement of its own.
 
