@@ -1,10 +1,6 @@
 //! API-4/5/27/48/64/68, WIR-34/35/51/55: isolated operator authority.
 use super::*;
-use std::{
-    ffi::OsString,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::Path};
 
 pub(super) struct Authority {
     pub address: SocketAddr,
@@ -31,7 +27,8 @@ impl Authority {
         let address = http::loopback(&address)?;
         let path = crate::entry::var("PROVISIOND_OPERATOR_AUTHORITY")?;
         let config: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        let directory = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+        // D-80 (pvr-qe54): the rule `entry::database_url` follows, also for the unnamed-file check.
+        let directory = crate::entry::credentials_directory();
         let principals = principals(&config, directory.as_deref(), &|name: &str| {
             std::env::var_os(name)
         })?;
@@ -121,7 +118,8 @@ fn principals(
 
 /// API-4: one token, from the credential file `operator-tokens_<setting>` when the supervisor
 /// delivered it, otherwise from the environment setting. A name present in both refuses startup
-/// before the file's content is judged. One trailing newline in a file is not part of the token.
+/// before the file's content is judged. One trailing newline in a file is not part of the token;
+/// a file token that still holds a line break anywhere refuses startup (D-79, D-80).
 fn token(setting: &str, directory: Option<&Path>, environment: Environment) -> Result<String> {
     // D-79: the name becomes part of a path only when it is a plain setting name, which rules out
     // `/`, `.`, `..` and every other path component. Any other name cannot name a credential file
@@ -159,6 +157,13 @@ fn token(setting: &str, directory: Option<&Path>, environment: Environment) -> R
     ensure!(
         token.trim_end() == token,
         "credential {credential} ({setting}) ends with white space, which no request can carry"
+    );
+    // D-80 (pvr-yy3j): a header line ends at CR LF (`http::read`), and a header value may hold
+    // neither CR nor LF, so a token with either at its start or inside it could never authenticate
+    // either. The message names the setting and the credential only (SEC-3).
+    ensure!(
+        !token.contains(['\r', '\n']),
+        "credential {credential} ({setting}) holds a line break, which no request can carry"
     );
     Ok(token)
 }
@@ -782,7 +787,8 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::ffi::OsStringExt;
+    use crate::entry::child;
+    use std::{os::unix::ffi::OsStringExt, path::PathBuf};
 
     // Invented words, no credentials. Every token is at least the 24-byte floor.
     const FILE_A: &str = "inventedfiletokenalpha-0123456789";
@@ -1101,6 +1107,113 @@ mod tests {
             environment.unwrap()[0].1,
             wire::digest(format!("{FILE_A}\n").as_bytes())
         );
+    }
+
+    /// D-80 (pvr-yy3j): after the one-newline rule, a file token that holds CR or LF at its start
+    /// or inside it refuses startup by name, with no part of the token in the message.
+    #[test]
+    fn a_file_token_holding_a_line_break_is_refused() {
+        for (case, content) in [
+            ("break-leading-crlf", format!("\r\n{FILE_A}\n")),
+            (
+                "break-inner-crlf",
+                "invented-token\r\nwith-a-break-0123\n".to_owned(),
+            ),
+            (
+                "break-inner-cr",
+                "invented-token\rwith-a-break-0123".to_owned(),
+            ),
+            (
+                "break-inner-lf",
+                "invented-token\nwith-a-break-0123\n".to_owned(),
+            ),
+            ("break-leading-cr", format!("\r{FILE_A}")),
+            ("break-leading-lf", format!("\n{FILE_A}")),
+        ] {
+            let directory = Directory::new(case);
+            directory.put("operator-tokens_TOKEN_A", content.as_bytes());
+            assert_eq!(
+                refusal(load(&[("operator-a", "TOKEN_A")], Some(&directory), &[])),
+                "credential operator-tokens_TOKEN_A (TOKEN_A) holds a line break, which no request \
+                 can carry",
+                "{case}"
+            );
+        }
+        // A file that ends in CR LF is refused as before, by the white-space rule.
+        let directory = Directory::new("break-trailing-crlf");
+        directory.put(
+            "operator-tokens_TOKEN_A",
+            format!("{FILE_A}\r\n").as_bytes(),
+        );
+        assert!(
+            refusal(load(&[("operator-a", "TOKEN_A")], Some(&directory), &[]))
+                .ends_with("ends with white space, which no request can carry")
+        );
+        // Well-formed tokens still load, one with a leading space included.
+        for token in [FILE_A.to_owned(), format!(" {FILE_A}")] {
+            directory.put("operator-tokens_TOKEN_A", format!("{token}\n").as_bytes());
+            let loaded = load(&[("operator-a", "TOKEN_A")], Some(&directory), &[]).unwrap();
+            assert_eq!(loaded[0].1, wire::digest(token.as_bytes()), "{token:?}");
+        }
+        // The environment value is used as it is, as before.
+        let token = format!("\r\n{FILE_A}");
+        let environment = load(
+            &[("operator-a", "TOKEN_A")],
+            None,
+            &[("TOKEN_A", text(&token))],
+        );
+        assert_eq!(environment.unwrap()[0].1, wire::digest(token.as_bytes()));
+    }
+
+    /// D-80 (pvr-qe54): an empty or relative CREDENTIALS_DIRECTORY is treated as unset, so neither
+    /// a token file nor an unnamed token file in the working directory is read, and the token
+    /// comes from the environment. The real `Authority::load` runs in a child process whose
+    /// working directory holds those files; an absolute directory is still read.
+    #[test]
+    fn an_empty_or_relative_credentials_directory_is_unset() {
+        const NAME: &str =
+            "api::operator::tests::an_empty_or_relative_credentials_directory_is_unset";
+        if child::inside() {
+            let loaded = Authority::load()
+                .map(|authority| {
+                    let principals = authority.expect("operator listener").principals;
+                    principals
+                        .into_iter()
+                        .map(|(_, digest, _)| digest)
+                        .collect()
+                })
+                .map_err(|error| format!("{error:#}"));
+            let expected = std::env::var("PROVISIOND_TEST_EXPECT")
+                .map(|token| vec![wire::digest(token.as_bytes())])
+                .map_err(|_| "missing operator token TOKEN_A".to_owned());
+            assert_eq!(loaded, expected);
+            return;
+        }
+        let root = child::Root::new("operator-credentials-directory");
+        let authority = authority(&[("operator-a", "TOKEN_A")]).to_string();
+        root.put("authority.json", authority.as_bytes())
+            .put("operator-tokens_TOKEN_A", FILE_A.as_bytes())
+            .put("operator-tokens_TOKEN_TYPO", FILE_B.as_bytes())
+            .put("credentials/operator-tokens_TOKEN_A", FILE_A.as_bytes())
+            .put("credentials/operator-tokens_TOKEN_TYPO", FILE_B.as_bytes())
+            .put("delivered/operator-tokens_TOKEN_A", FILE_A.as_bytes());
+        let path = |name: &str| root.0.join(name).into_os_string();
+        let run = |directory: OsString, environment: Option<&str>, expected: Option<&str>| {
+            let mut settings = vec![
+                ("PROVISIOND_OPERATOR_LISTEN", OsString::from("127.0.0.1:1")),
+                ("PROVISIOND_OPERATOR_AUTHORITY", path("authority.json")),
+                ("CREDENTIALS_DIRECTORY", directory),
+            ];
+            settings.extend(environment.map(|token| ("TOKEN_A", text(token))));
+            settings.extend(expected.map(|token| ("PROVISIOND_TEST_EXPECT", text(token))));
+            child::run(NAME, &root, &settings)
+        };
+        for directory in ["", "credentials", "./credentials"] {
+            run(text(directory), Some(ENV_C), Some(ENV_C));
+            run(text(directory), None, None);
+        }
+        // The control: an absolute directory is the supervisor's, and its token file is read.
+        run(path("delivered"), None, Some(FILE_A));
     }
 
     /// SEC-3, pvr-vu57: a token whose bytes are not valid UTF-8 text is refused from either source

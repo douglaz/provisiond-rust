@@ -1,7 +1,7 @@
 //! STO-13: explicit local-prototype entry configuration and compatibility checks.
 use crate::store::{Process, Settings, Store, Trace, migration::MigrationOptions};
 use anyhow::{Context, Result, ensure};
-use std::{env, sync::Arc, time::Duration};
+use std::{env, ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 /// No deployment defaults are selected by the prototype. This named profile uses
 /// D-6's provisional local fixture settings and cannot contact external providers.
@@ -69,13 +69,24 @@ const DATABASE_SETTING: &str = "PROVISIOND_DATABASE_URL";
 /// The credential `deploy/systemd/` units load with `LoadCredential=database-url:...`.
 const DATABASE_CREDENTIAL: &str = "database-url";
 
+/// D-73, D-79, D-80 (pvr-qe54): the credentials directory the supervisor delivered, for every
+/// credential reader. systemd only ever sets an absolute path. An empty or relative value would
+/// resolve against the working directory, so it is treated as unset and each setting is read from
+/// the environment as before.
+pub(crate) fn credentials_directory() -> Option<PathBuf> {
+    credentials_path(env::var_os("CREDENTIALS_DIRECTORY"))
+}
+fn credentials_path(value: Option<OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
 /// SEC-3, pvr-w6nq: the shipped units pass the database address as a systemd credential, because
 /// systemd itself repeats an environment-file value that is not valid UTF-8 in the journal. Without
 /// that credential (development, tests, a shell that sources a settings file) the environment
 /// setting is read as before.
 fn database_url() -> Result<String> {
-    let credential = env::var_os("CREDENTIALS_DIRECTORY")
-        .map(|directory| std::fs::read(std::path::Path::new(&directory).join(DATABASE_CREDENTIAL)));
+    let credential =
+        credentials_directory().map(|directory| std::fs::read(directory.join(DATABASE_CREDENTIAL)));
     database_address(credential, env::var(DATABASE_SETTING))
 }
 /// A credential that is present wins only alone: an address also left in the environment refuses
@@ -196,6 +207,64 @@ pub fn alarm(component: &str, message: &str, threshold_ms: u64) {
     );
 }
 
+/// D-80 (pvr-qe54) tests: a check that needs a real working directory and real settings runs in
+/// a child process of the test binary, so the test process changes neither.
+#[cfg(test)]
+pub(crate) mod child {
+    use std::{ffi::OsString, path::PathBuf};
+
+    const MARK: &str = "PROVISIOND_TEST_CHILD";
+
+    /// True in the child, which then does its test's check and nothing else.
+    pub fn inside() -> bool {
+        std::env::var_os(MARK).is_some()
+    }
+
+    /// A private working directory for the child, removed when dropped.
+    pub struct Root(pub PathBuf);
+    impl Root {
+        pub fn new(case: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "provisiond-working-directory-{}-{case}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("working directory");
+            Self(path)
+        }
+        pub fn put(&self, name: &str, bytes: &[u8]) -> &Self {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            std::fs::write(path, bytes).expect("file");
+            self
+        }
+    }
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs the test `name` alone in a child whose working directory is `root` and whose
+    /// environment holds only `settings`, and requires it to pass.
+    pub fn run(name: &str, root: &Root, settings: &[(&str, OsString)]) {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
+            .current_dir(&root.0)
+            .env_clear()
+            .env(MARK, "1")
+            .envs(settings.iter().map(|(key, value)| (key, value)))
+            .output()
+            .expect("child test");
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && shown.contains("1 passed"),
+            "child {name} with {settings:?}:\n{shown}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +370,59 @@ mod tests {
             shown(error),
             "PROVISIOND_DATABASE_URL is not valid UTF-8 text"
         );
+    }
+
+    /// D-80 (pvr-qe54): only an absolute CREDENTIALS_DIRECTORY is a credentials directory. An
+    /// empty or relative one is treated as unset, so the real `database_url`, run in a child
+    /// process, reads the environment setting and never a `database-url` file in its working
+    /// directory; an absolute directory is still read.
+    #[test]
+    fn an_empty_or_relative_credentials_directory_is_unset() {
+        const NAME: &str = "entry::tests::an_empty_or_relative_credentials_directory_is_unset";
+        if child::inside() {
+            let expected = env::var("PROVISIOND_TEST_EXPECT")
+                .map_err(|_| "missing PROVISIOND_DATABASE_URL".to_owned());
+            assert_eq!(
+                database_url().map_err(|error| format!("{error:#}")),
+                expected
+            );
+            return;
+        }
+        for value in [
+            "",
+            "credentials",
+            "./credentials",
+            "../credentials",
+            "relative/",
+        ] {
+            assert_eq!(credentials_path(Some(value.into())), None, "{value:?}");
+        }
+        assert_eq!(credentials_path(None), None);
+        assert_eq!(
+            credentials_path(Some("/run/credentials/provisiond".into())),
+            Some(PathBuf::from("/run/credentials/provisiond"))
+        );
+        let root = child::Root::new("database-credentials-directory");
+        let found = "host=127.0.0.1 dbname=invented-working-directory";
+        root.put(DATABASE_CREDENTIAL, found.as_bytes())
+            .put("credentials/database-url", found.as_bytes())
+            .put(
+                "delivered/database-url",
+                b"host=127.0.0.1 dbname=delivered\n",
+            );
+        let run = |directory: OsString, address: Option<&str>, expected: Option<&str>| {
+            let mut settings = vec![("CREDENTIALS_DIRECTORY", directory)];
+            settings.extend(address.map(|address| (DATABASE_SETTING, address.into())));
+            settings.extend(expected.map(|address| ("PROVISIOND_TEST_EXPECT", address.into())));
+            child::run(NAME, &root, &settings);
+        };
+        let environment = "host=127.0.0.1 dbname=environment";
+        for directory in ["", "credentials", "./credentials"] {
+            run(directory.into(), Some(environment), Some(environment));
+            run(directory.into(), None, None);
+        }
+        // The control: an absolute directory is the supervisor's, and its credential is read.
+        let delivered = root.0.join("delivered").into_os_string();
+        run(delivered, None, Some("host=127.0.0.1 dbname=delivered"));
     }
 }
