@@ -511,15 +511,33 @@ This row covers only startup setting reads that fail because a value is not vali
 shipped units deliver the database address. It makes no whole-requirement SEC-3 claim and records no
 run in this repository.
 
-At this pin,
-[API-4](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L135)
-and
-[CNF-81](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/10-conformance-checklist.md#L599)
-also let an operator token come from a credential file the deployment's supervisor delivers, and
-require a name present in both sources to fail startup. This build still reads operator tokens from
-the environment only: the credential-file source, the refusal of a name present in both and the
-CNF-81 checks for tokens supplied as files are not implemented.
+Operator tokens from the environment or a credential file have their own section below.
 
 | Requirement / recorded arm | Pinned source | Implementation symbol | Validation symbol / observation | Evidence | Status |
 |---|---|---|---|---|---|
 | SEC-3 — a setting that is not valid UTF-8 is named, never repeated: the database address (pvr-2g0) and each operator token, including a `token_env` that names a setting the API reads first (pvr-r7ov); the shipped units pass the database address as a systemd credential, not through the environment file whose invalid text systemd repeats, and a credential that cannot be read or decoded is named, never repeated (pvr-w6nq) | [07-security-requirements.md:34](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L34) | `entry::read_setting`, `entry::not_unicode`, `entry::var`, `entry::database_url`, `entry::database_address`; `LoadCredential=` in `deploy/systemd/`; callers `operator::Authority::load`, `Parameters::load`, `api::serve` | `entry::tests::invalid_utf8_token_setting_is_named_without_its_value`, `entry::tests::database_address_credential_is_named_without_its_value`, `invalid_utf8_settings_are_named_without_exposing_values`, `invalid_utf8_database_credential_is_named_without_exposing_it`, `shipped_units_pass_the_database_address_as_a_credential` (`tests/entry_points.rs`), `w4_round2.startup` operator-token arm | Implementation only; no recorded evidence in this repository | implemented |
+
+## Operator tokens from the environment or a credential file
+
+These rows cover how the API reads operator tokens at startup (pvr-vu57, D-79). Evidence: none
+recorded in this repository; the runs are listed in D-79. A row here makes no whole-requirement claim
+beyond the arm it names.
+
+| Requirement / recorded arm | Pinned source | Implementation symbol | Validation symbol / observation | Evidence | Status |
+|---|---|---|---|---|---|
+| API-4 — each operator token from the environment or a credential file the supervisor delivers unparsed, named by `token_env`; exactly one source per token, a name present in both fails startup; the 24-byte floor and the duplicate check whichever source each came from | [04-api-contract.md:135](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L135) | `operator::principals`, `operator::token`, `operator::environment_token`, `operator::unnamed_token_credentials`; `LoadCredential=operator-tokens:` in `deploy/systemd/provisiond-api@.service` | `api::operator::tests` (ten tests), `shipped_api_unit_passes_operator_tokens_as_credentials` (`tests/entry_points.rs`), `w4_round2.startup` operator-credential arms | Implementation only; no recorded evidence in this repository | implemented |
+| SEC-2, API-3, API-5, API-39, WIR-5 — only the operator token's digest is kept, derived at startup from either source; the token is dropped once hashed | [07-security-requirements.md:29](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L29), [04-api-contract.md:84](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L84), [04-api-contract.md:157](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L157), [04-api-contract.md:93](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L93), [13-wire-contract.md:76](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L76) | `operator::principals`, `Authority::authenticate` | `tokens_from_the_environment_alone`, `tokens_from_credential_files_alone`, `one_start_mixes_the_two_sources` (digest per principal) | Implementation only; no recorded evidence in this repository | implemented |
+| SEC-3 — every refusal names the setting (and the credential), never any part of a token, whatever bytes it holds | [07-security-requirements.md:34](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L34) | `operator::token`, `operator::environment_token`, `entry::not_unicode` | `a_token_that_is_not_text_is_refused_without_its_bytes` and the `refusal` check in every refusal test; `w4_round2.startup` operator-credential arms (captured stdout and stderr of the real binary) | Implementation only; no recorded evidence in this repository | implemented |
+
+CNF-81 as amended, check by check
+([10-conformance-checklist.md:599](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/10-conformance-checklist.md#L599)):
+
+| CNF-81 check | Test that shows it | Status |
+|---|---|---|
+| Operator credentials come only from the environment or a credential file the supervisor delivers unparsed, each named, not valued, by the configuration | `tokens_from_the_environment_alone`, `tokens_from_credential_files_alone`, `shipped_api_unit_passes_operator_tokens_as_credentials` | implemented |
+| No runtime-issued customer credential can become one | `Authority::exclude_customer_credentials` exists; no test in this repository shows it | not demonstrated; not shown by this slice |
+| A token supplied through the environment authenticates | `tokens_from_the_environment_alone` (the digest the operator listener compares); end to end only in the existing W6 and W7 cases, which start the API with environment tokens | implemented |
+| Separate startups fail, naming the setting and never the token, for an environment token below the floor and for one duplicated across identities | `the_length_floor_holds_for_each_source`, `a_duplicate_token_is_refused_across_and_within_sources` | implemented |
+| The same for tokens supplied as files: a file token authenticates, and the floor and the duplicate check refuse by name | `tokens_from_credential_files_alone`, `the_length_floor_holds_for_each_source`, `a_duplicate_token_is_refused_across_and_within_sources` | implemented |
+| One startup that mixes the two sources authenticates a token from each | `one_start_mixes_the_two_sources` | implemented |
+| Separate startups fail for a name present in both sources and for a token duplicated across the two sources | `a_name_in_both_sources_is_refused`, `a_duplicate_token_is_refused_across_and_within_sources`, `w4_round2.startup` `credential-and-environment` arm | implemented |

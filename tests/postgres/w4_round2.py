@@ -168,12 +168,38 @@ def startup(w):
         assert p.returncode==1 and not exposed,'SEC-3 operator token setting value must not appear in a startup diagnostic'
         assert any(line.startswith(b'provisiond api: ') and line.endswith(setting.encode()+b' is not valid UTF-8 text')
                    for line in p.error.read_bytes().splitlines())
+    # SEC-3, API-4, pvr-vu57: a token credential file whose bytes are not valid text, or whose name
+    # is also set in the environment, is refused by name, and none of its bytes, nor the valid
+    # credential read first in the same start, appears in the captured output. Invented words.
+    credentials=w.h.root/'startup-operator-credentials'
+    credentials.mkdir()
+    valid=b'inventedvalidcredential-0123456789'
+    (credentials/'operator-tokens_TEST_STARTUP_VALID').write_bytes(valid+b'\n')
+    authority.write_text(json.dumps([dict(principal='operator-a',token_env='TEST_STARTUP_VALID',admin=True),
+                                     dict(principal='operator-b',token_env='TEST_STARTUP_OPERATOR',admin=False)]))
+    credential='operator-tokens_TEST_STARTUP_OPERATOR'
+    for label,value,extra,expected in [
+            ('credential-not-text',b'\xff\xfe'+word+b'-0123456789\xfe',{},
+             f'credential {credential} (TEST_STARTUP_OPERATOR) is not valid UTF-8 text'),
+            ('credential-and-environment',word+b'-file-0123456789',{'TEST_STARTUP_OPERATOR':word+b'-environment-0123'},
+             f'TEST_STARTUP_OPERATOR is set in the environment and as credential {credential}; remove it from the environment file')]:
+        (credentials/credential).write_bytes(value)
+        env=dict(base,PROVISIOND_OPERATOR_LISTEN=f'127.0.0.1:{w.h.ports[7]}',
+                 PROVISIOND_OPERATOR_AUTHORITY=str(authority),CREDENTIALS_DIRECTORY=str(credentials),**extra)
+        p=run('startup-operator-'+label,env);p.wait(timeout=5)
+        streams=p.log.read_bytes()+p.error.read_bytes()
+        exposed=[piece for piece in [word,valid,b'\xff',b'\xfe',b'\xef\xbf\xbd',b'\\xff',b'\\u00ff',b'\\ufffd'] if piece in streams]
+        w.h.event('operator_token_credential_startup_observed',case=label,exit_status=p.returncode,
+                  captured_bytes=len(streams),value_exposed=bool(exposed))
+        assert p.returncode==1 and not exposed,'SEC-3 operator token credential must not appear in a startup diagnostic'
+        assert any(line.startswith(b'provisiond api: ') and line.endswith(expected.encode())
+                   for line in p.error.read_bytes().splitlines()),label
     env=dict(base)
     for var in ['PROVISIOND_LOCAL_PARAMETERS','PROVISIOND_API_LISTEN','PROVISIOND_RAIL_SIMULATOR']:env.pop(var,None)
     p=run('schema-only-without-service',env,['--check-schema']);assert p.wait(timeout=5)==0
     assert w.build_identity(w.h.target/'debug/api',w.builds['api']['features'])==w.builds['api']
     w.launch_api();w.request('OPTIONS','/v1/machines')
-    w.h.results.append(dict(test='W4-required-startup-configuration',result='pass',default_binary=True,negative_cases=8,operator_token_cases=4))
+    w.h.results.append(dict(test='W4-required-startup-configuration',result='pass',default_binary=True,negative_cases=8,operator_token_cases=4,operator_credential_cases=2))
 
 
 def clean_failure(w,p,assertion):
