@@ -298,18 +298,35 @@ def caller_delete(w):
     assert final['machine']['state']=='deleted' and final['machine']['meter_stopped_at'] is not None
     assert all(c['state']=='closed' for c in final['commitments'])
     assert final['operation']['write_started_at'] is not None
-    assert w.request('POST',path,{'acknowledge_destruction':True},t,'caller-delete-key',status=202)['id']==op
+    def views():
+        """The customer's detail and listing row, the replay under the same key, the operator's detail."""
+        return dict(replay=w.request('POST',path,{'acknowledge_destruction':True},t,'caller-delete-key',status=202),
+            customer=w.request('GET','/v1/operations/'+op,tenant=t),
+            listing=next(row for row in w.request('GET','/v1/operations?limit=100',tenant=t)['operations'] if row['id']==op),
+            operator=operator(w,'/v1/operations/'+op,method='GET'))
+    # pvr-t5jj, WIR-10b (D-84): the ordinary gone success stores {} and every view of it shows {}.
+    succeeded=views()
+    assert all(v['id']==op and v['status']=='succeeded' and v['result']=={} for v in succeeded.values()),succeeded
+    assert final['operation']['result']=={},final['operation']['result']
     w.h.event('w6_causal_trace',scenario=w.case,operation=op,boundary='gone reply at observation instant',snapshot=final,provider=external(w,op))
     assert len([e for e in external(w,op) if e['stage']=='delete_accepted'])==1
     # Already-gone has no mutation and no marker.
     other=deletion(w,t,machine,'already-gone-key');w.start_engine();w.wait_status(other,'succeeded');w.stop_engine()
-    assert operation_state(w,other)['operation']['write_started_at'] is None
+    already=operation_state(w,other)['operation']
+    assert already['write_started_at'] is None
+    # OPS-41 step 1: its result records that no mutation was required, unchanged by pvr-t5jj.
+    assert already['result']=={'no_mutation_required':True},already['result']
     assert not [e for e in external(w,other) if e['stage']=='delete_accepted']
     # The delete's record and its replay's under the same key: accepted, then replayed, never succeeded.
     deletes=[(e['outcome'],e['status'],e['operation_id']) for e in records(verb='delete',machine_id=machine) if e['operation_id']]
     assert deletes==[('accepted',202,op),('replayed',202,op),('accepted',202,other)],deletes
     for e in records(verb='delete',machine_id=machine):
         audited(w,e['correlation_id'],principal=tenant,credential='spending',operation_kind='delete')
+    # pvr-t5jj (D-84): a succeeded delete stored before that change holds {"gone": true}. Such a row
+    # is not rewritten; its detail, listing row, replay and operator detail answer with what it holds.
+    assert w.h.sql(f"""UPDATE provisiond.operations SET result='{{"gone":true}}' WHERE id='{op}' AND status='succeeded' AND result='{{}}'::jsonb RETURNING id""").splitlines()[0]==op
+    stored=views()
+    assert all(v['id']==op and v['status']=='succeeded' and v['result']=={'gone':True} for v in stored.values()),stored
     # A matching replay refused as gone still names its operation and machine: the delete's receipt
     # horizon moved into the past in this run's database.
     w.h.sql(f"UPDATE provisiond.idempotency_records SET expires_at=clock_timestamp()-interval '1 second' WHERE scope_id='{tenant}' AND key='caller-delete-key'")
