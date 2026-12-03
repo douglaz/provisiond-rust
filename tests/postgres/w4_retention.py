@@ -167,6 +167,14 @@ def _retention(w):
     a_gone=gone(w,t,'retention-settled',body,a,effective['wire'])
     gone(w,t,'retention-alias',body,a,effective['wire'])
     eventually(lambda:h.sql(f"SELECT count(*) FROM provisiond.operations WHERE id='{a}'")=='0')
+    # pvr-jehj, SEC-32 (D-83): a create replay refused as gone after physical retirement still
+    # names its operation and the machine its retired row keeps.
+    from workflow import audited
+    machine=h.sql(f"SELECT machine_id FROM provisiond.retired_operations WHERE id='{a}'")
+    assert machine
+    retired=w.request('POST','/v1/machines',body,t,'retention-settled',status=410)
+    audited(w,retired['correlation_id'],principal=t['tenant_id'],verb='create',outcome='replayed',error_kind='gone',
+        operation_id=a,operation_kind='create',machine_id=machine)
     assert protected(w,t)==before
     assert h.sql(f"SELECT count(*) FROM provisiond.idempotency_records WHERE resource_id='{a}'")=='3'
     assert h.sql(f"SELECT reserved_sats||':'||state FROM provisiond.commitments WHERE operation_id='{b}'")=='43:open'

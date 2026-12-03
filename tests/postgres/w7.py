@@ -834,18 +834,35 @@ def default_hooks(w):
 
 def credentials(w):
     import concurrent.futures
+    from workflow import audited, unaudited, records_once, secrets_unprinted
     h=w.h;tenant=w.enrol()
     # pvr-2ha, API-37/55: WIR-12's fixture text at the pin (13-wire-contract.md:465), made true below.
     assert tenant['disclosures'][0]=={'code':'store_both_secrets','text':'These are shown once. Store the recovery credential where your everyday agent cannot reach it; it is the only thing that can revoke a stolen token.'}
-    token=tenant['spending_token'];recovery=tenant['recovery_credential']
-    code,_,_=http(h.ports[4],'POST','/v1/recovery/revoke',token=token,key='bad-body-auth-first',raw=b'{broken')
+    token=tenant['spending_token'];recovery=tenant['recovery_credential'];id=tenant['tenant_id']
+    # pvr-jehj, SEC-32 (D-83): the signup's one record names the tenant it created, with no
+    # caller identity; a refused signup and a wrong token keep only the generic access line.
+    signups=[e for e in w.events('api','customer_audit') if e.get('verb')=='signup' and e.get('tenant')==id]
+    assert len(signups)==1,signups
+    audited(w,signups[0]['correlation_id'],principal=None,credential=None,credential_generation=None,
+        outcome='succeeded',status=200,operation_id=None,operation_kind=None,machine_id=None,error_kind=None)
+    unaudited(w,w.request('POST','/v1/enrol',{'admission_token':'pvd_a_0.unknown.invalid'},status=400)['correlation_id'])
+    unaudited(w,w.request('POST','/v1/machines',{},'audit-wrong-token',key='audit-wrong-token-key',status=401)['correlation_id'])
+    code,value,_=http(h.ports[4],'POST','/v1/recovery/revoke',token=token,key='bad-body-auth-first',raw=b'{broken')
     assert code==401,'API-56 spending credential cannot reach recovery validation'
-    w.request('POST','/v1/recovery/revoke',{'unknown':True},recovery,'invalid-revoke-body',status=400)
+    unaudited(w,value['correlation_id'])
+    invalid=w.request('POST','/v1/recovery/revoke',{'unknown':True},recovery,'invalid-revoke-body',status=400)
+    audited(w,invalid['correlation_id'],principal=id,tenant=id,credential='recovery',credential_generation=None,
+        verb='revoke',outcome='refused',error_kind='invalid_request',operation_id=None,machine_id=None)
     response=reissue(w,tenant,'pending-recovery-key')
     assert response['credential_generation']==1
     repeat=w.request('POST','/v1/recovery/revoke',{},recovery,'pending-recovery-key',status=409)
     assert repeat['error']['details']['reason']=='credential_already_replaced'
-    w.fund(tenant,'recovery-maintenance-funded')
+    audited(w,repeat['correlation_id'],credential='recovery',verb='revoke',outcome='replayed',error_kind='conflict')
+    deposit,_,_=w.fund(tenant,'recovery-maintenance-funded')
+    # A replay refused as gone: this deposit receipt's horizon moved into the past in this run's database.
+    h.sql(f"UPDATE provisiond.idempotency_records SET expires_at=clock_timestamp()-interval '1 second' WHERE scope_id='{id}' AND key='deposit-recovery-maintenance-funded'")
+    gone=w.request('POST','/v1/deposits',{'amount_sats':60},tenant,'deposit-recovery-maintenance-funded',status=410)
+    assert gone['error']['kind']=='gone'
     before=h.sql(f"SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id='{tenant['tenant_id']}' ORDER BY seq DESC LIMIT 1")
     def revoke(key):return http(h.ports[4],'POST','/v1/recovery/revoke',{},recovery,key)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -880,6 +897,29 @@ def credentials(w):
     assert h.sql(f"SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id='{tenant['tenant_id']}' ORDER BY seq DESC LIMIT 1")==before
     h.event('w7_causal_trace',scenario=w.case,lost_acknowledged_replacement_reply=True,same_key_refused_without_second_replacement=True,
         fresh_recovery_key_generation=6,retained_replacement_columns=sorted(retained[0]),lost_response_correlation=held['correlation_id'])
+    # pvr-jehj, SEC-32 (D-83): one record per identified changing request, in request order. A
+    # replay under the same key is `replayed` whether answered or refused; the lost reply's
+    # revocation still committed.
+    def mine(verb):
+        rows=[e for e in w.events('api','customer_audit') if e.get('verb')==verb and e.get('tenant')==id]
+        for e in rows:audited(w,e['correlation_id'],principal=id,tenant=id)
+        return [(e['outcome'],e['status'],e['error_kind']) for e in rows],rows
+    revokes,_=mine('revoke')
+    assert revokes==[('refused',400,'invalid_request'),('succeeded',200,None),('replayed',409,'conflict'),('succeeded',200,None),
+        ('succeeded',200,None),('succeeded',200,None),('succeeded',200,None),('replayed',409,'conflict'),('succeeded',200,None)],revokes
+    deposits,rows=mine('deposit')
+    assert deposits==[('succeeded',200,None),('replayed',200,None),('replayed',410,'gone'),('replayed',409,'conflict')],deposits
+    assert [(e['credential'],e['credential_generation'],e['operation_id'],e['machine_id']) for e in rows[:1]]==[('spending',1,None,None)]
+    assert held['correlation_id'] in [e['correlation_id'] for e in w.events('api','customer_audit')]
+    records_once(w)
+    for e in w.events('api','customer_audit'):
+        text=json.dumps(e)
+        assert deposit['lightning']['invoice'] not in text and deposit['onchain']['address'] not in text
+    secrets_unprinted(w,list(w.private)+['bad-body-auth-first','invalid-revoke-body','pending-recovery-key','concurrent-recovery-a',
+        'concurrent-recovery-b','suspended-recovery-key','lost-replacement-reply','replace-after-lost-reply',
+        'deposit-recovery-maintenance-funded','audit-wrong-token-key','audit-wrong-token','pvd_a_0.unknown.invalid'])
+    h.event('w7_causal_trace',scenario=w.case,customer_audit_records=len(w.events('api','customer_audit')),
+        signup_record_without_identity=True,unidentified_requests_unrecorded=True,replays_recorded_replayed=True)
 
     h.event('w7_causal_trace',scenario=w.case,authentication_before_body=True,pending_and_suspended_maintenance=True,
         concurrent_generations=[2,3],latest_generation=4,old_token_dead=True,balance_unchanged=True,bearer_response_retained=False)
