@@ -38,7 +38,10 @@ fn operation_history(operations: &str, receipts: &str, retention_seconds: i64) -
 // Receipt presence is distinct from expiry; receiptless rows keep the strict age
 // fallback. Both statements evaluate this relation afresh at statement time.
 const SETTLED_RETENTION: &str = "(WITH candidates AS MATERIALIZED (SELECT id,updated_at FROM provisiond.operations WHERE status IN ('succeeded','failed')) SELECT c.id,COALESCE(r.expires_at,c.updated_at+$1::bigint*interval '1 second') AS retained_until FROM candidates c LEFT JOIN (SELECT r.resource_id,max(r.expires_at) AS expires_at FROM provisiond.idempotency_records r JOIN candidates c ON c.id=r.resource_id WHERE r.resource_kind='operation' GROUP BY r.resource_id) r ON r.resource_id=c.id WHERE (r.resource_id IS NOT NULL AND r.expires_at<=statement_timestamp()) OR (r.resource_id IS NULL AND c.updated_at<statement_timestamp()-$1::bigint*interval '1 second'))";
-const BALANCE_TOTALS: &str = "jsonb_build_object('balance_sats',COALESCE((SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id=$1 ORDER BY seq DESC LIMIT 1),0),'committed_sats',COALESCE((SELECT sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id=$1 AND state='open'),0),'earliest_runway_until',(SELECT provisiond.wire_time(min(runway_until)) FROM provisiond.machines WHERE tenant_id=$1 AND state IN ('running','stopped','cancellation_scheduled')))";
+// WIR-16: earliest_runway_until is the minimum non-null runway_until over the
+// non-deleted billable machines: running, stopped and cancellation_scheduled
+// (LDG-37) and failed, which does not stop the meter (LDG-74; D-82).
+const BALANCE_TOTALS: &str = "jsonb_build_object('balance_sats',COALESCE((SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id=$1 ORDER BY seq DESC LIMIT 1),0),'committed_sats',COALESCE((SELECT sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id=$1 AND state='open'),0),'earliest_runway_until',(SELECT provisiond.wire_time(min(runway_until)) FROM provisiond.machines WHERE tenant_id=$1 AND state IN ('running','stopped','cancellation_scheduled','failed')))";
 
 fn operation_result(v: &Value) -> Result<Value> {
     if !v["body"].is_null() && v["expired"] != true {
@@ -482,9 +485,11 @@ impl State {
                 component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
                 "enrolment unacknowledged"
             );
+            // API-37/55, WIR-12: store_both_secrets is the pinned fixture's text,
+            // which the implemented recovery route (API-56) makes true (D-82).
             return Ok((
                 200,
-                json!({"handle":handle,"tenant_id":id,"status":"pending","expires_at":auth::time(expiry),"spending_token":spending,"recovery_credential":recovery,"disclosures":[{"code":"store_both_secrets","text":"Shown once. Store both secrets; keep recovery separate from your everyday agent. Revocation is outside this prototype."},{"code":"no_identity_recovery","text":"Losing both means losing the balance. No identity recovery or refund."},{"code":"signup_expiry","text":"An unfunded signup expires at expires_at. A below-minimum credit does not extend it and remains recoverable only by operator re-attribution, outside this prototype."}]}),
+                json!({"handle":handle,"tenant_id":id,"status":"pending","expires_at":auth::time(expiry),"spending_token":spending,"recovery_credential":recovery,"disclosures":[{"code":"store_both_secrets","text":"These are shown once. Store the recovery credential where your everyday agent cannot reach it; it is the only thing that can revoke a stolen token."},{"code":"no_identity_recovery","text":"Losing both means losing the balance. No identity recovery or refund."},{"code":"signup_expiry","text":"An unfunded signup expires at expires_at. A below-minimum credit does not extend it and remains recoverable only by operator re-attribution, outside this prototype."}]}),
             ));
         }
         if let Some(handle) = path
