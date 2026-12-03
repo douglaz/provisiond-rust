@@ -2742,6 +2742,149 @@ unchanged.
 - Added iteration time: none measurable. No case or test was added; the changed assertion compares
   values the existing case already reads.
 
+### D-82. Three replies say what the wire contract requires
+
+**Project decision 2026-12-03 (pvr-2ha, pvr-a7dp, pvr-kryj).** The question was whether to start the
+fixes with one small packet for the three self-contained reply defects. The recorded answer: "one
+bounded packet for pvr-2ha, pvr-a7dp and pvr-kryj", on the conditions that "the live test stays
+strictly local or simulator-only, with zero spend, no real provider account and no deploy", and "If
+the exact reply field or the runway-date formula for any of the three turns out under-specified,
+split that one out and ask rather than guess." None was split: for each, the pinned text fixes the
+field, the value or the formula. The pin and the specification are unchanged; no migration.
+
+- **pvr-2ha, the signup reply.** The `store_both_secrets` disclosure of `POST /v1/enrol`
+  (`State::handle`, `src/api/mod.rs`) said "Revocation is outside this prototype.", while
+  `POST /v1/recovery/revoke` is implemented
+  ([API-56](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L587)).
+  [API-37](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L547)
+  says the instruction "MUST be stated correctly at issuance", and
+  [API-55](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L564)
+  what it must say. Its text is now the text of
+  [WIR-12](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L450)'s
+  fixture for that code, word for word: "These are shown once. Store the recovery credential where
+  your everyday agent cannot reach it; it is the only thing that can revoke a stolen token." The
+  codes, their order, the other two disclosures and the rest of the reply are unchanged. Those two
+  texts were read against what this service does and neither is false here: re-attribution of a
+  below-minimum credit is not supported (`docs/scope.md`) and the `signup_expiry` text says so.
+- **pvr-a7dp, the expired operator replay.** An operator who replays
+  `POST /v1/episodes/{id}/actions/retry` or `keep` under the same key after that receipt's
+  `expires_at` got 410 `gone` with empty `details` (`src/api/operator.rs`).
+  [WIR-9a](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L126)'s
+  `gone` row (line 140 at the pin) requires `retained_until`, and
+  [DOM-21](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/01-domain-model.md#L645)
+  says the safe reaction is to read machines and balance. The refusal now carries
+  `{"retained_until": ...}` set to that receipt's own `expires_at`, the horizon the refusal tests,
+  rendered by `provisiond.wire_time` as the customer receipt path and the operation branch do.
+  Status 410, kind `gone`, `retryable` false, the message and the precedence of the fingerprint
+  mismatch (checked first) are unchanged. **Which callers reach this line:** only the episode
+  verbs `retry` and `keep`. An operation `resolve` replay takes the operation branch above it,
+  which already renders `retained_until` from the operation's retained history, so no other entity
+  needed the key.
+- **pvr-kryj, the runway date.** `earliest_runway_until` (`BALANCE_TOTALS`, `src/api/mod.rs`) took
+  the minimum only over machines in `running`, `stopped` or `cancellation_scheduled`.
+  [WIR-16](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L625)
+  says the minimum non-null `runway_until` over all non-deleted billable machines;
+  [LDG-37](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/12-billing-and-ledger.md#L512)
+  names `stopped` and `cancellation_scheduled` billable, and
+  [LDG-74](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/12-billing-and-ledger.md#L537)
+  says a `failed` machine does not stop the meter. The set is now `running`, `stopped`,
+  `cancellation_scheduled` and `failed`. Deleted machines stay out, a null date is still ignored
+  and the result is still `null` when there is none; no other state's treatment changed. The
+  `commitments` listing and the three totals are unchanged (pvr-7gf4 stays open). This prototype
+  has no recurring meter (`docs/scope.md`), but its exit settlement (`exit_increment`,
+  `src/store/deletion.rs`) bills the elapsed time without reading the state, so a machine left in
+  `unknown` by an operator `observed` resolution, or in another state the provider reports, holds
+  a runway date and is billed at exit while this view leaves its date out. Which of those states
+  are billable is LDG-37's item for the deployment to define; it is recorded for a decision and
+  left unchanged here.
+- **Tests,** one focused assertion per defect, each in the nearest existing case:
+  - `tests/postgres/w7.py`, case `w7_credentials`: the signup reply's first disclosure equals
+    `store_both_secrets` with the fixture's text; the case then revokes with the recovery
+    credential.
+  - `tests/postgres/w6.py`, case `w6_episodes` (the same function also runs in `w6_r8`): the two
+    receipts' `expires_at` are moved one and two minutes into the past (so they differ), and the
+    replay of `retry` and of
+    `keep` under its key is 410 `gone` with `details` exactly `{"retained_until": ...}` equal to
+    that `expires_at`; the case's existing check that commitments and ledger are unchanged follows.
+  - `tests/postgres/w4_regressions.py`, case `w4_balance_snapshot`: after the create succeeds,
+    two rows copied from the created machine (new id and external id) are added, one `failed` an
+    hour earlier and one `deleted` two hours earlier; the balance's `earliest_runway_until` must
+    equal the failed machine's view's `runway_until`.
+- **Runs, 2026-12-03,** on base `cb21e3b` plus this change before commit (the tested files are
+  those of this change). The tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1,
+  cargo 1.97.0 and a systemd 262 user manager.
+  - `nix develop --command bash tools/check.sh` exited 0 in 42.4 s on the code and test change
+    (`c1-check`), and exited 0 again, with the build already done, on the whole change with these
+    records (`c5-check`, its time in the packet's records). It reads neither `docs/decisions.md`
+    nor `docs/conformance-map.md`.
+  - `cargo test --locked --lib api::` exited 0 in 6.0 s (twelve tests, all in
+    `api::operator::tests`; `src/api/mod.rs` has none). `cargo build --bins --locked` exited 0 in
+    7.0 s. `python3 -m py_compile` on the three changed harness files exited 0 (`y5-pycompile`).
+  - The packet's pin and conformance check, a script kept outside the repository, run as
+    `python3 -I <pincheck> <specification clone> <candidate checkout> <base checkout>`, exited 0.
+    It checks `spec-lock.json` and the pin constants against the pin, that every pinned citation in
+    `docs/conformance-map.md` and `docs/decisions.md` lands on an existing line, that the enrolment
+    reply and the W7 assertion carry WIR-12's fixture text read from the pin and no file under
+    `src/` or `tests/postgres/` holds the old sentence, that WIR-9a's `gone` row names
+    `retained_until` and the operator replay sets it, and that `BALANCE_TOTALS`'s state set is
+    exactly the four states above.
+  - The focused cases, each `python3 tests/postgres/harness.py --phase <phase> --case <case>
+    --seed 20261202` in a capped user unit with port base 25500, on this change: `w4_balance_snapshot`
+    exited 0 in 116.7 s, `w7_credentials` exited 0 in 99.7 s (run `f2`); `w6_episodes` exited 0 in
+    119.5 s and `w6_r8` exited 0 in 120.4 s (run `f4`, the current test copy; earlier copies, one
+    whose two receipts could share a horizon and one that asserted each verb in turn, passed both
+    in `f2` and `f3`).
+  - The same commands on the base with only the test changes applied each exited 1 at the new
+    assertion: `w4_balance_snapshot` in 100.6 s with `earliest_runway_until` the running machine's
+    date, an hour after the failed machine's; `w7_credentials` in 86.0 s at the disclosure
+    comparison (run `red1`); `w6_episodes` in 107.4 s with both the `retry` and the `keep`
+    replay's `gone` holding empty `details` (run `red3`, the current test copy; `red1` and `red2`,
+    with the earlier copies, stopped at `retry`).
+  - The live driver checks the caller's journey over HTTP: the signup text against WIR-12's fixture
+    read from the pinned specification, then a real revocation (the old token refused, the
+    replacement reading the balance); the expired `retry` and `keep` replays; the balance with a
+    failed and a deleted machine; and that the balance totals, the ledger, the machine states, the
+    operations and the episode, each read completely, are the same before and after those replays
+    and reads. It sets up
+    the failed machine through the provider simulator's controls and the engine's account pass, and
+    moves the two receipts' horizons and the deleted machine's stored date in the database the run
+    started. The driver is not a file of this repository. Each run is its own capped user unit of
+    the service manager, whose command is
+    `python3 -I <driver> <base checkout> <out> --expect failing` in failing mode and
+    `python3 -I <driver> <candidate checkout> <out>` in passing mode, where `<driver>` is the
+    packet's driver and `<out>` a new run folder that receives `summary.json`. A run removes the
+    build output and harness bytecode it made in a checkout that had none (a path already there,
+    a dangling link included, is left alone), and fails if any other new untracked or ignored file
+    is left in the checkout, compared file by file; a build output directory the checkout already
+    had is its build cache, which the run's build updates, and is left out of that comparison.
+    Development runs on this change before commit, with driver sha256
+    `bd28baa614d3d726e9220ee4ddfad766691f30120b54f6b7d202a00ee46079e4`:
+    - failing mode on the base, from a checkout with no build output: verdict pass, 11 checks,
+      101.5 s, and the checkout clean afterwards (`d20`);
+    - passing mode on this change: verdict pass, 13 checks, 62.3 s (`d21`);
+    - passing mode on the base: verdict fail, 13 checks with four failed (the signup text, both
+      replays' `details`, the runway date), 82.5 s (`d22`), which shows the checks can fail;
+    - passing mode on this change with a stray file created 20 s in inside the checkout's existing
+      ignored bytecode directory: verdict fail on cleanup, the file named in `files_left`, 88.5 s
+      (`d23`), which shows that check can fail;
+    - failing mode on the base starting with a dangling link where the bytecode directory would be:
+      verdict pass, 11 checks, 124.6 s, and the link still in place afterwards (`d24`);
+    - passing mode on the base stopped 50 s in, during the harness's setup: verdict fail on the stop
+      signal, and no process, listener or file of the run left behind, the checkout clean
+      (`d25`, 53.8 s).
+  - The recorded runs are `b1` (failing mode on a clean checkout of the base) and `a1` (passing
+    mode on a clean checkout of the commit that holds this change). They are made after this record
+    was written and were not run when it was written.
+  - Raw records, the driver's summaries included, are kept outside the repository, in the packet's
+    run folders `c1-check`, `c5-check`, `p4-pincheck`, `y5-pycompile`, `k1-build`, `u1-api`, `f2`,
+    `f4`, `red1`, `red3`, the driver folders `d20` to `d25` (earlier development runs `d1` to `d19`
+    used earlier copies of the driver), and `b1` and `a1`.
+- **Added iteration time.** The iteration check runs the W7 phase and the controls; of the three
+  assertions only the one in `w7_credentials` is in it, a comparison of a value the case already
+  reads: no measurable time. The W6 and W4 assertions are outside the iteration check; they add the
+  two replays to `w6_episodes` and `w6_r8`, and one engine pass, two inserts and three reads to
+  `w4_balance_snapshot`.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)

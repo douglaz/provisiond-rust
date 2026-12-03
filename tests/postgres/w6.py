@@ -334,6 +334,13 @@ def episodes(w,suffix=''):
     assert kept['state']=='closed' and kept['close_reason']=='kept' and kept['kept_by']=='operator-a'
     assert operator(w,path+'keep',{'operator_ref':'opref-keep'},'episode-keep-key'+suffix)==kept
     operator(w,path+'retry',{'reason':'new attempt'},'closed-retry-key'+suffix,status=409)
+    # pvr-a7dp, WIR-9a/DOM-21: past each receipt's horizon (a different minute each) a replay of
+    # either verb is gone and names its own horizon, in the customer receipt path's wire form.
+    replays={}
+    for offset,(verb,body,key) in enumerate((('retry',{'reason':'opaque fixture decision'},'episode-retry-key'+suffix),('keep',{'operator_ref':'opref-keep'},'episode-keep-key'+suffix)),1):
+        until=w.h.sql(f"UPDATE provisiond.idempotency_records SET expires_at=date_trunc('second',clock_timestamp())-interval '{offset*60} seconds' WHERE scope_kind='operator' AND key='{key}' RETURNING provisiond.wire_time(expires_at)").splitlines()[0]
+        replays[verb]=(until,operator(w,path+verb,body,key,status=410)['error'])
+    assert all(gone['kind']=='gone' and gone['details']=={'retained_until':until} for until,gone in replays.values()),replays
     after=operation_state(w,fresh)
     assert before['commitments']==after['commitments'] and before['ledger']==after['ledger']
     assert after['machine']['destroy_committed'] is None

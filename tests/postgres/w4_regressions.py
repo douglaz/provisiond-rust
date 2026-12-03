@@ -647,6 +647,25 @@ def balance_snapshot(w):
     commitment, = after['commitments']
     assert commitment['operation_id'] == create['id']
     assert commitment['reserved_sats'] == create['committed_sats'] > 0
+    # pvr-kryj, WIR-16 with LDG-37/LDG-74: a failed machine still bills, so its earlier runway date
+    # is the one reported; a deleted machine's even earlier date is not counted. The two extra rows
+    # copy the created machine's row with only id, external id, state and runway date changed.
+    w.start_engine()
+    w.wait_status(create['id'], 'succeeded')
+    w.stop_engine()
+    machine = w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{create['id']}'")
+    copies = {}
+    for state, hours in (('failed', 1), ('deleted', 2)):
+        copies[state] = w.h.sql(
+            "WITH c AS (INSERT INTO provisiond.machines SELECT (jsonb_populate_record(m,jsonb_build_object("
+            f"'id',gen_random_uuid(),'external_id',m.external_id||'-{state}','state','{state}',"
+            f"'runway_until',m.runway_until-interval '{hours} hours'))).* FROM provisiond.machines m "
+            f"WHERE id='{machine}' RETURNING id) SELECT id FROM c")
+    running = w.request('GET', f'/v1/machines/{machine}', tenant=tenant)['runway_until']
+    failed = w.request('GET', f"/v1/machines/{copies['failed']}", tenant=tenant)['runway_until']
+    assert running and failed and failed < running
+    earliest = w.request('GET', '/v1/balance', tenant=tenant)['earliest_runway_until']
+    assert earliest == failed, ('WIR-16: a failed machine\'s runway date counts; a deleted one\'s does not', earliest, failed)
     w.h.results.append(dict(test='W4-balance-one-snapshot', result='pass'))
 
 

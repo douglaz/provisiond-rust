@@ -835,6 +835,8 @@ def default_hooks(w):
 def credentials(w):
     import concurrent.futures
     h=w.h;tenant=w.enrol()
+    # pvr-2ha, API-37/55: WIR-12's fixture text at the pin (13-wire-contract.md:465), made true below.
+    assert tenant['disclosures'][0]=={'code':'store_both_secrets','text':'These are shown once. Store the recovery credential where your everyday agent cannot reach it; it is the only thing that can revoke a stolen token.'}
     token=tenant['spending_token'];recovery=tenant['recovery_credential']
     code,_,_=http(h.ports[4],'POST','/v1/recovery/revoke',token=token,key='bad-body-auth-first',raw=b'{broken')
     assert code==401,'API-56 spending credential cannot reach recovery validation'

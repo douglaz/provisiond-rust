@@ -516,7 +516,7 @@ impl State {
             "i.resource_id=r.resource_id AND r.resource_kind='operation'",
             self.p.n("retention_seconds"),
         );
-        let prior_sql = format!("SELECT r.fingerprint,r.status,r.response_body::text,r.expires_at<=transaction_timestamp(),jsonb_build_object('body',h.body,'expired',h.expired,'retained_until',provisiond.wire_time(h.expires_at))::text FROM provisiond.idempotency_records r LEFT JOIN LATERAL {history} h ON r.resource_kind='operation' AND h.id=r.resource_id WHERE r.scope_kind='operator' AND r.scope_id=$1 AND r.key=$2");
+        let prior_sql = format!("SELECT r.fingerprint,r.status,r.response_body::text,r.expires_at<=transaction_timestamp(),jsonb_build_object('body',h.body,'expired',h.expired,'retained_until',provisiond.wire_time(h.expires_at))::text,provisiond.wire_time(r.expires_at) FROM provisiond.idempotency_records r LEFT JOIN LATERAL {history} h ON r.resource_kind='operation' AND h.id=r.resource_id WHERE r.scope_kind='operator' AND r.scope_id=$1 AND r.key=$2");
         let prior=tx.rows(&prior_sql,&[&principal,&key]).await?;
         if let Some(prior) = prior.first() {
             if prior.get::<_, String>(0) != fingerprint {
@@ -528,7 +528,16 @@ impl State {
                 let retained: Value = serde_json::from_str(&prior.get::<_, String>(4))?;
                 operation_result(&retained)?;
             } else if prior.get::<_, bool>(3) {
-                return Err(Error::new("gone", "receipt retention ended", false, json!({})).into());
+                // WIR-9a/DOM-21: only episode retry and keep reach here; their
+                // gone carries the receipt's own horizon, as the customer
+                // receipt path does (D-82).
+                return Err(Error::new(
+                    "gone",
+                    "receipt retention ended",
+                    false,
+                    json!({"retained_until":prior.get::<_, String>(5)}),
+                )
+                .into());
             }
             let response = (
                 prior.get::<_, i32>(1) as u16,
