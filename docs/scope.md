@@ -683,3 +683,39 @@ P3 pvr-7ty and pvr-h0e additionally track an evidence-to-bead navigation key and
 
 
 The [additional fixture validation](../evidence/fixtures/rebase-validation.json) records the rebase onto `ebeada41b05b5a0e21a27566aa2d1b0e116585ed` and new checks at `22655c13635b6a81a08d739a4a7dfdfa4c2b89c8`. Both existing scope entries and all tracker records survive; `pvr-fk50` is P3 with label `review-nit`, and `pvr-aqm` is closed in the new base. All 44 stored-input tree files and the attribute line remain byte-identical. The prior failed runs stay recorded, and exact additional outcomes are in the linked record. The inherited W6 observation correction was already reviewed; new work is tracker, scope and evidence only.
+
+
+## Customer request audit records (pvr-jehj)
+
+[D-83](decisions.md#d-83-every-changing-customer-request-leaves-one-audit-record) records the
+decision and the runs. What a reader of the service's output can rely on:
+
+- **Which requests get a record.** Each changing customer request (every method but GET on the
+  customer listener) whose caller was identified gets exactly one `customer_audit` line, whatever
+  the outcome: accepted, succeeded, refused, replayed or uncertain. The caller is identified by its
+  spending token, or, for `POST /v1/recovery/revoke`, by its recovery credential. A signup
+  (`POST /v1/enrol`) gets one line naming the tenant it created, with no caller identity, and only
+  when its handler succeeded. The operator routes keep their own `operator_decision` lines,
+  unchanged.
+- **Which stay on the generic access line** (`http_response`, with no audit line): a request with a
+  wrong or missing token; a revocation whose recovery credential names no tenant; a refused signup,
+  which has no caller identity and no created tenant yet, including a signup whose commit was not
+  acknowledged; `POST /v1/enrol/token`, which has neither; and a request refused before its token
+  could be checked (for example `overloaded` at the read that checks it).
+- **Where the record goes.** One JSON line on the API process's standard output, which the shipped
+  unit appends to its events file (`deploy/systemd/provisiond-api@.service`). It is outside the
+  database, so a compromise of the database alone does not erase it, which is what
+  [SEC-33](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L296)
+  asks. It is not further protected: the file is on the same host and owned by the service's own
+  account, so a compromise of that account or of the host can rewrite it, and how long it is kept is
+  the deployment's choice. Nothing in this prototype ships it elsewhere.
+- **Known limit, to settle before any real deployment.** The line is printed after the request's
+  transaction ends, not in the same step as the change. If the process dies or is stopped between
+  the change and the print, or abandons requests still running when it shuts down, the change
+  stands and its record is lost. A record whose COMMIT was sent
+  but not acknowledged says `uncertain`, not `refused`.
+- **What it holds.** Identifiers and the outcome only: correlation id, tenant, the caller's identity
+  (the tenant as principal, which credential, and the spending token's generation), the override
+  field (always empty on the customer listener), the requested verb, the operation id and kind and
+  the target machine where they exist, the reply's status and error kind. No token, credential,
+  idempotency key, request body, invoice or address.

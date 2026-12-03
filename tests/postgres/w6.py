@@ -274,11 +274,23 @@ def human(w):
 
 
 def caller_delete(w):
+    from workflow import audited
     t,create_op,machine=create(w,'caller-delete')
+    tenant=t['tenant_id']
+    def records(**match):
+        return [e for e in w.events('api','customer_audit') if e.get('tenant')==tenant and all(e.get(k)==v for k,v in match.items())]
+    # pvr-jehj, SEC-32 (D-83): the accepted create names its operation; no machine exists yet.
+    created=records(verb='create')
+    assert len(created)==1,created
+    audited(w,created[0]['correlation_id'],principal=tenant,credential='spending',outcome='accepted',status=202,
+        operation_id=create_op,operation_kind='create',machine_id=None,error_kind=None)
     path=f'/v1/machines/{machine}/actions/delete'
-    w.request('POST',path,{},t,'missing-destruction',status=400)
-    code,_,_=http(w.h.ports[4],'POST','/v1/machines/unknown/actions/delete',token=t['spending_token'],key='unknown-delete-key',raw=b'{invalid')
+    refused=w.request('POST',path,{},t,'missing-destruction',status=400)
+    audited(w,refused['correlation_id'],verb='delete',outcome='refused',error_kind='invalid_request',machine_id=machine,
+        operation_id=None,operation_kind='delete')
+    code,value,_=http(w.h.ports[4],'POST','/v1/machines/unknown/actions/delete',token=t['spending_token'],key='unknown-delete-key',raw=b'{invalid')
     assert code==404,'delete ownership authorization must precede body parsing'
+    audited(w,value['correlation_id'],verb='delete',outcome='refused',error_kind='not_found',machine_id=None,operation_id=None)
 
     op=deletion(w,t,machine,'caller-delete-key')
     w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
@@ -293,6 +305,17 @@ def caller_delete(w):
     other=deletion(w,t,machine,'already-gone-key');w.start_engine();w.wait_status(other,'succeeded');w.stop_engine()
     assert operation_state(w,other)['operation']['write_started_at'] is None
     assert not [e for e in external(w,other) if e['stage']=='delete_accepted']
+    # The delete's record and its replay's under the same key: accepted, then replayed, never succeeded.
+    deletes=[(e['outcome'],e['status'],e['operation_id']) for e in records(verb='delete',machine_id=machine) if e['operation_id']]
+    assert deletes==[('accepted',202,op),('replayed',202,op),('accepted',202,other)],deletes
+    for e in records(verb='delete',machine_id=machine):
+        audited(w,e['correlation_id'],principal=tenant,credential='spending',operation_kind='delete')
+    # A matching replay refused as gone still names its operation and machine: the delete's receipt
+    # horizon moved into the past in this run's database.
+    w.h.sql(f"UPDATE provisiond.idempotency_records SET expires_at=clock_timestamp()-interval '1 second' WHERE scope_id='{tenant}' AND key='caller-delete-key'")
+    gone=w.request('POST',path,{'acknowledge_destruction':True},t,'caller-delete-key',status=410)
+    audited(w,gone['correlation_id'],principal=tenant,verb='delete',outcome='replayed',error_kind='gone',operation_id=op,
+        operation_kind='delete',machine_id=machine)
 
 def delete_evidence(w):
     for arm,expected in [('acceptance_applied','applied'),('acceptance_not_applied','not_applied'),('drop_reply','applied')]:

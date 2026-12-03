@@ -1,4 +1,5 @@
 //! API-7/33/43/57, WIR-4/4a: local customer service; no provider dependency.
+mod audit;
 mod funding;
 mod operator;
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
     wire::{self, Error},
 };
 use anyhow::{Context, Result, ensure};
+use audit::{Audit, Stage};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -233,7 +235,7 @@ impl State {
             .and_then(|s| s.strip_prefix("Bearer "))
             .unwrap_or("");
         let digest = wire::digest(token.as_bytes());
-        let tenant=self.store.value("SELECT COALESCE((SELECT jsonb_build_object('id',id,'status',status,'digest',credential_digest) FROM provisiond.tenants WHERE credential_digest=$1 AND issued_credential_generation=credential_generation),'null'::jsonb)::text",&[&digest]).await?;
+        let tenant=self.store.value("SELECT COALESCE((SELECT jsonb_build_object('id',id,'status',status,'digest',credential_digest,'generation',credential_generation) FROM provisiond.tenants WHERE credential_digest=$1 AND issued_credential_generation=credential_generation),'null'::jsonb)::text",&[&digest]).await?;
         let stored = tenant["digest"]
             .as_str()
             .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000");
@@ -253,7 +255,7 @@ impl State {
     }
     /// API-56/WIR-38/API-7: recovery-only maintenance, serialized per tenant.
     /// No response containing a live bearer is retained for replay.
-    async fn revoke(&self, r: &Request, source: IpAddr) -> Result<(u16, Value)> {
+    async fn revoke(&self, r: &Request, source: IpAddr, audit: &Audit) -> Result<(u16, Value)> {
         let token = r
             .headers
             .get("authorization")
@@ -279,6 +281,8 @@ impl State {
             .into());
         }
         let id = tenant["id"].as_str().context("recovery tenant")?;
+        // SEC-32: the recovery credential identified the caller; every outcome from here is recorded.
+        audit.identify(id, "recovery", None);
         self.rate(id, true)?;
         let key = r
             .headers
@@ -305,6 +309,7 @@ impl State {
         tx.serialize_tenants(&[id]).await?;
         let prior = tx.rows("SELECT fingerprint FROM provisiond.credential_replacements WHERE tenant_id=$1 AND key=$2", &[&id,&key]).await?;
         if let Some(row) = prior.first() {
+            audit.stage(Stage::Replay);
             return Err(Error::conflict(if row.get::<_, String>(0) == fingerprint {
                 "credential_already_replaced"
             } else {
@@ -313,7 +318,10 @@ impl State {
             .into());
         }
         // STO-35 principal keys also conflict with ordinary retained requests.
-        ensure!(tx.rows("SELECT key FROM provisiond.idempotency_records WHERE scope_kind='tenant' AND scope_id=$1 AND key=$2", &[&id,&key]).await?.is_empty(),Error::conflict("idempotency_mismatch"));
+        if !tx.rows("SELECT key FROM provisiond.idempotency_records WHERE scope_kind='tenant' AND scope_id=$1 AND key=$2", &[&id,&key]).await?.is_empty() {
+            audit.stage(Stage::Replay);
+            return Err(Error::conflict("idempotency_mismatch").into());
+        }
         let replacement = auth::secret("pvd_s_")?;
         let rows = tx.rows("UPDATE provisiond.tenants SET credential_digest=$2,credential_generation=credential_generation+1,issued_credential_generation=credential_generation+1 WHERE id=$1 AND recovery_digest=$3 RETURNING credential_generation,provisiond.wire_time(transaction_timestamp())", &[&id,&wire::digest(replacement.as_bytes()),&digest]).await?;
         let row = rows.first().ok_or_else(|| {
@@ -327,8 +335,12 @@ impl State {
         let generation: i64 = row.get(0);
         let revoked_at: String = row.get(1);
         tx.rows("INSERT INTO provisiond.credential_replacements(tenant_id,key,fingerprint) VALUES($1,$2,$3) RETURNING key", &[&id,&key,&fingerprint]).await?;
+        let receipt = component.commit(tx)?;
+        audit.stage(Stage::CommitSent);
+        let committed = receipt.wait().await?;
+        audit.committed(&committed);
         ensure!(
-            component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
+            committed == CommitOutcome::Acknowledged,
             "credential replacement unacknowledged; use recovery credential with a fresh key"
         );
         Ok((
@@ -341,6 +353,7 @@ impl State {
         tenant: &str,
         key: &str,
         fingerprint: &str,
+        audit: Option<&Audit>,
     ) -> Result<Option<(u16, Value)>> {
         // STO-33/API-11: operation state and effective expiry are read together,
         // including logical expiry before housekeeping. Deposit responses retain
@@ -351,16 +364,31 @@ impl State {
             self.p.n("retention_seconds"),
         );
         let sql = format!(
-            "SELECT CASE WHEN EXISTS(SELECT 1 FROM provisiond.credential_replacements WHERE tenant_id=$1 AND key=$2) THEN jsonb_build_object('credential_replaced',true) ELSE COALESCE((SELECT jsonb_build_object('fingerprint',r.fingerprint,'resource_kind',r.resource_kind,'status',r.status,'body',r.response_body,'expires',provisiond.wire_time(r.expires_at),'expired',r.expires_at<=statement_timestamp(),'operation',jsonb_build_object('body',h.body,'expired',h.expired,'retained_until',provisiond.wire_time(h.expires_at))) FROM provisiond.idempotency_records r LEFT JOIN LATERAL {history} h ON r.resource_kind='operation' AND h.id=r.resource_id AND (h.tenant_id=$1 OR h.tenant_id IS NULL) WHERE r.scope_kind='tenant' AND r.scope_id=$1 AND r.key=$2),'null'::jsonb) END::text"
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM provisiond.credential_replacements WHERE tenant_id=$1 AND key=$2) THEN jsonb_build_object('credential_replaced',true) ELSE COALESCE((SELECT jsonb_build_object('fingerprint',r.fingerprint,'resource_kind',r.resource_kind,'resource_id',r.resource_id,'machine_id',COALESCE((SELECT o.machine_id FROM provisiond.operations o WHERE o.id=r.resource_id),(SELECT o.machine_id FROM provisiond.retired_operations o WHERE o.id=r.resource_id)),'status',r.status,'body',r.response_body,'expires',provisiond.wire_time(r.expires_at),'expired',r.expires_at<=statement_timestamp(),'operation',jsonb_build_object('body',h.body,'expired',h.expired,'retained_until',provisiond.wire_time(h.expires_at))) FROM provisiond.idempotency_records r LEFT JOIN LATERAL {history} h ON r.resource_kind='operation' AND h.id=r.resource_id AND (h.tenant_id=$1 OR h.tenant_id IS NULL) WHERE r.scope_kind='tenant' AND r.scope_id=$1 AND r.key=$2),'null'::jsonb) END::text"
         );
         let v = self.store.destination_value(&sql, &[&tenant, &key]).await?;
         if v.is_null() {
             return Ok(None);
         }
+        // SEC-32: a record under this key exists, so this request is a replay whatever follows:
+        // the stored reply, or a refusal because it is gone or belongs to another request.
+        if let Some(audit) = audit {
+            audit.stage(Stage::Replay);
+        }
         if v["credential_replaced"] == true || v["fingerprint"] != fingerprint {
             return Err(Error::conflict("idempotency_mismatch").into());
         }
         if v["resource_kind"] == "operation" {
+            // SEC-32: the matching replay names its operation, and the machine its operation row
+            // names (live or retired), whether it is answered or refused as gone.
+            if let Some(audit) = audit {
+                if let Some(id) = v["resource_id"].as_str() {
+                    audit.operation(id);
+                }
+                if let Some(machine) = v["machine_id"].as_str() {
+                    audit.machine(machine);
+                }
+            }
             return Ok(Some((202, operation_result(&v["operation"])?)));
         }
         if v["expired"] == true {
@@ -391,7 +419,13 @@ impl State {
         );
         operation_result(&self.store.value(&sql, &[&tenant, &id]).await?)
     }
-    async fn handle(&self, r: &Request, source: IpAddr, correlation: &str) -> Result<(u16, Value)> {
+    async fn handle(
+        &self,
+        r: &Request,
+        source: IpAddr,
+        correlation: &str,
+        audit: &Audit,
+    ) -> Result<(u16, Value)> {
         let path = r.target.split('?').next().unwrap_or(&r.target);
         let write = r.method != "GET";
         if r.method == "POST" && path == "/v1/enrol/token" {
@@ -485,6 +519,9 @@ impl State {
                 component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
                 "enrolment unacknowledged"
             );
+            // SEC-32 (D-83): only a signup whose handler succeeded is recorded, naming the
+            // tenant it created; there is no caller identity yet.
+            audit.signup(&id);
             // API-37/55, WIR-12: store_both_secrets is the pinned fixture's text,
             // which the implemented recovery route (API-56) makes true (D-82).
             return Ok((
@@ -508,7 +545,7 @@ impl State {
             return Err(Error::missing().into());
         }
         if path == "/v1/recovery/revoke" && r.method == "POST" {
-            return self.revoke(r, source).await;
+            return self.revoke(r, source, audit).await;
         }
         // API-3/29/50: identify valid callers through the ordinary checked read
         // before consulting the failed-auth source allowance. That allowance
@@ -530,6 +567,9 @@ impl State {
             }
         };
         let id = tenant["id"].as_str().context("tenant")?;
+        // SEC-32: the spending token identified the caller; a changing request is recorded
+        // whatever its outcome from here.
+        audit.identify(id, "spending", tenant["generation"].as_i64());
         if tenant["status"] == "pending"
             && !(path == "/v1/deposits" && r.method == "POST"
                 || path.starts_with("/v1/deposits/") && r.method == "GET")
@@ -573,6 +613,7 @@ impl State {
             if owned != true {
                 return Err(Error::missing().into());
             }
+            audit.machine(machine);
         }
         let v = wire::parse(&r.body)?;
         if delete_machine.is_some() {
@@ -602,7 +643,7 @@ impl State {
             return Err(unsupported().into());
         }
         let fingerprint = wire::fingerprint(&r.method, &r.target, &v);
-        if let Some(response) = self.receipt(id, key, &fingerprint).await? {
+        if let Some(response) = self.receipt(id, key, &fingerprint, Some(audit)).await? {
             return Ok(response);
         }
         if tenant["status"] == "suspended" {
@@ -626,20 +667,23 @@ impl State {
             json!({"event":"http_business_begin","correlation_id":correlation,"tenant":id,"key_digest":wire::digest(key.as_bytes())}),
         );
         tx.serialize_tenants(&[id]).await?;
-        ensure!(
-            tx.rows(
+        if !tx
+            .rows(
                 "SELECT key FROM provisiond.credential_replacements WHERE tenant_id=$1 AND key=$2",
-                &[&id, &key]
+                &[&id, &key],
             )
             .await?
-            .is_empty(),
-            Error::conflict("idempotency_mismatch")
-        );
+            .is_empty()
+        {
+            audit.stage(Stage::Replay);
+            return Err(Error::conflict("idempotency_mismatch").into());
+        }
         let prior=tx.rows("SELECT fingerprint FROM provisiond.idempotency_records WHERE scope_kind='tenant' AND scope_id=$1 AND key=$2",&[&id,&key]).await?;
         if !prior.is_empty() {
+            audit.stage(Stage::Replay);
             tx.rollback().await?;
             return self
-                .receipt(id, key, &fingerprint)
+                .receipt(id, key, &fingerprint, Some(audit))
                 .await?
                 .context("replay disappeared");
         }
@@ -673,13 +717,22 @@ impl State {
             self.create(&mut tx, id, key, &fingerprint, &v, correlation)
                 .await?
         };
+        if audit.is_operation() {
+            if let Some(operation) = response.1["id"].as_str() {
+                audit.operation(operation);
+            }
+        }
+        let receipt = component.commit(tx)?;
+        audit.stage(Stage::CommitSent);
+        let committed = receipt.wait().await?;
+        audit.committed(&committed);
         ensure!(
-            component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
+            committed == CommitOutcome::Acknowledged,
             "HTTP write unacknowledged; resend same key"
         );
         if path == "/v1/deposits" {
             return self
-                .receipt(id, key, &fingerprint)
+                .receipt(id, key, &fingerprint, None)
                 .await?
                 .context("missing deposit receipt");
         }
@@ -1485,6 +1538,9 @@ async fn connection(
         ("Vary".into(), "Origin".into()),
     ];
     let hidden = operator_route(&r.method, r.target.split('?').next().unwrap_or(&r.target));
+    // SEC-32/33/34 (D-83): the customer request's audit context. Only `handle` fills it; it is
+    // read and printed below, here only, so every customer route reaches the same record.
+    let audit = Audit::new(&r.method, r.target.split('?').next().unwrap_or(&r.target));
     if operator || hidden {
         headers.retain(|(k, _)| k == "X-Correlation-Id");
     }
@@ -1511,12 +1567,12 @@ async fn connection(
             state.operator_handle(&r, &correlation).await
         } else if r.target.split('?').next() == Some("/v1/enrol/token") && r.method == "POST" {
             let mut peek = [0];
-            tokio::select! {result=state.handle(&r,peer.ip(),&correlation)=>result,_=socket.peek(&mut peek)=>{(state.trace)(json!({"event":"token_request_abandoned","correlation_id":correlation}));return Ok(());}}
+            tokio::select! {result=state.handle(&r,peer.ip(),&correlation,&audit)=>result,_=socket.peek(&mut peek)=>{(state.trace)(json!({"event":"token_request_abandoned","correlation_id":correlation}));return Ok(());}}
         } else {
             // STO-7/CNF-296: cancel a real HTTP handler in a fixture while its
             // sent COMMIT remains owned by Process. Ordinary builds ignore it.
             tokio::select! {
-                result = state.handle(&r, peer.ip(), &correlation) => result,
+                result = state.handle(&r, peer.ip(), &correlation, &audit) => result,
                 _ = async {
                     #[cfg(feature = "store-test-hooks")]
                     if std::env::var("PROVISIOND_TEST_CONTROL").is_ok_and(|root|std::path::Path::new(&root).join("cancel-disconnected").exists()) {
@@ -1526,6 +1582,10 @@ async fn connection(
                     }
                     std::future::pending::<()>().await;
                 } => {
+                    // A cancelled handler gives no reply; its record says how far the write went.
+                    if let Some(event) = audit.event(&correlation, None, &Value::Null) {
+                        (state.trace)(event);
+                    }
                     (state.trace)(json!({"event":"http_handler_cancelled","correlation_id":correlation}));
                     return Ok(());
                 }
@@ -1547,6 +1607,10 @@ async fn connection(
         .or_else(|| body["poll_after_ms"].as_u64());
     if let Some(ms) = pacing {
         headers.push(("Retry-After".into(), ms.div_ceil(1000).to_string()));
+    }
+    // SEC-32 (D-83): at most one audit record per request, beside its generic access line.
+    if let Some(event) = audit.event(&correlation, Some(status), &body) {
+        (state.trace)(event);
     }
     (state.trace)(
         json!({"event":"http_response","method":r.method,"path":r.target.split('?').next(),"status":status,"correlation_id":correlation}),

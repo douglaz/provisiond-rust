@@ -2885,6 +2885,221 @@ field, the value or the formula. The pin and the specification are unchanged; no
   two replays to `w6_episodes` and `w6_r8`, and one engine pass, two inserts and three reads to
   `w4_balance_snapshot`.
 
+### D-83. Every changing customer request leaves one audit record
+
+**Project decisions 2026-12-03 (pvr-jehj).** Where the record goes: "customer requests get the same
+structured output line the operator routes already print", and it "must cover both succeeded and
+refused changing customer requests, including" the overloaded create refusal and the solvency-halt
+refusals, "with tokens and secrets redacted". Which requests: "follow the operator rule; identified
+callers get one record whatever the outcome, signups get a record naming the created tenant with
+identity empty, wrong or missing tokens keep only the generic access line", and "the scope document
+should also name the edge case" of "a refused signup (no caller identity and no created tenant
+yet), which stays on the generic access line like a wrong token". The work: "one packet for
+pvr-jehj", "record written in the one shared customer-request path, live test local and
+simulator-only with no spend and no deploy", and "make the shared hook handle the two special cases
+cleanly without leaking secrets, signup (the tenant id exists only after the handler succeeds;
+refused signups stay on the generic access line) and replays (reliably tagged replayed rather than
+succeeded), each with a test." The pin and the specification are unchanged; no migration, no new
+dependency.
+
+- **The requirement.**
+  [SEC-32](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L292)
+  asks every mutating request for a record with the correlation id, tenant, authenticated identity,
+  whether an admin override was used and to which tenant, operation id, operation kind, target
+  machine and outcome;
+  [SEC-33](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L296)
+  a destination separate from the operation store;
+  [SEC-34](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L299)
+  that the operation log is not that record. Before this change only the operator routes printed
+  one (`operator_decision`, `src/api/operator.rs`); a customer request left `http_business_begin`
+  (tenant and key digest, admitted writes only) and the generic `http_response` line.
+- **One emission point.** `connection` (`src/api/mod.rs`), which every customer request passes
+  through and which prints `http_response`, makes a per-request context (`api::audit::Audit`) and
+  prints its record, at most once, just before the access line; and, in the test-hook build only,
+  in the arm that cancels a handler on a client disconnect, which prints no access line. No route
+  prints it. The handler only fills the context: `State::handle` when the spending token
+  identifies the caller, when a delete's machine is known to be the caller's, when a record under
+  the request's key is found (in `State::receipt`, with a matching operation receipt's operation id,
+  and under the tenant lock for a key a revocation used or a concurrent request stored), with the
+  create's or delete's operation id before the COMMIT, "COMMIT handed to the store" once the store
+  takes it, and the store's observed result after it; the signup branch after its COMMIT is
+  acknowledged, with the tenant it created; `State::revoke` when the recovery credential identifies
+  the caller, on a replay, and around its COMMIT. A route added later is printed by the same
+  `connection` code once its caller is identified, even before it marks anything.
+- **The event.** One JSON line on the API process's standard output, `{"event":"customer_audit",
+  "correlation_id", "principal", "credential", "credential_generation", "tenant", "admin_override",
+  "verb", "operation_id", "operation_kind", "machine_id", "outcome", "status", "error_kind"}`. Field
+  names are the operator record's where the meaning is the same (`correlation_id`, `principal`,
+  `tenant`, `admin_override`, `verb`, `operation_id`, `operation_kind`, `machine_id`, `outcome`,
+  `error_kind`). `principal` is the tenant id of the identified caller, `credential` is `spending`
+  or `recovery` and `credential_generation` the spending token's generation (`null` for the
+  recovery credential); all three are `null` for a signup. `admin_override` is always `null`: the
+  customer listener has no override. `verb` names the request: `signup`, `revoke`, `deposit`,
+  `create`, `delete`, or `null` for any other method and path. `operation_kind` is `create` or
+  `delete` for those verbs and `null` otherwise; `operation_id` is the operation a create or delete
+  wrote or replayed, `null` when there is none; `machine_id` is a delete's machine once it is known
+  to be the caller's, or the machine a replayed create's operation reached, `null` otherwise.
+  `status` is the reply's status and `error_kind` its error kind (`null` on success). A field with
+  nothing truthful to hold is `null`. **Telling the two records apart:** the event name,
+  `customer_audit` against `operator_decision`; a customer
+  record also carries `credential` and `status`, and only the customer listener prints it, while
+  `operator_decision` lines come only from the operator listener, whose verbs are `resolve`, `keep`
+  and `retry`.
+- **Outcome words.** `accepted`: a create or delete whose COMMIT was acknowledged (the operation is
+  queued). `succeeded`: any other write whose COMMIT was acknowledged (signup, deposit, revocation),
+  also when a later read for the reply fails. `refused`: nothing was written: no COMMIT was handed
+  to the store, or the store reports it was never dispatched or was rolled back or refused by the
+  server (`CommitOutcome::NotDispatched` or `Rejected`). `replayed`: a record under the request's
+  key already existed, so nothing new was written; the stored reply (`status` 200 or 202,
+  `error_kind` `null`, even when the replayed operation view carries the operation's own error), a
+  refusal as gone (`gone`), or a refusal as mismatched or belonging to a revocation (`conflict`); a
+  matching create or delete replay names its operation, and the machine its operation row names
+  (live, or retired after its retention), also when it is refused as gone. A create or delete
+  recorded `refused` because the store proved its COMMIT wrote nothing names no operation. `uncertain`: the COMMIT was handed to the store and neither its
+  acknowledgement nor a refusal that proves nothing was written was observed. `cancelled`: a handler
+  cancelled before any COMMIT, reachable only through the test-hook build's cancellation control.
+  A replay is never `succeeded` or `accepted`. `error_kind` is read from the reply only when its
+  status is 400 or more.
+- **Routes, read from the router (`State::handle`).** The customer methods that are not reads:
+  `POST /v1/enrol/token` (an admission token; no tenant and no identity, so no record),
+  `POST /v1/enrol` (signup), `POST /v1/recovery/revoke` (revocation), `POST /v1/deposits`,
+  `POST /v1/machines` (create) and `POST /v1/machines/{id}/actions/delete`. The handler treats every
+  method but GET as a changing request and refuses any other method or path an identified caller
+  sends; that refusal is recorded with `verb` `null`. Operator paths on the customer listener are
+  refused before authentication, and preflight `OPTIONS` never reaches the handler; neither has a
+  record.
+- **Who gets a record.** An identified caller gets exactly one, whatever the outcome: accepted or
+  succeeded; refused (invalid request, conflict, not found, not activated, suspended, rate or ceiling
+  refusals after identification, the solvency-halt refusals of deposit and create, the `overloaded`
+  refusal when no write checkout is free, an internal failure before COMMIT); replayed; uncertain.
+  A signup gets one naming the tenant the reply returns, with no identity, only when its handler
+  succeeded. These keep only the generic access line: a wrong or missing token; a revocation whose
+  recovery credential names no tenant; a refused signup (no caller identity and no created tenant
+  yet), including one whose COMMIT was not acknowledged; the admission-token request; and a request
+  refused before its token could be checked, for example `overloaded` at the read that checks it.
+  `docs/scope.md` names these cases, the destination and the limit below.
+- **Nothing secret.** The context holds identifiers and progress only; the record reads only the
+  reply's status, error kind and, for a create or delete, its operation and machine ids. No spending
+  token, recovery credential, admission token, raw idempotency key, request body, invoice or address
+  ([SEC-3](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L34),
+  [DOM-6](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/01-domain-model.md#L91)).
+  Two queries change: the token check also returns the credential's generation, and the receipt
+  lookup also returns a matching operation receipt's operation id and the machine its operation row
+  names, live or retired.
+- **Destination and its limit.** Standard output, which the shipped unit appends to its events file:
+  outside the database, which is what SEC-33 names, but on the same host and owned by the service's
+  account. The line is printed after the transaction ends, not in the same step as the change: a
+  process that dies, or abandons requests at shutdown, between the change and the print loses the
+  record while the change stands. To be settled before any real deployment (`docs/scope.md`).
+- **Readings recorded, not guessed.** What "authenticated identity" is for a customer, `null` for
+  the operation fields of requests that are not operations, the outcome words, and the
+  unidentified-caller cases are recorded with the readings and minimal cases in the packet's
+  findings file, kept outside the repository; the choices are the ones above.
+- **Tests,** in the existing harness cases, each assertion on the request's own correlation id
+  (exactly one access line and exactly one record, or none):
+  - `src/api/audit.rs`: five unit tests (the verbs, the outcome table, the store's COMMIT results
+    for a create, its operation id present and `null` when nothing was written, and a
+    replay of a failed operation's view, no record for a read, an unidentified caller or a refused
+    signup, and the record's fields).
+  - `tests/postgres/w4_retention.py`, case `w4_retention`: once the settled create's operation is
+    retired, its replay refused as gone is `replayed` with its operation and the machine its retired
+    row keeps.
+  - `tests/postgres/w7.py`, case `w7_credentials`: the signup's record (its tenant, no identity);
+    an unknown admission token's refused signup, a wrong-token create and a spending token sent to
+    the revocation route have none; the revocations in request order (refused invalid body,
+    succeeded, replayed refusal, the two concurrent and the suspended tenant's succeeded, the one
+    whose reply was lost succeeded, its replay replayed, then succeeded); the tenant's deposits
+    (succeeded, a replay answered 200, a replay refused as gone after its receipt's `expires_at` is
+    moved into the past in the run's database, a key a revocation used refused as mismatched: all
+    three `replayed`); no correlation id with two records; no deposit invoice or address in a
+    record; and none of the run's tokens, credentials, idempotency keys, its wrong bearer or its
+    unknown admission token in any line any API process of the run printed, stdout and stderr.
+  - `tests/postgres/w6.py`, case `w6_delete`: the create `accepted` with its operation id and no
+    machine; the delete refused for its body (machine named), refused as not found (no machine);
+    the delete `accepted`, its replay `replayed` naming the same operation, the second delete
+    `accepted`; then, its receipt's horizon moved into the past in the run's database, the same
+    replay refused as gone, `replayed` with its operation and machine.
+  - `tests/postgres/workflow.py`, case `w4_overload`: the create and the deposit refused
+    `overloaded` while the write checkout is held, each with its record; the create whose reply was
+    lost after its COMMIT was sent `uncertain` with its operation id; the old-key create refused while
+    the read checkout is held, before its token is checked, has none; its later answer `replayed`.
+  - `tests/postgres/workflow.py`, case `w4_halt`: the deposit's and the create's solvency-halt
+    refusals, each `refused` with `error_kind` `halted`; the case now funds a second tenant first.
+- **Runs, 2026-12-03,** on base `40a2aac` plus this change before commit (the tested files are those
+  of this change). The tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1, cargo
+  1.97.0 and a systemd 262 user manager.
+  - `nix develop --command bash tools/check.sh` exited 0 in 36.2 s on the first copy of the code
+    and test change (`c1-check`), and on this change (`c5-check`, 17.5 s). It reads neither
+    `docs/decisions.md` nor `docs/conformance-map.md`.
+  - `cargo test --locked --lib api::` exited 0 (seventeen tests: the five new `api::audit::tests` and
+    the twelve `api::operator::tests`; `u4-api`). `cargo build --bins --locked` exited 0
+    (`k4-build`). `python3 -m py_compile` on the four changed harness files exited 0
+    (`y4-pycompile`).
+  - The packet's pin and conformance check, a script kept outside the repository, run as
+    `python3 -I <pincheck> <specification clone> <candidate checkout> <base checkout>`, exited 0.
+    It checks `spec-lock.json` and the pin constants against the pin, that every pinned citation in
+    `docs/conformance-map.md` and `docs/decisions.md` lands on an existing line, that SEC-32's line
+    names the eight fields, that the record is printed only in `connection` and named only in
+    `src/api/audit.rs`, that `src/api/operator.rs` is unchanged, and that this record names each
+    changing customer route.
+  - The focused cases, each `python3 tests/postgres/harness.py --phase <phase> --case <case> --seed
+    20261203` in a capped user unit with port base 25500 and its harness root on the plain disk, on
+    this change: `w7_credentials` exited 0 in 125.2 s, `w4_halt` in 85.0 s, `w4_overload` in
+    107.7 s, `w6_delete` in 55.9 s and `w4_retention` in 111.2 s (run `f4`, while other work on the
+    host kept its load between 13 and 37). Earlier copies of the change passed the first four in
+    runs `f1` and `f2` (in `f1`, an earlier copy of the `w4_overload` assertion also matched the
+    tenant's signup record and failed, a fault of the test, not of the service) and `f3` (54.8 s,
+    52.9 s, 55.6 s and 53.7 s, at a load near 6).
+  - The same commands on the base with only the test changes applied each exited 1 at a new
+    assertion, with the request's one access line and no record (run `red1`): `w7_credentials` in
+    53.1 s (no signup record), `w4_halt` in 58.5 s (the deposit's solvency-halt refusal),
+    `w4_overload` in 63.7 s (the create refused `overloaded`), `w6_delete` in 52.4 s (the create).
+    `w6_delete` with its current test on the first copy of the change, which did not name a gone
+    replay's operation, exited 1 in 58.7 s at that assertion, `operation_id` `null` (run `red2`).
+    `w4_retention` with its current test on the second copy, which read a replay's machine from the
+    live view only, exited 1 in 148.5 s at the new assertion, `machine_id` `null` (run `red3`).
+  - The live driver makes the customer's journey over HTTP against the checkout's own harness and
+    reads the lines the API processes it started printed: a signup, a funding deposit settled through
+    the rail simulator, a deposit, a create and its replay under the same key, the engine run to the
+    machine, a delete and a revocation; then an invalid create, a wrong-token create and a signup
+    with the spent admission token; then one operator call, an invalid resolution, whose
+    `operator_decision` line must have the base's field set. In both modes it requires each reply's
+    status and shape, the replay naming the same operation, the tenant's two operations and single
+    115-sat credit, its ledger entries in order equal to the base's (each entry's kind, amount and
+    references, the journey's ids named by their role), and its balance read equal to the base's
+    reply and to its ledger. In failing mode no request has an audit line; in passing mode each
+    identified request has exactly one, holding exactly the fourteen fields with the expected values
+    and JSON types, the
+    unidentified ones none, no correlation id has two, and none of the run's secrets appears in any
+    line an API process printed. The driver is not a file of this repository. Each run is its own
+    capped user unit of the service manager, whose command is
+    `python3 -I <driver> <base checkout> <out> --expect failing` in failing mode and
+    `python3 -I <driver> <candidate checkout> <out>` in passing mode, where `<driver>` is the
+    packet's driver and `<out>` a new run folder that receives `summary.json`; one deadline of
+    1200 s bounds the run, and its cleanup runs also on a timeout or a stop. Development runs on this
+    change before commit, with the current driver:
+    - failing mode on the base, from a checkout with no build output: verdict pass, 24 checks,
+      76.4 s, the checkout clean afterwards (`d13`);
+    - passing mode on this change: verdict pass, 27 checks, 67.8 s (`d14`);
+    - passing mode on the base: verdict fail, 27 checks with ten failed (every expected record
+      missing), 93.9 s (`d15`), which shows the checks can fail;
+    - passing mode on this change stopped 32 s in: verdict fail on the stop signal, and no process,
+      listener or file of the run left behind (`d16`, 33.9 s).
+    Earlier copies of the driver gave the same verdicts on earlier copies of the change (`d1` to
+    `d12`; `d5` to `d8` in 67.2 s, 50.8 s, 59.8 s and 37.3 s at a lower host load).
+  - The recorded runs are `b1` (failing mode on a clean checkout of the base) and `a1` (passing
+    mode on a clean checkout of the commit that holds this change). They are made after this record
+    was written and were not run when it was written.
+  - Raw records, the driver's summaries included, are kept outside the repository, in the packet's
+    run folders `c1-check`, `c5-check`, `p7-pincheck`, `y4-pycompile`, `k4-build`, `u4-api`, `f1`
+    to `f4`, `red1` to `red3`, the driver folders `d1` to `d16`, and `b1` and `a1`.
+- **Added iteration time.** The iteration check runs the W7 phase and the controls; of the four
+  cases only `w7_credentials` is in it. Its additions are three requests, one SQL update and scans of
+  the run's own API output, which ran in 54.8 s in all at a load near 6 (run `f3`); their share was
+  not measured separately and is estimated at under a second, within the case's run-to-run spread.
+  `w4_halt` (one more funded tenant and one create), `w4_overload` and `w6_delete` (reads of the API
+  output only) are outside the iteration check, and so is `w4_retention` (one more replay).
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)

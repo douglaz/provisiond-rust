@@ -87,6 +87,45 @@ def http(port,method,path,body=None,token=None,key=None,raw=None,headers=None):
     return result
 
 
+def audited(w,correlation,**expected):
+    """SEC-32 (D-83): exactly one customer audit record beside the one access line of a request."""
+    access=[e for e in w.events('api','http_response') if e.get('correlation_id')==correlation]
+    records=[e for e in w.events('api','customer_audit') if e.get('correlation_id')==correlation]
+    w.h.event('customer_audit_observed',correlation_id=correlation,records=records,access_lines=len(access))
+    assert len(access)==1 and len(records)==1,('one access line and one audit record per request',correlation,len(access),records)
+    record=records[0]
+    assert record['admin_override'] is None and record['status']==access[0]['status'],record
+    for field,value in expected.items():assert record[field]==value,(field,record)
+    return record
+
+
+def unaudited(w,correlation):
+    """SEC-32 (D-83): an unidentified caller's request keeps only the generic access line."""
+    access=[e for e in w.events('api','http_response') if e.get('correlation_id')==correlation]
+    records=[e for e in w.events('api','customer_audit') if e.get('correlation_id')==correlation]
+    w.h.event('customer_audit_absent_observed',correlation_id=correlation,records=records,access_lines=len(access))
+    assert len(access)==1 and not records,('only the access line',correlation,len(access),records)
+
+
+def records_once(w):
+    """SEC-32 (D-83): over the whole run, no request has two audit records, and each record has
+    its request's access line."""
+    ids=[e['correlation_id'] for e in w.events('api','customer_audit')]
+    access={e.get('correlation_id') for e in w.events('api','http_response')}
+    w.h.event('customer_audit_run_observed',records=len(ids),distinct=len(set(ids)))
+    assert ids and len(ids)==len(set(ids)) and set(ids)<=access,('one audit record per request',len(ids),len(set(ids)))
+
+
+def secrets_unprinted(w,secrets):
+    """SEC-3/DOM-6 (D-83): no secret of the run in any line any API process printed, nor in the
+    audit records; reported by position only, never by value."""
+    printed=[p.log.read_bytes()+b'\n'+p.error.read_bytes() for p in w.children if getattr(p,'name',None)=='api']
+    secrets=[s for s in secrets if s]
+    leaked=[i for i,s in enumerate(secrets) if any(s.encode() in text for text in printed)]
+    w.h.event('customer_audit_secrets_checked',processes=len(printed),secrets=len(secrets),leaked_positions=leaked)
+    assert printed and secrets and not leaked,('secrets printed by the API',leaked)
+
+
 class Workflow:
     def __init__(self,h,defect=None,default_build=False,parameters=None,operator=False):
         self.defect=defect
@@ -623,6 +662,13 @@ def overload(w,t):
         w.h.event('defect_overload_entry_observed',business_entries=after-before)
         assert before==after==0 and new_begin_before==new_begin_after,'overload must precede request business BEGIN'
         assert w.h.sql(f"SELECT count(*) FROM provisiond.idempotency_records WHERE scope_id='{t['tenant_id']}' AND key='{marker}'")=='0'
+        # pvr-jehj, SEC-32 (D-83): an identified create that obtains no write checkout is refused
+        # overloaded before its write starts, and recorded, as is the deposit refused the same way.
+        created=w.request('POST','/v1/machines',body,t,'overload-audit-create',status=503)
+        assert created['error']['kind']=='overloaded'
+        audited(w,created['correlation_id'],principal=t['tenant_id'],tenant=t['tenant_id'],credential='spending',verb='create',
+            outcome='refused',error_kind='overloaded',operation_id=None,operation_kind='create',machine_id=None)
+        audited(w,refusal['correlation_id'],verb='deposit',outcome='refused',error_kind='overloaded')
         w.request('GET','/v1/balance',tenant=t) # separately unexhausted read budget
         w.h.proxy.close_connection(connection,'lost_http_commit_reply');gate.release()
         failed_status,failed,_=pending.result(timeout=8)
@@ -640,10 +686,20 @@ def overload(w,t):
         old_begin_after=transmitted_begins()
         assert len(w.events('api','http_business_begin'))==begins and w.h.sql(snapshot_sql)==snapshot and old_begin_after==old_begin_before
         assert len([e for e in w.external()['events'] if e['stage']=='accepted'])==mutations
+        # No read checkout was left to check the token: the caller was never identified (D-83).
+        unaudited(w,refusal['correlation_id'])
         read_gate.release();assert reading.result(timeout=8)[0]==200
     old=w.request('POST','/v1/machines',body,t,'overload-old-key',status=202)
     assert old['id']==op
     w.request('POST','/v1/deposits',{'amount_sats':62},t,marker)
+    # pvr-jehj, SEC-32 (D-83): the old key's create whose reply was lost after its COMMIT was sent is
+    # uncertain, never refused; its later answer from the stored record is replayed, never accepted.
+    rows=[e for e in w.events('api','customer_audit') if e.get('principal')==t['tenant_id']]
+    for e in rows:audited(w,e['correlation_id'],tenant=t['tenant_id'],credential='spending')
+    assert [(e['verb'],e['outcome'],e['status'],e['error_kind'],e['operation_id']) for e in rows]==[
+        ('deposit','succeeded',200,None,None),('deposit','refused',503,'overloaded',None),('create','refused',503,'overloaded',None),
+        ('create','uncertain',500,'internal',op),('create','replayed',202,None,op),('deposit','succeeded',200,None,None)],rows
+    assert failed['correlation_id']==rows[3]['correlation_id']
     assert w.h.sql(f"SELECT count(*) FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}'")=='1'
     assert w.h.sql(f"SELECT count(*) FROM provisiond.idempotency_records WHERE scope_id='{t['tenant_id']}' AND key='overload-old-key'")=='1'
     hold.unlink()
@@ -1075,6 +1131,8 @@ def error_redaction(w):
 
 
 def halt_invoice(w):
+    from w4_regressions import funded
+    active=funded(w,'halt-create')
     t=w.enrol();deposit=w.request('POST','/v1/deposits',{'amount_sats':60},t,'halt-invoice-deposit')
     before=len(w.events('api','external_entry'))
     w.h.sql('UPDATE provisiond.funding_health SET solvency_halt=true')
@@ -1083,7 +1141,15 @@ def halt_invoice(w):
     view=w.request('GET','/v1/deposits/'+deposit['id'],tenant=t)
     w.h.event('halt_invoice_cancellation_observed',gate=view['gate'],cancelled=view['lightning']['cancelled'])
     assert view['gate']=='solvency' and view['lightning']['cancelled'],'solvency halt must cancel an unsettled invoice'
-    assert w.request('POST','/v1/deposits',{'amount_sats':60},t,'halt-refused-deposit',status=503)['error']['details']['gate']=='solvency'
+    refused=w.request('POST','/v1/deposits',{'amount_sats':60},t,'halt-refused-deposit',status=503)
+    assert refused['error']['details']['gate']=='solvency'
+    # pvr-jehj, SEC-32 (D-83): both solvency-halt refusals, the deposit's and the create's, are recorded.
+    audited(w,refused['correlation_id'],principal=t['tenant_id'],tenant=t['tenant_id'],credential='spending',verb='deposit',
+        outcome='refused',error_kind='halted',operation_id=None)
+    created=w.request('POST','/v1/machines',w.create_body(active),active,'halt-refused-create',status=503)
+    assert created['error']['kind']=='halted' and created['error']['details']['gate']=='solvency'
+    audited(w,created['correlation_id'],principal=active['tenant_id'],tenant=active['tenant_id'],credential='spending',verb='create',
+        outcome='refused',error_kind='halted',operation_id=None,operation_kind='create',machine_id=None)
     w.settlement(dict(rail='onchain',destination=deposit['onchain']['address'],txid=hashlib.sha256(b'halt-under-floor').hexdigest(),vout=0,confirmations=2,amount_sats=5,settled_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())))
     eventually(lambda:w.request('GET','/v1/deposits/'+deposit['id'],tenant=t)['credited_sats']==5)
     w.h.sql('UPDATE provisiond.funding_health SET solvency_halt=false')
