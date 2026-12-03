@@ -559,3 +559,16 @@ claim beyond the arm it names.
 | SEC-33 — the record goes to the API process's output, which the shipped unit appends to its events file, outside the database; same host and the service account's own file (scope) | [07-security-requirements.md:296](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L296) | `bin/api.rs` trace to standard output; `StandardOutput=append:` in `deploy/systemd/provisiond-api@.service` | Separation from the database only; no test shows the trail surviving a compromise | Implementation only; no recorded evidence in this repository | implemented |
 | SEC-34 — the record is not written to the operation log; operations keep only what the system did | [07-security-requirements.md:299](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L299) | `api::audit::Audit` (no store write) | By construction; no test | Implementation only; no recorded evidence in this repository | implemented |
 | SEC-3, DOM-6 — no token, credential, idempotency key, request body, invoice or address in the record, and none of a run's made-up secrets in any line the API printed | [07-security-requirements.md:34](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L34), [01-domain-model.md:91](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/01-domain-model.md#L91) | `Audit::event` (identifiers, status and error kind only) | `the_record_holds_sec_32_fields_and_nothing_from_the_body_but_ids_and_kind`; `w7_credentials` (every line of every API process of the run, against its tokens, credentials and keys) | Listed in D-83 (`f1`, `red1`) | implemented |
+
+## Delete operation result (pvr-t5jj)
+
+This row covers the result a succeeded delete stores and shows
+([D-84](decisions.md#d-84-an-ordinary-successful-delete-stores-and-returns-)). Evidence: none recorded
+in this repository; the runs are listed in D-84, with raw records outside the repository. It makes
+no claim about the no-mutation result (`{"no_mutation_required": true}`, OPS-41's first step), which
+is unchanged and recorded in D-84 as a clause disagreement, nor about a row stored before the change,
+which keeps `{"gone": true}`.
+
+| Requirement / recorded arm | Pinned source | Implementation symbol | Validation symbol / observation | Evidence | Status |
+|---|---|---|---|---|---|
+| WIR-10b — the ordinary gone success of a `delete_machine` stores `{}` as its result, so the customer's detail and listing row, the replay under the same key and the operator's detail show `"result": {}` | [13-wire-contract.md:305](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L305) | `Transaction::settle_delete_gone` (`src/store/deletion.rs`); `provisiond.operation_views` passes it through | `w6_delete`: the four reads and the stored result exactly `{}`; the already-gone delete's stored `{"no_mutation_required": true}`; a row set to `{"gone": true}` answers in the same four reads | Listed in D-84 (`f2`, `red1`); live runs `b1` and `a1` | implemented |

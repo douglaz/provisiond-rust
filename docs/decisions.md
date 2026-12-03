@@ -3100,6 +3100,158 @@ dependency.
   `w4_halt` (one more funded tenant and one create), `w4_overload` and `w6_delete` (reads of the API
   output only) are outside the iteration check, and so is `w4_retention` (one more replay).
 
+### D-84. An ordinary successful delete stores and returns `{}`
+
+**Project decisions 2026-12-03 (pvr-t5jj).** The shape: "Change the code so an ordinary successful
+delete stores and returns {}, update the test that records {"gone": true}, leave the "no change was
+needed" result untouched, and put the clause disagreement on the spec-notes list." And: "besides
+confirming no internal caller reads gone from the stored operation result (as opposed to the
+provider reply), make sure deserializers and replay paths still accept any existing {"gone": true}
+rows if an older database is ever read." The work: "The delete-result fix (pvr-t5jj) runs as its own
+small packet right after the audit packet merges, under the same conditions: local and
+simulator-only, no spend, no deploy, and an under-specified point means ask." The pin and the
+specification are unchanged; no migration, no backfill, no new dependency.
+
+- **The clause.**
+  [WIR-10b](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L305)
+  gives a succeeded operation's `result` per kind, and for `delete_machine` it is `{}` (line 326 at
+  the pin). The gone path (`Transaction::settle_delete_gone`, `src/store/deletion.rs`) settled the
+  delete `succeeded` with the stored result `{"gone": true}`, and the operation view
+  (`provisiond.operation_views`, `migrations/0002-local-service.sql`, unchanged by
+  `migrations/0004-recovery.sql` for this kind) passes a delete's stored result through, so the
+  customer's detail and listing, the replay under the same key and the operator's detail all showed
+  `{"gone": true}`.
+- **What changed.** That one stored value: `settle_delete_gone` now settles with `{}`. No view,
+  serializer or reader rewrites a value. The provider's gone reply still decides the outcome
+  (`run_delete`, `src/engine/deletion.rs`); it is no longer repeated in the stored result.
+- **Unchanged: the no-mutation result.**
+  [OPS-41](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/03-operation-lifecycle.md#L1012)'s
+  first step asks for "a result recording that no mutation was required" (line 1123 at the pin), and
+  the code stores `{"no_mutation_required": true}` for those cases in its three places
+  (`delete_decision`). Read strictly, WIR-10b would make that `{}` too; that is the clause
+  disagreement the decisions above put on the spec-notes list, and this change leaves the value, its
+  assertion in `w7.py` and its writers as they were.
+- **No stored-result reader of `gone`.** Every read of a `gone` field or name in `src/`, in the SQL
+  of `migrations/` and in the test tooling the product depends on (the provider simulator, the
+  harness proxy, the harness clients), at this change:
+  - the provider's reply: `src/provider.rs:152-153` (the `/delete` reply's `gone`, reported as
+    `{"gone":true,"confirmed":true,"accepted":true}`); `src/engine/deletion.rs:111` (`result["gone"]`
+    of that reply, which yields `Outcome::DeleteGone`); `src/engine.rs:1267`
+    (`test_simulator_stop_cost`, built only with `store-test-hooks`, the reply of its own `/delete`
+    call); `src/engine/reconciliation.rs:427,435` (a `gone` flag from a provider `/get` read that
+    finds the resource absent); `tests/postgres/simulator.py:361,367-368` (the simulator writes the
+    reply `{"gone": true}` and records `gone` in its own event);
+  - the stored result: none. The one writer of `{"gone": true}` was
+    `src/store/deletion.rs` (`settle_delete_gone`), which now writes `{}`. The only other code that
+    touches a stored `result` as a whole is `settle_inner`'s guard (`src/store/business.rs:400`,
+    `result IS NOT DISTINCT FROM $4`), which compares the stored value with the one the same settle
+    call writes, reads no field, and is reached only for a re-settle under the same claim number; a
+    claim is taken only from `queued` (`src/store/business.rs:340`), so a row a different build
+    settled is never settled again. The views (`migrations/0002-local-service.sql:54`) pass the
+    stored result through for every kind but a succeeded create;
+  - something else: `src/store/deletion.rs:53-54` (the machine row's state `deleted`, OPS-41 step
+    1); the names `settle_delete_gone` and `record_gone` (`src/store/deletion.rs:188,213,240`,
+    `src/store/reconciliation.rs:79`, `src/engine.rs:1191`, `src/engine/reconciliation.rs:435`); the
+    `gone` error kind of a receipt or operation past its retention (`src/api/mod.rs:56,396`,
+    `src/api/operator.rs:535`, `src/wire.rs:47`); the episode close reason `resource_gone`
+    (`migrations/0003-reconciliation.sql:74`, `src/store/deletion.rs:252`); the simulator's fault
+    mode `delete_gone_stale` (`tests/postgres/simulator.py:331,363`); and comments
+    (`src/store/deletion.rs:1,199,239`, `src/api/mod.rs:374,383`, `src/api/audit.rs:23`,
+    `src/api/operator.rs:532`, `tests/postgres/proxy.py:74,163`, `tests/postgres/client.rs:302`).
+- **Rows stored before this change.** A database may hold succeeded delete operations whose stored
+  result is `{"gone": true}`. They are not rewritten (no migration, no backfill) and keep the result
+  they were stored with: their detail, listing row, replay under the same key and operator detail
+  answer with `{"gone": true}`, because the views pass the stored value through and no reader parses
+  it (the API returns the view's JSON as it is). That is acceptable today: no deployment of this
+  service exists, so no such row exists outside test databases, and
+  [WIR-2](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L28)
+  has clients ignore unknown response fields. A replay under the same key returns the existing
+  operation
+  ([API-11](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L1008),
+  [WIR-27](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L856)),
+  so it shows whatever that row holds.
+- **Tests,** all in the existing case `w6_delete` (`caller_delete`, `tests/postgres/w6.py`), with no
+  new case, scenario file or engine start:
+  - the succeeded delete's result is exactly `{}` in the customer's detail and listing row, in the
+    replay under the same key and in the operator's detail, each naming the operation as
+    `succeeded`, and its stored result is `{}`;
+  - the already-gone delete keeps its assertions (no write marker, no provider mutation) and its
+    stored result is `{"no_mutation_required": true}`;
+  - a row stored before this change: the succeeded delete's stored result is set to
+    `{"gone": true}` by SQL (as the harness writes fixture rows), and the same four reads answer for
+    it, `succeeded`, with `{"gone": true}`.
+  The frozen W7 baseline under `tests/postgres/fixtures/w7/` is an earlier build's source that W7's
+  candidate checks compile on their own; it is not this build and is unchanged, as are the evidence
+  files under `evidence/`.
+- **Runs, 2026-12-03,** on base `9fb6018` plus this change before commit (the tested files are
+  those of this change). The tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1,
+  cargo 1.97.0 and a systemd 262 user manager.
+  - `nix develop --command bash tools/check.sh` exited 0 in 28.3 s on the code and test change
+    (`c1-check`), and exited 0 again on the whole change with these records (`c3-check`; also
+    `c2-check` on an earlier copy of the records).
+  - `cargo test --locked --lib store::` exited 0 in 6.0 s (four tests, in `store::component` and
+    `store::transport`; `src/store/deletion.rs` has none) (`u1-store`). `cargo build --bins --locked`
+    exited 0 in 15.1 s (`k1-build`). `python3 -m py_compile tests/postgres/w6.py` exited 0
+    (`y2-pycompile`).
+  - The packet's pin and conformance check, a script kept outside the repository, run as
+    `python3 -I <pincheck> <specification clone> <candidate checkout> <base checkout>`, exited 0
+    (`p3-pincheck`). It checks `spec-lock.json` and the pin constants against the pin, that every
+    pinned citation in `docs/conformance-map.md` and `docs/decisions.md` lands on an existing line, that
+    WIR-10b's line at the pin gives `delete_machine` `{}` and OPS-41's first step asks for a
+    no-mutation result, that the gone success settles with `{}` and the no-mutation result is
+    stored in exactly its three places, and that nothing changed under `migrations/`, `evidence/`,
+    `tests/postgres/fixtures/`, the pin or the cargo files.
+  - The focused case, `python3 tests/postgres/harness.py --phase w6 --case w6_delete --seed
+    20261203` in a capped user unit with port base 25500, exited 0 in 54.1 s on this change (run
+    `f2`).
+  - The same command on the base with only the test change applied exited 1 in 89.5 s at the new
+    assertion on the four reads, each showing `"result": {"gone": true}` (run `red1`).
+  - The live driver makes the customer's journey over HTTP against the checkout's own harness: a
+    signup, a deposit settled through the rail simulator to activation, a create run to its
+    machine, a delete run to its end, then the customer's detail and listing row of the delete, its
+    replay under the same key and the operator's detail; then a second delete of the same machine
+    under a new key, run to its end and read the same way. In failing mode it requires the first
+    delete's result to be `{"gone": true}` in those four reads; in passing mode it requires `{}`
+    exactly in all four, the second delete's result to be the base's
+    (`{"no_mutation_required": true}`) in all four, and no `gone` field inside any `result` of any
+    reply (scanned last, over every reply of the journey). In both modes it requires each reply's
+    status (every request of the journey is recorded), every read of either delete with `result`
+    set aside to equal the base's field by field (per-run ids and times by their role or shape),
+    the machine deleted with its meter stopped, the tenant's three operations, every column of the
+    commitments and ledger entries of the tenant, the machine or a journey operation, in order,
+    equal to the base's (per-run ids by role, also inside strings such as keys, and times by shape;
+    stored text is escaped first, so no stored value can pass for a placeholder), and its balance
+    read equal to the base's.
+    Every comparison is made as JSON, types included, so `1` does not pass for `true`. The driver
+    is not a file of this repository. Each run is its own capped user unit of the service manager,
+    whose command is `python3 -I <driver> <base checkout> <out> --expect failing` in failing mode
+    and `python3 -I <driver> <candidate checkout> <out>` in passing mode, where `<driver>` is the
+    packet's driver and `<out>` a new run folder that receives `summary.json`; one deadline of
+    1200 s bounds the run, and its cleanup runs also on a timeout or a stop. Development runs on
+    this change before commit, with the current driver:
+    - failing mode on the base, from a checkout with no build output: verdict pass, 15 checks,
+      61.4 s, the checkout clean afterwards (`d15`);
+    - passing mode on this change: verdict pass, 17 checks, 60.2 s (`d16`);
+    - passing mode on the base: verdict fail, 17 checks with two failed (the first delete's `{}` in
+      the four reads, and a `gone` field inside a `result`), 59.1 s (`d17`), which shows the checks
+      can fail;
+    - passing mode on this change stopped 30 s in, during the harness's setup: verdict fail on the
+      stop signal, and no process, listener or file of the run left behind (`d18`, 34.8 s).
+    The failing-mode runs on the base `d1` and `d10` read the base values the driver compares with;
+    earlier copies of the driver gave the same verdicts in `d2` to `d9` and `d11` to `d14` (`d9`
+    stopped during the harness's cleanup, with nothing left behind).
+  - The recorded runs are `b1` (failing mode on a clean checkout of the base) and `a1` (passing
+    mode on a clean checkout of the commit that holds this change). They are made after this record
+    was written and were not run when it was written.
+  - Raw records, the driver's summaries included, are kept outside the repository, in the packet's
+    run folders `c1-check` to `c3-check`, `u1-store`, `k1-build`, `y1-pycompile`, `y2-pycompile`,
+    `p1-pincheck` to `p3-pincheck`, `f2`, `red1`, the driver folders `d1` to `d18`, and `b1` and
+    `a1`.
+- **Added iteration time.** None: the iteration check runs the W7 phase and the controls, and
+  `w6_delete` is in neither. The case itself gains four reads and one replay after the delete, and one
+  SQL update with the same reads and replay again: about a second, within its run-to-run spread
+  (54.1 s in `f2`).
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)

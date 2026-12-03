@@ -195,8 +195,10 @@ impl Transaction {
             "delete worker requires generation fence"
         );
         ensure!(c.kind == "delete", "delete outcome requires delete claim");
+        // WIR-10b: a succeeded delete_machine's result is `{}` (pvr-t5jj, D-84). The provider's
+        // gone reply decided this outcome; it is not repeated in the stored result.
         if !self
-            .settle_inner(c, "succeeded", &json!({"gone":true}), &Value::Null)
+            .settle_inner(c, "succeeded", &json!({}), &Value::Null)
             .await?
         {
             return Ok(false);
