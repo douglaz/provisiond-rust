@@ -80,16 +80,22 @@ serial execution; the final recorded run used `--jobs 1`.
 For each iteration, run the quick checks, Python units, W7 and controls together:
 
 ```sh
-PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/iteration.sh --seed 20261113 --evidence "$PROVISIOND_HARNESS_ROOT/iteration.json"
+PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/iteration.sh --jobs 3 --seed 20261113 --evidence "$PROVISIOND_HARNESS_ROOT/iteration.json"
 ```
 
 `--phase iteration` selects W7 and controls in one harness invocation. `tools/iteration.sh`
 adds the quick checks and Python units, reports every exit and elapsed time, and returns the
-first nonzero exit. It performs no automatic rerun. The recorded iteration took 475.5 seconds;
-the planning estimate is about 11 minutes. A known checkout-deadline or timing-window failure
-gets one explicitly recorded rerun. The full suite still runs once before the PR, with the
-recorded rerun rule if needed, and may take longer than 20 minutes. Both commands require the
-same capped unit, private root and TMPDIR described above; use a private `CARGO_TARGET_DIR`.
+first nonzero exit. It performs no automatic rerun. For this check the private harness root may
+be on memory-backed storage (for example a tmpfs), still an absolute private directory outside
+`/tmp`; the recorded runs used such a root at three workers and took 388.3 and 463.5 seconds.
+The full suite's harness root stays on a disk, so it still meets real flush latency.
+[D-85](docs/decisions.md#d-85-the-per-iteration-check-runs-on-memory-backed-storage-at-three-workers)
+has the figures, including the slower runs on a disk, and what is lost. Memory-backed storage
+does not survive a restart: copy the evidence out of such a root before removing it. A known
+checkout-deadline or timing-window failure gets one explicitly recorded rerun. The full suite
+still runs once before the PR, with the recorded rerun rule if needed, and may take longer than
+20 minutes. Both commands require the capped unit, private root and TMPDIR described above; use
+a private `CARGO_TARGET_DIR`.
 
 The aggregate manifest retains absolute paths in its child-command records. Redact identifying
 paths before sharing or committing it.
