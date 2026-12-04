@@ -1981,6 +1981,8 @@ full run used `--jobs 1`, following the one recorded three-worker failure descri
 [Iteration measurements](../evidence/w7/iteration-validation.json) and
 [final validation](../evidence/w7/validation.json) keep the two scopes distinct. The full
 suite's duration is accepted here; neither coverage nor assertions are removed.
+D-85 runs this iteration check with its harness root on memory-backed storage at three workers,
+while the full suite keeps its root on a disk.
 
 ### D-70. Offline release declarations and bounded local saturation policy
 
@@ -3251,6 +3253,107 @@ specification are unchanged; no migration, no backfill, no new dependency.
   `w6_delete` is in neither. The case itself gains four reads and one replay after the delete, and one
   SQL update with the same reads and replay again: about a second, within its run-to-run spread
   (54.1 s in `f2`).
+
+### D-85. The per-iteration check runs on memory-backed storage at three workers
+
+**Project decisions 2026-11-14 and 2026-12-04, measured 2026-12-04.** The rule, 2026-11-14: "Test
+suite or similar processes that run during iterations should not take more than 20min. If it takes
+more than that then the process should be optimized to try to reduce that value without disabling
+important tests. If even after optimization it takes more than that then process should halt and a
+proposal should be made to reorganize the suite and the process". On the reorganization proposal,
+2026-12-04: "test databases in memory for the per-iteration check only, full suite before each PR
+stays on disk, adopted only at 900 s or less with the same cases." After the trial, the same day:
+"Adopt the in-memory per-iteration check as the standing way, at three workers [...] The full suite
+before each PR stays on disk. Record it in the decision record with the figures." On the scheduling
+changes tried before the trial, the same day: ship documents only; the scheduling code is not merged.
+The pin, the code, the tests and the evidence files are unchanged.
+
+- **The problem.** The per-iteration check (`tools/iteration.sh`, D-69) went over its 20-minute
+  limit (1200 s) when other work shared the machine. Base runs of 2026-12-03 that went over it kept no
+  evidence files, so every figure here comes from the runs of 2026-12-04 in the table below. Among
+  them, the scheduling candidate took 1504.0 s on the disk under heavy outside load (`c2`).
+- **Where the time goes.** In `base1` (base code, disk, three workers, 782.8 s): `tools/check.sh`
+  59 s, the Python units 3 s, the harness's `--phase iteration` 720 s. Inside the harness, three
+  serial builds took 72.7 s; then the W7 phase (611.9 s) and the controls phase (646.6 s) ran side by
+  side under one bound of three worker tokens. Summed over the 72 worker children (23 W7 cases, 44
+  controls, five candidate reds): cluster bootstrap (initdb, primary start, base backup, standby
+  start and catch-up) 483.0 s, later base backups 137.9 s, later server starts 96.9 s, teardown
+  137.1 s, and the cases' own work and waits 417.4 s, about a third of the 1272.3 s. Setup that
+  writes and flushes whole data directories is most of the work.
+- **What the slowdown follows: synced writes on a shared disk, not processor time.** Every run but
+  `it1` sampled system and unit pressure (PSI) and timed an 8 KiB write plus fsync on the harness
+  root's storage, every 5 s.
+  - Processor: the machine has 32 processors. On the disk the run's unit used 0.58 to 1.02 of them on
+    average, and its tasks waited for a processor at most 0.11% of the time in any sampled run.
+  - Disk: in `base1`, the 43 bootstraps that ran while system IO pressure averaged under 5% took 2.9
+    to 6.4 s (median 4.2 s); the seven that ran at 15% or more took up to 34.9 s (median 21.8 s). In
+    `c2` the same split gave a median of 3.3 s under 5% and 29.2 s (up to 89.8 s) at 15% or more, with
+    fsync probes up to 2641.97 ms.
+  - Storage changed, nothing else: `tb1` (disk) and `tm1` (memory) ran back to back on the same
+    clean base checkout at three workers. They took 743.8 s and 388.3 s, the harness step 663 s and
+    333 s. The memory run did the same work in about half the time, with its unit using 1.46
+    processors on average against 0.93.
+- **What was tried inside the test tooling, and why it is not adopted.** An earlier change to
+  `tests/` and `tools/` reworked the scheduling: the historical candidate build beside the other
+  builds, the children that run alone queued after the ordinary ones under `--phase iteration`, and
+  the controls and candidate reds in one pool. Worker token use rose from 87.2% (`base1`) to 98.5%
+  (`c3`) and 98.4% (`c4`). On the disk at three workers it took 1504.0 s (`c2`), 638.8 s (`c3`) and
+  660.4 s (`c4`): 0.82 and 0.84 of `base1` on quieter stretches of another sitting, and over the limit
+  under heavy outside load. `c2` and `c3` each stopped one child. More workers did not help on the
+  disk: they add synced writes to the same disk. The runs at six (`d1`, 1186.1 s) and four workers
+  (`d2`, 872.8 s; `c1`, 1026.2 s) each stopped one child; in `d1` system IO pressure reached 52.11%
+  and 65 of its 72 bootstraps ran at 15% or more, with a median of 36.0 s and up to 85.4 s. The
+  scheduling changes are not adopted: with the harness root in memory the unchanged code is well
+  inside the limit, their gain was measured only on the disk, two of their three runs at three
+  workers failed, and they change the runner the full suite also uses. They were not measured on
+  memory-backed storage.
+- **The decision.** The per-iteration check runs with its harness root (`PROVISIOND_HARNESS_ROOT`)
+  on memory-backed storage (for example a tmpfs), at three workers (`--jobs 3`; the harness default
+  is six, D-67). The full suite before each pull request (`tools/postgres.sh`) keeps its harness root
+  on a disk, so real flush latency is still exercised before anything is published. The memory-backed
+  runs met the 900 s bar with the same cases (388.3 s and 463.5 s at three workers). The repository's
+  code is unchanged by this decision: the storage is the caller's choice of
+  `PROVISIOND_HARNESS_ROOT`, which must still be an absolute private directory outside `/tmp`. The
+  recorded runs kept their build output and `TMPDIR` on the disk.
+- **The figures.** Each run is one whole `tools/iteration.sh --jobs N --seed 20261124` in its own
+  capped unit on 2026-12-04, with the harness root on the storage named. "Base" is `6e146f5`. Each
+  stopped child was refused at the whole pool checkout deadline.
+
+  | Run | Code | Storage | Workers | Exit | Seconds | Stopped child |
+  |---|---|---|---:|---:|---:|---|
+  | `base1` | base | disk | 3 | 0 | 782.8 | |
+  | `d1` | scheduling, first variant | disk | 6 | 1 | 1186.1 | control `w7_finite_guess` |
+  | `d2` | scheduling, second variant | disk | 4 | 1 | 872.8 | `w7_lossy` |
+  | `c1` | scheduling candidate | disk | 4 | 1 | 1026.2 | control `w7_retry_reset` |
+  | `c2` | scheduling candidate | disk | 3 | 1 | 1504.0 | control `w7_retry_reset` |
+  | `c3` | scheduling candidate | disk | 3 | 1 | 638.8 | `w7_attachment_order` |
+  | `c4` | scheduling candidate | disk | 3 | 0 | 660.4 | |
+  | `tb1` | base | disk | 3 | 1 | 743.8 | `w7_interruptions` |
+  | `tm1` | base | memory | 3 | 0 | 388.3 | |
+  | `tm2` | base | memory | 6 | 0 | 316.8 | |
+  | `it1` | base | memory | 3 | 0 | 463.5 | |
+
+  Peak memory of the memory-backed runs (the unit's cgroup peak, which counts the files on
+  memory-backed storage as well as processes and page cache): 6613417984 bytes (6.61 GB) in `tm1`,
+  7777488896 bytes (7.78 GB) in `tm2` and 6247464960 bytes (6.25 GB) in `it1`; `tb1` on the disk
+  peaked at 4589158400 bytes (4.59 GB). Compared with `base1`'s evidence files, every run executed the
+  same 23 W7 children, 44 controls, five candidate reds and four release probes, each exactly once;
+  the only differences are the stopped children above. Raw records are kept outside the repository.
+- **What is lost, and what is not measured.**
+  - The per-iteration check no longer meets the disk's flush latency. Every stopped child above came
+    on the disk; with the root in memory, failures of the checkout-deadline kinds show up mainly in the
+    full suite, which keeps D-69's one recorded rerun. Three passing memory-backed runs are too few to
+    say those failures cannot happen in memory.
+  - The run folder needs memory. The unit's peak, which counts the folder's files together with its
+    processes and page cache, reached 6.61 GB at three workers (`tm1`) and 7.78 GB at six (`tm2`),
+    against the unit's 16G cap. The folder's own size was not recorded.
+  - Not measured: the scheduling candidate on memory-backed storage, and a memory-backed run while
+    the disk is very busy. System IO pressure reached 7.24% in `tm1` and 18.89% in `tm2` (`it1` took
+    no pressure samples), against 44.0% in `c2`; builds and `tools/check.sh` still write to the disk.
+- **What the caller must do.** Memory-backed storage does not survive a restart. Copy the run's
+  evidence (the manifests and raw logs under the harness root) to durable storage before removing
+  the folder, and remove it once copied so it stops holding memory. The recorded memory-backed run
+  folders were copied to a disk and then removed.
 
 ### D-6 provisional W2 parameters — measured local prototype
 
