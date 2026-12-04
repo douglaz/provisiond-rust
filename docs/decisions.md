@@ -3317,7 +3317,9 @@ The pin, the code, the tests and the evidence files are unchanged.
   recorded runs kept their build output and `TMPDIR` on the disk.
 - **The figures.** Each run is one whole `tools/iteration.sh --jobs N --seed 20261124` in its own
   capped unit on 2026-12-04, with the harness root on the storage named. "Base" is `6e146f5`. Each
-  stopped child was refused at the whole pool checkout deadline.
+  stopped child was refused at the whole pool checkout deadline. The tools were Nix 2.35.6, Python
+  3.14.7, PostgreSQL 18.6, rustc 1.97.1 and cargo 1.97.0, as the `versions` field of each run's W7
+  phase manifest and control manifests records them, the same in every run.
 
   | Run | Code | Storage | Workers | Exit | Seconds | Stopped child |
   |---|---|---|---:|---:|---:|---|
@@ -3338,7 +3340,31 @@ The pin, the code, the tests and the evidence files are unchanged.
   7777488896 bytes (7.78 GB) in `tm2` and 6247464960 bytes (6.25 GB) in `it1`; `tb1` on the disk
   peaked at 4589158400 bytes (4.59 GB). Compared with `base1`'s evidence files, every run executed the
   same 23 W7 children, 44 controls, five candidate reds and four release probes, each exactly once;
-  the only differences are the stopped children above. Raw records are kept outside the repository.
+  the only differences are the stopped children above.
+
+  Each run's parent manifest (`iteration.json`, written by the harness's `--evidence` option) has
+  this sha256:
+
+  | Run | sha256 of `iteration.json` |
+  |---|---|
+  | `base1` | `04fe2474939f5ac3956ab9803a5edc6d71f37e236128f423042b0d830a076176` |
+  | `d1` | `368e6985210568eeb758523be21c8b9e194dcdc0adc88b47f647b8ce9ae5d412` |
+  | `d2` | `fdedf3b8e8fa8ba65bbc0ddc01f5ae1f7fa8fcb490b856260a95cb5d7c126c1f` |
+  | `c1` | `2aa83dda2459f37eba173a1d859a4d1289d78fe4cd3207a2539b4d15197e8694` |
+  | `c2` | `842fa701ac0c7b4e09ace4f116fb017f976e91f38d62aa03df3eb2979dacfa64` |
+  | `c3` | `d622ed8e4775d168ba74639659c5c53f4307195ebc836abd806066e4b8133988` |
+  | `c4` | `dceca9ac67c0ac963e9bc8840c3efd3d9905e276c1bcf38e62350ddffa587247` |
+  | `tb1` | `67e149eb4c6caa564792506be8bfef14a162df499279874394076b994a414708` |
+  | `tm1` | `e0b774bddebba78e63074c46dad70880a29c7058593eb4e325dcfbf3314c6568` |
+  | `tm2` | `e5947bf5f4bc15b0aedb20aad9cd5596c41cbfd208d0c337acfe1426ebedcf4d` |
+  | `it1` | `72c0f4686e52cca05cdfee317e250b79ffca8760fadf609120618500cf4ccaa7` |
+
+  Raw records are kept outside the repository, in the packet's run folders `base1`, `d1`, `d2`,
+  `c1` to `c4`, `tb1`, `tm1`, `tm2` and `it1`: each run's harness root (the parent manifest above,
+  the phase manifests it names and the raw logs; the memory-backed roots were copied to a disk) and
+  its run record (launch line, start and end times with exit status, memory peak, pressure samples
+  for every run but `it1`, and the check's own output), with the inventory comparisons against
+  `base1`.
 - **What is lost, and what is not measured.**
   - The per-iteration check no longer meets the disk's flush latency. Every stopped child above came
     on the disk; with the root in memory, failures of the checkout-deadline kinds show up mainly in the
