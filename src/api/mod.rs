@@ -1,5 +1,6 @@
 //! API-7/33/43/57, WIR-4/4a: local customer service; no provider dependency.
 mod audit;
+mod correlation;
 mod funding;
 mod operator;
 use crate::{
@@ -1522,11 +1523,11 @@ async fn connection(
     operator: bool,
 ) -> Result<()> {
     let r = tokio::time::timeout(Duration::from_secs(5), http::read(&mut socket)).await??;
-    let correlation = r
-        .headers
-        .get("x-correlation-id")
-        .filter(|v| v.len() <= 128 && v.bytes().all(|b| b.is_ascii_graphic()))
-        .cloned()
+    // WIR-4/API-28, SEC-3 (D-87): the one decision on the caller's id, after the whole request is
+    // read and before anything about it is printed or stored, on both listeners. A value that could
+    // be a secret is not adopted and the request gets a generated id, as with no header.
+    let correlation = correlation::adopted(&r, operator)
+        .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut headers = vec![
         ("X-Correlation-Id".into(), correlation.clone()),

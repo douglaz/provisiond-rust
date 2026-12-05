@@ -2988,7 +2988,8 @@ dependency.
   [DOM-6](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/01-domain-model.md#L91)).
   Two queries change: the token check also returns the credential's generation, and the receipt
   lookup also returns a matching operation receipt's operation id and the machine its operation row
-  names, live or retired.
+  names, live or retired. The record's `correlation_id` is the request's: since D-87 a caller's id
+  that could be a secret is not adopted, and the request's generated id stands in its place.
 - **Destination and its limit.** Standard output, which the shipped unit appends to its events file:
   outside the database, which is what SEC-33 names, but on the same host and owned by the service's
   account. The line is printed after the transaction ends, not in the same step as the change: a
@@ -3583,6 +3584,203 @@ the full suite. The pin, the code, the tests and the evidence files are unchange
   the run's evidence (the manifests and raw logs under the harness root) to durable storage before
   removing the folder, and remove it once copied so it stops holding memory. The three recorded
   full-suite folders were copied to a disk and then removed from memory.
+
+### D-87. A caller's correlation id that could be a secret is not adopted
+
+**Project decision 2026-12-05 (pvr-lrqk).** "Do pvr-3nhi (the machine path in public text) now, then
+pvr-lrqk (secrets reaching the logs) as the packet after it." The defect: the API used any printable
+`X-Correlation-Id` of up to 128 bytes verbatim as the request's correlation id, so a caller that sent
+its own spending token, recovery credential or idempotency key as that id got the value back in the
+reply and printed in every line about the request, the `customer_audit` record of D-83 included. The
+pin and the specification are unchanged; no migration, no new dependency.
+
+- **The clauses.**
+  [WIR-4](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L51):
+  "A request MAY supply its own correlation id as `X-Correlation-Id`; the server adopts it or
+  generates one (`API-28`)" (line 55 at the pin), which gives the server the choice this record uses.
+  [API-28](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L1276):
+  the identifier, "generated if absent", "MUST appear in the operation record and in every log line
+  emitted while handling the request"; the operations table's
+  [`correlation_id`](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L573)
+  column says the same.
+  [SEC-32](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L292)
+  puts it in every audit record.
+  [SEC-3](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L34):
+  "No credential … may appear in a log line, an operation result, an error message, or a stored
+  metadata blob." No pinned clause requires a refusal for a correlation id, so the request is not
+  refused for it.
+- **The rule.** The caller's `X-Correlation-Id` is adopted only when, as before, it is printable
+  ASCII of at most 128 bytes, and in addition it:
+  - does not contain `pvd_` in any letter case at any position (the stem of every credential the
+    service issues, below);
+  - does not contain a credential the request carries: its bearer (the `Authorization` value after
+    its scheme, or the whole value when it has none: a spending token, a recovery credential or an
+    operator token, whichever listener), its `Idempotency-Key`, and on the customer listener's
+    signup route (`POST /v1/enrol`) the body's top-level `admission_token`;
+  - shares no piece of 16 bytes or more with the bearer or the admission token. A piece counts
+    because an issued credential is a public stem and 64 hex characters: the hex alone, or most of
+    it, is as good as the whole. The idempotency key is the caller's own text, often with a date or
+    a service name in it, so only the whole key counts and an id that shares part of it is still
+    adopted;
+  - on that signup route, comes with a body the handler's strict parser (`wire::parse`) accepts; a
+    body it refuses (not JSON, or a duplicated member, which the handler refuses before consuming
+    the token) declines the value, so a token hidden by a duplicate is never compared away.
+
+  An empty credential compares as absent. Otherwise the request gets a generated id (a version-4
+  UUID) exactly as when the header is absent, and goes on as it would have: same status, same body
+  apart from the id, same stored effects. The declined value is only compared: it is never used as
+  the correlation id, so it reaches none of the id's sinks (the reply header, an error body, an
+  operation's `correlation_id` and every line and record that names the request), nothing prints a
+  digest of it in place of the id, and no line says an id was replaced. When the declined value is itself the request's
+  idempotency key, the key's own sinks are those of any key and are unchanged: the operation view
+  returns it to the caller in `idempotency_key`, it is stored as the key, and `http_business_begin`
+  prints its digest (D-83).
+- **One decision point.** `api::correlation::adopted` (`src/api/correlation.rs`), called once in
+  `connection` (`src/api/mod.rs`), which serves the customer and the operator listener. `http::read`
+  has already read the whole request, the body included, and nothing about the request has been
+  printed or stored yet: the admission token in a signup's body is known before the first line that
+  could carry the id, without a second decision. Every line, reply header, error body, audit record
+  and operations row takes the id from that one value.
+  [API-7](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L172)
+  bars an unauthenticated caller from making the server do parsing work, so no other body is read
+  here: only the customer listener's signup route's, which has no authentication and whose handler
+  parses the same body with the same parser anyway (WIR-12), at any size the HTTP reader accepts.
+  The operator listener authenticates first, so no body of it is read here. The signup body is
+  parsed here before the handler's per-source rate check; the work is the handler's own parse,
+  bounded by the 2 MiB body limit, and only when a correlation id is sent and passes the checks
+  above.
+- **Credential forms recognised.** Issued by the service: spending tokens `pvd_s_` and recovery
+  credentials `pvd_r_` (`auth::secret`; [API-55](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L564),
+  [WIR-12](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L450),
+  [WIR-38](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L501)),
+  and admission tokens `pvd_a_` (`Admission::issue`;
+  [WIR-49](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L418)).
+  Accepted but not issued: operator tokens
+  ([API-4](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L135)),
+  which have a 24-byte floor and no prefix, so only the bearer rule covers one, when the request
+  carries it. Page cursors are signed but are not credentials and are not covered.
+- **Unchanged.** The header is read under its name in any case (header names are folded by
+  `http::read`, which also trims surrounding white space). A value over 128 bytes or with a byte
+  outside printable ASCII (a space, a control or a non-ASCII byte) is not adopted and the request
+  gets a generated id, as before. An empty value passes both rules and is adopted as the empty
+  string, as before. An ordinary id is adopted and echoed exactly as before. An issued admission
+  token is 146 bytes, so the 128-byte limit already kept a whole one out before this change.
+- **Limits** (the packet's findings file, kept outside the repository, gives the readings). A secret
+  with no recognisable form that the request does not itself carry is adopted and printed: a
+  password of another system, or another operator's token sent on a request that does not carry it.
+  Nothing in the request marks such a value, and the pinned text does not settle whether SEC-3 asks
+  for more than this; an exact digest comparison against the configured operator tokens would be
+  possible and is not done. A piece shorter than 16 bytes of the bearer or the admission token, and
+  any part short of the whole of the idempotency key, is adopted. Operation rows written before this change keep the correlation id they stored, which a read
+  or a replay of that operation still returns; there is no migration here. A client that sends the
+  same value as its idempotency key and its correlation id now gets a generated id; WIR-4 allows
+  that.
+- **Tests.**
+  - `src/api/correlation.rs`: nine unit tests (an ordinary id adopted as sent; the printable rule
+    and the limit unchanged, the empty value included; the request's bearer, spending, recovery or
+    operator, equal or inside, with and without a scheme; the idempotency key, equal or inside; a
+    signup body's admission token, its first and its last 128 bytes, also in a padded body, and a
+    signup body the strict parser refuses (not JSON, empty, a duplicated member) declining the value;
+    no body read on another route or on the operator listener; a piece of 16 bytes or more of the
+    bearer declined, 15 bytes adopted, a part of the idempotency key adopted; a value with each
+    prefix in either case; empty credentials refuse nothing).
+  - `tests/postgres/w7.py`, case `w7_credentials`, new step `correlation_secrets`: a fresh tenant,
+    funded, sends as its correlation id its spending token (a create), its idempotency key (a create),
+    a key inside a longer value (a deposit), its spending token's hex without the stem (a deposit),
+    made-up `pvd_s_` (a deposit), `pvd_r_` (a balance read) and `pvd_a_` (an admission-token request)
+    values, a whole admission token and its first and its last 128 bytes (signups), the last 128
+    bytes of a token sent in a body with the member duplicated (a refused signup), its recovery
+    credential (a revocation), and, on the operator listener, an operator token alone and inside a
+    longer value (resolutions); every value is made up for the run. For each it requires a generated
+    id, different from the value, in the reply header and in the body (required where the body is an
+    operation view or an error), and the value in no reply header or body (a create's body names its own key in
+    `idempotency_key` by design, left out of the scan), in no line the API process printed, and in no
+    row of `operations`, `idempotency_records`, `credential_replacements`, `deposits`,
+    `tenant_identities`, `tenants` or `enrolments` (without the columns that hold a request's key).
+    It then requires each request's status, a create's body equal to an ordinary create's apart from
+    its ids, key and times, the generated id in the create's operations row, one access line and the
+    expected audit record (or none for the reads, the admission-token request and the refused
+    signup), the revocation's generation 1, and the two operator decisions equal
+    apart from their ids. An ordinary UUID is adopted and echoed in the header, the body, the
+    operations row and the audit record. The case's existing check that none of the run's secrets is
+    printed now covers every value sent.
+- **Runs, 2026-12-05,** on base `79df133` plus this change before commit (the tested files are those
+  of this change). The tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1, cargo
+  1.97.0 and a systemd 262 user manager.
+  - `nix develop --command cargo test --locked --lib api::` exited 0 on this change (twenty-six
+    tests: the nine `api::correlation::tests`, the five `api::audit::tests` and the twelve
+    `api::operator::tests`; `u5-api`, 5.5 s); on earlier copies `u2-api` to `u4-api` exited 0 and
+    `u1-api` exited 101 on a unit test that wrongly expected an empty value to be declined.
+  - `nix develop --command bash tools/check.sh` exited 0 in 45.7 s on this change (`c4-check`), and
+    on earlier copies (`c1-check` to `c3-check`). `python3 -m py_compile tests/postgres/w7.py`
+    exited 0.
+  - The packet's pin and conformance check, a script kept outside the repository, run as
+    `python3 -I <pincheck> <specification clone> <candidate checkout> <base commit> <base checkout>`,
+    exited 0 on this change (`p6-pincheck`). It checks `spec-lock.json` and the pin constants
+    against the pin, that every pinned citation in `docs/conformance-map.md` and
+    `docs/decisions.md` lands on an existing line, that the header is read only in
+    `src/api/correlation.rs` and the decision called only once, in `connection`, that this record
+    names the three prefixes, and that `src/api/operator.rs` and `src/api/audit.rs` are unchanged.
+    On earlier copies `p1-pincheck` exited 1 on a test comment the public-text pattern refuses,
+    reworded since, and `p2-pincheck` to `p5-pincheck` exited 0.
+  - The focused case, `python3 tests/postgres/harness.py --phase w7 --case w7_credentials --seed
+    20261205` in a capped user unit with port base 25500 and its harness root on the plain disk,
+    exited 0 in 58.5 s on this change (`f6`). Earlier copies passed in `f3` (45.0 s), `f4`
+    (46.5 s) and `f5` (53.6 s); `f1` stopped before the harness started (the launch named the unit
+    without its `.service` suffix) and `f2` exited 1 in 45.5 s on a fault of the first copy of the
+    test (a duplicated keyword argument), not of the service. The unchanged case on the base took
+    45.1 s (`base1`).
+  - The same command on the base with only the test change applied exited 1 in 54.5 s at the new
+    assertion, naming thirteen of the fourteen cases as adopted, returned, printed or stored (run
+    `red3`): every case but the whole admission token, which the base's length limit already kept
+    out. Earlier copies of the test did the same with ten of eleven (`red1`, 47.0 s) and twelve of
+    thirteen (`red2`, 60.8 s).
+  - The cargo commands of these runs used a cargo home of the packet's own, offline, whose crate
+    registry links the user's existing one: the user's cargo package-cache lock was held for over 40
+    minutes by an unrelated process the packet did not own. Nothing was fetched.
+  - The live driver makes the customer's journey over HTTP against the checkout's own harness and
+    reads the lines the API process it started printed: a signup funded to activation through the
+    rail simulator, then a create with a fresh UUID as its id; creates whose id is the spending
+    token, the create's own idempotency key and the spending token inside a longer value; a
+    revocation whose id is its recovery credential; and a create whose id is a made-up `pvd_s_`
+    value. In failing mode it requires each of the last five replies to echo the value sent and some
+    line the API printed to contain it. In passing mode it requires a generated id in its place in
+    the header, the body (required in a create's reply) and the request's lines; the values in no
+    reply and no line; none of the run's secrets in any header or body of those replies or of the
+    final balance read (but for a create's own `idempotency_key` and the revocation's replacement
+    `spending_token`) nor in anything the API printed, read after the last request and again after
+    the API stopped; and the first id echoed as sent. In both modes it requires each reply's status,
+    the creates' bodies equal apart from their ids, key and times and each naming its own key, one
+    access line and one audit record per request with its verb and outcome, the revocation's
+    generation 1, and the tenant's five queued operations, its single 1000-sat credit and a balance
+    read that matches its ledger. The driver is not a file of this repository. Each run is its own
+    capped user unit, whose command is `python3 -I <driver> <base checkout> <out> --expect failing`
+    in failing mode and `python3 -I <driver> <candidate checkout> <out>` in passing mode, where
+    `<driver>` is the packet's driver and `<out>` a new run folder that receives `summary.json`; one
+    deadline of 1200 s bounds the run, and its cleanup runs also on a timeout or a stop. Development
+    runs on this change before commit, with the current driver:
+    - failing mode on the base, from a checkout with no build output: verdict pass, 21 checks,
+      49.4 s, the checkout clean afterwards (`d8`);
+    - passing mode on this change: verdict pass, 29 checks, 53.3 s (`d9`);
+    - passing mode on the base: verdict fail, 29 checks with thirteen failed (each of the five values
+      echoed and printed, and the run's secrets in replies and in the output), 65.3 s (`d10`), which
+      shows the checks can fail;
+    - with the first copy of the driver, passing mode stopped 32 s in: verdict fail on the stop
+      signal, and no process, listener or file of the run left behind (`d4`, 36.9 s); the stop and
+      cleanup code is unchanged since. Earlier copies of the driver gave the same verdicts as `d8` to
+      `d10` (`d1` to `d3`, `d5` to `d7`).
+  - The recorded runs are `b1` (failing mode on a clean checkout of the base) and `a1` (passing mode
+    on a clean checkout of the commit that holds this change). They are made after this record was
+    written and were not run when it was written.
+  - Raw records, the driver's summaries included, are kept outside the repository, in the packet's
+    run folders `u1-api` to `u5-api`, `c1-check` to `c4-check`, `p1-pincheck` to `p6-pincheck`,
+    `f1` to `f6`, `base1`, `red1` to `red3`, the driver folders `d1` to `d10`, and `b1` and `a1`.
+- **Added iteration time.** The per-iteration check runs the W7 phase, and `w7_credentials` is in it.
+  The new step is its only addition: one signup funded through the simulator, eighteen requests,
+  seven row reads and the scans. In `f6` it took at most 1.3 s of the case (from the last event
+  before it to its own last event); the case's wall time (45.0 to 58.5 s across `f3` to `f6`,
+  against 45.1 s for the unchanged case in `base1`) is dominated by setup and varies with host
+  load. The per-iteration check stays under its 20-minute limit by the same margin as before.
 
 ### D-6 provisional W2 parameters — measured local prototype
 

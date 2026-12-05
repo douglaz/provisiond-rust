@@ -911,6 +911,7 @@ def credentials(w):
     assert deposits==[('succeeded',200,None),('replayed',200,None),('replayed',410,'gone'),('replayed',409,'conflict')],deposits
     assert [(e['credential'],e['credential_generation'],e['operation_id'],e['machine_id']) for e in rows[:1]]==[('spending',1,None,None)]
     assert held['correlation_id'] in [e['correlation_id'] for e in w.events('api','customer_audit')]
+    correlation_secrets(w)
     records_once(w)
     for e in w.events('api','customer_audit'):
         text=json.dumps(e)
@@ -923,6 +924,112 @@ def credentials(w):
 
     h.event('w7_causal_trace',scenario=w.case,authentication_before_body=True,pending_and_suspended_maintenance=True,
         concurrent_generations=[2,3],latest_generation=4,old_token_dead=True,balance_unchanged=True,bearer_response_retained=False)
+
+def correlation_secrets(w):
+    """pvr-lrqk, WIR-4/API-28, SEC-3 (D-87): a caller's X-Correlation-Id that could be a secret is
+    not adopted. Each secret the requests carry, and made-up values with each credential prefix, is
+    sent as the correlation id; none may appear in a reply's headers or body, in any line an API
+    process printed, or in a row the run wrote, and the request gets a generated id that its reply,
+    its lines and its rows carry. An ordinary id is still adopted and echoed. Values are reported by
+    case name only, never by value."""
+    import secrets as random
+    from workflow import audited, unaudited
+    h=w.h;tenant=w.enrol();w.fund(tenant,'correlation-secrets')
+    tid=tenant['tenant_id'];spending=tenant['spending_token'];recovery=tenant['recovery_credential']
+    operator=w.operator_tokens[0]
+    # A short runway keeps three creates inside the tenant's 115 sats (32 sats reserved each).
+    body=dict(w.create_body(tenant),runway_seconds=60)
+    made=lambda name:f'corr-{name}-{random.token_hex(8)}'
+    sent={}
+    def send(name,method,path,value,correlation,token=None,key=None,port=None,raw=None):
+        code,reply,headers=http(port or h.ports[4],method,path,value,token,key,raw=raw,headers={'X-Correlation-Id':correlation})
+        sent[name]=dict(code=code,reply=reply,headers=headers,correlation=correlation,generated=headers.get('X-Correlation-Id'))
+        if name!='ordinary':w.private.append(correlation)
+        for field in ('admission_token','spending_token','recovery_credential'):
+            if isinstance(reply.get(field),str):w.private.append(reply[field])
+        return reply
+    ordinary=str(uuid.uuid4())
+    first=send('ordinary','POST','/v1/machines',body,ordinary,spending,made('ordinary'))
+    send('bearer','POST','/v1/machines',body,spending,spending,made('bearer'))
+    key=made('equal');send('idempotency_key','POST','/v1/machines',body,key,spending,key)
+    key=made('inner');send('idempotency_key_inside','POST','/v1/deposits',{'amount_sats':60},f'trace-{key}-1',spending,key)
+    # The token's 64 hex characters without its public stem are as good as the token.
+    send('spending_token_without_stem','POST','/v1/deposits',{'amount_sats':60},spending.removeprefix('pvd_s_'),spending,made('stemless'))
+    send('prefix_spending','POST','/v1/deposits',{'amount_sats':60},'pvd_s_'+random.token_hex(32),spending,made('prefix'))
+    send('prefix_recovery','GET','/v1/balance',None,'pvd_r_'+random.token_hex(32),spending)
+    admission=send('prefix_admission','POST','/v1/enrol/token',{},'pvd_a_'+random.token_hex(32))['admission_token']
+    # An issued admission token is longer than 128 bytes, so the base's length rule already kept it
+    # out; its first 128 bytes are a value of its own carrying the credential prefix.
+    send('admission_token','POST','/v1/enrol',{'admission_token':admission},admission)
+    admission=w.request('POST','/v1/enrol/token',{})['admission_token'];w.private.append(admission)
+    send('admission_token_first_128','POST','/v1/enrol',{'admission_token':admission},admission[:128])
+    admission=w.request('POST','/v1/enrol/token',{})['admission_token'];w.private.append(admission)
+    send('admission_token_last_128','POST','/v1/enrol',{'admission_token':admission},admission[-128:])
+    # A body the handler refuses before consuming its token (a duplicated member): the token stays
+    # valid, so a piece of it must not be adopted either.
+    admission=w.request('POST','/v1/enrol/token',{})['admission_token'];w.private.append(admission)
+    send('admission_token_duplicated','POST','/v1/enrol',None,admission[-128:],
+        raw=('{"admission_token":"%s","admission_token":"x"}'%admission).encode())
+    send('recovery_credential','POST','/v1/recovery/revoke',{},recovery,recovery,made('revoke'))
+    # The operator listener shares the decision; an operator token has no prefix of its own.
+    resolve=f"/v1/operations/{first['id']}/actions/resolve",{'resolution':'applied','operator_ref':'correlation-check'}
+    send('operator_bearer','POST',*resolve,operator,operator,made('operator'),port=h.ports[7])
+    send('operator_bearer_inside','POST',*resolve,f'op-{operator}-x',operator,made('operator'),port=h.ports[7])
+    printed=[p.log.read_bytes()+b'\n'+p.error.read_bytes() for p in w.children if getattr(p,'name',None)=='api']
+    # Rows the run wrote, without the columns that hold a request's own key by design.
+    rows='\n'.join(h.sql(q) for q in [
+        "SELECT COALESCE(jsonb_agg(to_jsonb(o)-'idempotency_key'),'[]')::text FROM provisiond.operations o",
+        "SELECT COALESCE(jsonb_agg((to_jsonb(i)-'key')||jsonb_build_object('response_body',i.response_body-'idempotency_key')),'[]')::text FROM provisiond.idempotency_records i",
+        "SELECT COALESCE(jsonb_agg(to_jsonb(c)-'key'),'[]')::text FROM provisiond.credential_replacements c",
+        "SELECT COALESCE(jsonb_agg(to_jsonb(d)),'[]')::text FROM provisiond.deposits d",
+        "SELECT COALESCE(jsonb_agg(to_jsonb(t)),'[]')::text FROM provisiond.tenant_identities t",
+        "SELECT COALESCE(jsonb_agg(to_jsonb(t)),'[]')::text FROM provisiond.tenants t",
+        "SELECT COALESCE(jsonb_agg(to_jsonb(e)),'[]')::text FROM provisiond.enrolments e"])
+    def generated(value):
+        try:return str(uuid.UUID(value))==value and uuid.UUID(value).version==4
+        except (TypeError,ValueError):return False
+    observed={}
+    # Operation views and error replies carry the id in the body (WIR-9, WIR-10b): it must be there.
+    carried={'bearer','idempotency_key','admission_token_duplicated','operator_bearer','operator_bearer_inside'}
+    for name,r in sent.items():
+        if name=='ordinary':continue
+        value=r['correlation'];reply=dict(r['reply']);reply.pop('idempotency_key',None)
+        body_id=r['reply'].get('correlation_id',None if name in carried else r['generated'])
+        observed[name]=dict(status=r['code'],adopted=r['generated']==value,generated=generated(r['generated']),
+            in_reply=value in json.dumps(r['headers'])+json.dumps(reply),
+            printed=any(value.encode() in text for text in printed),stored=value in rows,
+            body_id_matches=body_id==r['generated'])
+    h.event('w7_correlation_secrets_observed',cases=observed)
+    leaked=sorted(name for name,o in observed.items() if o['adopted'] or not o['generated'] or o['in_reply'] or o['printed'] or o['stored'] or not o['body_id_matches'])
+    assert not leaked,('a caller correlation id that could be a secret was adopted, returned, printed or stored',leaked)
+    # An ordinary id is adopted and echoed as sent: header, body, lines and the operation's row.
+    r=sent['ordinary']
+    assert r['code']==202 and r['generated']==ordinary and r['reply']['correlation_id']==ordinary,('ordinary id',r['code'])
+    assert h.sql(f"SELECT correlation_id FROM provisiond.operations WHERE id='{first['id']}'")==ordinary
+    audited(w,ordinary,tenant=tid,verb='create',outcome='accepted',operation_id=first['id'])
+    # Each request otherwise went as with an ordinary id: its status, its body apart from the ids,
+    # its stored correlation id (the generated one), one access line and its audit record or none.
+    expected={'bearer':202,'idempotency_key':202,'idempotency_key_inside':200,'spending_token_without_stem':200,'prefix_spending':200,
+        'prefix_recovery':200,'prefix_admission':200,'admission_token':200,'admission_token_first_128':200,'admission_token_last_128':200,
+        'admission_token_duplicated':400,'recovery_credential':200}
+    assert {n:observed[n]['status'] for n in expected}==expected,{n:o['status'] for n,o in observed.items()}
+    same=lambda v:{k:x for k,x in v.items() if k not in ('id','correlation_id','idempotency_key','created_at','updated_at')}
+    for name in ('bearer','idempotency_key'):
+        r=sent[name];assert same(r['reply'])==same(first),name
+        assert h.sql(f"SELECT correlation_id FROM provisiond.operations WHERE id='{r['reply']['id']}'")==r['generated'],name
+        audited(w,r['generated'],tenant=tid,verb='create',outcome='accepted',operation_id=r['reply']['id'])
+    for name in ('idempotency_key_inside','spending_token_without_stem','prefix_spending'):
+        audited(w,sent[name]['generated'],tenant=tid,verb='deposit',outcome='succeeded')
+    for name in ('prefix_recovery','prefix_admission','admission_token_duplicated'):unaudited(w,sent[name]['generated'])
+    for name in ('admission_token','admission_token_first_128','admission_token_last_128'):
+        audited(w,sent[name]['generated'],tenant=sent[name]['reply']['tenant_id'],verb='signup',outcome='succeeded')
+    audited(w,sent['recovery_credential']['generated'],tenant=tid,credential='recovery',verb='revoke',outcome='succeeded')
+    assert sent['recovery_credential']['reply']['credential_generation']==1
+    decisions=[[e for e in w.events('api','operator_decision') if e.get('correlation_id')==sent[n]['generated']] for n in ('operator_bearer','operator_bearer_inside')]
+    assert [len(d) for d in decisions]==[1,1] and sent['operator_bearer']['code']==sent['operator_bearer_inside']['code'],decisions
+    assert decisions[0][0]['principal']=='operator-a' and {k:v for k,v in decisions[0][0].items() if k!='correlation_id'}=={k:v for k,v in decisions[1][0].items() if k!='correlation_id'}
+    h.event('w7_causal_trace',scenario=w.case,correlation_secret_cases=sorted(observed),ordinary_correlation_adopted=True,
+        secret_correlations_replaced=True,operator_status=sent['operator_bearer']['code'])
 
 def legacy_upgrade(w):
     from pathlib import Path
