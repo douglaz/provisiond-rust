@@ -2143,7 +2143,7 @@ The [recorded live run](../evidence/startup/live.json), `startup-a1`, passed on 
 driver exit 0 / 8.655418857 seconds including verified cleanup, launcher exit 0, no rerun.
 It used clean detached default master dc772365e46f8160caaccdff691cc31d28383c75 and private
 driver ba722c9731abc25a519b823fb930260d45aaecae. The actual build was
-`nix develop /var/tmp/provisiond-manager/fastlane-startup/build-source --command cargo build --release --locked --bins`,
+`nix develop <build source> --command cargo build --release --locked --bins`, with `<build source>` a clean checkout of that master commit,
 exit 0 / 60.203742645 seconds, default features. The [report](../evidence/startup/report.md)
 records the exact live command, versions, installed binary hashes, one 43-file runtime map
 and SHA-256 bindings to retained private artifacts. No runtime change or product defect was established.
