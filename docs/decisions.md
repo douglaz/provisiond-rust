@@ -1982,7 +1982,8 @@ full run used `--jobs 1`, following the one recorded three-worker failure descri
 [final validation](../evidence/w7/validation.json) keep the two scopes distinct. The full
 suite's duration is accepted here; neither coverage nor assertions are removed.
 D-85 runs this iteration check with its harness root on memory-backed storage at three workers,
-while the full suite keeps its root on a disk.
+while the full suite keeps its root on a disk. D-86 later moved the full suite's root to
+memory-backed storage as well.
 
 ### D-70. Offline release declarations and bounded local saturation policy
 
@@ -3310,7 +3311,8 @@ The pin, the code, the tests and the evidence files are unchanged.
 - **The decision.** The per-iteration check runs with its harness root (`PROVISIOND_HARNESS_ROOT`)
   on memory-backed storage (for example a tmpfs), at three workers (`--jobs 3`; the harness default
   is six, D-67). The full suite before each pull request (`tools/postgres.sh`) keeps its harness root
-  on a disk, so real flush latency is still exercised before anything is published. The memory-backed
+  on a disk, so real flush latency is still exercised before anything is published. (D-86 later
+  moved the full suite's harness root to memory-backed storage as well.) The memory-backed
   runs met the 900 s bar with the same cases (388.3 s and 463.5 s at three workers). The repository's
   code is unchanged by this decision: the storage is the caller's choice of
   `PROVISIOND_HARNESS_ROOT`, which must still be an absolute private directory outside `/tmp`. The
@@ -3359,17 +3361,23 @@ The pin, the code, the tests and the evidence files are unchanged.
   | `tm2` | `e5947bf5f4bc15b0aedb20aad9cd5596c41cbfd208d0c337acfe1426ebedcf4d` |
   | `it1` | `72c0f4686e52cca05cdfee317e250b79ffca8760fadf609120618500cf4ccaa7` |
 
-  Raw records are kept outside the repository, in the packet's run folders `base1`, `d1`, `d2`,
-  `c1` to `c4`, `tb1`, `tm1`, `tm2` and `it1`: each run's harness root (the parent manifest above,
-  the phase manifests it names and the raw logs; the memory-backed roots were copied to a disk) and
-  its run record (launch line, start and end times with exit status, memory peak, pressure samples
-  for every run but `it1`, and the check's own output), with the inventory comparisons against
-  `base1`.
+  Raw records are kept outside the repository, in the project's durable records folder on the
+  machine that ran the runs, in the packet's run folders `base1`, `d1`, `d2`, `c1` to `c4`, `tb1`,
+  `tm1`, `tm2` and `it1`: each run's harness root (the parent manifest above, the phase manifests it
+  names and the raw logs) and its run record (launch line, start and end times with exit status,
+  memory peak, pressure samples for every run but `it1`, and the check's own output), with the
+  inventory comparisons against `base1`. On a project decision of 2026-12-04 ("Delete nothing.
+  Record it in D-85 at the next documents change."), every file of the eleven harness roots (24,404
+  files, and one sampler probe file beside them: 24,405 in all; the roots hold no database files,
+  which the harness removes when a case ends) was copied from the disk where the runs had left them,
+  the memory-backed roots included, into that records folder and compared equal file by file.
+  Nothing was deleted; the first copies expire with that machine's routine cleanup.
 - **What is lost, and what is not measured.**
   - The per-iteration check no longer meets the disk's flush latency. Every stopped child above came
     on the disk; with the root in memory, failures of the checkout-deadline kinds show up mainly in the
     full suite, which keeps D-69's one recorded rerun. Three passing memory-backed runs are too few to
-    say those failures cannot happen in memory.
+    say those failures cannot happen in memory. (Since D-86 the full suite runs on memory-backed
+    storage too, so neither check meets the disk's flush latency.)
   - The run folder needs memory. The unit's peak, which counts the folder's files together with its
     processes and page cache, reached 6.61 GB at three workers (`tm1`) and 7.78 GB at six (`tm2`),
     against the unit's 16G cap. The folder's own size was not recorded.
@@ -3380,6 +3388,201 @@ The pin, the code, the tests and the evidence files are unchanged.
   evidence (the manifests and raw logs under the harness root) to durable storage before removing
   the folder, and remove it once copied so it stops holding memory. The recorded memory-backed run
   folders were copied to a disk and then removed.
+
+### D-86. The full suite before each pull request also runs on memory-backed storage
+
+**Project decisions 2026-12-04, measured 2026-12-04.** After the full suite failed twice on the
+disk: "measure first." On the measurement's proposal, after one full-suite run on memory-backed
+storage had passed: "Run the full suite in memory twice more, one after the other, on the same terms
+[...] clean master, sampler beside it, 16G cap [...] Adopt both parts (standing permission and the
+D-85 documents packet) only on 3 of 3 passes; on any failure stop, adopt nothing, and report." All
+three runs passed, so the decision is taken. This entry extends D-85 from the per-iteration check to
+the full suite. The pin, the code, the tests and the evidence files are unchanged.
+
+- **The problem.** On 2026-12-04 the full suite (`tools/postgres.sh --jobs 1 --seed 20261124`, harness
+  root on the disk) did not pass. `full1` exited 1 after 1966.9 s with 10 of 12 phases passed (W6 and
+  controls failed); `full2`, the one recorded rerun D-69 allows, exited 1 after 2042.6 s with 10 of 12
+  passed (W6 and W7 failed). W6 alone on the disk (`w6a`) exited 1 after 417.6 s; the same phase on
+  memory-backed storage (`w6m1`) exited 0 after 647.5 s. These four runs used `49123db`, whose files
+  under `src/`, `tests/`, `tools/` and `migrations/` are the same as those of the master commit the
+  later runs used, `114907b`. The five stops:
+  - `full1`, W6 `w6_channels_skipped_passes`: no process ended. The case widens a window by 25 s and
+    needs two skipped reconciliation passes inside it; the disk slowed one pass to about 18 s, with
+    COMMITs held up to 3.1 s, so only one fitted.
+  - `full1`, controls, candidate red `w7_caller_grace`: the engine exited at the Store-retry bound
+    in the case's setup. Two COMMITs stayed in flight for 1.84 s, waiting on the primary's WAL flush
+    and on the designated standby's; meanwhile every new connection failed its new-connection check,
+    with the standby's flush behind the target, at the 250 ms pool checkout bound until the 2000 ms
+    bound was spent.
+  - `full2`, W6 `w6_c4_search`: the same, with two COMMITs waiting on the standby's flush for 1.98 s
+    and five checkout attempts failed.
+  - `full2`, W7 `w7_lossy_late_poll`: the engine exited after one pre-COMMIT call met its 2000 ms
+    client call deadline, which by itself spends the whole 2000 ms Store-retry bound. The server's
+    session was idle inside the transaction, waiting for the engine, until its own idle-in-transaction
+    timeout ended it. Why the engine was late is not explained.
+  - `w6a`, W6 `w6_episode_order`: the API refused one of two racing requests `overloaded` (503) at
+    its 250 ms checkout bound, because the other held the API's one write checkout through a
+    synchronous COMMIT; the case expected 200 and 409.
+- **What each stop is.** Three are the engine or API doing what the specification requires once a
+  local-profile bound is reached. The two engine exits at the Store-retry bound through failed
+  checkouts follow OPS-49: on exhausting its bound "the engine MUST exit non-zero into its
+  supervisor", and "Ordinary checkout, connection and connection-check failures are store errors for
+  this loop. They consume the same bound" (pinned `03-operation-lifecycle.md:1972-1974`, `:1987-1988`);
+  the check that kept failing is STO-7's new-connection check, under which "A check that errors,
+  cannot see a standby's position, or has not passed is a failed connection attempt" (pinned
+  `05-persistence.md:214-221`). The 503 follows STO-55: "A request that obtains no connection within
+  a stated checkout bound (`OVR-19`) is refused `overloaded` (`DOM-17`, HTTP 503, `retryable: true`,
+  `retry_after_ms`)" (pinned `05-persistence.md:312-314`). In both engine exits the last retry
+  record left about 961 ms of the 2000 ms Store-retry bound in `w6_c4_search` (1039 ms charged) and
+  about 1223 ms in `w7_caller_grace` (777 ms charged). The engine then charged a 10 ms backoff sleep
+  and one more checkout attempt, bounded at 250 ms, both as measured elapsed time, and exited with
+  the bound spent: so at least that much wall time passed in those two steps together, far more
+  than their bounds. Why is not established. The fourth stop
+  (`w6_channels_skipped_passes`) ended no process: the engine skipped the operation while PRV-36's
+  effective visibility window, "`max(declared, max(observed))`", exceeded its age, as the case forces
+  (pinned `02-provider-contract.md:1165-1170`), but a 25 s window in the test itself was too short
+  for passes slowed by the disk. The fifth (`w7_lossy_late_poll`) is not explained: the
+  exit follows OPS-49 once the 2000 ms bound is spent, but the server was waiting for the engine, and
+  why the engine was late is not known. The bounds involved (pool checkout 250 ms, Store-retry
+  2000 ms, client call 2000 ms) are the local profile's own values (D-6), not the specification's:
+  it requires the pool checkout and Store-retry bounds to be stated (OVR-19, pinned
+  `00-overview.md:420,437`) and the client deadline to be no shorter than the server-side timeouts
+  (STO-7, OPS-49), and fixes none of these values.
+- **What was measured.** W6 alone, `python3 tests/postgres/harness.py --phase w6 --seed 20261124`,
+  on clean `114907b`, one run at a time, alternating disk and memory-backed storage, each in its own
+  capped unit with a sampler beside it. Every second the sampler timed two 8 KiB synced writes
+  (overwrite plus fdatasync, append plus fsync) on the disk and read the disk's counters. The run
+  labels are those of the run records; `d1` and `d2` here are not D-85's runs of those names. `warm`
+  ran first and compiled the build, so its result counts and its time does not; `x1ts` and `x2ts`
+  are labelled experiments from an instrumented copy of the code and are not runs of master. Every
+  run exited 0: in each, 60 W6 scenarios passed and `OPS-41-no-rate-steps-4-5` is `not run`, by
+  design, as in every W6 run. No stop was reproduced. The sampler takes one sample a second, or
+  fewer while a probe is slow, so the probe counts below are samples, not seconds.
+
+  | Run | Storage | Exit | Seconds | Unit memory peak (bytes) | Samples with a probe ≥200 ms / ≥1 s | Longest probe (ms) | Longest COMMIT (ms) | COMMITs ≥1 s |
+  |---|---|---:|---:|---:|---|---:|---:|---:|
+  | `warm` | memory | 0 | 642.9 | 4386304000 | 56 / 10 | 6737.8 | 202 | 0 |
+  | `d1` | disk | 0 | 769.4 | 2329432064 | 44 / 5 | 3727.9 | 4480 | 19 |
+  | `m1` | memory | 0 | 622.4 | 4432031744 | 0 / 0 | 27.2 | 141 | 0 |
+  | `d2` | disk | 0 | 659.8 | 2862813184 | 0 / 0 | 56.5 | 140 | 0 |
+  | `m2` | memory | 0 | 658.7 | 4415668224 | 0 / 0 | 46.9 | 141 | 0 |
+  | `d3` | disk | 0 | 682.3 | 2243719168 | 0 / 0 | 37.5 | 280 | 0 |
+  | `m3` | memory | 0 | 635.0 | 4397047808 | 0 / 0 | 38.8 | 141 | 0 |
+  | `d4` | disk | 0 | 743.9 | 2418274304 | 12 / 1 | 1380.1 | 1280 | 3 |
+  | `m4` | memory | 0 | 632.3 | 4432896000 | 10 / 0 | 797.2 | 160 | 0 |
+  | `d5` | disk | 0 | 709.7 | 2977116160 | 0 / 0 | 151.1 | 380 | 0 |
+  | `m5` | memory | 0 | 607.5 | 4637532160 | 0 / 0 | 33.5 | 140 | 0 |
+  | `x1ts` | disk, experiment | 0 | 771.3 | 4139417600 | 0 / 0 | 152.8 | 420 | 0 |
+  | `x2ts` | disk, experiment | 0 | 695.3 | 3890372608 | 3 / 0 | 346.3 | 821 | 0 |
+
+  - What the disk did beside each: only `d1` among the disk runs ran beside sustained outside load
+    (other writers averaged 61.9 MiB/s); `d4` started quiet and met one burst; `d2`, `d3` and `d5`
+    ran beside a quiet disk. Of the memory runs, `warm` ran beside the same outside load and `m4` met
+    one burst.
+  - COMMIT waits (the engine's commit observer samples each sent COMMIT every 20 ms): in memory no
+    COMMIT stayed visible for 250 ms or more in any of the six runs, beside a quiet or a busy disk
+    alike; the longest was 140 to 202 ms. Beside a quiet disk the longest COMMIT in a run of master
+    was 140 to 380 ms; the instrumented experiment `x1ts` saw 420 ms. Beside the bursts `d1` held 110
+    COMMITs for 250 ms or more, 19 for 1 s or more and 3 for 2 s or more, the longest 4480 ms; `d4`
+    held 3 for 1 s or more.
+  - Coincidence: each of `d1`'s 19 COMMITs of 1 s or more, and each of `d4`'s three, had a probe of
+    100 ms or more within 1 s of it, against 55 of the 788 and 16 of the 767 one-second intervals
+    that hold a sample in the whole sampler record of `d1` and of `d4` (each run plus the sampling
+    just before and after it). In the windows around `d1`'s three worst waits the run's own share of
+    the device's writes was at most 0.6%; over the whole of `d1` its share was 7.01%.
+  - The near miss: in `d1` one engine's new connections failed their check at the 250 ms checkout
+    bound four times in a row, spending 1038 ms of the 2000 ms Store-retry bound, before the standby
+    caught up and the fifth attempt was admitted: the mechanism of the two engine exits above.
+  - Limits: no stop was reproduced, so these runs measure the conditions and one near miss, not a
+    stop rate, and only one disk run (`d1`) ran beside sustained outside load.
+- **The decision.** The full suite before each pull request (`tools/postgres.sh`) runs with its
+  harness root (`PROVISIOND_HARNESS_ROOT`) on memory-backed storage (for example a tmpfs), as the
+  per-iteration check does (D-85); the recorded runs used `--jobs 1`. This replaces D-85's statement
+  that the full suite keeps its harness root on a disk. The repository's code is unchanged by this decision: the storage
+  is the caller's choice of `PROVISIOND_HARNESS_ROOT`, which must still be an absolute private
+  directory outside `/tmp`. The suite still takes longer than 20 minutes, as D-69 accepts.
+- **The figures.** Each full-suite run is one whole `tools/postgres.sh --jobs 1 --seed 20261124` in
+  its own capped unit on 2026-12-04. The memory-backed runs ran clean `114907b`, one after the other,
+  each with the sampler beside it, and kept `TMPDIR` and the caller's `CARGO_TARGET_DIR` on the disk;
+  the harness builds the component executables under its own root. At `--jobs 1` the suite
+  runs one child at a time in every phase, so the memory a full run needs is its live clusters plus
+  the run folder as it grows over twelve phases. The unit's peak counts the folder's files together
+  with its processes and page cache.
+
+  | Run | Storage | Exit | Seconds | Phases passed | W6 phase s | Unit memory peak (bytes) | Run folder at the end (bytes) |
+  |---|---|---:|---:|---:|---:|---:|---:|
+  | `full1` | disk | 1 | 1966.9 | 10 of 12 | 376.1 | not recorded | not recorded |
+  | `full2` | disk | 1 | 2042.6 | 10 of 12 | 608.5 | not recorded | not recorded |
+  | `fm1` | memory | 0 | 1530.2 | 12 of 12 | 582.6 | 6334746624 | 1558673658 |
+  | `fm2` | memory | 0 | 1413.0 | 12 of 12 | 542.7 | 6408089600 | 1596830164 |
+  | `fm3` | memory | 0 | 1420.2 | 12 of 12 | 542.9 | 6277828608 | 1592327802 |
+
+  - Memory beside the runs: the unit peaked at 6.28 to 6.41 GB against its 16G cap, and its memory
+    events recorded no OOM and no hit of the cap in any run. The machine's available memory went
+    from 20.57 GiB at the start to a lowest 15.60 GiB in `fm1`, from 19.26 to 15.36 GiB in `fm2` and
+    from 20.48 to 15.40 GiB in `fm3`; its free swap fell by at most 1.51, 2.38 and 1.10 GiB.
+  - The disk beside the runs: `fm1` ran beside bursts, 53 samples with a probe of 200 ms or more, 10
+    of 1 s or more, the longest 2952.4 ms, and system IO pressure (full, 10 s average) up to 23.9%;
+    the run itself wrote 23.7 MiB to the disk. `fm2` and `fm3` ran beside a quiet disk: no probe
+    reached 200 ms (longest 27.6 and 25.7 ms). `full1` and `full2` ran without a sampler, so what
+    the disk did beside them was not recorded.
+  - Tools: Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1 and cargo 1.97.0, as the
+    `versions` field records them in each full-suite run's eleven phase manifests other than
+    controls and in its 44 control manifests (the controls phase manifest has no `versions` field),
+    and in each W6 run's phase manifest; the same in every run.
+
+  Each cited run's parent manifest (the file the `--evidence` option wrote: `postgres.json` for a
+  full-suite run, `phase-w6.json` for a W6 run) has this sha256:
+
+  | Run | sha256 of the parent manifest |
+  |---|---|
+  | `full1` | `7c8318ecf9ab85ae9144b361b7561a3a122f2c40203e112dff0371c749bea4f7` |
+  | `full2` | `ff9feff1f1794a5c831ec7027decac502195dd1d3f28b56fc2f3510da67ac67a` |
+  | `w6a` | `247cb24385bea56a2928e0f704b709783c508f62f4735f018b866a40d912acba` |
+  | `w6m1` | `2e2da64f7068b816a247b72f4f4aff8e96a41ce36d5323b0e859bedab950fa09` |
+  | `warm` | `7fd9dfff75f064a4f45d92c03aee04ac6a89243d31943ff07f05583f7ed38af4` |
+  | `d1` | `07084a71684f49dfee46bc5173792a0d610475cbd69dbcee152bf119e1eea6c1` |
+  | `d2` | `76b1658afc8543165ef501901369b6c043a74111caed6862cae14bbb4a77ee6c` |
+  | `d3` | `37dd666615287496da244ec745d5aa8361a0a11dd17bf1cc3e6d9ebe45d8e5ae` |
+  | `d4` | `75cc9ead4b7e85647f25fd0d956d93a2bd4850c0bc2c187e7a0cb4424ea18246` |
+  | `d5` | `b6feef30d92ba51a30038b3c3b79a8b326d946e69fe076536d909fedc94074e1` |
+  | `m1` | `efaedb6a8136f7bb24795e2d8fb4279bdfc3555daecd01e7c13b335a4d986b6c` |
+  | `m2` | `8fd826090ef734a2e17a31dc5d720c3ea5112d7eb76534c6f12b53e67f75a40b` |
+  | `m3` | `0e8aaff0000c35cee0cffaa811caa7ee9d29e66da46e7930e480776138ca504a` |
+  | `m4` | `e6f7cabbcf350c0e5e5ad2566715d2663d5551a342d301f28e01574e3f223f39` |
+  | `m5` | `85e8399cfbb63c47f428d7e6e5e11f90289283f20f174dfdef9d3134577516fc` |
+  | `x1ts` | `a83acc813d39f58458ef2faa398877b07538b98db74785971e4286006b94aac8` |
+  | `x2ts` | `de1d957bd608a1c441aa75d2047a96ff09a30ff2b1c5a412dc69b752a5ec545d` |
+  | `fm1` | `449545009e4430bbc062595760e3009bb8512b9ec60dfc56dc5d999b10e46011` |
+  | `fm2` | `aaffb19ee1dc3946dd212f1964bbb3a9eb21691db025fc83299857197ce55ca4` |
+  | `fm3` | `dacb42ddb2850c70d1d40e171a4d6c560968cbbf6b279b98758cb78fcab8b4f9` |
+
+  Raw records are kept outside the repository, in the project's durable records folder on the
+  machine that ran the runs. For every cited run it holds the run record (its exit status and time;
+  for every run after the morning also its launch line and the unit's memory peak; for the runs
+  with a sampler the sampler's file), the parent manifest above and the whole harness root, raw logs
+  and engine traces included. The roots of `fm2` and `fm3` were copied there by the runs
+  themselves, straight from memory-backed storage. Every other root was copied whole from its first
+  copy on that machine's disk and compared equal file by file (only empty folders were not
+  reproduced); nothing was deleted, and those first copies expire with the machine's routine
+  cleanup.
+- **What is given up, and what is not known.**
+  - Neither check now meets a real disk's flush latency before anything is published.
+    `tools/check.sh` and the caller's build output still write to the disk; the test databases do not.
+  - The other eleven phases were not examined for cases whose meaning depends on real synced writes;
+    the measurement examined W6 only.
+  - A memory-backed root also moves the components' trace logs and executables off the disk, so these
+    runs do not separate the databases from those.
+  - Whether the engine blocks on its own synchronous trace writes during multi-second disk stalls is
+    open. The two instrumented experiments met no such stall; memory-backed storage would hide it.
+  - The fifth stop (`w7_lossy_late_poll`) is unexplained, and so is where the last 961 and 1223 ms
+    of the Store-retry bound went in the two engine exits.
+  - Three passing full-suite runs are few: they do not show that the morning's stops cannot happen
+    on memory-backed storage.
+- **What the caller must do.** As D-85 says: memory-backed storage does not survive a restart. Copy
+  the run's evidence (the manifests and raw logs under the harness root) to durable storage before
+  removing the folder, and remove it once copied so it stops holding memory. The three recorded
+  full-suite folders were copied to a disk and then removed from memory.
 
 ### D-6 provisional W2 parameters — measured local prototype
 

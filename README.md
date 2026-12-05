@@ -88,9 +88,14 @@ adds the quick checks and Python units, reports every exit and elapsed time, and
 first nonzero exit. It performs no automatic rerun. For this check the private harness root may
 be on memory-backed storage (for example a tmpfs), still an absolute private directory outside
 `/tmp`; the recorded runs used such a root at three workers and took 388.3 and 463.5 seconds.
-The full suite's harness root stays on a disk, so it still meets real flush latency.
 [D-85](docs/decisions.md#d-85-the-per-iteration-check-runs-on-memory-backed-storage-at-three-workers)
-has the figures, including the slower runs on a disk, and what is lost. Memory-backed storage
+has the figures, including the slower runs on a disk, and what is lost. The full suite before each
+pull request also runs with its harness root on memory-backed storage: its three recorded runs at
+`--jobs 1` passed all twelve phases in 1530.2, 1413.0 and 1420.2 seconds, where two runs with the
+root on a disk the same day failed. Neither check now meets a real disk's flush latency before
+anything is published;
+[D-86](docs/decisions.md#d-86-the-full-suite-before-each-pull-request-also-runs-on-memory-backed-storage)
+has the figures and what is given up. Memory-backed storage
 does not survive a restart: copy the evidence out of such a root before removing it. A known
 checkout-deadline or timing-window failure gets one explicitly recorded rerun. The full suite
 still runs once before the PR, with the recorded rerun rule if needed, and may take longer than
