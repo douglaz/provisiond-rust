@@ -718,4 +718,5 @@ decision and the runs. What a reader of the service's output can rely on:
   (the tenant as principal, which credential, and the spending token's generation), the override
   field (always empty on the customer listener), the requested verb, the operation id and kind and
   the target machine where they exist, the reply's status and error kind. No token, credential,
-  idempotency key, request body, invoice or address.
+  idempotency key, request body, invoice or address. The correlation id is the caller's only when it
+  could not be a secret; otherwise it is generated (D-87, which also states what it cannot recognise).
