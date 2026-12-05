@@ -3432,14 +3432,16 @@ the full suite. The pin, the code, the tests and the evidence files are unchange
   cannot see a standby's position, or has not passed is a failed connection attempt" (pinned
   `05-persistence.md:214-221`). The 503 follows STO-55: "A request that obtains no connection within
   a stated checkout bound (`OVR-19`) is refused `overloaded` (`DOM-17`, HTTP 503, `retryable: true`,
-  `retry_after_ms`)" (pinned `05-persistence.md:312-314`). In both engine exits the last checkout
-  attempt, bounded at 250 ms, took longer than its bound: in `w6_c4_search` at least about 0.95 s,
-  which the 2000 ms checkout-failure alarm confirms as wall time; in `w7_caller_grace` the trace
-  implies about 1.2 s or more past the bound but shows no wall time. Why is not established. The
-  fourth stop (`w6_channels_skipped_passes`) ended no process: the engine skipped the operation while
-  PRV-36's effective visibility window, "`max(declared, max(observed))`", exceeded its age, as the
-  case forces (pinned `02-provider-contract.md:1165-1170`), but a 25 s window in the test itself was
-  too short for passes slowed by the disk. The fifth (`w7_lossy_late_poll`) is not explained: the
+  `retry_after_ms`)" (pinned `05-persistence.md:312-314`). In both engine exits the last retry
+  record left about 961 ms of the 2000 ms Store-retry bound in `w6_c4_search` (1039 ms charged) and
+  about 1223 ms in `w7_caller_grace` (777 ms charged). The engine then charged a 10 ms backoff sleep
+  and one more checkout attempt, bounded at 250 ms, both as measured elapsed time, and exited with
+  the bound spent: so at least that much wall time passed in those two steps together, far more
+  than their bounds. Why is not established. The fourth stop
+  (`w6_channels_skipped_passes`) ended no process: the engine skipped the operation while PRV-36's
+  effective visibility window, "`max(declared, max(observed))`", exceeded its age, as the case forces
+  (pinned `02-provider-contract.md:1165-1170`), but a 25 s window in the test itself was too short
+  for passes slowed by the disk. The fifth (`w7_lossy_late_poll`) is not explained: the
   exit follows OPS-49 once the 2000 ms bound is spent, but the server was waiting for the engine, and
   why the engine was late is not known. The bounds involved (pool checkout 250 ms, Store-retry
   2000 ms, client call 2000 ms) are the local profile's own values (D-6), not the specification's:
@@ -3484,10 +3486,10 @@ the full suite. The pin, the code, the tests and the evidence files are unchange
     COMMITs for 250 ms or more, 19 for 1 s or more and 3 for 2 s or more, the longest 4480 ms; `d4`
     held 3 for 1 s or more.
   - Coincidence: each of `d1`'s 19 COMMITs of 1 s or more, and each of `d4`'s three, had a probe of
-    100 ms or more within 1 s of it, against 55 of 788 and 16 of 767 one-second intervals with such
-    a probe in the whole sampler record of `d1` and of `d4` (each run plus the sampling just before
-    and after it). In the windows around `d1`'s three worst waits the run's own share of the
-    device's writes was at most 0.6%; over the whole of `d1` its share was 7.01%.
+    100 ms or more within 1 s of it, against 55 of the 788 and 16 of the 767 one-second intervals
+    that hold a sample in the whole sampler record of `d1` and of `d4` (each run plus the sampling
+    just before and after it). In the windows around `d1`'s three worst waits the run's own share of
+    the device's writes was at most 0.6%; over the whole of `d1` its share was 7.01%.
   - The near miss: in `d1` one engine's new connections failed their check at the 250 ms checkout
     bound four times in a row, spending 1038 ms of the 2000 ms Store-retry bound, before the standby
     caught up and the fifth attempt was admitted: the mechanism of the two engine exits above.
@@ -3555,13 +3557,15 @@ the full suite. The pin, the code, the tests and the evidence files are unchange
   | `fm2` | `aaffb19ee1dc3946dd212f1964bbb3a9eb21691db025fc83299857197ce55ca4` |
   | `fm3` | `dacb42ddb2850c70d1d40e171a4d6c560968cbbf6b279b98758cb78fcab8b4f9` |
 
-  Raw records are kept outside the repository, on the machine that ran the runs. The project's
-  durable records folder there holds each run's run record (its exit status and time; for every run
-  after the morning also its launch line and the unit's memory peak; for the runs with a sampler the
-  sampler's file), every parent manifest above, the phase manifests each full-suite parent names,
-  and the whole harness roots of `fm2` and `fm3`.
-  The harness roots of the other runs, with their raw logs and engine traces, stay where the runs
-  left them, on that machine's disk, and expire with its routine cleanup.
+  Raw records are kept outside the repository, in the project's durable records folder on the
+  machine that ran the runs. For every cited run it holds the run record (its exit status and time;
+  for every run after the morning also its launch line and the unit's memory peak; for the runs
+  with a sampler the sampler's file), the parent manifest above and the whole harness root, raw logs
+  and engine traces included. The roots of `fm2` and `fm3` were copied there by the runs
+  themselves, straight from memory-backed storage. Every other root was copied whole from its first
+  copy on that machine's disk and compared equal file by file (only empty folders were not
+  reproduced); nothing was deleted, and those first copies expire with the machine's routine
+  cleanup.
 - **What is given up, and what is not known.**
   - Neither check now meets a real disk's flush latency before anything is published.
     `tools/check.sh` and the caller's build output still write to the disk; the test databases do not.
@@ -3571,8 +3575,8 @@ the full suite. The pin, the code, the tests and the evidence files are unchange
     runs do not separate the databases from those.
   - Whether the engine blocks on its own synchronous trace writes during multi-second disk stalls is
     open. The two instrumented experiments met no such stall; memory-backed storage would hide it.
-  - The fifth stop (`w7_lossy_late_poll`) is unexplained, and so is the overrun of the last checkout
-    attempt in the two engine exits.
+  - The fifth stop (`w7_lossy_late_poll`) is unexplained, and so is where the last 961 and 1223 ms
+    of the Store-retry bound went in the two engine exits.
   - Three passing full-suite runs are few: they do not show that the morning's stops cannot happen
     on memory-backed storage.
 - **What the caller must do.** As D-85 says: memory-backed storage does not survive a restart. Copy
