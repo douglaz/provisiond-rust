@@ -3625,6 +3625,8 @@ pin and the specification are unchanged; no migration, no new dependency.
   - on that signup route, comes with a body the handler's strict parser (`wire::parse`) accepts; a
     body it refuses (not JSON, or a duplicated member, which the handler refuses before consuming
     the token) declines the value, so a token hidden by a duplicate is never compared away.
+    (Superseded for the signup body by D-88: the body is scanned, not parsed, and a refused body
+    declines only a value that shares a 16-byte piece with it or contains a token it carries.)
 
   An empty credential compares as absent. Otherwise the request gets a generated id (a version-4
   UUID) exactly as when the header is absent, and goes on as it would have: same status, same body
@@ -3648,7 +3650,8 @@ pin and the specification are unchanged; no migration, no new dependency.
   The operator listener authenticates first, so no body of it is read here. The signup body is
   parsed here before the handler's per-source rate check; the work is the handler's own parse,
   bounded by the 2 MiB body limit, and only when a correlation id is sent and passes the checks
-  above.
+  above. (Since D-88 it is not parsed here: at most four linear scans, and the handler's one
+  parse after its rate check.)
 - **Credential forms recognised.** Issued by the service: spending tokens `pvd_s_` and recovery
   credentials `pvd_r_` (`auth::secret`; [API-55](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L564),
   [WIR-12](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L450),
@@ -3781,6 +3784,243 @@ pin and the specification are unchanged; no migration, no new dependency.
   before it to its own last event); the case's wall time (45.0 to 58.5 s across `f3` to `f6`,
   against 45.1 s for the unchanged case in `base1`) is dominated by setup and varies with host
   load. The per-iteration check stays under its 20-minute limit by the same margin as before.
+
+### D-88. The signup body is scanned, not parsed, for the correlation-id decision
+
+**Project decision 2026-12-06 (pvr-jlid, pvr-hf92).** "Do pvr-jlid and pvr-hf92 together as the next
+packet, then pvr-864l as the packet after it." Both were left open at D-87's last review round. The
+defects, on the customer signup route (`POST /v1/enrol`) at the base `61b619c`: D-87's decision read the
+body with the handler's strict parser (`wire::parse`) and declined the caller's id whenever that parser
+refused the body, so an ordinary id such as `trace-1` on an empty body, a body that is not JSON, a
+duplicated member, a fraction or an out-of-range integer was replaced by a generated id where the code
+before D-87 echoed it (pvr-jlid); and that parse ran before `State::handle` applied the per-source signup
+allowance, at any size up to the 2 MiB body limit, so a source past its allowance still cost a full
+strict parse per request and a request within it was parsed twice (pvr-hf92). The pin and the
+specification are unchanged; no migration, no new dependency.
+
+- **The clauses.**
+  [WIR-4](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L51):
+  "the server adopts it or generates one (`API-28`)".
+  [API-28](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L1276):
+  the identifier "MUST appear in the operation record and in every log line emitted while handling the
+  request".
+  [SEC-3](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L34):
+  "No credential … may appear in a log line".
+  [WIR-12](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L450)
+  gives the body, `{"admission_token": "pvd_a_…"}`, and
+  [WIR-49](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L418)
+  the token's form.
+  [API-36](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L534):
+  "Enrolment MUST be rate-limited".
+  [API-7](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L172):
+  an unauthenticated caller "MUST NOT be able to make the server do parsing or policy work"; its
+  enrolment bullet ([API-7](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L839))
+  names enrolment's defences (the admission token, API-36's rate limit, API-41's ceiling). No pinned
+  clause orders the rate limit before parsing.
+- **The requirements, in priority order** (the packet's brief; where two cannot both hold, the
+  higher wins):
+  1. No secret adopted: on a signup, a caller's id that is, contains, or shares a piece of 16 bytes or
+     more with the admission token the body carries is not adopted, whatever the body's shape. Every
+     other rule of D-87 is unchanged (the credential stem, the bearer, the idempotency key, the
+     printable rule, the 128-byte limit, the operator listener).
+  2. Bounded work before the allowance: before the per-source signup allowance admits the request, the
+     decision does no JSON parse of the body, and no request is strictly parsed twice.
+  3. An ordinary id is adopted: an id that shares nothing with a secret is adopted and echoed on a
+     signup whose body the handler refuses, on a signup the allowance refuses, and on a well-formed
+     signup, as on any other route.
+- **What changed.** `api::correlation::adopted` no longer parses the signup body. It asks
+  `api::correlation::carries`, which reads the body's bytes in at most four linear passes, builds no
+  JSON value and allocates nothing. The handler is unchanged: the allowance, then its one strict parse.
+  - Pass 1: a 16-byte piece of the id anywhere in the body declines it, whatever the body's shape: in
+    the body as written, and, when the body holds a backslash, in two readings with JSON escapes
+    decoded wherever they stand, inside or outside a string and under any quoting: one with every
+    escape (`\uXXXX` with surrogate pairs joined, and the one-character escapes, as a JSON string is
+    read), one with `\uXXXX` alone and every other backslash kept as written. Each reading counts,
+    because decoding can also hide text: a stray backslash before a token's `b` reads as a backspace,
+    and with a `\u` escape inside the same piece neither the written nor the fully decoded body holds
+    it. The characters of an issued token can be spelled only as themselves or as `\uXXXX`, so the
+    `\u`-only reading shows them whatever surrounds them. So a token is found in the
+    member the handler consumes, in each duplicate of it, in an array or object under it, in another
+    member, quoted alone, in a body that is not JSON (single quotes, a form, a bare token, an open
+    string), plain or escaped.
+  - Pass 2, D-87's whole comparison: the text of every string that follows a string spelling
+    `admission_token` and a colon (JSON white space between), each occurrence, decoded as the strict
+    parser decodes it (escapes, surrogate pairs, UTF-8), declines an id that contains it whole after
+    `str::trim`. It adds only tokens shorter than a piece; an issued token is 146 bytes. On a body the
+    strict parser accepts with only the member, the passes give D-87's answer (a unit test
+    compares them).
+  - Bound: at most four passes over the body (as written; the two decoded readings, only when it
+    holds a backslash; the members), each a fixed number of byte reads per byte (a backslash reads at most twelve bytes
+    ahead, for a `\u` escape and the low surrogate after it; pass 2 skips a string to its closing quote
+    once it can be neither the member's name nor a token short enough to compare); memory beyond the
+    body is fixed at about 10 KiB on the stack (the id's at most 113 pieces of 16 bytes, an 8 KiB
+    filter on their last two bytes, one token's first 128 bytes and a few counters), whatever the
+    body's size or shape.
+  - Under the test-hook build only (`store-test-hooks`), `wire::parse` counts its calls and, when the
+    control file `count-strict-parses` exists, `connection` prints a `test_strict_parses` line with the
+    count a request caused, under its decided id. An ordinary build has neither.
+- **Where a lower requirement gives way.** Two narrow cases, each shown by a unit test:
+  - An ordinary id of 16 bytes or more of which 16 bytes occur in the signup body, as written or in
+    either decoded reading (a caller that copied its own id into the body), is declined: requirement 1 wins over 3,
+    because a token may stand anywhere in a body the handler refuses. A body without the id's own
+    text, which is every body of requirement 3's cases, declines nothing this way.
+  - A carried token is compared whole at any length, as in D-87: a body whose member is short text
+    (`"x"`, say, as a made-up duplicate) declines any id containing that text. An issued token is 146
+    bytes, so no id of at most 128 bytes contains one.
+  - An empty body carries no token: only the rules that do not read the body can decline an id there.
+- **One decision point, unchanged.** `adopted` is still called once in `connection`, after the whole
+  request is read and before anything about it is printed or stored; the allowance is not moved, so
+  nothing new happens between the read and the decision, and a request the allowance refuses has had
+  the same decision as any other.
+- **Cost** (the unit test `the_decision_on_a_body_at_the_limit_against_the_strict_parse`, in run
+  `u20-cost-release`, whose command, `nix develop --command cargo test --release --locked --lib
+  api::correlation -- --nocapture`, ran all fourteen unit tests optimized and printed the figures;
+  each figure the fastest of three timings, on a host under a load of 30 to 49 from other work). On
+  bodies of 2 MiB (2 097 151 or 2 097 152 bytes, the 184 006-member body 2 097 130), the decision for
+  an ordinary id, which reads the whole body, against the strict parse it replaces, each pair from the
+  same case:
+  - padded with white space to the limit (the token first): 2.77 ms against 2.94 ms;
+  - white space before the member: 2.12 ms against 3.02 ms;
+  - a long string in another member, before the token: 5.03 ms against 2.52 ms;
+  - white space, then the token: 2.13 ms against 2.87 ms;
+  - another member's text, then the token: 5.84 ms against 2.52 ms;
+  - 184 006 small members: 9.47 ms against 82.34 ms;
+  - an open string of `\u` escapes, then the token (not JSON, so all four passes): 9.33 ms against
+    8.66 ms.
+
+  The decision is slower than the parse in the two cases with a long string (2.0 and 2.3 times),
+  about equal on escapes, and faster in four, by almost nine times on many members, where the parse
+  builds a map. Earlier copies measured on the same host varied by up to four times between runs of
+  one case (`u17-cost-release` read one case in 14.0 ms that the next run read in 3.6 ms), so the
+  figures are of this order, not exact. A token piece is declined where pass 1 meets it (1.2 µs when
+  the token comes first). The parse also allocates a copy of the body and a value for each member;
+  the decision allocates nothing.
+- **Limits** (the packet's findings file, kept outside the repository, gives the readings). What D-87
+  states as its limits still holds. The handler's own strict parse of a signup body admitted by the
+  allowance is not changed. A 16-byte piece of the id anywhere in the body declines it, as above. The
+  `test_strict_parses` count is exact only while requests do not overlap, as in the focused case that
+  reads it; it can only over-count.
+- **Tests.**
+  - `src/api/correlation.rs`, fourteen unit tests (D-87's nine, one changed, and five new): every body
+    shape (well-formed; the member twice, the token first or second; padded to the limit with white
+    space, before the member and inside another member; not JSON: cut short, single quotes, a form,
+    the token alone; a fraction; an out-of-range integer; the token written with `\u` escapes; the
+    member's name and the token's hex escaped; escaped and not JSON; nested in another member; the
+    member's value an array or an object; the token alone, quoted; in another member, also beside a
+    `NaN`; escaped in single quotes; the token's hex unquoted) with a 16-byte piece of the token, its
+    hex and its last 128 bytes declined, and `trace-1`, a UUID and `x` adopted, and an empty body; the
+    case where requirement 1 wins (the id's own text in the body, also escaped); a stray backslash
+    before an unquoted token, or before it in a string, also with a `\u` escape inside the piece,
+    hiding none of it; the agreement with D-87 on
+    accepted bodies; and the cost test above. D-87's test now expects an ordinary id adopted
+    on a refused body.
+  - `tests/postgres/w7.py`, case `w7_credentials`, step `correlation_secrets`, every case it had kept,
+    and added: the last 128 bytes of a token on a signup padded to 2 000 000 bytes (declined); an
+    ordinary id on five refused signup bodies, each carrying a live token (empty, cut short, a
+    duplicated member, a fraction, an out-of-range integer), each echoed in the header, the body and
+    one access line, with no audit record and the same error as the same body with no id; then, with
+    the API restarted at an allowance of one signup a minute and the control file present, a signup
+    within the allowance (one strict parse, echoed, audited) and, past it, an ordinary id on a
+    well-formed body and on a 2 MiB body (each echoed, 429, the same error as with no id but for the
+    retry delay), an id with 40 bytes of its body's token and the last 128 bytes of an issued token in
+    a body with the member twice (each declined as the other secret cases are); each request past the
+    allowance caused no strict parse. The API is then restarted with the ordinary parameters. The
+    count cannot pass while the decision parses: any parse in the decision is counted in the same line,
+    and on the base each of those requests counts one (run `red1` below).
+- **Runs, 2026-12-06,** on base `61b619c` plus this change before commit (the tested files are those
+  of this change). The tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1, cargo
+  1.97.0 and a systemd 262 user manager. Every cargo command used a cargo home of the packet's own,
+  offline, whose crate registry links the user's existing one, as in D-87; nothing was fetched.
+  - `nix develop --command bash tools/check.sh` exited 0 in 96.9 s on this change (`c7-check`); it
+    runs every unit test, these fourteen included. On earlier copies `c2-check`, `c4-check`,
+    `c5-check` and `c6-check` exited 0; `c1-check` and `c3-check` exited 1 at `cargo fmt --check` on this change's own
+    lines, formatted with `rustfmt` each time; nothing else changed between them and the next run.
+  - `nix develop --command cargo test --locked --lib api::correlation` exited 0 (fourteen tests;
+    `u19-api`, 14.7 s with its build), and the fourteen passed again in the optimized cost run
+    below. Earlier copies: `u1-api`, `u4-api`, `u7-api`, `u11-api` and `u14-api` exited 0,
+    `u6-api` exited 101 on a compile error of an intermediate copy. `python3 -m py_compile
+    tests/postgres/w7.py` exited 0.
+  - The packet's pin and conformance check, a script kept outside the repository, run as
+    `python3 -I <pincheck> <specification clone> <candidate checkout> <base commit> <base checkout>`,
+    exited 0 (`p8-pincheck`). Beside D-87's checks (the lock, the pin constants, every pinned
+    citation, the public-text and path scans, the header read in one module and the decision called
+    once, in `connection`), it checks that `src/api/correlation.rs` outside its tests names no parser,
+    that this record cites WIR-4, WIR-12, API-7, API-28, API-36 and SEC-3 at the pin, and that D-87
+    points here. `p1-pincheck` exited 1 on its own pattern, which matched `copy_from_slice`
+    (narrowed); `p2-pincheck` to `p7-pincheck` exited 0 on earlier copies of the records.
+  - The cost figures above come from `u20-cost-release` (its command above, exit 0, 16.8 s with its
+    build). Earlier copies of the decision or of the test measured otherwise and were replaced:
+    `u2-cost-debug` (unoptimized), and `u3-cost-release` to `u18-cost-release`, all optimized (those
+    named `-api` ran the unit tests unoptimized; `u18-cost-release` ran the cost test alone).
+  - The focused case, `python3 tests/postgres/harness.py --phase w7 --case w7_credentials --seed
+    20261205` in a capped user unit with port base 25500 and its harness root on the plain disk,
+    exited 0 in 104.7 s on this change (`f7`, host load 28). On earlier copies `f3` (111.4 s), `f4`
+    (84.1 s), `f5` (75.2 s) and `f6` (97.8 s) exited 0. `f1` exited 1 on a fault of the first copy of the test (it
+    required a correlation id in a successful signup's body, which has none); `f2` exited 1 at a
+    deposit of the case's earlier steps refused `overloaded` (503) at the checkout bound under host
+    load 31, a stop of a kind D-86 records, and `f3` is its one rerun. Another project's listeners in
+    the port range delayed `f5` and the driver runs below; nothing of theirs was touched.
+  - Red runs, in a clone of the base with only the test changes applied (the focused case, the
+    test-hook counter and its line, and the unit-test module with a test-only shim mapping `carries`
+    to the base's decision): the unit tests exited 101 with five of fourteen failing at their own
+    assertions (`red-unit4`, this change's tests, five of fourteen: an ordinary id not adopted on a
+    refused body, on a body with a stray backslash, nor in the cost test's escaped body, and an id
+    found in another member of a JSON body adopted); the agreement test passed there, as it should.
+    `red-unit` to `red-unit3`, with the tests of earlier copies, did the same (four of thirteen,
+    then five of fourteen). The focused case exited 1 in 109.5 s at the new assertion, naming ten problems
+    (`red1`): the five ordinary ids on refused bodies replaced, and the strict parses counted as two
+    for the admitted signup and one for each of the four signups past the allowance.
+  - The live driver makes the caller's journey over HTTP against the checkout's own harness, with a
+    signup allowance of 30 writes per source per 10 minutes, and reads the lines the API process it
+    started printed. Each signup is sent with its `X-Correlation-Id` and once more with none: a
+    well-formed signup with a fresh UUID; five refused bodies, each carrying a live token, with their
+    own ordinary ids (empty, cut short, a duplicated member, a fraction, an out-of-range integer); a
+    well-formed signup whose id carries 16 bytes of its token; the member twice, a made-up value and an
+    issued token in either order, with the token's last 128 bytes as the id; a signup padded with
+    1.1 MB of white space whose id carries 40 bytes of its token; then signups with no id until the
+    allowance answers 429, and past it an ordinary id and an id with a piece of its body's token. In
+    failing mode it requires each of the five refused bodies' ids to be replaced, the token-carrying
+    ids before the allowance declined, and no 16-byte piece of any of the run's admission tokens in a
+    reply of the journey or a line the API printed. In passing mode it requires the ordinary ids
+    echoed in the header, the error body and the access line, every token-carrying id declined (a
+    generated id, the same in the body, the id sent in no reply and no line), no token piece in a
+    reply, and neither any of the run's secrets nor any token piece in anything the API printed, read
+    after the last request and again after the API stopped (in failing mode the token-piece scan is
+    repeated after the API stopped too). In both modes it requires each status equal to the expected
+    one and to the same request's with no id; a refusal's whole body the same apart from its
+    correlation id (and a 429's retry delay, which both replies must carry as a positive integer) and
+    holding only the error; a successful
+    signup's body with the same members, status and disclosures; one access line per request; and one
+    audit record for each successful signup and none for a refused one. The driver is not a file of
+    this repository. Each run is its own capped user unit, whose command is
+    `python3 -I <driver> <base checkout> <out> --expect failing` in failing mode and
+    `python3 -I <driver> <candidate checkout> <out>` in passing mode, where `<driver>` is the packet's
+    driver and `<out>` a new run folder that receives `summary.json`; one deadline of 1200 s bounds the
+    run, and its cleanup runs also on a timeout or a stop. Development runs on this change before
+    commit, with the current driver:
+    - failing mode on the base, from a checkout with no build output: verdict pass, 51 checks,
+      96.9 s, the checkout clean afterwards (`d7`);
+    - passing mode on this change: verdict pass, 58 checks, 109.5 s (`d10`; the driver is the same
+      as in `d7` and `d9`, which do not run this change's code);
+    - passing mode on the base: verdict fail, 5 of 58 checks failed (the five ordinary ids on refused
+      bodies replaced), 55.5 s (`d9`), which shows the checks can fail.
+
+    Earlier copies of the driver, or of this change, gave the same three verdicts (`d1` to `d6`,
+    `d8`).
+  - The recorded runs are `b1` (failing mode on a clean checkout of the base) and `a1` (passing mode
+    on a clean checkout of the commit that holds this change). They are made after this record was
+    written and were not run when it was written.
+  - Raw records, the driver's summaries included, are kept outside the repository, in the packet's
+    run folders `u1-api` to `u20-cost-release`, `c1-check` to `c7-check`, `p1-pincheck` to
+    `p8-pincheck`, `f1` to `f7`, `red-unit` to `red-unit4`, `red1`, the driver folders `d1` to `d10`,
+    and `b1` and `a1`.
+- **Added iteration time.** The per-iteration check runs the W7 phase, and `w7_credentials` is in it.
+  The step now takes 2.5 s of the case in `f7` (2.1 to 2.5 s in `f3` to `f6`; from the last event of
+  the step before it to its own last event), against at most 1.3 s for D-87's step: about one second
+  more, for two API restarts, seventeen more signups (one of 2 MB, one of 2 MiB) and six token
+  requests. The case's wall time (75.2 to 111.4 s here, against 45.0 to 58.5 s in D-87's runs on a
+  less loaded host) is dominated by building and setup. The per-iteration check stays under its
+  20-minute limit.
 
 ### D-6 provisional W2 parameters — measured local prototype
 

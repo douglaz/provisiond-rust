@@ -1523,9 +1523,13 @@ async fn connection(
     operator: bool,
 ) -> Result<()> {
     let r = tokio::time::timeout(Duration::from_secs(5), http::read(&mut socket)).await??;
-    // WIR-4/API-28, SEC-3 (D-87): the one decision on the caller's id, after the whole request is
-    // read and before anything about it is printed or stored, on both listeners. A value that could
-    // be a secret is not adopted and the request gets a generated id, as with no header.
+    // D-88: test-hook builds count the strict parses this request causes, the decision's included.
+    #[cfg(feature = "store-test-hooks")]
+    let parses = wire::PARSES.load(std::sync::atomic::Ordering::SeqCst);
+    // WIR-4/API-28, SEC-3 (D-87, D-88): the one decision on the caller's id, after the whole
+    // request is read and before anything about it is printed or stored, on both listeners. A
+    // value that could be a secret is not adopted and the request gets a generated id, as with no
+    // header. It parses no body: the signup handler parses its body once, after its allowance.
     let correlation = correlation::adopted(&r, operator)
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -1608,6 +1612,19 @@ async fn connection(
         .or_else(|| body["poll_after_ms"].as_u64());
     if let Some(ms) = pacing {
         headers.push(("Retry-After".into(), ms.div_ceil(1000).to_string()));
+    }
+    // D-88: with the control file present, a test-hook build prints how many strict parses the
+    // request caused (exact while requests do not overlap, as in the focused case that reads it).
+    #[cfg(feature = "store-test-hooks")]
+    if std::env::var("PROVISIOND_TEST_CONTROL").is_ok_and(|root| {
+        std::path::Path::new(&root)
+            .join("count-strict-parses")
+            .exists()
+    }) {
+        let count = wire::PARSES.load(std::sync::atomic::Ordering::SeqCst) - parses;
+        (state.trace)(
+            json!({"event":"test_strict_parses","correlation_id":correlation,"count":count}),
+        );
     }
     // SEC-32 (D-83): at most one audit record per request, beside its generic access line.
     if let Some(event) = audit.event(&correlation, Some(status), &body) {

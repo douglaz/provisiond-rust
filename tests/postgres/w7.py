@@ -930,8 +930,10 @@ def correlation_secrets(w):
     not adopted. Each secret the requests carry, and made-up values with each credential prefix, is
     sent as the correlation id; none may appear in a reply's headers or body, in any line an API
     process printed, or in a row the run wrote, and the request gets a generated id that its reply,
-    its lines and its rows carry. An ordinary id is still adopted and echoed. Values are reported by
-    case name only, never by value."""
+    its lines and its rows carry. An ordinary id is still adopted and echoed, also on a signup the
+    handler refuses or its allowance refuses (pvr-jlid, D-88), and a signup past its allowance is
+    refused without a strict parse of its body (pvr-hf92, D-88). Values are reported by case name
+    only, never by value."""
     import secrets as random
     from workflow import audited, unaudited
     h=w.h;tenant=w.enrol();w.fund(tenant,'correlation-secrets')
@@ -944,7 +946,7 @@ def correlation_secrets(w):
     def send(name,method,path,value,correlation,token=None,key=None,port=None,raw=None):
         code,reply,headers=http(port or h.ports[4],method,path,value,token,key,raw=raw,headers={'X-Correlation-Id':correlation})
         sent[name]=dict(code=code,reply=reply,headers=headers,correlation=correlation,generated=headers.get('X-Correlation-Id'))
-        if name!='ordinary':w.private.append(correlation)
+        if not name.startswith('ordinary'):w.private.append(correlation)
         for field in ('admission_token','spending_token','recovery_credential'):
             if isinstance(reply.get(field),str):w.private.append(reply[field])
         return reply
@@ -970,11 +972,47 @@ def correlation_secrets(w):
     admission=w.request('POST','/v1/enrol/token',{})['admission_token'];w.private.append(admission)
     send('admission_token_duplicated','POST','/v1/enrol',None,admission[-128:],
         raw=('{"admission_token":"%s","admission_token":"x"}'%admission).encode())
+    # pvr-jlid (D-88): the last 128 bytes of a token in a signup padded with white space to near
+    # the body limit (2 MiB) are not adopted either.
+    admission=w.request('POST','/v1/enrol/token',{})['admission_token'];w.private.append(admission)
+    padded=('{"admission_token":"%s"'%admission).encode();padded+=b' '*(2_000_000-len(padded))+b'}'
+    send('admission_token_padded','POST','/v1/enrol',None,admission[-128:],raw=padded)
+    # pvr-jlid (D-88): an ordinary id on a signup body the handler refuses, of each kind, is adopted
+    # and echoed; each body carries a live token the handler never consumes. The same body with
+    # no id gives the same reply apart from the id.
+    admission=w.request('POST','/v1/enrol/token',{})['admission_token'];w.private.append(admission)
+    member='"admission_token":"%s"'%admission
+    refused={'empty':b'','not_json':('{'+member).encode(),'duplicated_member':('{%s,%s}'%(member,member)).encode(),
+        'fraction':('{%s,"amount_sats":1.5}'%member).encode(),'out_of_range_integer':('{%s,"amount_sats":9007199254740993}'%member).encode()}
+    bare={}
+    for kind,raw in refused.items():
+        send('ordinary_refused_'+kind,'POST','/v1/enrol',None,f'trace-{kind}-{random.token_hex(4)}',raw=raw)
+        bare['ordinary_refused_'+kind]=http(h.ports[4],'POST','/v1/enrol',raw=raw)
     send('recovery_credential','POST','/v1/recovery/revoke',{},recovery,recovery,made('revoke'))
     # The operator listener shares the decision; an operator token has no prefix of its own.
     resolve=f"/v1/operations/{first['id']}/actions/resolve",{'resolution':'applied','operator_ref':'correlation-check'}
     send('operator_bearer','POST',*resolve,operator,operator,made('operator'),port=h.ports[7])
     send('operator_bearer_inside','POST',*resolve,f'op-{operator}-x',operator,made('operator'),port=h.ports[7])
+    # pvr-jlid and pvr-hf92 (D-88): signups from one source past its allowance (one signup a
+    # minute here). The test-hook build prints how many strict parses each request caused: one
+    # for the admitted signup, none for each refused one, whatever its body, so the decision did
+    # not parse it before the allowance refused it. An ordinary id is echoed on the refusal; an id
+    # carrying a piece of the body's token is not adopted.
+    from workflow import PARAMETERS
+    w.restart_api(dict(PARAMETERS,rate_interval_ms=60000,write_limit=1))
+    (w.control/'count-strict-parses').touch()
+    admission=w.request('POST','/v1/enrol/token',{})['admission_token'];w.private.append(admission)
+    send('ordinary_within_allowance','POST','/v1/enrol',{'admission_token':admission},str(uuid.uuid4()))
+    tokens=[w.request('POST','/v1/enrol/token',{})['admission_token'] for _ in range(3)];w.private.extend(tokens)
+    send('ordinary_past_allowance','POST','/v1/enrol',{'admission_token':tokens[0]},f'trace-{random.token_hex(4)}')
+    near=('{"admission_token":"%s"'%tokens[0]).encode();near+=b' '*(2_097_151-len(near))+b'}'
+    send('ordinary_past_allowance_at_the_limit','POST','/v1/enrol',None,str(uuid.uuid4()),raw=near)
+    send('admission_token_past_allowance','POST','/v1/enrol',{'admission_token':tokens[1]},'trace-'+tokens[1][-40:])
+    send('admission_token_duplicated_past_allowance','POST','/v1/enrol',None,tokens[2][-128:],
+        raw=('{"admission_token":"made-up","admission_token":"%s"}'%tokens[2]).encode())
+    bare['ordinary_past_allowance']=http(h.ports[4],'POST','/v1/enrol',{'admission_token':tokens[0]})
+    (w.control/'count-strict-parses').unlink()
+    w.restart_api()
     printed=[p.log.read_bytes()+b'\n'+p.error.read_bytes() for p in w.children if getattr(p,'name',None)=='api']
     # Rows the run wrote, without the columns that hold a request's own key by design.
     rows='\n'.join(h.sql(q) for q in [
@@ -990,9 +1028,10 @@ def correlation_secrets(w):
         except (TypeError,ValueError):return False
     observed={}
     # Operation views and error replies carry the id in the body (WIR-9, WIR-10b): it must be there.
-    carried={'bearer','idempotency_key','admission_token_duplicated','operator_bearer','operator_bearer_inside'}
+    carried={'bearer','idempotency_key','admission_token_duplicated','operator_bearer','operator_bearer_inside',
+        'admission_token_past_allowance','admission_token_duplicated_past_allowance'}
     for name,r in sent.items():
-        if name=='ordinary':continue
+        if name.startswith('ordinary'):continue
         value=r['correlation'];reply=dict(r['reply']);reply.pop('idempotency_key',None)
         body_id=r['reply'].get('correlation_id',None if name in carried else r['generated'])
         observed[name]=dict(status=r['code'],adopted=r['generated']==value,generated=generated(r['generated']),
@@ -1002,6 +1041,29 @@ def correlation_secrets(w):
     h.event('w7_correlation_secrets_observed',cases=observed)
     leaked=sorted(name for name,o in observed.items() if o['adopted'] or not o['generated'] or o['in_reply'] or o['printed'] or o['stored'] or not o['body_id_matches'])
     assert not leaked,('a caller correlation id that could be a secret was adopted, returned, printed or stored',leaked)
+    # pvr-jlid (D-88): each ordinary id is adopted and echoed in the header, the body and its one
+    # access line, with the status and error the same request gets with no id (but for a 429's
+    # retry delay). pvr-hf92: the strict parses each signup of the allowance part caused.
+    counts={e['correlation_id']:e['count'] for e in w.events('api','test_strict_parses')}
+    parses={'ordinary_within_allowance':1,'ordinary_past_allowance':0,'ordinary_past_allowance_at_the_limit':0,
+        'admission_token_past_allowance':0,'admission_token_duplicated_past_allowance':0}
+    statuses={'ordinary_within_allowance':200,'ordinary_past_allowance':429,'ordinary_past_allowance_at_the_limit':429,
+        **{'ordinary_refused_'+kind:400 for kind in refused}}
+    error=lambda code,reply:{k:v for k,v in reply.get('error',{}).items() if code!=429 or k!='details'}
+    problems=[]
+    for name,status in statuses.items():
+        r=sent[name]
+        if r['code']!=status:problems.append(('status',name,r['code']))
+        # A successful signup's body has no correlation id; an error body always has one.
+        if r['generated']!=r['correlation'] or r['reply'].get('correlation_id',None if r['code']>=400 else r['correlation'])!=r['correlation']:
+            problems.append(('not echoed',name))
+        elif len([e for e in w.events('api','http_response') if e.get('correlation_id')==r['correlation']])!=1:problems.append(('not in one access line',name))
+        if name in bare and (bare[name][0],error(*bare[name][:2]))!=(r['code'],error(r['code'],r['reply'])):problems.append(('reply differs from no id',name))
+    for name,count in parses.items():
+        if counts.get(sent[name]['generated'])!=count:problems.append(('strict parses',name,counts.get(sent[name]['generated'])))
+    h.event('w7_correlation_ordinary_observed',problems=problems,statuses={n:sent[n]['code'] for n in statuses},
+        parses={n:counts.get(sent[n]['generated']) for n in parses})
+    assert not problems,('an ordinary id was replaced, or a signup was strictly parsed before its allowance',problems)
     # An ordinary id is adopted and echoed as sent: header, body, lines and the operation's row.
     r=sent['ordinary']
     assert r['code']==202 and r['generated']==ordinary and r['reply']['correlation_id']==ordinary,('ordinary id',r['code'])
@@ -1011,7 +1073,8 @@ def correlation_secrets(w):
     # its stored correlation id (the generated one), one access line and its audit record or none.
     expected={'bearer':202,'idempotency_key':202,'idempotency_key_inside':200,'spending_token_without_stem':200,'prefix_spending':200,
         'prefix_recovery':200,'prefix_admission':200,'admission_token':200,'admission_token_first_128':200,'admission_token_last_128':200,
-        'admission_token_duplicated':400,'recovery_credential':200}
+        'admission_token_duplicated':400,'recovery_credential':200,'admission_token_padded':200,
+        'admission_token_past_allowance':429,'admission_token_duplicated_past_allowance':429}
     assert {n:observed[n]['status'] for n in expected}==expected,{n:o['status'] for n,o in observed.items()}
     same=lambda v:{k:x for k,x in v.items() if k not in ('id','correlation_id','idempotency_key','created_at','updated_at')}
     for name in ('bearer','idempotency_key'):
@@ -1020,8 +1083,10 @@ def correlation_secrets(w):
         audited(w,r['generated'],tenant=tid,verb='create',outcome='accepted',operation_id=r['reply']['id'])
     for name in ('idempotency_key_inside','spending_token_without_stem','prefix_spending'):
         audited(w,sent[name]['generated'],tenant=tid,verb='deposit',outcome='succeeded')
-    for name in ('prefix_recovery','prefix_admission','admission_token_duplicated'):unaudited(w,sent[name]['generated'])
-    for name in ('admission_token','admission_token_first_128','admission_token_last_128'):
+    for name in ('prefix_recovery','prefix_admission','admission_token_duplicated','admission_token_past_allowance',
+            'admission_token_duplicated_past_allowance',*(n for n in statuses if n!='ordinary_within_allowance')):
+        unaudited(w,sent[name]['generated'])
+    for name in ('admission_token','admission_token_first_128','admission_token_last_128','admission_token_padded','ordinary_within_allowance'):
         audited(w,sent[name]['generated'],tenant=sent[name]['reply']['tenant_id'],verb='signup',outcome='succeeded')
     audited(w,sent['recovery_credential']['generated'],tenant=tid,credential='recovery',verb='revoke',outcome='succeeded')
     assert sent['recovery_credential']['reply']['credential_generation']==1
