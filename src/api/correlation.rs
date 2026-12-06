@@ -6,10 +6,9 @@
 //! results and stored metadata. `connection` asks this once, after the whole request (its body
 //! included) is read and before anything about the request is printed or stored.
 use crate::http::Request;
-
-/// The stem every credential the service issues starts with: spending tokens `pvd_s_`, recovery
-/// credentials `pvd_r_` and admission tokens `pvd_a_` (`auth::secret`, `Admission::issue`).
-const CREDENTIAL_STEM: &str = "pvd_";
+// The stem every issued credential starts with (`pvd_s_`, `pvd_r_`, `pvd_a_`), shared with the
+// write-path redaction of operator text (D-90).
+use crate::wire::CREDENTIAL_STEM;
 
 /// The caller's correlation id when it is adopted; `None` when the header is absent, oversized
 /// (over 128 bytes), not printable ASCII, or could be a secret. On `None` the caller generates an

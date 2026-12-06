@@ -4281,6 +4281,198 @@ family and closes it. The pin and the specification are unchanged; no migration,
   The focused case's step gains two signups of a few milliseconds each. The per-iteration check stays
   under its 20-minute limit.
 
+### D-90. The operator's possible-loss report input is redacted where the report is built
+
+**Project decision 2026-12-06 (pvr-864l).** "Do pvr-jlid and pvr-hf92 together as the next packet,
+then pvr-864l as the packet after it." The defect, at the base `7e3e55c`: establishing a recovery
+incident kept the operator's lower and upper unknown-reason strings and any `reporting_input` value
+verbatim (`recovery::reporting_evidence`), stored them in the incident row, and the recovery tool
+printed the incident and put it in the `recovery_loss_report` trace (and the engine and the API in
+their `recovery_startup_decision` lines), with no redaction step; only the evidence reference was
+restricted to a safe syntax. An operator whose report input holds a credential had it stored and
+printed in the clear. The pin and the specification are unchanged; no migration, no new dependency.
+
+- **The clauses.**
+  [SEC-3](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L34):
+  "No credential … may appear in a log line, an operation result, an error message, or a stored
+  metadata blob. Redaction (`DOM-6`) MUST be applied on the write path, so that a later change to
+  the read path cannot expose what was stored in the clear."
+  [SEC-4](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L39)
+  applies redaction to provider responses, successful or not.
+  [DOM-6](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/01-domain-model.md#L91):
+  a key whose lowercased form contains `password`, `secret` or `private_key`, or equals `token`,
+  `api_key`, `authorization` or `credential`, has its value replaced with a redaction marker,
+  "recursively through objects and arrays. This list is a floor, not a ceiling."
+  [STO-54](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L1689)
+  defines the possible-loss report, its "incident-keyed evidence references" and unknown endpoints,
+  and "Continuations reuse the persisted endpoints and evidence unchanged";
+  [STO-56](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L1504)
+  the incident row, whose `history_evidence_ref` "identifies retained evidence or the unknown-endpoint
+  reason" (line 1539 at the pin). No pinned clause requires the operator's text to be kept verbatim:
+  what the establishing transaction persists, redacted, is what continuations reuse unchanged.
+- **One place.** `recovery::reporting_evidence` (`src/recovery.rs`) is where the report's evidence
+  is built, once, from the operator's reporting file, before the row is inserted; the recovery tool's
+  output, the `recovery_loss_report` trace, the engine's and the API's startup lines and any database
+  error about the insert all take the report from that value or from the row. The operator-supplied
+  fields on this path and what each gets:
+  - `lower_unknown_reason`, `upper_unknown_reason` (kept): the text rule below;
+  - `reporting_input` (kept, any JSON): DOM-6's key rule, then the text rule on every string value
+    and every object key, recursively through objects and arrays;
+  - `reference` (kept, also as `history_evidence_ref`): unchanged when it is safe as before (ASCII
+    letters, digits and `-_/.:`, 1 to 256 bytes) and holds no credential form; otherwise, as before
+    for an unsafe reference, `unknown/<incident id>`. It is never partly rewritten;
+  - `lower`, `upper`, `incident_id` of the file (not kept): they only decide the boolean
+    `invalid_certificate_input`, computed from the input as before; any other member is not read;
+  - outside the file, the event and predecessor ids (UUIDs, refused before the report is built, the
+    refusal naming at most one character), the interval and gap (integers) and the expected restore
+    instant (compared, not kept; a value the database cannot read is repeated in its refusal, which
+    is preexisting and outside this record: a follow-up of the packet).
+- **The key rule** is the repository's existing one, `wire::redact` (`src/wire.rs`), used unchanged:
+  its marker `[redacted]` replaces the value of any key DOM-6's list matches, in any letter case,
+  at any depth, inside arrays too. The rule is not written a second time.
+- **The text rule**, `wire::redact_text`: each credential in a form the service issues (D-87: spending
+  tokens `pvd_s_` and recovery credentials `pvd_r_`, both the stem and 64 hex characters, and
+  admission tokens `pvd_a_<unix time>.<64 hex>.<64 hex>`) is replaced by `[redacted]`, in any letter
+  case and also when cut short: `pvd_s_` or `pvd_r_` with its hex part, and `pvd_a_` with its digits,
+  `.` and nonce part, then `.` and its signature part when the nonce is whole. A hex part counts
+  with at least 16 hex digits (D-87's 16-byte piece) and ends at the issued 64. Only those bytes are
+  replaced; what follows is kept (`.checkpoint`, or `failed` right after a whole token's 64
+  digits), and `pvd_` that starts no such form (`pvd_backups`, `pvd_s_backup`, `pvd_a_2026`,
+  `pvd_s_` followed by a space) is ordinary text, kept byte for byte. The stem constant is the one
+  D-87's decision uses, now kept in `src/wire.rs`. The
+  repository's redaction of provider responses (`wire::redact` at `provider.rs` and in stored
+  results and errors) recognises no form in text, so there is none to add from it. A key that held a
+  credential form and now equals another key of its object gets the smallest free suffix ` (2)`,
+  ` (3)` …, in the order of the original keys, so no value is lost; keys without a credential form
+  keep their text.
+- **Unchanged.** The incident's meaning: its lower and upper bounds (still null here), the unknown
+  reasons' presence and order (the defaults when a reason is absent or empty are the same text), the
+  evidence reference, the report's members and structure, and every field that is not
+  operator-supplied (`incident_id`, `finite_duration_established`, `invalid_certificate_input`,
+  `certificate_support`, step marks, supersession, times). A report with no credential key and no
+  credential form is built byte for byte as before. A matching continuation still reuses the
+  retained row unchanged. Nothing stores or prints a digest, a length or a signature of the clear
+  input; the test harness's own hash of the tool's output covers what the tool printed, which is
+  the redacted row. The recovery tool, the engine, the API and the migrations are unchanged.
+- **Limits** (the packet's findings file, kept outside the repository, gives the readings). Not
+  recognised, and kept as supplied: a secret of another system written in free text with no
+  recognisable form (a database password, a cloud key, a signed URL); an operator token (accepted,
+  [API-4](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L135),
+  but with no prefix, and the recovery tool holds no operator token to compare with); an issued
+  credential's hex written without its stem, or fewer than 16 of its hex digits after the stem;
+  a credential in another encoding; and a value under a
+  key DOM-6's floor does not list (`spending_token`, `apikey`), unless the value is in an issued
+  form. The pinned text does not settle whether SEC-3 asks for more. A reference that holds a
+  credential form loses the whole reference (the incident's own `unknown/` one stands in), not only
+  the credential, because a reference with a marker in it no longer names anything. Incident rows
+  established before this change keep what they stored and are printed as stored; there is no
+  migration here (a follow-up of the packet).
+- **Tests.**
+  - `src/recovery.rs`, nine unit tests of the evidence builder, with secrets made up for each run
+    (`auth::secret`): a credential-keyed value at the top level, nested in an object and inside an
+    array (two depths); keys in another letter case; credential forms inside string values (all three
+    forms, upper case included, a token cut short, and the bytes after each kept: a full stop,
+    `.checkpoint`, `_tail`); a credential form inside each reason string; keys holding credential
+    forms renamed without losing a value; a reference holding a credential form replaced by the
+    fallback; and an input with none of these, but with `pvd_` that starts no form in a reason, a
+    value, a key and the reference, built byte for byte as the code before this change builds it.
+  - `tests/postgres/w7.py`, case `w7_reporting`, new last step `reporting_redaction`: one more
+    promotion and incident established through the real recovery tool with a reporting file whose
+    `reporting_input` holds made-up secrets under `token`, a nested `db_password`, an array's
+    `credential` and `Authorization`, whose reasons each hold a made-up spending token (one in upper
+    case), and whose JSON holds a made-up recovery credential inside an ordinary string; then the
+    recovery runs on (prepare, engine, API) and the processes stop. It requires that none of the
+    seven secrets is in any incident row or in any file of the run's root but the operator's own
+    input files: the recovery tool's output and error streams and its trace logs, every engine's and
+    API's output, the database servers' logs, the harness's command log and events. It then requires
+    the stored report to equal the supplied one with the marker in place of each secret, the tool's
+    establish output and every `recovery_loss_report` trace of the incident to carry that report,
+    unknown bounds and step 3 reached. Secrets are reported by position only.
+- **Runs, 2026-12-06,** on base `7e3e55c` plus this change before commit (the tested files are those
+  of this change). The tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1, cargo
+  1.97.0 and a systemd 262 user manager. Each command ran in a capped user unit.
+  - `nix develop --command cargo test --locked --lib -- recovery:: wire:: api::correlation::` exited
+    0 in 50.5 s (thirty tests: the nine new `recovery::tests`, the four `wire::tests` and the
+    seventeen `api::correlation::tests`; `u3-units`). Earlier copies of the change passed it too
+    (`u1-units`, `u2-units`).
+  - `nix develop --command bash tools/check.sh` exited 0 in 44.1 s (`c3-check`; on earlier copies
+    `c1-check` and `c2-check`). `python3 -m py_compile tests/postgres/w7.py` exited 0.
+  - The packet's pin and conformance check, a script kept outside the repository, run as
+    `python3 -I <pincheck> <specification clone> <candidate checkout> <base commit> <base checkout>`,
+    exited 0 on this text (`p8-pincheck`) and on every earlier copy but the first (`p2-pincheck` to
+    `p7-pincheck`); `p1-pincheck` exited 1 on a blank line this change removes in
+    `src/api/correlation.rs`, which the check now treats as it treats a comment. It checks
+    `spec-lock.json` and the pin constants against the pin, that every pinned citation in
+    `docs/conformance-map.md` and `docs/decisions.md` lands on an existing line (and, in this record,
+    on the requirement its link names), that DOM-6's key list is written once in `src/` and the text
+    redaction is called outside `src/wire.rs` only inside `reporting_evidence`, that the recovery
+    tool, `src/api/operator.rs` and `src/api/audit.rs` are unchanged and `src/api/correlation.rs`
+    changes only where its stem comes from, the public-text rules, and that this record names the
+    three prefixes and the marker.
+  - The focused case, `python3 tests/postgres/harness.py --phase w7 --case w7_reporting --seed
+    20261206` in a capped user unit with port base 25500 and its harness root on the plain disk,
+    exited 0 in 116.8 s on this change (`f3`); the new step took 3.9 s of it (from the step before's
+    last event to its own), with nothing found in the 107 places it read. Earlier copies passed in
+    110.0 s (`f1`, step 4.1 s) and 148.8 s (`f2`, step 3.7 s).
+  - On the base with only the test changes applied (the new step and the unit-test module, nothing
+    else): the unit tests exited 101 with eight of the nine failing at their own assertions, each
+    showing the clear value where the marker was expected, and the byte-for-byte test passing
+    (`red3-units`, 31.2 s; `red1-units` and `red2-units` the same with earlier copies of the unit
+    tests); the focused case exited 1 in 112.7 s at the new step's first assertion, naming all seven
+    secrets in the incident rows, the tool's establish and prepare output, its trace log, the
+    engine's and the API's output, the command log and the harness events (`red1`; the focused step
+    has not changed since).
+  - The live driver runs the operator's journey against the checkout's own harness: three times a
+    promotion, a replacement standby and the real recovery tool's `establish` with a reporting file,
+    then `prepare`, the engine and the API: an ordinary report, with `pvd_` that starts no
+    credential form (`pvd_s_backup`, `pvd_a_2026`) in a reason, a value, a key and its reference, and
+    values of each JSON type; one whose `reporting_input` holds made-up secrets under credential keys
+    (top level, nested, in an array, two keys in other letter cases); and one whose reasons hold
+    made-up spending tokens (each case) and whose JSON holds a made-up recovery credential in an
+    ordinary string, once followed directly by `failed`. It reads the incident rows, the output and
+    error streams of every `recovery` command, the tool's trace logs and the output of every engine
+    and API the run started. In failing mode it requires each secret of reports 2 and 3 in the clear
+    in that incident's row, in what the tool printed for it and in its `recovery_loss_report` trace.
+    In passing mode it requires none of the secrets in any row, any tool output or any trace line,
+    and reports 2 and 3 stored, printed and traced as supplied with the marker in place of each
+    secret. In both modes it requires report 1's operator fields exactly as supplied, type for type
+    (what the base keeps), and traced as stored; what the tool printed for each report's `establish`
+    and `prepare`, as the raw bytes it wrote, to be exactly the incident row as the database held it
+    right after each command, as the tool renders JSON; every `recovery`
+    command to exit 0; each incident's state and non-operator fields equal to report 1's; and the
+    supersession chain. Its record replaces every secret before it is written. The driver is not a
+    file of this repository. Each run is its own capped user unit, whose command is
+    `python3 -I <driver> <base checkout> <out> --expect failing` in failing mode and
+    `python3 -I <driver> <candidate checkout> <out>` in passing mode, where `<driver>` is the packet's
+    driver and `<out>` a new run folder that receives `summary.json`; one deadline of 1200 s bounds
+    the run, build included, and its cleanup runs also on a timeout or a stop. Development runs on
+    this change before commit, with the current driver:
+    - passing mode on this change: verdict pass, 21 checks, 222.4 s (`d12`);
+    - failing mode on the base, from a checkout with no build output: verdict pass, 22 checks,
+      198.9 s, the checkout clean afterwards (`d13`);
+    - passing mode on the base: verdict fail, 7 of 21 checks failed (reports 2 and 3 stored, printed
+      and traced in the clear, and the secrets in the rows, the tool's output and the trace lines),
+      175.5 s (`d14`), which shows the checks can fail.
+
+    Earlier copies of the driver gave the same verdicts (`d1` to `d3`, `d5`, `d7` to `d11`; the copy
+    before `d12` compared the raw bytes of the `establish` output only). `d4` (passing mode) failed on
+    a fault of its copy of the driver, which
+    compared the tool's output with the database's own text of the row instead of the tool's
+    rendering of it. `d6` (failing mode on the base) passed every check but is not counted: another
+    project's processes were listening inside the run's port range when its cleanup checked.
+  - The recorded runs are `b1` (failing mode on a clean checkout of the base) and `a1` (passing mode
+    on a clean checkout of the commit that holds this change). They are made after this record was
+    written and were not run when it was written.
+  - Raw records, the driver's summaries included, are kept outside the repository, in the packet's
+    run folders `u1-units` to `u3-units`, `c1-check` to `c3-check`, `p1-pincheck` to `p8-pincheck`,
+    `f1` to `f3`, `red1-units` to `red3-units`, `red1`, the driver folders `d1` to `d14`, and `b1`
+    and `a1`.
+- **Added iteration time.** The per-iteration check runs the repository's check and the W7 phase,
+  `w7_reporting` included. The check gains the nine unit tests, which the test runner reports as
+  finishing at once (0.00 s in `red3-units`). The focused case gains one promotion, one establishment
+  and one recovery pass, 3.9 s in `f3` (3.7 to 4.1 s across `f1` to `f3`). The per-iteration check
+  stays under its 20-minute limit.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)

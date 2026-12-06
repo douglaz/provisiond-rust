@@ -324,7 +324,7 @@ pub fn redact(mut value: Value) -> Value {
                     .any(|part| key.contains(part))
                     || ["token", "api_key", "authorization", "credential"].contains(&key.as_str())
                 {
-                    *value = json!("[redacted]");
+                    *value = json!(REDACTED);
                 } else {
                     *value = redact(value.take());
                 }
@@ -338,6 +338,120 @@ pub fn redact(mut value: Value) -> Value {
         _ => {}
     }
     value
+}
+
+/// The marker `redact` puts in place of a value, and `redact_text` in place of a credential.
+pub const REDACTED: &str = "[redacted]";
+
+/// The stem every credential the service issues starts with: spending tokens `pvd_s_`, recovery
+/// credentials `pvd_r_` and admission tokens `pvd_a_` (`auth::secret`, `Admission::issue`; D-87).
+pub(crate) const CREDENTIAL_STEM: &str = "pvd_";
+
+/// The hex digits of each secret part of an issued credential (`auth::secret`, `Admission::issue`).
+const CREDENTIAL_HEX: usize = 64;
+/// The fewest hex digits that make a part a credential cut short: D-87's piece of 16 bytes.
+const CREDENTIAL_PIECE: usize = 16;
+
+/// SEC-3, DOM-6 (D-90): free text has no keys, so `redact`'s key rule cannot protect it. Each
+/// credential in a form the service issues, in any letter case, is replaced by `REDACTED`:
+/// `pvd_s_` or `pvd_r_` with its hex part (a spending token or a recovery credential), and
+/// `pvd_a_` with its digits, `.` and nonce part, then `.` and its signature part when the nonce
+/// is whole (an admission token). A hex part counts with at least 16 hex digits (cut short) and
+/// ends at the issued 64. Only those bytes are replaced; the rest of the text is kept, including
+/// `pvd_` that starts no such form (`pvd_s_backup`, `pvd_a_2026`), and text with none is
+/// returned unchanged, borrowed. A secret of another system, or an operator token (no prefix),
+/// has no recognisable form and is not found here.
+pub fn redact_text(text: &str) -> std::borrow::Cow<'_, str> {
+    // ASCII case folding keeps every byte offset, so offsets in `folded` are offsets in `text`.
+    let folded = text.to_ascii_lowercase();
+    let bytes = folded.as_bytes();
+    // The end of the hex part at `at`, at most 64 digits, when it has at least 16.
+    let part = |at: usize| {
+        let mut end = at;
+        while end - at < CREDENTIAL_HEX && bytes.get(end).is_some_and(u8::is_ascii_hexdigit) {
+            end += 1;
+        }
+        (end - at >= CREDENTIAL_PIECE).then_some(end)
+    };
+    let (mut out, mut copied, mut from) = (String::new(), 0, 0);
+    while let Some(found) = folded[from..].find(CREDENTIAL_STEM) {
+        let start = from + found;
+        // The byte after the stem names the kind; the form's body starts after its `_`.
+        let body = start + CREDENTIAL_STEM.len() + 2;
+        let end = match (bytes.get(body - 2), bytes.get(body - 1)) {
+            (Some(b's' | b'r'), Some(b'_')) => part(body),
+            (Some(b'a'), Some(b'_')) => {
+                let mut time = body;
+                while bytes.get(time).is_some_and(u8::is_ascii_digit) {
+                    time += 1;
+                }
+                let nonce = (time > body && bytes.get(time) == Some(&b'.'))
+                    .then(|| part(time + 1))
+                    .flatten();
+                nonce.map(|nonce| {
+                    let whole = nonce - (time + 1) == CREDENTIAL_HEX;
+                    (whole && bytes.get(nonce) == Some(&b'.'))
+                        .then(|| part(nonce + 1))
+                        .flatten()
+                        .unwrap_or(nonce)
+                })
+            }
+            _ => None,
+        };
+        if let Some(end) = end {
+            out.push_str(&text[copied..start]);
+            out.push_str(REDACTED);
+            copied = end;
+            from = end;
+        } else {
+            from = start + 1;
+        }
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// SEC-3/4, DOM-6 (D-90): operator-supplied JSON kept in a record. `redact`'s key rule first, then
+/// `redact_text` on every string value and every object key, recursively through objects and
+/// arrays. A key that held a credential and now equals another key of its object gets the
+/// smallest free suffix ` (2)`, ` (3)` …, so no value is lost; keys without a credential keep
+/// their text. Input with no credential key and no credential form comes back equal.
+pub fn redact_operator_input(value: Value) -> Value {
+    fn texts(value: Value) -> Value {
+        match value {
+            Value::String(text) => match redact_text(&text) {
+                std::borrow::Cow::Borrowed(_) => Value::String(text),
+                std::borrow::Cow::Owned(redacted) => Value::String(redacted),
+            },
+            Value::Array(items) => Value::Array(items.into_iter().map(texts).collect()),
+            Value::Object(members) => {
+                let (mut kept, mut renamed) = (serde_json::Map::new(), Vec::new());
+                for (key, value) in members {
+                    match redact_text(&key) {
+                        std::borrow::Cow::Borrowed(_) => {
+                            kept.insert(key, texts(value));
+                        }
+                        std::borrow::Cow::Owned(new) => renamed.push((new, texts(value))),
+                    }
+                }
+                for (key, value) in renamed {
+                    let mut free = key.clone();
+                    let mut n = 2;
+                    while kept.contains_key(&free) {
+                        free = format!("{key} ({n})");
+                        n += 1;
+                    }
+                    kept.insert(free, value);
+                }
+                Value::Object(kept)
+            }
+            other => other,
+        }
+    }
+    texts(redact(value))
 }
 
 #[cfg(test)]
