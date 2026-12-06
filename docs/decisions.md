@@ -4157,6 +4157,10 @@ family and closes it. The pin and the specification are unchanged; no migration,
   signature is written in upper-case hex, which `Admission::consume` accepts (the open bead
   pvr-s51b), is matched by no pass, since every pass compares bytes exactly, as in D-87 and D-88, so
   an id holding a lower-case piece of it is adopted; that request does carry the token.
+  (Note, 2026-12-06: D-91 closes pvr-s51b. `consume` now accepts a signature only as issued, in
+  lower-case hex, so such a request carries nothing the server accepts as a token and is refused; an
+  id holding a lower-case piece of it is still adopted, which D-91 records as an instance of D-87's
+  limit.)
 - **Corrected sentences.** The comment in `src/api/correlation.rs` and D-88's sentence that the
   `\u`-only reading shows a token's characters, with nothing around them able to hide one, claimed
   more than the scan did. The comment is replaced with the property above; D-88's sentence keeps its words, followed by a
@@ -4472,6 +4476,247 @@ printed in the clear. The pin and the specification are unchanged; no migration,
   finishing at once (0.00 s in `red3-units`). The focused case gains one promotion, one establishment
   and one recovery pass, 3.9 s in `f3` (3.7 to 4.1 s across `f1` to `f3`). The per-iteration check
   stays under its 20-minute limit.
+
+### D-91. An admission token is accepted only in the spelling it was issued in
+
+**Project decision 2026-12-06 (pvr-s51b).** "Run pvr-s51b (accept lower-case signatures only) as the
+packet right after pvr-864l, ahead of pvr-q3xj." The defect, at the base `b4e883b`: an admission token
+is `pvd_a_{time}.{nonce}.{signature}`, and `Admission::issue` writes the signature as 64 lower-case hex
+characters, but `Admission::consume` decoded it two characters at a time with
+`u8::from_str_radix(.., 16)`, which also reads upper-case hex and a leading plus sign (`+f` as `0f`).
+A signup whose body wrote an issued token's signature in upper case, one letter of it in upper case, or
+a `+` for the leading zero of a two-character group was accepted and spent the token. The
+correlation-id scan (`api::correlation::carries`) compares bytes exactly, so an id equal to a
+lower-case 16-byte piece of such a signature was adopted, echoed and printed on a request that carried
+a token the server accepted. The pin and the specification are unchanged; no migration, no new
+dependency.
+
+- **The clauses.**
+  [API-32](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L365):
+  the signup "carries an admission token (`API-33`, `WIR-49`)".
+  [API-33](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L384):
+  "`POST /v1/enrol` without a valid, unexpired, unused token is refused. The token MUST be a keyed
+  authenticator over its issue instant and a server-chosen nonce" (lines 409 to 411 at the pin).
+  [WIR-49](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L418)
+  says the same of the token it issues.
+  [WIR-12](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L450):
+  "absent, expired, unknown or already spent is `invalid_request`, and the message MUST NOT say which".
+  [API-7](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L839),
+  its enrolment bullet: "The admission token MUST be checked before any other validation of the body".
+  [API-36](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L534):
+  the nonce set is held in memory only, unchanged here.
+  [SEC-3](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L34):
+  "No credential … may appear in a log line". No pinned clause prescribes the signature's letter case
+  or requires a respelled token to be accepted; the token is the authenticator the server wrote. The
+  readings the pinned text leaves open are in the packet's findings file, kept outside the
+  repository, and under **Limits** below.
+- **The rule.** `Admission::consume` accepts a token only when its signature is exactly what `issue`
+  writes for the same data: 64 bytes, each `0` to `9` or `a` to `f`. Any other signature (upper-case
+  hex, a `+` or a `-`, a space, a non-ASCII character of the same byte length, anything else
+  `from_str_radix` tolerated or not) is refused with the same `invalid_request` error, "invalid
+  admission token", that an unknown, expired or spent token gets (WIR-12: the message does not say
+  which). The check runs before the MAC is checked and before the spent-nonce set is touched, so the
+  refusal consumes nothing: the token as issued stays valid and is accepted afterwards, once. One
+  spelling per credential: the other credentials compare the exact bytes they are given, with one
+  older exception in how a header value is trimmed (below).
+- **Every part of the token, after this change.** The token is read in `consume` (`src/auth.rs`):
+
+  | Part | How it is read | Second spelling accepted | Unit test case |
+  |---|---|---|---|
+  | Stem `pvd_a_` | `strip_prefix`, exact bytes | none | the stem in upper case, one letter of it in upper case, a space before it |
+  | Time | the text before the first `.`, read by `parse::<i64>`, which reads `+t` and `0t` as `t` | none: the MAC is over the data (`{time}.{nonce}`) as written, so a `+`, a leading zero or a space fails it | a `+` before the time, a leading zero, a space before it |
+  | Nonce | the text between the first and the last `.`, 64 bytes, under the MAC as written | none | the nonce in upper case, a space after it |
+  | Signature | the text after the last `.`: 64 bytes of `0`-`9` and `a`-`f` (new), then decoded and verified | none (before this change: upper-case hex and a leading `+`) | wholly in upper case, one letter in upper case, a `+` or a `-` for the leading zero of a group, a space, a leading space, a non-ASCII character of the same byte length |
+  | Separators | `rsplit_once('.')` for the signature, `split_once('.')` for the time | none: a second dot, a comma for a dot, or anything after the signature becomes part of the nonce or the signature and fails its length, its alphabet or the MAC; nothing is ignored | a second dot before the nonce, a comma for the first dot, a space, a line break or one more hex digit after the signature, a tail after another dot, the token twice |
+
+  The signup body is a JSON text, and the handler gives `consume` the decoded value of its
+  `admission_token` string; a `\u` escape is JSON's way of writing the same value, not a spelling the
+  token accepts, and the value must still be the issued bytes.
+- **The other credentials.** Each is compared by a digest of the exact bytes of the header value it
+  is read from, and none is changed here:
+  - spending token: `State::authenticate` (`src/api/mod.rs:232`) takes the `Authorization` value after
+    the exact prefix `Bearer `, and looks up and compares in constant time the SHA-256 digest of those
+    bytes against the tenant's stored digest;
+  - recovery credential: `State::revoke` (`src/api/mod.rs:259`), the same, against the stored
+    recovery digest;
+  - operator token: `Authority::authenticate` (`src/api/operator.rs:40`), the same, against the
+    digest of each configured token.
+
+  `http::read` (`src/http.rs:44-50`) folds header names, refuses a duplicated header and trims white
+  space around a header value (D-79 already refuses an operator token that ends with white space).
+  Space and horizontal tab there are HTTP's framing of the value. But the header block is decoded as
+  UTF-8 (`src/http.rs:31`) and trimmed with `str::trim`, which removes every character with the
+  Unicode `White_Space` property. That includes U+00A0, U+3000, vertical tab, form feed, and a bare
+  carriage return or line feed inside the header line. So each of the three credentials has a second
+  accepted spelling: the credential followed, or the whole value preceded, by such a character.
+  `Authorization: Bearer <token>` followed by U+00A0 authenticates as the token. This is older code,
+  and the task leaves it unrepaired. It is recorded as a follow-up of the packet, with its smallest fix
+  (trim space and horizontal tab only). The correlation-id decision compares ids against the same
+  trimmed value, so it prints nothing new. The admission token is not affected: it is read from the
+  JSON body, which is not trimmed. The scheme is matched exactly (`Bearer `), so `bearer `
+  authenticates nothing; that is one spelling fewer, not one more, and is not changed here.
+- **Unchanged.** `issue`, the token's form and its length (146 bytes); a token as issued is accepted
+  exactly as before, with the same statuses, one consumption, the same expiry and capacity rules and
+  API-33's order (expiry judged after waiting for the spent lock); the refusal's error; the order of
+  checks in the signup handler (the allowance, the strict parse, then `consume` before any other
+  validation of the body). The correlation-id scan (`src/api/correlation.rs`) is not changed, nor any
+  other rule of D-87, D-88 or D-89.
+- **What remains, and why it is D-87's limit.** A signup whose token's signature is written in upper
+  case is now refused and the token stays valid. An id equal to a lower-case 16-byte piece of that
+  signature is still not found by the scan, which compares bytes exactly, and is still adopted, echoed
+  and printed, now on a refused signup. Example (focused case, run `f1`): a body
+  `{"admission_token":"pvd_a_<time>.<nonce>.<SIGNATURE IN UPPER CASE>"}` with the first lower-case
+  16 bytes of the signature that hold a letter as its `X-Correlation-Id` is refused 400 with the
+  invalid-token error and no audit record; the reply's `X-Correlation-Id` and error body carry the id
+  sent, the API's access line prints it, and no row stores it; the token as issued is then accepted.
+  This is an instance of D-87's stated limit, a secret with no recognisable form that the request does
+  not itself carry: the refused body carries nothing the server accepts as a token. The same holder can
+  send the same piece as the id of a request with an empty body and have it adopted and printed, today
+  and before this change. The repair's shape was settled by the project's standing procedure for such
+  questions before the change was written, choosing among `consume` alone (this record), `consume` and
+  a scan that folds hex letter case, and the scan alone. The reasons recorded for this shape:
+  - It removes the cause. With one spelling per credential, as the spending and recovery tokens
+    already have in the bytes they are compared on (the header trimming above aside, which the scan
+    shares), every exact-byte comparison the scan makes is right by construction, and the reason
+    D-89 gave for this gap ("that request does carry the token") no longer holds.
+  - Folding letter case in the scan would not close the gap: the token's holder can already have a
+    lower-case piece printed through any request with an empty body, which no fold stops; a fold
+    would still miss the `+` spelling; it would also decline ordinary ids that match unrelated body
+    text only after folding; and it would make the signup scan differ from the exact comparison of
+    spending and recovery tokens (`shares`), break the unit test that compares `carries` with that
+    comparison, and require D-89's property and cost figures to be measured again.
+  - Against it: the piece printed now belongs to a token that is still valid. Only the token's holder
+    can cause that, and the holder can already do it through any request. A client that by mistake
+    writes its signature in upper case while sending a lower-case piece of it as its id still gets the
+    piece echoed and printed, which a fold would have blocked.
+- **Limits** (the packet's findings file, kept outside the repository, gives the readings).
+  - What D-87, D-88 and D-89 state as their limits still holds, and the case above is one of D-87's.
+  - API-33 does not define "valid" beyond the authenticator. This record reads a valid token as the
+    string the server issued, not any text some decoder turns into a correct authenticator, a reading
+    without a limit. The pinned text does not settle it either way.
+  - WIR-49's and WIR-12's fixture token (`pvd_a_` and 40 characters in both letter cases, no dots)
+    differs from the form this repository issues; that form is older than this record and unchanged.
+    If the fixture fixes an alphabet with both cases, letter case is significant in the token, which
+    is what an exact comparison does.
+  - The one case-insensitive hex comparison in the pinned text, DOM-14's image digest, is not about a
+    credential and does not apply.
+- **Tests.**
+  - `src/auth.rs`, two unit tests beside the five of API-33 (kept and passing):
+    `s51b_signature_accepted_only_as_issued` (sixteen issued tokens accepted, each signature 64
+    lower-case hex characters; then each of the signature cases in the table, each on a fresh issued
+    token, refused with exactly the error `pvd_a_1.2.3` gets, after which the token as issued is
+    accepted once and then refused as used; for the upper-case, one-letter and `+` cases the test first
+    shows that the code before this change read the spelling as the issued signature) and
+    `s51b_every_part_of_the_token_has_one_spelling` (the stem, time, nonce and separator cases in the
+    table, the same way; the two time cases are first shown to be read by `parse::<i64>` as the issued
+    number). Every case is tried before the assertion, which names each case that failed.
+  - `tests/postgres/w7.py`, case `w7_credentials`, step `correlation_secrets`, every case it had kept,
+    and added: a signup whose token's signature is written in upper case with an ordinary id (400, the
+    id echoed in the header, the error body and one access line, the same reply as the same body with
+    no id, no audit record), then the same token as issued with an ordinary id (200, one audit record);
+    and the same respelling of another token with an id equal to a lower-case 16-byte piece of its
+    signature (400 with the error a made-up token gets, no audit record), then that token as issued
+    (200, one audit record). What the reply, the lines and the rows show for that id is recorded in the
+    event `w7_correlation_respelled_observed` and required of nothing. The new assertion, on the
+    refusals and on the tokens staying valid, runs before the step's assertion on ordinary ids.
+- **Runs, 2026-12-06,** on base `b4e883b` plus this change before commit (the tested files are those
+  of this change). The tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1, cargo
+  1.97.0 and a systemd 262 user manager. Every command ran in its own capped user unit; every cargo
+  command used a cargo home of the packet's own, offline, whose crate registry links the user's
+  existing one, as in D-87; nothing was fetched.
+  - `nix develop --command cargo test --locked --lib auth:: -- --nocapture` exited 0 (seven tests;
+    `u2-auth`, 17.6 s with its build); `u1-auth` exited 0 on the first copy of the two new tests, which
+    stopped at the first case that failed and were rewritten to try every case.
+  - `nix develop --command bash tools/check.sh` exited 0 in 46.1 s (`c1-check`, 64 library tests);
+    the same command on the base exited 0 in 50.2 s (`c0-base-check`, 62 library tests).
+    `python3 -m py_compile tests/postgres/w7.py` exited 0.
+  - The packet's pin and conformance check, a script kept outside the repository, run as
+    `python3 -I <pincheck> <specification clone> <candidate checkout> <base commit> <base checkout>`,
+    exited 0 (`p6-pincheck`, on this record as it stands; `p2-pincheck` to `p5-pincheck` exited 0 on
+    earlier copies). Beside D-89's checks of the lock, the pin constants, every pinned
+    citation and the public text, it checks that this record cites API-32, API-33, API-36, WIR-12,
+    WIR-49 and SEC-3 at the pin, that D-89 keeps every line it had and points here, that D-87, D-88
+    and D-90 are unchanged, that `src/api/correlation.rs`, `src/api/mod.rs`, `src/api/operator.rs`,
+    `src/api/audit.rs`, `src/wire.rs` and `src/http.rs` are unchanged, and that `Admission::issue` is.
+    `p1-pincheck` exited 1 on an earlier copy of D-89's note, which had changed the line before it,
+    and on D-88's pattern `wire::` in `src/api/correlation.rs`, which the base already matches with
+    D-90's import of a constant; the pattern is narrowed to `wire::parse`.
+  - The focused case, `python3 tests/postgres/harness.py --phase w7 --case w7_credentials --seed
+    20261205` in a capped user unit with port base 25500 and its harness root on the plain disk,
+    exited 0 in 97.0 s on this change (`f1`, host load 19).
+  - Red runs, in a clone of the base with only the test changes applied (the focused case, and the
+    unit-test module after the base's code): the unit tests exited 101 with one of seven failing at its
+    own assertion (`red-unit2`: `s51b_signature_accepted_only_as_issued`, naming exactly the
+    upper-case, one-letter and `+` cases as accepted and spending the token; the other cases and the
+    test of the other parts passed there, as they should); `red-unit1`, with the first copy of the
+    tests, failed at the first of those cases. The focused case exited 1 in 88.7 s at the new
+    assertion (`red1`): the respelled signups answered 200 and both tokens as issued then 400.
+  - The live driver makes the caller's journey over HTTP against the checkout's own harness, with a
+    signup allowance of 200 writes per source per 10 minutes, and reads the lines the API process it
+    started printed. Each signup is sent with its `X-Correlation-Id` and once more with none (where the
+    request spends or respells a token, the same request with a second token of its own): a token as
+    issued with a fresh UUID; a token as issued whose id is a 16-byte piece of its signature; a made-up
+    token, for the invalid-token error; a signature wholly in upper case; the same with a lower-case
+    16-byte piece of it as the id; one letter in upper case; a `+` for the leading zero of a group
+    (tokens are asked for until one has such a group, at most 40); and after each of those four, the
+    same token as issued. In failing mode it requires the four respellings accepted (200, a tenant, one
+    audit record), the upper-case piece echoed and printed, and each token as issued then refused. In
+    passing mode it requires the four respellings refused with 400 and the very error the made-up token
+    gets, with no audit record; each token as issued then accepted with its audit record; the first id
+    echoed and the piece of a token as issued replaced by a generated id that is in no reply and no
+    line; none of the run's secrets in anything the API printed; and no 16-byte piece of any token it
+    sent, in either letter case, in any reply or line, but that case's own id in its own reply and as
+    the correlation id of its own access line, both only when its reply's `X-Correlation-Id` is that
+    id, read after the last request and again after the API stopped. It records what that id got and requires nothing of
+    it. In both modes it requires each status equal to the expected one and to the same request's with
+    no id, a refusal's whole body the same apart from its correlation id, which every refusal must carry
+    equal to its reply's `X-Correlation-Id`, and holding only WIR-9's error object, a successful
+    signup's body with the same members and, in both replies, a spending token and a recovery
+    credential whose digests are the ones the reply's tenant row stores (read only) and which
+    authenticate through their own HTTP paths with nothing changed (a balance read with the spending
+    token refused `not_activated`, as for any pending tenant; a revocation with the recovery
+    credential and a body the handler refuses, refused `invalid_request`), each request's own access
+    line, one audit record for a
+    successful signup and none for a refused one, and every ordinary id echoed in the header, the error
+    body and the access line. Its record replaces every secret and every 16-byte piece of every token it
+    sent, in either letter case, before it is written. The driver is not a file of this repository.
+    Each run is its own capped user unit, whose command is `python3 -I <driver> <base checkout> <out>
+    --expect failing` in failing mode and `python3 -I <driver> <candidate checkout> <out>` in passing
+    mode, where `<driver>` is the packet's driver and `<out>` a new run folder that receives
+    `summary.json`; one deadline of 1200 s bounds the run, and its cleanup runs also on a timeout or a
+    stop. Development runs on this change before commit, with the current driver:
+    - failing mode on the base: verdict pass, 58 checks, 65.6 s (`d11`);
+    - passing mode on this change: verdict pass, 64 checks, 58.3 s (`d10`; each of the twelve
+      credential probes refused `not_activated` and `invalid_request`);
+    - passing mode on the base: verdict fail, 41 of 64 checks failed (each respelling accepted with
+      its audit record, each token as issued then refused, and the upper-case case's id printed on an
+      accepted request), 90.4 s (`d12`), which shows the checks can fail.
+
+    Earlier copies of the driver gave the same three verdicts.
+    - The first (`d1` to `d3`) did not yet require the two secrets in a successful signup's replies,
+      and allowed that case's own id in every reply and line.
+    - The second (`d4` to `d6`) required the secrets by their form only, and allowed the id in every
+      line under it.
+    - The third (`d7` to `d9`) did not yet send the secrets to their own paths, and allowed the id in
+      its access line whether or not the reply had adopted it.
+
+    No run made the probes meet a credential that fails; that they can fail rests on the two
+    handlers' code cited above.
+  - The recorded runs are `b1` (failing mode on a clean checkout of the base) and `a1` (passing mode
+    on a clean checkout of the commit that holds this change). They are made after this record was
+    written and were not run when it was written.
+  - Raw records, the driver's summaries included, are kept outside the repository, in the packet's
+    run folders `u1-auth` and `u2-auth`, `c0-base-check` and `c1-check`, `p1-pincheck` to
+    `p6-pincheck`, `f1`,
+    `red-unit1`, `red-unit2`, `red1`, the driver folders `d1` to `d12`, and `b1` and `a1`.
+- **Added iteration time.** The per-iteration check runs the repository's check and the W7 phase,
+  `w7_credentials` included. The check gains the two unit tests; its library tests took 13.02 s in
+  `c1-check` against 11.73 s for the base's in `c0-base-check`, a difference within what host load moves
+  (the five API-33 tests' waits dominate both). The focused case gains five signups, one signup with a
+  made-up token and two token requests (one more, at most twenty more, for each issued token whose
+  signature's first 16 bytes hold no letter, about one run in two thousand), each held 50 ms by the
+  test parameters' admission delay. It was not timed on its own; by that bound it adds a fraction of a
+  second, and at most about 1.1 s of admission delay. The per-iteration check stays under its 20-minute limit.
 
 ### D-6 provisional W2 parameters — measured local prototype
 

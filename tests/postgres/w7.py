@@ -987,8 +987,9 @@ def correlation_secrets(w):
     its lines and its rows carry. An ordinary id is still adopted and echoed, also on a signup the
     handler refuses or its allowance refuses (pvr-jlid, D-88), and a signup past its allowance is
     refused without a strict parse of its body (pvr-hf92, D-88). A piece of a token behind a stray
-    `\\u` is not adopted either (pvr-93xq, D-89). Values are reported by case name only, never by
-    value."""
+    `\\u` is not adopted either (pvr-93xq, D-89). A signup whose token's signature is written in
+    upper case is refused like any invalid token and leaves the token valid as issued (pvr-s51b,
+    D-91). Values are reported by case name only, never by value."""
     import secrets as random
     from workflow import audited, unaudited
     h=w.h;tenant=w.enrol();w.fund(tenant,'correlation-secrets')
@@ -1053,6 +1054,33 @@ def correlation_secrets(w):
     spelled=admission[:at]+'\\u'+piece[:4]+'\\u%04x'%ord(piece[4])+admission[at+5:]
     send('admission_token_stray_escape','POST','/v1/enrol',None,piece,raw=('{"admission_token":"%s"}'%spelled).encode())
     send('admission_token_stray_escape_unquoted','POST','/v1/enrol',None,piece,raw=('{"admission_token":%s}'%spelled).encode())
+    # pvr-s51b (D-91): an admission token is accepted only in the spelling it was issued in. A
+    # signup whose token's signature is written in upper case is refused like any invalid token,
+    # with an ordinary id echoed as on any refused body, and consumes nothing: the token as issued
+    # is then accepted. The same respelling with an id equal to a lower-case 16-byte piece of the
+    # signature is refused and unaudited, and its token as issued is then accepted too; whether that
+    # id is adopted and printed is recorded, not required (D-87's limit: the refused body carries
+    # nothing the server accepts as a token, and the scan is unchanged).
+    def respelled(token):
+        at=token.rindex('.')+1
+        return token[:at]+token[at:].upper()
+    admission=w.request('POST','/v1/enrol/token',{})['admission_token'];w.private.append(admission)
+    upper=respelled(admission);w.private.append(upper)
+    assert upper!=admission
+    raw=('{"admission_token":"%s"}'%upper).encode()
+    send('ordinary_respelled_signature','POST','/v1/enrol',None,f'trace-respelled-{random.token_hex(4)}',raw=raw)
+    bare['ordinary_respelled_signature']=http(h.ports[4],'POST','/v1/enrol',raw=raw)
+    send('ordinary_respelled_then_issued','POST','/v1/enrol',{'admission_token':admission},str(uuid.uuid4()))
+    admission=next(t for t in (w.request('POST','/v1/enrol/token',{})['admission_token'] for _ in range(20))
+        if any(c in 'abcdef' for c in t[t.rindex('.')+1:][:16]))
+    w.private.append(admission);upper=respelled(admission);w.private.append(upper)
+    at=admission.rindex('.')+1;lower_piece=admission[at:at+16]
+    # The piece is not a value the run keeps private: the server may adopt and print it here.
+    code,reply,headers=http(h.ports[4],'POST','/v1/enrol',raw=('{"admission_token":"%s"}'%upper).encode(),headers={'X-Correlation-Id':lower_piece})
+    for field in ('admission_token','spending_token','recovery_credential'):
+        if isinstance(reply.get(field),str):w.private.append(reply[field])
+    piece_reply=dict(code=code,reply=reply,headers=headers)
+    send('ordinary_respelled_piece_then_issued','POST','/v1/enrol',{'admission_token':admission},str(uuid.uuid4()))
     send('recovery_credential','POST','/v1/recovery/revoke',{},recovery,recovery,made('revoke'))
     # The operator listener shares the decision; an operator token has no prefix of its own.
     resolve=f"/v1/operations/{first['id']}/actions/resolve",{'resolution':'applied','operator_ref':'correlation-check'}
@@ -1114,7 +1142,9 @@ def correlation_secrets(w):
     parses={'ordinary_within_allowance':1,'ordinary_past_allowance':0,'ordinary_past_allowance_at_the_limit':0,
         'admission_token_past_allowance':0,'admission_token_duplicated_past_allowance':0}
     statuses={'ordinary_within_allowance':200,'ordinary_past_allowance':429,'ordinary_past_allowance_at_the_limit':429,
-        **{'ordinary_refused_'+kind:400 for kind in refused}}
+        **{'ordinary_refused_'+kind:400 for kind in refused},
+        # pvr-s51b (D-91): the respelled token refused, then the same token as issued accepted.
+        'ordinary_respelled_signature':400,'ordinary_respelled_then_issued':200,'ordinary_respelled_piece_then_issued':200}
     error=lambda code,reply:{k:v for k,v in reply.get('error',{}).items() if code!=429 or k!='details'}
     problems=[]
     for name,status in statuses.items():
@@ -1129,6 +1159,27 @@ def correlation_secrets(w):
         if counts.get(sent[name]['generated'])!=count:problems.append(('strict parses',name,counts.get(sent[name]['generated'])))
     h.event('w7_correlation_ordinary_observed',problems=problems,statuses={n:sent[n]['code'] for n in statuses},
         parses={n:counts.get(sent[n]['generated']) for n in parses})
+    # pvr-s51b (D-91): the respelled signature is refused with the error a made-up token gets, and
+    # the respelling with the lower-case piece as its id is refused the same way, unaudited; each
+    # token as issued is then accepted. What the piece's reply and the lines show is recorded as
+    # observed and required of nothing (D-87's limit). Checked before the ordinary ids' assertion,
+    # so that a token accepted in a second spelling fails here, at its own assertion.
+    unknown=http(h.ports[4],'POST','/v1/enrol',{'admission_token':'pvd_a_0.unknown.invalid'})
+    invalid=lambda reply:{k:v for k,v in reply.get('error',{}).items()}
+    piece_id=piece_reply['headers'].get('X-Correlation-Id')
+    respelling={'status':piece_reply['code'],'error_as_made_up_token':invalid(piece_reply['reply'])==invalid(unknown[1]),
+        'respelled_error_as_made_up_token':invalid(sent['ordinary_respelled_signature']['reply'])==invalid(unknown[1]),
+        'adopted':piece_id==lower_piece,'in_reply':lower_piece in json.dumps(piece_reply['headers'])+json.dumps(piece_reply['reply']),
+        'printed':any(lower_piece.encode() in text for text in printed),'stored':lower_piece in rows,
+        'body_id_matches':piece_reply['reply'].get('correlation_id')==piece_id}
+    respelled_statuses={n:sent[n]['code'] for n in ('ordinary_respelled_signature','ordinary_respelled_then_issued',
+        'ordinary_respelled_piece_then_issued')}
+    h.event('w7_correlation_respelled_observed',case='respelled_signature_lower_case_piece',observed=respelling,statuses=respelled_statuses)
+    assert unknown[0]==400 and respelling['status']==400 and respelling['error_as_made_up_token'] \
+        and respelling['respelled_error_as_made_up_token'] and respelled_statuses=={'ordinary_respelled_signature':400,
+        'ordinary_respelled_then_issued':200,'ordinary_respelled_piece_then_issued':200},\
+        ('a respelled admission token was not refused like an invalid one, or its token as issued was then refused',respelling,respelled_statuses)
+    unaudited(w,piece_id)
     assert not problems,('an ordinary id was replaced, or a signup was strictly parsed before its allowance',problems)
     # An ordinary id is adopted and echoed as sent: header, body, lines and the operation's row.
     r=sent['ordinary']
@@ -1152,9 +1203,10 @@ def correlation_secrets(w):
         audited(w,sent[name]['generated'],tenant=tid,verb='deposit',outcome='succeeded')
     for name in ('prefix_recovery','prefix_admission','admission_token_duplicated','admission_token_past_allowance',
             'admission_token_duplicated_past_allowance','admission_token_stray_escape','admission_token_stray_escape_unquoted',
-            *(n for n in statuses if n!='ordinary_within_allowance')):
+            *(n for n in statuses if statuses[n]!=200)):
         unaudited(w,sent[name]['generated'])
-    for name in ('admission_token','admission_token_first_128','admission_token_last_128','admission_token_padded','ordinary_within_allowance'):
+    for name in ('admission_token','admission_token_first_128','admission_token_last_128','admission_token_padded','ordinary_within_allowance',
+            'ordinary_respelled_then_issued','ordinary_respelled_piece_then_issued'):
         audited(w,sent[name]['generated'],tenant=sent[name]['reply']['tenant_id'],verb='signup',outcome='succeeded')
     audited(w,sent['recovery_credential']['generated'],tenant=tid,credential='recovery',verb='revoke',outcome='succeeded')
     assert sent['recovery_credential']['reply']['credential_generation']==1

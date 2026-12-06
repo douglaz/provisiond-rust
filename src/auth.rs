@@ -88,7 +88,17 @@ impl Admission {
         let (data, signature) = token.rsplit_once('.').ok_or_else(invalid)?;
         let (t, nonce) = data.split_once('.').ok_or_else(invalid)?;
         let t = t.parse::<i64>().map_err(|_| invalid())?;
-        if nonce.len() != 64 || signature.len() != 64 || !signature.is_ascii() {
+        // pvr-s51b (D-91): the signature is accepted only as `issue` writes it, 64 lower-case hex
+        // characters. `from_str_radix` below also reads upper-case hex and a leading `+` (`+f` as
+        // `0f`), which would give an issued token a second spelling; the time and the nonce are under
+        // the MAC as written, so the signature is the only part that could be respelled. Refused
+        // before the MAC is checked and before `spent` is touched, so the token as issued stays valid.
+        if nonce.len() != 64
+            || signature.len() != 64
+            || !signature
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return Err(invalid());
         }
         let bytes = (0..32)
@@ -304,6 +314,244 @@ mod tests {
             accepted_again, 0,
             "a code used once must stay refused during cleanup"
         );
+    }
+
+    // pvr-s51b (D-91): where the signature starts, and `token` with `range` replaced by `text`.
+    fn signature_at(token: &str) -> usize {
+        token.rfind('.').expect("signature") + 1
+    }
+    fn replaced(token: &str, range: std::ops::Range<usize>, text: &str) -> String {
+        format!("{}{text}{}", &token[..range.start], &token[range.end..])
+    }
+    // The signature as the code before D-91 read it (`from_str_radix` per two-character group).
+    fn old_reading(token: &str) -> Option<Vec<u8>> {
+        let signature = &token[signature_at(token)..];
+        (signature.len() == 64 && signature.is_ascii())
+            .then(|| {
+                (0..32)
+                    .map(|i| u8::from_str_radix(&signature[i * 2..i * 2 + 2], 16).ok())
+                    .collect()
+            })
+            .flatten()
+    }
+
+    type Spell = fn(&str) -> Option<String>;
+
+    // pvr-s51b (D-91): for each case, a fresh issued token is respelled (`None`: this token has no
+    // such spelling, so another is issued, at most 200); the respelling must be refused with the
+    // error any invalid token gets, and must consume nothing: the token as issued is accepted
+    // afterwards, once. Every case is tried before the assertion, which names each that failed.
+    // `old` marks the respellings the code before D-91 read as the issued signature.
+    fn one_spelling(admission: &Admission, cases: &[(&str, Spell, bool)]) {
+        let unknown = refusal(admission, "pvd_a_1.2.3");
+        assert!(unknown.is_some());
+        let mut failed = Vec::new();
+        for (case, spell, old) in cases {
+            let (token, spelling) = (0..200)
+                .find_map(|_| {
+                    let (token, _) = admission.issue().unwrap();
+                    spell(&token).map(|spelling| (token, spelling))
+                })
+                .unwrap_or_else(|| panic!("{case}: no issued token had this spelling"));
+            assert_ne!(spelling, token, "{case}: the spelling must differ");
+            if *old {
+                assert!(
+                    old_reading(&spelling).is_some()
+                        && old_reading(&spelling) == old_reading(&token),
+                    "{case}: the code before D-91 read this spelling as the issued signature"
+                );
+            }
+            let refused = refusal(admission, &spelling) == unknown;
+            let then_accepted = admission.consume(&token).is_ok();
+            let then_used = refusal(admission, &token) == unknown;
+            if !(refused && then_accepted && then_used) {
+                failed.push(format!(
+                    "{case}: refused like an invalid token: {refused}; \
+                     the issued spelling then accepted: {then_accepted}, and then used: {then_used}"
+                ));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "a second spelling of an issued token was accepted, or spent the token: {failed:#?}"
+        );
+    }
+
+    // pvr-s51b (D-91), API-33, WIR-49: `issue` writes the signature as 64 lower-case hex characters,
+    // and `consume` accepts that spelling only. Every respelling `from_str_radix` tolerated is refused
+    // before the MAC check, with the invalid-token error, and leaves the token valid.
+    #[test]
+    fn s51b_signature_accepted_only_as_issued() {
+        let admission = Admission::new(1, 60, 64).unwrap();
+        // The issued spelling: every signature character is `0`-`9` or `a`-`f`, and it is accepted.
+        for _ in 0..16 {
+            let (token, _) = admission.issue().unwrap();
+            let signature = &token[signature_at(&token)..];
+            assert!(
+                signature.len() == 64
+                    && signature
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            );
+            assert!(
+                admission.consume(&token).is_ok(),
+                "an issued token is accepted"
+            );
+        }
+        let cases: [(&str, Spell, bool); 7] = [
+            (
+                "the signature wholly in upper case",
+                |t| {
+                    let at = signature_at(t);
+                    let spelling = format!("{}{}", &t[..at], t[at..].to_ascii_uppercase());
+                    (spelling != t).then_some(spelling)
+                },
+                true,
+            ),
+            (
+                "one letter of the signature in upper case",
+                |t| {
+                    let at = signature_at(t);
+                    let i = at + t[at..].find(|c: char| c.is_ascii_lowercase())?;
+                    Some(replaced(t, i..i + 1, &t[i..=i].to_ascii_uppercase()))
+                },
+                true,
+            ),
+            (
+                "a plus sign for the leading zero of a group",
+                |t| {
+                    let at = signature_at(t);
+                    let group = (0..32).find(|g| t.as_bytes()[at + g * 2] == b'0')?;
+                    Some(replaced(t, at + group * 2..at + group * 2 + 1, "+"))
+                },
+                true,
+            ),
+            (
+                "a space in the signature",
+                |t| Some(replaced(t, signature_at(t) + 10..signature_at(t) + 11, " ")),
+                false,
+            ),
+            (
+                "a leading space in the signature",
+                |t| Some(replaced(t, signature_at(t)..signature_at(t) + 1, " ")),
+                false,
+            ),
+            (
+                "a non-ASCII character of the same byte length",
+                |t| Some(replaced(t, signature_at(t) + 20..signature_at(t) + 22, "é")),
+                false,
+            ),
+            (
+                "a minus sign for the leading zero of a group",
+                |t| {
+                    let at = signature_at(t);
+                    let group = (0..32).find(|g| t.as_bytes()[at + g * 2] == b'0')?;
+                    Some(replaced(t, at + group * 2..at + group * 2 + 1, "-"))
+                },
+                false,
+            ),
+        ];
+        one_spelling(&admission, &cases);
+    }
+
+    // pvr-s51b (D-91): no other part of the token has a second accepted spelling. The stem is
+    // compared exactly; the time and the nonce are under the MAC as written, so any respelling of
+    // them, even one `parse::<i64>` reads as the same number, fails the MAC; the signature is the
+    // whole tail after the last `.`, so nothing after it is ignored.
+    #[test]
+    fn s51b_every_part_of_the_token_has_one_spelling() {
+        let admission = Admission::new(1, 60, 64).unwrap();
+        // The time as written, after the stem, and the nonce.
+        fn time(t: &str) -> &str {
+            &t[6..t.find('.').unwrap()]
+        }
+        fn nonce_at(t: &str) -> std::ops::Range<usize> {
+            t.find('.').unwrap() + 1..t.rfind('.').unwrap()
+        }
+        let cases: [(&str, Spell, bool); 15] = [
+            (
+                "the stem in upper case",
+                |t| Some(replaced(t, 0..6, "PVD_A_")),
+                false,
+            ),
+            (
+                "one letter of the stem in upper case",
+                |t| Some(replaced(t, 4..5, "A")),
+                false,
+            ),
+            ("a space before the stem", |t| Some(format!(" {t}")), false),
+            (
+                "a plus sign before the time",
+                |t| Some(replaced(t, 6..6, "+")),
+                false,
+            ),
+            (
+                "a leading zero in the time",
+                |t| Some(replaced(t, 6..6, "0")),
+                false,
+            ),
+            (
+                "a space before the time",
+                |t| Some(replaced(t, 6..6, " ")),
+                false,
+            ),
+            (
+                "the nonce in upper case",
+                |t| {
+                    let n = nonce_at(t);
+                    let spelling = replaced(t, n.clone(), &t[n].to_ascii_uppercase());
+                    (spelling != t).then_some(spelling)
+                },
+                false,
+            ),
+            (
+                "a space after the nonce",
+                |t| Some(replaced(t, nonce_at(t).end..nonce_at(t).end, " ")),
+                false,
+            ),
+            (
+                "a second dot between the time and the nonce",
+                |t| Some(replaced(t, nonce_at(t).start..nonce_at(t).start, ".")),
+                false,
+            ),
+            (
+                "a comma for the first dot",
+                |t| Some(replaced(t, nonce_at(t).start - 1..nonce_at(t).start, ",")),
+                false,
+            ),
+            (
+                "a space after the signature",
+                |t| Some(format!("{t} ")),
+                false,
+            ),
+            (
+                "a line break after the signature",
+                |t| Some(format!("{t}\n")),
+                false,
+            ),
+            (
+                "one more hex digit after the signature",
+                |t| Some(format!("{t}0")),
+                false,
+            ),
+            (
+                "a longer token with a tail after another dot",
+                |t| Some(format!("{t}.{}", &t[signature_at(t)..])),
+                false,
+            ),
+            ("the token twice", |t| Some(format!("{t}{t}")), false),
+        ];
+        // The time respellings are ones `parse::<i64>` reads as the issued number: only the MAC,
+        // over the data as written, tells them apart.
+        let (token, _) = admission.issue().unwrap();
+        for (_, spell, _) in &cases[3..5] {
+            let spelling = spell(&token).unwrap();
+            assert_eq!(
+                time(&spelling).parse::<i64>().unwrap(),
+                time(&token).parse::<i64>().unwrap()
+            );
+        }
+        one_spelling(&admission, &cases);
     }
 
     // STO-55/DOM-17 (D-71): only a pre-BEGIN checkout refusal releases a code for its resend.
