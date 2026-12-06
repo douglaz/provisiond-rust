@@ -1,8 +1,10 @@
 //! STO-54/56: operator incident entry, persisted progress and possible-loss reports.
 //! This actor never takes the engine startup lock or advances its generation.
 use crate::store::{CommitOutcome, Store, Transaction};
+use crate::wire;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 pub(crate) const INCIDENT_LOCK: i64 = 0x5052_4f56_5245_434f;
 
@@ -18,6 +20,14 @@ pub struct Establish {
 /// STO-54: unknown clock/prefix provenance is retained, never guessed from an LSN
 /// or event timestamp. This profile accepts no finite certificates yet: its local
 /// fixture has no independently certified source/event clock error bounds.
+///
+/// SEC-3/4, DOM-6 (D-90): this is the one place the report's evidence is built, and the
+/// operator's values it keeps are redacted here, before the incident row, the recovery
+/// tool's output, any trace or any error message can hold them: the two unknown-reason
+/// strings by `wire::redact_text`, the `reporting_input` JSON by `wire::redact_operator_input`,
+/// and a reference holding a credential form is not a safe reference. The other operator
+/// fields (`lower`, `upper`, `incident_id`) only decide `invalid_certificate_input` and are
+/// not kept.
 fn reporting_evidence(id: &str, evidence: &Value) -> Value {
     // Missing or invalid reporting inputs cannot add a recovery blockade. The
     // incident itself retains the unknown reasons under its own safe reference.
@@ -30,6 +40,7 @@ fn reporting_evidence(id: &str, evidence: &Value) -> Value {
                 && reference
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_/.:".contains(&b))
+                && matches!(wire::redact_text(reference), Cow::Borrowed(_))
         })
         .unwrap_or(&fallback);
     let lower = evidence["lower_unknown_reason"]
@@ -42,12 +53,12 @@ fn reporting_evidence(id: &str, evidence: &Value) -> Value {
         .unwrap_or("no certified event clock error and stopping/fencing certificate supplied");
     // STO-54: absent reporting input is an unknown, not an invalid certificate.
     let absent = evidence == &json!({"reporting_input":"absent"});
-    let mut report = json!({"incident_id":id,"reference":reference,"lower_unknown_reason":lower,
-        "upper_unknown_reason":upper,"finite_duration_established":false,
+    let mut report = json!({"incident_id":id,"reference":reference,"lower_unknown_reason":wire::redact_text(lower),
+        "upper_unknown_reason":wire::redact_text(upper),"finite_duration_established":false,
         "invalid_certificate_input":!absent && (!evidence["lower"].is_null() || !evidence["upper"].is_null() || evidence["incident_id"]!=id),
         "certificate_support":"not run: source/event clock and continuous-prefix certificates unavailable"});
     if let Some(input) = evidence.get("reporting_input") {
-        report["reporting_input"] = input.clone();
+        report["reporting_input"] = wire::redact_operator_input(input.clone());
     }
     report
 }
@@ -278,4 +289,166 @@ pub async fn parent(
         "parent decision unacknowledged"
     );
     Ok(())
+}
+
+/// SEC-3/4, DOM-6 (D-90): the evidence builder redacts what the operator supplies before
+/// anything keeps it. Every secret here is made up for the run (`auth::secret`).
+#[cfg(test)]
+mod tests {
+    use super::reporting_evidence;
+    use serde_json::{Value, json};
+
+    const ID: &str = "8d0f6c1e-2f0a-4c8e-9d61-3b7f2a5c9e10";
+    const MARK: &str = "[redacted]";
+
+    fn made_up(prefix: &str) -> String {
+        crate::auth::secret(prefix).expect("random bytes")
+    }
+
+    /// The evidence an operator's file gives, with the default reasons and reference.
+    fn build(extra: Value) -> Value {
+        let mut evidence = json!({"incident_id": ID, "reference": "local-history/x"});
+        for (key, value) in extra.as_object().expect("object") {
+            evidence[key] = value.clone();
+        }
+        reporting_evidence(ID, &evidence)
+    }
+
+    fn clear(report: &Value, secrets: &[&str]) {
+        let text = report.to_string();
+        for (position, secret) in secrets.iter().enumerate() {
+            assert!(
+                !text.contains(secret),
+                "secret {position} kept in the clear"
+            );
+        }
+    }
+
+    #[test]
+    fn a_credential_keyed_value_at_the_top_level_is_redacted() {
+        let (token, password) = (made_up("t-"), made_up("p-"));
+        let report = build(
+            json!({"reporting_input": {"token": token, "password": password, "tool": "pg_waldump"}}),
+        );
+        assert_eq!(
+            report["reporting_input"],
+            json!({"token": MARK, "password": MARK, "tool": "pg_waldump"})
+        );
+        clear(&report, &[&token, &password]);
+    }
+
+    #[test]
+    fn a_credential_keyed_value_nested_in_an_object_is_redacted() {
+        let (secret, key) = (made_up("s-"), made_up("k-"));
+        let report = build(
+            json!({"reporting_input": {"source": {"connection": {"db_password": secret, "user": "operator"},
+            "api_key": key, "host": "standby-2"}}}),
+        );
+        assert_eq!(
+            report["reporting_input"],
+            json!({"source": {"connection": {"db_password": MARK, "user": "operator"}, "api_key": MARK, "host": "standby-2"}})
+        );
+        clear(&report, &[&secret, &key]);
+    }
+
+    #[test]
+    fn a_credential_keyed_value_inside_an_array_is_redacted() {
+        let (credential, private_key) = (made_up("c-"), made_up("k-"));
+        let report = build(
+            json!({"reporting_input": {"observations": [{"lsn": "0/1234", "credential": credential},
+            [{"ssh_private_key": private_key}], "plain"]}}),
+        );
+        assert_eq!(
+            report["reporting_input"],
+            json!({"observations": [{"lsn": "0/1234", "credential": MARK}, [{"ssh_private_key": MARK}], "plain"]})
+        );
+        clear(&report, &[&credential, &private_key]);
+    }
+
+    #[test]
+    fn a_key_in_another_letter_case_is_redacted() {
+        let (bearer, secret, token) = (made_up("Bearer "), made_up("x-"), made_up("y-"));
+        let report = build(
+            json!({"reporting_input": {"Authorization": bearer, "Client_SECRET": secret, "TOKEN": token}}),
+        );
+        assert_eq!(
+            report["reporting_input"],
+            json!({"Authorization": MARK, "Client_SECRET": MARK, "TOKEN": MARK})
+        );
+        clear(&report, &[&bearer, &secret, &token]);
+    }
+
+    #[test]
+    fn a_credential_form_inside_a_string_value_is_redacted() {
+        let (recovery, spending) = (made_up("pvd_r_"), made_up("PVD_S_"));
+        let admission = format!("pvd_a_1764900000.{}.{}", made_up(""), made_up(""));
+        // A spending token cut short after 24 of its hex digits.
+        let cut = made_up("pvd_s_")[..30].to_owned();
+        let report = build(
+            json!({"reporting_input": {"note": format!("pasted {recovery} by mistake."),
+            "lines": [format!("bearer={spending};"), format!("({admission}).checkpoint"),
+                format!("{recovery}.checkpoint and {cut}_tail"), format!("{spending}failed")], "count": 3}}),
+        );
+        // Only the credential's own bytes are replaced: what follows it is kept, hex letters
+        // after a whole credential's 64 digits included.
+        assert_eq!(
+            report["reporting_input"],
+            json!({"note": "pasted [redacted] by mistake.", "lines": ["bearer=[redacted];", "([redacted]).checkpoint",
+                "[redacted].checkpoint and [redacted]_tail", "[redacted]failed"], "count": 3})
+        );
+        clear(&report, &[&recovery, &spending, &admission, &cut]);
+    }
+
+    #[test]
+    fn a_credential_form_inside_each_reason_string_is_redacted() {
+        let (lower_token, upper_token) = (made_up("pvd_s_"), made_up("pvd_s_"));
+        let report = build(
+            json!({"lower_unknown_reason": format!("no source clock bound; token {lower_token} was pasted"),
+            "upper_unknown_reason": format!("{upper_token}: no event clock bound")}),
+        );
+        assert_eq!(
+            report["lower_unknown_reason"],
+            "no source clock bound; token [redacted] was pasted"
+        );
+        assert_eq!(
+            report["upper_unknown_reason"],
+            "[redacted]: no event clock bound"
+        );
+        clear(&report, &[&lower_token, &upper_token]);
+    }
+
+    #[test]
+    fn a_key_holding_a_credential_form_is_redacted_without_losing_a_value() {
+        let (one, two) = (made_up("pvd_s_"), made_up("pvd_r_"));
+        let report =
+            build(json!({"reporting_input": {one.clone(): 1, two.clone(): 2, "[redacted]": 3}}));
+        // Renamed keys take their suffixes in the order of their original text (`pvd_r_` first).
+        assert_eq!(
+            report["reporting_input"],
+            json!({"[redacted]": 3, "[redacted] (2)": 2, "[redacted] (3)": 1})
+        );
+        clear(&report, &[&one, &two]);
+    }
+
+    #[test]
+    fn a_reference_holding_a_credential_form_is_not_kept() {
+        let token = made_up("pvd_s_");
+        let report = build(json!({"reference": format!("local-history/{token}")}));
+        assert_eq!(report["reference"], format!("unknown/{ID}"));
+        clear(&report, &[&token]);
+    }
+
+    #[test]
+    fn an_input_without_credentials_is_kept_byte_for_byte() {
+        // `pvd_` that starts no issued form is ordinary text, in a reason, a value, a key and the
+        // reference alike: an issued prefix followed by fewer than 16 hex digits included.
+        let input = json!({"incident_id": ID, "reference": "local-history/pvd_s_backup.wal:2026-12-06",
+            "lower_unknown_reason": "no certified source clock error; pvd_backups, pvd-backup, pvd.s_, pvd_s_ and PVD_A_x are no credentials",
+            "upper_unknown_reason": "restore from pvd_s_backup and pvd_r_eplica; pvd_a_2026 rollout",
+            "reporting_input": {"tool": "pg_waldump", "tokens_seen": 0, "owner": "ops", "nested": [{"lsn": "0/16B3748", "x": null},
+                true, 1.5, "Bearer-less text", "pvd_r_ prefix, pvd_a_.ff, pvd_a_1764900000.cafe"], "": "", "pvd_backups": "kept"}});
+        // What the code before D-90 built from this input: the operator's values verbatim.
+        let expected = r#"{"certificate_support":"not run: source/event clock and continuous-prefix certificates unavailable","finite_duration_established":false,"incident_id":"8d0f6c1e-2f0a-4c8e-9d61-3b7f2a5c9e10","invalid_certificate_input":false,"lower_unknown_reason":"no certified source clock error; pvd_backups, pvd-backup, pvd.s_, pvd_s_ and PVD_A_x are no credentials","reference":"local-history/pvd_s_backup.wal:2026-12-06","reporting_input":{"":"","nested":[{"lsn":"0/16B3748","x":null},true,1.5,"Bearer-less text","pvd_r_ prefix, pvd_a_.ff, pvd_a_1764900000.cafe"],"owner":"ops","pvd_backups":"kept","tokens_seen":0,"tool":"pg_waldump"},"upper_unknown_reason":"restore from pvd_s_backup and pvd_r_eplica; pvd_a_2026 rollout"}"#;
+        assert_eq!(reporting_evidence(ID, &input).to_string(), expected);
+    }
 }

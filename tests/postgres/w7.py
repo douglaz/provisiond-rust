@@ -809,6 +809,60 @@ def reporting(w):
         assert record(w)['history_evidence']['invalid_certificate_input'] is True
         continue_recovery(w);w.stop_engine()
         w.h.event('w7_causal_trace',scenario=w.case,incident=id,independent_invalid_endpoint=field,after=record(w),no_extra_reporting_hold=True)
+    reporting_redaction(w,id)
+
+def reporting_redaction(w,predecessor):
+    """pvr-864l, SEC-3/4, DOM-6 (D-90): the operator's report input is redacted on the write path.
+    One incident is established through the recovery tool with secrets made up for the run: under
+    credential keys of `reporting_input` (top level, nested in an object, inside an array, a key in
+    another letter case), a spending token in each unknown-reason string and a recovery credential
+    inside an ordinary string value. The recovery then runs on (prepare, engine, API). No secret may
+    appear in the incident rows, in anything the recovery tool printed, in any trace line or output
+    of a process of the run, or in the harness's own records; the marker stands where each was, and
+    the rest of the report is as supplied. Secrets are reported by position, never by value."""
+    import secrets as random
+    h=w.h
+    made=lambda prefix:prefix+random.token_hex(32)
+    keyed=[made('w7-token-'),made('w7-password-'),made('w7-listed-'),made('w7-bearer-')]
+    lower,upper,recovery=made('pvd_s_'),made('PVD_S_'),made('pvd_r_')
+    secrets=keyed+[lower,upper,recovery]
+    supplied=dict(lower_unknown_reason=f'no certified source clock error; pasted {lower} by mistake',
+        upper_unknown_reason=f'{upper}: no certified event clock error bound',
+        reporting_input={'token':keyed[0],'tool':'pg_waldump','source':{'db_password':keyed[1],'host':'standby-2'},
+            'observations':[{'lsn':'0/1234','credential':keyed[2]},'plain'],'Authorization':keyed[3],
+            'note':f'the operator pasted {recovery} here.'})
+    promote(w);bootstrap(w)
+    id,established=establish(w,predecessor=predecessor,evidence_input=supplied)
+    continue_recovery(w);w.stop_engine();w.stop_api()
+    # Every place the run keeps what it saw: the incident rows, and every file of the run's root
+    # (the recovery tool's output and error streams and its trace logs, each engine's and API's
+    # output, the database servers' logs, the harness's command log and events) but the
+    # operator's own input files.
+    sinks={'incident rows':h.sql("SELECT COALESCE(jsonb_agg(to_jsonb(r)),'[]'::jsonb)::text FROM provisiond.recovery_incidents r").encode()}
+    for path in sorted(h.root.iterdir()):
+        if path.is_file() and not path.name.startswith('history-'):
+            sinks[path.name]=path.read_bytes()
+    leaked={name:[i for i,s in enumerate(secrets) if s.encode() in text] for name,text in sinks.items()}
+    leaked={name:positions for name,positions in leaked.items() if positions}
+    evidence=record(w)['history_evidence']
+    printed=[line for line in established.stdout.splitlines() if line.strip()]
+    reports=[e for log in sorted(h.root.glob('recovery-*.jsonl')) for e in trace_events(log)
+        if e.get('event')=='recovery_loss_report' and (e.get('incident') or {}).get('id')==id]
+    h.event('w7_report_redaction_observed',secrets=len(secrets),sinks=len(sinks),leaked=leaked,
+        marker_printed='[redacted]' in established.stdout,loss_reports=len(reports))
+    assert not leaked,('SEC-3/DOM-6: a made-up secret of the report input kept in the clear',leaked)
+    expected=dict(incident_id=id,reference='local-history/'+id,finite_duration_established=False,invalid_certificate_input=False,
+        certificate_support='not run: source/event clock and continuous-prefix certificates unavailable',
+        lower_unknown_reason='no certified source clock error; pasted [redacted] by mistake',
+        upper_unknown_reason='[redacted]: no certified event clock error bound',
+        reporting_input={'token':'[redacted]','tool':'pg_waldump','source':{'db_password':'[redacted]','host':'standby-2'},
+            'observations':[{'lsn':'0/1234','credential':'[redacted]'},'plain'],'Authorization':'[redacted]',
+            'note':'the operator pasted [redacted] here.'})
+    assert evidence==expected,'SEC-3/DOM-6: the stored report must be the supplied one with the marker in place of each secret'
+    assert len(printed)==1 and json.loads(printed[0])['history_evidence']==expected,'STO-56: the tool prints the stored, redacted report'
+    assert reports and all(e['incident']['history_evidence']==expected for e in reports),'STO-54: the loss report trace carries the redacted report'
+    assert record(w)['lost_window_starts_at'] is None and record(w)['loss_end_at'] is None and record(w)['steps_completed']==3
+    h.event('w7_causal_trace',scenario=w.case,incident=id,report_input_redacted=True,secrets=len(secrets),sinks_scanned=sorted(sinks))
 
 def default_hooks(w):
     w.h.env['STORE_TEST_DEFECT']='w7_retry_reset'

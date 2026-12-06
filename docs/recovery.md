@@ -70,6 +70,11 @@ there is no asynchronous fallback, automatic promotion, connection authority or 
    `PROVISIOND_COMPONENTS_STOPPED=yes`, `PROVISIOND_RECOVERY_INTERVAL_SECONDS` and
    `PROVISIOND_RECOVERY_DERIVATION_GAP`. The fixtures use 3 seconds and 10000 respectively; these
    are not production values. `PROVISIOND_RECOVERY_EVIDENCE` may name a reporting JSON file.
+   What the incident keeps from it is redacted before it is stored or printed (D-90): its
+   `reporting_input` under DOM-6's key rule, and its reasons and every string of that input where
+   they hold a credential in an issued form (a `pvd_s_`, `pvd_r_` or `pvd_a_` token); a reference
+   holding one is replaced by the incident's own. A secret with no recognisable form is kept as
+   written; the file itself is never copied, so keep it where its own contents are safe.
    An unset variable or nonexistent file records absent input and reports
    `STO-54: no reporting input supplied; loss endpoints remain unknown` on stderr. Unreadable
    files or malformed JSON are recorded as malformed, with a plain notice naming the case on
