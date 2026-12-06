@@ -932,8 +932,9 @@ def correlation_secrets(w):
     process printed, or in a row the run wrote, and the request gets a generated id that its reply,
     its lines and its rows carry. An ordinary id is still adopted and echoed, also on a signup the
     handler refuses or its allowance refuses (pvr-jlid, D-88), and a signup past its allowance is
-    refused without a strict parse of its body (pvr-hf92, D-88). Values are reported by case name
-    only, never by value."""
+    refused without a strict parse of its body (pvr-hf92, D-88). A piece of a token behind a stray
+    `\\u` is not adopted either (pvr-93xq, D-89). Values are reported by case name only, never by
+    value."""
     import secrets as random
     from workflow import audited, unaudited
     h=w.h;tenant=w.enrol();w.fund(tenant,'correlation-secrets')
@@ -988,6 +989,16 @@ def correlation_secrets(w):
     for kind,raw in refused.items():
         send('ordinary_refused_'+kind,'POST','/v1/enrol',None,f'trace-{kind}-{random.token_hex(4)}',raw=raw)
         bare['ordinary_refused_'+kind]=http(h.ports[4],'POST','/v1/enrol',raw=raw)
+    # pvr-93xq (D-89): a `\u` written just before a token's signature takes four of its hex digits
+    # as one escape when decoded, and a second `\u` escape of the signature's fifth character splits
+    # the same 16-byte piece as written; the id is that piece, in a string and outside one. The
+    # handler refuses both bodies without consuming the token (the strict parser decodes the stray
+    # escape too, or refuses the body).
+    admission=w.request('POST','/v1/enrol/token',{})['admission_token'];w.private.append(admission)
+    at=admission.rindex('.')+1;piece=admission[at:at+16]
+    spelled=admission[:at]+'\\u'+piece[:4]+'\\u%04x'%ord(piece[4])+admission[at+5:]
+    send('admission_token_stray_escape','POST','/v1/enrol',None,piece,raw=('{"admission_token":"%s"}'%spelled).encode())
+    send('admission_token_stray_escape_unquoted','POST','/v1/enrol',None,piece,raw=('{"admission_token":%s}'%spelled).encode())
     send('recovery_credential','POST','/v1/recovery/revoke',{},recovery,recovery,made('revoke'))
     # The operator listener shares the decision; an operator token has no prefix of its own.
     resolve=f"/v1/operations/{first['id']}/actions/resolve",{'resolution':'applied','operator_ref':'correlation-check'}
@@ -1029,7 +1040,8 @@ def correlation_secrets(w):
     observed={}
     # Operation views and error replies carry the id in the body (WIR-9, WIR-10b): it must be there.
     carried={'bearer','idempotency_key','admission_token_duplicated','operator_bearer','operator_bearer_inside',
-        'admission_token_past_allowance','admission_token_duplicated_past_allowance'}
+        'admission_token_past_allowance','admission_token_duplicated_past_allowance',
+        'admission_token_stray_escape','admission_token_stray_escape_unquoted'}
     for name,r in sent.items():
         if name.startswith('ordinary'):continue
         value=r['correlation'];reply=dict(r['reply']);reply.pop('idempotency_key',None)
@@ -1074,7 +1086,8 @@ def correlation_secrets(w):
     expected={'bearer':202,'idempotency_key':202,'idempotency_key_inside':200,'spending_token_without_stem':200,'prefix_spending':200,
         'prefix_recovery':200,'prefix_admission':200,'admission_token':200,'admission_token_first_128':200,'admission_token_last_128':200,
         'admission_token_duplicated':400,'recovery_credential':200,'admission_token_padded':200,
-        'admission_token_past_allowance':429,'admission_token_duplicated_past_allowance':429}
+        'admission_token_past_allowance':429,'admission_token_duplicated_past_allowance':429,
+        'admission_token_stray_escape':400,'admission_token_stray_escape_unquoted':400}
     assert {n:observed[n]['status'] for n in expected}==expected,{n:o['status'] for n,o in observed.items()}
     same=lambda v:{k:x for k,x in v.items() if k not in ('id','correlation_id','idempotency_key','created_at','updated_at')}
     for name in ('bearer','idempotency_key'):
@@ -1084,7 +1097,8 @@ def correlation_secrets(w):
     for name in ('idempotency_key_inside','spending_token_without_stem','prefix_spending'):
         audited(w,sent[name]['generated'],tenant=tid,verb='deposit',outcome='succeeded')
     for name in ('prefix_recovery','prefix_admission','admission_token_duplicated','admission_token_past_allowance',
-            'admission_token_duplicated_past_allowance',*(n for n in statuses if n!='ordinary_within_allowance')):
+            'admission_token_duplicated_past_allowance','admission_token_stray_escape','admission_token_stray_escape_unquoted',
+            *(n for n in statuses if n!='ordinary_within_allowance')):
         unaudited(w,sent[name]['generated'])
     for name in ('admission_token','admission_token_first_128','admission_token_last_128','admission_token_padded','ordinary_within_allowance'):
         audited(w,sent[name]['generated'],tenant=sent[name]['reply']['tenant_id'],verb='signup',outcome='succeeded')
