@@ -57,8 +57,14 @@ impl Error {
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+/// Test-hook builds only (D-88): how many bodies `parse` has been given, so a focused case can see
+/// that a request was refused without a strict parse of its body.
+#[cfg(feature = "store-test-hooks")]
+pub static PARSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 // Safe integers are exactly representable, but JCS serializes negative zero as zero.
 pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
+    #[cfg(feature = "store-test-hooks")]
+    PARSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     struct Strict(Value);
     impl<'de> Deserialize<'de> for Strict {
         fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
