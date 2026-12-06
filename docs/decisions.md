@@ -3839,7 +3839,10 @@ specification are unchanged; no migration, no new dependency.
     because decoding can also hide text: a stray backslash before a token's `b` reads as a backspace,
     and with a `\u` escape inside the same piece neither the written nor the fully decoded body holds
     it. The characters of an issued token can be spelled only as themselves or as `\uXXXX`, so the
-    `\u`-only reading shows them whatever surrounds them. So a token is found in the
+    `\u`-only reading shows them whatever surrounds them. (Note, 2026-12-06: this sentence claims more
+    than the scan did. A `\u` written just before a token's hex digits is taken with four of them as
+    one escape by both decoded readings, so with a second escape inside the same 16-byte piece no
+    reading held the piece (pvr-93xq). D-89 replaces the two decoded readings by every reading.) So a token is found in the
     member the handler consumes, in each duplicate of it, in an array or object under it, in another
     member, quoted alone, in a body that is not JSON (single quotes, a form, a bare token, an open
     string), plain or escaped.
@@ -3855,7 +3858,7 @@ specification are unchanged; no migration, no new dependency.
     once it can be neither the member's name nor a token short enough to compare); memory beyond the
     body is fixed at about 10 KiB on the stack (the id's at most 113 pieces of 16 bytes, an 8 KiB
     filter on their last two bytes, one token's first 128 bytes and a few counters), whatever the
-    body's size or shape.
+    body's size or shape. (D-89, 2026-12-06: at most three passes since, with their own bound.)
   - Under the test-hook build only (`store-test-hooks`), `wire::parse` counts its calls and, when the
     control file `count-strict-parses` exists, `connection` prints a `test_strict_parses` line with the
     count a request caused, under its decided id. An ordinary build has neither.
@@ -4021,6 +4024,262 @@ specification are unchanged; no migration, no new dependency.
   requests. The case's wall time (75.2 to 111.4 s here, against 45.0 to 58.5 s in D-87's runs on a
   less loaded host) is dominated by building and setup. The per-iteration check stays under its
   20-minute limit.
+
+### D-89. The signup scan follows every reading of the body's escapes
+
+**Project decision 2026-12-06 (pvr-93xq).** "pvr-93xq stays open at P1 and is your very next packet,
+ahead of pvr-864l." The defect, left open at priority 1 at D-88's last review round, at the base
+`6c0a0f4`: in D-88's two decoded readings a `\u` written just before an admission token's hex digits
+is taken with the first four of them as one `\uXXXX` escape. With a second `\u` escape inside the same
+16-byte piece, the body as written does not hold the piece (the second escape splits it), neither
+decoded reading holds it (each took the piece's first four digits), and the member comparison does
+not either, so an id equal to that piece was adopted, echoed and printed on a signup the handler
+refuses without consuming the token. The same was shown with the token written outside a string. A
+reading recorded with D-88, that no JSON reading of such a body carries the token, was not accepted as
+a reason to leave it: the id is adopted, echoed and printed on a body the server refuses, which is
+wrong behaviour on a reachable path. D-88 had already repaired two neighbours of the same family (a
+stray backslash before a token, also with a `\u` escape inside the piece), so this record states the
+family and closes it. The pin and the specification are unchanged; no migration, no new dependency.
+
+- **The clauses.**
+  [WIR-4](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L51):
+  "the server adopts it or generates one (`API-28`)".
+  [API-28](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L1276):
+  the identifier "MUST appear in the operation record and in every log line emitted while handling the
+  request".
+  [SEC-3](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L34):
+  "No credential … may appear in a log line".
+  [WIR-12](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L450)
+  gives the signup body and
+  [WIR-49](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L418)
+  the token ("a keyed authenticator over its issue instant and a server-chosen nonce").
+  [API-36](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L534):
+  "Enrolment MUST be rate-limited".
+  [API-7](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L172):
+  an unauthenticated caller "MUST NOT be able to make the server do parsing or policy work". No pinned
+  clause says what a signup body carries when its escapes can be read more than one way, or when it
+  is not JSON (the packet's findings file, kept outside the repository, gives the readings); this
+  record takes every reading below, as the decision above requires.
+- **The requirements,** D-88's three, unchanged and in their order: no secret adopted; bounded work
+  before the allowance; an ordinary id adopted. This record repairs a hole in the first without giving
+  up the second.
+- **The property.** Read the signup body's bytes left to right, and at each backslash either take it
+  for itself (one byte; the bytes after it are then read on their own, so a backslash after it makes
+  its own choice) or, where it starts a JSON escape, decode that escape as a JSON string decodes it: a
+  `\u` only with four hex digits after it, as one UTF-16 unit, and `\b`, `\f`, `\n`, `\r`, `\t`, `\"`,
+  `\\` and `\/`. For every such reading, if 16 consecutive bytes of the caller's id occur in the bytes
+  the reading gives, the id is declined. This holds inside or outside a string, under any quoting and
+  in any body shape. D-88's three readings are three of these (every backslash for itself; every
+  escape decoded, left to right; `\u` escapes alone decoded); the defect was a fourth, which takes the
+  stray `\u` for itself and decodes the second escape. The property is stated per backslash, not per
+  escape sequence, so that a backslash taken for itself leaves the next one free: D-88's `\u`-only
+  reading did that (the first backslash of `\\u0074` for itself, then `\u0074` decoded), and a family
+  stated per sequence would not hold that reading and would adopt ids D-88 declines. The id is
+  printable ASCII (D-87), so a decoded character outside ASCII, a surrogate pair joined or not, or a
+  lone surrogate, can be no part of a piece.
+- **How the scan meets it.** `api::correlation::carries` reads the body in at most three passes:
+  - Pass 1, `written`, unchanged: a 16-byte piece of the id in the body as written (the reading that
+    takes every backslash for itself), and whether the body holds a backslash. Without one there is
+    no other reading and pass 2 does not run.
+  - Pass 2, `readings`, new, in place of D-88's two decoded readings: every reading at once. Every
+    reading can reach every byte (a backslash for itself, then the next byte), so the readings at a
+    byte differ only in what they gave before it. One set of lanes, one per prefix of the id, keeps
+    what matters of all of them: lane `j` is the longest run, shorter than 16 bytes, that ends what
+    some reading arriving at this byte has given and equals the last bytes of the id's first `j`
+    bytes. Each byte given updates every lane at once: a run grows into the next lane where the id's
+    next byte is that byte, and ends everywhere else. At a backslash that starts an escape, the
+    readings that decode it give its character from the same lanes and land two or six bytes on, where
+    their lanes join those of the readings arriving there by the bytes in between, lane by lane, the
+    longer run kept: a longer run serves every continuation that a shorter run ending in the same lane
+    serves. A run that reaches 16 bytes is a piece of the id that some reading gives, and the id is
+    declined. A decoded character outside ASCII gives one byte no id holds, which ends every run as
+    its UTF-8 bytes would.
+  - Pass 3, `Members`, unchanged: D-87's whole comparison of every `admission_token` member's string.
+- **Bound.** At most three passes over the body (four in D-88), none of them a JSON parse. Pass 2
+  reads each byte once and at most six bytes ahead at a backslash; per byte it updates the lanes once
+  for the byte for itself and once more at a backslash that starts an escape, and joins at most two
+  sets of lanes; it never tries a choice one by one. Its lanes have a fixed width of 128, the longest
+  id, whatever the id's length, so its work is linear in the body with that width as the constant
+  factor. Memory beyond the body is fixed: pass 2 adds about 1.5 KiB on the stack (two sets of lanes,
+  eight sets waiting for escapes that land ahead, the id padded to 128 bytes and its mask) beside
+  D-88's 10 KiB. Nothing is allocated.
+- **Cost** (run `u9-cost-release`: `nix develop --command cargo test --release --locked --lib
+  api::correlation -- --nocapture --test-threads=1`, all seventeen unit tests optimized, one at a time,
+  host load 17 to 20 from other work; each figure the fastest of three timings). The decision for an
+  ordinary id reads the whole body; beside it the strict parse of the same body, and in brackets
+  D-88's figures for the same case (`u20-cost-release`, host load 30 to 49):
+  - padded with white space to the limit (2 097 152 bytes): 2.12 ms against 3.27 ms (D-88: 2.77 ms
+    against 2.94 ms);
+  - white space before the member: 2.11 ms against 2.72 ms (2.12 against 3.02);
+  - a long string in another member, before the token (2 097 151 bytes): 4.36 ms against 2.40 ms
+    (5.03 against 2.52);
+  - white space, then the token: 2.11 ms against 2.70 ms (2.13 against 2.87);
+  - another member's text, then the token: 4.35 ms against 2.39 ms (5.84 against 2.52);
+  - 184 006 small members (2 097 130 bytes): 9.19 ms against 94.82 ms (9.47 against 82.34);
+  - an open string of `\u` escapes, then the token (2 097 147 bytes, not JSON, so all three passes):
+    26.82 ms against 5.47 ms (9.33 against 8.66).
+
+  The worst bodies for pass 2, new in this record, each with a 128-byte id whose runs reach 15 bytes
+  and never 16, so every byte updates all the lanes and nothing ends early:
+  - every byte a backslash (2 097 152 bytes; each starts a `\\` escape, so each byte has two lane
+    updates and two joins): 66.49 ms against a strict parse of 1.57 ms;
+  - `\u0061` escapes back to back in a string (2 097 152 bytes): 25.94 ms against 5.31 ms;
+  - `\u005c` (a backslash) escapes back to back (2 097 150 bytes): 31.72 ms against 1.59 ms.
+
+  Pass 2 costs more than D-88's two readings on bodies full of escapes: about three times on the
+  `\u` body, and up to about 40 times the strict parse of the same body on the backslash body. The
+  worst figure, 66 ms, stays below the strict parse's own worst body of the same size measured here
+  (95 ms for 184 006 members), which a source within its allowance can already ask for. A body
+  without a backslash costs what it cost in D-88. The parallel run of the same tests
+  (`u8-cost-release`, without `--test-threads=1`) gave the worst bodies 50.50, 19.68 and 23.47 ms;
+  figures of one case varied between runs on this host by up to three times (a long string in
+  another member: 12.56 ms there, 4.36 ms here), so they are of this order, not exact.
+- **What is newly declined.** An id is now declined when 16 of its bytes occur only in a reading
+  that takes one backslash for itself and decodes another escape within the same 16 bytes; D-88's
+  three readings never mixed choices that way. The smallest examples (unit test
+  `a_piece_of_a_reading_that_mixes_choices_is_declined`): on the 21-byte body `\u0061\u0062cdefghijk`,
+  the ids `\u0061bcdefghijk` (the first escape for itself, the second decoded) and `a\u0062cdefghijk`
+  (the other way round); and on `\u0061bcdefghijk\u006c` the id `u0061bcdefghijkl`, which holds no
+  backslash. Each shares 16 bytes with a reading of its body, the case D-88 states where requirement
+  1 wins over requirement 3, and each is still adopted on the same text written plainly. A body
+  without the id's own text declines nothing new: every id of D-88's unit tests and focused case that
+  D-88 adopts is adopted. Escaped backslash text (pvr-kdew, a separate open bead, not repaired here)
+  now declines a few more ids than in D-88: on `{"note":"\\u0074race\/request-01"}`, whose JSON text
+  is `\u0074race/request-01`, the id `trace/request-01` is declined, from the reading that takes the
+  first backslash for itself and decodes both `\u0074` and `\/`; D-88 adopted it.
+- **Limits** (the packet's findings file gives the readings). What D-87 and D-88 state as their limits
+  still holds. A piece of a token that no reading of the body holds is adopted: an id that straddles a
+  `\u` written into the token, which every reading holds as written or as the escape it starts (the
+  strict parser decodes it too), or a token split by any other byte; that is D-87's limit for a secret
+  the request does not carry. The property protects only what a reading of the body gives; it does
+  not decode a token twice (a `\u` escape whose digits are themselves written with escapes is not
+  an escape in any reading, nor for the strict parser). Nor does it fold letter case: a token whose
+  signature is written in upper-case hex, which `Admission::consume` accepts (the open bead
+  pvr-s51b), is matched by no pass, since every pass compares bytes exactly, as in D-87 and D-88, so
+  an id holding a lower-case piece of it is adopted; that request does carry the token.
+- **Corrected sentences.** The comment in `src/api/correlation.rs` and D-88's sentence that the
+  `\u`-only reading shows a token's characters, with nothing around them able to hide one, claimed
+  more than the scan did. The comment is replaced with the property above; D-88's sentence keeps its words, followed by a
+  dated note pointing here, and D-88's bound by a pointer to the three passes.
+- **One decision point, unchanged.** `adopted` is still called once in `connection`; every other rule
+  of D-87 and D-88 is unchanged.
+- **Tests.**
+  - `src/api/correlation.rs`, seventeen unit tests (D-88's fourteen, kept and passing, and three new):
+    - `a_stray_escape_before_a_tokens_hex_hides_none_of_it`: the bead's case (a stray `\u` before a
+      made-up token's signature, a `\u` escape of its fifth character, the id the signature's first
+      16 bytes: declined; `trace-1` adopted) and the pull request's example outside a string; then
+      864 neighbours: the stray before each of the four digit groups of a piece at the start of the
+      token's secret text (its nonce), in its middle (the signature's start) and at its end; a stray
+      `\u`, an upper-case `\U` (no JSON escape: its backslash stands for itself in every reading, and
+      the piece is still found by the reading that decodes the second escape), or a stray `\n`,
+      `\"`, `\\` or `\/`; then a `\u` escape of the piece's fifth or last byte, or one of those
+      two-character escapes written inside the piece; in a string and outside one. In each, every
+      16-byte piece of the token that some reading gives is declined (and where the second escape is
+      the token's own character, the piece after the stray is one of them), and `trace-1` and a UUID
+      are adopted;
+    - `a_piece_of_a_reading_that_mixes_choices_is_declined`: the newly declined examples above;
+    - `every_token_piece_some_reading_gives_is_declined`, the property over generated bodies with a
+      fixed-seed generator in the test (no new dependency): 600 bodies, each a made-up token whose
+      characters are written as themselves or as `\u` escapes in either case, with stray backslashes,
+      stray `\u` and `\U` and stray two-character escapes at one of five densities, in one of five
+      body shapes. A reference in the test follows every choice at every backslash one by one and
+      shares no code with pass 2. Every one of the 78 600 token pieces is tried: the 14 280 that some
+      reading gives are each declined, every eighth of those one byte short and ended by `~` (which no
+      reading gives) is adopted, and five ordinary ids are adopted on every body. It takes 0.43 s
+      optimized (`u9-cost-release`) and 10.3 s unoptimized (`u7-api`).
+    - The cost test also times the three worst bodies above; unoptimized (the repository's check) it
+      times each body once and runs the worst ones at a sixteenth of the limit, which checks the same
+      answers.
+  - `tests/postgres/w7.py`, case `w7_credentials`, step `correlation_secrets`, every case it had kept,
+    and added: the bead's case (a stray `\u` before an issued token's signature and a `\u` escape of
+    its fifth character, in a string) and the same outside a string, each with the signature's first
+    16 bytes as the id, on a body the handler refuses (400) without consuming the token; each is
+    declined like the other secret cases (a generated id, the same in the error body, the id in no
+    reply, no line the API printed and no row) and has no audit record.
+- **Runs, 2026-12-06,** on base `6c0a0f4` plus this change before commit (the tested files are those
+  of this change). The tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1, cargo
+  1.97.0 and a systemd 262 user manager. Every cargo command used a cargo home of the packet's own,
+  offline, whose crate registry links the user's existing one, as in D-87; nothing was fetched.
+  - `nix develop --command bash tools/check.sh` exited 0 on this change (`c4-check`, on the tree as
+    committed; `c1-check` to `c3-check` on the same code before the records were finished); in
+    `c1-check`
+    its library tests, these seventeen among them, took 12.83 s, against 11.60 s for the base's fifty
+    in the same command on the base (`c0-base-check`, exit 0, 39.3 s).
+  - `nix develop --command cargo test --locked --lib api::correlation` exited 0 (seventeen tests;
+    `u7-api`, 14.4 s with its build); earlier copies: `u2-api` and `u6-api` exited 0, `u1-api` exited
+    101 on two assertions of the first copy of the new tests, written the wrong way round. `python3 -m
+    py_compile tests/postgres/w7.py` exited 0.
+  - The cost figures come from `u9-cost-release` (exit 0, 1.8 s); `u8-cost-release` ran the same
+    without `--test-threads=1` (exit 0). `u3-cost-release` to `u5-cost-release` measured earlier copies
+    of pass 2: the first, whose lane update the compiler did not vectorize, took 453 ms on the
+    backslash body, and was replaced.
+  - The packet's pin and conformance check, a script kept outside the repository, run as
+    `python3 -I <pincheck> <specification clone> <candidate checkout> <base commit> <base checkout>`,
+    exited 0 (`p5-pincheck`, on the tree as committed; `p2-pincheck` to `p4-pincheck` exited 0 on
+    earlier copies of this record, and `p1-pincheck` exited 1 on an earlier copy that quoted the
+    corrected phrase).
+    Beside D-88's checks, it checks that this record cites WIR-4, WIR-12, WIR-49, API-7, API-28,
+    API-36 and SEC-3 at the pin, that D-88 points here after its corrected sentence, and that neither
+    `src/api/correlation.rs` nor this record repeats that sentence.
+  - The focused case, `python3 tests/postgres/harness.py --phase w7 --case w7_credentials --seed
+    20261205` in a capped user unit with port base 25500 and its harness root on the plain disk,
+    exited 0 in 92.8 s on this change (`f1`, host load 18).
+  - Red runs, in a clone of the base with only the test changes applied (the focused case, and the
+    unit-test module after the base's code): the unit tests exited 101 with three of seventeen failing
+    at their own assertions (`red-unit1`: the bead's case adopted; an id of a reading that mixes
+    choices adopted; a token piece that a reading gives adopted in the property test); the fourteen of
+    D-88 passed there. The focused case exited 1 in 62.4 s at the new assertion, naming exactly the
+    two new cases as adopted, returned and printed (`red1`).
+  - The live driver makes the caller's journey over HTTP against the checkout's own harness, with a
+    signup allowance of 40 writes per source per 10 minutes, and reads the lines the API process it
+    started printed. Each signup is sent with its `X-Correlation-Id` and once more with none: a
+    well-formed signup with a fresh UUID; five refused bodies, each carrying a live token, with their
+    own ordinary ids; a well-formed signup whose id carries 16 bytes of its token; the bead's case in
+    a string and outside one, the stray `\u` four digits further in, and `\n` in place of the stray
+    `\u`, each with the piece as its id; an ordinary id on each of those four bodies; then signups
+    with no id until the allowance answers 429, and past it an ordinary id and the bead's body and id.
+    In failing mode it requires the bead's case to be adopted, echoed and printed (the defect). In
+    passing mode it requires every token-carrying id declined (a generated id, the same in the body,
+    the id sent in no reply and no line), the ordinary ids echoed in the header, the error body and
+    the access line, no 16-byte token piece in any reply (the signups that exhaust the allowance
+    included), and neither any of the run's secrets nor any token piece in anything the API printed,
+    read after the last request and again after the API stopped. In both modes it requires each
+    status equal to the expected one and to the same request's with no id, a refusal's whole body the
+    same apart from its correlation id (and a 429's retry delay) and holding only WIR-9's error object
+    (kind, message, retryable, details), a successful signup's body with the same members, and, for
+    each request and for the same request with no id, its own access line (no line under its id that
+    no reply of the run accounts for) and one audit record for a successful signup and none for a
+    refused one; the signups with no id that exhaust the allowance are checked the same way and kept
+    in its record. Its record replaces every secret and every 16-byte piece of the run's tokens before
+    it is written. The driver is not a file
+    of this repository. Each run is its own capped user unit, whose command is `python3 -I <driver>
+    <base checkout> <out> --expect failing` in failing mode and `python3 -I <driver> <candidate
+    checkout> <out>` in passing mode, where `<driver>` is the packet's driver and `<out>` a new run
+    folder that receives `summary.json`; one deadline of 1200 s bounds the run, and its cleanup runs
+    also on a timeout or a stop. Development runs on this change before commit, with the current
+    driver:
+    - failing mode on the base, from a checkout with no build output: verdict pass, 63 checks, 69.5 s,
+      the checkout clean afterwards (`d10`);
+    - passing mode on this change: verdict pass, 90 checks, 84.4 s (`d9`);
+    - passing mode on the base: verdict fail, 13 of 90 checks failed (the pieces in steps 4, 5, the
+      first neighbour and past the allowance adopted, echoed and printed), 79.1 s (`d11`), which shows
+      the checks can fail.
+
+    Earlier copies of the driver gave the same three verdicts (`d3` to `d8`; `d1`, passing mode on
+    this change, too); `d2` (failing mode on the base) failed on a fault of the first copy, which
+    counted two access lines for one request where the base adopts the same id twice.
+  - The recorded runs are `b1` (failing mode on a clean checkout of the base) and `a1` (passing mode
+    on a clean checkout of the commit that holds this change). They are made after this record was
+    written and were not run when it was written.
+  - Raw records, the driver's summaries included, are kept outside the repository, in the packet's
+    run folders `u1-api` to `u9-cost-release`, `c0-base-check` to `c4-check`, `p1-pincheck` to
+    `p5-pincheck`, `f1`,
+    `red-unit1`, `red1`, the driver folders `d1` to `d11`, and `b1` and `a1`.
+- **Added iteration time.** The per-iteration check runs the repository's check and the W7 phase,
+  `w7_credentials` included. The check's library tests took 1.2 s longer than the base's in the same
+  command (12.83 s against 11.60 s); the longest new test, the property test, runs beside the others.
+  The focused case's step gains two signups of a few milliseconds each. The per-iteration check stays
+  under its 20-minute limit.
 
 ### D-6 provisional W2 parameters — measured local prototype
 

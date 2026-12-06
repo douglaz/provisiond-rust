@@ -40,9 +40,10 @@ pub(super) fn adopted(r: &Request, operator: bool) -> Option<&str> {
     // API-7: no body is read before authentication, except the customer signup route's, which has
     // no authentication and whose handler reads it anyway (WIR-12). API-36 (D-88): it is not
     // parsed here, because the per-source signup allowance has not admitted the request yet; the
-    // handler parses it once, after the allowance. Up to four passes over its bytes compare the value
-    // with any token it carries, whatever its shape, so a token is compared also where the handler
-    // refuses the body, and an ordinary value is adopted there as on any other route.
+    // handler parses it once, after the allowance. Up to three passes over its bytes (D-89)
+    // compare the value with any token it carries, whatever its shape, so a token is compared also
+    // where the handler refuses the body, and an ordinary value is adopted there as on any other
+    // route.
     let path = r.target.split('?').next().unwrap_or(&r.target);
     if !operator && r.method == "POST" && path == "/v1/enrol" && carries(&r.body, value.as_bytes())
     {
@@ -51,16 +52,22 @@ pub(super) fn adopted(r: &Request, operator: bool) -> Option<&str> {
     Some(value)
 }
 
-/// D-88: whether a signup body carries an admission token that `value` is, contains or shares a
-/// `PIECE`-byte piece with. At most four linear passes over the body's bytes, with memory that does not
-/// grow with the body (the value's pieces and a filter on them, one token's first `LONGEST`
-/// bytes): no JSON value is built and nothing is allocated. `value` is printable ASCII (the
-/// printable rule above), so no piece of it holds white space.
+/// D-88, D-89: whether a signup body carries an admission token that `value` is, contains or
+/// shares a `PIECE`-byte piece with. At most three linear passes over the body's bytes, with memory
+/// that does not grow with the body (the value's pieces and a filter on them, the lanes of
+/// `readings`, one token's first `LONGEST` bytes): no JSON value is built and nothing is
+/// allocated. `value` is printable ASCII (the printable rule above), so no piece of it holds white
+/// space or a byte outside ASCII.
 ///
-/// 1. A piece of the value anywhere in the body counts, whatever the body's shape: in the body as
-///    written (`written`), and, when it holds a backslash, in two decoded readings, every escape or
-///    `\uXXXX` alone, wherever it stands, inside or outside a string, any quoting (`anywhere`). So
-///    a token is found in any member, array, nesting or broken body, plain or escaped.
+/// 1. The property (D-89). Read the body left to right, and at each backslash either take it for
+///    itself (the bytes after it are then read on their own, so a backslash after it makes its own
+///    choice) or, where it starts a JSON escape, decode that escape as a JSON string decodes it: a
+///    `\u` only with four hex digits after it, as one UTF-16 unit, and `\b`, `\f`, `\n`, `\r`,
+///    `\t`, `\"`, `\\`, `\/`. For every such reading, if `PIECE` consecutive bytes of the value
+///    occur in the bytes the reading gives, the value is declined. Inside or outside a string,
+///    under any quoting, in any member, array, nesting or broken body. `written` follows the
+///    reading that takes every backslash for itself; for a body with a backslash, `readings`
+///    follows every reading at once.
 /// 2. As D-87 compared it, a value that contains a carried token whole after `str::trim`: the text
 ///    of every string that follows a string spelling `admission_token` and a colon (with JSON
 ///    white space between), each occurrence, decoded as the strict parser decodes it. This adds
@@ -70,8 +77,8 @@ fn carries(body: &[u8], value: &[u8]) -> bool {
     if pieces.len > 0 {
         match written(body, &pieces) {
             Written::Found => return true,
-            // With no backslash, the decoded body is the body as written: nothing more to find.
-            Written::Escapes if anywhere(body, &pieces) => return true,
+            // With no backslash, the body as written is the only reading: nothing more to find.
+            Written::Escapes if readings(body, value) => return true,
             _ => {}
         }
     }
@@ -86,10 +93,9 @@ enum Written {
     Nothing,
 }
 
-/// Pass 1 of `carries`, the first half: whether a piece of the value occurs in the body as it is
-/// written, and if not, whether the body holds a backslash. Decoding can join or split text (a
-/// backslash before a token's `b` reads as a backspace), so the body's own bytes are compared too.
-/// JSON white space ends a run.
+/// Pass 1 of `carries`: whether a piece of the value occurs in the body as it is written (the
+/// reading that takes every backslash for itself), and if not, whether the body holds a
+/// backslash, without which there is no other reading. JSON white space ends a run.
 fn written(body: &[u8], pieces: &Pieces) -> Written {
     let mut window = Window::default();
     let mut escapes = false;
@@ -166,74 +172,106 @@ impl Window {
     }
 }
 
-/// Pass 1 of `carries`, for a body with a backslash: whether a piece of the value occurs in the
-/// body read with JSON escapes decoded wherever they stand, once with every escape (`\uXXXX`,
-/// surrogate pairs joined, and the one-character escapes, as a JSON string is read) and once with
-/// `\uXXXX` alone, every other backslash kept as written. A stray backslash can turn the next
-/// written byte into a one-character escape (`\b` before a token's `b`); the second reading never
-/// does, and the characters of an issued token can be spelled only as themselves or as `\uXXXX`,
-/// so it shows them whatever surrounds them. Other bytes are compared as they are; JSON white space
-/// ends a run, since no piece holds any.
-fn anywhere(body: &[u8], pieces: &Pieces) -> bool {
-    decoded(body, pieces, true) || decoded(body, pieces, false)
-}
+/// The lanes of `readings`, one per prefix of the value: lane `j` is the longest run, shorter
+/// than `PIECE`, that ends what some reading has given so far and equals the last bytes of the
+/// value's first `j` bytes; 0 when there is none. Lane 0 is always 0.
+type Lanes = [u8; LONGEST + 1];
 
-/// One reading of `anywhere`: with the one-character escapes (`all`) or with `\uXXXX` alone.
-fn decoded(body: &[u8], pieces: &Pieces, all: bool) -> bool {
-    const REPLACEMENT: char = char::REPLACEMENT_CHARACTER;
-    let mut window = Window::default();
-    let mut at = 0;
-    while at < body.len() {
-        let b = body[at];
-        at += 1;
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-            window.seen = 0;
-            continue;
-        }
-        if b != b'\\' {
-            if window.push(b, pieces) {
-                return true;
+/// A byte that stands for a decoded character outside ASCII: no value holds it, and a character
+/// outside ASCII is written only with such bytes, so one is enough to end every run.
+const OUTSIDE: u8 = 0x80;
+
+/// Pass 2 of `carries` (D-89), for a body with a backslash: whether some reading of the property
+/// gives `PIECE` consecutive bytes of the value. Every reading can reach every byte of the body
+/// (take a backslash for itself and the next byte is read next), so the readings differ only in
+/// what they gave before a byte, and one set of lanes keeps what matters of all of them. At a
+/// backslash that starts an escape, the readings that decode it give its character and go on 2 or
+/// 6 bytes further; their lanes wait in `ahead` and join, lane by lane, the lanes of the readings
+/// that arrive at that byte by the bytes in between, the longer run kept. A run serves every
+/// reading's continuation that a shorter run ending at the same lane serves, so the longest is all
+/// a lane needs. Each byte costs one or two updates of the `LONGEST` lanes (a fixed width, whatever
+/// the value's length) and at most two joins; a backslash reads at most six bytes ahead. A
+/// surrogate pair, joined or not, gives only bytes outside ASCII, which end every run.
+fn readings(body: &[u8], value: &[u8]) -> bool {
+    let value = Prefixes::of(value);
+    let (mut one, mut other) = ([0; LONGEST + 1], [0; LONGEST + 1]);
+    let (mut lanes, mut next): (&mut Lanes, &mut Lanes) = (&mut one, &mut other);
+    // The lanes of decoded escapes, by the byte they land on, modulo 8 (they land 2 or 6 bytes
+    // ahead); `waiting` has bit `i` set while `ahead[i]` holds lanes.
+    let mut ahead: [Lanes; 8] = [[0; LONGEST + 1]; 8];
+    let mut waiting = 0u8;
+    for (at, &b) in body.iter().enumerate() {
+        let slot = at % 8;
+        if waiting & (1 << slot) != 0 {
+            waiting &= !(1 << slot);
+            for (lane, waited) in lanes.iter_mut().zip(ahead[slot].iter_mut()) {
+                *lane = (*lane).max(*waited);
+                *waited = 0;
             }
-            continue;
         }
-        // An escape: its character. A backslash that starts none stands for itself, and the
-        // next byte is read as it is; a lone surrogate reads as the replacement character.
-        let c = match body.get(at - 1..at + 5).and_then(hex_escape) {
-            Some(high @ 0xd800..=0xdbff) => {
-                at += 5;
-                match body.get(at..at + 6).and_then(hex_escape) {
-                    Some(low @ 0xdc00..=0xdfff) => {
-                        at += 6;
-                        char::from_u32(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00))
-                            .unwrap_or(REPLACEMENT)
-                    }
-                    _ => REPLACEMENT,
+        if b == b'\\' {
+            let escape = match body.get(at..at + 6).and_then(hex_escape) {
+                Some(unit) => Some((6, u8::try_from(unit).ok().filter(u8::is_ascii))),
+                None => body
+                    .get(at + 1)
+                    .and_then(|&e| escaped(e))
+                    .map(|c| (2, u8::try_from(c).ok())),
+            };
+            if let Some((length, c)) = escape {
+                if advance(lanes, &value, c.unwrap_or(OUTSIDE), next) {
+                    return true;
                 }
-            }
-            Some(unit) => {
-                at += 5;
-                char::from_u32(unit).unwrap_or(REPLACEMENT)
-            }
-            None => match body.get(at).copied().filter(|_| all).and_then(escaped) {
-                Some(c) => {
-                    at += 1;
-                    c
+                let landing = (at + length) % 8;
+                for (waited, &lane) in ahead[landing].iter_mut().zip(next.iter()) {
+                    *waited = (*waited).max(lane);
                 }
-                None => '\\',
-            },
-        };
-        if c.is_ascii_whitespace() {
-            window.seen = 0;
-            continue;
-        }
-        let mut buffer = [0; 4];
-        for &b in c.encode_utf8(&mut buffer).as_bytes() {
-            if window.push(b, pieces) {
-                return true;
+                waiting |= 1 << landing;
             }
         }
+        // The byte for itself, a backslash included.
+        if advance(lanes, &value, b, next) {
+            return true;
+        }
+        std::mem::swap(&mut lanes, &mut next);
     }
     false
+}
+
+/// The value as `readings` compares it, at the fixed width of `LONGEST` lanes so that each update
+/// is one loop of known length: its bytes, and a mask that is 0 past its length, which keeps the
+/// lanes there at 0.
+struct Prefixes {
+    bytes: [u8; LONGEST],
+    within: [u8; LONGEST],
+}
+
+impl Prefixes {
+    fn of(value: &[u8]) -> Self {
+        let mut prefixes = Self {
+            bytes: [0; LONGEST],
+            within: [0; LONGEST],
+        };
+        for (j, &b) in value.iter().take(LONGEST).enumerate() {
+            prefixes.bytes[j] = b;
+            prefixes.within[j] = u8::MAX;
+        }
+        prefixes
+    }
+}
+
+/// The lanes after one more byte `c` is given: a run ending at lane `j` grows by one into lane
+/// `j + 1` where the value's byte `j` is `c`, and every other lane is 0. Whether a run reaches
+/// `PIECE`, which is the found piece (the lanes are then left as they are).
+fn advance(lanes: &Lanes, value: &Prefixes, c: u8, next: &mut Lanes) -> bool {
+    let mut longest = 0;
+    for j in 0..LONGEST {
+        // All ones where the value's byte is `c` and within its length, else 0.
+        let keep = u8::from(value.bytes[j] == c).wrapping_neg() & value.within[j];
+        let run = (lanes[j] + 1) & keep;
+        next[j + 1] = run;
+        longest = longest.max(run);
+    }
+    usize::from(longest) >= PIECE
 }
 
 /// The character a one-character JSON escape stands for: `\` and this byte.
@@ -315,7 +353,7 @@ enum After {
     Colon,
 }
 
-/// Pass 2 of `carries`: the strings that are an `admission_token` member's value, each compared
+/// Pass 3 of `carries`: the strings that are an `admission_token` member's value, each compared
 /// whole with the value.
 struct Members<'a> {
     value: &'a [u8],
@@ -953,6 +991,265 @@ mod tests {
         }
     }
 
+    /// D-89's property, tried the long way for the short bodies of these tests: whether some
+    /// reading of `body` gives `piece`, by following every choice at every backslash that could
+    /// give the next byte of the piece. It shares no code with `readings`.
+    fn in_some_reading(body: &[u8], piece: &[u8]) -> bool {
+        fn from(body: &[u8], at: usize, piece: &[u8]) -> bool {
+            let Some((&want, rest)) = piece.split_first() else {
+                return true;
+            };
+            let Some(&b) = body.get(at) else {
+                return false;
+            };
+            if b == want && from(body, at + 1, rest) {
+                return true;
+            }
+            if b != b'\\' {
+                return false;
+            }
+            // `\u` and four hex digits, as one UTF-16 unit: only a unit below 0x80 is one byte.
+            if let Some(digits) = body.get(at + 2..at + 6) {
+                if body[at + 1] == b'u' && digits.iter().all(u8::is_ascii_hexdigit) {
+                    let digits = std::str::from_utf8(digits).unwrap();
+                    let unit = u32::from_str_radix(digits, 16).unwrap();
+                    return unit == u32::from(want) && from(body, at + 6, rest);
+                }
+            }
+            let one = match body.get(at + 1) {
+                Some(b'b') => 8,
+                Some(b'f') => 12,
+                Some(b'n') => b'\n',
+                Some(b'r') => b'\r',
+                Some(b't') => b'\t',
+                Some(&e @ (b'"' | b'\\' | b'/')) => e,
+                _ => return false,
+            };
+            one == want && from(body, at + 2, rest)
+        }
+        (0..body.len()).any(|at| from(body, at, piece))
+    }
+
+    /// Each 16-byte piece of `token` that some reading of `body` gives, with where it starts.
+    fn pieces_given<'a>(token: &'a str, body: &str) -> Vec<(usize, &'a str)> {
+        (0..=token.len() - PIECE)
+            .map(|at| (at, &token[at..at + PIECE]))
+            .filter(|(_, piece)| in_some_reading(body.as_bytes(), piece.as_bytes()))
+            .collect()
+    }
+
+    // D-89, pvr-93xq: a `\u` written just before an admission token's hex digits is taken with four
+    // of them as one escape by every reading that decodes it, and a second `\u` escape of one of the
+    // token's own characters in the same 16-byte piece splits the piece as written. The reading that
+    // takes the stray `\u` for itself and decodes the second escape gives the piece, so an id equal
+    // to it is declined. (The strict parser decodes the stray `\u` too, so the handler refuses such
+    // a body without consuming the token.)
+    #[test]
+    fn a_stray_escape_before_a_tokens_hex_hides_none_of_it() {
+        let token = made_up_token();
+        let signature = token.rfind('.').unwrap() + 1;
+        let piece = &token[signature..signature + PIECE];
+        // The bead's case, in a string, and the second reported example, outside one.
+        let written = format!(
+            "\\u{}{}{}",
+            &piece[..4],
+            escaped(&piece[4..5]),
+            &token[signature + 5..]
+        );
+        let quoted = format!(
+            "{{\"admission_token\":\"{}{written}\"}}",
+            &token[..signature]
+        );
+        let unquoted = format!("{{\"admission_token\":{}{written}}}", &token[..signature]);
+        for body in [&quoted, &unquoted] {
+            assert!(in_some_reading(body.as_bytes(), piece.as_bytes()));
+            assert!(!signup(piece, body), "{body:?}");
+            assert!(signup("trace-1", body), "{body:?}");
+        }
+        // The neighbours: the stray escape before each of the four digit groups of a piece at the
+        // start of the token's secret text (its nonce), in its middle (the signature's start) and at
+        // its end; a stray `\u`, an upper-case `\U` (no JSON escape: its backslash stands for itself
+        // in every reading, and the digits after it are read as written) or a two-character escape;
+        // then a `\u` escape of the piece's fifth or last byte, or a two-character escape written
+        // before the fifth; in a string and outside one. The piece the stray escape stands before is
+        // declined wherever a reading gives it, and so is every other piece a reading gives.
+        let starts = [17, 82, token.len() - PIECE];
+        let strays = ["\\u", "\\U", "\\n", "\\\"", "\\\\", "\\/"];
+        let seconds = ["5", "16", "\\n", "\\\"", "\\\\", "\\/"];
+        let mut bodies = 0;
+        for start in starts {
+            for group in 0..4 {
+                // At the end, the groups are counted back from the token's last byte.
+                let at = if start + PIECE == token.len() {
+                    start - 4 * group
+                } else {
+                    start + 4 * group
+                };
+                for stray in strays {
+                    for second in seconds {
+                        let mut text = format!("{}{stray}", &token[..at]);
+                        let own = match second {
+                            "5" => Some(at + 4),
+                            "16" => Some(at + PIECE - 1),
+                            _ => None,
+                        };
+                        for (i, c) in token.char_indices().skip(at) {
+                            if own == Some(i) {
+                                text.push_str(&escaped(&c.to_string()));
+                            } else {
+                                if own.is_none() && i == at + 4 {
+                                    text.push_str(second);
+                                }
+                                text.push(c);
+                            }
+                        }
+                        for body in [
+                            format!("{{\"admission_token\":\"{text}\"}}"),
+                            format!("{{\"admission_token\":{text}}}"),
+                        ] {
+                            bodies += 1;
+                            let given = pieces_given(&token, &body);
+                            if own.is_some() {
+                                let piece = &token[at..at + PIECE];
+                                assert!(given.contains(&(at, piece)), "{body:?}");
+                            }
+                            for (from, piece) in given {
+                                assert!(
+                                    carries(body.as_bytes(), piece.as_bytes()),
+                                    "{body:?} {from}"
+                                );
+                            }
+                            for id in ["trace-1", "0198c1c2-6b7a-7d3e-9f10-2a4c6e8b0d11"] {
+                                assert!(signup(id, &body), "{body:?} {id}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(bodies, 3 * 4 * 6 * 6 * 2);
+    }
+
+    // D-89: what the readings that mix choices add to D-88's three fixed readings. Each id here is
+    // 16 bytes that only a reading taking one backslash for itself and decoding another gives, so
+    // D-88 adopted it; the same id is adopted on the body as JSON reads it.
+    #[test]
+    fn a_piece_of_a_reading_that_mixes_choices_is_declined() {
+        let body = "\\u0061\\u0062cdefghijk";
+        for id in ["\\u0061bcdefghijk", "a\\u0062cdefghijk"] {
+            assert!(in_some_reading(body.as_bytes(), id.as_bytes()), "{id}");
+            assert!(!signup(id, body), "{id}");
+            assert!(signup(id, "abcdefghijk"), "{id}");
+        }
+        // Without a backslash in the id: the first `\u` taken for itself, the second decoded.
+        let body = "\\u0061bcdefghijk\\u006c";
+        assert!(!signup("u0061bcdefghijkl", body));
+        assert!(signup("u0061bcdefghijkl", "abcdefghijkl"));
+    }
+
+    /// A small fixed-seed generator (SplitMix64), so the property test needs no new dependency and
+    /// a failure is the same on every run.
+    struct Seeded(u64);
+
+    impl Seeded {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn hex(&mut self, len: usize) -> String {
+            (0..len)
+                .map(|_| char::from(b"0123456789abcdef"[self.below(16)]))
+                .collect()
+        }
+    }
+
+    /// How many bodies the property test tries.
+    const GENERATED: usize = 600;
+
+    // D-89, the property over generated bodies: a made-up token, its characters written as
+    // themselves or as `\u` escapes in either case, with stray backslashes, stray `\u` and `\U`, and
+    // stray two-character escapes placed at random at one of five densities, in one of five body
+    // shapes. Every 16-byte piece of the token that some reading gives (by `in_some_reading`) is
+    // declined, and each ordinary id is adopted. Run with `--nocapture` for the counts and time.
+    #[test]
+    fn every_token_piece_some_reading_gives_is_declined() {
+        let started = std::time::Instant::now();
+        let mut random = Seeded(0x93a0_d089_5eed_0001);
+        let ordinary = [
+            "trace-1",
+            "0198c1c2-6b7a-7d3e-9f10-2a4c6e8b0d11",
+            "x",
+            "fedcba9876543210fedcba98",
+            "request.2026-12-06.0001",
+        ];
+        let (mut pieces, mut given) = (0, 0);
+        for n in 0..GENERATED {
+            let token = format!(
+                "pvd_a_17649{:05}.{}.{}",
+                random.below(100_000),
+                random.hex(64),
+                random.hex(64)
+            );
+            let odds = [6, 12, 24, 48, 96][random.below(5)];
+            let mut text = String::new();
+            for c in token.chars() {
+                match random.below(odds) {
+                    0 => text.push('\\'),
+                    1 => text.push_str("\\u"),
+                    2 => text.push_str("\\U"),
+                    3 => {
+                        text.push_str(["\\n", "\\\"", "\\\\", "\\/", "\\t", "\\b"][random.below(6)])
+                    }
+                    _ => {}
+                }
+                match random.below(4) {
+                    0 => text.push_str(&format!("\\u{:04x}", u32::from(c))),
+                    1 => text.push_str(&format!("\\u{:04X}", u32::from(c))),
+                    _ => text.push(c),
+                }
+            }
+            let body = match random.below(5) {
+                0 => format!("{{\"admission_token\":\"{text}\"}}"),
+                1 => format!("{{\"admission_token\":{text}}}"),
+                2 => text,
+                3 => format!("{{'admission_token':'{text}'}}"),
+                _ => format!("{{\"admission_token\":[\"{text}\",1.5]}}"),
+            };
+            for (i, (at, piece)) in pieces_given(&token, &body).into_iter().enumerate() {
+                given += 1;
+                assert!(
+                    carries(body.as_bytes(), piece.as_bytes()),
+                    "body {n} {body:?}: the piece at {at}"
+                );
+                // Every eighth such piece, one byte short and ended by a byte no reading gives (no
+                // body here holds `~`, written or escaped): no reading gives it, and it is adopted,
+                // so the scan declines no more than the readings give.
+                if i % 8 == 0 {
+                    let near = format!("{}~", &piece[1..]);
+                    assert!(!carries(body.as_bytes(), near.as_bytes()), "body {n}: {at}");
+                }
+            }
+            pieces += token.len() - PIECE + 1;
+            for id in ordinary {
+                assert!(signup(id, &body), "body {n} {body:?}: {id}");
+            }
+        }
+        assert!(given > pieces / 10, "{given} of {pieces}");
+        eprintln!(
+            "D-89 property: {GENERATED} bodies, {pieces} token pieces, {given} given by some \
+             reading and declined, {:?}",
+            started.elapsed()
+        );
+    }
+
     // D-88: a token may stand anywhere in a signup body the handler refuses, so a piece of the
     // value anywhere in the body, escapes decoded, declines the value, also when that text is no
     // token: there requirement 1 wins over requirement 3. Only a body that holds 16 bytes of the
@@ -1023,6 +1320,10 @@ mod tests {
         }
     }
 
+    /// How many times the cost test times each body: three when optimized, for its figures; once
+    /// in an unoptimized build (the repository's check), where it only checks the answers (D-89).
+    const TIMINGS: usize = if cfg!(debug_assertions) { 1 } else { 3 };
+
     /// Times `carries` on `body` for an ordinary value (adopted after the whole pass) and a token
     /// piece (declined where it is met), beside the strict parse of the same body, and prints the
     /// three. Whether the body is accepted is the strict parser's answer.
@@ -1031,7 +1332,7 @@ mod tests {
         fn fastest<T>(run: impl Fn() -> T) -> (T, std::time::Duration) {
             let mut best = None;
             let mut result = None;
-            for _ in 0..3 {
+            for _ in 0..TIMINGS {
                 let started = std::time::Instant::now();
                 result = Some(run());
                 let took = started.elapsed();
@@ -1084,6 +1385,47 @@ mod tests {
             token
         );
         cost("escapes, not JSON, then the token", &escapes, &piece);
+        // D-89: the worst bodies for `readings`, with a 128-byte value whose runs come close to a
+        // piece and never reach one, so every byte updates all 128 lanes and nothing ends early:
+        // every byte a backslash (each one starts a `\\` escape whose lanes land two bytes on),
+        // and `\u` escapes back to back (each one's lanes land six bytes on).
+        // Unoptimized, where these bodies take seconds each, a sixteenth of the limit checks the
+        // same answers; the figures come from an optimized run at the limit.
+        let size = if cfg!(debug_assertions) {
+            LIMIT / 16
+        } else {
+            LIMIT
+        };
+        let near = |c: char| -> String {
+            format!("{}x", c.to_string().repeat(PIECE - 1)).repeat(LONGEST / PIECE)
+        };
+        worst("backslashes only", &"\\".repeat(size), &near('\\'));
+        let units = format!("\"{}\"", "\\u0061".repeat((size - 2) / 6));
+        worst("`\\u` escapes only, in a string", &units, &near('a'));
+        let units = "\\u005c".repeat(size / 6);
+        worst("`\\u005c` (a backslash) escapes only", &units, &near('\\'));
+    }
+
+    /// Times `carries` on `body` for `value`, which it must adopt after reading the whole body,
+    /// beside the strict parse of the same body, and prints the two (D-89).
+    fn worst(name: &str, body: &str, value: &str) {
+        assert_eq!(value.len(), LONGEST);
+        let mut best = std::time::Duration::MAX;
+        let mut strict = std::time::Duration::MAX;
+        for _ in 0..TIMINGS {
+            let started = std::time::Instant::now();
+            assert!(!carries(body.as_bytes(), value.as_bytes()), "{name}");
+            best = best.min(started.elapsed());
+            let started = std::time::Instant::now();
+            let accepted = crate::wire::parse(body.as_bytes()).is_ok();
+            strict = strict.min(started.elapsed());
+            std::hint::black_box(accepted);
+        }
+        eprintln!(
+            "D-89 cost, {name}: {} bytes; decision {best:?} (a 128-byte value, whole body); \
+             strict parse {strict:?}",
+            body.len()
+        );
     }
 
     // API-7 (D-87): no body is read but the customer listener's signup route's.
