@@ -1,25 +1,94 @@
 //! STO-13: explicit local-prototype entry configuration and compatibility checks.
-use crate::store::{Process, Settings, Store, Trace, migration::MigrationOptions};
+use crate::store::{PoolSize, Process, Settings, Store, Trace, migration::MigrationOptions};
 use anyhow::{Context, Result, ensure};
 use std::{env, ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
+// STO-55: "The deployment MUST state the engine's worker count and each replica's read and
+// write request concurrency (OVR-19); the pools are sized from them." The local profile's
+// stated numbers (D-6, provisional):
+/// Engine workers when `PROVISIOND_WORKERS` is unset.
+pub const DEFAULT_WORKERS: usize = 3;
+/// The engine's one compatibility read checkout, shared by its workers' preflight reads.
+pub const ENGINE_READS: usize = 1;
+/// Each `api` replica's read request concurrency.
+pub const API_READ_REQUESTS: usize = 1;
+/// Each `api` replica's write request concurrency.
+pub const API_WRITE_REQUESTS: usize = 1;
+
+/// OVR-17's periodic components as this repository hosts them, with the pools their
+/// transactions and reads draw from. Each holds at most one checkout at a time (STO-55).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeriodicComponent {
+    pub name: &'static str,
+    pub reads: bool,
+    pub writes: bool,
+}
+/// The engine process: the reconciliation loop (OPS-27's resolution sweep, OPS-32's account
+/// sweep and OPS-33's release, one pass at a time) writes; it reads only inside transactions.
+pub const ENGINE_PERIODIC: &[PeriodicComponent] = &[PeriodicComponent {
+    name: "reconciliation",
+    reads: false,
+    writes: true,
+}];
+/// Each `api` replica: housekeeping (API-34's time-to-live sweep and STO-14's retention) and
+/// the funding watcher (the settlement watcher and the halted-invoice cancellation) each read
+/// before they write.
+pub const API_PERIODIC: &[PeriodicComponent] = &[
+    PeriodicComponent {
+        name: "housekeeping",
+        reads: true,
+        writes: true,
+    },
+    PeriodicComponent {
+        name: "funding watcher",
+        reads: true,
+        writes: true,
+    },
+];
+
+/// STO-55: each pool is its stated concurrency plus one checkout per periodic component that
+/// draws from it. Returns the read and write pool sizes.
+pub fn pool_sizes(
+    reads: usize,
+    writes: usize,
+    periodic: &[PeriodicComponent],
+) -> (PoolSize, PoolSize) {
+    let count =
+        |draws: fn(&PeriodicComponent) -> bool| periodic.iter().filter(|c| draws(c)).count();
+    (
+        PoolSize::new(reads, count(|c| c.reads)),
+        PoolSize::new(writes, count(|c| c.writes)),
+    )
+}
+
 /// No deployment defaults are selected by the prototype. This named profile uses
 /// D-6's provisional local fixture settings and cannot contact external providers.
+/// For a process that runs no periodic component (migrate, recovery, test tools): one read
+/// and one write checkout, nothing set aside.
 pub fn local_store(process: Arc<Process>, trace: Trace) -> Result<Store> {
-    local_store_with_write_limit(process, trace, 1)
+    let (read, write) = pool_sizes(1, 1, &[]);
+    local_store_sized(process, trace, read, write)
 }
+/// The `api` replica: its stated request concurrency plus housekeeping and the funding watcher.
+pub fn local_api_store(process: Arc<Process>, trace: Trace) -> Result<Store> {
+    let (read, write) = pool_sizes(API_READ_REQUESTS, API_WRITE_REQUESTS, API_PERIODIC);
+    local_store_sized(process, trace, read, write)
+}
+/// The engine: its stated workers plus its periodic components.
 pub fn local_engine_store(process: Arc<Process>, trace: Trace) -> Result<Store> {
     let workers = env::var("PROVISIOND_WORKERS")
-        .unwrap_or_else(|_| "3".into())
+        .unwrap_or_else(|_| DEFAULT_WORKERS.to_string())
         .parse::<usize>()
         .context("invalid worker count")?;
     ensure!(workers > 0, "worker count must be positive");
-    local_store_with_write_limit(process, trace, workers)
+    let (read, write) = pool_sizes(ENGINE_READS, workers, ENGINE_PERIODIC);
+    local_store_sized(process, trace, read, write)
 }
-fn local_store_with_write_limit(
+fn local_store_sized(
     process: Arc<Process>,
     trace: Trace,
-    write_limit: usize,
+    read: PoolSize,
+    write: PoolSize,
 ) -> Result<Store> {
     ensure!(
         env::var("PROVISIOND_PROFILE").as_deref() == Ok("local-simulator"),
@@ -28,7 +97,7 @@ fn local_store_with_write_limit(
     let connection = database_url()?
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid database connection configuration"))?;
-    Store::new(
+    Store::sized(
         Settings {
             connection,
             designated_name: read_setting("PROVISIOND_STANDBY_NAME")?,
@@ -45,8 +114,8 @@ fn local_store_with_write_limit(
             keepalive_count: 2,
         },
         process,
-        1,
-        write_limit,
+        read,
+        write,
         trace,
     )
 }
@@ -269,6 +338,46 @@ pub(crate) mod child {
 mod tests {
     use super::*;
     use std::{env::VarError, ffi::OsString, os::unix::ffi::OsStringExt};
+
+    /// STO-55 (pvr-x13z): each pool is the stated concurrency plus one checkout per periodic
+    /// component that draws from it; the stated numbers are unchanged.
+    #[test]
+    fn pool_sizes_follow_the_stated_numbers() {
+        assert_eq!(
+            (
+                DEFAULT_WORKERS,
+                ENGINE_READS,
+                API_READ_REQUESTS,
+                API_WRITE_REQUESTS
+            ),
+            (3, 1, 1, 1)
+        );
+        // The engine: its workers plus the reconciliation loop on the write pool.
+        let (read, write) = pool_sizes(ENGINE_READS, DEFAULT_WORKERS, ENGINE_PERIODIC);
+        assert_eq!((read, write), (PoolSize::new(1, 0), PoolSize::new(3, 1)));
+        assert_eq!((read.checkouts(), write.checkouts()), (1, 4));
+        let (_, write) = pool_sizes(ENGINE_READS, 5, ENGINE_PERIODIC);
+        assert_eq!(write, PoolSize::new(5, 1));
+        // The API: one read and one write request plus housekeeping and the funding watcher.
+        let (read, write) = pool_sizes(API_READ_REQUESTS, API_WRITE_REQUESTS, API_PERIODIC);
+        assert_eq!((read, write), (PoolSize::new(1, 2), PoolSize::new(1, 2)));
+        assert_eq!((read.checkouts(), write.checkouts()), (3, 3));
+        // A process with no periodic component keeps one and one.
+        assert_eq!(
+            pool_sizes(1, 1, &[]),
+            (PoolSize::new(1, 0), PoolSize::new(1, 0))
+        );
+        // A component counts only against the pools it draws from.
+        let reader = [PeriodicComponent {
+            name: "reader",
+            reads: true,
+            writes: false,
+        }];
+        assert_eq!(
+            pool_sizes(2, 2, &reader),
+            (PoolSize::new(2, 1), PoolSize::new(2, 0))
+        );
+    }
 
     /// SEC-3, pvr-r7ov: a token setting that is not valid UTF-8 is named, never repeated.
     #[test]

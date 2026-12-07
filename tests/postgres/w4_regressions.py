@@ -670,3 +670,6 @@ def balance_snapshot(w):
 
 
 CASES['w4_balance_snapshot'] = balance_snapshot
+
+from w4_pools import CASES as POOL_CASES  # noqa: E402
+CASES.update(POOL_CASES)

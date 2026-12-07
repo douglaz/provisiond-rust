@@ -55,7 +55,7 @@ impl Store {
                     return Ok(v);
                 }
                 Err(e) => {
-                    drop(deadpool::managed::Object::take(s));
+                    drop(s.take());
                     last = Some(e);
                 }
             }

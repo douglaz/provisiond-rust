@@ -491,8 +491,23 @@ impl State {
                     return Err(error);
                 }
             };
-            tx.rows("SELECT pg_advisory_xact_lock(1347572816,0)", &[])
-                .await?;
+            // STO-55 (D-93): housekeeping is the only other holder of this lock, and on its
+            // reserved checkout it can now hold it beside a signup, through its COMMIT. The
+            // signup has its connection, so a lock wait here is answered as any failure after
+            // the checkout (500 `internal`, retryable; DOM-17 keeps `overloaded` for a refusal
+            // before any transaction), but its admission token is usable again, as it was when
+            // the shared checkout refused it: this is the transaction's first statement, the
+            // session is discarded and no COMMIT is sent, so nothing was written.
+            if let Err(error) = tx
+                .rows("SELECT pg_advisory_xact_lock(1347572816,0)", &[])
+                .await
+            {
+                if lock_wait(&error) {
+                    drop(tx);
+                    admission.release_after_checkout_refusal();
+                }
+                return Err(error);
+            }
             let count: i64 = tx
                 .rows(
                     "SELECT count(*) FROM provisiond.tenants WHERE status='pending'",
@@ -1368,6 +1383,14 @@ fn decode_query(s: &str) -> Option<String> {
 pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     store.compatible_schema().await?;
     let store = Arc::new(store);
+    // STO-55, OVR-17: each periodic component checks out from the checkouts the store sets
+    // aside for it, never from the requests' share; a store without them refuses to serve.
+    let (read, write) = store.pool_sizes();
+    let (reads, writes) = crate::entry::pool_sizes(0, 0, crate::entry::API_PERIODIC);
+    ensure!(
+        read.periodic >= reads.periodic && write.periodic >= writes.periodic,
+        "the store sets aside no checkout for the API's periodic components"
+    );
     let incident = crate::recovery::current(&store).await?;
     trace(json!({"event":"recovery_startup_decision","component":"api","incident":incident}));
     ensure!(
@@ -1429,11 +1452,11 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         None
     };
     let listener = TcpListener::bind(address).await?;
-    let maintenance_store = store.clone();
+    let maintenance_store = Arc::new(store.periodic()?);
     let maintenance_parameters = p.clone();
     let mut maintenance =
         tokio::spawn(async move { housekeeping(maintenance_store, maintenance_parameters).await });
-    let mut funding = tokio::spawn(funding::watch(store, p, rail_address));
+    let mut funding = tokio::spawn(funding::watch(Arc::new(store.periodic()?), p, rail_address));
     let mut funding_observed = false;
     let mut maintenance_observed = false;
     let mut requests = JoinSet::new();
@@ -1654,6 +1677,14 @@ async fn connection(
     http::respond(&mut socket, status, &body, &headers).await
 }
 
+/// STO-55 (D-93): a statement of housekeeping's transaction refused on a lock wait or deadlock.
+fn lock_wait(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(|error| error.code())
+        .is_some_and(|code| matches!(code.code(), "55P03" | "40P01"))
+}
+
 // API-34/42, STO-14/25: only expired pending credentials and settled request records.
 async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
     let component = store.component();
@@ -1688,14 +1719,18 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
                 continue;
             }
         };
-        // STO-54: serialize the live freeze check with new establishment/marks.
-        crate::recovery::lock(&mut tx).await?;
-        if !tx.rows("SELECT id FROM provisiond.recovery_incidents WHERE closed_at IS NULL AND (grace_ends_at IS NULL OR grace_ends_at>transaction_timestamp())", &[]).await?.is_empty() {
-            tx.rollback().await?;
-            continue;
-        }
-        tx.rows("SELECT pg_advisory_xact_lock(1347572816,0)", &[])
-            .await?;
+        // STO-55 (D-93): housekeeping's reserved checkout lets its transaction run beside a
+        // request's, where the one shared write checkout used to keep them apart and skip the
+        // tick. A lock wait (55P03) or deadlock (40P01) before COMMIT skips the tick likewise;
+        // the failed transaction's session is discarded and no COMMIT was sent.
+        let pass: Result<bool> = async {
+            // STO-54: serialize the live freeze check with new establishment/marks.
+            crate::recovery::lock(&mut tx).await?;
+            if !tx.rows("SELECT id FROM provisiond.recovery_incidents WHERE closed_at IS NULL AND (grace_ends_at IS NULL OR grace_ends_at>transaction_timestamp())", &[]).await?.is_empty() {
+                return Ok(false);
+            }
+            tx.rows("SELECT pg_advisory_xact_lock(1347572816,0)", &[])
+                .await?;
         let expired=tx.rows("SELECT e.tenant_id FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE t.status='pending' AND e.expires_at<transaction_timestamp() AND NOT EXISTS(SELECT 1 FROM provisiond.deposits d WHERE d.tenant_id=t.id AND d.expires_at+$1::bigint*interval '1 second'>transaction_timestamp()) ORDER BY e.tenant_id",&[&p.n("finality_seconds")]).await?;
         for row in expired {
             let tenant: String = row.get(0);
@@ -1713,6 +1748,22 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
             "WITH due AS MATERIALIZED (SELECT id,retained_until FROM {SETTLED_RETENTION} eligible), removed AS (DELETE FROM provisiond.operations o USING due WHERE o.id=due.id RETURNING o.id,o.tenant_id,o.created_at,o.kind,o.machine_id) INSERT INTO provisiond.retired_operations(id,tenant_id,created_at,retained_until,kind,machine_id) SELECT o.id,o.tenant_id,o.created_at,due.retained_until,o.kind,o.machine_id FROM removed o JOIN due ON due.id=o.id RETURNING id"
         );
         tx.rows(&purge, &[&p.n("retention_seconds")]).await?;
+            Ok(true)
+        }
+        .await;
+        match pass {
+            Ok(true) => {}
+            Ok(false) => {
+                tx.rollback().await?;
+                continue;
+            }
+            Err(error) if lock_wait(&error) => {
+                component.trace(json!({"event":"housekeeping_tick_skipped","stage":"transaction_lock","error_contexts":error.chain().take(2).map(ToString::to_string).collect::<Vec<_>>()}));
+                drop(tx);
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
         ensure!(
             component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
             "housekeeping unacknowledged"

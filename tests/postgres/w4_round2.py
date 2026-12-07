@@ -243,35 +243,40 @@ def checkout_failure(w):
     # STO-55, STO-7, OVR-18/19; D-70: a pre-transaction checkout failure
     # skips one tick. It does not change sent-COMMIT or fatal-task ownership.
     probe='SELECT to_json(EXISTS(SELECT 1 FROM provisiond.enrolments'
+    response=http(w.h.ports[4],'GET','/v1/balance',None,t['spending_token'])
+    assert response[0]==200,'balance read before the fault'
     tick=w.h.proxy.arm(probe,'reply')
     try:tick.wait()
     finally:tick.release()
-    before=len(api_events(p))
-    gate=w.h.proxy.arm("SELECT jsonb_build_object('balance_sats'",'reply')
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        held=pool.submit(http,w.h.ports[4],'GET','/v1/balance',None,t['spending_token'])
-        try:
-            gate.wait();start=time.monotonic()
-            try:
-                skip=eventually(lambda:next((e for e in api_events(p)[before:]
-                    if e.get('event')=='housekeeping_tick_skipped'
-                    and e.get('stage')=='freeze_read'
-                    and any('whole pool checkout deadline' in c or
+    # D-93 (pvr-x13z): housekeeping's read checkout is reserved, so a held customer read no
+    # longer reaches it (w4_pools_api_read shows that). The fault reaches its own checkout:
+    # the proxy refuses every new transport, then closes every pooled transport of the API, so
+    # housekeeping's next tick must make a new connection and is refused.
+    before=len(api_events(p));marker=len(w.h.events)
+    pooled=[c for c in w.h.proxy.connections if not c['closed']]
+    def refused_checkout(e):
+        contexts=e.get('error_contexts',[])
+        return (e.get('event')=='housekeeping_tick_skipped' and e.get('stage')=='freeze_read'
+                and (contexts[:2]==['pool checkout/create/check','connect authentication']
+                     or any('whole pool checkout deadline' in c or
                             'pool checkout/create/check: Timeout occurred while waiting for a slot' in c
-                            for c in e.get('error_contexts',[]))),None),seconds=1.7)
-            except AssertionError as error:
-                raise AssertionError('held read must cause an actual housekeeping freeze_read checkout failure and skipped tick') from error
-            elapsed=time.monotonic()-start
-            assert .25<=elapsed<2,'checkout fault must occur within the held read call bound'
-            assert not held.done() and not gate.released.is_set(),'customer read must still own the checkout at the skipped tick'
-            assert any(e.get('event')=='pool_checkout_waiting' for e in api_events(p)[before:])
-            assert p.poll() is None and w.api is p,'checkout failure must preserve the same API process'
-            w.h.event('housekeeping_checkout_failure_observed',read_reply_held_seconds=elapsed,
-                      checkout_ms=250,call_ms=2000,session=gate.connection['pid'],
-                      api_pid=p.pid,process_alive=True,request_pending=True,skip=skip)
-        finally:gate.release()
-        response=held.result(timeout=5)
-    assert response[0]==200,'held real read must complete after read capacity is restored'
+                            for c in contexts)))
+    w.h.proxy.refuse_after=len(w.h.proxy.connections)
+    try:
+        for c in pooled:w.h.proxy.close_connection(c,'housekeeping_checkout_fault')
+        start=time.monotonic()
+        try:
+            skip=eventually(lambda:next((e for e in api_events(p)[before:] if refused_checkout(e)),None),seconds=2.5)
+        except AssertionError as error:
+            raise AssertionError('a refused new connection must cause an actual housekeeping freeze_read checkout failure and skipped tick') from error
+        elapsed=time.monotonic()-start
+        refused=[e for e in w.h.events[marker:] if e.get('event')=='fault_activated' and e.get('fault')=='connection_refused']
+        assert pooled and refused,'the case must have closed the pooled transports and the proxy refused a new one'
+        assert p.poll() is None and w.api is p,'checkout failure must preserve the same API process'
+        w.h.event('housekeeping_checkout_failure_observed',closed_transports=[c['pid'] for c in pooled],
+                  refused_connections=len(refused),seconds_to_skip=elapsed,checkout_ms=250,
+                  api_pid=p.pid,process_alive=True,skip=skip)
+    finally:w.h.proxy.refuse_after=None
     # STO-55: observe two actual later housekeeping reads on the restored
     # checkout, including their completed protocol replies, without restarting.
     resumed=[];cursor=len(w.h.events)

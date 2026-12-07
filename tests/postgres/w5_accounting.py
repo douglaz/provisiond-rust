@@ -12,7 +12,7 @@ def observer_contract(w,p):
     generation=events(p,'generation_advanced')[0]
     assert rows.index(lock)<rows.index(observer)<rows.index(generation)
     assert any(e['event']=='session_admitted' and e['session']==pid for e in rows[:rows.index(observer)])
-    assert pid!=lock['session'] and observer['startup_sessions']==7 and observer['ordinary_capacity']==21
+    assert pid!=lock['session'] and observer['startup_sessions']==8 and observer['ordinary_capacity']==21
     assert not events(w.api,'commit_observer_started')
     statements=[e for e in w.h.events if e['event']=='bytes_transmitted' and e.get('session')==pid]
     assert statements and not any(e.get('query','').startswith(('BEGIN','UPDATE','INSERT','COMMIT')) for e in statements)
