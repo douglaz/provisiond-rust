@@ -83,6 +83,18 @@ def credited(w, deposit):
 def engine_probe(w, case):
     """The core probe, built as w4_preflight builds it, with the engine stopped."""
     w.stop_engine()
+    # In the whole workflow phase these cases share the database with every earlier case, and the
+    # real reconciliation pass reads all of it. The product writes a machine's meter seed in the same
+    # transaction as the machine (src/store/business.rs); a machine row copied by test SQL has none
+    # (w4_balance_snapshot's copies), and a pass that finds such a copy gone stops at "billable machine
+    # must have a seed". Give any such row the seed the product would have written, so the pass meets
+    # only states the product can make.
+    seeded = w.h.sql("WITH s AS (INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark) "
+                     "SELECT 'machine',m.id,to_char(m.meter_seed_at AT TIME ZONE 'UTC','YYYY-MM'),m.meter_seed_at "
+                     "FROM provisiond.machines m WHERE m.meter_seed_at IS NOT NULL AND m.meter_stopped_at IS NULL "
+                     "AND NOT EXISTS(SELECT 1 FROM provisiond.meter_totals t WHERE t.subject_kind='machine' AND t.subject_id=m.id) "
+                     "ON CONFLICT DO NOTHING RETURNING subject_id) SELECT count(*) FROM s")
+    w.h.event('pool_seedless_machine_rows_seeded', case=case, rows=int(seeded))
     w.h.run(['cargo', 'build', '--example', 'core-probe', '--features', 'store-test-hooks', '--locked'], timeout=120)
     executable = w.h.target / 'debug/examples/core-probe'
     w.h.event('workflow_binary_started', component='core-probe', case=case,

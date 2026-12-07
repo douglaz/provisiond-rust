@@ -5027,6 +5027,11 @@ unchanged; no migration, no new dependency, no new setting.
       base too), and a real reconciliation pass completes with no retry (fails on the base);
     - `w4_pools_engine_workers`: with a reconciliation pass held in its first transaction's COMMIT,
       every worker's checkout is obtained (fails on the base);
+    - both engine cases first give any machine row without a meter seed the seed the product writes
+      with every machine (`src/store/business.rs`, in the machine's own transaction): in the whole
+      workflow phase they share the database with every earlier case, and `w4_balance_snapshot` copies
+      a machine row by SQL without one, which the real reconciliation pass, reading all of it, met as
+      "billable machine must have a seed" and stopped (see the runs);
     - `w4_pools_api_write`: with the stated write request held, one more is refused `overloaded`
       with no BEGIN forwarded (passes on the base too), and the funding watcher credits a settled
       deposit and housekeeping deletes an expired signup while it is held (fails on the base);
@@ -5068,7 +5073,8 @@ unchanged; no migration, no new dependency, no new setting.
   user manager. Every command ran in its own capped user unit; every cargo command used a cargo home of
   the packet's own, offline, whose crate registry links the user's existing one, as in D-87; nothing was
   fetched.
-  - `nix develop --command bash tools/check.sh` exited 0 in 22.9 s (`gate7`, 67 library tests); the
+  - `nix develop --command bash tools/check.sh` exited 0 in 67.2 s (`gate8`, after the test repair) and
+    in 22.9 s (`gate7`, 67 library tests); the
     same command on the base exited 0 in 51.8 s (`gate0-base`, 64 library tests). On earlier copies
     `gate1` and `gate3` to `gate6` exited 0, and `gate2` exited 1 at `cargo fmt --check` on one
     expression, which `cargo fmt` then rewrapped.
@@ -5077,14 +5083,27 @@ unchanged; no migration, no new dependency, no new setting.
   - `python3 -m py_compile` on the changed and new test files exited 0.
   - The packet's pin and conformance check, a script kept outside the repository, run as
     `python3 -I <pincheck> <specification clone> <candidate checkout> <base commit> <base checkout>`,
-    exited 0 on this record as it stands (`p14-pincheck`), and on earlier copies (`p1-pincheck` to
-    `p8-pincheck`, `p10-pincheck` to `p13-pincheck`); `p9-pincheck` exited 1 on a copy in which a text replacement had
+    exited 0 on this record as it stands (`p15-pincheck`), and on earlier copies (`p1-pincheck` to
+    `p8-pincheck`, `p10-pincheck` to `p14-pincheck`); `p9-pincheck` exited 1 on a copy in which a text replacement had
     also changed a line of D-90, since restored. Beside
     the checks of D-91's copy (the lock, the pin constants, every pinned citation, the public text and
     the allowed paths), it checks that this record is one record after D-92 and before D-6's, that
     `docs/decisions.md` changes nowhere else, that D-6, D-12, D-70 and D-87 to D-92 are unchanged, that
     this record cites STO-55, OVR-17, OVR-18, OVR-19, OPS-47, DOM-17 and STO-7 at the pin, and that
     `docs/scope.md` changes in its pool-size sentence only.
+  - The full suite on the committed candidate (the project's run, in memory) failed in the workflow
+    phase at `w4_pools_engine_periodic`'s reconciliation assertion: the pass obtained its reserved
+    checkout, then retried until the Store-retry bound on "billable machine must have a seed", for the
+    `failed` copy `w4_balance_snapshot` had inserted by SQL just before; no product path writes a machine
+    without its seed. The cases after it in the phase (`w4_pools_engine_workers` to
+    `w4_pools_housekeeping_lock`, and `w4_retention`) did not run there. With the repair above, the
+    whole workflow phase, `python3 tests/postgres/harness.py --phase workflow --seed 20261207` on disk in
+    a capped user unit, exited 0 in 303.6 s (`j1`): the setup seeded the two copied rows, the pass
+    completed with no retry, and every case of the phase ran. The same command on the committed
+    candidate before the repair, on disk (`j0`), exited 1 after 217.5 s in `w4_preflight`, earlier in
+    the phase, at an engine startup checkout deadline of D-86's disk-timing class, before the new
+    cases ran. The two repaired cases exited 0 focused (`j2`) and 1 at their own assertions on the base
+    with this change's test files (`red8`, the pass refused at the pool checkout).
   - Focused cases, `python3 tests/postgres/harness.py --phase <phase> --case <case> --seed 20261207`,
     each in one capped user unit with port base 25500 and its harness root on the plain disk, the two
     build variants built once per unit and reused by each case as the harness's own phases reuse them:
@@ -5182,15 +5201,16 @@ unchanged; no migration, no new dependency, no new setting.
     a clean checkout of the commit that holds this change). They are made after this record was
     written and were not run when it was written.
   - Raw records, the driver's summaries included, are kept outside the repository, in the packet's run
-    folders `gate0-base`, `gate1` to `gate7`, `unit1` to `unit4`, `p1-pincheck` to `p14-pincheck`, `f1`
-    to `f7`, `g1`, `g0-base`, `h1` to `h3`, `b0`, `red1` to `red7`, the driver folders `d1` to `d21`,
+    folders `gate0-base`, `gate1` to `gate8`, `unit1` to `unit4`, `p1-pincheck` to `p15-pincheck`, `f1`
+    to `f7`, `g1`, `g0-base`, `h1` to `h3`, `j0` to `j2`, `b0`, `red1` to `red8`, the driver folders `d1` to `d21`,
     and `b1` and `a1`.
 - **Added iteration time.** The per-iteration check runs the repository's check and the W7 and
   controls phases; it gains the three unit tests (the library tests took 11.70 s in `gate7`, 16.49 s
   in `gate5` and 18.86 s in `gate6` against
   13.03 s for the base's in `gate0-base`, with the host's load at about 25; the tests themselves take
   under half a second, `unit2`) and nothing else: the seven focused cases belong to the workflow phase,
-  which only the full suite runs, where they add about 106 s. The per-iteration check stays under its
+  which only the full suite runs, where they add about 106 s (the whole phase took 303.6 s on disk in
+  `j1`). The per-iteration check stays under its
   20-minute limit.
 - **`w4_api_checkout`'s fault.** The project chose, on 2026-12-07, to keep the case and change only
   its fault (above) rather than drop its fault half or stop reserving housekeeping's read checkout.
