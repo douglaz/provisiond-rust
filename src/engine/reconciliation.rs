@@ -121,7 +121,7 @@ impl Engine {
                 .expect("credential state")
                 .contains(account))
     }
-    async fn credential_result(
+    pub(super) async fn credential_result(
         &self,
         component: &Component,
         account: &str,

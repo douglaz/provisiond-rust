@@ -5219,6 +5219,342 @@ unchanged; no migration, no new dependency, no new setting.
   single read checkout (250 ms bound) with customer reads" describes the base; after this record
   housekeeping reads through its reserved checkout. D-33 is not rewritten.
 
+### D-94. The engine refreshes each account's stored offer listing
+
+**Project decision 2026-12-07 (pvr-e0vd).** "Yes, start pvr-e0vd", as one bounded packet, simulator only,
+with the usual live test. The defect, at the base `0f77767`: admission reads the account's stored listing
+and refuses a create when there is none or when its `read_at` is older than the profile's listing age,
+and nothing under `src/` wrote `provisiond.offer_listings`; the tests wrote the row by SQL, and a service
+left running refused every create once the listing aged out. No migration (the table, its key and the
+application role's insert and update grant exist since migration 0002), no new dependency, no change to
+the pin.
+
+- **The clauses.**
+  [OPS-51](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/03-operation-lifecycle.md#L2062):
+  "A refresh pass MUST read every account declaring `list_offers` at least once per stated offer-listing
+  refresh interval, except while that credential is subject to the authentication stop", quoting
+  [PRV-41](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/02-provider-contract.md#L1268):
+  "A driver MUST therefore treat an `authentication` failure as terminal for that credential, MUST NOT
+  re-attempt it on a schedule, and MUST surface it for an operator (`OPS-26`)".
+  [STO-60](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L702):
+  "`read_at` is the dispatch instant of the successful driver List offers call. Every successful driver
+  List offers read MUST publish its complete result to the account's row, replacing an existing row only
+  when the incoming `read_at` is later. A failed read MUST leave the row unchanged. The read's caller
+  publishes the result, outside the driver read", with
+  [PRV-50](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/02-provider-contract.md#L122)
+  ("The driver's List offers MUST be read-only under `PRV-12`'s guarantee") and
+  [PRV-12](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/02-provider-contract.md#L228).
+  [OVR-17](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/00-overview.md#L272)
+  places the "Offer-listing refresh (`OPS-51`)" in "`engine`, running in the engine process" and points to
+  [OPS-50](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/03-operation-lifecycle.md#L2042)
+  ([its row](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/00-overview.md#L300)).
+  [OVR-19](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/00-overview.md#L366)
+  registers "Offer-listing refresh interval | `OPS-51` | finite, positive duration, shorter than the
+  offer-listing age | yes"
+  ([line 397](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/00-overview.md#L397))
+  beside the offer-listing age of
+  [API-7](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L172)
+  ([line 396](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/00-overview.md#L396)),
+  and "Startup MUST validate every startup-validated row and refuse to run on a missing or out-of-range
+  value". API-7's stale-listing refusal
+  ([line 292](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L292))
+  applies "If the tail has collected no refusal".
+  [STO-55](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L291)
+  sizes the engine's pool with "one per periodic component that runs in the engine process" and forbids a
+  component to "hold two transactions at once" or "a transaction open across a provider, rail or
+  rescue-host call".
+  [OPS-26](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/03-operation-lifecycle.md#L2136)
+  is the operator surface PRV-41 names.
+- **What the pass reads and publishes, and when** (`src/engine/listing.rs`, `Engine::refresh_listings`,
+  run by the engine's loop `refresh_listings` in `src/bin/engine.rs`). It reads every account of the
+  engine's configured catalog whose descriptor declares `list_offers`, one at a time, through the
+  driver's List offers (the simulator's `/offers`, a request that carries no operation). For each account
+  due: a generation-checked transaction reads the account's durable status; the call is made with no
+  transaction open and no checkout held; `read_at` is the engine's clock immediately before the call is
+  sent (microseconds); a reply that is a JSON array is the complete result and is published in its own
+  generation-checked transaction, `INSERT … ON CONFLICT (provider_account) DO UPDATE … WHERE
+  offer_listings.read_at < EXCLUDED.read_at`, so a stored row is replaced only by a later read in the same
+  statement that compares them. A failed call (any error, the read bound's timeout included) or a reply
+  that is not an array publishes nothing and is printed (`offer_listing_read_failed`, `row_unchanged`).
+  - **When.** Each account is read again half a refresh interval after its previous read was dispatched,
+    whether that read succeeded, failed or was skipped for the stop (`ListingRefresh::period`,
+    `ListingSchedule`); no failed read is retried sooner. The pass's first tick runs as soon as the engine
+    has started, beside the dispatch and reconciliation loops: one transaction reads every stored
+    `read_at`; an account with no row, or a row half an interval old or older, is read at once, and one
+    read less than half an interval ago by an earlier engine process is read half an interval after that
+    read. So a fresh service has a listing within one call per account, not after an interval, and a
+    restarted engine does not read every account again at each start.
+- **The authentication stop** (packet findings F1). This base records the stop for every driver call in
+  `Engine::credential_result` (D-53, D-55): an in-process latch that stops new calls at once, the durable
+  status `credentials_rejected` that keeps the stop across restarts, and the engine line
+  `provider_credentials_rejected` with the account, the path and `scheduled_retry: false`. The pass uses
+  the same means: its List offers result goes through `credential_result`, so an `authentication` failure
+  on List offers is recorded and printed as on any other call, and before each read it checks the latch
+  and the durable status and does not read a `credentials_rejected` (or `terminated`) account
+  (`offer_listing_read_skipped`, `scheduled_retry: false`). Admission already refuses a create on an
+  account whose status is not `healthy` (409 `conflict`, `state`), before the listing's age is looked at.
+- **The setting.** `listing_refresh_seconds` in the local profile (`PROVISIOND_LOCAL_PARAMETERS`), beside
+  `listing_age_seconds`, in whole seconds as the listing age is stated: required, a positive integer no
+  larger than the profile's other values may be, and shorter than the listing age (`local::Parameters::new`,
+  `ListingRefresh::from_profile`). The engine now loads and validates the same profile the API does, after
+  `--check-schema` and its startup-wait setting and before the pre-lock recovery check, the startup lock
+  and the generation advance; a profile without the value, or with zero, a negative, a fraction, text, a
+  value JSON cannot hold, one equal to or longer than the listing age, refuses to start, printing the
+  setting's name and the engine's existing startup alarm. The API validates it too, as it validates every
+  value of the profile. The local fixture profile (`tests/postgres/workflow.py`) states 1800 s beside its
+  3600 s listing age: a read every 900 s keeps a stored listing at most about 900 s old after each
+  successful read and about 1800 s after one failed read, inside the age admission enforces; and in the
+  suite an engine start reads only rows 900 s old or older, which no existing case leaves before an
+  engine start within a phase. The live driver states 30 s and 10 s.
+- **Its place in the pools (D-93).** `src/entry.rs` lists the component in `ENGINE_PERIODIC` as
+  "offer-listing refresh", drawing from the write pool only (its status and stored-listing reads are inside
+  its transactions), so the sizes follow by construction:
+
+  | Process | Read pool | Write pool | Before |
+  |---|---|---|---|
+  | engine, `PROVISIOND_WORKERS` unset | 1 (1 + 0) | 5 (3 workers + 2) | 1 and 4 |
+  | engine, `PROVISIOND_WORKERS=n` | 1 | n + 2 | 1 and n + 1 |
+  | API, migrate, recovery, test probes | unchanged | unchanged | |
+
+  D-93's consumers table gains one row:
+
+  | Process (store) | Pool | Consumer | Kind | Where |
+  |---|---|---|---|---|
+  | engine | write | the offer-listing refresh: the stored-listing read on its first tick, then per due account a status read and, after a successful call, the publication, one transaction at a time; no transaction or checkout across the List offers call | periodic (one) | `src/bin/engine.rs:92`, `src/engine/listing.rs:155`, `:214`, `:234`, `:265` |
+
+  It holds at most one checkout at a time: its transactions run one after another through one fenced
+  periodic component whose permit is held by an open transaction and refused to the external call while
+  one is open (`Component::begin_entry`, `Component::external`, `Client::call`). The engine's startup check
+  against `max_connections` adds its pools as before: 1 + 5 + 3 = 9 at three workers (8 before); the local
+  budget of D-93 becomes engine 8 steady and 9 at startup, API 6, against 21 ordinary connections, 17 with
+  the offline migrator and its waiting runner, leaving 4 for operator, fixture and replication-test headroom.
+- **OPS-50**, as the reconciliation loop honours it: every transaction of the pass is begun by the fenced
+  periodic component (`EngineDatabase::periodic_component`), whose first statement reads `STO-59`'s row
+  `FOR SHARE` and compares it with the engine's own generation, exiting on a mismatch
+  (`src/store/component.rs:108`); the status read that licenses each List offers call is such a
+  transaction; the pass checks `ensure_new_work` at each tick that has an account due and before each
+  account (`src/engine/listing.rs:144`, `:180`), so after a detected lock loss it begins nothing (a tick
+  with nothing due touches neither the store nor the lock observation); a store error past
+  the Store-retry bound makes the engine fatal, and the loop's error ends the engine through the same lock
+  observation and exit as the reconciliation loop's (`src/bin/engine.rs:92`).
+- **Unchanged.** What admission and dispatch read from the row and every refusal they answer (no listing
+  and an old listing: 502 `provider` "stored offer listing too old"; a missing capability; an account that
+  is not healthy), with the same statuses and bodies; the listing age; the reconciliation, dispatch and
+  observation loops and their intervals; the worker count; the checkout bound and every store timeout; the
+  alarm; every other request's status and body. The simulator is unchanged: the cases and the live driver
+  use its existing `offers`, `authentication_fault`, `deadline_delay` and `hold-offers` controls and its
+  journal.
+- **Existing cases the pass can reach** (every engine the suite starts now runs it). The pass reads an
+  account at an engine start only if its stored row is half an interval (900 s with the fixture's profile)
+  old or missing, and again only 900 s later; a refresh call carries no operation.
+  - Cases that write the listing by SQL and depend on the row as written: the workflow phase's main flow
+    (`worker_refusals`, the zero-unit create, `admission_refusals`' stale and fresh rows), `w4_price`,
+    `w4_settlement`, `w4_stop_cost`, and W6's `dedicated_account` cases (`w6_r5`, `w6_c4_*`,
+    `w6_e2_*`); W6's legacy cases (`w6_c2_failed`, `w6_c2_unresolved`) rebuild the schema with an account
+    and no listing. Each writes the row fresh (or the fixture did at setup) and changes the simulator's
+    offers away from the row before an engine start; the pass would publish the simulator's offers only for
+    a row 900 s old, so these rows stay as written. The legacy cases' account, with no row, is read once at
+    the engine's start and gets the simulator's offers; they create nothing on it and assert nothing about
+    its listing. Kept by: the fixture profile's value (1800 s). Shown by their runs below, with no refresh
+    call in their simulator journals except the legacy cases' one read per engine start.
+  - Cases that count the engine's sessions, BEGINs or statements: `w5_accounting` pins the engine's startup
+    session count, which is its pool sizes plus three; it changes from 8 to 9 and nothing else (as D-93
+    changed it from 7 to 8), its other assertions unchanged. W5's supersession cases (no BEGIN after the
+    generation moved) and `w4_pools_*` (no BEGIN before an `overloaded` refusal, with the engine stopped)
+    count forwarded statements after a marker; the pass begins nothing after a supersession (its
+    component's generation check exits first) and runs no transaction between an engine's first tick and
+    its next due read. Kept by: construction, and the fixture profile; shown by their runs below.
+  - Cases that count the simulator's calls: they filter the journal by the operation (the refresh's calls
+    carry none) or by account. The PRV-41 cases (`w6_r5`, `w6_c4_*`, `w6_e2_*`) require no call to the
+    rejected account after its rejection and later calls to the other: the pass's latch and durable stop
+    keep the first, and with fresh rows it makes no call at their engine starts; `w4_round2`'s busy
+    enrolment requires the whole journal unchanged while the engine is stopped. Kept by: the stop (the
+    candidate's own means) and the fixture profile; shown by their runs below.
+  - Engine starts outside the workflow fixture: `core.py`'s startup contracts (the oversized worker
+    budget must be refused at the capacity check), `ownership.py`'s supported startup, and every engine
+    `core.binary()` runs (`ownership.py`'s refusals of unsupported schemas, W7's legacy recovery incident,
+    each asserting the refusal that follows the profile) now pass the fixture's profile
+    (`core.engine_profile`), and the workflow fixture passes its own profile to every engine it starts
+    (`Workflow.start`); the missing-startup-wait case passes none and is still refused at that setting,
+    which the engine reads first. Assertions unchanged.
+  - Two pinned numbers follow from the pool sizes by construction and change by the one reserved checkout,
+    as D-93's did: `entry::tests::pool_sizes_follow_the_stated_numbers` (the engine's write pool 3 + 2, and
+    the component list) and `w5_accounting`'s startup sessions (9). The packet's brief asked for no
+    assertion changed; these two are the sizes the brief's item 4 makes follow.
+- **Limits** (the packet's findings file, kept outside the repository, gives the readings).
+  - One account at a time: a held or slow provider delays the next account's read by up to the read
+    bound (`read_seconds`, 1 s locally). The gap between two published reads of an account stays within
+    the interval while the listing accounts' read bounds and transactions together stay under half an
+    interval; two failed reads in a row leave a gap of one and a half intervals.
+  - `read_at` is the engine's clock and admission compares it with the database's; a deployment whose
+    clocks differ shifts the listing's apparent age by the difference. A stored `read_at` in the future
+    (a clock set ahead, a hand-written row) defers the next read and, as STO-60 says, is not replaced
+    until a read dispatched after it.
+  - The catalog is read once at the engine's start, as the reconciliation loop's: an account configured
+    later is refreshed after the next engine start.
+  - The pass skips `terminated` accounts as well as stopped credentials (findings F2): `terminated` is
+    written once and refused by admission and dispatch whatever its listing; it reads `account_unreachable`
+    accounts.
+  - The operator sees the stop as for every other driver call: the engine's event line and the status
+    row; no operator route lists account status (D-55).
+  - Other successful List offers reads still publish nothing: the worker's re-read before ordering and
+    recovery's step 1 (STO-60's "Every successful driver List offers read"); older than this record, left
+    as a follow-up.
+  - The live test's step 7 asks for the stale-listing refusal on the stopped account once its listing ages
+    out; admission answers that account's create with the refusal for an account that is not healthy,
+    which precedes the listing's age (API-7's tail), as on the base for any authentication failure. The
+    driver checks the 409; the difference is the packet's findings F8.
+  - The engine now requires `PROVISIOND_LOCAL_PARAMETERS`. `README.md`'s list of what an ordinary engine
+    requires (outside this change's paths) and the release runbook's list of the engine's settings
+    (`docs/release.md`, left unchanged by this bounded change) do not name it yet; a follow-up.
+- **Tests.**
+  - `src/engine/listing.rs`, unit tests `the_interval_is_the_profiles_and_a_read_is_due_every_half_interval`,
+    `the_first_pass_follows_the_stored_listing` and `each_attempt_is_followed_by_the_next_a_period_later`
+    (the schedule: half the interval, the first tick from the stored ages, a `read_at` in the future, every
+    attempt followed by the next a period later, the sleep, a period beyond the clock's range);
+    `src/local.rs`, `the_refresh_interval_is_stated_positive_finite_and_shorter_than_the_listing_age`
+    (missing, 0, -1, 1.5, 1e300, text, null, beyond 2^53, equal, longer; 1, 1800 and 3599 valid);
+    `src/entry.rs`, `pool_sizes_follow_the_stated_numbers` (the component list and the engine's 3 + 2).
+  - `tests/postgres/w4_listing.py`, six focused cases of the workflow phase, run as
+    `python3 tests/postgres/harness.py --phase workflow --case <case>`; the four that run the real
+    engine set short values through the profile and observe the rows through the harness's own session,
+    the simulator's journal (a refresh call carries no operation) and the engine's lines:
+    - `w4_listing_fresh` (the bead's acceptance): with the table emptied and nothing written to it,
+      listing age 6 s and interval 4 s, both accounts have a row read after the engine's start within the
+      interval, a create is admitted, `read_at` advances with no gap over 5 s, a create is admitted more
+      than the listing age after the first row, both creates succeed;
+    - `w4_listing_publication` (STO-60): a read later than the stored row replaces it; with a stored
+      `read_at` an hour ahead, the next read of that account is made and leaves the row unchanged
+      (`offer_listing_not_replaced`) while the other account's row is replaced; one refresh call withheld
+      past the 1 s read bound (the simulator's `deadline_delay`) fails at the bound and the row stays as it
+      was until that account's next read, which replaces it;
+    - `w4_listing_stop`: with List offers for one account answered `authentication`, that account's
+      refresh call is rejected once, no call of any kind reaches it for three intervals while the other
+      is read and published, its status is `credentials_rejected` and the engine printed the stop; after a
+      restart with the fault removed it is still not read;
+    - `w4_listing_setting`: profiles without the value, with 0, -1, `"Infinity"`, a JSON `Infinity`, 1.5,
+      3600 (equal) and 7200 (longer) each stop the engine before its startup lock, the generation unchanged,
+      the refusal naming the setting (but the unparsable file's); a valid 5 s interval starts the engine
+      and its pass;
+    - `w4_listing_pool_workers` (core probe): with the worker count's write checkouts held, one more is
+      refused at the bound and the refresh pass (`listing_refresh`) publishes both accounts with no retry;
+    - `w4_listing_pool_held` (core probe): while the simulator holds the refresh's List offers reply
+      (`hold-offers`), both reserved periodic checkouts are free and no application session is in a
+      transaction; the same observation shows one taken while a reconciliation pass is held in its
+      COMMIT; the pass publishes once the reply is released.
+    The core probe gains `listing_refresh`, `listing_refresh_start`, `listing_refresh_join` and
+    `periodic_free` (`Engine::test_periodic_free`, under the test-hooks feature), and the case list of
+    `tests/postgres/harness.py` the six names.
+- **Runs, 2026-12-07,** on base `0f77767` plus this change before commit. Tools: Nix 2.35.6, Python
+  3.14.7, PostgreSQL 18.6, rustc 1.97.1, cargo 1.97.0, systemd 262, each command in its own capped user unit
+  with the packet's own offline cargo home; nothing was fetched. Focused and whole-phase runs used port base
+  25500 and a harness root on the plain disk, seed 20261207; the host's one-minute load was 5 to 45.
+  - `nix develop --command bash tools/check.sh` exited 0 in 34.1 s (`gate3`, 76 library and unit tests);
+    `gate2` exited 0 on the copy before the idle-tick change and `gate1` exited 1 at `cargo fmt --check`,
+    which `cargo fmt` rewrapped. `nix develop --command cargo test --locked --all-features --lib -- entry::
+    store:: engine:: local::` exited 0 (14 tests, `unit2`; `unit1` on the earlier copy).
+    `nix develop --command cargo build --bins --locked` exited 0 (`build1`). `python3 -m py_compile` on
+    the changed and new test files exited 0.
+  - The packet's pin and conformance check, a script kept outside the repository, run as
+    `python3 -I <pincheck> <specification clone> <candidate checkout> <base commit> <base checkout>`: it
+    checks the lock, the pin constants, every pinned citation, the public text and the allowed paths, that
+    this record is one record after D-93 and before D-6's and the only change to this file, that D-6, D-12,
+    D-53, D-55, D-70 and D-87 to D-93 are unchanged, that this record cites OPS-51, STO-60, OVR-17, OVR-19,
+    STO-55, OPS-50, PRV-41 and PRV-50 at the pin, that `docs/scope.md` changes only in lines about the
+    stored listing, and that `src/api/`, `src/engine/dispatch.rs`, `src/pricing.rs`, the migrations and the
+    simulator are unchanged. It exited 0 on this record as it stands (`p4-pincheck`; `p1-pincheck` to `p3-pincheck` on copies before review rounds 1 to 3).
+  - Focused cases on this change: the six new cases exited 0 (9.4 to 28.3 s each, `f6`, with the
+    precondition below; 15.9 to 38.2 s in `f4` before it); the W6 cases of the list above (`w6_r5`,
+    `w6_c4_search`, `w6_c4_get`, `w6_c4_constraints`, `w6_e2_offers`, `w6_e2_keys`, `w6_e2_order`,
+    `w6_e2_key_cleanup`, `w6_e2_delete`, `w6_c2_failed`, `w6_c2_unresolved`, `w6_read_stamps`) exited 0
+    (13.1 to 58.8 s, `f4`). Their simulator journals hold no List offers call without an operation but the
+    legacy cases' (one and two, at an engine start on a schema rebuilt with no listing). `f1` and `f2` ran
+    the same cases on the copy before the idle-tick change, with the same results.
+  - Whole phases on disk (`python3 tests/postgres/harness.py --phase <phase> --seed 20261207`):
+    - workflow (holds the new cases) exited 0 in 302.4 s on the current test files (`f9`), every case of
+      the phase run, the six new ones among them, and in 314.4 s before review round 1's edit of
+      `w4_listing_pool_held` (`f7`). Its earlier runs: `f6` exited 1 in 186.7 s in `w4_preflight`, before the new cases,
+      where the core probe's one dispatch claimed a delete an earlier case had left queued instead of the
+      iteration's create, so the case's gate on that create's tenant read never activated (no refresh call
+      or publication anywhere in that run); `f7` was its one rerun. `f5` exited 1 at the new cases' own
+      precondition, which required exactly two listing accounts where an earlier case of the phase leaves a
+      third (`sim-secret-error`, its credential stopped); the precondition now requires the fixture's two
+      among them, and publication is compared on the two. `f4` exited 1 in `w4_enrolment_retry`, before the
+      new cases and with the engine stopped, where the paced resend met the API's 250 ms checkout deadline
+      again at a host load of 45; `f2` (the copy before the idle-tick change) exited 1 in
+      `w4_read_deadline`, before the new cases, where the simulator journalled the delayed order's
+      acceptance 1.1 s and its resource 2.6 s after the delay and the engine's 5 s call bound expired; both
+      are stops of D-86's disk-timing kinds.
+    - W5 (holds `w5_accounting`) exited 0 in 154.3 s and core (holds the changed engine starts) in 107.9 s
+      (`f4`); on the earlier copy W5 exited 0 in 142.9 s and core exited 1 in `ownership.startup`, whose
+      engine started through `core.binary()` had no profile and was refused before the schema check it
+      asserts, which `core.binary()` now gives it (`f2`).
+    - W7 (no case added or changed; run because every engine start now reads the profile): inconclusive.
+      `f4` exited 1 in 763.2 s with 20 of 23 children passed: `w7_supersession` and `w7_lossy_widened`
+      stopped where the `recovery` binary met its pool checkout deadline, and `w7_paused` where a harness
+      `psql` command timed out after 12 s; its rerun `f5` exited 1 in 807.2 s with 22 of 23 passed,
+      `w7_close` stopped where the `recovery` binary met the same deadline. These are D-86's kinds, in a
+      binary this change does not touch, with the engine stopped; no engine of either run had a listing
+      due or published one, and `w7_legacy_upgrade` (whose engine `core.binary()` now gives the profile)
+      passed in both. Not rerun again; the per-iteration check runs W7 in memory (D-85), which only the
+      project runs.
+  - Red runs. In a clone of the base with only the test changes applied, but the core probe's (the
+    probe's new commands call the pass, which the base does not have, and the invocation builds every
+    example), each of the six new cases exited 1 at its own assertion: `w4_listing_fresh`,
+    `w4_listing_publication`, `w4_listing_stop`, `w4_listing_setting` (every variant started the base's
+    engine, which advanced the generation) and `w4_listing_pool_workers` (`red2`), and
+    `w4_listing_pool_held` at its first, the refresh read never reaching the provider (`red3`, after the
+    case read the probe's replies without requiring them; in `red2` it stopped at the probe's reply to the
+    unknown `periodic_free`). `red1` ran an earlier test copy with `red2`'s results. On this change the six
+    exited 0 again after those edits (`f8`, 16.4 to 40.1 s).
+  - The live driver (the packet's, not a file of this repository) starts the checkout's own harness with
+    a profile of listing age 30 s and refresh interval 10 s, skips the fixture's insert of the listing rows
+    and drives the API over HTTP; it reads the rows, the simulator's journal and the processes' lines with
+    its own database session and the harness's controls. Each run is its own capped user unit, whose
+    command is `python3 -I <driver> <base checkout> <out> --expect failing` in failing mode and
+    `python3 -I <driver> <candidate checkout> <out>` in passing mode, where `<driver>` is the packet's
+    driver and `<out>` a new run folder that receives `summary.json`; one deadline of 1200 s bounds the
+    run, and its cleanup runs also on a timeout or a stop. In failing mode the driver writes one row per
+    account by SQL just before the engine starts and requires the first create admitted, no List offers
+    call and an unmoved `read_at` while the listing age passes, and the next create refused with the
+    stale-listing refusal (502, whole body); in passing mode it requires steps 1 to 7 of the packet's live
+    test (the rows within one interval of the start, observed within it by the database's clock and tied
+    to refresh calls; creates admitted at the start and past the listing age, each with master's whole
+    reply including its reserve and priced from the row read just before; both rows at every sample and no
+    gap between two `read_at` values and no row age, at any sample or at the window's end, over 12 s; the
+    offer withdrawn and listed again, the rows following within an interval and a create refused by the
+    withdrawn listing with master's not-sellable refusal; a withheld call leaving the row as it was before
+    the fault until the next read, which must hold a second offer listed for that account only after the
+    failure, from a call whose whole reply the simulator's own timing record shows delivered; the
+    authentication stop with the other account still read and the stopped account's create refused 409 as
+    an account that is not healthy); in both, every signup, admission token, funding deposit and providers
+    reply equals master's whole reply on its first send (an exact `overloaded` refusal is resent so the
+    journey goes on, but fails the run), no alarm line is printed, and in passing mode no secret of the
+    run is in a line the processes printed. Development runs with the current driver: failing mode on the
+    base, verdict pass, 17 checks, 80.3 s (`d19`); passing mode on this change, verdict pass, 38 checks,
+    139.0 s (`d20`); passing mode on the base, verdict fail, 16 of 31 checks failed (no row, every create
+    refused as not sellable, no refresh call), 141.0 s (`d21`); failing mode on this change, verdict fail,
+    2 of 17 (the refresh calls in step 3 and the admitted create after the listing age), 77.7 s (`d22`).
+    Earlier copies: `d1` stopped at a 7-character idempotency key; `d2` captured master's create reply,
+    which the driver holds; `d3` to `d6` gave the same verdicts with the copy before review round 1; with
+    round 1's repairs `d7` and `d10` gave the same verdicts, `d8` failed one check where step 7's create
+    met the API's checkout bound (503 `overloaded`, host load 24) and `d9` stopped at an `overloaded`
+    signup, which led to the resend; `d11` to `d18` (the copies before review rounds 2 and 3's repairs)
+    gave the same verdicts as `d19` to `d22`.
+  - The recorded runs are `b1` (failing mode on a clean checkout of the base) and `a1` (passing mode on a
+    clean checkout of the commit that holds this change). They are made after this record was written and
+    were not run when it was written.
+  - Raw records, the driver's summaries included, are kept outside the repository, in the packet's run
+    folders `gate1` to `gate3`, `unit1`, `unit2`, `build1`, `p1-pincheck` to `p4-pincheck`, `f1` to `f9`, `red1` to `red3`, the driver folders `d1` to
+    `d22`, and `b1` and `a1`.
+- **Added iteration time.** The per-iteration check runs the repository's check and the W7 and controls
+  phases. It gains five unit tests (under half a second together) and, in each engine the W7 and controls
+  phases start, the pass's first tick: one read transaction, and a List offers call per account only where
+  the stored listing is 900 s old or missing, which no W7 case's engine met (`f4`: no publication in any
+  W7 child). The six new cases belong to the workflow phase, which only the full suite runs, where they add
+  about 2.5 minutes (`f4`: 140.6 s together, each with its own harness setup). The per-iteration check
+  stays under its 20-minute limit.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)

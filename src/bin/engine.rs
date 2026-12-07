@@ -1,6 +1,6 @@
 //! OPS-15/47/50, STO-13: supported-schema startup and lifetime lock monitor.
 use provisiond::{
-    engine::Engine,
+    engine::{Engine, ListingRefresh, ListingSchedule},
     entry,
     store::{Process, Trace, startup_milliseconds},
 };
@@ -15,6 +15,9 @@ async fn main() {
             return store.compatible_schema_for("engine").await;
         }
         let wait = startup_milliseconds(&std::env::var("PROVISIOND_STARTUP_WAIT_MS")?)?;
+        // OVR-19, OPS-51 (D-94): the profile's offer-listing refresh interval is validated with
+        // the rest of the profile before the startup lock, the generation advance or any claim.
+        let refresh = ListingRefresh::from_profile()?;
         entry::continue_pre_lock(&store, trace).await?;
         let engine = Engine::start(
             store,
@@ -29,15 +32,17 @@ async fn main() {
         // claim COMMIT. Keep both futures alive until whole-process exit: neither
         // a pending claim receipt nor its sent transaction is a shutdown lever.
         let dispatch = dispatch(engine.clone(), dispatcher.clone());
-        let reconciliation = reconcile(engine.clone(), dispatcher);
+        let reconciliation = reconcile(engine.clone(), dispatcher.clone());
+        let listings = refresh_listings(engine.clone(), dispatcher, refresh);
         let observation = observe(engine.clone());
         let controls = test_stops(engine);
-        tokio::pin!(dispatch, observation, controls, reconciliation);
+        tokio::pin!(dispatch, observation, controls, reconciliation, listings);
         let stopped = tokio::select! {
             result = &mut dispatch => result,
             result = &mut observation => result,
             result = &mut controls => result,
             result = &mut reconciliation => result,
+            result = &mut listings => result,
         };
         eprintln!("provisiond engine loop stopped: {stopped:?}");
         entry::alarm("engine", &format!("Engine stopped; database failure or ownership loss requires bounded supervisor recovery: {stopped:?}"), 0);
@@ -78,6 +83,24 @@ async fn reconcile(
             engine.observe_lock().await?;
             return Err(error);
         }
+    }
+}
+/// OPS-51 (D-94): the offer-listing refresh pass. Its first tick runs as soon as the engine has
+/// started, so an account with no stored listing is read at once; after that each account is
+/// read half an interval after its previous read was dispatched. Like the reconciliation loop, an
+/// error ends the engine through the same lock observation and exit.
+async fn refresh_listings(
+    engine: Arc<Engine>,
+    dispatcher: Arc<provisiond::engine::Dispatcher>,
+    refresh: ListingRefresh,
+) -> anyhow::Result<()> {
+    let mut schedule = ListingSchedule::new(refresh);
+    loop {
+        if let Err(error) = engine.refresh_listings(&dispatcher, &mut schedule).await {
+            engine.observe_lock().await?;
+            return Err(error);
+        }
+        tokio::time::sleep(schedule.wait(std::time::Instant::now())).await;
     }
 }
 // OPS-21: opt-in fixture requests use the executable's real record arbitration.

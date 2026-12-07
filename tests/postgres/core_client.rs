@@ -1,7 +1,7 @@
 //! Real Rust business/startup paths. External entry observations are simulators.
 use anyhow::{Context, Result};
 use provisiond::{
-    engine::{Engine, Outcome},
+    engine::{Engine, ListingRefresh, ListingSchedule, Outcome},
     entry,
     store::{Claim, CreateRequest, ExternalKind, Payment, Process, Trace},
 };
@@ -36,6 +36,7 @@ async fn main() -> Result<()> {
     // STO-55 (pvr-x13z): the real reconciliation pass, run with a dispatcher loaded first.
     let mut dispatcher: Option<Arc<provisiond::engine::Dispatcher>> = None;
     let mut pending_reconcile: Option<tokio::task::JoinHandle<Result<()>>> = None;
+    let mut pending_listing: Option<tokio::task::JoinHandle<Result<()>>> = None;
     for line in io::stdin().lock().lines() {
         let line = line?;
         let (cmd, arg) = line.split_once(' ').unwrap_or((&line, ""));
@@ -86,6 +87,12 @@ async fn main() -> Result<()> {
                 "reconcile"=> {let e=engine.as_ref().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;e.reconcile(&d).await?;Ok(json!({}))}
                 "reconcile_start"=> {let e=engine.clone().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;pending_reconcile=Some(tokio::spawn(async move {e.reconcile(&d).await}));Ok(json!({}))}
                 "reconcile_join"=> {pending_reconcile.take().context("no reconciliation")?.await??;Ok(json!({}))}
+                // OPS-51/STO-55 (D-94): one tick of the real offer-listing refresh pass, with a fresh
+                // schedule for the stated interval in seconds; and the reserved checkouts left free.
+                "listing_refresh"=> {let e=engine.as_ref().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;let mut s=ListingSchedule::new(ListingRefresh::new(Duration::from_secs(arg.parse()?))?);e.refresh_listings(&d,&mut s).await?;Ok(json!({}))}
+                "listing_refresh_start"=> {let e=engine.clone().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;let mut s=ListingSchedule::new(ListingRefresh::new(Duration::from_secs(arg.parse()?))?);pending_listing=Some(tokio::spawn(async move {e.refresh_listings(&d,&mut s).await}));Ok(json!({}))}
+                "listing_refresh_join"=> {pending_listing.take().context("no refresh pass")?.await??;Ok(json!({}))}
+                "periodic_free"=>Ok(json!(engine.as_ref().context("no engine")?.test_periodic_free())),
                 "dispatch_provider"=> {let e=engine.as_ref().context("no engine")?;let dispatcher=std::sync::Arc::new(provisiond::engine::Dispatcher::load(e).await?);e.dispatch_next(&dispatcher).await?;Ok(json!({}))}
                 "generation_holder"=> {let (t,c)=store.test_generation_holder().await?;tx=Some(t);Ok(match c {Some(c)=>json!({"id":c.id,"number":c.number}),None=>Value::Null})}
                 "pair_hold"=> {let tenants:Vec<String>=serde_json::from_str(arg)?;let refs:Vec<_>=tenants.iter().map(String::as_str).collect();let mut t=component.begin().await?;t.serialize_tenants(&refs).await?;tx=Some(t);Ok(json!({}))}
