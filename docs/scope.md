@@ -232,6 +232,11 @@ Lightning expiry and cancellation are modeled separately from on-chain expiry: a
 destination remains payable but unwatched; during a solvency halt the simulated invoice is cancelled
 and observed on-chain credits remain unsecured claims. No simulator string can receive actual funds.
 
+The engine's offer-listing refresh keeps each account's stored listing: it reads every account
+declaring `list_offers` through the simulator's List offers every half refresh interval, at the
+engine's start when the stored listing is missing or that old, publishes each successful read unless
+the stored one is later, leaves the row unchanged on a failed read and does not read an account under
+the authentication stop (D-94).
 The stored listing supplies create's capability gate, ordered refusal collection, price and frozen
 summary. Admission conditionally guards the account and resource offer, then atomically opens the
 commitment, queued operation, receipt and principal counter increments. The worker repeats ordered
@@ -295,7 +300,8 @@ not a real market feed.
 deposit, 600 s finality allowance, 10800 s pending lifetime, 64 pending tenants, a 50 ms admission delay,
 60 s token validity, 256 spent nonces, two held token requests per source, separate 1000-request read
 and write budgets per 1000 ms, 100 creates and 1000000 sats per 3600 s principal interval, 86400 s
-operation replay/readability and receipt horizon, 3600 s listing age, 1/20 sat Lightning/on-chain floors
+operation replay/readability and receipt horizon, 3600 s listing age with an 1800 s offer-listing
+refresh interval, 1/20 sat Lightning/on-chain floors
 and confirmation depth two. Enrolment concurrency pacing is a constant 1000 ms independent of delay.
 Supported traffic configurations must allow list, balance and machine reads at the finest advertised
 1000 ms cadence. Parameter/descriptor files and simulator addresses are required; these settings do

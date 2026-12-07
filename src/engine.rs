@@ -2,6 +2,7 @@
 //! Independent create/delete dispatch and non-mutating evidence reconciliation.
 mod deletion;
 mod dispatch;
+mod listing;
 mod reconciliation;
 use crate::store::{
     Claim, CommitOutcome, Component, EngineDatabase, FatalEngine, Store, Transaction,
@@ -160,6 +161,11 @@ impl Engine {
     #[cfg(feature = "store-test-hooks")]
     pub fn test_owners(&self) -> Value {
         json!({"workers":self.workers.lock().expect("workers").len(),"available_slots":self.worker_slots.available_permits()})
+    }
+    /// D-94: the engine's reserved periodic write checkouts that no periodic component holds now.
+    #[cfg(feature = "store-test-hooks")]
+    pub fn test_periodic_free(&self) -> usize {
+        self.database.test_periodic_free()
     }
     #[cfg(feature = "store-test-hooks")]
     pub fn test_record(&self, id: &str) -> Value {
@@ -1241,6 +1247,7 @@ impl Enqueue for Queue {
 }
 
 pub use dispatch::Dispatcher;
+pub use listing::{ListingRefresh, ListingSchedule};
 
 /// Test tooling only; no customer route or production cancellation workflow.
 #[cfg(feature = "store-test-hooks")]

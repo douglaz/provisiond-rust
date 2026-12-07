@@ -23,6 +23,15 @@ def environment(h,role='app',defect=None):
     return env
 
 
+def engine_profile(h):
+    """OVR-19/OPS-51 (D-94): an ordinary engine start reads the local profile (its listing age and
+    offer-listing refresh interval). Phases without the workflow fixture give it the fixture's."""
+    from workflow import PARAMETERS
+    path=h.root/'engine-parameters.json'
+    if not path.exists():path.write_text(json.dumps(PARAMETERS))
+    return dict(PROVISIOND_LOCAL_PARAMETERS=str(path))
+
+
 def core_probe(h,defect=None,boundary=None):
     env=environment(h)
     if boundary: env["STORE_TEST_BOUNDARY"]=boundary
@@ -43,7 +52,7 @@ def offline_migration(h):
 
 def binary(h,name,*args,role='app',ok=True,defect=None,offline=True):
     old=h.env
-    h.env=dict(old,**environment(h,role,defect))
+    h.env=dict(old,**environment(h,role,defect),**(engine_profile(h) if name=='engine' else {}))
     try:
         with offline_migration(h) if name=='migrate' and offline else nullcontext():
             return h.run([str(h.target/'debug'/name),*args],ok=ok,timeout=12)
@@ -693,7 +702,7 @@ def startup_contracts(h):
     # STO-55/OPS-49: 18 workers fit the former pool+lock budget (20),
     # but pool+lock+observer+transient generation session need 22 ordinary slots.
     for workers in (18,25):
-        r=subprocess.run([str(h.target/'debug/engine')],env=dict(h.env,**environment(h),PROVISIOND_WORKERS=str(workers)),capture_output=True,text=True,timeout=8)
+        r=subprocess.run([str(h.target/'debug/engine')],env=dict(h.env,**environment(h),**engine_profile(h),PROVISIOND_WORKERS=str(workers)),capture_output=True,text=True,timeout=8)
         assert r.returncode==1 and 'engine pools plus lock, observer and startup advance exceed ordinary PostgreSQL capacity' in r.stderr
         assert 'startup_lock_acquired' not in r.stdout and 'generation_advanced' not in r.stdout
         h.commands.append(dict(command=[str(h.target/'debug/engine')],configuration='oversized engine startup budget',workers=workers,required_ordinary_slots=workers+4,available_ordinary_slots=21,exit_status=r.returncode))

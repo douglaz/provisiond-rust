@@ -2,7 +2,7 @@
 import json
 import subprocess
 import time
-from core import core_probe, enqueue, empty_queue, command, environment, binary, tenant_holder
+from core import core_probe, enqueue, empty_queue, command, environment, engine_profile, binary, tenant_holder
 from harness import eventually
 
 
@@ -582,7 +582,7 @@ def startup(h,defect=None):
     # Ordinary supported startup, no --check-schema: terminate only its lock session.
     log=h.root/'supported-engine-startup.log'
     with log.open('w') as output:
-        p=subprocess.Popen([str(h.target/'debug/engine')],env=dict(h.env,**environment(h)),stdout=output,stderr=output,text=True)
+        p=subprocess.Popen([str(h.target/'debug/engine')],env=dict(h.env,**environment(h),**engine_profile(h)),stdout=output,stderr=output,text=True)
     h.extra.append(p)
     eventually(lambda:'restart_pass_complete' in log.read_text())
     events=[json.loads(line) for line in log.read_text().splitlines() if line.startswith('{')]

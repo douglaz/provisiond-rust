@@ -15,7 +15,7 @@ PARAMETERS=dict(activation_sats=100,deposit_seconds=3600,finality_seconds=600,te
  pending_limit=64,admission_delay_ms=50,admission_validity_seconds=60,admission_capacity=256,
  source_concurrency=2,rate_interval_ms=1000,read_limit=1000,write_limit=1000,created_limit=100,
  spend_limit=1000000,ceiling_seconds=3600,retention_seconds=86400,receipt_seconds=86400,
- listing_age_seconds=3600,lightning_floor_sats=1,onchain_floor_sats=20,confirmation_depth=2)
+ listing_age_seconds=3600,listing_refresh_seconds=1800,lightning_floor_sats=1,onchain_floor_sats=20,confirmation_depth=2)
 
 
 def trace_events(path):
@@ -194,6 +194,8 @@ class Workflow:
         assert identity==self.builds[name],'workflow executable changed after its recorded build'
         h.event('workflow_binary_started',component=name,case=getattr(self,'case','setup'),**identity)
         if self.defect:extra=dict(extra or {},STORE_TEST_DEFECT=self.defect)
+        # OVR-19/OPS-51 (D-94): the engine reads the profile's listing age and refresh interval.
+        if name=='engine':extra={'PROVISIOND_LOCAL_PARAMETERS':str(self.parameters),**(extra or {})}
         count=sum(1 for c in self.children if getattr(c,'name',None)==name)
         log=h.root/f'{name}-{count}.stdout';err=h.root/f'{name}-{count}.stderr'
         with log.open('w') as out,err.open('w') as errors:

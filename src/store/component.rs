@@ -373,6 +373,12 @@ impl EngineDatabase {
     pub fn worker_limit(&self) -> usize {
         self.store.write.size.stated
     }
+    /// D-94 test hook: the write checkouts set aside for the periodic components that none of
+    /// them holds now (each holds its share permit for as long as it holds a connection).
+    #[cfg(feature = "store-test-hooks")]
+    pub fn test_periodic_free(&self) -> usize {
+        self.store.write.periodic.available_permits()
+    }
     pub fn generation(&self) -> &str {
         &self.fence.generation
     }
