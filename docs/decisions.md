@@ -3678,6 +3678,8 @@ pin and the specification are unchanged; no migration, no new dependency.
   or a replay of that operation still returns; there is no migration here. A client that sends the
   same value as its idempotency key and its correlation id now gets a generated id; WIR-4 allows
   that.
+  (Note, 2026-12-07: D-92 records that no stored row needs that repair, and the condition under which
+  that decision is re-opened.)
 - **Tests.**
   - `src/api/correlation.rs`: nine unit tests (an ordinary id adopted as sent; the printable rule
     and the limit unchanged, the empty value included; the request's bearer, spending, recovery or
@@ -4720,6 +4722,95 @@ dependency.
   signature's first 16 bytes hold no letter, about one run in two thousand), each held 50 ms by the
   test parameters' admission delay. It was not timed on its own; by that bound it adds a fraction of a
   second, and at most about 1.1 s of admission delay. The per-iteration check stays under its 20-minute limit.
+
+### D-92. No stored row needs the pre-D-87 correlation-id redaction while no kept database predates D-87
+
+**Project decision 2026-12-07 (pvr-q3xj).** "Record the short decision: no deployment exists, and a
+new one starts from an empty database, so no stored row needs the redaction. Close pvr-q3xj with it,
+docs and tracker only, no migration. Make the record state the condition plainly, so it is re-opened
+if a deployment ever runs a pre-D-87 build against kept data. pvr-1kth stays open on its own merits."
+The pin and the specification are unchanged; no code, no migration, no test.
+
+- **The case.** Before D-87 (commit `61b619c`, whose base is `79df133`) the API adopted any printable
+  `X-Correlation-Id` of up to 128 bytes, a caller's own spending token, recovery credential or
+  idempotency key included, and stored it in `provisiond.operations.correlation_id`
+  (`migrations/0001-core.sql:50`). The operation view returns that column
+  (`provisiond.operation_views`, `migrations/0002-local-service.sql:56`), so a detail read, a listing
+  and a matching replay of an operation written by such a build still return the stored id; D-87
+  changed only what is adopted from then on, and its limits state this case. The view, id included,
+  is also copied into a receipt's stored response: a customer's create (`src/api/mod.rs:1056`) and
+  delete (`src/api/operator.rs:792`) and an operator's resolution (`src/api/operator.rs:641`), which
+  an operator's replay under the same key returns as stored (`src/api/operator.rs:542-544`).
+- **The facts it rests on.**
+  - No deployment exists. The repository states that it is "a reduced internal prototype, not a
+    conforming service" that "must not be exposed as a public provisiond service, pointed at real
+    provider accounts, or given real funds" (`docs/scope.md:7-8`), and lists separate-host deployment
+    rehearsal and production operator runbooks as not attempted (`docs/scope.md:18`). That no build
+    has ever been deployed with data that is kept is the project's statement: a repository cannot
+    show an absence.
+  - Every run of the service so far is a local test run whose database the run creates and removes.
+    The repository shows how: each harness invocation makes a new private root
+    (`tests/postgres/harness.py:92`), bootstraps its own primary and standby there from `initdb`
+    (D-3), and after its assertions removes the data directories it registered
+    (`tests/postgres/harness.py:484-493`); the recorded W8 local release journey, which ran an older
+    build and then a newer one against one database, checked afterwards that its owned data was gone
+    (`evidence/w8/live.json`, `cleanup`). A run whose cleanup fails leaves its directories for
+    inspection (`tests/postgres/harness.py:491`), and no later run opens them. That no other run
+    exists is the project's statement.
+  - A new deployment starts from an empty database built by the current migrations: `initdb` leaves no
+    component schema or row (D-3), and `migrate` builds the schema on a fresh database (D-20). So no
+    row written by a build before D-87 exists, or will be carried into a new deployment.
+- **The decision.** No migration and no redaction step is written. pvr-q3xj is closed by this
+  record, as its acceptance allows: "a recorded decision says no deployed data needs the repair".
+- **The condition: when this decision is re-opened.** It holds only while no database that is kept
+  (served, copied, or restored from a backup) has ever been written by a build before D-87. A build
+  before D-87 is one whose source does not hold D-87's rule: `79df133`, the base of the change that
+  introduced D-87 as the bead and D-87 give it, and every commit before it. A build of a commit that
+  contains `61b619c`, D-87 as merged (`git merge-base --is-ancestor 61b619c <commit>` succeeds), is
+  not one. For a build of any other commit, such as `e6628e0`, the change's own commit before it was
+  merged, tell by its source: D-87 introduced `src/api/correlation.rs`, which `79df133` does not have
+  (`git cat-file -e <commit>:src/api/correlation.rs` fails without it); a build without it, or whose
+  commit is not known, counts as before D-87. **If a deployment ever runs such a build against data
+  that is kept, or is found to have run one, this decision is re-opened, and the repair below is owed
+  before that data is served again by any build.** How to tell:
+  - by the build: the commit of every build that has written to the database, from the deployment's
+    own records. The service cannot tell: D-87 added no migration, so the schema history (`1/1` to
+    `5/5`) and every binary's schema check are the same before and after it
+    ([release procedure](release.md), steps 5 and 6);
+  - by the rows: an id the D-87 rule declines by its credential stem, found read-only with
+    `position('pvd_' in lower(correlation_id)) > 0` on `provisiond.operations`, or
+    `position('pvd_' in lower(response_body->>'correlation_id')) > 0` on
+    `provisiond.idempotency_records`. No build since D-87 stores such an id, so any row that matches
+    was written before it. Finding none does not show that no such build ran: an id that holds a
+    secret without the stem looks like any other.
+- **The repair that would then be owed** (from pvr-q3xj; a description only, nothing of it is
+  written). A one-time redaction under D-20's rules for separate acknowledged offline migrations
+  (applied by `migrate` with every component stopped, one acknowledged transaction with its history
+  row, forward only; STO-13) of every stored correlation id that the D-87 rule would decline by the
+  service's credential stem (`pvd_` in any letter case, at any position): in
+  `provisiond.operations.correlation_id` and in the receipt copies above, in
+  `provisiond.idempotency_records.response_body` (rows there may be updated, never deleted:
+  `migrations/0002-local-service.sql:40`). The replacement value is the repair's to choose. Its
+  verification, from the bead: a row seeded with a correlation id that carries the spending-token stem
+  is read, listed and replayed without it (an operator's replay of a resolution receipt included).
+  Its limit: an id without the stem (an issued credential's hex alone, a piece of a bearer, a secret
+  of another system) cannot be recognised from the row, because the request it came with is not
+  stored, and it stays. Lines the older build printed with the id (its events files and journal,
+  D-83's audit lines) are not rows, and the repair does not reach them.
+- **Not decided here.** Incident rows established before D-90, which may hold the operator's report
+  input in the clear (pvr-1kth), stay an open follow-up on their own merits.
+- **Sources.** The project decision above, 2026-12-07; the bead pvr-q3xj and its acceptance, quoted
+  above; and the pinned clauses as they stand.
+  [SEC-3](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/07-security-requirements.md#L34):
+  "No credential … may appear in a log line, an operation result, an error message, or a stored
+  metadata blob. Redaction (`DOM-6`) MUST be applied on the write path".
+  [API-28](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L1276)
+  and [WIR-4](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/13-wire-contract.md#L51),
+  D-87's clauses: the id is in the operation record, and the server adopts the caller's or generates
+  one. [STO-13](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L1604):
+  every release is offline and its migrations forward-only, by `migrate`, which the repair above
+  would follow. No pinned clause requires rows already stored to be rewritten whatever the deployment
+  state (the packet's findings file, kept outside the repository, gives the reading).
 
 ### D-6 provisional W2 parameters — measured local prototype
 
