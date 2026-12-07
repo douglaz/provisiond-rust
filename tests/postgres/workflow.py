@@ -132,6 +132,9 @@ class Workflow:
         self.default_build=default_build
         self.quiesced=False
         self.h=h;self.children=[];self.engine=None;self.private=[]
+        # Correlation ids a case adopted from a credential's text by design (D-91): `close` archives
+        # their trace events with '[withheld]' in their place. Empty unless a case adds one.
+        self.withheld=set()
         prepare(h)
         h.run(['cargo','build','--bins',*(['--features','store-test-hooks'] if not default_build else []),'--locked'],timeout=120)
         binary(h,'migrate',role='migrator')
@@ -426,7 +429,9 @@ class Workflow:
                     self.h.event('application_trace_incomplete_tail',component=child.name,
                         exit_status=child.returncode,bytes=len(tail),sha256=hashlib.sha256(tail).hexdigest(),
                         result='inconclusive',establishes='unfinished diagnostic only; no scenario assertion uses this tail')
-                self.h.event('application_trace',component=child.name,path=str(child.log),sha256=hashlib.sha256(child.log.read_bytes()).hexdigest(),events=[e for e in trace if e.get('event') in selected])
+                self.h.event('application_trace',component=child.name,path=str(child.log),sha256=hashlib.sha256(child.log.read_bytes()).hexdigest(),
+                    events=[dict(e,correlation_id='[withheld]') if self.withheld and e.get('correlation_id') in self.withheld else e
+                        for e in trace if e.get('event') in selected])
         for kind in ['provider','rail']:
             path=self.h.root/kind/'effects.jsonl'
             self.h.event('independent_simulator_evidence',simulator_kind=kind,sha256=hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None,records=[json.loads(s) for s in path.read_text().splitlines()] if path.exists() else [])

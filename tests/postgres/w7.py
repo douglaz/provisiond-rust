@@ -1075,7 +1075,9 @@ def correlation_secrets(w):
         if any(c in 'abcdef' for c in t[t.rindex('.')+1:][:16]))
     w.private.append(admission);upper=respelled(admission);w.private.append(upper)
     at=admission.rindex('.')+1;lower_piece=admission[at:at+16]
-    # The piece is not a value the run keeps private: the server may adopt and print it here.
+    # The piece is not a value the run keeps private: the server may adopt and print it here. If it
+    # does, the harness archives that request's trace lines with the id withheld.
+    w.withheld.add(lower_piece)
     code,reply,headers=http(h.ports[4],'POST','/v1/enrol',raw=('{"admission_token":"%s"}'%upper).encode(),headers={'X-Correlation-Id':lower_piece})
     for field in ('admission_token','spending_token','recovery_credential'):
         if isinstance(reply.get(field),str):w.private.append(reply[field])
@@ -1179,7 +1181,12 @@ def correlation_secrets(w):
         and respelling['respelled_error_as_made_up_token'] and respelled_statuses=={'ordinary_respelled_signature':400,
         'ordinary_respelled_then_issued':200,'ordinary_respelled_piece_then_issued':200},\
         ('a respelled admission token was not refused like an invalid one, or its token as issued was then refused',respelling,respelled_statuses)
-    unaudited(w,piece_id)
+    # SEC-32 (D-83), as `unaudited` requires, but the id may be the adopted piece of a token: its lines
+    # are looked up here and only the case name and the counts are recorded, never the id.
+    piece_access=len([e for e in w.events('api','http_response') if e.get('correlation_id')==piece_id])
+    piece_audit=len([e for e in w.events('api','customer_audit') if e.get('correlation_id')==piece_id])
+    h.event('w7_correlation_respelled_audit_observed',case='respelled_signature_lower_case_piece',access_lines=piece_access,records=piece_audit)
+    assert piece_access==1 and not piece_audit,('only the access line','respelled_signature_lower_case_piece',piece_access,piece_audit)
     assert not problems,('an ordinary id was replaced, or a signup was strictly parsed before its allowance',problems)
     # An ordinary id is adopted and echoed as sent: header, body, lines and the operation's row.
     r=sent['ordinary']

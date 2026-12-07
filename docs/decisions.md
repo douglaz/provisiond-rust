@@ -4619,6 +4619,9 @@ dependency.
     (200, one audit record). What the reply, the lines and the rows show for that id is recorded in the
     event `w7_correlation_respelled_observed` and required of nothing. The new assertion, on the
     refusals and on the tokens staying valid, runs before the step's assertion on ordinary ids.
+    (2026-12-07: the case's evidence holds no piece of a token: it records that request's access line
+    and audit records as counts, and the harness archives its trace lines with the adopted id
+    withheld.)
 - **Runs, 2026-12-06,** on base `b4e883b` plus this change before commit (the tested files are those
   of this change). The tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1, cargo
   1.97.0 and a systemd 262 user manager. Every command ran in its own capped user unit; every cargo
