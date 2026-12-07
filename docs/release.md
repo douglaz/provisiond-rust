@@ -5,6 +5,8 @@ STO-12/13, STO-7, STO-55, CNF-57 and ADR-0048 own this procedure. Use the releas
 one engine and one API, one primary and its designated synchronous standby. The [recorded W8 local journey](../evidence/w8/live.json) exercised schema 5. Completed canonical validation failed in W5 fixture startup; the separate unchanged-source W5
 follow-up passed. [Validation](../evidence/w8/validation.json) retains both results. Never advance after a failed command or an uncertain migration.
 
+Before this procedure, or any start of a component, uses a database that a build from before D-87 (commit `79df133` or earlier, or any build D-92 counts as before D-87) has ever written, read the condition in [D-92](decisions.md#d-92-no-stored-row-needs-the-pre-d-87-correlation-id-redaction-while-no-kept-database-predates-d-87): that data is owed the redaction D-92 describes before any build serves it.
+
 1. **Prepare the inventory and private configuration.** In a shell with `psql`, `pg_ctl` and
    the release binaries available, assign these absolute paths and the exact owned unit names:
 
