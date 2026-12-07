@@ -33,6 +33,9 @@ async fn main() -> Result<()> {
     let mut pending_wait = None;
     let mut pending_begin = None;
     let mut pool_holders = Vec::new();
+    // STO-55 (pvr-x13z): the real reconciliation pass, run with a dispatcher loaded first.
+    let mut dispatcher: Option<Arc<provisiond::engine::Dispatcher>> = None;
+    let mut pending_reconcile: Option<tokio::task::JoinHandle<Result<()>>> = None;
     for line in io::stdin().lock().lines() {
         let line = line?;
         let (cmd, arg) = line.split_once(' ').unwrap_or((&line, ""));
@@ -79,6 +82,10 @@ async fn main() -> Result<()> {
                     let (a,b)=tokio::join!(e.test_join_cleanup(arg,"late_attach_cleanup"),e.test_join_cleanup(arg,"tenant_suspended"));
                     Ok(json!({"episodes":[a?,b?]}))
                 }
+                "dispatcher"=> {let e=engine.as_ref().context("no engine")?;dispatcher=Some(Arc::new(provisiond::engine::Dispatcher::load(e).await?));Ok(json!({}))}
+                "reconcile"=> {let e=engine.as_ref().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;e.reconcile(&d).await?;Ok(json!({}))}
+                "reconcile_start"=> {let e=engine.clone().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;pending_reconcile=Some(tokio::spawn(async move {e.reconcile(&d).await}));Ok(json!({}))}
+                "reconcile_join"=> {pending_reconcile.take().context("no reconciliation")?.await??;Ok(json!({}))}
                 "dispatch_provider"=> {let e=engine.as_ref().context("no engine")?;let dispatcher=std::sync::Arc::new(provisiond::engine::Dispatcher::load(e).await?);e.dispatch_next(&dispatcher).await?;Ok(json!({}))}
                 "generation_holder"=> {let (t,c)=store.test_generation_holder().await?;tx=Some(t);Ok(match c {Some(c)=>json!({"id":c.id,"number":c.number}),None=>Value::Null})}
                 "pair_hold"=> {let tenants:Vec<String>=serde_json::from_str(arg)?;let refs:Vec<_>=tenants.iter().map(String::as_str).collect();let mut t=component.begin().await?;t.serialize_tenants(&refs).await?;tx=Some(t);Ok(json!({}))}
@@ -170,6 +177,8 @@ async fn main() -> Result<()> {
     drop(tx);
     drop(receipt);
     drop(unpolled_defer);
+    drop(pending_reconcile);
+    drop(dispatcher);
     drop(component);
     drop(engine);
     drop(api);

@@ -4812,6 +4812,413 @@ The pin and the specification are unchanged; no code, no migration, no test.
   would follow. No pinned clause requires rows already stored to be rewritten whatever the deployment
   state (the packet's findings file, kept outside the repository, gives the reading).
 
+### D-93. Each pool sets aside one checkout for every periodic component that draws from it
+
+**Project decision 2026-12-07 (pvr-x13z).** "Size the pools as STO-55 says: workers or requests plus
+one per background pass. Include the test showing a background pass gets a connection while every
+worker holds one, plus the usual live test. One bounded product packet". The defect, at the base
+`66c7b76`: `src/entry.rs` built the engine's store with a write pool of the worker count and a read
+pool of one, and every other process's store with one and one; the engine's reconciliation loop ran
+beside the workers on the same write pool, and the API's housekeeping and funding watcher beside its
+requests on the same read and write pools, with no checkout counted for them. With every worker
+holding its checkout, a reconciliation pass was refused at the checkout bound until the Store-retry
+bound was spent, and the engine stopped; a housekeeping or funding-watcher pass holding the API's one
+write checkout made a customer's write request answer `overloaded`. The pin and the specification are
+unchanged; no migration, no new dependency, no new setting.
+
+- **The clauses.**
+  [STO-55](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L291):
+  "The engine's pool holds one connection per worker plus one per periodic component that runs in the
+  engine process (`OVR-17`); each `api` replica's pool holds one per admitted request plus one per
+  periodic component on its rows; `OPS-47`'s lock connection is outside both. Pool sizing reserves
+  consumer checkouts within a running process"; a component "MUST NOT hold two transactions at once
+  and MUST NOT hold a transaction open across a provider, rail or rescue-host call"; "The deployment
+  MUST state the engine's worker count and each replica's read and write request concurrency
+  (`OVR-19`); the pools are sized from them"
+  ([line 307](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L307));
+  and its first list item, "The pool is `api`'s concurrency bound, and a refusal happens before any
+  transaction"
+  ([line 310](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L310)).
+  [OVR-17](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/00-overview.md#L272)
+  names the components without a caller and assigns each a module; "A module is not a process"
+  ([line 320](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/00-overview.md#L320)).
+  [OVR-18](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/00-overview.md#L341):
+  "Sustained database unavailability and connection exhaustion MUST be alarmed (`STO-55`)".
+  [OVR-19](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/00-overview.md#L366)
+  registers the engine worker count, the API's read and write request concurrency, the pool checkout
+  bound and the connection-exhaustion alarm threshold
+  ([lines 435 to 439](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/00-overview.md#L435)).
+  [OPS-47](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/03-operation-lifecycle.md#L135):
+  the startup lock is taken "on a connection outside the pool"
+  ([line 146](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/03-operation-lifecycle.md#L146)).
+  [DOM-17](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/01-domain-model.md#L700)
+  with its `overloaded` row
+  ([line 643](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/01-domain-model.md#L643)):
+  "The replica obtained no store connection within the checkout bound; refused before any
+  transaction", 503.
+  [STO-7](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L169)
+  sets the store timeouts, which this record does not change.
+- **The consumers of each pool** (file and line at this record's change):
+
+  | Process (store) | Pool | Consumer | Kind | Where |
+  |---|---|---|---|---|
+  | engine (`entry::local_engine_store`) | write | the workers: claim, execution and record transactions, one at a time per worker | stated: worker count, `PROVISIOND_WORKERS`, default 3 | `src/engine.rs:106` (worker permits), `src/engine.rs:541` (claim) |
+  | engine | write | the reconciliation loop: OPS-27's resolution sweep, OPS-33's negative release and OPS-32's account sweep, one transaction at a time; its reads are inside those transactions | periodic (one) | `src/bin/engine.rs:71`, `src/engine/reconciliation.rs:251`, `:256` |
+  | engine | read | the workers' preflight reads (D-12's one compatibility read checkout, shared, with retries) | stated: 1 | `src/engine/dispatch.rs:34`, `:52` |
+  | engine | read | none periodic: the reconciliation loop does not read through it | - | - |
+  | engine | neither | OPS-15's startup pass and the recovery quarantine: once, in `Engine::start`, before the dispatch and reconciliation loops start | not periodic; uses the workers' share | `src/engine.rs:94` |
+  | engine | neither | OPS-47's startup lock, the commit observer and the generation advance: dedicated sessions made by the pool's connection manager outside both pools | outside the pools | `src/store/component.rs:226`, `:273`, `:306`, `:318`; `src/store/mod.rs:1004` |
+  | API (`entry::local_api_store`) | read | requests: authentication and every read (`Store::value`, `destination_value`) | stated: 1 | `src/api/mod.rs:239` |
+  | API | write | requests: every write transaction (`Component::begin`) | stated: 1 | `src/api/mod.rs:309`, `:483`, `:670` |
+  | API | read and write | housekeeping: API-34's time-to-live sweep and STO-14's retention; a freeze read and a work probe, then one transaction | periodic (one) | `src/api/mod.rs:1689`, `:1694`, `:1705`, `:1715` |
+  | API | read and write | the funding watcher: the settlement watcher (STO-30 to STO-32) and the halted-invoice cancellation; a binding or invoice read, then one transaction per credit or cancellation | periodic (one) | `src/api/funding.rs:103`, `:47`, `:82`, `:227`, `:243` |
+  | API | neither | startup work before the listener (the recovery decision, the rail replay, the operator credential check) | not periodic; uses the requests' share | `src/api/mod.rs:1383` onwards |
+  | migrate, recovery, test probes (`entry::local_store`, `Store::new`) | read, write | one-shot work; no periodic component runs in them | stated: 1 and 1 | `src/bin/migrate.rs:12`, `src/bin/recovery.rs:61` |
+
+  OVR-17's other components (the meter, rate derivation and re-derivation, provider billing recording,
+  the solvency check, the exhaustion sweep, LDG-64's canceller, the offer-listing refresh and
+  STO-42/43's retention) are not built in this prototype; the offer-listing refresh is `pvr-e0vd`.
+- **The sizes.** `src/entry.rs` states the local profile's numbers where the profile is defined:
+  `DEFAULT_WORKERS` 3, `ENGINE_READS` 1, `API_READ_REQUESTS` 1 and `API_WRITE_REQUESTS` 1, and lists the
+  periodic components each process runs with the pools they draw from (`ENGINE_PERIODIC`,
+  `API_PERIODIC`). `entry::pool_sizes` computes each pool as the stated number plus one per listed
+  component that draws from it:
+
+  | Process | Read pool | Write pool | Before |
+  |---|---|---|---|
+  | engine, `PROVISIOND_WORKERS` unset | 1 (1 + 0) | 4 (3 workers + 1) | 1 and 3 |
+  | engine, `PROVISIOND_WORKERS=n` | 1 | n + 1 | 1 and n |
+  | API | 3 (1 request + 2) | 3 (1 request + 2) | 1 and 1 |
+  | migrate, recovery, test probes | 1 | 1 | 1 and 1 |
+
+  The engine's startup check against `max_connections` (`src/store/component.rs:276`) adds its pools'
+  sizes as before: 1 + 4 + 3 = 8 at three workers (7 before). The local connection budget of D-6 becomes
+  engine 7 steady and 8 at startup, API 6, against 21 ordinary connections (24 less 3 reserved); with the
+  offline migrator and its waiting runner (2) that is 16, leaving 5 for operator, fixture and
+  replication-test headroom. D-6's table keeps its measured values as the record of its day; these
+  replace its pool rows for the local profile.
+- **The mechanism: a reservation inside one ordinary bounded pool.** Each pool (`store::Partition`) is
+  one deadpool pool of `stated + periodic` connections and two semaphores, the stated share and the
+  periodic share. A store handle checks out for one of the two: the ordinary handle
+  (`Store::sized`, `Store::new`) for workers, requests, startup and tools; the periodic handle
+  (`Store::periodic`, `EngineDatabase::periodic_component`) for the periodic components. A checkout
+  first takes a permit of its handle's share, within the checkout bound, then a connection from the
+  pool; the permit travels with the connection (`store::Checkout`) and is released after the
+  connection returns to the pool or is discarded, including a sent COMMIT's retained checkout. So the
+  ordinary consumers together never hold more than the stated concurrency, the periodic components
+  never more than their reservation, and the pool never more than the sum: neither share can take the
+  other's connections. The request after the stated number waits for its share and is refused at the
+  same 250 ms bound, with deadpool's own wording ("Timeout occurred while waiting for a slot to become
+  available"), before any BEGIN, and the API answers it `overloaded` as before. Housekeeping and the
+  funding watcher get their periodic handles in `api::serve`, which refuses to start on a store that
+  reserves fewer checkouts than the API's periodic components need; the engine's reconciliation pass
+  uses the engine's periodic component. Rejected:
+  - Enlarging the pools alone: a worker or request could take the added connection, and the API would
+    answer `overloaded` only at three requests in flight instead of one.
+  - Separate pools or dedicated sessions per periodic component: they meet the arithmetic, but each
+    pool would no longer be sized as STO-55 states, the D-70 failure streaks and connection-budget
+    check would have to count more pools, and dedicated sessions blur what is outside the pools, which
+    STO-55 keeps for OPS-47's lock connection.
+  - A new setting for the reservation: not needed; the sizes follow from the stated numbers and the
+    profile's component list.
+  - A priority queue in front of the pool: deadpool has none, and a waiting periodic component would
+    still compete with requests for the same slots.
+  All of it stays inside the accepted profile: ordinary bounded pools in each process, no external
+  connection admission, no transaction pooling.
+- **The alarm.** The D-70 failure streak per pool and its 2000 ms threshold and message are unchanged.
+  One rule is added so that a reservation cannot hide what the alarm reported before it existed: in a
+  streak in which an ordinary consumer was refused, a reserved checkout's success ends the streak only
+  when the stated share has a free permit at that moment (`store::Streak`). While every stated
+  checkout stays taken, refusals for 2000 ms with no ordinary success still alarm, as they did when
+  the periodic components were refused with them; once the stated share frees, any success ends the
+  streak, as any success did before, so a brief refused request whose hold ends is not alarmed (the
+  first copy of this rule let only an ordinary success end such a streak, and the live driver's
+  passing run `d6` printed an alarm after a 0.3 s read hold that the base does not print). And a
+  streak in which a reserved checkout succeeded while the stated share was exhausted does not alarm
+  at the threshold if the share has freed by then (`Streak::alarms`): on the base that component
+  would have been refused too and retried, and succeeded, once the hold ended. Such a streak is then
+  ended, as that success would have ended it, so the next failure starts a new streak and its own
+  alarm timer (round 2's copy left it open, and later failures started no timer until a success). A
+  streak of periodic failures alone ends on any success, as before.
+- **Housekeeping's lock waits.** With its reserved checkout, housekeeping's transaction can now run
+  beside a request's: a signup takes the same advisory lock (`src/api/mod.rs:502`) and holds it
+  through its COMMIT, including the standby wait. On the base the one write checkout kept the two
+  apart and the same schedule was a skipped tick at checkout; with the reservation housekeeping would
+  wait 500 ms on the lock and its error would end the API (D-70: errors after transaction entry end the
+  service). So a lock wait (SQLSTATE 55P03) or a deadlock (40P01) before housekeeping's COMMIT now skips
+  the tick (`housekeeping_tick_skipped`, stage `transaction_lock`): the failed transaction's session
+  is discarded and no COMMIT was sent. Every other error after transaction entry still ends the
+  service as D-70 states; D-70's own text is not changed. On the signup's side (housekeeping is that
+  lock's only other holder), the signup has obtained its connection, so the lock wait is answered as
+  any failure after the checkout: 500 `internal`, retryable. DOM-17 and STO-55 keep `overloaded` for a
+  request refused before any transaction (review round 2's copy answered `overloaded` here, and round
+  3 found that against them). Its admission token is released, as the base's checkout refusal
+  released it in the same schedule: the failed lock statement is the transaction's first, the session
+  is discarded and no COMMIT is sent, so nothing was written. This narrows D-71's "all failures from
+  BEGIN onward keep the code spent" for this one case, where nothing can have been written; D-71's
+  own text is not changed.
+- **STO-55's rule, read for the periodic components** (the rule that makes the arithmetic true, read
+  only, nothing repaired): each holds at most one checkout at a time. The reconciliation loop's
+  transactions go through one fenced component whose single permit allows one transaction at a time
+  and refuses a provider call while it holds one (`Component::begin_entry`, `Component::external`,
+  `src/store/component.rs`); it reads only inside its transactions. Housekeeping's freeze read and
+  work probe each return their checkout before its one transaction begins, and it calls no provider or
+  rail. The funding watcher makes its rail calls (`GET /settlements`, `POST /cancel`) through the same
+  component permit with no transaction open, returns each read's checkout before its transaction
+  begins, and holds one transaction at a time. No periodic component was found holding two checkouts
+  or one across a provider, rail or rescue-host call, so the sizes count one checkout per component.
+- **Unchanged.** The worker count setting and its default; the request concurrency (one read, one
+  write per API replica); the checkout bound (250 ms) and every store timeout (statement 1000 ms, lock
+  500 ms, idle transaction 1000 ms, call 2000 ms, check 3000 ms); the Store-retry budget (2000 ms); the
+  alarm's threshold and message; every status and body of a request that is served or refused today,
+  the `overloaded` refusal's included; the one read and one write checkout of migrate, recovery and
+  the test tools, none of which runs a periodic component.
+- **Limits** (the packet's findings file, kept outside the repository, gives the readings).
+  - STO-55 speaks of one pool per replica; this repository has a read and a write pool. A component
+    counts against each pool it draws from: housekeeping and the funding watcher read and write, so
+    each API pool reserves two; the reconciliation loop writes only, so the engine's read pool reserves
+    none. The pinned text does not settle which pool a component "on its rows" counts against.
+  - The engine's read pool stays at D-12's one compatibility checkout for its workers' preflight reads;
+    whether STO-55 asks for one per worker there is not settled here and not changed.
+  - A loop that runs several of OVR-17's components one after another holds one checkout at a time and
+    is counted once. When another listed component is built as its own loop, it adds its own entry to
+    the profile's list.
+  - Whether a refused request budget with a working reservation is "connection exhaustion" in OVR-18's
+    sense is not settled; the alarm keeps firing in every case it fired before.
+  - The reservation bounds checkouts inside one process. Residual backends and deployment-wide
+    exhaustion are as STO-55 and D-70 already state.
+  - The engine's components take one entry mutex (D-12's `Fence::entry`) across checkout, BEGIN and the
+    generation read (`src/store/component.rs:82`). A worker whose entry waits, for its share or for that
+    read's reply, delays the reconciliation pass's entry by as long; the reconciliation pass's own
+    checkout bound starts after the mutex, so it is delayed, not refused. The mutex is older than this
+    record and unchanged.
+  - A request that meets a periodic component's lock now waits for it (up to the 500 ms lock timeout)
+    where on the base it was refused `overloaded` at the checkout; the request after the stated number
+    is refused as before. Past the lock timeout, on the per-tenant lock (1347572814) that the funding
+    watcher and housekeeping hold through their COMMIT, the request is answered 500 `internal`
+    (retryable) where the base answered 503 `overloaded`: that lock is also held by the engine in
+    another process, where the base already answers 500 after the same wait, and the request cannot
+    tell whose lock it met. The project decided on 2026-12-07 to keep this as a limit. STO-55 makes
+    `overloaded` the answer to a request that obtains no connection within the checkout bound, before
+    any transaction begins, and requires the sizing that now gives the request its connection; the
+    base's 503 here came only from the pool being one connection short. A request that times out on a
+    lock it meets after obtaining its connection is answered as on the base whoever holds the lock:
+    500 `internal`, retryable (`as_error`, `src/api/mod.rs:101-115`, maps only a pool checkout error to
+    `overloaded`). The candidate adds no new answer: one more holder can produce an existing one, and
+    only when a periodic component's COMMIT is held past the lock timeout. So the stated concurrency
+    and the `overloaded` answer at it are unchanged, and a request that now obtains its connection is
+    answered as any request that holds one. Whether a lock timeout should be answered 500 at all is
+    older than this record and left open. The signup's lock, held only by housekeeping, is repaired
+    above.
+- **Tests.**
+  - `src/entry.rs`, unit test `pool_sizes_follow_the_stated_numbers`: the stated numbers, and the
+    sizes of the engine (default and five workers), the API, a process without periodic components and
+    a component that only reads.
+  - `src/store/mod.rs`, unit tests `the_two_shares_reserve_their_checkouts` (with every permit of one
+    share held, that share's handle is refused at the checkout bound in deadpool's words while the
+    other share's handle passes to the connection, for the read and the write pool, both ways; a store
+    with nothing set aside has no periodic handle) and
+    `a_reserved_success_ends_an_ordinary_refusal_streak_only_once_the_share_frees`.
+  - `tests/postgres/w4_pools.py`, seven focused cases of the workflow phase, run as
+    `python3 tests/postgres/harness.py --phase workflow --case <case>`; each API case tries every check
+    before it asserts and names each check that failed:
+    - `w4_pools_engine_periodic`: with the worker count's engine write checkouts held (the core
+      probe's existing `pool_fill`), one more ordinary checkout is refused at the bound (passes on the
+      base too), and a real reconciliation pass completes with no retry (fails on the base);
+    - `w4_pools_engine_workers`: with a reconciliation pass held in its first transaction's COMMIT,
+      every worker's checkout is obtained (fails on the base);
+    - both engine cases first give any machine row without a meter seed the seed the product writes
+      with every machine (`src/store/business.rs`, in the machine's own transaction): in the whole
+      workflow phase they share the database with every earlier case, and `w4_balance_snapshot` copies
+      a machine row by SQL without one, which the real reconciliation pass, reading all of it, met as
+      "billable machine must have a seed" and stopped (see the runs);
+    - `w4_pools_api_write`: with the stated write request held, one more is refused `overloaded`
+      with no BEGIN forwarded (passes on the base too), and the funding watcher credits a settled
+      deposit and housekeeping deletes an expired signup while it is held (fails on the base);
+    - `w4_pools_api_read`: with the stated read request held, one more is refused `overloaded` (passes
+      on the base too), and housekeeping's and the funding watcher's reads are forwarded with no skipped
+      tick (fails on the base);
+    - `w4_pools_api_served_write` and `w4_pools_api_served_read`: with housekeeping, then also the
+      funding watcher, holding a write (read) checkout, a customer's write (read) request is served
+      (fails on the base);
+    - `w4_pools_housekeeping_lock`: with the harness's own database session holding the advisory lock
+      a signup takes, for 2.5 s, housekeeping's tick with work is skipped at `transaction_lock` while
+      the lock is held, the API process stays, and the pass completes once the lock is free; a signup
+      sent while the lock is held is answered 500 `internal`, retryable, and its admission token is
+      accepted once the lock is free (fails on the base, where housekeeping meets the same lock; fails
+      on this change with the lock-wait skip disabled, where the API stops, and with the token's
+      release disabled, at its token check).
+    The core probe gains four commands (`dispatcher`, `reconcile`, `reconcile_start`,
+    `reconcile_join`) that run the real reconciliation pass; they use only interfaces the base already
+    has. `tests/postgres/w5_accounting.py` pins the engine's startup session count; its number changes
+    from 7 to 8 and nothing else.
+  - `tests/postgres/w4_round2.py`, case `w4_api_checkout` (D-70's skipped tick), changes its fault
+    only. It produced housekeeping's checkout failure by holding the one customer read; with
+    housekeeping's read checkout reserved, a held request no longer reaches it (`w4_pools_api_read`
+    states that), and the case failed at its own assertion. Now the case sets the proxy to refuse every
+    new transport, closes every pooled transport of the API, and requires, after that moment, a refused
+    connection and a housekeeping tick skipped at `freeze_read` whose error is the refused connection
+    (`pool checkout/create/check`, then `connect authentication`, beside the two contexts it accepted
+    before); then, with the refusal lifted, the same API process, two later housekeeping reads
+    completed, a balance read equal to the one taken before the fault, and no fatal lifecycle or alarm,
+    all as before. The assertions that described the old sharing (the held customer read still owning
+    the checkout at the skipped tick, the `pool_checkout_waiting` line) are gone, and no customer read
+    is held during the fault. Product code is not changed for it. The case passes on this change and on
+    the base, whose shared checkout the same fault reaches; on a copy of this change with the fault
+    step removed it fails at its skipped-tick assertion.
+- **Runs, 2026-12-07,** on base `66c7b76` plus this change before commit (the tested files are those
+  of this change after review rounds 1 to 3's repairs; earlier copies are named where their runs
+  are). The
+  tools were Nix 2.35.6, Python 3.14.7, PostgreSQL 18.6, rustc 1.97.1, cargo 1.97.0 and a systemd 262
+  user manager. Every command ran in its own capped user unit; every cargo command used a cargo home of
+  the packet's own, offline, whose crate registry links the user's existing one, as in D-87; nothing was
+  fetched.
+  - `nix develop --command bash tools/check.sh` exited 0 in 67.2 s (`gate8`, after the test repair) and
+    in 22.9 s (`gate7`, 67 library tests); the
+    same command on the base exited 0 in 51.8 s (`gate0-base`, 64 library tests). On earlier copies
+    `gate1` and `gate3` to `gate6` exited 0, and `gate2` exited 1 at `cargo fmt --check` on one
+    expression, which `cargo fmt` then rewrapped.
+  - `nix develop --command cargo test --locked --all-features --lib -- entry:: store::` exited 0 (ten
+    tests, `unit4`; `unit1` to `unit3` on earlier copies).
+  - `python3 -m py_compile` on the changed and new test files exited 0.
+  - The packet's pin and conformance check, a script kept outside the repository, run as
+    `python3 -I <pincheck> <specification clone> <candidate checkout> <base commit> <base checkout>`,
+    exited 0 on this record as it stands (`p15-pincheck`), and on earlier copies (`p1-pincheck` to
+    `p8-pincheck`, `p10-pincheck` to `p14-pincheck`); `p9-pincheck` exited 1 on a copy in which a text replacement had
+    also changed a line of D-90, since restored. Beside
+    the checks of D-91's copy (the lock, the pin constants, every pinned citation, the public text and
+    the allowed paths), it checks that this record is one record after D-92 and before D-6's, that
+    `docs/decisions.md` changes nowhere else, that D-6, D-12, D-70 and D-87 to D-92 are unchanged, that
+    this record cites STO-55, OVR-17, OVR-18, OVR-19, OPS-47, DOM-17 and STO-7 at the pin, and that
+    `docs/scope.md` changes in its pool-size sentence only.
+  - The full suite on the committed candidate (the project's run, in memory) failed in the workflow
+    phase at `w4_pools_engine_periodic`'s reconciliation assertion: the pass obtained its reserved
+    checkout, then retried until the Store-retry bound on "billable machine must have a seed", for the
+    `failed` copy `w4_balance_snapshot` had inserted by SQL just before; no product path writes a machine
+    without its seed. The cases after it in the phase (`w4_pools_engine_workers` to
+    `w4_pools_housekeeping_lock`, and `w4_retention`) did not run there. With the repair above, the
+    whole workflow phase, `python3 tests/postgres/harness.py --phase workflow --seed 20261207` on disk in
+    a capped user unit, exited 0 in 303.6 s (`j1`): the setup seeded the two copied rows, the pass
+    completed with no retry, and every case of the phase ran. The same command on the committed
+    candidate before the repair, on disk (`j0`), exited 1 after 217.5 s in `w4_preflight`, earlier in
+    the phase, at an engine startup checkout deadline of D-86's disk-timing class, before the new
+    cases ran. The two repaired cases exited 0 focused (`j2`) and 1 at their own assertions on the base
+    with this change's test files (`red8`, the pass refused at the pool checkout).
+  - Focused cases, `python3 tests/postgres/harness.py --phase <phase> --case <case> --seed 20261207`,
+    each in one capped user unit with port base 25500 and its harness root on the plain disk, the two
+    build variants built once per unit and reused by each case as the harness's own phases reuse them:
+    - on this change (`f7`): the seven new cases exited 0 (9.3 to 31.0 s each, host load about 25),
+      and so did the sixteen existing cases that exercise saturation, `overloaded` refusals, checkout failures and the
+      periodic components: `w4_overload`, `w4_api_checkout`, `w4_api_idle`, `w4_api_startup`,
+      `w4_enrolment_retry`, `w4_settlement`, `w4_retention`, `w4_api_commit`, `w4_expiry`,
+      `corrections`/`checkout`, `core`/`queued_claim_pool`, `terminal_capacity`, `claims`,
+      `w5`/`w5_retained_checkouts`, `w5_accounting_reply` and `w6`/`w6_positive` (11.2 to 66.1 s);
+    - on earlier copies (`f3` to `f6`) the same cases passed, but `w4_api_checkout` with its old fault,
+      which exited 1 at its held-read assertion in `f3`; with its new fault it exited 0 on this change
+      (`g1`, 18.0 s) and on the base with this change's test files (`g0-base`, 14.3 s: the same refused
+      connection skips the same tick there), and 1 at its skipped-tick assertion on a copy of this change
+      with the fault step removed (`red2`, 30.5 s);
+    - on the base (`b0`), the sixteen existing cases, `w4_api_checkout` with its old fault, exited 0.
+  - Red runs. In a clone of the base with only the test changes applied (`red3`), each of the seven new
+    cases exited 1 at its own new assertion, naming every check that failed, after the checks that pass
+    on the base too had passed there (the extra worker checkout and the extra write and read request
+    refused at the bound and `overloaded`): the reconciliation pass refused until the Store-retry bound
+    and the probe's engine stopped; the third worker checkout refused beside a held reconciliation pass;
+    neither the credit nor the deletion while the write request was held (both named); neither
+    housekeeping's nor the funding watcher's read while the read request was held (both named); each
+    write and read request refused and the funding watcher refused beside a held housekeeping pass (all
+    named); and housekeeping's lock wait stopping the API. `red1` ran the first copy of the six cases,
+    which stopped at the first failed check. On a copy of this change with housekeeping's lock-wait skip
+    disabled (`red4`), `w4_pools_housekeeping_lock` exited 1 at its own assertion: the API stopped with
+    "housekeeping failed". With only the signup's token release disabled (`red7`), it exited 1 at
+    exactly its token check; on this change it exited 0 (`h3`). (`red6` and `h2` ran round 2's copy,
+    which answered the signup `overloaded`.)
+  - Checkout-deadline lines of D-86's kinds, as an observation only, in the processes' outputs of the
+    sixteen existing cases: `f7`, `f6`, `f5`, `f3` and `b0` printed the same counts case by case (3 checkout-deadline
+    lines in `corrections`/`checkout` and 5 Store-retry exhaustions in `w5_accounting_reply`, both of
+    which provoke them), apart from `w4_api_checkout`'s old intended failure, printed by the base only;
+    `f4` printed 2 more checkout-deadline lines in `w5_retained_checkouts`, which passed (its standby
+    pause refuses new connections). `w4_api_checkout`'s new fault prints a refused connection, not a
+    deadline. Among the new cases, `f7` printed one housekeeping `freeze_read` checkout deadline in
+    `w4_pools_api_served_write`, which passed: a new read connection took longer than 250 ms to make
+    and check at a host load of about 25; with the reservation a periodic read can need a connection of
+    its own where it used to wait for the shared one. No claim is made about the full suite.
+  - The live driver starts the checkout's real engine and API on its own harness and holds checkouts
+    with the harness's transport gates only (a statement stopped before it is sent, then that
+    session's COMMIT reply withheld, so the transaction commits and its owner keeps its checkout; a
+    read by its reply, under the 2000 ms call bound). Step 1: three creates queued, each engine worker
+    held in its order licensing transaction, then 4 s of watching the reconciliation loop's first
+    statement and the engine's lines. Step 2: one write request held; one more write request; an
+    expired signup (set by the driver's own database session) and a settled deposit for housekeeping
+    and the funding watcher. Step 3: housekeeping held in its delete; a customer's write request.
+    Step 4: one more read request while one is held. Step 5: the held requests and creates end (in
+    failing mode after the driver starts the engine again, as its supervisor would), and an ordinary
+    deposit, balance read and signup are answered. In failing mode it requires no reconciliation
+    statement while the workers are held and the engine printing the refusal, neither periodic write
+    while the request is held with a refused checkout printed, step 3's request refused `overloaded`,
+    and no held create left `running` after the restart; in passing mode two reconciliation passes on
+    other sessions with no retry, refusal or exit, the credit and the deletion while the request is
+    held, step 3's request served with a deposit, the creates succeeded, and no secret of the run or
+    16-byte piece of a token or credential it was issued in a line the API or engine printed. A credit
+    is the deposit's payment row and its ledger entry, read by the driver. In both modes the extra write
+    and read requests are refused `overloaded` (503, `retryable`, `retry_after_ms` 250, Retry-After 1)
+    with no BEGIN forwarded; every request outside the holds gets its status and the body it had before
+    any hold, ids, times, credentials and derived destinations normalised, and a balance read the
+    ledger's last balance and the open commitments as the driver reads them; and each hold window
+    prints only the alarms its mode expects, each tied to a refusal the driver saw in that window (none
+    in step 4, nor in steps 1 and 3 in passing mode). Known gaps, left at the review cap as follow-ups:
+    a create reply is checked for master's members, `queued` and `create_machine`, not its values; the
+    harness client's own requests (the signups inside its enrolment helper, the providers read) are not
+    compared with master's; the step 2 and 3 alarm checks cannot tell a read-pool alarm, or one printed
+    before the refusal, from the refused write's; and a duplicate credit still in flight at the credit
+    check is not seen. The driver is not a file of this repository. Each
+    run is its own capped user unit, whose command is
+    `python3 -I <driver> <base checkout> <out> --expect failing` in failing mode and
+    `python3 -I <driver> <candidate checkout> <out>` in passing mode, where `<driver>` is the packet's
+    driver and `<out>` a new run folder that receives `summary.json`; one deadline of 1200 s bounds the
+    run, and its cleanup runs also on a timeout or a stop. Development runs with the current driver:
+    - failing mode on the base: verdict pass, 34 checks, 102.1 s (`d19`);
+    - passing mode on this change: verdict pass, 36 checks, 117.5 s (`d18`; no alarm in any window);
+    - passing mode on the base: verdict fail, 8 of 36 checks failed (the reconciliation refused and the
+      engine stopped with its alarms, the creates left running, neither periodic write during the hold,
+      step 3's request answered 503 with the API's alarm), 140.2 s (`d20`);
+    - failing mode on this change: verdict fail, 6 of 34 checks failed, 168.1 s (`d21`).
+    The round 2 driver gave the same verdicts (`d14` to `d17`).
+    With the driver of review round 1 (`d9` to `d12`, the same verdicts), a passing run on a copy of
+    this change with the first copy of the alarm rule (`red5`) failed 1 of 31 checks, the step 4
+    window's API alarm, 134.2 s (`d13`).
+    Earlier copies of the driver held the create licensing statement, which orders do not send (`d1`,
+    `d2`), waited for the two periodic writes one after the other past the held request's 8 s client
+    timeout in failing mode (`d4`), and compared member names only and allowed any alarm in a hold
+    window (`d3`, `d5` to `d8`, with the same verdicts; `d6` passed while printing the step 4 alarm the
+    current driver refuses); the round 1 driver (`d9` to `d13`) compared replies within the run only,
+    accepted any engine alarm in failing step 1, any create state but `running` after the restart, and
+    any credit linked to its deposit; the round 2 driver (`d14` to `d17`) did not compare the
+    admission-token, funding-deposit and credit-target replies with master's nor the create replies'
+    members, counted an API
+    alarm printed before the refused request, and accepted a second ledger entry for the deposit.
+  - The recorded runs are `b1` (failing mode on a clean checkout of the base) and `a1` (passing mode on
+    a clean checkout of the commit that holds this change). They are made after this record was
+    written and were not run when it was written.
+  - Raw records, the driver's summaries included, are kept outside the repository, in the packet's run
+    folders `gate0-base`, `gate1` to `gate8`, `unit1` to `unit4`, `p1-pincheck` to `p15-pincheck`, `f1`
+    to `f7`, `g1`, `g0-base`, `h1` to `h3`, `j0` to `j2`, `b0`, `red1` to `red8`, the driver folders `d1` to `d21`,
+    and `b1` and `a1`.
+- **Added iteration time.** The per-iteration check runs the repository's check and the W7 and
+  controls phases; it gains the three unit tests (the library tests took 11.70 s in `gate7`, 16.49 s
+  in `gate5` and 18.86 s in `gate6` against
+  13.03 s for the base's in `gate0-base`, with the host's load at about 25; the tests themselves take
+  under half a second, `unit2`) and nothing else: the seven focused cases belong to the workflow phase,
+  which only the full suite runs, where they add about 106 s (the whole phase took 303.6 s on disk in
+  `j1`). The per-iteration check stays under its
+  20-minute limit.
+- **`w4_api_checkout`'s fault.** The project chose, on 2026-12-07, to keep the case and change only
+  its fault (above) rather than drop its fault half or stop reserving housekeeping's read checkout.
+  D-70's sentence that housekeeping's checkout, connection and connection-check failures trace a
+  skipped tick still holds and is what the case shows. D-33's sentence that "housekeeping shares the
+  single read checkout (250 ms bound) with customer reads" describes the base; after this record
+  housekeeping reads through its reserved checkout. D-33 is not rewritten.
+
 ### D-6 provisional W2 parameters — measured local prototype
 
 D-6 is **settled for the measured local prototype only**. The [live journey](../evidence/w8/live.json)

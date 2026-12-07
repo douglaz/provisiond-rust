@@ -9,7 +9,7 @@ async fn main() {
     let trace: Trace = Arc::new(|event| println!("{event}"));
     let mut process = Process::new(trace.clone());
     let result = async {
-        let store = entry::local_store(process.clone(), trace)?;
+        let store = entry::local_api_store(process.clone(), trace)?;
         store.compatible_schema_for("api").await?;
         if std::env::args().any(|a| a == "--check-schema") {
             Ok(())

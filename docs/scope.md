@@ -180,8 +180,11 @@ detail and list reads check the exact four-field inner error, its types, agreeme
 authoritative view retryability and the view-level correlation identity for both restart branches
 and both stop classifications. Ordinary errors and null-error successes share those HTTP checks.
 Existing stored errors remain preserved under OPS-16.
-This is a reduced customer service, with no real provider or rail adapter. The local
-profile's three workers, pool sizes, timeouts and retry/stop bounds remain provisional under D-6.
+This is a reduced customer service, with no real provider or rail adapter. Each local pool is
+sized by construction as its stated worker or request concurrency plus one reserved checkout per
+periodic component that draws from it (D-93); the stated numbers themselves (three workers, one read
+and one write request per API replica), the timeouts and the retry/stop bounds remain provisional
+under D-6.
 
 [Historical W3 acceptance](../evidence/w3.md) records its complete seven-phase run on committed source,
 including the full W1/W2 inventory, 80 positive scenarios and twenty-six intended negative controls.

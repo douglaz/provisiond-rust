@@ -30,6 +30,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::{AsyncMessage, Client, Config, NoTls, SimpleQueryMessage};
 
 /// Structured observations. Callbacks must not block or panic; never log credentials.
@@ -97,13 +98,153 @@ pub struct Manager {
     process: Arc<Process>,
     trace: Trace,
 }
-pub type Checkout = managed::Object<Manager>;
 type Pool = managed::Pool<Manager>;
+
+/// STO-55: "each pool is sized by construction": the stated concurrency of its ordinary
+/// consumers (workers or admitted requests) plus one checkout per periodic component that
+/// draws from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolSize {
+    pub stated: usize,
+    pub periodic: usize,
+}
+impl PoolSize {
+    pub const fn new(stated: usize, periodic: usize) -> Self {
+        Self { stated, periodic }
+    }
+    /// The pool's size: every connection it may hold at once.
+    pub const fn checkouts(&self) -> usize {
+        self.stated + self.periodic
+    }
+}
+
+/// STO-55: whom a store handle checks out for. Ordinary consumers (workers, admitted
+/// requests, startup and tool work) share the stated concurrency; periodic components share
+/// the checkouts set aside for them. Neither share can take the other's connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Consumer {
+    Ordinary,
+    Periodic,
+}
+
+/// STO-55: one ordinary bounded pool of `size.checkouts()` connections, reserved in two
+/// shares. A checkout holds a permit of its consumer's share for as long as it holds the
+/// connection, so the ordinary consumers together never hold more than the stated
+/// concurrency, and the periodic components never more than their reservation.
+#[derive(Clone)]
+struct Partition {
+    pool: Pool,
+    size: PoolSize,
+    ordinary: Arc<Semaphore>,
+    periodic: Arc<Semaphore>,
+}
+impl Partition {
+    fn new(manager: &Manager, size: PoolSize, bound: Duration) -> Result<Self> {
+        Ok(Self {
+            pool: Pool::builder(manager.clone())
+                .max_size(size.checkouts())
+                .wait_timeout(Some(bound))
+                .runtime(deadpool::Runtime::Tokio1)
+                .build()?,
+            size,
+            ordinary: Arc::new(Semaphore::new(size.stated)),
+            periodic: Arc::new(Semaphore::new(size.periodic)),
+        })
+    }
+    fn share(&self, consumer: Consumer) -> &Arc<Semaphore> {
+        match consumer {
+            Consumer::Ordinary => &self.ordinary,
+            Consumer::Periodic => &self.periodic,
+        }
+    }
+}
+
+/// A pooled session and the share permit it was checked out under (STO-55). Fields drop
+/// in order: the session returns to the pool before its share permit is released.
+pub struct Checkout {
+    object: managed::Object<Manager>,
+    _share: OwnedSemaphorePermit,
+}
+impl std::ops::Deref for Checkout {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.object
+    }
+}
+impl std::ops::DerefMut for Checkout {
+    fn deref_mut(&mut self) -> &mut Session {
+        &mut self.object
+    }
+}
+impl Checkout {
+    /// Removes the session from the pool; its share permit is released with this checkout.
+    fn take(self) -> Session {
+        managed::Object::take(self.object)
+    }
+    fn pool(&self) -> Option<Pool> {
+        managed::Object::pool(&self.object)
+    }
+}
+
+/// STO-55/OVR-18: a pool's checkout failure streak. A checkout set aside for a periodic
+/// component ends a streak in which an ordinary consumer was refused only while the stated
+/// share has a free permit: while that share stays exhausted the reservation cannot hide the
+/// refusals the alarm reported before it existed, and once it frees, any success ends the
+/// streak as before.
+#[derive(Default)]
+struct Streak {
+    started: Option<std::time::Instant>,
+    ordinary_refused: bool,
+    // A reserved checkout succeeded while the stated share was exhausted; on the base that
+    // component would have been refused too and retried after the share freed.
+    periodic_succeeded: bool,
+}
+impl Streak {
+    /// Records one checkout result; returns the start of a new streak to time its alarm.
+    /// `ordinary_free`: the stated share had a free permit when the result was recorded.
+    fn record(
+        &mut self,
+        consumer: Consumer,
+        ok: bool,
+        ordinary_free: bool,
+    ) -> Option<std::time::Instant> {
+        if ok {
+            if consumer == Consumer::Ordinary || !self.ordinary_refused || ordinary_free {
+                *self = Self::default();
+            } else {
+                self.periodic_succeeded = true;
+            }
+            return None;
+        }
+        self.ordinary_refused |= consumer == Consumer::Ordinary;
+        if self.started.is_some() {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        self.started = Some(started);
+        Some(started)
+    }
+    /// At the threshold: whether the streak that began at `started` still stands and alarms. One
+    /// in which a reserved checkout succeeded while the stated share was exhausted ends here once
+    /// the share has a free permit, as that component's retry after the share freed would have
+    /// ended it; it is cleared, so the next failure starts a new streak and its own alarm timer.
+    fn alarms(&mut self, started: std::time::Instant, ordinary_free: bool) -> bool {
+        if self.started != Some(started) {
+            return false;
+        }
+        if self.periodic_succeeded && ordinary_free {
+            *self = Self::default();
+            return false;
+        }
+        true
+    }
+}
 
 /// Separate ordinary read/write pools. Checkout failure starts no transaction (STO-55).
 pub struct Store {
-    read: Pool,
-    write: Pool,
+    read: Partition,
+    write: Partition,
+    consumer: Consumer,
     settings: Settings,
     trace: Trace,
     process: Arc<Process>,
@@ -111,10 +252,12 @@ pub struct Store {
     accounting: Option<Arc<accounting::Accounting>>,
     // STO-55/OVR-18: independent read/write failure streaks. A healthy read
     // cannot conceal a saturated write pool; these observers never reconnect.
-    read_failure: Arc<Mutex<Option<std::time::Instant>>>,
-    write_failure: Arc<Mutex<Option<std::time::Instant>>>,
+    read_failure: Arc<Mutex<Streak>>,
+    write_failure: Arc<Mutex<Streak>>,
 }
 impl Store {
+    /// A store whose pools hold only the stated ordinary concurrency, for a process that runs
+    /// no periodic component.
     pub fn new(
         settings: Settings,
         process: Arc<Process>,
@@ -122,72 +265,129 @@ impl Store {
         write_limit: usize,
         trace: Trace,
     ) -> Result<Self> {
+        Self::sized(
+            settings,
+            process,
+            PoolSize::new(read_limit, 0),
+            PoolSize::new(write_limit, 0),
+            trace,
+        )
+    }
+    /// STO-55: pools sized from the stated concurrency plus one checkout per periodic
+    /// component, each share reserved. This handle checks out for the ordinary consumers;
+    /// `periodic` gives the handle that checks out from the reservation.
+    pub fn sized(
+        settings: Settings,
+        process: Arc<Process>,
+        read: PoolSize,
+        write: PoolSize,
+        trace: Trace,
+    ) -> Result<Self> {
         settings.validate()?;
-        ensure!(read_limit > 0 && write_limit > 0, "empty pool budget");
+        ensure!(read.stated > 0 && write.stated > 0, "empty pool budget");
         let manager = Manager {
             settings: settings.clone(),
             process: process.clone(),
             trace: trace.clone(),
         };
-        let read = Pool::builder(manager.clone())
-            .max_size(read_limit)
-            .wait_timeout(Some(settings.checkout_bound))
-            .runtime(deadpool::Runtime::Tokio1)
-            .build()?;
-        let write = Pool::builder(manager.clone())
-            .max_size(write_limit)
-            .wait_timeout(Some(settings.checkout_bound))
-            .runtime(deadpool::Runtime::Tokio1)
-            .build()?;
+        let read = Partition::new(&manager, read, settings.checkout_bound)?;
+        let write = Partition::new(&manager, write, settings.checkout_bound)?;
         Ok(Self {
             read,
             write,
+            consumer: Consumer::Ordinary,
             manager,
             settings,
             trace,
             process,
             accounting: None,
-            read_failure: Arc::new(Mutex::new(None)),
-            write_failure: Arc::new(Mutex::new(None)),
+            read_failure: Arc::new(Mutex::new(Streak::default())),
+            write_failure: Arc::new(Mutex::new(Streak::default())),
         })
+    }
+    /// STO-55: the handle a periodic component uses. It shares this store's pools, failure
+    /// streaks and COMMIT accounting, and checks out only from the reservation.
+    pub fn periodic(&self) -> Result<Self> {
+        ensure!(
+            self.read.size.periodic + self.write.size.periodic > 0,
+            "this store sets aside no checkout for a periodic component"
+        );
+        Ok(self.sibling(Consumer::Periodic))
+    }
+    fn sibling(&self, consumer: Consumer) -> Self {
+        Self {
+            read: self.read.clone(),
+            write: self.write.clone(),
+            consumer,
+            settings: self.settings.clone(),
+            trace: self.trace.clone(),
+            process: self.process.clone(),
+            manager: self.manager.clone(),
+            accounting: self.accounting.clone(),
+            read_failure: self.read_failure.clone(),
+            write_failure: self.write_failure.clone(),
+        }
+    }
+    /// STO-55: the read and write pool sizes, stated concurrency and reservation.
+    pub fn pool_sizes(&self) -> (PoolSize, PoolSize) {
+        (self.read.size, self.write.size)
     }
     async fn checkout(
         &self,
-        pool: &Pool,
-        failure: &Arc<Mutex<Option<std::time::Instant>>>,
+        partition: &Partition,
+        failure: &Arc<Mutex<Streak>>,
     ) -> Result<Checkout> {
+        let pool = &partition.pool;
+        let share = partition.share(self.consumer);
         #[cfg(feature = "store-test-hooks")]
-        if pool.status().available == 0 && pool.status().size == pool.status().max_size {
+        if share.available_permits() == 0
+            || pool.status().available == 0 && pool.status().size == pool.status().max_size
+        {
             (self.trace)(json!({"event":"pool_checkout_waiting"}));
         }
+        let bound = self.settings.checkout_bound;
         let acquisition = async {
-            pool.get().await.map_err(|error| match error {
+            // STO-55: a consumer first waits for its own share, as deadpool waits for a slot,
+            // so the request after the stated number is refused at the same bound, in the same
+            // words, as before.
+            let permit = tokio::time::timeout(bound, share.clone().acquire_owned())
+                .await
+                .map_err(|_| {
+                    let wait =
+                        managed::PoolError::<anyhow::Error>::Timeout(managed::TimeoutType::Wait);
+                    anyhow::anyhow!("pool checkout/create/check: {wait}")
+                })?
+                .map_err(|_| anyhow::anyhow!("pool checkout/create/check: pool closed"))?;
+            let object = pool.get().await.map_err(|error| match error {
                 // STO-55: retain the database reason, SQLSTATE and typed cause.
                 managed::PoolError::Backend(error) => error.context("pool checkout/create/check"),
                 error => anyhow::anyhow!("pool checkout/create/check: {error}"),
+            })?;
+            Ok(Checkout {
+                object,
+                _share: permit,
             })
         };
         if test_defect("checkout") {
             return acquisition.await;
         }
         // STO-55: one bound includes waiting, recycling, construction and admission.
-        let result = tokio::time::timeout(self.settings.checkout_bound, acquisition)
+        let result = tokio::time::timeout(bound, acquisition)
             .await
             .context("whole pool checkout deadline (waiting/create/admission)")
             .and_then(|r| r);
+        let ordinary_free = partition.ordinary.available_permits() > 0;
         let mut streak = failure.lock().expect("checkout alarm state");
-        if result.is_ok() {
-            *streak = None;
-        } else if streak.is_none() {
-            let started = std::time::Instant::now();
-            *streak = Some(started);
+        if let Some(started) = streak.record(self.consumer, result.is_ok(), ordinary_free) {
             let failure = Arc::downgrade(failure);
+            let ordinary = partition.ordinary.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if failure
-                    .upgrade()
-                    .is_some_and(|f| *f.lock().expect("checkout alarm state") == Some(started))
-                {
+                if failure.upgrade().is_some_and(|f| {
+                    f.lock()
+                        .expect("checkout alarm state")
+                        .alarms(started, ordinary.available_permits() > 0)
+                }) {
                     let binary = std::env::current_exe().ok();
                     let component = binary
                         .as_ref()
@@ -228,7 +428,7 @@ impl Store {
                     (self.trace)(
                         json!({"event":"destination_discarded","session":session.pid,"attempt":attempt}),
                     );
-                    drop(managed::Object::take(session));
+                    drop(session.take());
                     last = Some(error);
                 }
             }
@@ -238,15 +438,15 @@ impl Store {
 
     /// Discard idle capacity; outstanding objects remain owned until completion.
     pub fn recycle_idle(&self) {
-        drop(self.write.retain(|_, _| false));
-        drop(self.read.retain(|_, _| false));
+        drop(self.write.pool.retain(|_, _| false));
+        drop(self.read.pool.retain(|_, _| false));
     }
     pub fn write_checked_out(&self) -> usize {
-        let status = self.write.status();
+        let status = self.write.pool.status();
         status.size - status.available
     }
     pub fn write_available(&self) -> usize {
-        self.write.status().available
+        self.write.pool.status().available
     }
     pub fn checkout_bound(&self) -> Duration {
         self.settings.checkout_bound
@@ -544,7 +744,7 @@ impl Drop for DiscardUnlessFinished {
                 json!({"event":"destination_cancelled_session_discarded","session":checkout.pid}),
             );
             checkout.close();
-            drop(managed::Object::take(checkout));
+            drop(checkout.take());
         }
     }
 }
@@ -708,7 +908,7 @@ impl Transaction {
             let pid = checkout.pid;
             let backend_start = checkout.backend_start.clone();
             let pool = match &checkout {
-                Connection::Pooled(c) => managed::Object::pool(c),
+                Connection::Pooled(c) => c.pool(),
                 _ => None,
             };
             let gate = self.permit.as_ref().map(|p| p.semaphore().clone());
@@ -775,7 +975,7 @@ impl std::ops::Deref for Connection {
 impl Connection {
     fn unpool(self) -> Session {
         match self {
-            Self::Pooled(c) => managed::Object::take(c),
+            Self::Pooled(c) => c.take(),
             Self::Dedicated(s) => s,
         }
     }
@@ -869,5 +1069,197 @@ impl Transaction {
             .await?;
         self.failed = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// STO-55 (pvr-x13z): an ordinary consumer refused at the checkout bound starts a streak.
+    /// While the stated share stays exhausted only an ordinary success ends it, so a reserved
+    /// checkout's success cannot hide the refusal; once that share has a free permit, any
+    /// success ends it, as every success did before the reservation existed.
+    #[test]
+    fn a_reserved_success_ends_an_ordinary_refusal_streak_only_once_the_share_frees() {
+        let (exhausted, free) = (false, true);
+        let mut streak = Streak::default();
+        let started = streak.record(Consumer::Ordinary, false, exhausted);
+        assert!(started.is_some());
+        assert_eq!(streak.record(Consumer::Periodic, true, exhausted), None);
+        assert_eq!(
+            streak.started, started,
+            "a reserved success hid the refusal while the stated share was exhausted"
+        );
+        assert_eq!(
+            streak.record(Consumer::Periodic, false, exhausted),
+            None,
+            "one alarm per streak"
+        );
+        assert_eq!(streak.record(Consumer::Ordinary, true, exhausted), None);
+        assert_eq!(streak.started, None);
+        // The hold ends: the stated share has a free permit, and a reserved success ends it.
+        assert!(
+            streak
+                .record(Consumer::Ordinary, false, exhausted)
+                .is_some()
+        );
+        assert_eq!(streak.record(Consumer::Periodic, true, free), None);
+        assert_eq!(
+            streak.started, None,
+            "a success after the share freed must end the streak"
+        );
+        // Unchanged for a streak of reserved refusals alone: any success ends it.
+        assert!(streak.record(Consumer::Periodic, false, free).is_some());
+        assert_eq!(streak.record(Consumer::Periodic, true, exhausted), None);
+        assert_eq!(streak.started, None);
+        assert!(streak.record(Consumer::Periodic, false, free).is_some());
+        assert_eq!(streak.record(Consumer::Ordinary, true, free), None);
+        assert_eq!(streak.started, None);
+        // A reserved success while the share was exhausted, then the share frees with no further
+        // checkout: no alarm at the threshold (the base's component would have retried and won).
+        let started = streak
+            .record(Consumer::Ordinary, false, exhausted)
+            .expect("new streak");
+        assert_eq!(streak.record(Consumer::Periodic, true, exhausted), None);
+        assert!(
+            streak.alarms(started, exhausted),
+            "still exhausted: the alarm stands"
+        );
+        assert!(
+            !streak.alarms(started, free),
+            "the share freed after a reserved success"
+        );
+        assert_eq!(streak.started, None, "the held-back streak is ended");
+        assert!(
+            streak.record(Consumer::Ordinary, false, free).is_some(),
+            "a later failure starts a new streak and alarm timer"
+        );
+        // Without any success the alarm stands, freed share or not, as before.
+        let mut quiet = Streak::default();
+        let started = quiet
+            .record(Consumer::Ordinary, false, exhausted)
+            .expect("new streak");
+        assert!(quiet.alarms(started, free) && quiet.alarms(started, exhausted));
+    }
+
+    fn unreachable_settings(checkout_bound: Duration) -> Settings {
+        Settings {
+            // Nothing listens on port 1: a checkout that passes its share fails to connect.
+            connection: "host=127.0.0.1 port=1 user=nobody dbname=none sslmode=disable"
+                .parse()
+                .expect("configuration"),
+            designated_name: "standby".into(),
+            designated_role: "replicator".into(),
+            designated_address: "127.0.0.1".into(),
+            statement_ms: 1000,
+            lock_ms: 500,
+            idle_transaction_ms: 1000,
+            call_bound: Duration::from_secs(2),
+            check_bound: Duration::from_secs(3),
+            checkout_bound,
+            keepalive_idle: Duration::from_secs(2),
+            keepalive_interval: Duration::from_secs(1),
+            keepalive_count: 2,
+        }
+    }
+
+    /// The error chain of a checkout that waited out its share, as deadpool words a slot wait.
+    fn share_refused(error: &anyhow::Error) -> bool {
+        let shown = format!("{error:#}");
+        shown.contains(
+            "pool checkout/create/check: Timeout occurred while waiting for a slot to become available",
+        )
+    }
+
+    /// STO-55 (pvr-x13z): each pool is its stated concurrency plus its reservation, and the two
+    /// shares are kept apart. With every ordinary share held, an ordinary consumer is refused at
+    /// the checkout bound, with the refusal's existing wording, while a periodic one passes its
+    /// share; with the reservation held, the reverse.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_two_shares_reserve_their_checkouts() {
+        let trace: Trace = Arc::new(|_| {});
+        let mut process = Process::new(trace.clone());
+        let bound = Duration::from_millis(100);
+        {
+            let store = Store::sized(
+                unreachable_settings(bound),
+                process.clone(),
+                PoolSize::new(1, 2),
+                PoolSize::new(3, 1),
+                trace.clone(),
+            )
+            .expect("store");
+            assert_eq!(
+                store.pool_sizes(),
+                (PoolSize::new(1, 2), PoolSize::new(3, 1))
+            );
+            assert_eq!(store.write.pool.status().max_size, 4);
+            assert_eq!(store.read.pool.status().max_size, 3);
+            let periodic = store.periodic().expect("reservation");
+            for (partition, ordinary_count, periodic_count) in
+                [(&store.read, 1, 2), (&store.write, 3, 1)]
+            {
+                let ordinary = partition
+                    .ordinary
+                    .clone()
+                    .try_acquire_many_owned(ordinary_count)
+                    .expect("ordinary share");
+                assert_eq!(partition.ordinary.available_permits(), 0);
+                let reading = std::ptr::eq(partition, &store.read);
+                let session = |s: &Store| {
+                    let s = s.sibling(s.consumer);
+                    async move {
+                        if reading {
+                            s.read_session().await.map(|_| ())
+                        } else {
+                            s.write_session().await.map(|_| ())
+                        }
+                    }
+                };
+                let started = std::time::Instant::now();
+                let refused = session(&store).await.expect_err("ordinary share held");
+                assert!(share_refused(&refused), "{refused:#}");
+                assert!(
+                    started.elapsed() >= bound,
+                    "refused before the checkout bound"
+                );
+                let passed = session(&periodic).await.expect_err("nothing listens");
+                assert!(!share_refused(&passed), "reservation refused: {passed:#}");
+                drop(ordinary);
+                let reserved = partition
+                    .periodic
+                    .clone()
+                    .try_acquire_many_owned(periodic_count)
+                    .expect("periodic share");
+                let refused = session(&periodic).await.expect_err("reservation held");
+                assert!(share_refused(&refused), "{refused:#}");
+                let passed = session(&store).await.expect_err("nothing listens");
+                assert!(
+                    !share_refused(&passed),
+                    "ordinary share refused: {passed:#}"
+                );
+                drop(reserved);
+            }
+            // A store with nothing set aside has no periodic handle.
+            let tool = Store::new(
+                unreachable_settings(bound),
+                process.clone(),
+                1,
+                1,
+                trace.clone(),
+            )
+            .expect("store");
+            assert_eq!(
+                tool.pool_sizes(),
+                (PoolSize::new(1, 0), PoolSize::new(1, 0))
+            );
+            assert!(tool.periodic().is_err());
+        }
+        Arc::get_mut(&mut process)
+            .expect("stores dropped")
+            .shutdown(Duration::from_secs(2))
+            .await
+            .expect("shutdown");
     }
 }

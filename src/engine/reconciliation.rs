@@ -251,8 +251,9 @@ impl Engine {
     pub async fn reconcile(&self, d: &Dispatcher) -> Result<()> {
         self.database.ensure_new_work()?;
         // OPS-32/LDG-69: no worker permit or machine hold is acquired, and no
-        // pool checkout is retained across the provider reads below.
-        let component = self.component();
+        // pool checkout is retained across the provider reads below. STO-55: this
+        // periodic component checks out from the write checkout set aside for it.
+        let component = self.database.periodic_component();
         let pending=self.transaction(&component,|tx|Box::pin(async move {
             // OPS-33: normalize older unresolved rows once, before any mutable
             // evidence write. New startup classifications already have an origin.

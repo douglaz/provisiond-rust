@@ -177,6 +177,8 @@ pub struct ExternalCall {
 /// Store handle with which engine callers could bypass generation fencing.
 pub struct EngineDatabase {
     store: Arc<Store>,
+    // STO-55: the same pools, checking out from the reservation for periodic components.
+    periodic: Arc<Store>,
     lock: Session,
     fence: Fence,
     _observer: super::accounting::Observer,
@@ -271,7 +273,7 @@ impl EngineDatabase {
         let lock = keepalives.connect(&store).await?;
         let capacity=lock.scalar("SELECT (current_setting('max_connections')::int-current_setting('superuser_reserved_connections')::int-current_setting('reserved_connections')::int)::text").await?.parse::<usize>()?;
         ensure!(
-            store.read.status().max_size + store.write.status().max_size + 3 <= capacity,
+            store.read.size.checkouts() + store.write.size.checkouts() + 3 <= capacity,
             "engine pools plus lock, observer and startup advance exceed ordinary PostgreSQL capacity"
         );
         let started = Instant::now();
@@ -303,7 +305,7 @@ impl EngineDatabase {
         // first write. Startup also budgets the transient generation session.
         let observer_session = store.dedicated().await?;
         (store.trace)(
-            json!({"event":"commit_observer_started","session":observer_session.pid,"backend_start":observer_session.backend_start,"sampling_ms":20,"ordinary_capacity":capacity,"startup_sessions":store.read.status().max_size + store.write.status().max_size + 3}),
+            json!({"event":"commit_observer_started","session":observer_session.pid,"backend_start":observer_session.backend_start,"sampling_ms":20,"ordinary_capacity":capacity,"startup_sessions":store.read.size.checkouts() + store.write.size.checkouts() + 3}),
         );
         let fatal = Arc::new(AtomicBool::new(false));
         let (accounting, observer) = super::accounting::Accounting::start(
@@ -338,6 +340,7 @@ impl EngineDatabase {
         );
         (store.trace)(json!({"event":"generation_advanced","generation":generation}));
         Ok(Self {
+            periodic: Arc::new(store.sibling(super::Consumer::Periodic)),
             store: Arc::new(store),
             lock,
             _observer: observer,
@@ -356,8 +359,19 @@ impl EngineDatabase {
             fence: Some(self.fence.clone()),
         }
     }
+    /// STO-55: a fenced component that checks out from the write checkouts set aside for
+    /// the engine's periodic components (OVR-17), never from the workers' share.
+    pub fn periodic_component(&self) -> Component {
+        Component {
+            store: self.periodic.clone(),
+            gate: Arc::new(Semaphore::new(1)),
+            fence: Some(self.fence.clone()),
+        }
+    }
+    /// STO-55: the stated worker count, not the write pool's size, which also holds the
+    /// checkouts set aside for the engine's periodic components.
     pub fn worker_limit(&self) -> usize {
-        self.store.write.status().max_size
+        self.store.write.size.stated
     }
     pub fn generation(&self) -> &str {
         &self.fence.generation
