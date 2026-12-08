@@ -5612,6 +5612,78 @@ Evidence commands, versions, observed exits and timing are in [validation](../ev
 
 
 
+### D-95. Local outage exposure worksheet
+
+The project's recorded decision of 2026-12-08 is "Start W11". The implementation and
+validation plan's work package is "Measure operational exposure and set pilot limits".
+This record covers the worksheet. Operator acceptance remains open under D-9.
+
+The [worksheet](exposure.md) uses [sourced inputs](../evidence/w11/inputs.json) and writes
+[machine-readable results](../evidence/w11/exposure.json). Synthetic inputs describe the fleet,
+attached volume, billing clocks, fee timing, effective stops, normal cancellation schedule,
+four stress durations and customer workload. Repository inputs supply the simulator offer
+terms and local profile values. Measured inputs cite committed W7/W8 observations. The
+calculator evaluates `gross_running_cost(T) = sum(hourly_rate_i * T) + applicable_fixed_fees`
+under the billing rules, then `incremental_outage_cost(T) = outage_scenario_cost(T) -
+normal_control_scenario_cost(T)`. Customer counts and durations are reported separately.
+
+The model expresses elapsed time, started whole units, a first-unit native floor, one-time fees,
+an accepted effective cancellation and independently billable attachments. The larger-exposure
+assumptions use whole units from hour zero, count fees and the entire prepaid first unit once
+in both schedules even for a stop at onset, and keep a surviving volume billable until its own confirmed stop. A
+positive first-unit floor raises that unit's price without crediting later usage. An alternative
+provider contract might apply the floor to total usage. For example, six hours for the large
+machine would run to 18 cents under that alternative instead of the selected 20 cents. A
+zero-length first unit buys no time, so its floor adds to the elapsed charge. The simulated
+contracts supply no billing-grid phase,
+attachment price or actual fee timing. An undocumented grid can yield higher charges. The
+normal baseline explicitly assumes the earlier effective stops are permitted. The calculator
+keeps exact native fractions and rounds up to whole minor units once for each currency and
+displayed amount, subtracting the exact normal cost before rounding the incremental cost.
+
+Sources at pin `948115098169b1c6ca88ce00671d3088d4061d1e` are
+[OVR-18/19](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/00-overview.md#L341),
+[STO-7](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L169),
+[STO-54](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L1689),
+[ADR-0048](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/docs/adr/0048-one-designated-standby-offline-releases-and-recovery-on-every-promotion.md),
+[PRV-44](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/02-provider-contract.md#L79),
+[PRV-13/13a](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/02-provider-contract.md#L252),
+[PRV-31/13c](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/02-provider-contract.md#L604),
+[PRV-45](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/02-provider-contract.md#L703),
+[LDG-38](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/12-billing-and-ledger.md#L661),
+[LDG-39](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/12-billing-and-ledger.md#L1220),
+[LDG-75](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/12-billing-and-ledger.md#L2096)
+and [OPS-27](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/03-operation-lifecycle.md#L556).
+These clauses own durability, provider terms and actual invoice and ledger accounting.
+
+[W7](../evidence/w7/report.md) contributes one rebuild observation for each of intact,
+lossless-promotion and lossy-restore histories, including time to the sampled flush check.
+It also shows a scripted acknowledgment, a refusal without a replacement standby, and
+both observed and unresolved provider outcomes. Ambiguity ends for worksheet purposes at
+an authoritative, durable disposition under OPS-27. [W8](../evidence/w8/report.md) adds one
+timed same-history restoration step with a successful original create. Both nodes ran on one
+machine. The missing measures are failure-to-detection, failure-to-first-safe-write, rebuild
+by data size, pure WAL catch-up, human acknowledgment, and full ambiguity and customer-wait
+durations. No additional harness case ran. The no-peer endpoint remains unknown. There is no
+separate-host result, production cost, pilot threshold or recovery guarantee in these observations.
+
+Local validation used base `5251e626400f17718c41d9a82b46e983f938444f` with the worksheet changes
+in the worktree. The Python checks used 3.14.10. The offline gate used Nix 2.35.6, rustc 1.97.1,
+Cargo 1.97.0, Clippy 0.1.97, rustfmt 1.9.0 and Python 3.14.7 in the pinned shell. Historical
+PostgreSQL evidence used 18.6. Raw check logs are outside the repository.
+
+| Command | Observed exit |
+|---|---:|
+| `python3 -m py_compile tools/exposure.py tools/test_exposure.py <driver>` | 0 |
+| `python3 -m unittest discover -s tools -p test_exposure.py` | 0 |
+| `python3 tools/exposure.py evidence/w11/inputs.json` | 0 |
+| `python3 tools/exposure.py evidence/w11/inputs.json --check-page docs/exposure.md` | 0 |
+| `nix develop --offline --command bash tools/check.sh` (offline Cargo with a private Cargo home) | 0 |
+
+Recorded live run names are `b1` and `a1`. Run `python3 -I <driver> <base-checkout> <run-folder>/b1
+--expect failing` and `python3 -I <driver> <candidate-checkout> <run-folder>/a1` under the capped
+launcher. The raw records stay outside the repository. The recorded runs follow candidate handoff.
+
 ## Open
 
 
@@ -5619,7 +5691,7 @@ Evidence commands, versions, observed exits and timing are in [validation](../ev
 |---|---|---|---|---|
 | D-6 production parameters | Production capacity, timeout, retry, alarm and restart selection | Future deployment | OVR-19 constraints and measured production deployment behavior | open; local prototype evidence selects no production policy |
 | D-8 | First real provider path and spending limit | W10/W11 | "Current provider evidence and explicit operator approval." | open; needs the owner |
-| D-9 | Fleet/exposure limits | W11 | "Stated assumptions and measured recovery, not arbitrary defaults." | open |
+| D-9 | Fleet/exposure limits | W11 | "Stated assumptions and measured recovery, not arbitrary defaults." | open; [worksheet](exposure.md) exists and its proposals await operator acceptance |
 
 When an open entry is settled, move it to "Settled" with the exact versions, commands, exit statuses
 and evidence paths that meet its basis. Preference, scope and cost questions go to the owner.
