@@ -15,7 +15,7 @@ exposed as a public provisiond service, pointed at real provider accounts, or gi
 | Local service behaviour | Loopback customer HTTP funding/create subset, common simulated rail ingestion and automatic healthy assignment, ordered local create dispatch and verified atomic settlement. The supported path and its limits are described below. | demonstrated subset; [W4 evidence](../evidence/w4/report.md) |
 | Simulator-only behaviour | Deterministic acceptance/reply pause hooks and Rust simulator entries; verified-create outcomes drive the atomic settlement primitive, without real provider/rail drivers. Simulator evidence is never substituted for provider evidence. | simulator paths implemented |
 | Unsupported behaviour | Everything in "Not supported in this profile" below, and every v1 requirement not marked implemented or demonstrated in `docs/conformance-map.md`. | by design |
-| Production work not yet attempted | Real-provider drivers, rescue installation, every operation kind beyond the first slice, a customer UI, security review, key custody, billing operations, separate-host deployment rehearsal, production operator runbooks, exposure limits. | not attempted |
+| Production work not yet attempted | Real-provider drivers, rescue installation, every operation kind beyond the first slice, a customer UI, security review, key custody, billing operations, separate-host deployment rehearsal, production operator runbooks. | not attempted |
 
 ## Operating assumptions
 
@@ -401,8 +401,9 @@ W7 supplies continuation, restore grace and exception suppression for establishe
 Unsupported legacy incidents still refuse startup. General exhaustion and suspension fan-out, extension/survival by extension, scheduled
 cancellation, surviving attachments, other mutations and import/rescue remain `not run`, owned by
 deferred follow-on work. No-rate OPS-41 steps 4–5 remain `not run`; reaching them stops safely before
-fence/provider dispatch. Production D-6 policy remains open; local saturation/recovery implementation is W8; W9–W11 and any real
-pilot remain unauthorized. Known P2/P3 and preexisting limits are retained in the W6 report.
+fence/provider dispatch. Production D-6 policy remains open and local saturation/recovery implementation is W8.
+The [W11 exposure worksheet](exposure.md) exists and its pilot proposals await operator acceptance.
+W9 and any real pilot still require authorization. Known P2/P3 and preexisting limits are retained in the W6 report.
 
 Demonstrating no duplicate purchase for the supported traces is not a proof of exactly-once execution by an arbitrary provider. External uncertainty remains part of the product model. [S5] [S10]
 
@@ -517,7 +518,8 @@ pvr-kin script sends one busy request and one paced resend, then a separate used
 no automatic HTTP retry loop.
 CNF-295's different-person and before-first-customer-payment obligations remain operator-owned
 `not run`. General fan-out, extensions, scheduled
-cancellation, OPS-41 no-rate steps 4–5, production alarms/fencing and W9–W11 remain deferred; W8 completed validation and its separate focused W5 result are stated below.
+cancellation, OPS-41 no-rate steps 4–5, production alarms/fencing and W9 remain deferred. W8 completed validation
+and its separate focused W5 result are stated below. W11 supplies the local worksheet and no accepted pilot limits.
 
 Recovery CLI actions return one result row on stdout; diagnostics are quiet by default and can be
 appended through `PROVISIOND_RECOVERY_LOG`. Reporting notices/errors remain on stderr; the
@@ -591,7 +593,8 @@ pvr-2g0 and pvr-oqf remain unfixed. The W7 first-snapshot budget can fail closed
 window widening (F24, pvr-5rl); F27 (pvr-58k) rejects a clean pre-admission driver closure.
 Both are fail-closed fixture limits. Six final follow-ups F21–F24/F26/F27 are filed;
 [report](../evidence/w8/report.md) lists their IDs. No deterministic-suite claim is made. W6 proves a stable window only; its
-batch-snapshot runtime implication remains preexisting and unmeasured. W9–W11 remain deferred.
+batch-snapshot runtime implication remains preexisting and unmeasured. W9 remains deferred. W11 supplies the local worksheet and its
+pilot proposals await operator acceptance.
 
 
 ## pvr-kin local availability observations

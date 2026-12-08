@@ -1,0 +1,544 @@
+{
+  "scenarios": {
+    "hours": [
+      1,
+      6,
+      24,
+      72
+    ],
+    "source": {
+      "kind": "synthetic",
+      "reason": "W11's four stress durations exercise short outages and multi-day tails without predicting their length."
+    }
+  },
+  "fleet": {
+    "small-vm": {
+      "count": 2,
+      "source": {
+        "kind": "synthetic",
+        "reason": "Two copies of the small simulator offer make fleet scaling visible."
+      },
+      "pricing": {
+        "currency": "USD",
+        "rate_minor": "1",
+        "rate_period_hours": "1",
+        "fixed_fee_minor": "2",
+        "fee_due_hour": "0",
+        "source": {
+          "kind": "repository",
+          "file": "tests/postgres/workflow.py",
+          "key": "Workflow self.offer: currency, recurring_price, period_seconds and setup_fee"
+        },
+        "fee_due_source": {
+          "kind": "synthetic",
+          "reason": "The example includes a still-unpaid setup obligation at outage onset to show the larger applicable exposure."
+        }
+      },
+      "billing": {
+        "rule": "whole_unit",
+        "unit_hours": "1",
+        "first_unit_floor_minor": "0",
+        "source": {
+          "kind": "repository",
+          "file": "tests/postgres/workflow.py",
+          "key": "Workflow self.offer.billing_unit"
+        },
+        "rule_source": {
+          "kind": "synthetic",
+          "reason": "Charge each started whole unit in the worksheet to reflect the higher-exposure reading of the declared billing granularity."
+        }
+      },
+      "scheduled_stop": {
+        "effective_hour": null,
+        "source": {
+          "kind": "synthetic",
+          "reason": "Keeping this kind unscheduled lets the same inventory show the effect of a missed normal cancellation."
+        }
+      }
+    },
+    "large-vm": {
+      "count": 1,
+      "source": {
+        "kind": "synthetic",
+        "reason": "One larger virtual machine exercises a more expensive offer and an attached resource."
+      },
+      "pricing": {
+        "currency": "USD",
+        "rate_minor": "3",
+        "rate_period_hours": "1",
+        "fixed_fee_minor": "7",
+        "fee_due_hour": "0",
+        "source": {
+          "kind": "repository",
+          "file": "tests/postgres/w4_listing.py",
+          "key": "changed recurring_price='0.03'; tests/postgres/workflow.py Workflow self.offer.currency and period_seconds; tests/postgres/w4_regressions.py guards setup_fee='0.07'"
+        },
+        "fee_due_source": {
+          "kind": "synthetic",
+          "reason": "The example includes a still-unpaid setup obligation at outage onset to show the larger applicable exposure."
+        }
+      },
+      "billing": {
+        "rule": "whole_unit",
+        "unit_hours": "1",
+        "first_unit_floor_minor": "5",
+        "source": {
+          "kind": "repository",
+          "file": "tests/postgres/w4_regressions.py",
+          "key": "guards offer.billing_unit"
+        },
+        "rule_source": {
+          "kind": "synthetic",
+          "reason": "Charge each started whole unit in the worksheet to reflect the higher-exposure reading of the declared billing granularity."
+        }
+      },
+      "scheduled_stop": {
+        "effective_hour": "30",
+        "source": {
+          "kind": "synthetic",
+          "reason": "A cancellation already accepted for hour 30 shows a provider-side cap even with the control plane down."
+        }
+      }
+    },
+    "large-volume": {
+      "attached_to": "large-vm",
+      "per_machine": 1,
+      "source": {
+        "kind": "synthetic",
+        "reason": "One surviving volume per large machine exercises independent attachment cleanup, which the base simulator descriptor does not price."
+      },
+      "pricing": {
+        "currency": "USD",
+        "rate_minor": "1",
+        "rate_period_hours": "1",
+        "fixed_fee_minor": "0",
+        "fee_due_hour": "0",
+        "source": {
+          "kind": "synthetic",
+          "reason": "A one-cent hourly volume with no separate setup fee isolates the attachment tail."
+        }
+      },
+      "billing": {
+        "rule": "elapsed",
+        "unit_hours": "0",
+        "first_unit_floor_minor": "0",
+        "source": {
+          "kind": "synthetic",
+          "reason": "Exact elapsed billing exercises the alternative to whole units."
+        }
+      },
+      "scheduled_stop": {
+        "effective_hour": null,
+        "source": {
+          "kind": "synthetic",
+          "reason": "With no recorded provider release date, assume the volume keeps billing through the outage."
+        }
+      }
+    }
+  },
+  "normal_schedule": {
+    "small-vm": {
+      "effective_hour": "1.5",
+      "source": {
+        "kind": "synthetic",
+        "reason": "Stopping the whole small cohort after 90 minutes exposes a partially used hourly unit."
+      }
+    },
+    "large-vm": {
+      "effective_hour": "2.25",
+      "source": {
+        "kind": "synthetic",
+        "reason": "If the service is up, the example assumes an earlier cancellation can take effect at hour 2.25."
+      }
+    },
+    "large-volume": {
+      "effective_hour": "4",
+      "source": {
+        "kind": "synthetic",
+        "reason": "A separate hour-four release models the volume outliving an earlier machine cancellation."
+      }
+    }
+  },
+  "pilot_sizes": {
+    "counts": [
+      1,
+      2,
+      3
+    ],
+    "source": {
+      "kind": "synthetic",
+      "reason": "One, two and three machines illustrate scaling without choosing a pilot limit."
+    }
+  },
+  "disruption": {
+    "credential_recovery": {
+      "count": 3,
+      "duration_from": "credential_recovery",
+      "source": {
+        "kind": "synthetic",
+        "reason": "Assume three customers must reissue spending credentials after a promotion, patterned on W7 lossless recovery."
+      }
+    },
+    "quarantined_operations": {
+      "count": 1,
+      "duration_from": "quarantine",
+      "source": {
+        "kind": "synthetic",
+        "reason": "Assume one queued create must be quarantined on promotion, as in W7's lossless fixture."
+      }
+    },
+    "delayed_funding_or_credits": {
+      "count": 2,
+      "duration_from": "scenario_hours",
+      "source": {
+        "kind": "synthetic",
+        "reason": "Assume two credits are waiting when the outage begins, as W7's two-payment replay motivates, and report only the modeled wait during the outage."
+      }
+    },
+    "unresolved_work": {
+      "count": 1,
+      "duration_from": "provider_ambiguity_unresolved",
+      "source": {
+        "kind": "synthetic",
+        "reason": "Assume one ambiguous operation lacks a correlator and still needs the operator, as in W7's lossy fixture."
+      }
+    }
+  },
+  "measurements": {
+    "standby_failure_detection": {
+      "seconds": null,
+      "source": {
+        "kind": "synthetic",
+        "reason": "The published step durations supply no paired standby-loss and alarm timestamps."
+      },
+      "evidence": "evidence/w8/live.json",
+      "samples": 0
+    },
+    "safe_write_from_failure": {
+      "seconds": null,
+      "source": {
+        "kind": "synthetic",
+        "reason": "The successful W8 remediation step has a wall duration but no failure-to-first-safe-write interval."
+      },
+      "evidence": "evidence/w8/live.json",
+      "samples": 0
+    },
+    "safe_write_no_replacement": {
+      "seconds": null,
+      "source": {
+        "kind": "synthetic",
+        "reason": "The scripted no-replacement attempt did not acknowledge an incident."
+      },
+      "evidence": "evidence/w7/scenario-w7_lossless.json",
+      "samples": 0
+    },
+    "rebuild_by_size": {
+      "seconds": null,
+      "source": {
+        "kind": "synthetic",
+        "reason": "The backup records do not include dataset size."
+      },
+      "evidence": "evidence/w7/scenario-w7_rebuild.json",
+      "samples": 0
+    },
+    "wal_catchup_only": {
+      "seconds": null,
+      "source": {
+        "kind": "synthetic",
+        "reason": "The catch-up success event records the sampled prefix but not the start of its flush wait."
+      },
+      "evidence": "evidence/w7/scenario-w7_rebuild.json",
+      "samples": 0
+    },
+    "operator_acknowledgment": {
+      "seconds": null,
+      "source": {
+        "kind": "synthetic",
+        "reason": "A script requested promotion and acknowledged the incident, so human alarm-to-acknowledgment delay remains unobserved."
+      },
+      "evidence": "evidence/w7/scenario-w7_lossless.json",
+      "samples": 0
+    },
+    "credential_recovery": {
+      "seconds": null,
+      "source": {
+        "kind": "synthetic",
+        "reason": "The scripted reissues demonstrate the recovery path without timing a customer's recovery."
+      },
+      "evidence": "evidence/w7/scenario-w7_lossless.json",
+      "samples": 0
+    },
+    "quarantine": {
+      "seconds": null,
+      "source": {
+        "kind": "synthetic",
+        "reason": "The fixture demonstrates quarantine without timing disposition of the quarantined operation."
+      },
+      "evidence": "evidence/w7/scenario-w7_lossless.json",
+      "samples": 0
+    },
+    "provider_ambiguity_unresolved": {
+      "seconds": null,
+      "source": {
+        "kind": "synthetic",
+        "reason": "The missing-correlator operation stayed unresolved at the end of the run."
+      },
+      "evidence": "evidence/w7/scenario-w7_lossy.json",
+      "samples": 0
+    },
+    "provider_ambiguity_end_to_end": {
+      "seconds": null,
+      "source": {
+        "kind": "synthetic",
+        "reason": "The trace resolves a known correlator but does not time a production observation from first ambiguity."
+      },
+      "evidence": "evidence/w7/scenario-w7_lossy.json",
+      "samples": 0
+    },
+    "rebuild_backup": {
+      "seconds": "1.664841409015935",
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w7/scenario-w7_rebuild.json",
+        "keys": [
+          "/events/33/elapsed_seconds"
+        ],
+        "samples": 1
+      }
+    },
+    "w8_restore_step": {
+      "seconds": "3.344",
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w8/live.json",
+        "keys": [
+          "/steps/14/wall_seconds"
+        ],
+        "samples": 1
+      }
+    },
+    "rebuild_verified_intact": {
+      "seconds": "2.937513357988792",
+      "meaning": "Difference is backup request to verified replacement on intact primary.",
+      "observed_elapsed_seconds": [
+        "5.083353132009506",
+        "8.020866489998298"
+      ],
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w7/scenario-w7_rebuild.json",
+        "keys": [
+          "/events/31/elapsed",
+          "/events/35/elapsed"
+        ],
+        "samples": 1
+      }
+    },
+    "rebuild_verified_lossless": {
+      "seconds": "1.815279559988994",
+      "meaning": "Difference is backup request to verified replacement after lossless promotion.",
+      "observed_elapsed_seconds": [
+        "7.608541284018429",
+        "9.423820844007423"
+      ],
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w7/scenario-w7_lossless.json",
+        "keys": [
+          "/events/149/elapsed",
+          "/events/153/elapsed"
+        ],
+        "samples": 1
+      }
+    },
+    "rebuild_verified_lossy": {
+      "seconds": "1.677615283988417",
+      "meaning": "Difference is backup request to verified replacement after lossy restore.",
+      "observed_elapsed_seconds": [
+        "18.48365369599196",
+        "20.161268979980377"
+      ],
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w7/scenario-w7_lossy.json",
+        "keys": [
+          "/events/497/elapsed",
+          "/events/501/elapsed"
+        ],
+        "samples": 1
+      }
+    },
+    "wal_after_readiness_intact": {
+      "seconds": "0.056435726990458",
+      "meaning": "Difference is server readiness to catch-up and identity check.",
+      "observed_elapsed_seconds": [
+        "7.96443076300784",
+        "8.020866489998298"
+      ],
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w7/scenario-w7_rebuild.json",
+        "keys": [
+          "/events/34/elapsed",
+          "/events/35/elapsed"
+        ],
+        "samples": 1
+      }
+    },
+    "wal_after_readiness_lossless": {
+      "seconds": "0.058357620990136",
+      "meaning": "Difference is server readiness to catch-up and identity check.",
+      "observed_elapsed_seconds": [
+        "9.365463223017287",
+        "9.423820844007423"
+      ],
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w7/scenario-w7_lossless.json",
+        "keys": [
+          "/events/152/elapsed",
+          "/events/153/elapsed"
+        ],
+        "samples": 1
+      }
+    },
+    "wal_after_readiness_lossy": {
+      "seconds": "0.062287457985803",
+      "meaning": "Difference is server readiness to catch-up and identity check.",
+      "observed_elapsed_seconds": [
+        "20.098981521994574",
+        "20.161268979980377"
+      ],
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w7/scenario-w7_lossy.json",
+        "keys": [
+          "/events/500/elapsed",
+          "/events/501/elapsed"
+        ],
+        "samples": 1
+      }
+    },
+    "scripted_acknowledgment": {
+      "seconds": "0.182110694004223",
+      "meaning": "Difference is replacement verification to scripted incident acknowledgment.",
+      "observed_elapsed_seconds": [
+        "9.43791603500722",
+        "9.620026729011443"
+      ],
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w7/scenario-w7_lossless.json",
+        "keys": [
+          "/events/154/elapsed",
+          "/events/163/elapsed"
+        ],
+        "samples": 1
+      }
+    },
+    "provider_ambiguity_observation_interval": {
+      "seconds": "13.808528844005194",
+      "meaning": "Difference is engine launch after reconciliation hold release to final observation of resolved status.",
+      "observed_elapsed_seconds": [
+        "22.00642120599514",
+        "35.814950050000334"
+      ],
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w7/scenario-w7_lossy.json",
+        "keys": [
+          "/events/633/elapsed",
+          "/events/2964/elapsed"
+        ],
+        "samples": 1
+      }
+    },
+    "rebuild_backup_lossless": {
+      "seconds": "1.0275316539919004",
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w7/scenario-w7_lossless.json",
+        "keys": [
+          "/events/151/elapsed_seconds"
+        ],
+        "samples": 1
+      }
+    },
+    "rebuild_backup_lossy": {
+      "seconds": "0.9373776909778826",
+      "source": {
+        "kind": "measured",
+        "file": "evidence/w7/scenario-w7_lossy.json",
+        "keys": [
+          "/events/499/elapsed_seconds"
+        ],
+        "samples": 1
+      }
+    }
+  },
+  "local_context": {
+    "synchronous_commit": {
+      "value": "on",
+      "source": {
+        "kind": "repository",
+        "file": "evidence/w7/scenario-w7_rebuild.json",
+        "key": "/configuration/synchronous_commit"
+      }
+    },
+    "synchronous_standby_names": {
+      "value": "FIRST 1 (provisiond_sync)",
+      "source": {
+        "kind": "repository",
+        "file": "evidence/w7/scenario-w7_rebuild.json",
+        "key": "/configuration/synchronous_standby_names"
+      }
+    },
+    "checkout_ms": {
+      "value": 250,
+      "source": {
+        "kind": "repository",
+        "file": "evidence/w7/scenario-w7_rebuild.json",
+        "key": "/configuration/store/checkout_ms"
+      }
+    },
+    "provider_call_seconds": {
+      "value": 1,
+      "source": {
+        "kind": "repository",
+        "file": "evidence/w7/scenario-w7_rebuild.json",
+        "key": "/configuration/workflow/descriptor/call_seconds"
+      }
+    },
+    "visibility_seconds": {
+      "value": 1,
+      "source": {
+        "kind": "repository",
+        "file": "evidence/w7/scenario-w7_rebuild.json",
+        "key": "/configuration/workflow/descriptor/visibility_seconds"
+      }
+    },
+    "resolution_read_seconds": {
+      "value": 1,
+      "source": {
+        "kind": "repository",
+        "file": "evidence/w7/scenario-w7_rebuild.json",
+        "key": "/configuration/workflow/descriptor/resolution_seconds"
+      }
+    },
+    "negative_window_seconds": {
+      "value": 60,
+      "source": {
+        "kind": "repository",
+        "file": "evidence/w7/scenario-w7_rebuild.json",
+        "key": "/configuration/workflow/descriptor/negative_seconds"
+      }
+    },
+    "registered_parameters": {
+      "source": {
+        "kind": "repository",
+        "file": "00-overview.md",
+        "key": "OVR-19 at the specification pin; local validation in src/local.rs and measured fixture values in D-6"
+      }
+    }
+  }
+}
