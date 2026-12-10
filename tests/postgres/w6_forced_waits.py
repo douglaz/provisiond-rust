@@ -90,17 +90,19 @@ LATE_POLL_RETURN=LATE_POLL_LIMIT+1
 
 def late_poll(w,wait,pattern,message):
     """pvr-ytnq forcing, test setup only. `wait(cap,port)` runs a wait with its absolute limit set to
-    `cap`, its polls sent to `port` (None: the node itself). Twice, the wait's first poll, the first
-    statement containing `pattern`, begins inside the limit and reads the awaited success, already
-    recorded, but returns it after the limit; each time the wait must fail with its limit message
+    `cap`, its polls sent to `port` (None: the node itself). In each arm a statement containing
+    `pattern` begins inside the limit and reads the awaited success, already recorded, but returns
+    it after the limit; each time the wait must fail with its limit message
     `message`, and a wait that returns accepted a success its poll returned after the limit.
     1. Held reply: through the harness proxy, which holds the reply until LATE_POLL_RELEASE s. The
        limit must end that poll: the wait fails well before the reply would have come.
-    2. Late return: the reply comes at once, but the poll returns LATE_POLL_RETURN s after the wait
-       began (the wait's statements only). The wait must refuse what that poll returned, and must
-       have given it no more than the time left to the limit as its psql timeout.
+    2. Late return (pvr-ream): the first poll fails after one second, so the successful retry
+       begins with less than the full budget. The reply comes at once, but the retry returns
+       LATE_POLL_RETURN s after the wait began. The wait must refuse what that poll returned, and
+       must have given it no more than the time left to the limit as its psql timeout.
     The gate, the held connection, its server session and the late return are gone before the case
     goes on."""
+    import subprocess
     import threading
     import time
     from harness import eventually
@@ -111,6 +113,7 @@ def late_poll(w,wait,pattern,message):
         except AssertionError as error:refused=error
     finally:
         ended=time.monotonic();timer.cancel();timer.join();gate.release()
+        h.proxy.gates.remove(gate)
         held=gate.connection
         if held is not None:
             eventually(lambda:held['closed'])
@@ -123,15 +126,20 @@ def late_poll(w,wait,pattern,message):
     assert refused is not None,f'the wait accepted a success its poll returned after the {LATE_POLL_LIMIT} s limit'
     assert message in str(refused),('the wait failed, but not with its limit message',str(refused))
     assert ended-started<LATE_POLL_RELEASE-1,f'the limit did not end the held poll: the wait took {ended-started:.3f} s'
-    real=h.sql;returned=[];budgets=[];refused=None
+    real=h.sql;returned=[];budgets=[];refused=None;first=True
 
     def late(sql,*args,**kwargs):
-        if pattern in sql:
-            # The psql timeout this poll was given against the time left to the limit when it began.
-            budgets.append(dict(timeout=kwargs.get('timeout',12),left=LATE_POLL_LIMIT-(time.monotonic()-started)))
+        nonlocal first
+        if pattern not in sql:return real(sql,*args,**kwargs)
+        # The psql timeout this poll was given against the time left to the limit when it began.
+        began=time.monotonic()-started
+        budgets.append(dict(began_seconds=began,timeout=kwargs.get('timeout',12),left=LATE_POLL_LIMIT-began))
+        if first:
+            first=False
+            time.sleep(1)
+            raise subprocess.CalledProcessError(1,'forced first poll')
         out=real(sql,*args,**kwargs)
-        if pattern in sql:
-            time.sleep(max(0,started+LATE_POLL_RETURN-time.monotonic()));returned.append(time.monotonic()-started)
+        time.sleep(max(0,started+LATE_POLL_RETURN-time.monotonic()));returned.append(time.monotonic()-started)
         return out
     h.sql=late;started=time.monotonic()
     try:
@@ -144,6 +152,7 @@ def late_poll(w,wait,pattern,message):
     assert returned and returned[0]>=LATE_POLL_LIMIT,('forcing: no poll of the wait returned after the limit',returned)
     assert refused is not None,f'the wait accepted a success its poll returned after the {LATE_POLL_LIMIT} s limit'
     assert message in str(refused),('the wait failed, but not with its limit message',str(refused))
+    assert len(budgets)>1 and 1<=budgets[1]['began_seconds']<LATE_POLL_LIMIT,('forcing: no retry started inside the reduced budget',budgets)
     # The wait starts its own clock just after `started`, so its time left may exceed ours by that much.
     assert all(b['timeout']<=b['left']+.05 for b in budgets),('a poll was given more than the time left to the limit',budgets)
 
@@ -161,7 +170,17 @@ def late_window_poll(w):
         w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
         late_poll(w,lambda cap,port:window_wait(w,op,'succeeded',cap=cap,port=port),
             "'eligible_at',COALESCE(o.mutation_wait_ended_at",f"{op} not succeeded within the {LATE_POLL_LIMIT} s limit")
-    finally:retire(w,'sim-late-window-poll',saved)
+    finally:
+        retire(w,'sim-late-window-poll',saved)
+        # Listing refresh selects catalogue entries by capability, even with no status row.
+        w.h.sql("""UPDATE provisiond.provider_accounts
+            SET descriptor=jsonb_set(descriptor,'{capabilities}','[]')
+            WHERE account='sim-late-window-poll';
+            DELETE FROM provisiond.offer_listings WHERE provider_account='sim-late-window-poll'""")
+        # Workflow and the preceding wide-window case both supply the standard offer for every
+        # existing account. Remove the new account's entry from that simulator setting as well.
+        restored=w.provider_control(offers={account:[w.offer] for account in saved})
+        assert restored.get('ok') is True,'forcing: the simulator did not restore its offers'
 
 
 CHANNELS_FORCED={'w6_channels_skipped_passes':skipped_passes,'w6_channels_aged_wait_end':aged_wait_end,
