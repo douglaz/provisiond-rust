@@ -402,7 +402,7 @@ Unsupported legacy incidents still refuse startup. General exhaustion and suspen
 cancellation, surviving attachments, other mutations and import/rescue remain `not run`, owned by
 deferred follow-on work. No-rate OPS-41 steps 4–5 remain `not run`; reaching them stops safely before
 fence/provider dispatch. Production D-6 policy remains open and local saturation/recovery implementation is W8.
-The [W11 exposure worksheet](exposure.md) exists and its pilot proposals await operator acceptance.
+The [W11 exposure worksheet](exposure.md#decisions-for-the-operator) records the fleet limit and admission stop rule, with escalation ownership and acceptable exposure still open.
 W9 and any real pilot still require authorization. Known P2/P3 and preexisting limits are retained in the W6 report.
 
 Demonstrating no duplicate purchase for the supported traces is not a proof of exactly-once execution by an arbitrary provider. External uncertainty remains part of the product model. [S5] [S10]
@@ -593,8 +593,7 @@ pvr-2g0 and pvr-oqf remain unfixed. The W7 first-snapshot budget can fail closed
 window widening (F24, pvr-5rl); F27 (pvr-58k) rejects a clean pre-admission driver closure.
 Both are fail-closed fixture limits. Six final follow-ups F21–F24/F26/F27 are filed;
 [report](../evidence/w8/report.md) lists their IDs. No deterministic-suite claim is made. W6 proves a stable window only; its
-batch-snapshot runtime implication remains preexisting and unmeasured. W9 remains deferred. W11 supplies the local worksheet and its
-pilot proposals await operator acceptance.
+batch-snapshot runtime implication remains preexisting and unmeasured. W9 remains deferred. The W11 worksheet records the fleet limit and admission stop rule, with escalation ownership and acceptable exposure still open.
 
 
 ## pvr-kin local availability observations
