@@ -5684,6 +5684,52 @@ Recorded live run names are `b1` and `a1`. Run `python3 -I <driver> <base-checko
 --expect failing` and `python3 -I <driver> <candidate-checkout> <run-folder>/a1` under the capped
 launcher. The raw records stay outside the repository. The recorded runs follow candidate handoff.
 
+The operator's later answers are in [D-96](#d-96-operator-answers-on-the-exposure-worksheet).
+
+### D-96. Operator answers on the exposure worksheet
+
+The source is the operator's recorded answers of 2026-12-08. The implementation and
+validation plan's acceptance line is “Exposure limits, escalation ownership, and runbooks
+are accepted by the operator.” These answers settle part of that work.
+
+- **Maximum initial fleet and resource count.** One small machine with no attached volume,
+  until a recovery and cancellation rehearsal has run on separate hosts. This is an upper limit.
+- **When to stop new admission.** Stop new admission on loss of the designated standby, or
+  whenever safe writes cannot be verified. Resume only once a verified standby is back. Keep
+  growth paused while any provider cleanup or exposure cannot be bounded.
+- **Escalation ownership.** Open until a pilot is proposed. The operator chose no person,
+  role or contact.
+- **Acceptable exposure.** Open until a pilot is proposed. The operator chose no figure
+  and no rule for setting one.
+- **Runbooks.** The operator accepts the [recovery](recovery.md) and [release](release.md)
+  procedures as written for a first one-machine pilot. No person has followed those procedures,
+  and they have not been run on separate hosts. The acceptance records no rehearsal.
+
+D-9 stays open for escalation ownership and acceptable exposure. These answers permit no
+pilot or fleet growth. The project's recorded decision of 2026-12-01 requires the specification's
+full conformance checklist before the implementation touches any real provider account. The first
+real provider path and spending limit remain open under D-8.
+
+Local validation used base `5b65fe4f91460bc3044d8c85528bfc3f3050d99e` with the documentation
+changes in the worktree, Python 3.14.10 and `cmp` 3.12.
+
+| Command | Observed exit |
+|---|---:|
+| `python3 -m py_compile <driver>` | 0 |
+| `python3 tools/exposure.py evidence/w11/inputs.json --check-page docs/exposure.md` | 0 |
+| `python3 tools/exposure.py evidence/w11/inputs.json --output <result-copy>` | 0 |
+| `cmp <result-copy> evidence/w11/exposure.json` | 0 |
+| `python3 -m unittest discover -s tools -p test_exposure.py` | 0 |
+
+Run the live driver under the capped launcher. The recorded runs `b1` and `a1` follow handoff.
+Raw records are kept outside the repository.
+
+```sh
+python3 -I <driver> <base-checkout> <run-folder>/b1 --base <base-checkout> --expect failing
+python3 -I <driver> <candidate-checkout> <run-folder>/a1 --base <base-checkout>
+python3 -I <driver> <candidate-checkout> <run-folder>/self-check --base <base-checkout> --self-check
+```
+
 ## Open
 
 
@@ -5691,7 +5737,7 @@ launcher. The raw records stay outside the repository. The recorded runs follow 
 |---|---|---|---|---|
 | D-6 production parameters | Production capacity, timeout, retry, alarm and restart selection | Future deployment | OVR-19 constraints and measured production deployment behavior | open; local prototype evidence selects no production policy |
 | D-8 | First real provider path and spending limit | W10/W11 | "Current provider evidence and explicit operator approval." | open; needs the owner |
-| D-9 | Fleet/exposure limits | W11 | "Stated assumptions and measured recovery, not arbitrary defaults." | open; [worksheet](exposure.md) exists and its proposals await operator acceptance |
+| D-9 | Fleet/exposure limits | W11 | "Stated assumptions and measured recovery, not arbitrary defaults." | open; fleet limit and admission stop rule decided; escalation ownership and acceptable exposure open until a pilot is proposed. [D-96](#d-96-operator-answers-on-the-exposure-worksheet) |
 
 When an open entry is settled, move it to "Settled" with the exact versions, commands, exit statuses
 and evidence paths that meet its basis. Preference, scope and cost questions go to the owner.

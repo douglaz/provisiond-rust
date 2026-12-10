@@ -302,35 +302,76 @@ A volume's `per_machine` count scales with its parent and its stop remains indep
 
 ## Decisions for the operator
 
-For each decision, use the four horizons in the last table. Going from one to two
-to three machines multiplies each kind's cost in this workload. The customer's
-delay and the unresolved work require separate acceptance.
+Each decision has a `###` heading followed by a `**Recorded state:**` line with either
+`Decided on 2026-12-08.` or `Open until a pilot is proposed.` The runbooks use the same
+label with `Accepted as written on 2026-12-08.` and a separate `**Rehearsal status:**`
+line. The `**Pilot authorization:**` line records whether these answers permit a pilot.
 
-- **Acceptable exposure. PROPOSAL PENDING ACCEPTANCE.** Record an explicit budget decision
-  before any billable step. Even one small machine has 70 cents of modeled incremental
-  cost at 72 hours and one large machine with its volume has 149. The evidence supplies
-  no finite exposure bound if a synchronous peer cannot be restored. Before accepting a
-  larger exposure, measure separate-host failure and recovery with priced, independently
-  stoppable resources and rehearse the decision with a second person.
-- **Maximum initial fleet and resource count. PROPOSAL PENDING ACCEPTANCE.** Keep the
-  initial exercise to a single synthetic small machine with no attachment. That is the
-  smallest inventory in the size comparison and the simplest local recovery exercise.
-  The large kind adds an independently billed resource. Repeat the recovery and
-  cancellation journey on separate hosts, including separate attachment cleanup and
-  the 1/2/3 machine workloads, before considering a larger exercise or setting a billable limit.
-- **Escalation ownership. PROPOSAL PENDING ACCEPTANCE.** Assign a named operator to
-  take the standby alarm, fence and restore service, and handle unresolved provider
-  work. A named backup should rehearse the handoff. The growing costs in each column
-  make the delay consequential even at one machine. The acknowledgment timing is
-  scripted. A second person should run the separate-host recovery, capture alarm and
-  acknowledgment timestamps, and demonstrate transfer of ownership before fleet growth.
-- **When to stop new admission. PROPOSAL PENDING ACCEPTANCE.** Pause new admissions
-  on loss of the designated standby or an inability to verify safe writes. Keep
-  expansion paused when provider cleanup or exposure cannot be bounded. The 72 hour
-  comparison shows continuing cost after the large machine's scheduled stop because
-  its volume remains. Before any wider admission, rehearse detection,
-  stop, escalation and verified resumption with a second person on separate hosts.
+The four horizons in the last table show how going from one to two to three machines
+multiplies each kind's cost in this workload. Customer delay and unresolved work are
+separate from cost. The worksheet computes no threshold.
 
-The two-node profile's exposure cannot be bounded from these samples. Stop expansion
-and raise a focused architecture or product decision if the operator cannot accept the
-exposure. Preserve synchronous durability throughout.
+### Acceptable exposure
+
+**Recorded state:** Open until a pilot is proposed.
+
+The operator chose no figure and no rule for setting one. The earlier proposal was not accepted.
+It called for an explicit budget decision before any billable step and
+for measuring separate-host failure and recovery with priced, independently stoppable
+resources and rehearsing the decision with a second person before accepting a larger exposure.
+
+Even one small machine has 70 cents of modeled incremental cost at 72 hours and one
+large machine with its volume has 149. The evidence supplies no finite exposure bound
+if a synchronous peer cannot be restored.
+
+### Maximum initial fleet and resource count
+
+**Recorded state:** Decided on 2026-12-08.
+
+One small machine with no attached volume, until a recovery and cancellation rehearsal
+has run on separate hosts. This is an upper limit. Starting or growing a fleet requires
+permission.
+
+The small machine without a volume is the smallest inventory in the size comparison.
+The large kind adds an independently billed resource.
+
+### Escalation ownership
+
+**Recorded state:** Open until a pilot is proposed.
+
+The operator chose no person, role or contact. The earlier proposal was not accepted.
+It called for a named operator to take the standby alarm, fence and restore service, and
+handle unresolved provider work. It proposed a named backup to rehearse the handoff and a
+second person to run separate-host recovery, capture alarm and acknowledgment timestamps,
+and demonstrate transfer of ownership before fleet growth.
+
+The growing costs in each column make delay consequential even at one machine. The
+acknowledgment timing is scripted.
+
+### When to stop new admission
+
+**Recorded state:** Decided on 2026-12-08.
+
+Stop new admission on loss of the designated standby, or whenever safe writes cannot
+be verified. Resume only once a verified standby is back. Keep growth paused while any
+provider cleanup or exposure cannot be bounded.
+
+The 72 hour comparison shows continuing cost after the large machine's scheduled stop
+because its volume remains. The two-node profile's exposure cannot be bounded from
+these samples.
+
+### Runbooks
+
+**Recorded state:** Accepted as written on 2026-12-08.
+
+The operator accepts the written [recovery](recovery.md) and [release](release.md)
+procedures for a first one-machine pilot.
+
+**Rehearsal status:** No person has followed the procedures, and they have not been run on separate hosts.
+
+**Pilot authorization:** None.
+
+The project's recorded decision of 2026-12-01 requires
+the specification's full conformance checklist before the implementation touches any
+real provider account. The first real provider path and its spending limit remain open
+under [D-8](decisions.md#open).
