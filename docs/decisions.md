@@ -5721,14 +5721,27 @@ changes in the worktree, Python 3.14.10 and `cmp` 3.12.
 | `cmp <result-copy> evidence/w11/exposure.json` | 0 |
 | `python3 -m unittest discover -s tools -p test_exposure.py` | 0 |
 
-Run the live driver under the capped launcher. The recorded runs `b1` and `a1` follow handoff.
-Raw records are kept outside the repository.
+The live driver is stored outside the repository. The runs used the driver with SHA-256
+`1640acbf66a53857bb883b41bc6121fae12ebbe8504791b4857c488825c5e501` in capped systemd 262
+user units. In these commands, `<driver>` is that script, `<base-checkout>` is the clean
+base checkout, `<candidate-checkout>` is the clean clone of the tested commit, and `<out>`
+is the external directory that holds the named runs. Each unit's working directory was
+the checkout passed to the driver.
 
 ```sh
-python3 -I <driver> <base-checkout> <run-folder>/b1 --base <base-checkout> --expect failing
-python3 -I <driver> <candidate-checkout> <run-folder>/a1 --base <base-checkout>
-python3 -I <driver> <candidate-checkout> <run-folder>/self-check --base <base-checkout> --self-check
+python3 -I <driver> <base-checkout> <out>/b1/r --base <base-checkout> --expect failing
+python3 -I <driver> <candidate-checkout> <out>/a1/r --base <base-checkout>
+python3 -I <driver> <candidate-checkout> <out>/s1/r --base <base-checkout> --self-check
 ```
+
+| Run | Start time (UTC) | Tested commit | Unit exit | Verdict | Checks | Findings | Driver wall time (s) |
+|---|---|---|---:|---|---:|---|---:|
+| `b1` | `2026-12-10T01:05:48Z` | `5b65fe4f91460bc3044d8c85528bfc3f3050d99e` | 0 | expected negative demonstration | 11 | One expected finding, the old pending form | 0.239064 |
+| `a1` | `2026-12-10T01:05:52Z` | `39065d5c6511749f1695b20c31c2dfea1a061ba3` | 0 | pass | 16 | None | 0.178895 |
+| `s1` | `2026-12-10T01:05:54Z` | `39065d5c6511749f1695b20c31c2dfea1a061ba3` | 0 | pass | 16 | None. All 44 alterations failed only their intended checks. | 10.254165 |
+
+The raw records are kept outside the repository under the run names `b1`, `a1` and `s1`.
+Each run directory holds `r/summary.json` and `unit/exit`.
 
 ## Open
 
