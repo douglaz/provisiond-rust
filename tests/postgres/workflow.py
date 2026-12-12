@@ -462,6 +462,9 @@ def workflow(h,case=None,defect=None):
             from w4_watch_expiry import watch_expiry
             watch_expiry(w)
             return
+        if case=='w4_enrolment_limits_expiry':
+            token_limits_and_expiry(w)
+            return
         from w4_regressions import CASES
         if case=='w4_retention_reads':
             from w4_retention_scale import retention_reads
@@ -1092,6 +1095,7 @@ def admission_field_repetition(w):
 
 
 def token_limits_and_expiry(w):
+    """API-34/41/42, LDG-57 and STO-32 across the signup and watch deadlines."""
     h=w.h;w.stop_engine();parameters=dict(PARAMETERS,admission_delay_ms=500)
     w.restart_api(parameters)
     before=len(w.events('api','token_request_held'));issued=len(w.events('api','token_issued'));abandoned=len(w.events('api','token_request_abandoned'))
@@ -1118,11 +1122,28 @@ def token_limits_and_expiry(w):
     assert w.request('POST','/v1/deposits',{'amount_sats':60},t,'closed-signup-window',status=409)['error']['details']['reason']=='signup_window_closed'
     eventually(lambda:h.sql(f"SELECT count(*) FROM provisiond.tenants WHERE id='{t['tenant_id']}'")=='0')
     assert w.request('GET','/v1/enrol/'+t['handle'],status=404)['error']['kind']=='not_found'
-    w.settlement(dict(rail='onchain',destination=deposit['onchain']['address'],txid=hashlib.sha256(b'orphan-credit').hexdigest(),vout=0,confirmations=2,amount_sats=55,settled_at=instant))
-    eventually(lambda:h.sql(f"SELECT count(*) FROM provisiond.payments WHERE deposit_id='{deposit['id']}'")=='2')
-    assert h.sql(f"SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id='{t['tenant_id']}' ORDER BY seq DESC LIMIT 1")=='115'
+    address=deposit['onchain']['address']
+    assert h.sql(f"SELECT address='{address}' AND expires_at<=clock_timestamp() FROM provisiond.deposits WHERE id='{deposit['id']}'")=='t'
+    late=dict(rail='onchain',destination=address,txid=hashlib.sha256(b'orphan-credit').hexdigest(),
+              vout=0,confirmations=2,amount_sats=55,settled_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()))
+    code,reply,_=w.settlement(late)
+    assert code==200 and reply=={'ok':True}
+    rail=h.root/'rail'
+    late_seq=next(e['sequence'] for e in reversed(trace_events(rail/'effects.jsonl'))
+                  if e['stage']=='rail_observation' and e['value']==late)
+
+    def later_polls():
+        polls=[e for e in trace_events(rail/'settlement-requests.jsonl') if e['sequence']>late_seq]
+        # The second poll starts after the watcher handled the first reply.
+        return polls if len(polls)>=2 else None
+
+    polls=eventually(later_polls)
+    assert all(e['watch'] is not None and address not in e['watch']['onchain']
+               and late_seq not in e['observations'] for e in polls), 'LDG-57/STO-32: ordinary polls must omit the expired payment destination'
+    assert h.sql(f"SELECT count(*) FROM provisiond.payments WHERE deposit_id='{deposit['id']}'")=='1'
+    assert h.sql(f"SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id='{t['tenant_id']}' ORDER BY seq DESC LIMIT 1")=='60'
     w.restart_api()
-    h.event('enrolment_limits_and_expiry_observed',held_requests_abandoned=2,tokens_left_after_abandonment=0,pending_ceiling_refused=True,closed_signup_refused=True,expired_credentials_removed=True,orphan_credit_retained=True)
+    h.event('enrolment_limits_and_expiry_observed',held_requests_abandoned=2,tokens_left_after_abandonment=0,pending_ceiling_refused=True,closed_signup_refused=True,expired_credentials_removed=True,deposit_binding_retained=True,existing_credit_sats=60,late_observation=late_seq,ordinary_polls=[e['sequence'] for e in polls],ordinary_late_credit=False)
     h.results.append(dict(test='W4-enrolment-limits-TTL-orphan',result='pass'))
 
 

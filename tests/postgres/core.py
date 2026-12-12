@@ -12,6 +12,11 @@ from scenarios import prepare, Probe
 from harness import eventually
 
 
+# STO-12/13: expected history for the offline schema-6 release.
+RELEASE_HISTORY = [[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 5]]
+RELEASE_VERSION, RELEASE_SEMANTICS = RELEASE_HISTORY[-1]
+
+
 def environment(h,role='app',defect=None):
     env=dict(PROVISIOND_PROFILE='local-simulator',
         PROVISIOND_DATABASE_URL=f'host=127.0.0.1 port={h.ports[3]} user={role} password={h.passwords[role]} dbname=postgres sslmode=disable',
@@ -104,13 +109,13 @@ def migrations(h):
         r=binary(h,name,'--check-schema',ok=False)
         assert r.returncode!=0 and 'schema_compatible' not in r.stdout
     binary(h,'migrate',role='migrator')
-    assert h.sql('SELECT version||\'/\'||semantics FROM provisiond.schema_migrations ORDER BY version DESC LIMIT 1')=='5/5'
+    assert h.sql('SELECT version||\'/\'||semantics FROM provisiond.schema_migrations ORDER BY version DESC LIMIT 1')==f'{RELEASE_VERSION}/{RELEASE_SEMANTICS}'
     # STO-12: each history row and its DDL belong to one migration transaction.
     # Release 5 updates historical declaration columns (and thus xmin); the
     # original transaction timestamps still prove distinct completion transactions.
     transactions=h.sql('SELECT count(DISTINCT completed_at) FROM provisiond.schema_migrations')
-    h.event('migration_transaction_partition_observed',history_rows=5,transactions=int(transactions))
-    assert transactions=='5','each migration must commit in its own transaction'
+    h.event('migration_transaction_partition_observed',history_rows=len(RELEASE_HISTORY),transactions=int(transactions))
+    assert int(transactions)==len(RELEASE_HISTORY),'each migration must commit in its own transaction'
     assert h.sql('SELECT count(*) FROM provisiond.startup_generation')=='1'
     binary(h,'migrate',role='migrator')
     # STO-12/13: a populated release-1 database upgrades without reapplying its DDL
@@ -133,11 +138,11 @@ def migrations(h):
     binary(h,'migrate',role='migrator')
     assert h.sql(retained)==before_upgrade,'offline upgrade must preserve release-1 records'
     assert h.sql("SELECT billing_period IS NULL AND increment_end IS NULL FROM provisiond.ledger_entries WHERE tenant_id='upgrade-tenant'")=='t'
-    assert h.sql("SELECT string_agg(version::text||'/'||semantics::text,',' ORDER BY version) FROM provisiond.schema_migrations")=='1/1,2/2,3/3,4/4,5/5'
+    assert json.loads(h.sql('SELECT json_agg(json_build_array(version,semantics) ORDER BY version) FROM provisiond.schema_migrations'))==RELEASE_HISTORY
     assert h.sql("SELECT to_regclass('provisiond.enrolments') IS NOT NULL")=='t'
     assert h.sql("SELECT opened_at::text FROM provisiond.operator_deficiencies WHERE idempotency_key='upgrade-deficiency'")==deficiency_opened
     assert h.sql("SELECT subject_kind||':'||(subject_id=machine_id)||':'||absorbed_seconds||':'||provider_account||':'||native_minor||':'||rate_num||'/'||rate_den FROM provisiond.operator_deficiencies WHERE idempotency_key='upgrade-deficiency'")=='machine:true:0:upgrade-account:3:2/3'
-    h.event('migration_upgrade_preserved',from_version=1,to_version=5,prior_completion_unchanged=True,identities_money_destinations_unchanged=True,older_schema_refused_before_startup=True)
+    h.event('migration_upgrade_preserved',from_version=1,to_version=RELEASE_VERSION,prior_completion_unchanged=True,identities_money_destinations_unchanged=True,older_schema_refused_before_startup=True)
     # Genuine concurrent fresh runners, each supervised and waited before assertions.
     h.sql('DROP SCHEMA provisiond CASCADE; CREATE SCHEMA provisiond AUTHORIZATION migrator;')
     with offline_migration(h):
@@ -149,7 +154,7 @@ def migrations(h):
         statuses=[p.wait(timeout=12) for p in children]
     h.event('migration_concurrent_observed',statuses=statuses,history=h.sql('SELECT count(*) FROM provisiond.schema_migrations'))
     assert statuses==[0,0]
-    assert h.sql('SELECT count(*) FROM provisiond.schema_migrations')=='5'
+    assert int(h.sql('SELECT count(*) FROM provisiond.schema_migrations'))==len(RELEASE_HISTORY)
     # Failed DDL/history transaction cannot expose partial schema or completion.
     h.sql('DROP SCHEMA provisiond CASCADE; CREATE SCHEMA provisiond AUTHORIZATION migrator;')
     r=binary(h,'migrate',role='migrator',defect='migration_failure',ok=False)
@@ -169,13 +174,13 @@ def migrations(h):
         assert p.wait(timeout=12)==1
     h.event('migration_uncertain_observed',durable_version=1,exit_status=1)
     binary(h,'migrate',role='migrator')
-    for version,semantics in [(0,5),(6,5),(5,4)]:
-        h.sql(f'UPDATE provisiond.schema_migrations SET version={version},semantics={semantics},rollback_floor=LEAST({semantics},5) WHERE version NOT IN (1,2,3,4)')
+    for version,semantics in ((0,RELEASE_SEMANTICS),(RELEASE_VERSION+1,RELEASE_SEMANTICS),(RELEASE_VERSION,RELEASE_SEMANTICS-1)):
+        h.sql(f'UPDATE provisiond.schema_migrations SET version={version},semantics={semantics},rollback_floor=LEAST({semantics},{RELEASE_SEMANTICS}) WHERE version={RELEASE_VERSION}')
         for name in ('api','engine'):
             r=binary(h,name,'--check-schema',ok=False)
             assert r.returncode==1 and 'recorded schema/semantics' in r.stderr
             assert 'startup_lock_acquired' not in r.stdout and 'generation_advanced' not in r.stdout
-    h.sql('UPDATE provisiond.schema_migrations SET version=5,semantics=5,rollback_floor=5 WHERE version NOT IN (1,2,3,4)')
+        h.sql(f'UPDATE provisiond.schema_migrations SET version={RELEASE_VERSION},semantics={RELEASE_SEMANTICS},rollback_floor={RELEASE_SEMANTICS} WHERE version={version}')
     for name in ('api','engine'):
         r=binary(h,name,'--check-schema')
         assert 'schema_compatible' in r.stdout
