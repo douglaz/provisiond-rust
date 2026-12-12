@@ -5743,6 +5743,36 @@ python3 -I <driver> <candidate-checkout> <out>/s1/r --base <base-checkout> --sel
 The raw records are kept outside the repository under the run names `b1`, `a1` and `s1`.
 Each run directory holds `r/summary.json` and `unit/exit`.
 
+### D-97. Meter audit quarantine uses the operator alarm
+
+The recorded decision of 2026-12-10 is “the existing operator alarm line”, emitted at
+the audit and at each engine and API start while any machine stays quarantined.
+[LDG-72](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/12-billing-and-ledger.md#L1145)
+requires the deployment to alert on a failed audit.
+
+Recovery preparation and migration 0003 report the committed quarantine records after
+synchronous acknowledgment. Retrying either command reports the retained quarantines if
+the audit already committed, including after loss of the commit reply. Startups report the
+same records. Each alarm includes the machine ID and the individual failed checks found in
+retained billing evidence. If that evidence no longer identifies a failed check, the alarm
+prints the stored audit reason. Startup first reads those stored records, so a failed
+ledger lookup for a more specific reason still emits the retained alarm and permits service
+startup. The journal is the operator channel for both service starts and operator commands.
+See the [recovery runbook](recovery.md#saturation-recovery-on-unchanged-history).
+
+Local validation used PostgreSQL 18.6, Nix 2.35.6, Rust 1.97.1, Cargo 1.97.0 and Python
+3.14.7. The offline quick gate `nix develop --offline --command bash tools/check.sh`
+exited 0 with a private, offline Cargo home. The focused run
+`nix develop --offline --command python3 tests/postgres/harness.py --phase w7 --case
+w7_meter_audit_alarms --jobs 1 --seed 20261106 --evidence <run>/evidence.json` exited 0 on
+the candidate and 1 at the alarm assertion on the base with the test applied. Each failed
+audit path was exercised with a range failure and a mark behind a retained debit, with a
+normal commit and a retry after the committed transaction's reply was dropped. The
+recovery retry emitted the retained alarm when its detailed ledger read was refused. A
+healthy restore emitted no meter alarm. The local evidence paths within packet 50te are
+`checks/gate-r3/out`, `checks/green4/evidence.json` and `checks/red3/evidence.json`.
+The local operator journey records startup reminders in `live/devc5/summary.json`.
+
 ## Open
 
 

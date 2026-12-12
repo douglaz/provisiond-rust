@@ -174,7 +174,8 @@ pub async fn prepare(store: std::sync::Arc<Store>) -> Result<()> {
     let component = store.component();
     component.trace(json!({"event":"recovery_loss_report","incident":incident}));
     if incident["steps_completed"].as_i64().context("step marks")? >= 1 {
-        return Ok(());
+        // LDG-72: the audit may have committed before its reply was lost.
+        return crate::entry::report_meter_quarantines(&store, "recovery").await;
     }
     let id = incident["id"].as_str().context("incident ID")?;
     let client = crate::provider::Client::configured()?;
@@ -216,10 +217,12 @@ pub async fn prepare(store: std::sync::Arc<Store>) -> Result<()> {
         }
         tx.rows("UPDATE provisiond.recovery_incidents SET steps_completed=1 WHERE id=$1::text::uuid AND steps_completed=0 RETURNING id", &[&id]).await?;
     }
+    let quarantines = crate::entry::meter_quarantines(&mut tx).await?;
     ensure!(
         component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
         "pre-lock recovery unacknowledged"
     );
+    crate::entry::alarm_meter_quarantines("recovery", quarantines);
     component.trace(json!({"event":"recovery_step_acknowledged","incident":id,"step":1,"actor":"operator-recovery"}));
     Ok(())
 }

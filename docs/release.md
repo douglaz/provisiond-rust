@@ -224,17 +224,21 @@ Before this procedure, or any start of a component, uses a database that a build
    migration identities separate and preserves the parent's complete deployment inventory
    across sourcing the migrator configuration (STO-13):
 
-   ```sh
+   ```bash
    (
+     set -o pipefail
      readonly deployment_application_roles="${PROVISIOND_APPLICATION_ROLES:?}"
      set -a
      . "$MIGRATOR_ENV"
      set +a
      export PROVISIOND_APPLICATION_ROLES="$deployment_application_roles"
-     "$NEW_RELEASE/bin/migrate"
-   )
+     "$NEW_RELEASE/bin/migrate" 2>&1 1>&3 | systemd-cat --identifier=provisiond-migrate --priority=err
+   ) 3>&1
    ```
 
+   This keeps migration progress on the terminal and sends stderr, including LDG-72 meter
+   quarantine alarms, to the journal. Read it with
+   `journalctl --user --identifier=provisiond-migrate`.
    The runner accepts exact historical prefixes 0 through 4 and the declared 5/5 history.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial

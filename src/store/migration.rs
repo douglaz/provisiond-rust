@@ -47,6 +47,7 @@ impl Store {
         );
         let mut connected = false;
         let mut lock_attempt = 0;
+        let mut reported_meter_quarantines = false;
         loop {
             // Deliberately no pool, acquisition retry or reconnect on failure.
             let stage = if connected {
@@ -76,35 +77,54 @@ impl Store {
                 let history=tx.rows("SELECT version,semantics FROM provisiond.schema_migrations ORDER BY version",&[]).await?;
                 let recorded = history.iter().map(|r| [r.get::<_,i64>(0), r.get::<_,i64>(1)]).collect::<Vec<_>>();
                 ensure!(history.len()<=SCHEMA_VERSION as usize && history.iter().enumerate().all(|(i,r)|r.get::<_,i64>(0)==(i+1) as i64 && r.get::<_,i64>(1)==(i+1) as i64),"migrate recorded schema/semantics {recorded:?} unsupported; migration input range 0..=5, exact semantics 1..=5");
-                if history.len()==SCHEMA_VERSION as usize {
+                let current = history.len() as i64;
+                if current == SCHEMA_VERSION {
                     let declarations = tx.rows("SELECT version,stop_order,contract_step,rollback_floor FROM provisiond.schema_migrations ORDER BY version", &[]).await?;
                     let recorded_declarations = declarations.iter().map(|r| json!([r.get::<_,i64>(0),r.get::<_,String>(1),r.get::<_,bool>(2),r.get::<_,i64>(3)])).collect::<Vec<_>>();
                     ensure!(declarations.iter().all(|r| r.get::<_,String>(1)==STOP_ORDER && r.get::<_,bool>(2) && r.get::<_,i64>(3)==r.get::<_,i64>(0)), "migrate recorded schema/semantics {recorded:?}, contract/rollback declarations {recorded_declarations:?} unsupported; schema range 0..=5, semantics 1..=5, contracts/floors 1..=5");
+                }
+                // LDG-72: a previous invocation can lose its COMMIT reply after
+                // 0003 lands. Report the retained records before applying later DDL.
+                if current >= 3 && !reported_meter_quarantines {
+                    crate::entry::alarm_meter_quarantines("migrate", crate::entry::meter_quarantines(&mut tx).await?);
+                    reported_meter_quarantines = true;
+                }
+                if current == SCHEMA_VERSION {
                     return Ok(None);
                 }
                 // STO-12: one complete migration program and its history row per
                 // acknowledged transaction, including on a fresh database.
-                let version=history.len() as i64+1;
+                let version=current+1;
                 tx.batch(match version {1=>CORE,2=>SERVICE,3=>RECONCILIATION,4=>RECOVERY,5=>RELEASE,_=>unreachable!()}).await?;
+                // LDG-72: only migration 0003 runs the meter audit.
+                let quarantines = if version == 3 {
+                    crate::entry::meter_quarantines(&mut tx).await?
+                } else {
+                    Vec::new()
+                };
                 if super::test_defect("migration_failure") {tx.batch("SELECT 1/0 /* interrupted migration fixture */").await?;}
                 if version == 5 {
                     tx.rows("INSERT INTO provisiond.schema_migrations(version,semantics,stop_order,contract_step,rollback_floor) VALUES($1,$1,$2,true,$1) RETURNING version", &[&version,&STOP_ORDER]).await?;
                 } else {
                     tx.rows("INSERT INTO provisiond.schema_migrations(version,semantics) VALUES($1,$1) RETURNING version",&[&version]).await?;
                 }
-                anyhow::Ok(Some(version))
+                anyhow::Ok(Some((version, quarantines)))
             }.await;
             match result {
                 Ok(None) => {
                     tx.rollback().await?;
                     return Ok(());
                 }
-                Ok(Some(version)) => {
+                Ok(Some((version, quarantines))) => {
                     let outcome = self.commit(tx)?.wait().await?;
                     ensure!(
                         outcome == CommitOutcome::Acknowledged,
                         "migrate release {SCHEMA_VERSION}: completion uncertain or rejected: {outcome:?}; inspect history on next invocation"
                     );
+                    if version == 3 {
+                        crate::entry::alarm_meter_quarantines("migrate", quarantines);
+                        reported_meter_quarantines = true;
+                    }
                     (self.trace)(
                         json!({"event":"migration_acknowledged","version":version,"semantics":version}),
                     );

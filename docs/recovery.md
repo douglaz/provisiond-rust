@@ -87,7 +87,19 @@ there is no asynchronous fallback, automatic promotion, connection authority or 
 8. **Continue the phases in order.** `recovery prepare` performs step 1 before the engine's
    startup lock: emit the persisted loss report as diagnostics, maintain the selective freeze and
    re-establish account status. Set `PROVISIOND_RECOVERY_LOG` when running it directly to retain
-   the report. Engine startup can supervise this separate actor if the step is unmarked.
+   the report. Run it with the same stopped-component declaration as establishment and keep
+   its stderr in the journal. With the recovery binary from the installed release on `PATH`, use Bash:
+
+   ```bash
+   (
+     set -o pipefail
+     PROVISIOND_COMPONENTS_STOPPED=yes recovery prepare 2>&1 1>&3 |
+       systemd-cat --identifier=provisiond-recovery --priority=err
+   ) 3>&1
+   ```
+
+   Read the alarm with `journalctl --user --identifier=provisiond-recovery`. Engine startup
+   can supervise this separate actor if the step is unmarked.
    After taking its lifetime lock, the engine's first write is still only its generation
    replacement. The acknowledged generation precedes its ordinary running pass and step-2
    quarantine. Every queued create/install/rescue inventory is quarantined without releasing
@@ -371,3 +383,13 @@ the streak. Fatal engine/API exits alarm immediately (threshold 0 ms) and succes
 reset a sent transaction's uncertainty. Journald retains JSON lines with event=alarm and a readable
 message. Check the journal and unit failed state after the start bound is reached. Production alert
 routing and independent liveness/standby monitoring remain deployment-owned.
+
+LDG-72 meter quarantine alarms use that same stderr channel (D-97). After an acknowledged
+restore preparation or migration 0003 audit, look for `LDG-72 meter quarantine for machine`
+in the `message` field, followed by the machine ID and the failed checks. The `component`
+is `recovery` or `migrate`. Retrying the command after an uncertain commit reports any
+retained quarantines, including those from an audit whose reply was lost. Engine and API
+startup each repeat the alarm for every machine that remains quarantined. If a failed check
+can no longer be determined from billing evidence, the alarm includes the original audit
+record's reason. Preserve the meter evidence for the affected machine and use the ordinary
+cancellation or deletion procedure when needed.

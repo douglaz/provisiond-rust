@@ -14,6 +14,7 @@ async fn main() {
         if std::env::args().any(|a| a == "--check-schema") {
             Ok(())
         } else {
+            entry::report_meter_quarantines(&store, "api").await?;
             provisiond::api::serve(store, Arc::new(|event| println!("{event}"))).await
         }
     }

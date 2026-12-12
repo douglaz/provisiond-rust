@@ -268,6 +268,7 @@ impl EngineDatabase {
                         && incident["steps_completed"].as_i64().unwrap_or(0) >= 1,
                 "open recovery incident unsupported or pre-lock preparation unacknowledged"
             );
+            crate::entry::report_meter_quarantines(&store, "engine").await?;
         }
         let keepalives = StartupKeepalives::local_profile(&store.settings)?;
         let lock = keepalives.connect(&store).await?;
