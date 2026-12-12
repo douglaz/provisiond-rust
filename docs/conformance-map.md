@@ -441,6 +441,12 @@ fan-out, extensions, no-rate steps 4–5 and certified-known endpoint variants r
 | STO-54(2)/56; selected CNF-365 progress-continuation arm | [05-persistence.md:1504](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L1504), [05-persistence.md:1814](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L1814) | `Engine::recovery_quarantine; wait_quarantine` | `w7_reporting_progress`: pre-mark and committed-reply gates; reporting stop waits for persisted mark plus received synchronous acknowledgment | [W7 report](../evidence/w7/report.md) | demonstrated |
 
 
+## Ordinary settlement watches
+
+| Requirement | Pinned source | Implementation symbol | Test / precise arm | Evidence | Status |
+|---|---|---|---|---|---|
+| LDG-57, STO-32 | [12-billing-and-ledger.md:1687](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/12-billing-and-ledger.md#L1687), [05-persistence.md:1120](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L1120) | `funding::watch; WatchSet::query; WatchSet::contains` | `w4_watch_expiry`: exact address watches, restart re-derivation, late and live credits, and exact reference follow-through without reopening an expired address | D-98 records the focused run and controls | implemented |
+
 ## W8 local recorded arms and completed validation
 
 The [final canonical](../evidence/w8/canonical-final.json) failed (exit 1 / 1844.113252 seconds)

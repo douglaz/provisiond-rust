@@ -7,7 +7,12 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot};
 
 pub(super) fn deposit_body(
     id: &str,
@@ -27,6 +32,34 @@ pub(super) fn deposit_body(
  {"code":"below_activation_minimum","text":"Credits below the cumulative activation minimum leave the tenant pending and do not extend signup expiry."},
  {"code":"orphan_recovery_is_operator_only","text":"Expired signup credits are retained. Recovery requires contacting the operator with this deposit id; there is no self-serve recovery."}]})
 }
+#[derive(Debug)]
+struct InvalidSettlement;
+
+impl std::fmt::Display for InvalidSettlement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid rail settlement")
+    }
+}
+
+fn payment_reference(rail: &str, v: &Value) -> Result<String> {
+    if rail == "lightning" {
+        return Ok(v["payment_hash"]
+            .as_str()
+            .context("payment hash")?
+            .to_owned());
+    }
+    let hash = v["txid"].as_str().context("txid")?;
+    ensure!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid transaction identity"
+    );
+    Ok(format!(
+        "{}:{}",
+        hash.to_ascii_lowercase(),
+        u32::try_from(v["vout"].as_u64().context("outpoint index")?)?
+    ))
+}
+
 /// Trusted adapter observations only. No customer route calls this boundary.
 pub(super) async fn credit(
     component: &Component,
@@ -34,7 +67,10 @@ pub(super) async fn credit(
     p: &Parameters,
     v: &Value,
 ) -> Result<bool> {
-    let rail = v["rail"].as_str().context("rail")?;
+    let rail = v["rail"]
+        .as_str()
+        .context("rail")
+        .context(InvalidSettlement)?;
     let final_settlement = match rail {
         "lightning" => v["settled"] == true && v["preimage_known"] == true,
         "onchain" => v["confirmations"].as_i64().unwrap_or(0) >= p.n("confirmation_depth"),
@@ -43,32 +79,27 @@ pub(super) async fn credit(
     if !final_settlement {
         return Ok(false);
     }
-    let destination = v["destination"].as_str().context("destination")?;
-    let binding=store.value("SELECT COALESCE((SELECT jsonb_build_object('id',id,'payment_hash',payment_hash) FROM provisiond.deposits WHERE ($1='lightning' AND invoice=$2) OR ($1='onchain' AND address=$2)),'null'::jsonb)::text",&[&rail,&destination]).await?;
-    ensure!(!binding.is_null(), "unbound rail destination");
-    let reference = if rail == "lightning" {
-        let hash = v["payment_hash"].as_str().context("payment hash")?;
-        ensure!(
-            hash == binding["payment_hash"],
-            "wrong invoice settlement identity"
-        );
-        hash.to_owned()
-    } else {
-        let hash = v["txid"].as_str().context("txid")?;
-        ensure!(
-            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid transaction identity"
-        );
-        format!(
-            "{}:{}",
-            hash.to_ascii_lowercase(),
-            u32::try_from(v["vout"].as_u64().context("outpoint index")?)?
-        )
-    };
+    let destination = v["destination"]
+        .as_str()
+        .context("destination")
+        .context(InvalidSettlement)?;
+    let reference = payment_reference(rail, v).context(InvalidSettlement)?;
     let amount = v["amount_sats"]
         .as_i64()
         .filter(|n| *n > 0 && *n <= crate::wire::SAFE_INTEGER)
-        .context("settled amount")?;
+        .context("settled amount")
+        .context(InvalidSettlement)?;
+    let settled_at = v["settled_at"]
+        .as_str()
+        .context("settled instant")
+        .context(InvalidSettlement)?;
+    let binding=store.value("SELECT COALESCE((SELECT jsonb_build_object('id',id,'payment_hash',payment_hash) FROM provisiond.deposits WHERE ($1='lightning' AND invoice=$2) OR ($1='onchain' AND address=$2)),'null'::jsonb)::text",&[&rail,&destination]).await?;
+    if binding.is_null() {
+        return Err(anyhow::anyhow!("unbound rail destination").context(InvalidSettlement));
+    }
+    if rail == "lightning" && reference != binding["payment_hash"] {
+        return Err(anyhow::anyhow!("wrong invoice settlement identity").context(InvalidSettlement));
+    }
     // LDG-47, CNF-116/117: both rails credit the trusted received value,
     // including under/overpayment. The deposit's intent is never credit authority.
     let payment = Payment {
@@ -77,7 +108,7 @@ pub(super) async fn credit(
         reference,
         amount_sats: amount,
         observed_at: auth::time(auth::now()),
-        settled_at: v["settled_at"].as_str().context("settled instant")?.into(),
+        settled_at: settled_at.into(),
     };
     let mut tx = component.begin().await?;
     tx.credit_payment(&payment).await?;
@@ -100,12 +131,360 @@ pub(super) async fn credit(
     component.trace(json!({"event":"rail_credit_acknowledged","rail":rail,"deposit":payment.deposit,"activated":!activated.is_empty()}));
     Ok(true)
 }
+
+fn invalid_settlement(error: &anyhow::Error) -> bool {
+    error.is::<InvalidSettlement>()
+        || error
+            .downcast_ref::<tokio_postgres::Error>()
+            .and_then(tokio_postgres::Error::code)
+            .is_some_and(|code| {
+                matches!(
+                    *code,
+                    tokio_postgres::error::SqlState::INVALID_DATETIME_FORMAT
+                        | tokio_postgres::error::SqlState::DATETIME_FIELD_OVERFLOW
+                )
+            })
+}
+
+// LDG-48/51, STO-31: persist an admitted reference before attempting credit.
+async fn remember(
+    component: &Component,
+    read_store: Option<&Store>,
+    observation: &Value,
+    reference: &str,
+    finality_seconds: i64,
+) -> Result<()> {
+    let rail = observation["rail"].as_str().context(InvalidSettlement)?;
+    let destination = observation["destination"]
+        .as_str()
+        .context(InvalidSettlement)?;
+    let amount = observation["amount_sats"]
+        .as_i64()
+        .filter(|n| *n > 0 && *n <= crate::wire::SAFE_INTEGER)
+        .context(InvalidSettlement)?;
+    let settled_at = (rail == "lightning")
+        .then(|| {
+            observation["settled_at"]
+                .as_str()
+                .context(InvalidSettlement)
+        })
+        .transpose()?;
+    let binding_sql = "SELECT COALESCE((SELECT jsonb_build_object(
+            'deposit', d.id,
+            'seen', EXISTS (SELECT 1 FROM provisiond.pending_settlements s
+                            WHERE s.payment_ref=$3 AND s.deposit_id=d.id
+                              AND s.rail=$1 AND s.amount_sats=$4)
+                    OR EXISTS (SELECT 1 FROM provisiond.payments p
+                               WHERE p.payment_ref=$3 AND p.deposit_id=d.id
+                                 AND p.rail=$1 AND p.amount_sats=$4)
+         ) FROM provisiond.deposits d
+         WHERE (($1='lightning' AND d.invoice=$2 AND d.payment_hash=$3)
+            OR ($1='onchain' AND d.address=$2))
+           AND d.expires_at+$5::bigint*interval '1 second' > statement_timestamp()
+           AND ($6::text IS NULL OR $6::text::timestamptz IS NOT NULL)), 'null'::jsonb)::text";
+    let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
+        &rail,
+        &destination,
+        &reference,
+        &amount,
+        &finality_seconds,
+        &settled_at,
+    ];
+    let mut retry_tx = None;
+    let binding: Value = if let Some(store) = read_store {
+        store.value(binding_sql, args).await?
+    } else {
+        // Retries must leave the read pool available to derive active watches.
+        let mut tx = component.begin().await?;
+        let rows = tx.rows(binding_sql, args).await?;
+        let text: &str = rows.first().context("missing binding result")?.get(0);
+        let binding = serde_json::from_str(text)?;
+        retry_tx = Some(tx);
+        binding
+    };
+    if binding["seen"] == true {
+        if let Some(tx) = retry_tx {
+            tx.rollback().await?;
+        }
+        return Ok(());
+    }
+    let deposit = binding["deposit"].as_str().context(InvalidSettlement)?;
+    // A settled invoice cannot become unsettled. Record just the data the
+    // credit path needs. An on-chain retry instead fetches current depth.
+    let lightning = settled_at.map(|settled_at| {
+        json!({"rail":rail, "destination":destination, "payment_hash":reference,
+                "amount_sats":amount, "settled":true, "preimage_known":true,
+                "settled_at":settled_at})
+        .to_string()
+    });
+    let mut tx = match retry_tx {
+        Some(tx) => tx,
+        None => component.begin().await?,
+    };
+    let inserted = tx.rows(
+        "INSERT INTO provisiond.pending_settlements(payment_ref,deposit_id,rail,amount_sats,lightning_observation)
+         VALUES($1,$2::text::uuid,$3,$4,$5::text::jsonb)
+         ON CONFLICT (payment_ref) DO NOTHING RETURNING payment_ref",
+        &[&reference, &deposit, &rail, &amount, &lightning],
+    ).await?;
+    if inserted.is_empty() {
+        // The only ordinary caller is the watcher. A repeated receipt must
+        // have the same binding and amount before it can be credited.
+        let same = tx
+            .rows(
+                "SELECT payment_ref FROM provisiond.pending_settlements
+             WHERE payment_ref=$1 AND deposit_id=$2::text::uuid AND rail=$3 AND amount_sats=$4",
+                &[&reference, &deposit, &rail, &amount],
+            )
+            .await?;
+        if same.is_empty() {
+            return Err(
+                anyhow::anyhow!("conflicting pending settlement").context(InvalidSettlement)
+            );
+        }
+    }
+    ensure!(
+        component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
+        "settlement sighting unacknowledged"
+    );
+    Ok(())
+}
+
+type WaitingSightings = BTreeMap<String, (Value, Instant)>;
+
+pub(super) struct SightingBatch {
+    waiting: WaitingSightings,
+    complete: oneshot::Sender<WaitingSightings>,
+}
+
+struct Sightings {
+    finality_seconds: i64,
+    waiting: WaitingSightings,
+    retrying: BTreeSet<String>,
+    batches: mpsc::Sender<SightingBatch>,
+    result: Option<oneshot::Receiver<WaitingSightings>>,
+}
+
+impl Sightings {
+    fn new(p: &Parameters, batches: mpsc::Sender<SightingBatch>) -> Self {
+        Self {
+            finality_seconds: p.n("finality_seconds"),
+            waiting: BTreeMap::new(),
+            retrying: BTreeSet::new(),
+            batches,
+            result: None,
+        }
+    }
+
+    async fn capture(
+        &mut self,
+        component: &Component,
+        store: &Store,
+        observation: &Value,
+    ) -> Result<bool> {
+        let rail = observation["rail"].as_str().context(InvalidSettlement)?;
+        let admitted = match rail {
+            "onchain" => observation["confirmations"].as_i64().unwrap_or(0) >= 1,
+            "lightning" => observation["settled"] == true && observation["preimage_known"] == true,
+            _ => false,
+        };
+        if !admitted {
+            return Ok(true);
+        }
+        let reference = payment_reference(rail, observation).context(InvalidSettlement)?;
+        if self.retrying.contains(&reference) || self.waiting.contains_key(&reference) {
+            return Ok(false);
+        }
+        let result = remember(
+            component,
+            Some(store),
+            observation,
+            &reference,
+            self.finality_seconds,
+        )
+        .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| !invalid_settlement(error))
+        {
+            self.waiting
+                .entry(reference)
+                .or_insert_with(|| (observation.clone(), Instant::now()));
+        }
+        result.map(|()| true)
+    }
+
+    fn schedule_retry(&mut self) -> Result<()> {
+        if let Some(result) = &mut self.result {
+            match result.try_recv() {
+                Ok(failed) => self.waiting.extend(failed),
+                Err(oneshot::error::TryRecvError::Empty) => return Ok(()),
+                Err(error) => return Err(error).context("settlement retry worker"),
+            }
+            self.result = None;
+            self.retrying.clear();
+        }
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        let waiting = std::mem::take(&mut self.waiting);
+        self.retrying = waiting.keys().cloned().collect();
+        let (complete, result) = oneshot::channel();
+        self.batches
+            .try_send(SightingBatch { waiting, complete })
+            .map_err(|_| anyhow::anyhow!("settlement retry batch unavailable"))?;
+        self.result = Some(result);
+        Ok(())
+    }
+}
+
+// STO-55: one reserved write checkout for this component, with no rail calls.
+// An old receipt registers its identity. On-chain credit still requires current depth.
+pub(super) async fn retry_sightings(
+    store: Arc<Store>,
+    p: Parameters,
+    mut batches: mpsc::Receiver<SightingBatch>,
+) -> Result<()> {
+    let component = store.component();
+    let finality_seconds = p.n("finality_seconds");
+    let max_wait = Duration::from_secs((p.n("deposit_seconds") + finality_seconds) as u64);
+    while let Some(batch) = batches.recv().await {
+        let mut failed = BTreeMap::new();
+        for (reference, (observation, since)) in batch.waiting {
+            if since.elapsed() >= max_wait {
+                continue;
+            }
+            let result =
+                remember(&component, None, &observation, &reference, finality_seconds).await;
+            if result.is_err_and(|error| !invalid_settlement(&error)) {
+                failed.insert(reference, (observation, since));
+            }
+        }
+        let _ = batch.complete.send(failed);
+    }
+    Ok(())
+}
+
+async fn observe(
+    component: &Component,
+    store: &Arc<Store>,
+    p: &Parameters,
+    observation: &Value,
+    sightings: Option<&mut Sightings>,
+) {
+    let digest = crate::wire::digest(observation.to_string().as_bytes());
+    let result = async {
+        if let Some(sightings) = sightings {
+            if !sightings.capture(component, store, observation).await? {
+                return Ok(false);
+            }
+        }
+        credit(component, store, p, observation).await
+    }
+    .await;
+    match result {
+        Ok(credited) => component.trace(json!({"event":"rail_observation_processed","observation_digest":digest,"credit_path":credited})),
+        Err(e) => {
+            let event = if invalid_settlement(&e) { "rail_observation_rejected" } else { "rail_credit_retry_pending" };
+            component.trace(json!({"event":event,"observation_digest":digest,
+                "store_refusal":e.downcast_ref::<Error>().is_some(),
+                "error_contexts":e.chain().take(2).map(ToString::to_string).collect::<Vec<_>>()}));
+        }
+    }
+}
+
+struct WatchSet {
+    lightning: BTreeSet<String>,
+    onchain: BTreeSet<String>,
+    follow_onchain: BTreeMap<String, (String, i64)>,
+    lightning_retries: Vec<Value>,
+    retire: bool,
+}
+
+impl WatchSet {
+    async fn query(store: &Store, finality_seconds: i64) -> Result<Self> {
+        // LDG-54/55/57, STO-32: startup and later polls use the same query.
+        // API-34/42: an outstanding sighting lives inside the same finality
+        // window that prevents reaping the pending tenant.
+        let mut value = store.value(
+            "WITH pending AS (
+                SELECT s.*, d.address,
+                       EXISTS (SELECT 1 FROM provisiond.payments p WHERE p.payment_ref=s.payment_ref)
+                       OR d.expires_at+$1::bigint*interval '1 second' <= statement_timestamp() AS retire
+                FROM provisiond.pending_settlements s
+                JOIN provisiond.deposits d ON d.id=s.deposit_id
+             )
+             SELECT jsonb_build_object(
+                'lightning', COALESCE(jsonb_agg(invoice) FILTER (WHERE invoice IS NOT NULL),'[]'::jsonb),
+                'onchain', COALESCE(jsonb_agg(address),'[]'::jsonb),
+                'follow_onchain', COALESCE((SELECT jsonb_object_agg(payment_ref,
+                    jsonb_build_array(address,amount_sats)) FROM pending WHERE rail='onchain' AND NOT retire),'{}'::jsonb),
+                'lightning_retries', COALESCE((SELECT jsonb_agg(lightning_observation ORDER BY first_seen,payment_ref)
+                    FROM pending WHERE rail='lightning' AND NOT retire),'[]'::jsonb),
+                'retire', EXISTS (SELECT 1 FROM pending WHERE retire)
+             )::text FROM provisiond.deposits WHERE expires_at>statement_timestamp()",
+            &[&finality_seconds],
+        ).await?;
+        Ok(Self {
+            lightning: serde_json::from_value(value["lightning"].take())?,
+            onchain: serde_json::from_value(value["onchain"].take())?,
+            follow_onchain: serde_json::from_value(value["follow_onchain"].take())?,
+            lightning_retries: serde_json::from_value(value["lightning_retries"].take())?,
+            retire: value["retire"] == true,
+        })
+    }
+
+    fn contains(&self, observation: &Value) -> bool {
+        match (
+            observation["rail"].as_str(),
+            observation["destination"].as_str(),
+        ) {
+            (Some("lightning"), Some(destination)) => self.lightning.contains(destination),
+            (Some("onchain"), Some(destination)) => self.onchain.contains(destination),
+            _ => false,
+        }
+    }
+
+    fn follows(&self, observation: &Value) -> bool {
+        if observation["rail"] != "onchain" {
+            return false;
+        }
+        payment_reference("onchain", observation)
+            .ok()
+            .and_then(|reference| self.follow_onchain.get(&reference))
+            .is_some_and(|(destination, amount)| {
+                destination == &observation["destination"]
+                    && observation["amount_sats"].as_i64() == Some(*amount)
+            })
+    }
+}
+
+async fn retire_sightings(component: &Component, finality_seconds: i64) -> Result<()> {
+    let mut tx = component.begin().await?;
+    tx.rows(
+        "DELETE FROM provisiond.pending_settlements s USING provisiond.deposits d
+         WHERE d.id=s.deposit_id
+           AND (d.expires_at+$1::bigint*interval '1 second' <= statement_timestamp()
+             OR EXISTS (SELECT 1 FROM provisiond.payments p WHERE p.payment_ref=s.payment_ref))
+         RETURNING s.payment_ref",
+        &[&finality_seconds],
+    )
+    .await?;
+    ensure!(
+        component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
+        "settlement retirement unacknowledged"
+    );
+    Ok(())
+}
+
 pub(super) async fn watch(
     store: Arc<Store>,
     p: Parameters,
     address: std::net::SocketAddr,
+    batches: mpsc::Sender<SightingBatch>,
 ) -> Result<()> {
     let component = store.component();
+    let mut sightings = Sightings::new(&p, batches);
     loop {
         #[cfg(feature = "store-test-hooks")]
         if let Ok(root) = std::env::var("PROVISIOND_TEST_CONTROL") {
@@ -117,19 +496,30 @@ pub(super) async fn watch(
                 }
             }
         }
-        if cancel_halted_invoices(&store, &component, address)
+        sightings.schedule_retry()?;
+        if cancel_halted_invoices(&store, &component, address, &p, &mut sightings)
             .await
             .is_err()
         {
             component.trace(json!({"event":"invoice_cancellation_pending"}));
         }
+        let finality_seconds = p.n("finality_seconds");
+        let watch = match WatchSet::query(&store, finality_seconds).await {
+            Ok(watch) => watch,
+            Err(_) => {
+                component.trace(json!({"event":"funding_watch_set_unavailable"}));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let follow: Vec<_> = watch.follow_onchain.keys().collect();
         let observations = {
             let _call = component.external(crate::store::ExternalKind::Rail)?;
             http::call(
                 address,
                 "GET",
                 "/settlements",
-                &json!({}),
+                &json!({"watch":{"lightning":watch.lightning,"onchain":watch.onchain},"follow_onchain":follow}),
                 Duration::from_secs(2),
             )
             .await
@@ -137,13 +527,30 @@ pub(super) async fn watch(
         match observations {
             Ok(v) => {
                 for v in v.as_array().context("rail observation array")? {
-                    match credit(&component, &store, &p, v).await {
-                        Ok(credited) => component.trace(json!({"event":"rail_observation_processed","observation_digest":crate::wire::digest(v.to_string().as_bytes()),"credit_path":credited})),
-                        Err(e) => component.trace(json!({"event":"rail_credit_retry_pending","store_refusal":e.downcast_ref::<Error>().is_some(),"error_contexts":e.chain().take(2).map(ToString::to_string).collect::<Vec<_>>()})),
+                    let from_address_watch = watch.contains(v);
+                    if from_address_watch || watch.follows(v) {
+                        observe(
+                            &component,
+                            &store,
+                            &p,
+                            v,
+                            from_address_watch.then_some(&mut sightings),
+                        )
+                        .await;
                     }
                 }
             }
             Err(_) => component.trace(json!({"event":"rail_observation_unavailable"})),
+        }
+        if watch.retire
+            && retire_sightings(&component, finality_seconds)
+                .await
+                .is_err()
+        {
+            component.trace(json!({"event":"settlement_retirement_pending"}));
+        }
+        for observation in &watch.lightning_retries {
+            observe(&component, &store, &p, observation, None).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -223,6 +630,8 @@ async fn cancel_halted_invoices(
     store: &Arc<Store>,
     component: &Component,
     address: std::net::SocketAddr,
+    p: &Parameters,
+    sightings: &mut Sightings,
 ) -> Result<()> {
     let invoices=store.value("SELECT COALESCE(jsonb_agg(jsonb_build_object('id',d.id,'invoice',d.invoice) ORDER BY d.created_at,d.id),'[]'::jsonb)::text FROM provisiond.deposits d CROSS JOIN provisiond.funding_health h WHERE h.solvency_halt AND d.expires_at>clock_timestamp() AND NOT d.lightning_cancelled AND d.invoice IS NOT NULL AND NOT EXISTS(SELECT 1 FROM provisiond.payments p WHERE p.deposit_id=d.id AND p.rail='lightning')",&[]).await?;
     for invoice in invoices.as_array().context("cancellable invoices")? {
@@ -238,6 +647,18 @@ async fn cancel_halted_invoices(
             .await?
         };
         if reply["cancelled"] != true {
+            // LDG-20: a settlement that won the cancel race is already known
+            // to the rail. Handle it even if expiry passed during cancellation.
+            if let Some(observation) = reply.get("settlement") {
+                ensure!(
+                    observation["rail"] == "lightning"
+                        && observation["destination"] == invoice["invoice"]
+                        && observation["settled"] == true
+                        && observation["preimage_known"] == true,
+                    "cancel returned a settlement for the wrong invoice or without finality"
+                );
+                observe(component, store, p, observation, Some(sightings)).await;
+            }
             continue;
         }
         let mut tx = component.begin().await?;

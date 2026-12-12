@@ -4,19 +4,47 @@ use super::{CommitOutcome, Store};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 
-pub const SCHEMA_VERSION: i64 = 5;
+const MIGRATIONS: [(&str, i64, bool); 6] = [
+    (include_str!("../../migrations/0001-core.sql"), 1, true),
+    (
+        include_str!("../../migrations/0002-local-service.sql"),
+        2,
+        true,
+    ),
+    (
+        include_str!("../../migrations/0003-reconciliation.sql"),
+        3,
+        true,
+    ),
+    (include_str!("../../migrations/0004-recovery.sql"), 4, true),
+    (
+        include_str!("../../migrations/0005-offline-release.sql"),
+        5,
+        true,
+    ),
+    (
+        include_str!("../../migrations/0006-deposit-expiry-index.sql"),
+        5,
+        false,
+    ),
+];
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub const SEMANTIC_VERSION: i64 = 5;
 pub(crate) const MIGRATION_LOCK: i64 = 0x5052_4f56_4d49_4752;
 pub(crate) const STARTUP_LOCK: i64 = 0x5052_4f56_5354_4152;
-const CORE: &str = include_str!("../../migrations/0001-core.sql");
-const SERVICE: &str = include_str!("../../migrations/0002-local-service.sql");
-const RECONCILIATION: &str = include_str!("../../migrations/0003-reconciliation.sql");
-// STO-13: serving binaries accept only schema/semantics 5. The offline
-// migrator additionally accepts the exact historical prefixes 0 through 4.
-pub const MIN_SCHEMA_VERSION: i64 = 5;
+// STO-13: serving binaries require the indexed schema. The offline migrator
+// additionally accepts exact historical prefixes.
+pub const MIN_SCHEMA_VERSION: i64 = SCHEMA_VERSION;
 pub const STOP_ORDER: &str = "stop all components; prevent restart; disable application login; drain all application sessions; migrate; enable login; start engine; start api";
-const RELEASE: &str = include_str!("../../migrations/0005-offline-release.sql");
-const RECOVERY: &str = include_str!("../../migrations/0004-recovery.sql");
+const FIRST_DECLARED_RELEASE: i64 = 5;
+
+fn declared_releases() -> Vec<serde_json::Value> {
+    MIGRATIONS
+        .iter()
+        .enumerate()
+        .map(|(i, (_, semantics, contract))| json!([i + 1, STOP_ORDER, contract, semantics]))
+        .collect()
+}
 
 /// OVR-19: migrator inputs, not settled production defaults.
 pub struct MigrationOptions {
@@ -76,12 +104,12 @@ impl Store {
                 tx.batch("CREATE TABLE IF NOT EXISTS provisiond.schema_migrations (version bigint PRIMARY KEY, semantics bigint NOT NULL, completed_at timestamptz NOT NULL DEFAULT transaction_timestamp())").await?;
                 let history=tx.rows("SELECT version,semantics FROM provisiond.schema_migrations ORDER BY version",&[]).await?;
                 let recorded = history.iter().map(|r| [r.get::<_,i64>(0), r.get::<_,i64>(1)]).collect::<Vec<_>>();
-                ensure!(history.len()<=SCHEMA_VERSION as usize && history.iter().enumerate().all(|(i,r)|r.get::<_,i64>(0)==(i+1) as i64 && r.get::<_,i64>(1)==(i+1) as i64),"migrate recorded schema/semantics {recorded:?} unsupported; migration input range 0..=5, exact semantics 1..=5");
+                ensure!(recorded.len()<=MIGRATIONS.len() && recorded.iter().zip(MIGRATIONS.iter().enumerate()).all(|(r,(i,(_,semantics,_)))| *r==[(i+1) as i64,*semantics]),"migrate recorded schema/semantics {recorded:?} unsupported; require exact history prefix, migration input range 0..={SCHEMA_VERSION}, current semantics {SEMANTIC_VERSION}");
                 let current = history.len() as i64;
-                if current == SCHEMA_VERSION {
+                if current >= FIRST_DECLARED_RELEASE {
                     let declarations = tx.rows("SELECT version,stop_order,contract_step,rollback_floor FROM provisiond.schema_migrations ORDER BY version", &[]).await?;
                     let recorded_declarations = declarations.iter().map(|r| json!([r.get::<_,i64>(0),r.get::<_,String>(1),r.get::<_,bool>(2),r.get::<_,i64>(3)])).collect::<Vec<_>>();
-                    ensure!(declarations.iter().all(|r| r.get::<_,String>(1)==STOP_ORDER && r.get::<_,bool>(2) && r.get::<_,i64>(3)==r.get::<_,i64>(0)), "migrate recorded schema/semantics {recorded:?}, contract/rollback declarations {recorded_declarations:?} unsupported; schema range 0..=5, semantics 1..=5, contracts/floors 1..=5");
+                    ensure!(declared_releases()[..recorded.len()]==recorded_declarations, "migrate recorded schema/semantics {recorded:?}, contract/rollback declarations {recorded_declarations:?} unsupported; require exact declarations for schema range 0..={SCHEMA_VERSION}");
                 }
                 // LDG-72: a previous invocation can lose its COMMIT reply after
                 // 0003 lands. Report the retained records before applying later DDL.
@@ -95,7 +123,8 @@ impl Store {
                 // STO-12: one complete migration program and its history row per
                 // acknowledged transaction, including on a fresh database.
                 let version=current+1;
-                tx.batch(match version {1=>CORE,2=>SERVICE,3=>RECONCILIATION,4=>RECOVERY,5=>RELEASE,_=>unreachable!()}).await?;
+                let (sql,semantics,contract) = MIGRATIONS[current as usize];
+                tx.batch(sql).await?;
                 // LDG-72: only migration 0003 runs the meter audit.
                 let quarantines = if version == 3 {
                     crate::entry::meter_quarantines(&mut tx).await?
@@ -103,19 +132,19 @@ impl Store {
                     Vec::new()
                 };
                 if super::test_defect("migration_failure") {tx.batch("SELECT 1/0 /* interrupted migration fixture */").await?;}
-                if version == 5 {
-                    tx.rows("INSERT INTO provisiond.schema_migrations(version,semantics,stop_order,contract_step,rollback_floor) VALUES($1,$1,$2,true,$1) RETURNING version", &[&version,&STOP_ORDER]).await?;
+                if version >= FIRST_DECLARED_RELEASE {
+                    tx.rows("INSERT INTO provisiond.schema_migrations(version,semantics,stop_order,contract_step,rollback_floor) VALUES($1,$2,$3,$4,$2) RETURNING version", &[&version,&semantics,&STOP_ORDER,&contract]).await?;
                 } else {
-                    tx.rows("INSERT INTO provisiond.schema_migrations(version,semantics) VALUES($1,$1) RETURNING version",&[&version]).await?;
+                    tx.rows("INSERT INTO provisiond.schema_migrations(version,semantics) VALUES($1,$2) RETURNING version",&[&version,&semantics]).await?;
                 }
-                anyhow::Ok(Some((version, quarantines)))
+                anyhow::Ok(Some((version, semantics, quarantines)))
             }.await;
             match result {
                 Ok(None) => {
                     tx.rollback().await?;
                     return Ok(());
                 }
-                Ok(Some((version, quarantines))) => {
+                Ok(Some((version, semantics, quarantines))) => {
                     let outcome = self.commit(tx)?.wait().await?;
                     ensure!(
                         outcome == CommitOutcome::Acknowledged,
@@ -126,7 +155,7 @@ impl Store {
                         reported_meter_quarantines = true;
                     }
                     (self.trace)(
-                        json!({"event":"migration_acknowledged","version":version,"semantics":version}),
+                        json!({"event":"migration_acknowledged","version":version,"semantics":semantics}),
                     );
                     if version == SCHEMA_VERSION {
                         return Ok(());
@@ -168,20 +197,21 @@ impl Store {
             "{binary}: recorded schema/semantics missing; {supported}"
         );
         let recorded = session.scalar("SELECT COALESCE(json_agg(json_build_array(version,semantics) ORDER BY version)::text,'[]') FROM provisiond.schema_migrations").await?;
-        let expected = json!((1..=SCHEMA_VERSION).map(|v| [v, v]).collect::<Vec<_>>());
+        let expected = json!(
+            MIGRATIONS
+                .iter()
+                .enumerate()
+                .map(|(i, (_, semantics, _))| [i as i64 + 1, *semantics])
+                .collect::<Vec<_>>()
+        );
         ensure!(
             serde_json::from_str::<serde_json::Value>(&recorded)? == expected,
             "{binary}: recorded schema/semantics {recorded}; {supported}"
         );
         let declarations = session.scalar("SELECT json_agg(json_build_array(version,stop_order,contract_step,rollback_floor) ORDER BY version)::text FROM provisiond.schema_migrations").await
             .with_context(|| format!("{binary}: recorded schema/semantics {recorded}, unreadable contract/rollback declarations; {supported}"))?;
-        let expected = json!(
-            (1..=SCHEMA_VERSION)
-                .map(|v| json!([v, STOP_ORDER, true, v]))
-                .collect::<Vec<_>>()
-        );
         ensure!(
-            serde_json::from_str::<serde_json::Value>(&declarations)? == expected,
+            serde_json::from_str::<Vec<serde_json::Value>>(&declarations)? == declared_releases(),
             "{binary}: recorded schema/semantics {recorded}, contract/rollback declarations {declarations}; {supported}"
         );
         (self.trace)(

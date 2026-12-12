@@ -3,6 +3,7 @@ import json
 import subprocess
 import time
 from core import core_probe, enqueue, empty_queue, command, environment, engine_profile, binary, tenant_holder
+from core import RELEASE_SEMANTICS, RELEASE_VERSION
 from harness import eventually
 
 
@@ -558,10 +559,15 @@ def predispatch(h,defect=None):
 def startup(h,defect=None):
     empty_queue(h)
     saved=h.sql('SELECT json_agg(v ORDER BY version) FROM provisiond.schema_migrations v')
+    unsupported={
+        'newer':(RELEASE_VERSION+1,RELEASE_SEMANTICS),
+        'older':(0,RELEASE_SEMANTICS),
+        'semantics':(RELEASE_VERSION,RELEASE_SEMANTICS-1),
+    }
     for mode in ('newer','older','semantics','uninitialized','missing_history','missing_schema'):
-        if mode in ('newer','older','semantics'):
-            version,semantics={'newer':(6,5),'older':(0,5),'semantics':(5,4)}[mode]
-            h.sql(f'UPDATE provisiond.schema_migrations SET version={version},semantics={semantics},rollback_floor=LEAST({semantics},5) WHERE version=5')
+        if mode in unsupported:
+            version,semantics=unsupported[mode]
+            h.sql(f'UPDATE provisiond.schema_migrations SET version={version},semantics={semantics},rollback_floor=LEAST({semantics},{RELEASE_SEMANTICS}) WHERE version={RELEASE_VERSION}')
         elif mode=='uninitialized':h.sql('DELETE FROM provisiond.schema_migrations')
         elif mode=='missing_history':h.sql('ALTER TABLE provisiond.schema_migrations RENAME TO saved_migrations')
         else:h.sql('ALTER SCHEMA provisiond RENAME TO missing_schema_fixture')

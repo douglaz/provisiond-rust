@@ -3,7 +3,6 @@ import json
 
 from core import environment
 from harness import eventually
-from w4_publication import state, operation_events
 from w4_regressions import funded
 
 
@@ -15,6 +14,7 @@ ASSERTION='PRV-13b confirming read wait must not exceed read_seconds plus schedu
 
 
 def delay_result(w,op,path,since=0):
+    from w4_publication import operation_events
     def finished():
         return next((e for e in operation_events(w,op)
                      if e['sequence']>since and e['path']==path and e['stage']=='deadline_delay_finished'),None)
@@ -22,6 +22,7 @@ def delay_result(w,op,path,since=0):
 
 
 def assert_read_bound(w,op,path,descriptor,since=0):
+    from w4_publication import operation_events
     measured=delay_result(w,op,path,since)
     records=[e for e in operation_events(w,op) if e['sequence']>since]
     starts=[e for e in records if e['path']==path and e['stage']=='deadline_delay_started']
@@ -53,6 +54,7 @@ def descriptor(w,account):
 
 
 def read_deadline(w):
+    from w4_publication import state, operation_events
     h=w.h;w.stop_engine();w.provider_control(mode='normal')
     resolution_hold=w.control/'hold-reconciliation-record';resolution_hold.touch()
     originals={a:json.loads(h.sql(f"SELECT descriptor FROM provisiond.provider_accounts WHERE account='{a}'"))

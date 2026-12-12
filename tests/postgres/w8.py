@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from core import binary, environment, offline_migration
+from core import RELEASE_HISTORY, RELEASE_SEMANTICS, RELEASE_VERSION, binary, environment, offline_migration
 from harness import eventually
 
 
@@ -131,24 +131,25 @@ def migration_boundaries(h):
                 holder.stdin.write('ROLLBACK;\n');holder.stdin.close();assert holder.wait(timeout=5)==0
         binary(h,'migrate',role='migrator')
         after=json.loads(history(h))
-        assert after[0]==json.loads(before)[0] and [r[:2] for r in after]==[[v,v] for v in range(1,6)]
+        assert after[0]==json.loads(before)[0] and [r[:2] for r in after]==RELEASE_HISTORY
         h.event('w8_migration_interruption_observed',boundary=boundary,prior_completion_unchanged=True,partial_ddl_rolled_back=True,later_invocation_completed=True)
 
     # STO-13: old numeric schema, incompatible semantics and contract metadata
     # are rejected independently, before the engine lock or API listener.
-    saved=h.sql('SELECT row_to_json(v) FROM provisiond.schema_migrations v WHERE version=5')
-    h.sql('DELETE FROM provisiond.schema_migrations WHERE version=5')
+    saved=h.sql(f'SELECT row_to_json(v) FROM provisiond.schema_migrations v WHERE version={RELEASE_VERSION}')
+    remove_release=f'DELETE FROM provisiond.schema_migrations WHERE version={RELEASE_VERSION}'
+    h.sql(remove_release)
     for name in ('api','engine'):
         result=binary(h,name,'--check-schema',ok=False)
-        assert result.returncode==1 and 'schema range 5..=5' in result.stderr
+        assert result.returncode==1 and f'schema range {RELEASE_VERSION}..={RELEASE_VERSION}' in result.stderr
         assert 'startup_lock_acquired' not in result.stdout and 'api_listening' not in result.stdout
     h.sql("INSERT INTO provisiond.schema_migrations SELECT * FROM json_populate_record(NULL::provisiond.schema_migrations,$json$"+saved+'$json$)')
-    for expression in ("stop_order='start before migrate'",'contract_step=false','rollback_floor=4'):
-        h.sql('UPDATE provisiond.schema_migrations SET '+expression+' WHERE version=5')
+    for expression in ("stop_order='start before migrate'",'contract_step=NOT contract_step',f'rollback_floor={RELEASE_SEMANTICS-1}'):
+        h.sql(f'UPDATE provisiond.schema_migrations SET {expression} WHERE version={RELEASE_VERSION}')
         for name in ('api','engine'):
             result=binary(h,name,'--check-schema',ok=False)
             assert result.returncode==1 and 'contract/rollback declarations' in result.stderr
             assert 'startup_lock_acquired' not in result.stdout and 'api_listening' not in result.stdout
-        h.sql('DELETE FROM provisiond.schema_migrations WHERE version=5')
+        h.sql(remove_release)
         h.sql("INSERT INTO provisiond.schema_migrations SELECT * FROM json_populate_record(NULL::provisiond.schema_migrations,$json$"+saved+'$json$)')
     h.event('w8_compatibility_observed',old_schema_refused=True,contract_fields_refused=3)

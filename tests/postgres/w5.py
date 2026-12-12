@@ -11,6 +11,7 @@ CASES = [
     'w5_retained_checkouts', 'w5_process_death', 'w5_connection_check',
     'w5_contention', 'w5_remote_completion', 'w5_generation_record',
 ]
+ADMISSION_INSERT = 'INSERT INTO provisiond.operations(id,tenant_id,idempotency_key,kind,status,'
 
 
 def w5(h, case=None, defect=None):
@@ -199,22 +200,32 @@ def admission_before(w):
           'commitments',(SELECT jsonb_agg(to_jsonb(c)) FROM provisiond.commitments c WHERE tenant_id='{t['tenant_id']}'),
           'receipts',(SELECT jsonb_agg(to_jsonb(r)) FROM provisiond.idempotency_records r WHERE scope_id='{t['tenant_id']}'),
           'ceilings',(SELECT jsonb_agg(to_jsonb(c)) FROM provisiond.ceiling_counters c WHERE principal='{t['tenant_id']}'))""")
-    before=state();hold=w.control/'hold-funding';hold.touch()
-    gate=h.proxy.arm('SHOW synchronous_commit /* precommit verify */','reply')
-    marker=len(h.events)
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
+    before=state()
+    # The insert identifies the HTTP admission transaction before its precommit
+    # check; funding and housekeeping use the same check on other sessions.
+    insert=h.proxy.arm(ADMISSION_INSERT,'send')
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        gate=None
+        try:
             pending=pool.submit(http,h.ports[4],'POST','/v1/machines',body,t['spending_token'],key)
+            admission=insert.wait()
+            session=admission['pid']
+            assert session is not None
+            marker=len(h.events)
+            gate=h.proxy.arm('SHOW synchronous_commit /* precommit verify */','reply',session=session)
+            insert.release()
             connection=gate.wait()
+            assert connection is admission
             assert state()==before
-            assert not any(e['event']=='bytes_transmitted' and e.get('session')==connection['pid'] and 'store COMMIT' in e.get('query','') for e in h.events[marker:])
-            h.event('w5_before_admission_activated',session=connection['pid'],receipt_operation_commitment_ceilings_unchanged=True)
+            assert not any(e['event']=='bytes_transmitted' and e.get('session')==session and 'store COMMIT' in e.get('query','') for e in h.events[marker:])
+            h.event('w5_before_admission_activated',session=session,admission_insert_session=admission['pid'],receipt_operation_commitment_ceilings_unchanged=True)
             h.proxy.close_connection(connection,'w5_before_admission_commit');gate.release()
             code,value,_=pending.result(timeout=8)
             assert code==500 and value['error']['kind']=='internal'
-        assert state()==before
-    finally:
-        gate.release();hold.unlink()
+        finally:
+            if gate is not None:gate.release()
+            insert.release()
+    assert state()==before
     op=w.request('POST','/v1/machines',body,t,key,status=202)['id']
     w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
     assert len(orders(w,op))==1
@@ -227,21 +238,29 @@ def admission_reply(w):
     from harness import eventually
     t=funded(w,'w5-admission-reply');body=w.create_body(t);key='w5-http-lost'
     hold=w.control/'hold-http-response';hold.touch();correlation='w5-admission-reply'
-    gate=w.h.proxy.arm('store COMMIT','send')
-    conn=socket_request(w,t,body,key,correlation)
+    insert=w.h.proxy.arm(ADMISSION_INSERT,'send')
+    gate=conn=None
     try:
-        connection=gate.wait();pid=connection['pid']
+        conn=socket_request(w,t,body,key,correlation)
+        admission=insert.wait();pid=admission['pid']
+        assert pid is not None
+        gate=w.h.proxy.arm('store COMMIT','send',session=pid)
+        insert.release()
+        assert gate.wait() is admission
         owner=[e for e in events(w.api,'commit_possible_dispatch') if e['session']==pid][-1]['owner']
         gate.release()
         eventually(lambda:any(e.get('correlation_id')==correlation and e.get('status')==202 for e in events(w.api,'http_response_held')))
-        assert any(e.get('owner')==owner and e.get('outcome')=='acknowledged' for e in events(w.api,'commit_classified'))
+        assert any(e.get('owner')==owner and e.get('session')==pid and e.get('outcome')=='acknowledged'
+                   for e in events(w.api,'commit_classified'))
         op=w.h.sql(f"SELECT resource_id FROM provisiond.idempotency_records WHERE scope_id='{t['tenant_id']}' AND key='{key}'")
         admitted=snapshot(w,op);assert admitted['operation']['status']=='queued' and admitted['commitment']['reserved_sats']==43
         conn.close()
         eventually(lambda:any(e.get('correlation_id')==correlation for e in events(w.api,'http_reply_lost')))
-        w.h.event('w5_http_reply_loss_activated',operation=op,session=pid,owner=owner,acknowledged=True,delivered=False,correlation_id=correlation)
+        w.h.event('w5_http_reply_loss_activated',operation=op,session=pid,admission_insert_session=admission['pid'],owner=owner,acknowledged=True,delivered=False,correlation_id=correlation)
     finally:
-        conn.close();gate.release();hold.unlink()
+        if conn is not None:conn.close()
+        if gate is not None:gate.release()
+        insert.release();hold.unlink()
     assert w.request('POST','/v1/machines',body,t,key,status=202)['id']==op
     changed=dict(body,hostname='different')
     assert w.request('POST','/v1/machines',changed,t,key,status=409)['error']['kind']=='conflict'

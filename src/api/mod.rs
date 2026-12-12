@@ -1456,9 +1456,21 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     let maintenance_parameters = p.clone();
     let mut maintenance =
         tokio::spawn(async move { housekeeping(maintenance_store, maintenance_parameters).await });
-    let mut funding = tokio::spawn(funding::watch(Arc::new(store.periodic()?), p, rail_address));
+    let (batches, retry_queue) = tokio::sync::mpsc::channel(1);
+    let mut settlement_retry = tokio::spawn(funding::retry_sightings(
+        Arc::new(store.periodic()?),
+        p.clone(),
+        retry_queue,
+    ));
+    let mut funding = tokio::spawn(funding::watch(
+        Arc::new(store.periodic()?),
+        p,
+        rail_address,
+        batches.clone(),
+    ));
     let mut funding_observed = false;
     let mut maintenance_observed = false;
+    let mut settlement_retry_observed = false;
     let mut requests = JoinSet::new();
     trace(
         json!({"event":"api_listening","address":address.to_string(),"parameters":state.p.value}),
@@ -1473,6 +1485,10 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
                 result = &mut maintenance => {
                     maintenance_observed = true;
                     return task_stopped("housekeeping", result);
+                }
+                result = &mut settlement_retry => {
+                    settlement_retry_observed = true;
+                    return task_stopped("settlement sighting retry", result);
                 }
                 Some(result) = requests.join_next(), if !requests.is_empty() => {
                     ensure!(result.is_ok(), "API request task panicked");
@@ -1498,13 +1514,23 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     trace(json!({"event":"api_stopping","pending_requests":requests.len()}));
     // STO-7/55, OPS-49: cancellation drops only caller work. The existing
     // Process still owns every sent COMMIT, including one whose waiter ends here.
-    // Reap both periodic owners and every handler before releasing State/Store.
-    for (name, task, observed) in [
+    // Reap periodic owners and every handler before releasing State/Store.
+    let periodic_tasks = [
+        (
+            "settlement sighting retry",
+            &mut settlement_retry,
+            settlement_retry_observed,
+        ),
         ("funding watcher", &mut funding, funding_observed),
         ("housekeeping", &mut maintenance, maintenance_observed),
-    ] {
-        if !observed {
+    ];
+    for (_, task, observed) in &periodic_tasks {
+        if !*observed {
             task.abort();
+        }
+    }
+    for (name, task, observed) in periodic_tasks {
+        if !observed {
             let result = task.await;
             if !matches!(&result, Err(error) if error.is_cancelled()) {
                 if let Err(error) = task_stopped(name, result) {
@@ -1515,6 +1541,9 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
             }
         }
     }
+    // Retain the channel while both tasks run. Otherwise the retry task could
+    // report a closed queue before the funding watcher's error is observed.
+    drop(batches);
     let drained = tokio::time::timeout(Duration::from_secs(1), async {
         while let Some(result) = requests.join_next().await {
             if result.is_err() {
