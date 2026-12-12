@@ -138,6 +138,8 @@ class Workflow:
         prepare(h)
         h.run(['cargo','build','--bins',*(['--features','store-test-hooks'] if not default_build else []),'--locked'],timeout=120)
         binary(h,'migrate',role='migrator')
+        schema,semantics=map(int,h.sql('SELECT version,semantics FROM provisiond.schema_migrations ORDER BY version DESC LIMIT 1').split('|'))
+        h.config['engine'].update(schema_version=schema,semantic_version=semantics)
         self.parameters=h.root/'local-parameters.json';self.parameters.write_text(json.dumps(parameters or PARAMETERS))
         self.control=h.root/'worker-control';self.control.mkdir()
         self.descriptor=dict(account='sim-a',kind='local_simulator',capabilities=['provision_virtual','list_offers','delete_machine'],
@@ -180,7 +182,7 @@ class Workflow:
     def simulator(self,kind,offset):
         h=self.h;h.release_port(h.ports[offset]);root=h.root/kind;root.mkdir()
         log=(h.root/(kind+'.stdout')).open('w');err=(h.root/(kind+'.stderr')).open('w')
-        p=subprocess.Popen(['python3','tests/postgres/simulator.py','--port',str(h.ports[offset]),'--root',str(root),'--kind',kind],env=h.env,stdout=log,stderr=err,text=True)
+        p=subprocess.Popen(['python3',str(Path(__file__).with_name('simulator.py')),'--port',str(h.ports[offset]),'--root',str(root),'--kind',kind],env=h.env,stdout=log,stderr=err,text=True)
         log.close();err.close();h.extra.append(p);self.children.append(p)
         eventually(lambda:(h.root/(kind+'.stdout')).read_text())
         return p
@@ -456,6 +458,10 @@ def workflow(h,case=None,defect=None):
     w=Workflow(h,parameters=retention_parameters() if case=='w4_retention' else None,defect='w4_ack' if case=='w4_default' else 'payment_atomic' if defect=='w4_atomic' else defect,default_build=case in ('w4_default','w4_expiry'))
     w.case=case or 'w4_workflow'
     try:
+        if case=='w4_watch_expiry':
+            from w4_watch_expiry import watch_expiry
+            watch_expiry(w)
+            return
         from w4_regressions import CASES
         if case=='w4_retention_reads':
             from w4_retention_scale import retention_reads

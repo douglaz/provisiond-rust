@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 
 
 def main():
@@ -23,6 +24,12 @@ def main():
     args=ap.parse_args()
     args.root.mkdir(exist_ok=True)
     events=args.root/'effects.jsonl'
+    settlement_requests=args.root/'settlement-requests.jsonl'
+    mint_barrier=args.root/'hold-settlement-reply-for-mint'
+    def waiting_for_mint():
+        try:return mint_barrier.read_text() or None
+        except FileNotFoundError:return None
+
     class JournalLock:
         # pvr-rjtp: the journal's one re-entrant lock. The fsyncs record() queues run once this
         # thread's outermost hold ends, so no request waits behind another's fsync, including a
@@ -40,7 +47,25 @@ def main():
                     started=time.monotonic_ns();os.fsync(f.fileno());synced=time.monotonic_ns()
                 for entry in pending:entry.update(fsync_started_ns=started,synced_ns=synced)
     lock=JournalLock()
-    state=dict(mode='normal',offers={},settlements=[],resources={},orders={},keys={},cancelled=[],evidence={})
+    state=dict(mode='normal',offers={},settlements=[],settlements_by_destination={},settlements_by_outpoint={},
+               resources={},orders={},keys={},cancelled=[],evidence={})
+    def retain_settlement(event):
+        value=event['value']
+        key=(value.get('rail'),value.get('destination'))
+        state['settlements'].append(event)
+        identity=event['sequence']
+        if key[0]=='onchain' and isinstance(value.get('txid'),str) and type(value.get('vout')) is int:
+            identity=f"{value['txid'].lower()}:{value['vout']}"
+            previous=state['settlements_by_outpoint'].get(identity)
+            if previous is not None and (previous['value'] | {'event_id':None}) != (value | {'event_id':None}):
+                destination=previous['value'].get('destination')
+                state['settlements_by_destination'][('onchain',destination)].pop(identity)
+            state['settlements_by_outpoint'][identity]=event
+        state['settlements_by_destination'].setdefault(key,{}).setdefault(identity,[]).append(event)
+
+    def destination_events(rail,destination):
+        return chain.from_iterable(state['settlements_by_destination'].get((rail,destination),{}).values())
+
     sequence=0
     if events.exists():
         for line in events.read_text().splitlines():
@@ -50,8 +75,12 @@ def main():
             if e['stage']=='key_registered':state['keys'][e['command']]={'name':e['command'],'owner':e['command'],'account':e['account']}
             if e['stage']=='key_deleted':state['keys'].pop(e['command'],None)
             if e['stage']=='resource_deleted':state['resources'].pop(e['resource'],None)
-            if e['stage']=='rail_observation':state['settlements'].append(e['value'])
+            if e['stage']=='rail_observation':retain_settlement(e)
             if e['stage']=='invoice_cancelled':state['cancelled'].append(e['destination'])
+    if settlement_requests.exists():
+        with settlement_requests.open() as f:
+            for line in f:
+                sequence=max(sequence,json.loads(line)['sequence'])
     # pvr-rjtp/pvr-apuu timing journal: one line per request in timing.jsonl, written after the
     # connection closes, so a read's segments lie end to end with the engine's read-failure trace:
     # accepted (the server's accept), handler (headers parsed), each journal write (lock asked,
@@ -75,10 +104,12 @@ def main():
         with lock:
             sequence+=1
             e=dict(sequence=sequence,timestamp=time.time(),monotonic_ns=time.monotonic_ns(),stage=stage,**value)
-            with events.open('a') as f:f.write(json.dumps(e,sort_keys=True)+'\n');f.flush()
+            # Poll evidence is separate from /inspect's journal of effects.
+            journal=settlement_requests if stage=='settlements_requested' else events
+            with journal.open('a') as f:f.write(json.dumps(e,sort_keys=True)+'\n');f.flush()
             late('journal')
             entry=dict(sequence=e['sequence'],stage=stage,called_ns=called,locked_ns=e['monotonic_ns'],written_ns=time.monotonic_ns())
-            if getattr(current,'durable',True):lock.held.pending.append(entry)
+            if journal==events and getattr(current,'durable',True):lock.held.pending.append(entry)
             else:entry['synced_ns']=entry['written_ns']
         timing=getattr(current,'timing',None)
         if timing is not None:timing['journal'].append(entry)
@@ -126,7 +157,10 @@ def main():
                 with late_lock:
                     if 'late_read' in body:state['late_read']=body['late_read']
                 with lock:
-                    if body.get('clear'):state['settlements']=[]
+                    if body.get('clear'):
+                        state['settlements'].clear()
+                        state['settlements_by_destination'].clear()
+                        state['settlements_by_outpoint'].clear()
                     if 'evidence' in body:
                         proof=body['evidence'];state['evidence'][proof['operation']]=proof
                         record('evidence_control_activated',value=proof)
@@ -148,7 +182,7 @@ def main():
                             settled=calendar.timegm(time.strptime(value['settled_at'],'%Y-%m-%dT%H:%M:%SZ'))
                             if value['destination'] in state['cancelled'] or settled>expiry:
                                 self.reply({'refused':'simulator invoice is not payable'});return
-                        state['settlements'].append(value);record('rail_observation',value=value)
+                        retain_settlement(record('rail_observation',value=value))
                 self.reply({'ok':True});return
             if self.path=='/inspect':
                 called=time.monotonic_ns()
@@ -163,16 +197,54 @@ def main():
                 self.reply(snapshot);return
             if self.path=='/cancel':
                 invoice=body['invoice']
-                settled=any(v.get('destination')==invoice and v.get('rail')=='lightning' and v.get('settled') and v.get('preimage_known') for v in state['settlements'])
-                if not settled:
-                    if invoice not in state['cancelled']:state['cancelled'].append(invoice);record('invoice_cancelled',destination=invoice)
-                self.reply({'cancelled':not settled});return
+                with lock:
+                    observations=destination_events('lightning',invoice)
+                    settlement=next((e['value'] for e in observations
+                                     if e['value'].get('settled') and e['value'].get('preimage_known')),None)
+                    if settlement is None and invoice not in state['cancelled']:
+                        state['cancelled'].append(invoice);record('invoice_cancelled',destination=invoice)
+                # LDG-20: return the payment that won the cancellation race.
+                self.reply({'cancelled':True} if settlement is None else
+                           {'cancelled':False,'settlement':settlement});return
             if self.path=='/settlements':
-                # Test-only malformed trusted-adapter response exercises the
-                # watcher's actual error return, including in default binaries.
-                if state['mode']=='invalid_settlements':
-                    record('invalid_settlements_returned');self.reply({});return
-                self.reply(state['settlements']);return
+                watch=body.get('watch')
+                follow=body.get('follow_onchain')
+                mint=waiting_for_mint()
+                if 'watch' in body and (not isinstance(watch,dict) or set(watch)!={'lightning','onchain'}
+                        or any(not isinstance(group,list) or any(not isinstance(d,str) for d in group)
+                               for group in watch.values())):
+                    self.reply({'refused':'invalid settlement watch set'});return
+                if 'follow_onchain' in body and (watch is None or not isinstance(follow,list)
+                                                or any(not isinstance(ref,str) for ref in follow)):
+                    self.reply({'refused':'invalid settlement references'});return
+                with lock:
+                    # An omitted watch set requests recovery history. Explicit
+                    # empty lists select no settlements, including on startup.
+                    if watch is None:
+                        rows=state['settlements'][:]
+                    else:
+                        # Repeat deliveries of the current state remain visible,
+                        # including distinct event IDs for the same payment.
+                        groups=(destination_events(rail,d)
+                                for rail,destinations in watch.items() for d in set(destinations))
+                        selected={e['sequence']:e for e in chain.from_iterable(groups)}
+                        # A reference lookup returns the latest state of that output.
+                        # A miss contributes no observation or disposition.
+                        for ref in set(follow or []):
+                            event=state['settlements_by_outpoint'].get(ref)
+                            if event is not None:
+                                selected[event['sequence']]=event
+                        rows=[selected[n] for n in sorted(selected)]
+                    invalid=state['mode']=='invalid_settlements'
+                    record('settlements_requested',watch=watch,follow_onchain=follow,
+                           observations=None if invalid else [e['sequence'] for e in rows],
+                           **({'mint_barrier':mint} if mint is not None else {}))
+                    # Preserve the test-only malformed adapter response.
+                    if invalid:record('invalid_settlements_returned')
+                # The live driver mints while this reply is held, after that
+                # request's watch selection and before the next poll can start.
+                while mint is not None and waiting_for_mint()==mint:time.sleep(.002)
+                self.reply({} if invalid else [e['value'] for e in rows]);return
             operation=body.get('operation')
             identity=dict(command=operation,account=body.get('account'),correlator=body.get('correlator'),path=self.path,resolution=body.get('resolution',False))
             with late_lock:

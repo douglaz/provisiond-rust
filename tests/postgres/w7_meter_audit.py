@@ -177,7 +177,7 @@ def migrate_audit(h, range_failure=None, *, lose_reply=False):
     finally:
         if range_failure:
             h.sql('DROP EVENT TRIGGER audit_range_fixture; DROP FUNCTION fixture.inject_meter_range();')
-    assert h.sql("SELECT string_agg(version::text,',' ORDER BY version) FROM provisiond.schema_migrations") == '1,2,3,4,5'
+    assert h.sql("SELECT string_agg(version::text,',' ORDER BY version) FROM provisiond.schema_migrations") == '1,2,3,4,5,6'
     return alarms(result.stderr)
 
 

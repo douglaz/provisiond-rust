@@ -43,7 +43,7 @@ pub const ENGINE_PERIODIC: &[PeriodicComponent] = &[
 ];
 /// Each `api` replica: housekeeping (API-34's time-to-live sweep and STO-14's retention) and
 /// the funding watcher (the settlement watcher and the halted-invoice cancellation) each read
-/// before they write.
+/// before they write. A separate settlement sighting retry component writes independently.
 pub const API_PERIODIC: &[PeriodicComponent] = &[
     PeriodicComponent {
         name: "housekeeping",
@@ -53,6 +53,11 @@ pub const API_PERIODIC: &[PeriodicComponent] = &[
     PeriodicComponent {
         name: "funding watcher",
         reads: true,
+        writes: true,
+    },
+    PeriodicComponent {
+        name: "settlement sighting retry",
+        reads: false,
         writes: true,
     },
 ];
@@ -80,7 +85,7 @@ pub fn local_store(process: Arc<Process>, trace: Trace) -> Result<Store> {
     let (read, write) = pool_sizes(1, 1, &[]);
     local_store_sized(process, trace, read, write)
 }
-/// The `api` replica: its stated request concurrency plus housekeeping and the funding watcher.
+/// The `api` replica: stated request concurrency plus the API's periodic reservations.
 pub fn local_api_store(process: Arc<Process>, trace: Trace) -> Result<Store> {
     let (read, write) = pool_sizes(API_READ_REQUESTS, API_WRITE_REQUESTS, API_PERIODIC);
     local_store_sized(process, trace, read, write)
@@ -441,10 +446,10 @@ mod tests {
         assert_eq!((read.checkouts(), write.checkouts()), (1, 5));
         let (_, write) = pool_sizes(ENGINE_READS, 5, ENGINE_PERIODIC);
         assert_eq!(write, PoolSize::new(5, 2));
-        // The API: one read and one write request plus housekeeping and the funding watcher.
+        // API reads reserve for housekeeping and funding. Writes also reserve for sighting retry.
         let (read, write) = pool_sizes(API_READ_REQUESTS, API_WRITE_REQUESTS, API_PERIODIC);
-        assert_eq!((read, write), (PoolSize::new(1, 2), PoolSize::new(1, 2)));
-        assert_eq!((read.checkouts(), write.checkouts()), (3, 3));
+        assert_eq!((read, write), (PoolSize::new(1, 2), PoolSize::new(1, 3)));
+        assert_eq!((read.checkouts(), write.checkouts()), (3, 4));
         // A process with no periodic component keeps one and one.
         assert_eq!(
             pool_sizes(1, 1, &[]),

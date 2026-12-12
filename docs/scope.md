@@ -228,9 +228,24 @@ PostgreSQL session. Orphan credit remains retained; recovery by re-attribution i
 Activation atomically credits and assigns one healthy assignable account by least-assigned count,
 with account-name order breaking ties. Activation without any healthy assignable account still
 succeeds and emits a diagnostic, leaving assignment empty. A later assignment sweep is not implemented.
-Lightning expiry and cancellation are modeled separately from on-chain expiry: an expired on-chain
-destination remains payable but unwatched; during a solvency halt the simulated invoice is cancelled
-and observed on-chain credits remain unsecured claims. No simulator string can receive actual funds.
+The ordinary watcher queries unexpired deposits on every pass, including its first pass after
+startup, and asks the simulator only for their addresses and invoices (LDG-54/55/57, STO-32). An
+expired on-chain address remains payable. Ordinary polls stop asking for it, so a late payment
+can go unnoticed. A final observation from a poll already in flight can still credit.
+A payment seen with at least one on-chain confirmation while the address was watched is
+recorded before credit and followed by outpoint through the deposit's configured finality
+window. Zero-confirmation broadcasts create no follow entry. The watcher reloads the uncredited
+outpoints on startup. Credit waits for the full configured depth on a current rail observation.
+A transient failure to record a sighting is retried by the running API. If the API exits before
+the database records it, an expired destination's receipt may require incident replay.
+A lookup miss leaves the record pending until the end of that window.
+When the rail cannot link a replacement transaction to its old outpoint, a later payment
+to the expired address through the replacement is outside the ordinary watch. Retained
+bindings also resolve settled payments during incident recovery (LDG-48/51, STO-54).
+Lightning invoices enforce expiry. During a solvency halt the simulator cancels unsettled invoices
+on unexpired deposits. A settlement that wins the cancellation race returns with the cancellation
+reply and can credit through the same path, and observed
+on-chain credits remain unsecured claims. No simulator string can receive actual funds.
 
 The engine's offer-listing refresh keeps each account's stored listing: it reads every account
 declaring `list_offers` through the simulator's List offers every half refresh interval, at the
@@ -281,9 +296,9 @@ successor startup without another purchase. Their finite per-account simulator c
 startup, checkout, store-call and retry bounds remain unchanged. This adds cancellation coverage
 of the existing correction, without establishing a new runtime defect.
 
-The rail simulator returns its entire retained observation history, while the client caps response
-bodies at 2 MiB. Bounded local fixtures do not demonstrate ingestion of arbitrary retained histories;
-bounded delivery remains follow-up work.
+The rail simulator returns all retained observations for the destinations in each ordinary request
+and its full history on incident replay. The client caps response bodies at 2 MiB. Bounded delivery
+for a large active watch set or incident replay remains follow-up work.
 
 Pricing uses checked rational native amounts, margin on machine time, one conversion/haircut and
 upward commitment rounding. Settlement retains accepted setup/unit authorization, pairs customer

@@ -5773,6 +5773,83 @@ healthy restore emitted no meter alarm. The local evidence paths within packet 5
 `checks/gate-r3/out`, `checks/green4/evidence.json` and `checks/red3/evidence.json`.
 The local operator journey records startup reminders in `live/devc5/summary.json`.
 
+### D-98. An ordinary settlement request carries both destinations from each unexpired deposit
+
+Use one watch set for the loopback adapter. Each ordinary request carries separate address and
+invoice lists derived by the same expiry query. Two empty lists ask for zero observations. A request
+without a watch set requests retained history for incident recovery. The simulator selects from
+observations by rail and destination and returns them in their original order. Ordinary requests
+see the current state of each on-chain output, including repeat deliveries of that state.
+The watcher checks returned observations against the watch set it asked for. The expiry
+boundary comes from [LDG-54/55/57](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/12-billing-and-ledger.md#L1660)
+and [STO-32](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L1120).
+A final settlement observed in a request already in flight can still credit after the deadline.
+Write a sighting before attempting credit. Keep the outpoint, deposit and received amount for a
+mined on-chain observation made while the destination was watched. Requery that outpoint for
+current depth, including on restart. A lookup miss leaves the current state unknown. A spent
+output, replacement, reorg or backend outage can each cause a miss, so the sighting stays pending.
+The simulator tracks the latest
+observation for that outpoint and cannot link a replacement with a different ID. Credit requires
+the stated depth and a matching outpoint, destination and amount. A final invoice observation
+survives a refused credit as well. On a transient first-write failure, the running watcher keeps
+the admitted receipt in a bounded retry queue. It retries capture after expiry without reopening
+the watch. A separate periodic component takes one batch at a time and uses its own write
+checkout. The active watcher can derive its set and commit credits on its existing read and write
+reservations. The retry component performs no rail calls. An on-chain retry registers the
+outpoint and its binding. Credit still requires a fresh report of sufficient depth. If the API
+exits before any database write lands, that
+receipt can be lost at expiry. Retained history remains available to incident recovery.
+[LDG-48/51](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/12-billing-and-ledger.md#L1703)
+
+Each local API replica now has three read and four write checkouts. The stated request
+concurrency stays one on each pool. The third periodic write checkout is for the settlement
+sighting retry under [STO-55](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L291).
+With three workers, the engine's D-94 budget is eight steady and nine at startup. The API
+uses seven. The conservative total of eighteen includes two for an offline migrator and its
+waiting runner. This leaves three of the local profile's twenty-one ordinary slots for operator,
+fixture and replication-test headroom.
+
+Exclude zero-confirmation broadcasts from durable capture. A mint or an unmined broadcast
+allocates no follow row. Each row represents one mined output, including when a single transaction
+creates several. Mining capacity over a bounded arrival window limits the outputs, independent of
+the number of free mints. Drop rows from the follow set when the payment row exists or when the
+deposit's configured maximum finality window ends, and delete those rows on the ordinary loop.
+That same window guards pending-tenant reaping, and the deposit binding survives deletion.
+[API-34](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/04-api-contract.md#L470)
+
+Include the invoice through the deposit's expiry even if it has settled or been cancelled.
+LDG-54 ties both rails to the same expiry. LDG-20 requires credit when a Lightning payment settles
+concurrently with cancellation. The cancellation path targets unsettled invoices on unexpired
+deposits and returns a known settlement with a refused cancellation. The watcher can therefore
+credit it if the expiry passed during the call. Schema 6 adds the specified expiry index and
+the implementation's pending settlement table offline, with shared-row semantics and rollback
+floor 5.
+[LDG-20](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/12-billing-and-ledger.md#L2236)
+and [STO-13](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L1604)
+govern cancellation and release order.
+
+Local validation used PostgreSQL 18.6, Nix 2.35.6, Rust 1.97.1, Cargo 1.97.0 and Python
+3.14.7. With a private offline Cargo home the quick gate
+`nix develop --offline --command bash tools/check.sh` exited 0. The focused command
+`nix develop --offline --command python3 tests/postgres/harness.py --phase workflow
+--case w4_watch_expiry --jobs 1 --seed 20261212 --evidence <run>/g5.json` exited 0.
+Packet evidence `runs/followfull/g5.json` records the exact settlement requests, restarts,
+a lookup miss, retirement at the finality bound, a final credit retry across expiry and restart,
+a settled cancellation race and successful cleanup. With the same focused command
+and a distinct evidence path per run, the base product with the new test and rail instrumentation
+and a copy with the expiry predicate removed each exited 1 at the ordinary request assertion.
+Removing the outpoint lookup or final receipt capture, or ignoring the settlement in a cancel
+reply, also failed their intended assertions. Packet evidence is in
+`runs/followfull/gate.out` and `runs/followred`, with a command result and manifest for each
+control.
+
+The same focused command with `runs/r3main/g7.json` exited 0 after disconnecting the first
+sighting write before transmission on both rails. It also refused a credit, dropped the
+output to zero confirmations and observed no credit until depth returned. The controls in
+`runs/r3red/r3-first-write/` and `runs/r3red/r3-stale-depth/` exited 1 at those assertions.
+The disposable current and baseline journeys with the same simulator are recorded in
+`live/r3dev/summary.json` and `live/r3base/summary.json`.
+
 ## Open
 
 
