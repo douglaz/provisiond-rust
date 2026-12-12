@@ -1,9 +1,10 @@
-"""LDG-72: real restore preparation and offline migration operator alarms."""
+"""LDG-72: real restore preparation, offline migration and startup alarms."""
 import json
 from pathlib import Path
 import subprocess
 
 from core import binary, environment, offline_migration
+from harness import eventually
 from w6 import create
 
 
@@ -13,7 +14,7 @@ HIGH_WATER = 'high-water check failed for a usage debit'
 
 
 def alarms(stderr):
-    return [event for line in stderr.splitlines() if line.startswith('{')
+    return [event for line in stderr.splitlines() if line.lstrip().startswith('{')
             for event in [json.loads(line)] if event.get('event') == 'alarm']
 
 
@@ -225,4 +226,44 @@ def meter_audit_alarms(w):
                     retained=expected_alarms('recovery', dict.fromkeys(reasons, REASON)))
     h.event('w7_causal_trace', scenario=w.case, machines=expected, observed=observed, required=required)
     assert observed == required, ('LDG-72 meter quarantine operator alarms', observed, required)
+
+
+def meter_audit_startup(w):
+    from w7 import bootstrap, establish, operator, promote, record, wait_for_recovery_checkout
+
+    h = w.h
+    healthy, corrupted = [create(w, 'startup-'+kind)[2] for kind in ('healthy', 'corrupted')]
+    machines = (healthy, corrupted)
+    promote(w)
+    bootstrap(w)
+
+    def prepare_and_start(predecessor, failure=None):
+        reasons = {failure: RANGE} if failure else {}
+        wait_for_recovery_checkout(h)
+        incident, _ = establish(w, predecessor=predecessor)
+        operator(w, 'prepare', expected_alarms=expected_alarms('recovery', reasons))
+        assert record(w)['steps_completed'] == 1
+        state = expected_state(machines, range_failure=failure)
+        assert audit_state(h) == state
+
+        w.quiesced = False
+        engine = w.start_engine()
+        eventually(lambda: record(w)['steps_completed'] == 2)
+        w.launch_api()
+        api = w.api
+        eventually(lambda: record(w)['steps_completed'] == 3)
+        w.stop_engine()
+        w.stop_api()
+        w.quiesced = True
+        assert audit_state(h) == state
+        observed = dict(engine=alarms(engine.error.read_text()), api=alarms(api.error.read_text()))
+        required = {component: expected_alarms(component, reasons) for component in ('engine', 'api')}
+        h.event('w7_causal_trace', scenario=w.case, incident=incident, machines=state,
+                observed=observed, required=required)
+        assert observed == required, ('LDG-72 startup operator alarms', observed, required)
+        return incident
+
+    predecessor = prepare_and_start(None)
+    h.sql(f"UPDATE provisiond.meter_totals SET credit_num=credit_den WHERE subject_id='{corrupted}'")
+    prepare_and_start(predecessor, corrupted)
 

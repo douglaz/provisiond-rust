@@ -11,7 +11,7 @@ from harness import eventually
 from core import environment
 from workflow import Workflow, http, trace_events
 from w5 import admit
-from w7_meter_audit import meter_audit_alarms
+from w7_meter_audit import meter_audit_alarms, meter_audit_startup
 
 CASES=['w7_ordinary','w7_rebuild','w7_lossless','w7_continuation','w7_supersession','w7_lossy',
        'w7_markers','w7_grace','w7_paused','w7_close','w7_reporting','w7_default_hooks']
@@ -25,12 +25,12 @@ CASES.extend(['w7_expired_replay','w7_reporting_progress'])
 CASES.append('w7_lossy_widened')
 # pvr-ytnq: w7_lossy again, with a second-pass poll held across its limit.
 CASES.append('w7_lossy_late_poll')
-CASES.append('w7_meter_audit_alarms')
+CASES.extend(['w7_meter_audit_alarms','w7_meter_audit_startup'])
 
 def record(w):
     return json.loads(w.h.sql("SELECT COALESCE((SELECT to_jsonb(r) FROM provisiond.recovery_incidents r WHERE closed_at IS NULL),'null'::jsonb)::text"))
 
-def operator(w,*args,ok=True,extra=None):
+def operator(w,*args,ok=True,extra=None,expected_alarms=None):
     h=w.h
     old=h.env
     prefix=h.root/f'recovery-{len(h.commands)}'
@@ -59,20 +59,24 @@ def operator(w,*args,ok=True,extra=None):
         if ok:
             assert result.returncode == 0, f'{command[0]} exited {result.returncode}: {result.stderr}'
         # STO-54/56: internal traces stay in the requested diagnostic file.
-        # OVR-18/STO-55: failed standalone calls can also emit entry::alarm's
-        # recovery operator alarm on stderr, alongside plain operator notices.
+        # OVR-18/STO-55: stderr can carry recovery alarms and plain notices.
+        # LDG-72: a successful audit can emit the caller's expected alarms.
+        observed_alarms=[]
         for line in result.stderr.splitlines():
             line=line.strip()
             try:alarm=json.loads(line)
             except json.JSONDecodeError:
                 assert not line.startswith(('{','[')),'STO-54 malformed recovery JSON on stderr'
                 continue
-            assert (result.returncode!=0 and isinstance(alarm,dict)
+            assert ((result.returncode!=0 or expected_alarms is not None) and isinstance(alarm,dict)
                 and set(alarm)=={'event','component','message','threshold_ms','operator_action_required'}
                 and alarm['event']=='alarm' and alarm['component']=='recovery'
                 and isinstance(alarm['message'],str) and alarm['message'].strip()
                 and type(alarm['threshold_ms']) is int and alarm['threshold_ms']==0
                 and alarm['operator_action_required'] is True),'STO-54 recovery trace or invalid operator alarm on stderr'
+            observed_alarms.append(alarm)
+        if expected_alarms is not None:
+            assert observed_alarms==expected_alarms,('LDG-72 unexpected recovery alarms',observed_alarms,expected_alarms)
         row=None
         if result.returncode==0 and args[0]!='--check-schema':
             assert len(result.stdout.splitlines())==1,'STO-56 recovery stdout must contain one result row'
@@ -1532,7 +1536,7 @@ def w7(h,case=None,defect=None):
             {'w7_ordinary':ordinary,'w7_rebuild':rebuild,'w7_lossless':lossless,'w7_continuation':continuation,'w7_supersession':supersession,'w7_lossy':lossy,
              'w7_markers':markers,'w7_grace':grace,'w7_paused':paused,'w7_close':close_case,'w7_reporting':reporting,'w7_default_hooks':default_hooks,'w7_interruptions':interruptions,'w7_credentials':credentials,'w7_legacy_upgrade':legacy_upgrade,'w7_parent_retirement':parent_retirement,'w7_caller_grace':caller_grace,'w7_coherent_rates':coherent_rates,'w7_attachment_order':attachment_order,'w7_expired_replay':expired_replay,'w7_reporting_progress':reporting_progress,
              'w7_lossy_widened':lambda w:lossy(w,widen=True),'w7_lossy_late_poll':lambda w:lossy(w,late=True),
-             'w7_meter_audit_alarms':meter_audit_alarms}[name](w)
+             'w7_meter_audit_alarms':meter_audit_alarms,'w7_meter_audit_startup':meter_audit_startup}[name](w)
             h.results.append(dict(test=name,result='pass'))
         expected=[case] if case else CASES
         h.event('w7_inventory_complete',required=expected,observed=[r['test'] for r in h.results if r['test'] in CASES])
