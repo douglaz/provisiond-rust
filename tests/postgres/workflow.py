@@ -127,10 +127,11 @@ def secrets_unprinted(w,secrets):
 
 
 class Workflow:
-    def __init__(self,h,defect=None,default_build=False,parameters=None,operator=False):
+    def __init__(self,h,defect=None,default_build=False,parameters=None,operator=False,*,drain_provider=False):
         self.defect=defect
         self.default_build=default_build
         self.quiesced=False
+        self.drain_provider = drain_provider
         self.h=h;self.children=[];self.engine=None;self.private=[]
         # Correlation ids a case adopted from a credential's text by design (D-91): `close` archives
         # their trace events with '[withheld]' in their place. Empty unless a case adds one.
@@ -182,7 +183,10 @@ class Workflow:
     def simulator(self,kind,offset):
         h=self.h;h.release_port(h.ports[offset]);root=h.root/kind;root.mkdir()
         log=(h.root/(kind+'.stdout')).open('w');err=(h.root/(kind+'.stderr')).open('w')
-        p=subprocess.Popen(['python3',str(Path(__file__).with_name('simulator.py')),'--port',str(h.ports[offset]),'--root',str(root),'--kind',kind],env=h.env,stdout=log,stderr=err,text=True)
+        command=['python3',str(Path(__file__).with_name('simulator.py')),'--port',str(h.ports[offset]),'--root',str(root),'--kind',kind]
+        if self.drain_provider and kind=='provider':
+            command.append('--drain-on-stop')
+        p=subprocess.Popen(command,env=h.env,stdout=log,stderr=err,text=True)
         log.close();err.close();h.extra.append(p);self.children.append(p)
         eventually(lambda:(h.root/(kind+'.stdout')).read_text())
         return p
@@ -416,8 +420,17 @@ class Workflow:
         return detail
     def close(self):
         for p in reversed(self.children):
+            draining = getattr(self, 'drain_provider', False) and p is self.provider
+            if draining:
+                (self.h.root/'provider/hold-reconciliation').unlink(missing_ok=True)
             if p.poll() is None:p.terminate()
-            p.wait(timeout=5)
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                if draining:
+                    p.kill()
+                    p.wait(timeout=5)
+                raise
         assert all(p.poll() is not None for p in self.children)
         self.reserve_api_ports()
         selected={'api_listening','api_stopping','api_tasks_finished','api_background_task_failed','api_request_task_failed','http_business_begin','http_response','dispatch_step','dispatch_step_held','dispatch_license_acknowledged','provider_verified','execute_returned','settlement_finished','external_entry','rail_credit_acknowledged','rail_observation_processed','activation_without_healthy_assignment','whole_transaction_retry','generation_checked','worker_zero_row','destination_read','destination_exposed','token_request_held','token_issued','token_request_abandoned','funding_held','preflight_read_retry','preflight_read_exhausted'}

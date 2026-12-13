@@ -6342,6 +6342,101 @@ the link check exited 0 in 0.221 s before checking the Markdown link itself and 
 in 0.215 s on the expected assertion afterward. The wrong anchor still exited 1 on that
 assertion in 0.179 s.
 
+### D-102. Shared journeys and a local blocking tier
+
+Cargo builds the checkout's four deployed entry points and reports the executable paths.
+The runner copies and hashes those files under the build lock. The existing two-node workflow
+applies migrations and runs the API and engine against local provider and rail simulators.
+A private `CARGO_TARGET_DIR` can retain Cargo's outputs in its `provisiond-journey` subdirectory.
+The manifest compares the deployed hashes with the recorded build and re-derives the checkout
+digest before publication.
+
+Each case declares its ordered steps. A step's successful return completes its start/end
+pair. The runner compares the whole sequence and checks owned paths, children, port reservations,
+authentication material and assigned listeners after harness cleanup. It then verifies that the
+invocation released its build output and port socket before publishing the verdict. Raw logs
+and checked manifests stay under the private run root. One 20-minute deadline includes 90
+seconds reserved for teardown and reporting. Host preflight waits for load at most 24 and a clear listener band
+on 25500–25999, with a 60 GiB free-space floor on `/`.
+
+The full case uses the ordinary create, lost-reply and delete fixtures. The Journey provider
+drains queued connections and joins active handlers after the engine and API stop. The final
+journal must include its drain marker and exactly one order through shutdown (OPS-12/27/29). A
+snapshot after each product step checks ledger prefixes and balances (LDG-5/6, STO-22),
+actual simulated payment credits (LDG-47, STO-30/31), setup and first-unit settlement
+(LDG-39), and closure without usage debits on deletion within the prepaid hour (PRV-13,
+LDG-32/38/74). The sensitivity runs exercise the skipped
+step, retained path, proposed wrong digest and existing blind-repeat hook. Each child must
+exit 1 at its named assertion with activation evidence and a checked teardown, including
+removal of the deliberately retained path. The journey selectors are opt-in.
+
+Define a new step and case in `tests/postgres/journey.py`. This case checks the caller's balance
+after a settled order in the same fixture.
+
+```python
+def read_balance(journey):
+    view = journey.workflow.request('GET', '/v1/balance', tenant=journey.tenant)
+    return journey.check('balance_after_order', view['balance_sats'] == 84,
+                         'journey balance after order differs from the expected charges')
+
+CASES['journey_balance'] = (
+    *COMMON, Journey.order_claim_settlement, read_balance, Journey.delete,
+)
+```
+
+Run the new case with
+`python3 tests/postgres/harness.py --phase journey --case journey_balance --jobs 1`
+in a capped, private allocation. The case gets the same step inventory, deadline, build and
+cleanup checks. A scenario can use `money_snapshot` and `appended_ledger` for its own
+monetary transitions.
+
+`tools/warm.sh` prepares the complete Rust gate cache and the four default smoke executables
+under one advisory lock. Run it outside the blocking path at packet start and after a change
+that invalidates its receipt. `bash tools/blocking.sh` starts the offline Nix development
+shell under its deadline. Inside the shell it checks the source identity and recorded
+outputs before running the Rust gate and Python units in parallel. Smoke follows them and
+copies the prepared binaries. If the cache is stale or any command attempts to compile,
+the tier exits non-zero and names the warm-up command. Smoke's service-manager query gets
+the remaining work budget before the teardown reserve. The final report shows the checks'
+status and elapsed time when reporting begins, including launch queue time when supplied
+by the caller. The outer command bounds the write and measures elapsed time again before
+returning its final status. A stalled report or spent budget produces the fixed deadline
+error and a non-zero exit. The complete
+iteration and PostgreSQL suites run detached against the exact candidate and remain
+required before merge. Run the full journey separately against the committed candidate.
+
+The blocking tier's split was measured independently under capped units. Cold
+`bash tools/warm.sh` (`ww5`) exited 0 in 137.749 seconds (137.857 end to end). Warm
+`bash tools/blocking.sh` (`wp5`) exited 0 in 36.219 seconds (36.303 end to end). With an older
+checkout receipt in place, `bash tools/blocking.sh` (`bs5`) refused in 1.406 seconds
+(1.480 end to end, exit 1). The handoff holds the repeat checks on the complete candidate.
+
+Measured on Linux x86_64 with Nix 2.35.6, Python 3.14.7, Cargo 1.97.0, Rust 1.97.1 and
+PostgreSQL 18.6. The runs used port base 25500, one harness worker, capped units, and the
+packet-local offline Cargo environment. Each command below ran inside
+`nix develop --offline --command sh PKT/tools/cargoenv.sh`. Cold means a fresh Cargo target
+directory with the offline dependency registry already present. Warm reuses that target
+directory and boots a fresh database pair. The blocking tier also reports its own wall time.
+
+| Command | Run | Exit | Wall seconds |
+|---|---|---:|---:|
+| `python3 -m py_compile tests/postgres/controls.py tests/postgres/harness.py tests/postgres/journey.py tests/postgres/runner.py tests/postgres/w5.py tests/postgres/w6.py` | `p1` | 0 | 1.562 |
+| `python3 -m unittest discover -s tests/postgres -p 'test_*.py'` | `u1` | 0 | 4.213 |
+| `bash tools/check.sh` | `g0` | 0 | 63.575 |
+| `python3 tests/postgres/harness.py --phase journey --case journey_smoke --jobs 1 --evidence RUN/s1/smoke.json` | `s1`, cold | 0 | 58.432 |
+| `python3 tests/postgres/harness.py --phase journey --case journey_smoke --jobs 1 --evidence RUN/s2/smoke.json` | `s2`, warm | 0 | 11.064 |
+| `python3 tests/postgres/harness.py --phase journey --case journey_full --jobs 1 --evidence RUN/f2/full.json` | `f2` | 0 | 14.306 |
+| `python3 tests/postgres/harness.py --phase controls --case journey_controls --jobs 1 --evidence RUN/c1/controls.json` | `c1` | 0 | 49.687 |
+| `python3 tests/postgres/harness.py --phase controls --case w6_controls --jobs 1 --evidence RUN/w0/controls.json` | `w0` | 0 | 213.058 |
+| `bash tools/blocking.sh` before the warm-up split | `b0`, cold | 0 | 110.451 |
+| `bash tools/blocking.sh` before the warm-up split | `b1`, warm | 0 | 26.003 |
+
+The timings are in `PKT/runs/<run>/timing`. Here `PKT` is the packet folder and `RUN` is
+`/var/tmp/provisiond-pgharness/journey`. Each of the four journey control children and six
+W6 control children exited 1 at its intended assertion. The aggregate manifests record
+the individual timings and evidence paths. The development measurements were collected
+before this record was written. The complete candidate is checked again before review.
+
 ## Open
 
 

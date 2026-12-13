@@ -33,13 +33,13 @@ def pending(w,op):
     assert not state['machines'] and not state['ledger']
     return state
 
-def lost(w,suffix,resource=False,tenant=None,**evidence):
+def lost(w,suffix,resource=False,tenant=None,*,check_order=None,**evidence):
+    from harness import eventually
+
     w.stop_engine()
-    if tenant is None:t,body,op=admit(w,suffix,resource=resource)
-    else:
+    if tenant is not None:
         assert not resource, 'existing-tenant fixture uses an ordinary catalogue offer'
-        t=tenant;body=w.create_body(t)
-        op=w.request('POST','/v1/machines',body,t,suffix,status=202)['id']
+    t,body,op=admit(w,suffix,resource=resource,tenant=tenant)
     proof(w,op,**evidence)
     hold=w.h.root/'provider'/'hold-reconciliation';hold.touch(exist_ok=True)
     w.provider_control(mode='drop_reply')
@@ -50,14 +50,21 @@ def lost(w,suffix,resource=False,tenant=None,**evidence):
     w.h.event('w6_lost_reply_activated',operation=op,purchase=remote[-1]['resource'],snapshot=state,
               accepted_count=sum(e['stage']=='accepted' for e in external(w,op)),reply_delivered=False)
     assert state['commitment']['state']=='open' and state['commitment']['reserved_sats']==43, 'original-reservation-preserved before negative window'
-    assert len(orders(w,op))==1, 'one purchase/no repeated order'
+    if check_order is None:
+        assert len(orders(w,op))==1, 'one purchase/no repeated order'
+    else:
+        check_order(w,op)
     w.stop_engine()
     w.provider_control(mode='normal')
     return t,body,op,hold
 
+def purchase_counts(journal):
+    orders = [e for e in journal if e.get('path')=='/order']
+    return (sum(e['stage']=='request_received' for e in orders),
+            sum(e['stage']=='accepted' for e in orders))
+
 def one_purchase(w,op):
-    accepted=[e for e in external(w,op) if e['stage']=='accepted']
-    assert len(accepted)==1 and len(orders(w,op))==1, 'one purchase/no repeated order'
+    assert purchase_counts(external(w,op))==(1,1), 'one purchase/no repeated order'
 
 def positive(w):
     t,body,op,hold=lost(w,'reconcile-positive',search='normal')
@@ -189,9 +196,13 @@ def operation_state(w,op):
       'deficiencies',COALESCE((SELECT jsonb_agg(to_jsonb(d) ORDER BY id) FROM provisiond.operator_deficiencies d WHERE d.machine_id=o.machine_id OR d.operation_id=o.id),'[]'),
       'meter',COALESCE((SELECT jsonb_agg(to_jsonb(m)) FROM provisiond.meter_totals m WHERE m.subject_id=o.machine_id),'[]')) FROM provisiond.operations o WHERE id='{op}'"""))
 
-def create(w,suffix):
-    w.stop_engine();t,body,op=admit(w,suffix)
-    w.provider_control(mode='normal');w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
+def create(w,suffix,*,tenant=None):
+    if tenant is None:w.stop_engine()
+    t,_,op=admit(w,suffix,tenant=tenant)
+    if tenant is None:
+        w.provider_control(mode='normal');w.start_engine()
+    w.wait_status(op,'succeeded')
+    if tenant is None:w.stop_engine()
     return t,op,w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{op}'")
 
 def deletion(w,t,machine,suffix):

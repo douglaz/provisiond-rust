@@ -77,7 +77,41 @@ configured ephemeral range; it does not change that range. Mutable resources are
 selected timing-sensitive histories run exclusively. Before publication use 2–3 workers or
 serial execution; the final recorded run used `--jobs 1`.
 
-For each iteration, run the quick checks, Python units, W7 and controls together:
+Start the non-blocking warm-up in a capped unit when the packet begins. Run it again when
+the checkout or its build outputs change. Use the same private `CARGO_TARGET_DIR` for both
+commands:
+
+```sh
+nix develop --command bash tools/warm.sh
+PROVISIOND_HARNESS_PORT_BASE=25500 bash tools/blocking.sh
+```
+
+The blocking tier runs the complete Rust gate, the Python unit tests and `journey_smoke`
+with prepared artifacts. Missing or stale outputs produce an immediate error naming the
+warm-up command. A compiler attempt also fails the check. Run the blocking script in the
+capped unit with Bash, Python 3, and Nix available. It starts the offline Nix development
+shell under the same 120-second deadline as the checks and reports from script entry. When
+launching through a queue, pass the first request's Unix timestamp in
+`PROVISIOND_BLOCKING_REQUESTED` so queue time counts too.
+In the recorded development runs, cold warm-up took 137.9 seconds and warm blocking took
+36.3 seconds end to end.
+
+Smoke boots the default binaries, enrols and funds a simulated tenant, settles one order,
+deletes it and verifies cleanup. The full journey
+adds a lost order reply followed by engine reconciliation, an API restart and ledger and
+commitment checks. It runs separately against the committed candidate:
+
+```sh
+PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command python3 tests/postgres/harness.py --phase journey --case journey_full --jobs 1
+```
+
+Use `--phase controls --case journey_controls --jobs 1` to check the journey's sensitivity.
+Each journey writes a manifest under its private root. An optional `--evidence` path should be
+fresh and outside the checkout.
+
+Run `tools/iteration.sh` and `tools/postgres.sh` detached against the exact candidate. Both
+remain required before merge. The iteration check runs the quick checks, Python units, W7
+and controls together:
 
 ```sh
 PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/iteration.sh --jobs 3 --seed 20261113 --evidence "$PROVISIOND_HARNESS_ROOT/iteration.json"
