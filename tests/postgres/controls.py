@@ -14,6 +14,8 @@ CONTROLS=[
     ('w6_non_exact','w6','w6_conflicting','exact-correlator/no-attachment','w6_exact_observed'),
     ('w6_release_timeout','w6','w6_empty','original-reservation-preserved before negative window','w6_lost_reply_activated'),
     ('w6_skip_startup','w6','w6_startup','interrupted-running-row classification/count','w6_startup_observed'),
+    ('w6_one_channel','w6','w6_channels','resolution searches every declared channel','w6_channel_union_search'),
+    ('w6_incomplete_complete','w6','w6_channels','incomplete channel cannot establish absence','w6_incomplete_channel_search'),
     ('w5_observer_run','w5','w5_accounting_failure_run','OPS-49 observer failure must close an established SyncRep sample run','w5_observer_run_closure_observed'),
     ('w5_stop_reset','w5','w5_stop_record','OPS-21 later stop arbitration must preserve original absolute deadline','w5_later_stop_arbitration_observed'),
     ('w5_generation','w5','w5_generation_record','OPS-50 stale generation record must refuse without retry','w5_generation_observed'),
@@ -89,6 +91,9 @@ def controls(seed,evidence,w5_only=False,w6_only=False,w7_only=False):
         if defect=='w6_non_exact':valid=valid and observed[-1].get('search')=='wrong' and observed[-1].get('attached') is True
         if defect=='w6_release_timeout':valid=valid and observed[-1]['snapshot']['commitment']['state']=='closed' and observed[-1]['snapshot']['commitment']['reserved_sats']==0
         if defect=='w6_skip_startup':valid=valid and observed[-1].get('found')==0 and observed[-1].get('status')=='running' and observed[-1].get('closed_marker') is True
+        if defect=='w6_one_channel':valid=valid and observed[-1].get('searched_channels')==['orders']
+        if defect=='w6_incomplete_complete':
+            valid=valid and observed[-1]['alternate']['incomplete_reply'] is True and observed[-1]['absent_recorded'] is True and observed[-1]['resolution']=='absent'
         if defect=='w5_observer_run':
             activated=observed[-1] if observed else {}
             valid=valid and activated.get('real_syncrep') is True and activated.get('established_run') is True and activated.get('run_still_open') is True and activated['closure']['before']==activated['closure']['after']

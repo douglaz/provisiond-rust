@@ -512,10 +512,13 @@ impl Engine {
             return Ok(());
         }
         let mut resources = BTreeMap::new();
+        let mut complete_matches = std::collections::BTreeSet::new();
         let mut authoritative = row["correlator_kind"] == "operation_uuid"
             && row["correlator_value"].is_string()
             && descriptor["correlator"] == "operation_id";
-        let mut in_progress = false;
+        let order_channel = row["request_summary"]["correlator"]["channel"].as_str();
+        let mut searched_channels = std::collections::BTreeSet::new();
+        let mut progress_channels = std::collections::BTreeSet::new();
         // OPS-13/27: retained safe identities are evidence, separate from this
         // pass's authority/cardinality verdict. Partial rereads cannot erase them.
         let mut identifiers = std::collections::BTreeSet::new();
@@ -534,13 +537,27 @@ impl Engine {
             }
         }
         if authoritative {
-            for channel in descriptor["channels"].as_array().context("channels")? {
+            let channels = descriptor["channels"].as_array().context("channels")?;
+            // CNF-281: isolate a driver that declares both channels but searches only the first.
+            let channel_limit = if crate::store::test_defect("w6_one_channel") {
+                1
+            } else {
+                channels.len()
+            };
+            for channel in channels.iter().take(channel_limit) {
+                let channel_name = channel.as_str().context("ordering channel")?;
+                searched_channels.insert(channel_name);
                 let found=self.reconciliation_call(component, d, descriptor,"/search",&json!({"account":account,"operation":id,"correlator":row["correlator_value"],"channel":channel,"resolution":true})).await?;
                 match found {
                     Ok(found) => {
-                        authoritative &=
-                            found["authoritative"] == true && found["resources"].is_array();
-                        in_progress |= found["in_progress"] == true;
+                        // OPS-27: isolate a search that treats a partial reply as authoritative.
+                        let mut channel_authoritative = (found["authoritative"] == true
+                            || crate::store::test_defect("w6_incomplete_complete"))
+                            && found["resources"].is_array();
+                        let mut channel_matches = Vec::new();
+                        if found["in_progress"] == true {
+                            progress_channels.insert(channel_name);
+                        }
                         if let Some(list) = found["resources"].as_array() {
                             for resource in list {
                                 if let Some(external) = resource["external_id"].as_str() {
@@ -555,15 +572,20 @@ impl Engine {
                                         && resource["channel"] == *channel
                                         && safe_identity(external)
                                     {
+                                        channel_matches.push(external.to_owned());
                                         resources.insert(external.to_owned(), resource.clone());
                                     } else {
-                                        authoritative = false;
+                                        channel_authoritative = false;
                                     }
                                 } else {
-                                    authoritative = false;
+                                    channel_authoritative = false;
                                 }
                             }
                         }
+                        if channel_authoritative {
+                            complete_matches.extend(channel_matches);
+                        }
+                        authoritative &= channel_authoritative;
                     }
                     Err(error) => {
                         authoritative = false;
@@ -572,25 +594,55 @@ impl Engine {
                 }
             }
         }
-        // OPS-27/33: a failed/partial reread does not retract the last positive
-        // in-progress match. Only complete evidence of delivered resources clears it.
-        in_progress |= row["error"]["details"]["reconciliation"]["in_progress"] == true
-            && !(authoritative && !resources.is_empty());
-        // OPS-27: positive single-resource knowledge awaits confirmation. A
-        // failed/incomplete search cannot retract it; a complete later search
-        // applies its own cardinality and the existing resolution rules.
+        // CNF-281/PRV-38: a complete current listing may still omit the licensed channel.
+        // OPS-27/33: coverage gates settlement without discarding positive evidence.
+        let covered_order_channel =
+            order_channel.is_some_and(|name| searched_channels.contains(name));
+        let can_resolve = authoritative && covered_order_channel;
+        let confirmed_duplicate = complete_matches.len() > 1;
         let previous = &row["error"]["details"]["reconciliation"];
-        let single_match = if authoritative {
+        // OPS-33: a duplicate on other channels cannot retract in-progress evidence.
+        let confirms_delivery =
+            (can_resolve && !resources.is_empty()) || (authoritative && confirmed_duplicate);
+        let mut unknown_progress_channel = false;
+        if previous["in_progress"] == true {
+            if let Some(channels) = previous["in_progress_channels"]
+                .as_array()
+                .filter(|channels| !channels.is_empty())
+            {
+                progress_channels.extend(
+                    channels
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|name| !confirms_delivery || !searched_channels.contains(name)),
+                );
+            } else {
+                // Older evidence gives no source channel. Without proven order
+                // channel coverage it still protects the commitment.
+                unknown_progress_channel = !(can_resolve && !resources.is_empty());
+            }
+        }
+        let in_progress = unknown_progress_channel || !progress_channels.is_empty();
+        let progress_evidence = if unknown_progress_channel {
+            Value::Null
+        } else {
+            json!(progress_channels)
+        };
+        // OPS-27: two distinct exact matches from authoritative replies disprove
+        // a single match even if a different channel is incomplete or unavailable.
+        let single_match = if confirmed_duplicate {
+            false
+        } else if authoritative && (covered_order_channel || !resources.is_empty()) {
             resources.len() == 1
         } else {
             previous["single_match"] == true
                 || previous["authoritative"] == true && previous["matches"] == 1
         };
         self.reconciliation_read_boundary(component, id).await?;
-        let evidence = json!({"source":"all_channel_search","authoritative":authoritative,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"single_match":single_match});
+        let evidence = json!({"source":"all_channel_search","authoritative":can_resolve,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"in_progress_channels":progress_evidence,"single_match":single_match});
         component.trace(json!({"event":"resolution_search","operation":id,"evidence":evidence}));
         let mut resolution = None;
-        if authoritative && resources.len() == 1 && !in_progress {
+        if can_resolve && resources.len() == 1 && !in_progress {
             let external = resources.keys().next().context("matched resource")?;
             if let Ok(machine)=self.reconciliation_call(component, d, descriptor,"/get",&json!({"account":account,"operation":id,"external_id":external,"resolution":true})).await? {
                 let observed_at=chrono::Utc::now();
@@ -601,7 +653,7 @@ impl Engine {
                     resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"absent".into(),resolver:"engine".into(),automatic:true,evidence:json!({"search":evidence,"direct_absence":true,"setup_fee_charged":resources[external]["setup_fee_charged"],"first_unit_charged":resources[external]["first_unit_charged"]}),machine:Value::Null,earliest_date:None,observed_at});
                 }
             }
-        } else if authoritative && resources.is_empty() && !in_progress && age >= negative {
+        } else if can_resolve && resources.is_empty() && !in_progress && age >= negative {
             resolution = Some(Resolution {
                 id: id.into(),
                 tenant: tenant.into(),

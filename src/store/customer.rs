@@ -65,7 +65,8 @@ impl Store {
 }
 impl super::Transaction {
     /// OPS-43 step 8, API-63: both contending rows precede the operation claim guard.
-    pub(crate) async fn license_order(&mut self, c: &super::Claim) -> Result<bool> {
+    /// CNF-281: retain the dispatch channel atomically with the correlator and licence.
+    pub(crate) async fn license_order(&mut self, c: &super::Claim, channel: &str) -> Result<bool> {
         anyhow::ensure!(
             self.engine_fenced,
             "engine-only transaction requires generation fence"
@@ -86,7 +87,23 @@ impl super::Transaction {
             .unwrap_or_else(|| "account_unreachable".into());
         if self.rows("UPDATE provisiond.provider_account_status SET status=status WHERE provider_account=$1 AND status='healthy' RETURNING provider_account",&[&account]).await?.is_empty(){return Err(crate::wire::Error::new("conflict","provider account unavailable",status!="terminated",serde_json::json!({"reason":if status=="terminated"{"account_terminated"}else{"state"}})).into());}
         if self.rows("UPDATE provisiond.tenants SET status=status WHERE id=$1 AND status<>'suspended' RETURNING id",&[&c.tenant]).await?.is_empty(){return Err(crate::wire::Error::conflict("tenant_suspended").into());}
-        let rows=self.rows("UPDATE provisiond.operations SET correlator_kind=COALESCE(correlator_kind,'operation_uuid'),correlator_value=COALESCE(correlator_value,id::text),request_summary=jsonb_set(request_summary,'{correlator}',jsonb_build_object('kind',COALESCE(correlator_kind,'operation_uuid'),'value',COALESCE(correlator_value,id::text))),about_to_order_at=COALESCE(about_to_order_at,transaction_timestamp()),revision=revision+CASE WHEN about_to_order_at IS NULL THEN 1 ELSE 0 END,updated_at=CASE WHEN about_to_order_at IS NULL THEN clock_timestamp() ELSE updated_at END WHERE id=$1::text::uuid AND status='running' AND kind='create' AND claim_number=$2 RETURNING id",&[&c.id,&c.number]).await?;
+        let rows = self
+            .rows(
+                "UPDATE provisiond.operations SET
+                   correlator_kind=COALESCE(correlator_kind,'operation_uuid'),
+                   correlator_value=COALESCE(correlator_value,id::text),
+                   request_summary=jsonb_set(request_summary,'{correlator}',jsonb_build_object(
+                     'kind',COALESCE(correlator_kind,'operation_uuid'),
+                     'value',COALESCE(correlator_value,id::text),'channel',$3::text)),
+                   about_to_order_at=COALESCE(about_to_order_at,transaction_timestamp()),
+                   revision=revision+CASE WHEN about_to_order_at IS NULL THEN 1 ELSE 0 END,
+                   updated_at=CASE WHEN about_to_order_at IS NULL THEN clock_timestamp() ELSE updated_at END
+                 WHERE id=$1::text::uuid AND status='running' AND kind='create' AND claim_number=$2
+                   AND (about_to_order_at IS NULL OR request_summary #>> '{correlator,channel}' = $3)
+                 RETURNING id",
+                &[&c.id, &c.number, &channel],
+            )
+            .await?;
         Ok(!rows.is_empty())
     }
 }

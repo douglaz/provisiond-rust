@@ -247,6 +247,7 @@ def main():
                 self.reply({} if invalid else [e['value'] for e in rows]);return
             operation=body.get('operation')
             identity=dict(command=operation,account=body.get('account'),correlator=body.get('correlator'),path=self.path,resolution=body.get('resolution',False))
+            if self.path=='/search' and identity['resolution']:identity['channel']=body.get('channel')
             with late_lock:
                 armed=state.get('late_read')
                 if armed and armed['path']==self.path and armed.get('operation',operation)==operation:state['late_read']=None
