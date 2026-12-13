@@ -1,7 +1,7 @@
 # Implementation decisions
 
 This file records implementation and operating choices the pinned specification
-(`douglaz/provisiond@948115098169b1c6ca88ce00671d3088d4061d1e`) leaves open. A decision here never
+(`douglaz/provisiond@d0847f7e2f809f80896b836a4e5635d4b21d2bf2`) leaves open. A decision here never
 creates or changes a provisiond requirement. If a choice turns out to need a requirement change, stop
 the affected path and raise it against the specification instead.
 
@@ -6237,6 +6237,110 @@ resolver with the new test. Its patch relative to the repaired source is
 | `python3 tests/postgres/harness.py --phase controls --case w6_controls --jobs 1` | 0 | 232.73 | pass, six expected negative demonstrations | `runs/r6-controls/evidence.json` |
 
 The W6 control set verified these six intended failures and their activations: `w6_blind_repeat` (12.52 s), `w6_non_exact` (18.41 s), `w6_release_timeout` (8.97 s), `w6_skip_startup` (9.38 s), `w6_one_channel` (11.96 s), `w6_incomplete_complete` (15.03 s).
+
+### D-101. Specification pin for the constrained pilot
+
+**2026-12-13.** W9 follows the specification's constrained-pilot amendment. The pin moves from
+`948115098169b1c6ca88ce00671d3088d4061d1e` to `d0847f7e2f809f80896b836a4e5635d4b21d2bf2`.
+The owner made three recorded decisions.
+
+- Q76 (2026-12-12), “E: limit what it can lose (Recommended)”. The option shown was “One machine,
+  own account, your spending cap, pretend money. Proves spending limits, cleanup, credential and
+  crash recovery first. Needs a spec change; offline test first ($120 cap).”
+- Q80, “A: merge now (Recommended)”. The option shown was “merge now; then the new pin follows,
+  and Q9/Q72 give way to it for this one pilot”.
+- Q76-2 (2026-12-12), “provisiond first (Recommended)”. A script finding is P1 only if it misses a
+  defect the packet must catch. The relayed instruction also includes a check that passes on
+  master where it must fail. The other findings are P2 with no extra round.
+
+The pin permits one constrained pilot after its gate is met and its record independently
+reviewed, on the owner's recorded go-ahead. [ADR-0049](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/docs/adr/0049-one-constrained-pilot-is-bounded-by-what-it-can-lose.md#L35)
+explains the choice. The conformance map records three W10 rows on the following basis.
+
+- [OVR-20](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/00-overview.md#L364)
+  requires one dedicated account, one machine, per-order approval within the stated cap, no
+  customer money, and independent provider reads through confirmed cleanup. Before the first real
+  call, the admission record must account for every waiting item under exactly one allowed reason,
+  include the required worst case, and receive independent review. The [OVR-19 cap row](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/00-overview.md#L556)
+  says `human` and `no` for startup validation, so the map folds it into the OVR-20 operator procedure.
+  W10 owns admission and W11 owns the exposure figures. The stop procedure also depends on
+  `allow_orders` and the OPS-43 claim refusal. The map marks OVR-20 `not implemented`.
+- [CNF-374](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/10-conformance-checklist.md#L4887)
+  is demonstrated last before the first real call and again after any change to the pilot
+  configuration. It exercises the admission record and its waiting items, non-operator reachability,
+  test-only deposit destinations, ordering enabled and disabled (including a queued create across
+  restart), a withheld approval above the cap, and cleanup after late allocation or release. The
+  existing API listener, simulated deposit and OPS-43 rows supply paths or fixtures. W10 must drive
+  them with the pilot configuration and assertions. The CNF-374 row is `not implemented`.
+- [API-57](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/04-api-contract.md#L642)
+  exempts the pilot from distribution for the duration of [SEC-43's exception](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/07-security-requirements.md#L336),
+  from go-ahead to pilot end or first customer. [SEC-55](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/07-security-requirements.md#L365)
+  leaves its time bound standing. [RSC-44](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/06-rescue-install.md#L486)
+  points to the same distribution exception because there are no other tenants' servers to reach.
+  Those four changes need no code. The existing API-57 funding and assignment row keeps its status.
+- [LDG-7](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/12-billing-and-ledger.md#L117)
+  permits valueless test units for the pilot, excludes their balances from create, float and stress
+  checks once it ends, allows closing postings and preserves LDG-75 native cost accrual. The pilot
+  ledger stays out of deployments whose rails take funds of value. The prototype has no pilot-end
+  state, so the pilot amendment is `not implemented` in W10.
+
+The checklist preamble, F50, glossary, README and executive summary now point to the exception.
+The lock records the new tree and blobs for README, checklist, API contract, ledger and overview.
+It adds ADR-0049 because the map and this record cite it. `SPEC_COMMIT`, the harness's `SPEC` and
+the three document pin declarations agree. The three living documents repin 529 existing links
+(527 map, one scope, one exposure). Of these, 131 map anchors move to identical source text and
+the 130 numeric labels that show those moved anchors advance with them. Existing status words,
+historical decision citations, evidence, the W7 baseline and tracker text are preserved.
+
+**W10 reading, not run.** [DOM-16](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/01-domain-model.md#L609)
+requires the false flag to suppress the ordering capability. [CNF-55](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/10-conformance-checklist.md#L379)
+requires a restart with only that flag changed and a refusal at OPS-43's step 3. At the base,
+`pricing::validate_descriptor` refused a descriptor that declared `provision_virtual` with
+`allow_orders` false (`src/pricing.rs:328`), and engine startup called it
+(`src/engine/dispatch.rs:16`). A restart that changes only the flag may therefore fail at
+startup, before the queued create reaches its claim. Neither DOM-16 nor CNF-55 had a map row at
+the base. This repin makes the dependency visible for W10. The runtime path was not exercised.
+
+Development was offline. Git 2.56.1 and Python 3.14.10 drove the local checks.
+The development shell used Nix 2.35.6, rustc 1.97.1, cargo 1.97.0, Python 3.14.7 and
+PostgreSQL 18.6. `PKT` denotes the packet's working folder.
+The gate and focused cases ran in capped units via `PKT/tools/cargoenv.sh`. The focused runs used
+port base 25500 and separate roots under the packet's harness folder.
+The raw logs and manifests are under `PKT/runs/`. The exposure test needs `PYTHONPATH=tools`
+to find the calculator. The calculator and test files were kept as they were.
+
+| Command from the worktree | Exit | Wall (s) | Result |
+|---|---:|---:|---|
+| `python3 -I PKT/tools/check_pin.py PKT/spec --write` | 0 | 0.140 | recomputed lock, matches the measured hashes |
+| `python3 -I PKT/tools/remap_links.py PKT/spec docs/conformance-map.md docs/scope.md docs/exposure.md` | 0 | 1.462 | remapped all three living files |
+| `python3 -I PKT/tools/check_map.py --refresh-labels PKT/spec` | 0 | 0.048 | updated visible line numbers |
+| `python3 -m unittest tools/test_exposure.py` | 1 | 0.064 | fail, default module path could not import exposure |
+| `python3 -I PKT/tools/check_pin.py PKT/spec` | 0 | 0.149 | pass |
+| `python3 -I PKT/tools/remap_links.py PKT/spec docs/conformance-map.md docs/scope.md docs/exposure.md --check` | 0 | 0.027 | pass |
+| `python3 -I PKT/tools/check_map.py links PKT/spec` | 0 | 0.334 | pass |
+| `python3 -I PKT/tools/check_map.py coverage PKT/spec` | 0 | 0.062 | pass |
+| `python3 tools/exposure.py evidence/w11/inputs.json --check-page docs/exposure.md` | 0 | 0.076 | pass |
+| `env PYTHONPATH=tools python3 -m unittest tools/test_exposure.py` | 0 | 0.776 | pass |
+| `python3 -m py_compile tests/postgres/harness.py` | 0 | 0.266 | pass |
+| `nix develop --offline --command bash tools/check.sh` | 0 | 56.037 | pass, 76 Rust tests including the pin check |
+| `nix develop --offline --command python3 tests/postgres/harness.py --phase workflow --case w4_settlement --jobs 1 --evidence PKT/runs/settlement/manifest.json` | 0 | 79.271 | pass in the simulator |
+| `nix develop --offline --command python3 tests/postgres/harness.py --phase workflow --case w4_read_deadline --jobs 1 --evidence PKT/runs/read-deadline/manifest.json` | 0 | 101.588 | pass in the simulator |
+| `nix develop --offline --command python3 tests/postgres/harness.py --phase workflow --case w4_listing_setting --jobs 1 --evidence PKT/runs/listing-setting/manifest.json` | 0 | 89.098 | pass in the simulator |
+| `python3 -I PKT/tools/check_manifests.py` | 0 | 0.065 | pass, three matching pins and successful cleanup |
+
+The blocking smoke took 1.424 s. All three focused manifests record the new specification pin
+and successful cleanup, with no listeners in the harness port range after the runs.
+`w4_settlement` funds each tenant with one simulated Lightning payment and checks activation
+before its settlement assertions. Two-rail funding and the distinct-account assertion are in
+the unfiltered W4 workflow, which was not run here.
+
+The citation check requires a Markdown link to OVR-20 in the scope paragraph. With that citation
+pointed at the cap register in memory, the link check exited 0 in 0.258 s before the repair
+and exited 1 in 0.178 s on the OVR-20 assertion after the repair. The intact
+blocking smoke exited 0 in 1.228 s. With the correct link wrapped in inline code in memory,
+the link check exited 0 in 0.221 s before checking the Markdown link itself and exited 1
+in 0.215 s on the expected assertion afterward. The wrong anchor still exited 1 on that
+assertion in 0.179 s.
 
 ## Open
 
