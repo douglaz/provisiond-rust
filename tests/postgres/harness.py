@@ -22,7 +22,7 @@ import tomllib
 
 from runner import BLOCKING_CLEANUP_SECONDS, source_digest
 
-SPEC = 'd0847f7e2f809f80896b836a4e5635d4b21d2bf2'
+SPEC = '3e5fb4446a957ce8d9c55d9cc903dee1111b273e'
 # The caller's capped unit and its private, owned run directory (outside git and /tmp).
 ROOT = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
 UNIT = os.environ['PROVISIOND_HARNESS_UNIT']

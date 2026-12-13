@@ -1,7 +1,7 @@
 # Implementation decisions
 
 This file records implementation and operating choices the pinned specification
-(`douglaz/provisiond@d0847f7e2f809f80896b836a4e5635d4b21d2bf2`) leaves open. A decision here never
+(`douglaz/provisiond@3e5fb4446a957ce8d9c55d9cc903dee1111b273e`) leaves open. A decision here never
 creates or changes a provisiond requirement. If a choice turns out to need a requirement change, stop
 the affected path and raise it against the specification instead.
 
@@ -6458,3 +6458,78 @@ and evidence paths that meet its basis. Preference, scope and cost questions go 
 
 Existing store, checkout, startup, stop-record, visibility and bootstrap bounds are unchanged.
 No production recovery point, allocation-loss bound, capacities or alarms are selected.
+
+### D-103. Loopback LNVPS client
+
+**2026-12-13.** A1 follows the pay-first amendment at
+`3e5fb4446a957ce8d9c55d9cc903dee1111b273e` ([PRV-51](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L242)). The adapter uses the user API at
+`4da5d8a2a28a7dd72567e1cc1ecbc0b2c4191d1b`. The trial's order, boot and renewal replies provide
+the recorded response shapes. The customer-facing engine has no path to this adapter.
+
+- [PRV-44](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L96), [PRV-33](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L1178) and [PRV-40](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L1330). The
+  synchronous declaration has one standard `pay_first` channel, no verified correlator and
+  `offer_is_resource: false`. It reports 20 order requests per 3,600 seconds, the upstream
+  `AccountAction::VmOrder` default in `lnvps_api_common/src/account_limit.rs`. This documents
+  the provider limit. [PRV-4](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L25) and [DOM-16](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/01-domain-model.md#L609) keep
+  `allow_orders` false and `list_offers` as the only capability. There are no declared mutation
+  evidence sources or surviving attachments. Visibility is unmeasured with zero samples and no
+  declared bound. Cancellation, traffic, billing and rescue fields with no declaration are null.
+- [DOM-9](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/01-domain-model.md#L185), [PRV-13c](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L726) and [PRV-50](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L141).
+  Standard region-scoped templates use the template id and numeric provider region id as strings.
+  Prices are exact fixed-point strings from the primary cost plan. One BTC is 100 billion
+  millisatoshis. The seeded integer 10,000,000 maps to `"0.0001"` BTC, and even one millisatoshi
+  maps exactly to `"0.00000000001"` BTC. EUR, USD, GBP, CAD, CHF and AUD use cents. The adapter
+  omits currencies with no declared scale, custom templates that require a separate configuration
+  and price calculation, and intervals the `hour` and `month` contract cannot express. The
+  standard order creates a line item with zero setup fee (`provisioner/vm.rs`). One hour
+  has a billing unit of 3,600 seconds. A calendar month stays `month` with a null billing unit
+  and null seconds. No customer rate, whole-satoshi first unit, runway or outage limit is
+  available. Those values stay null and all entries stay unsellable. No image install strategy
+  is declared. An omitted provider transfer allowance means `unlimited`. Where the provider
+  reports an allowance, its raw GB value stays in metadata and the bound stays null while
+  there is no headroom declaration or sale evidence.
+- [DOM-7](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/01-domain-model.md#L114) and [PRV-12](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L313). Provider IDs stay
+  distinct from engine UUIDs. The driver reports the provider's creation time, template region,
+  address hosts in reported order and known PTRs. The engine owns tenant/UUID and update
+  timestamps. LNVPS supplies no machine name. `running` and `stopped` map directly, and
+  `creating` and `waitingforip` map to `provisioning`. The trial's no-expiry VM with a
+  subscription, unallocated MAC, no addresses and unknown power state maps to `requested`.
+  Other unmapped states are `unknown`. A response for another machine id fails the read.
+  Expiry and subscription id stay available as separate provider records.
+- [PRV-5](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L33), [PRV-6](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L60), [PRV-7](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L66) and [PRV-41](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L1365).
+  Each operation has a ten-second deadline covering the first-contact wait, any contact request
+  and the operation's own request. Connections use numeric HTTP loopback, at most 16 KiB of
+  response headers and at most 2 MiB of body. HTTP/1.0 selects length or connection-close framing. IDs
+  consist of decimal digits, which are unreserved path bytes. Error text from LNVPS is discarded.
+  A known successful mutation stays accepted even if its response body fails validation.
+  A lost response or a server error after a write leaves acceptance unknown where the upstream
+  may already have applied the write. Each call sends once.
+- NIP-98 uses the request's absolute URL and method, and hashes the exact JSON bytes on writes.
+  A fresh random UUID v4 `nonce` tag changes the NIP-01 event id on same-second requests. The
+  BIP-340 signature uses the 32-byte event id with the crate's raw Schnorr operation. The probe
+  holds its throwaway key in memory. It records method, URL, event id, kind, tag names, matching
+  body digest and reply status, and checks two identical authenticated reads both succeed with
+  distinct ids. The SSH key replies give the key id and name. The probe also checks the signed
+  request's body digest against the public key file to verify which key was sent. Server refusal
+  of a replay is outside the exit criterion. The local lost-order reply stub checks unknown
+  acceptance and one send.
+- A2 takes account credential loading, engine wiring, the recorded create sequence and its
+  paid-and-delivered predicate. It owns invoice validation, operator-led reconciliation and
+  settlement. The independent payer stays outside the deployment. A3 owns lifecycle work.
+
+**First contact.** Under [PRV-52](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L71), the client sends a dedicated signed `GET /api/v1/ssh-key`
+before any other request on the same provider address and public signing key in each process.
+The LNVPS handler calls `upsert_user` and only reads VM and SSH-key lists (`lnvps_api/src/api/routes.rs:153–156,1435–1456`,
+`lnvps_db/src/mysql.rs:427–440,1401–1408,2784–2790`). The machine read also calls `upsert_user`
+(`lnvps_api/src/api/routes.rs:3280–3283`), which finds the existing account after first contact.
+Replay tracking and per-IP rate counts are request bookkeeping under PRV-12 and PRV-52.
+[PRV-44](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L96)
+requires the descriptor to declare provider ordering limits under
+[PRV-40](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L1330).
+
+Concurrent callers share the first successful contact. Failure stops the operation before its own
+request, with `details.accepted: false`. A 404 from first contact maps to `provider` and retains
+its HTTP status. The process retains a credential's authentication rejection, while a later
+operation can make its own contact attempt after other failures. Probe step 2 shows the separate
+request and its successful response. The engine and provider-record checks for CNF-376 remain
+pending.

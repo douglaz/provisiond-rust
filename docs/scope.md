@@ -1,6 +1,6 @@
 # Scope
 
-Specification pin: `douglaz/provisiond@d0847f7e2f809f80896b836a4e5635d4b21d2bf2` (see
+Specification pin: `douglaz/provisiond@3e5fb4446a957ce8d9c55d9cc903dee1111b273e` (see
 `spec-lock.json`). The pinned requirement bodies own every behavioural rule. This file records what
 this repository does and does not claim; it adds no requirement of its own.
 
@@ -8,7 +8,7 @@ this repository does and does not claim; it adds no requirement of its own.
 exposed as a public provisiond service, pointed at real provider accounts, or given real funds.
 
 The pinned specification allows one constrained pilot under
-[OVR-20](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/00-overview.md#L364).
+[OVR-20](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/00-overview.md#L368).
 The repository implements no part of the pilot admission record or CNF-374. The pilot still
 needs the owner's recorded go-ahead after admission and review in W10.
 
@@ -736,7 +736,7 @@ decision and the runs. What a reader of the service's output can rely on:
 - **Where the record goes.** One JSON line on the API process's standard output, which the shipped
   unit appends to its events file (`deploy/systemd/provisiond-api@.service`). It is outside the
   database, so a compromise of the database alone does not erase it, which is what
-  [SEC-33](https://github.com/douglaz/provisiond/blob/d0847f7e2f809f80896b836a4e5635d4b21d2bf2/07-security-requirements.md#L296)
+  [SEC-33](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/07-security-requirements.md#L296)
   asks. It is not further protected: the file is on the same host and owned by the service's own
   account, so a compromise of that account or of the host can rewrite it, and how long it is kept is
   the deployment's choice. Nothing in this prototype ships it elsewhere.

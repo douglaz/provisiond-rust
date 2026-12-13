@@ -269,7 +269,8 @@ def invocation(root, jobs, candidates=False, journey_variant=None, prepared=Fals
             (owned/'candidate-source-proof.json').write_text(json.dumps(dict(baseline=BASE,before=protected,after=after,
                 historical_inputs=historical['proof']),indent=2)+'\n')
             if child.returncode:raise RuntimeError(f'candidate build failed: {owned}/candidate.stderr')
-            for name in ['api','engine','migrate','recovery',*['examples/'+name for name in EXAMPLES]]:
+            manifest = tomllib.loads(historical['baseline']['Cargo.toml'].decode('utf-8'))
+            for name in DEPLOYED + ['examples/'+item['name'] for item in manifest.get('example', [])]:
                 dest=owned/'candidate'/name;dest.parent.mkdir(parents=True,exist_ok=True)
                 shutil.copy2(owned/'candidate-target/debug'/name,dest)
             assert (owned/'candidate/api').read_bytes()!=(owned/'hooks/api').read_bytes(),'candidate build reused current runtime'
