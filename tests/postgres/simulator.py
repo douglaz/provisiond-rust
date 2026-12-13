@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import threading
 import time
@@ -17,6 +18,8 @@ def main():
     ap.add_argument('--port',type=int,required=True)
     ap.add_argument('--root',type=Path,required=True)
     ap.add_argument('--kind',choices=['provider','rail'],required=True)
+    ap.add_argument('--drain-on-stop', action='store_true',
+                    help='finish queued and active requests after the clients stop')
     ap.add_argument('--concurrent-order-barrier',action='store_true',
                     help='test-only: overlap two acceptances and allocations')
     ap.add_argument('--search-read-barrier',action='store_true',
@@ -452,7 +455,25 @@ def main():
                 timing['closed_ns']=time.monotonic_ns()
                 with timing_lock,(args.root/'timing.jsonl').open('a') as f:f.write(json.dumps(timing,sort_keys=True)+'\n')
     server=Server(('127.0.0.1',args.port),Handler)
+    stopping = False
+
+    def stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+
+    if args.drain_on_stop:
+        server.daemon_threads = False
+        server.timeout = .05
+        signal.signal(signal.SIGTERM, stop)
     print(json.dumps({'event':'simulator_listening','port':args.port,'kind':args.kind}),flush=True)
-    server.serve_forever()
+    if args.drain_on_stop:
+        # Journey clients have exited by the time they request shutdown. Accept
+        # the backlog, then join every handler before closing the journal.
+        while not stopping or select.select([server.socket], [], [], 0)[0]:
+            server.handle_request()
+        server.server_close()
+        record('provider_drained')
+    else:
+        server.serve_forever()
 
 if __name__=='__main__':main()

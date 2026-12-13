@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 from harness import ROOT, cap_check
+from journey import CLEANUP, FINDINGS, INVENTORY, ONE_ORDER, SOURCE
 import tempfile
 
 CONTROLS=[
@@ -51,24 +52,66 @@ CONTROLS=[
     ('replacement_outcome','core','replacement_outcome','replacement claim must refuse settlement without its own outcome','replacement_outcome_publication_observed'),
     ('displaced_record','core','displaced_record','displaced pending record expiry must name its operation','displaced_record_expiry_observed'),
     ('lock_record_reset','core','lock_observers','lock-loss fanout must retain original record identity and absolute deadline','concurrent_lock_observers_observed'),
+    ('journey_skip_step','journey','journey_smoke',INVENTORY,'journey_step_skipped'),
+    ('journey_leave_resource','journey','journey_smoke',CLEANUP,'journey_leftover_observed'),
+    ('journey_wrong_digest','journey','journey_smoke',SOURCE,'journey_wrong_digest_observed'),
+    ('w6_blind_repeat','journey','journey_full',ONE_ORDER,'journey_blind_repeat_observed'),
 ]
+
+
+def journey_activation(defect, manifest, observation):
+    journey = manifest['journey']
+    finding = FINDINGS[defect]
+    if not (journey['mode'] == 'failing' and journey['expected_findings'] == journey['findings'] == [finding]):
+        return False
+    checks = journey['checks']
+    failed = [check for check in checks if check['result'] == 'fail']
+    if len(failed) != 1 or failed[0]['check'] != finding:
+        return False
+    passed = {check['check'] for check in checks if check['result'] == 'pass'}
+    if not {'invocation_cleanup', 'provider_drain'} <= passed:
+        return False
+    if defect == 'journey_leave_resource':
+        return (observation['remaining'] == ['cleanup-control-leftover']
+                and not any(observation[key] for key in ('live_children', 'reserved_ports', 'listeners'))
+                and observation['authentication_material_removed'] is True
+                and any(e['event'] == 'journey_leftover_reaped' and e['removed'] is True
+                        for e in manifest['events']))
+    if not any(check['check'] == 'cleanup' and check['result'] == 'pass' for check in checks):
+        return False
+    if defect == 'journey_skip_step':
+        skipped = observation['step']
+        return (skipped == 'delete' and skipped in journey['declared_steps']
+                and journey['observed_steps'] == [
+                    [step, edge] for step in journey['declared_steps']
+                    for edge in ('start', 'end') if (step, edge) != (skipped, 'end')
+                ])
+    if defect == 'journey_wrong_digest':
+        return (observation['proposed'] == failed[0]['proposed'] and
+                observation['proposed'] != observation['tested'] == failed[0]['fresh'] == manifest['tested_source_sha256'])
+    return (observation['orders'] == observation['accepted'] == 2 and observation['replies_dropped'] > 0
+            and observation['repeated_by_engine'] is True)
 
 
 def controls(seed,evidence,case=None):
     cap_check()
-    required=CONTROLS
-    if case is not None:
+    required=[c for c in CONTROLS if c[1]!='journey']
+    if case == 'journey_controls':
+        required=[c for c in CONTROLS if c[1]=='journey']
+    elif case is not None:
         prefix=case.removesuffix('_controls')+'_'
-        required=[c for c in CONTROLS if c[0].startswith(prefix)]
+        required=[c for c in required if c[0].startswith(prefix)]
         if not required:
             raise ValueError(f'unknown or empty control group: {case}')
     root=Path(tempfile.mkdtemp(prefix='controls-',dir=ROOT))
     results=[]
     # OPS-49: exercise the actual release helper with a retained checkout record,
     # without claiming a runtime leak. Keep these separate from runtime controls.
-    from w5_release_control import sensitivity
-    release_probe=sensitivity(root)
-    if release_probe['result']!='pass':return 1
+    release_probe = None
+    if case != 'journey_controls':
+        from w5_release_control import sensitivity
+        release_probe=sensitivity(root)
+        if release_probe['result']!='pass':return 1
     from runner import children
     jobs=[]
     for defect,phase,child_case,assertion,observation in required:
@@ -76,7 +119,8 @@ def controls(seed,evidence,case=None):
         command=['python3','tests/postgres/harness.py','--phase',phase,'--case',child_case,
                  '--defect',defect,'--seed',str(seed),'--evidence',str(raw)]
         jobs.append((command,raw,None))
-    for (defect,phase,child_case,assertion,observation),child in zip(required,children(jobs),strict=True):
+    workers = 1 if case == 'journey_controls' else None
+    for (defect,phase,child_case,assertion,observation),child in zip(required,children(jobs,workers=workers),strict=True):
         raw=root/(defect+'.json')
         command=['python3','tests/postgres/harness.py','--phase',phase,'--case',child_case,
                  '--defect',defect,'--seed',str(seed),'--evidence',str(raw)]
@@ -92,7 +136,8 @@ def controls(seed,evidence,case=None):
         if defect=='w7_no_ack':valid=valid and observed[-1]['component_launch_blocked'] is False and observed[-1]['launched_pid'] is not None and observed[-1]['incident_acknowledged'] is False and observed[-1]['replacement_standby_absent'] is True and observed[-1]['startup_work'] is True and observed[-1]['generation_commit_waited_in_syncrep'] is True and observed[-1]['establishment_exit']!=0
         if defect=='w7_supersession_inherits':valid=valid and observed[-1]['before']['steps_completed']==3 and observed[-1]['after']['steps_completed']==3
         if defect=='w7_finite_guess':valid=valid and observed[-1]['finite_duration'] is True
-        if defect=='w6_blind_repeat':valid=valid and observed[-1].get('accepted_count')==2 and observed[-1].get('reply_delivered') is False
+        if phase=='journey':valid=valid and len(observed)==1 and journey_activation(defect,manifest,observed[0])
+        if defect=='w6_blind_repeat' and phase=='w6':valid=valid and observed[-1].get('accepted_count')==2 and observed[-1].get('reply_delivered') is False
         if defect=='w6_non_exact':valid=valid and observed[-1].get('search')=='wrong' and observed[-1].get('attached') is True
         if defect=='w6_release_timeout':valid=valid and observed[-1]['snapshot']['commitment']['state']=='closed' and observed[-1]['snapshot']['commitment']['reserved_sats']==0
         if defect=='w6_skip_startup':valid=valid and observed[-1].get('found')==0 and observed[-1].get('status')=='running' and observed[-1].get('closed_marker') is True
@@ -129,7 +174,8 @@ def controls(seed,evidence,case=None):
             # The raw child retains its actual fail. The final red manifest records
             # why the parent recognizes that precise failure as the expected control.
             if evidence:
-                path=evidence.parent/(('w6-red-' if defect.startswith('w6_') else 'w5-red-' if defect.startswith('w5_') else 'w4-red-' if defect.startswith('w4_') else 'w3-red-')+defect+'.json')
+                prefix = 'journey-red-' if phase == 'journey' else 'w6-red-' if defect.startswith('w6_') else 'w5-red-' if defect.startswith('w5_') else 'w4-red-' if defect.startswith('w4_') else 'w3-red-'
+                path=evidence.parent/(prefix+defect+'.json')
                 manifest['command']=['nix','develop','--command',*command[:-1],'<run-dir>/control-manifest.json']
                 path.write_text(json.dumps(manifest,indent=2)+'\n')
                 results[-1]['evidence']=str(path)
@@ -137,7 +183,10 @@ def controls(seed,evidence,case=None):
     candidates=candidate_controls(root,seed) if case is None else []
     status=0 if (len(results)==len(required) and all(r['result']=='expected negative demonstration' for r in results)
                  and all(r['result']=='expected negative demonstration' for r in candidates)) else 1
+    report = dict(result='pass' if status==0 else 'fail', controls=results)
     if evidence:
-        evidence.write_text(json.dumps(dict(result='pass' if status==0 else 'fail',controls=results,candidate_regressions=candidates,release_assertion_sensitivity=release_probe),indent=2)+'\n')
-    print(json.dumps(dict(result='pass' if status==0 else 'fail',controls=results)),flush=True)
+        details = {} if case == 'journey_controls' else dict(
+            candidate_regressions=candidates, release_assertion_sensitivity=release_probe)
+        evidence.write_text(json.dumps(dict(report, **details), indent=2)+'\n')
+    print(json.dumps(report),flush=True)
     return status

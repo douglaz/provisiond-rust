@@ -83,9 +83,11 @@ def orders(w, op):
     return [e for e in external(w,op) if e['path']=='/order' and e['stage']=='request_received']
 
 
-def admit(w, suffix, resource=False):
-    from w4_regressions import funded
-    t=funded(w,suffix)
+def admit(w, suffix, resource=False, *, tenant=None):
+    if tenant is None:
+        from w4_regressions import funded
+        tenant = funded(w, suffix)
+    t = tenant
     if resource:
         import json
         original=json.loads(w.h.sql(f"SELECT descriptor FROM provisiond.provider_accounts WHERE account='{t['account']}'"))

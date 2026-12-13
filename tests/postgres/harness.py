@@ -20,6 +20,8 @@ import time
 import traceback
 import tomllib
 
+from runner import BLOCKING_CLEANUP_SECONDS, source_digest
+
 SPEC = 'd0847f7e2f809f80896b836a4e5635d4b21d2bf2'
 # The caller's capped unit and its private, owned run directory (outside git and /tmp).
 ROOT = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
@@ -29,9 +31,16 @@ assert ROOT.is_absolute() and not str(ROOT).startswith('/tmp/') and UNIT.endswit
 
 def cap_check():
     assert Path('/proc/self/cgroup').read_text().strip().endswith('/' + UNIT)
-    r = subprocess.run(['systemctl', '--user', 'show', UNIT, '--property=MemoryMax',
-                        '--property=MemorySwapMax', '--property=OOMPolicy'],
-                       capture_output=True, text=True, check=True)
+    end = os.environ.get('PROVISIOND_BLOCKING_SMOKE_END')
+    timeout = None if end is None else float(end) - BLOCKING_CLEANUP_SECONDS - time.monotonic()
+    if timeout is not None and timeout <= 0:
+        raise SystemExit(124)
+    try:
+        r = subprocess.run(['systemctl', '--user', 'show', UNIT, '--property=MemoryMax',
+                            '--property=MemorySwapMax', '--property=OOMPolicy'],
+                           capture_output=True, text=True, check=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(124)
     assert set(r.stdout.splitlines()) == {'MemoryMax=17179869184', 'MemorySwapMax=0',
                                         'OOMPolicy=continue'}, r.stdout
 
@@ -89,48 +98,44 @@ class Harness:
         self.ports = preflight_ports()
         os.umask(0o077)
         ROOT.mkdir(parents=True, exist_ok=True)
-        self.root = Path(tempfile.mkdtemp(prefix=f'{phase}-', dir=ROOT))
         self.phase, self.seed = phase, seed
         self.events, self.commands, self.results, self.nodes = [], [], [], {}
         self.retired_authorities = set()
         self.started = time.monotonic()
+        self.port_reservations = {}
+        self.root = Path(tempfile.mkdtemp(prefix=f'{phase}-', dir=ROOT))
         self.passwords = {r: secrets.token_hex(24) for r in
                           ['replicator', 'administrator', 'migrator', 'app', 'observer', 'denied']}
         self.pgpass = self.root / 'pgpass'
-        self.pgpass.write_text(''.join(f'127.0.0.1:*:*:{r}:{p}\n' for r, p in self.passwords.items()))
-        self.pgpass.chmod(0o600)
         self.target = self.root/'target'
+        self.archive = self.root / 'archive'
         self.env = dict(os.environ, PGPASSFILE=str(self.pgpass), PGCONNECT_TIMEOUT='2', CARGO_TARGET_DIR=str(self.target))
         self.config = dict(synchronous_commit='on', synchronous_standby_names='FIRST 1 (provisiond_sync)',
                            max_connections=24, shared_buffers='32MB', wal_level='replica',
                            archive_mode='on', restart_after_crash='on', ports=self.ports[:3],bootstrap_readiness_seconds=60,postgres_stop_wait_seconds=60,bootstrap_command_seconds=180,
                            authentication='scram-sha-256 loopback only', standby_role='replicator')
-        if phase in ('checks','commits','regressions','corrections','core','workflow','default-workflow','w5','w6','w7'):
+        if phase in ('checks','commits','regressions','corrections','core','workflow','default-workflow','w5','w6','w7','journey'):
             self.config['store'] = dict(read_pool=1,write_pool=1,statement_ms=1000,lock_ms=500,
                 idle_transaction_ms=1000,call_ms=2000,check_ms=3000,checkout_ms=250,
                 keepalive_idle_seconds=2,keepalive_interval_seconds=1,keepalive_count=2,
                 isolation='read committed',search_path='pg_catalog,fixture',stop_fixture_ms=1000,
                 transport='direct TCP; loopback proxy for faults; sslmode=disable')
             self.config['ports'].append(self.ports[3])
-        if phase in ('core','workflow','default-workflow','w5','w6','w7'):
+        if phase in ('core','workflow','default-workflow','w5','w6','w7','journey'):
             self.config['engine']=dict(workers=3,write_pool=3,compatibility_read_pool=1,
                 startup_lock_outside_pool=True,startup_wait_ms=500,store_retry_ms=2000,stop_record_ms=1000,
                 startup_lock_keepalives=dict(idle_seconds=2,interval_seconds=1,count=2,profile_assignment="shared with pooled local values"),
                 runtime_build=dict(features=["store-test-hooks"],target_directory=str(self.target)),
                 migration_lock_ms=500,migration_lock_retries=2,schema_version=5,semantic_version=5,notice_cap=16)
-        self.archive = self.root / 'archive'
+        self.pgpass.write_text(''.join(f'127.0.0.1:*:*:{r}:{p}\n' for r, p in self.passwords.items()))
+        self.pgpass.chmod(0o600)
         self.archive.mkdir()
         self.event('invocation', seed=seed, specification=SPEC, phase=phase,
                    configuration=json.loads(json.dumps(self.config)),
                    configuration_sha256=hashlib.sha256(json.dumps(self.config, sort_keys=True).encode()).hexdigest())
         self.source = self.run(['git', 'rev-parse', 'HEAD']).stdout.strip()
         self.dirty = bool(self.run(['git','status','--porcelain','--','.',':(exclude)evidence/**']).stdout.strip())
-        # Exact content identity, including untracked source, without hashing credentials/artifacts.
-        paths = subprocess.check_output(['git','ls-files','--cached','--others','--exclude-standard'], text=True).splitlines()
-        hashes = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths
-                  if Path(p).is_file() and not p.startswith('evidence/')}
-        self.tree = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
-        self.source_files = hashes
+        self.tree, self.source_files = source_digest()
         self.versions = {}
         for name, cmd in {
             'postgres': ['postgres','--version'], 'pg_ctl':['pg_ctl','--version'],
@@ -145,7 +150,6 @@ class Harness:
         self.versions['nixpkgs'] = 'aff8a0b28396750446e5537a96461bc4facdb287:postgresql_18'
         # Keep currently unused server slots out of this run's outgoing client
         # source-port selection. No socket listens or impersonates PostgreSQL.
-        self.port_reservations={}
         try:
             for port in self.ports:
                 self.reserve_port(port)
@@ -471,6 +475,12 @@ tcp_keepalives_count = 2
                                  establishes='deterministic local provider/rail hooks only; no external effects'))
 
 
+    def cleanup_paths(self):
+        paths = {n['data'] for n in self.nodes.values()}
+        paths.update(self.root/n for n in ['primary','restored','restore-backup','standby','rebuilt'])
+        paths.update(getattr(self,'owned_extra_paths',[]))
+        return paths | {self.target, self.archive}
+
     def cleanup(self):
         errors=[]
         if hasattr(self,'probes'):
@@ -482,12 +492,7 @@ tcp_keepalives_count = 2
             except Exception as e:
                 errors.append(f'{name}: {e}')
         # Remove only explicitly registered data owned by this invocation, after assertions.
-        paths = {n['data'] for n in self.nodes.values()}
-        paths.update(self.root/n for n in ['primary','restored','restore-backup','standby','rebuilt'])
-        paths.update(getattr(self,'owned_extra_paths',[]))
-        paths.add(self.target)  # invocation-owned build output, after every child is reaped
-        paths.add(self.archive)  # archived WAL is disposable only after assertions and server cleanup
-        for path in sorted(paths):
+        for path in sorted(self.cleanup_paths()):
             if path.exists() and not errors:
                 shutil.rmtree(path)
                 self.event('cleanup_removed', path=str(path))
@@ -510,7 +515,7 @@ tcp_keepalives_count = 2
                    raw_evidence=str(self.root))
         return not errors
 
-    def manifest(self, status):
+    def manifest(self, status, *, journey=None):
         # Raw protocol/application streams stay under the private owned root.
         # The repository receives consequential, credential-redacted observations.
         observations=[]
@@ -533,10 +538,12 @@ tcp_keepalives_count = 2
                     command=['nix','develop','--command','python3',*sys.argv], commands=self.commands,
                     scenarios=self.results, events=observations, raw_evidence=str(self.root),
                     trace=dict(path=str(raw),sha256=hashlib.sha256(raw.read_bytes()).hexdigest()),
-                    external_provider_rail_evidence='independent durable W6 simulator evidence; no real effects' if self.phase=='w6' else 'simulator only; no real effects' if self.phase in ('core','workflow','default-workflow') else 'not applicable: no external effects',
+                    external_provider_rail_evidence='independent durable W6 simulator evidence; no real effects' if self.phase=='w6' else 'simulator only; no real effects' if self.phase in ('core','workflow','default-workflow','journey') else 'not applicable: no external effects',
                     limitations=['local processes only; no separate-host durability or fencing proof',
                                  'no product recovery incidents; W6 simulator reconciliation only; no general meter or production alarms',
                                  'DB-10 full saturation: not run (W8)'])
+        if journey is not None:
+            manifest['journey'] = journey
         encoded=json.dumps(manifest)
         for password in self.passwords.values():
             encoded=encoded.replace(password,'<redacted>')
@@ -547,10 +554,11 @@ tcp_keepalives_count = 2
 
 def main():
     from runner import DEFAULT_JOBS
+    from journey import CASES as JOURNEY_CASES, TOOL_DEFECTS as JOURNEY_TOOL_DEFECTS
     ap=argparse.ArgumentParser()
-    ap.add_argument('--phase',choices=['w1','checks','commits','regressions','corrections','core','controls','workflow','default-workflow','w5','w6','w7','all','iteration'],default='all')
-    ap.add_argument('--case',choices=__import__('w7').CASES+__import__('w6').CASES+__import__('w5').CASES+['w7_controls','w6_controls','w5_controls','w4_controls','session','transaction','runtime','cancelled','execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','admission_latency','receiver_slow_exit','migrations','money','claims','generation','stops','external','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','surface','predispatch','startup','w4_atomic','w4_ack','w4_overload','w4_search_error','w4_verify_stop','w4_search_stop','w4_get_stop','w4_lock_dispatch','w4_query','w4_record','w4_default','w4_redaction','w4_halt','w4_forward','w4_live_stop','w4_price','w4_empty_data','w4_spend','w4_abandon','w4_unauth','w4_pacing','w4_token_pacing','w4_settlement','w4_watch_expiry','w4_enrolment_limits_expiry','w4_guards','w4_suspended_attach','w4_no_rate','w4_no_rate_absent','w4_stop_cost','w4_regressions','w4_reserve_record','w4_rate_record','w4_conversion_record','w4_offer_record','w4_underpayment','w4_overpayment','w4_operator_hiding','w4_api_startup','w4_api_idle','w4_api_checkout','w4_enrolment_retry','w4_api_commit','w4_observation','w4_preflight','w4_restart_error','w4_stop_error','w4_simulator','w4_expiry','w4_provider_refusal','w4_provider_ambiguity','w4_mixed_pacing','w4_read_deadline','w4_retention','w4_retention_scale','w4_retention_reads','w4_balance_snapshot','w4_pools_engine_periodic','w4_pools_engine_workers','w4_pools_api_write','w4_pools_api_read','w4_pools_api_served_write','w4_pools_api_served_read','w4_pools_housekeeping_lock','w4_listing_fresh','w4_listing_publication','w4_listing_stop','w4_listing_setting','w4_listing_pool_workers','w4_listing_pool_held'],help='one focused regression; default runs all')
-    ap.add_argument('--defect', choices=['execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','generation','claim_guard','payment_atomic','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','surface','predispatch','startup_order','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','lock_record_reset','w4_atomic','w4_ack','w4_overload','w5_generation','w5_checkout','w5_blind_retry','w5_stop_reset','w5_observer_run','w6_blind_repeat','w6_non_exact','w6_release_timeout','w6_skip_startup','w6_one_channel','w6_incomplete_complete','w7_retry_reset','w7_lossless_restart','w7_no_ack','w7_supersession_inherits','w7_finite_guess'])
+    ap.add_argument('--phase',choices=['w1','checks','commits','regressions','corrections','core','controls','workflow','default-workflow','w5','w6','w7','journey','all','iteration'],default='all')
+    ap.add_argument('--case',choices=list(JOURNEY_CASES)+__import__('w7').CASES+__import__('w6').CASES+__import__('w5').CASES+['journey_controls','w7_controls','w6_controls','w5_controls','w4_controls','session','transaction','runtime','cancelled','execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','admission_latency','receiver_slow_exit','migrations','money','claims','generation','stops','external','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','surface','predispatch','startup','w4_atomic','w4_ack','w4_overload','w4_search_error','w4_verify_stop','w4_search_stop','w4_get_stop','w4_lock_dispatch','w4_query','w4_record','w4_default','w4_redaction','w4_halt','w4_forward','w4_live_stop','w4_price','w4_empty_data','w4_spend','w4_abandon','w4_unauth','w4_pacing','w4_token_pacing','w4_settlement','w4_watch_expiry','w4_enrolment_limits_expiry','w4_guards','w4_suspended_attach','w4_no_rate','w4_no_rate_absent','w4_stop_cost','w4_regressions','w4_reserve_record','w4_rate_record','w4_conversion_record','w4_offer_record','w4_underpayment','w4_overpayment','w4_operator_hiding','w4_api_startup','w4_api_idle','w4_api_checkout','w4_enrolment_retry','w4_api_commit','w4_observation','w4_preflight','w4_restart_error','w4_stop_error','w4_simulator','w4_expiry','w4_provider_refusal','w4_provider_ambiguity','w4_mixed_pacing','w4_read_deadline','w4_retention','w4_retention_scale','w4_retention_reads','w4_balance_snapshot','w4_pools_engine_periodic','w4_pools_engine_workers','w4_pools_api_write','w4_pools_api_read','w4_pools_api_served_write','w4_pools_api_served_read','w4_pools_housekeeping_lock','w4_listing_fresh','w4_listing_publication','w4_listing_stop','w4_listing_setting','w4_listing_pool_workers','w4_listing_pool_held'],help='select one case (required for journey)')
+    ap.add_argument('--defect', choices=[*JOURNEY_TOOL_DEFECTS,'execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','generation','claim_guard','payment_atomic','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','surface','predispatch','startup_order','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','lock_record_reset','w4_atomic','w4_ack','w4_overload','w5_generation','w5_checkout','w5_blind_retry','w5_stop_reset','w5_observer_run','w6_blind_repeat','w6_non_exact','w6_release_timeout','w6_skip_startup','w6_one_channel','w6_incomplete_complete','w7_retry_reset','w7_lossless_restart','w7_no_ack','w7_supersession_inherits','w7_finite_guess'])
     ap.add_argument('--jobs',type=int,default=DEFAULT_JOBS,help='global isolated worker bound (default: 6)')
     ap.add_argument('--seed',type=int,default=20261105)
     ap.add_argument('--evidence',type=Path)
@@ -560,7 +568,8 @@ def main():
         'w5':set(__import__('w5').CASES),
         'w6':set(__import__('w6').CASES),
         'w7':set(__import__('w7').CASES),
-        'controls':{'w4_controls','w5_controls','w6_controls','w7_controls'},
+        'journey':set(JOURNEY_CASES),
+        'controls':{'w4_controls','w5_controls','w6_controls','w7_controls','journey_controls'},
         'workflow':{'w4_atomic','w4_ack','w4_overload','w4_search_error','w4_verify_stop','w4_search_stop','w4_get_stop','w4_lock_dispatch','w4_query','w4_record','w4_default','w4_redaction','w4_halt','w4_forward','w4_live_stop','w4_price','w4_empty_data','w4_spend','w4_abandon','w4_unauth','w4_pacing','w4_token_pacing','w4_settlement','w4_watch_expiry','w4_enrolment_limits_expiry','w4_guards','w4_suspended_attach','w4_no_rate','w4_no_rate_absent','w4_stop_cost','w4_regressions','w4_reserve_record','w4_rate_record','w4_conversion_record','w4_offer_record','w4_underpayment','w4_overpayment','w4_operator_hiding','w4_api_startup','w4_api_idle','w4_api_checkout','w4_enrolment_retry','w4_api_commit','w4_observation','w4_preflight','w4_restart_error','w4_stop_error','w4_simulator','w4_expiry','w4_provider_refusal','w4_provider_ambiguity','w4_mixed_pacing','w4_read_deadline','w4_retention','w4_retention_scale','w4_retention_reads','w4_balance_snapshot','w4_pools_engine_periodic','w4_pools_engine_workers','w4_pools_api_write','w4_pools_api_read','w4_pools_api_served_write','w4_pools_api_served_read','w4_pools_housekeeping_lock','w4_listing_fresh','w4_listing_publication','w4_listing_stop','w4_listing_setting','w4_listing_pool_workers','w4_listing_pool_held'},
         'checks':{'receiver_slow_exit'},
         'regressions':{'session','transaction','runtime','cancelled'},
@@ -597,10 +606,20 @@ def main():
         'displaced_record':('core','displaced_record'),
         'lock_record_reset':('core','lock_observers'),
     }
-    if args.defect and (args.phase,args.case)!=defect_cases[args.defect]:
+    journey_controls = args.phase == 'controls' and args.case == 'journey_controls'
+    if args.phase == 'journey' and not args.case:
+        ap.error('--phase journey requires --case')
+    journey_defect = args.phase == 'journey' and (
+        args.case == 'journey_full' and args.defect == 'w6_blind_repeat'
+        or args.case == 'journey_smoke' and args.defect in JOURNEY_TOOL_DEFECTS
+    )
+    if args.defect and not journey_defect and (args.phase,args.case)!=defect_cases.get(args.defect):
         ap.error('--defect requires its exact compatible phase and case')
     from runner import invocation
     cap_check()
+    if args.phase == 'journey' or journey_controls:
+        from journey import run
+        return run(args)
     with invocation(ROOT,args.jobs,candidates=args.phase in ('all','iteration','controls')):
         return dispatch(args)
 
