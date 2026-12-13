@@ -216,7 +216,12 @@ def ordinary_auth(w,site):
     assert not any(e['stage']=='request_received' and e['account']==account for e in observed[index+1:])
     assert any(e['stage']=='request_received' and e['account']=='sim-b' for e in observed[index+1:])
     final=snapshot(w,op);one_purchase(w,op)
-    assert final['operation']['request_summary']==dict(original['operation']['request_summary'],correlator=dict(kind='operation_uuid',value=op))
+    channel=next(e['value']['channel'] for e in observed if e['stage']=='resource_created' and e['command']==op)
+    correlator=dict(kind='operation_uuid',value=op,channel=channel)
+    assert final['operation']['request_summary']==dict(original['operation']['request_summary'],correlator=correlator)
+    # API-20/WIR-10: the stored licence summary stays out of the operation view.
+    view=w.request('GET',f'/v1/operations/{op}',tenant=t)
+    assert 'request_summary' not in view
     if site=='/constraints':
         assert w.status(op)=='succeeded' and final['machines'][0]['earliest_cancellation_date'] is None
         assert final['commitment']['reserved_sats']==12 and len(final['ledger'])==2

@@ -5850,6 +5850,394 @@ output to zero confirmations and observed no credit until depth returned. The co
 The disposable current and baseline journeys with the same simulator are recorded in
 `live/r3dev/summary.json` and `live/r3base/summary.json`.
 
+### D-99. W6 controls for channel coverage after a lost reply
+
+CNF-281 at the pin (`10-conformance-checklist.md:2114`) says “Order on one channel, resolve with
+a driver configured to query only the other, and assert the outcome is **not** resolved-absent.
+A driver that declares more than one channel and searches one fails.” PRV-38
+(`02-provider-contract.md:1196`) requires the union “over every ordering channel the driver can
+order through.” OPS-27 (`03-operation-lifecycle.md:556`) leaves the create unresolved when any
+search cannot be made authoritative. OPS-33 (`03-operation-lifecycle.md:1735`) releases the
+commitment after the negative window while the operation stays open.
+
+- `w6_one_channel` reads only the first declared channel. The union step must fail at
+  “resolution searches every declared channel,” with simulator journal entries for the union
+  engine's searches of the operation naming only `orders`.
+- `w6_incomplete_complete` treats the authority flag on a channel reply as true while preserving
+  the resource-array check and read-error handling. The incomplete step must fail at “incomplete
+  channel cannot establish absence,” with a non-authoritative `alternate` reply in the journal
+  and an engine trace corroborating the stored absent resolution. Both switches use
+  `test_defect` and are inert in the default build.
+- With ordinary behavior, `w6_channels` checks that the released commitment still has a
+  pending create and exactly one order. The same body and key return the original operation
+  (API-11, `04-api-contract.md:1008`), with no additional order request through the later
+  observed resolution. The forced unsearched close still checks the original no-search message.
+
+The literal CNF-281 probe changes the account's declared channel and channel list to
+`alternate` before the resolving engine starts. The original order and its accepted terms
+both say `orders`. In the scratch run with no injected defect, the operation was aged 61 s,
+`alternate` returned a complete empty result, and the engine committed `absent`. The simulator
+still had the original resource, with no attached machine in the store. The probe is kept
+outside the candidate in packet e1lr at `scratch/cnf281-reconfigured.patch`
+(SHA-256 `feed327014ecca209f6d2e0dbfdd40ed681882fad38c4a832ee7240f25068634`).
+The product repair was subsequently authorized in Q77 (D-100).
+
+Development runs on 2026-12-12 used Nix 2.35.6, rustc 1.97.1, cargo 1.97.0, Python 3.14.7
+and PostgreSQL 18.6. Each command ran through
+`sh /var/tmp/provisiond-manager/packet-e1lr/tools/cargoenv.sh nix develop --offline --command`.
+Times include shell setup, builds and cleanup. Paths in the evidence column are relative to packet
+e1lr, outside the repository. Harness commands received
+`--evidence` with the corresponding path. The probe and its final compilation ran in `scratch/cnf281`.
+
+| Command in the development shell | Exit | Wall (s) | Result | Evidence |
+|---|---:|---:|---|---|
+| `python3 -m py_compile tests/postgres/controls.py tests/postgres/harness.py tests/postgres/simulator.py tests/postgres/w6.py /var/tmp/provisiond-manager/packet-e1lr/scratch/cnf281/tests/postgres/w6.py` | 0 | 1.07 | pass | `runs/pycompile` |
+| `bash tools/check.sh` | 0 | 39.76 | pass, including the test-hooks build | `runs/gate` |
+| `python3 -m unittest discover -s tests/postgres -p 'test_*.py'` | 0 | 2.83 | pass | `runs/unit` |
+| `python3 -m py_compile tests/postgres/w6.py` | 0 | 0.75 | pass | `runs/probecompile` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 73.10 | fail, CNF-281 false absence | `runs/probe/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1` | 0 | 88.14 | pass | `runs/channels/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_skipped_passes --jobs 1` | 0 | 137.00 | pass | `runs/skipped/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_aged_wait_end --jobs 1` | 0 | 94.46 | pass | `runs/aged/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_unsearched_close --jobs 1` | 0 | 86.95 | pass, including refusal with the no-search message | `runs/unsearched/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_one_channel` | 1 | 76.05 | expected negative demonstration | `runs/one-channel/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_incomplete_complete` | 1 | 94.07 | expected negative demonstration | `runs/incomplete/evidence.json` |
+| `python3 tests/postgres/harness.py --phase controls --case w6_controls --jobs 1` | 0 | 204.80 | pass, all six controls recognized | `runs/controls/evidence.json` |
+
+The one-channel run's elapsed time uses its unit and exit record timestamps because its timing
+line was malformed. All focused runs recorded successful cleanup.
+
+### D-100. The order licence records the channel required for automatic resolution
+
+**2026-12-12, Q77.** The recorded decision was “A: fix in this packet (Recommended)”.
+The option shown called for searching the order's own channel or leaving resolution to the
+operator, within the same $120 list and 12-hour caps. The resolver still searches the full
+declared channel union when it can.
+
+At pin `948115098169b1c6ca88ce00671d3088d4061d1e`:
+
+- CNF-281 (`10-conformance-checklist.md:2114`) says “Order on one channel, resolve with a driver
+  configured to query only the other, and assert the outcome is **not** resolved-absent.”
+- PRV-38 (`02-provider-contract.md:1196`) says “The union MUST also be taken over every ordering
+  channel the driver can order through”.
+- OPS-27 (`03-operation-lifecycle.md:556`) requires “every ordering channel the driver reaches”
+  and leaves any search that “cannot be made authoritative” unresolved. Its separate
+  matched-and-gone route still requires the direct confirming read and the visibility window.
+- OPS-33 (`03-operation-lifecycle.md:1735`) says “Once a bounded negative window has elapsed,
+  the commitment MUST be closed and released in full even though the operation remains open”.
+  The qualification for a known in-progress order still applies.
+
+`license_order` records the channel used by the engine's order request in
+`request_summary.correlator.channel`, in the same transaction as the correlator and the
+`about_to_order_at` marker. The existing summary schema holds that field within
+`correlator`. There is no migration or backfill. The admission snapshot holds the channel
+known when the customer submitted the request, which can differ from the dispatcher's
+channel. A repeated licence under the same claim must retain the originally licensed channel.
+
+The resolver requires a search covering that recorded channel in addition to its ordinary
+authority checks. If the record is missing on an older row or the driver can no longer query
+the channel, the create stays open for operator resolution and the existing OPS-33 release
+applies to the unresolved negative search. The guard also applies before the resolver uses
+the separate OPS-27 matched-resource confirmation path.
+
+Coverage of the licensed channel gates settlement. An in-progress report or a positive
+single match awaiting confirmation still protects the commitment under OPS-27 and
+OPS-33. The W6 case includes older rows with each kind of positive evidence and checks
+the commitment after the negative window.
+
+A later complete listing showing two distinct matches supersedes the earlier
+single-match flag under OPS-27, even when the licensed channel is unknown.
+The expired commitment then releases while the duplicate stays open for the
+operator. An uncovered empty listing preserves the earlier positive evidence.
+
+Two distinct exact matches from authoritative replies establish a duplicate
+even if another channel fails or returns incomplete evidence. This can clear
+a retained single-match flag without making the search authoritative for
+settlement. The resolver records the channels that reported in-progress
+matches. A complete search with confirming evidence clears earlier progress
+only for source channels it actually covers. An authoritative duplicate can
+clear progress on a covered source when the licensed channel is unavailable.
+Older in-progress records without a source clear only when the search covers
+the licensed channel and confirms delivery. A partial reread preserves known
+progress, and fresh progress continues to protect the commitment.
+
+The focused `w6_channels_reconfigured` case verifies reconfiguration and the missing
+field on older rows. In the first Q77 run, a scratch patch removed the coverage guard
+to restore the old current-catalogue verdict. That patch is in packet e1lr at
+`scratch/cnf281-current-catalogue.patch`, SHA-256
+`965028d5c75c5f1ceeb082bc2952015c6cecea348814cdcef41286de1fd933fe`.
+
+Q77 development runs on 2026-12-12 used the same versions and development shell listed in
+D-99. All focused commands exercised the deployed binaries against PostgreSQL and the local
+simulators, with port base 25500 and an explicit `--evidence` path for each manifest. The
+intentional negative run used `scratch/cnf281-defect`; all other commands used the candidate
+worktree. Times include setup and cleanup.
+
+| Command in the development shell | Exit | Wall (s) | Result | Logs |
+|---|---:|---:|---|---|
+| `python3 -m py_compile tests/postgres/controls.py tests/postgres/harness.py tests/postgres/simulator.py tests/postgres/w6.py` | 0 | 1.30 | pass | `runs/q77-compile` |
+| `bash tools/check.sh` | 0 | 30.24 | pass, 76 Rust tests and the test-hooks build | `runs/q77-gate` |
+| `python3 -m unittest discover -s tests/postgres -p 'test_*.py'` | 0 | 2.73 | pass, 64 Python tests | `runs/q77-unit` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 0 | 85.20 | pass, reconfigured and legacy arms | `runs/q77-probe/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 58.76 | expected negative demonstration, complete other-channel listing | `runs/q77-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1` | 0 | 69.50 | pass, two-channel union and same-key replay | `runs/q77-channels/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_skipped_passes --jobs 1` | 0 | 84.46 | pass | `runs/q77-skipped/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_aged_wait_end --jobs 1` | 0 | 81.58 | pass | `runs/q77-aged/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_unsearched_close --jobs 1` | 0 | 59.07 | pass, expected no-search refusal | `runs/q77-unsearched/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_one_channel` | 1 | 53.12 | expected negative demonstration, one channel searched | `runs/q77-one/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_incomplete_complete` | 1 | 67.95 | expected negative demonstration, incomplete listing counted as complete | `runs/q77-incomplete/evidence.json` |
+| `python3 tests/postgres/harness.py --phase controls --case w6_controls --jobs 1` | 0 | 160.88 | pass, six expected negative demonstrations | `runs/q77-controls/evidence.json` |
+
+The W6 control group recorded all six intended failures as expected negative demonstrations: `w6_blind_repeat` (7.46 s), `w6_non_exact` (8.68 s), `w6_release_timeout` (8.89 s), `w6_skip_startup` (10.73 s), `w6_one_channel` (9.57 s), `w6_incomplete_complete` (11.19 s).
+
+The passing literal arm ordered once on `orders`, found only a complete empty `alternate`
+listing after the window, left the create open and released its commitment. The legacy-shaped
+arm also left the create open with the commitment released, despite a complete empty search of
+`orders`. The provider still had the original resource in both arms. The scratch run observed
+the resource still present and failed at “CNF-281 other-channel search cannot establish absence”
+after recording `absent`. All focused manifests recorded passing cleanup.
+
+The second candidate's development runs on 2026-12-12 used the same versions and
+development shell listed in D-99. All focused commands used local PostgreSQL and
+simulators, with port base 25500 and an explicit `--evidence` path. The catalogue,
+positive-evidence and cross-operation defects ran in separate patched scratch trees.
+All other commands used the candidate worktree. Times include setup and cleanup.
+
+| Command in the development shell | Exit | Wall (s) | Result | Logs |
+|---|---:|---:|---|---|
+| `python3 -m py_compile tests/postgres/controls.py tests/postgres/harness.py tests/postgres/simulator.py tests/postgres/w6.py` | 0 | 0.93 | pass | `runs/r2-compile` |
+| `bash tools/check.sh` | 0 | 25.38 | pass, 76 Rust tests and the test-hooks build | `runs/r2-gate` |
+| `python3 -m unittest discover -s tests/postgres -p 'test_*.py'` | 0 | 2.64 | pass, 64 Python tests | `runs/r2-unit` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 0 | 109.52 | pass, reconfigured and all legacy arms | `runs/r2-probe/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 100.84 | expected negative demonstration, complete other-channel listing | `runs/r2-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 97.32 | expected negative demonstration, positive evidence discarded | `runs/r2-progress-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1` | 1 | 103.71 | expected negative demonstration, order under a second operation ID | `runs/r2-cross-id-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1` | 0 | 76.71 | pass, two-channel union and same-key replay | `runs/r2-channels/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_skipped_passes --jobs 1` | 0 | 129.67 | pass | `runs/r2-skipped/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_aged_wait_end --jobs 1` | 0 | 109.96 | pass | `runs/r2-aged/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_unsearched_close --jobs 1` | 0 | 101.83 | pass, expected no-search refusal | `runs/r2-unsearched/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_one_channel` | 1 | 111.04 | expected negative demonstration, one channel searched | `runs/r2-one/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_incomplete_complete` | 1 | 104.40 | expected negative demonstration, incomplete listing counted as complete | `runs/r2-incomplete/evidence.json` |
+| `python3 tests/postgres/harness.py --phase controls --case w6_controls --jobs 1` | 0 | 225.54 | pass, six expected negative demonstrations | `runs/r2-controls/evidence.json` |
+
+The W6 control group recorded all six intended failures as expected negative demonstrations: `w6_blind_repeat` (11.01 s), `w6_non_exact` (11.46 s), `w6_release_timeout` (8.81 s), `w6_skip_startup` (9.04 s), `w6_one_channel` (10.53 s), `w6_incomplete_complete` (12.19 s).
+
+The complete empty listings left the reconfigured and legacy creates open with the
+commitment released. A reported in-progress legacy order and an exact legacy match
+each kept the original 43 sat commitment open, with settlement still left to the
+operator. In scratch, restoring the old catalogue-only policy recreated false
+absence. Discarding positive evidence recreated the premature release. Sending an
+extra order to the simulator under a different operation ID triggered the
+aggregate check “one order request through incomplete-channel recovery”. All
+focused manifests recorded passing cleanup. The intentional patches are recorded
+against the candidate source.
+
+| Scratch patch in packet e1lr | SHA-256 |
+|---|---|
+| `scratch/cnf281-defect-r2.patch` | `0eb2ffe5179601c14a6ab89b640257a0f952f96d8dbbca0daee3d9a7f2aa29bd` |
+| `scratch/cnf281-progress-defect.patch` | `57a879f29bb1b1c1a99e771ccdc98b8f45d02941c5e19ac1686157ba1a18f45b` |
+| `scratch/cnf281-cross-id-defect.patch` | `a9dca2912e6403bc0ccad712edb1e3fe21d01201b002ec6db66b13699fe74a86` |
+
+The third candidate's development runs on 2026-12-12 used the same versions and
+development shell listed in D-99. All focused commands used local PostgreSQL and
+simulators, with port base 25500 and an explicit `--evidence` path. The four
+intentional defects ran in separate patched scratch trees.
+All other commands used the candidate worktree. Times include setup and cleanup.
+The initial catalogue-defect attempt exited during compilation because the
+scratch patch removed a binding now used by the duplicate check. It produced no
+scenario result. The corrected scratch patch treats the catalogue as covered.
+
+| Command in the development shell | Exit | Wall (s) | Result | Logs |
+|---|---:|---:|---|---|
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 38.46 | scratch build failed, scenario did not run | `runs/r3-defect` |
+| `python3 -m py_compile tests/postgres/controls.py tests/postgres/harness.py tests/postgres/simulator.py tests/postgres/w6.py` | 0 | 1.47 | pass | `runs/r3-compile` |
+| `bash tools/check.sh` | 0 | 42.06 | pass, 76 Rust tests and the test-hooks build | `runs/r3-gate` |
+| `python3 -m unittest discover -s tests/postgres -p 'test_*.py'` | 0 | 2.52 | pass, 64 Python tests | `runs/r3-unit` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 0 | 95.49 | pass, reconfigured and all legacy arms | `runs/r3-probe/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 122.24 | expected negative demonstration, complete other-channel listing | `runs/r3-catalogue-red/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 117.28 | expected negative demonstration, duplicate kept reserved | `runs/r3-duplicate-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 108.44 | expected negative demonstration, positive evidence discarded | `runs/r3-progress-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1` | 1 | 116.70 | expected negative demonstration, order under a second operation ID | `runs/r3-cross-id-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1` | 0 | 109.54 | pass, two-channel union and same-key replay | `runs/r3-channels/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_skipped_passes --jobs 1` | 0 | 117.11 | pass | `runs/r3-skipped/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_aged_wait_end --jobs 1` | 0 | 100.32 | pass | `runs/r3-aged/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_unsearched_close --jobs 1` | 0 | 108.09 | pass, expected no-search refusal | `runs/r3-unsearched/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_one_channel` | 1 | 88.42 | expected negative demonstration, one channel searched | `runs/r3-one/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_incomplete_complete` | 1 | 83.07 | expected negative demonstration, incomplete listing counted as complete | `runs/r3-incomplete/evidence.json` |
+| `python3 tests/postgres/harness.py --phase controls --case w6_controls --jobs 1` | 0 | 255.08 | pass, six expected negative demonstrations | `runs/r3-controls/evidence.json` |
+
+The W6 control group recorded all six intended failures as expected negative demonstrations: `w6_blind_repeat` (24.58 s), `w6_non_exact` (20.47 s), `w6_release_timeout` (13.96 s), `w6_skip_startup` (15.53 s), `w6_one_channel` (32.63 s), `w6_incomplete_complete` (19.69 s).
+
+The complete empty listings left the reconfigured and legacy creates open with the
+commitment released. A reported in-progress legacy order and an exact legacy match
+each kept the original 43 sat commitment open, with settlement still left to the
+operator. A later complete listing with two exact matches cleared the single-match
+flag and let the expired commitment release without resolving the create.
+In scratch, restoring the old catalogue-only policy recreated false absence.
+Keeping the old single-match flag reproduced a commitment incorrectly left
+open. Discarding positive evidence recreated the premature release. Sending an
+extra order to the simulator under a different operation ID triggered the
+aggregate check “one order request through incomplete-channel recovery”. All
+focused manifests recorded passing cleanup. The intentional patches are recorded
+against the candidate source.
+
+| Scratch patch in packet e1lr | SHA-256 |
+|---|---|
+| `scratch/cnf281-catalogue-r3.patch` | `ccb074d615e029ddd495513851ec34ffa5a8d7dbad81af359a7b848209a7ad70` |
+| `scratch/cnf281-duplicate-r3.patch` | `dba88592925fb2ad30b22dbeb48a4e83ef9e71ba6dfd9f5d0639dcda14b2e89a` |
+| `scratch/cnf281-progress-r3.patch` | `3d1a1f038438e6ec171e49b50230c56b763de2e7f5657c17384770e46e536e43` |
+| `scratch/cnf281-cross-id-r3.patch` | `a9dca2912e6403bc0ccad712edb1e3fe21d01201b002ec6db66b13699fe74a86` |
+
+The additional funding repair's development runs used the same versions and
+development shell listed in D-99. All focused commands used local PostgreSQL and
+simulators, with port base 25500 and an explicit `--evidence` path. The six
+intentional defects ran in separate patched scratch trees. All other commands
+used the candidate worktree. Times include setup and cleanup.
+
+| Command in the development shell | Exit | Wall (s) | Result | Logs |
+|---|---:|---:|---|---|
+| `python3 -m py_compile tests/postgres/controls.py tests/postgres/harness.py tests/postgres/simulator.py tests/postgres/w6.py` | 0 | 1.16 | pass | `runs/r4-compile` |
+| `bash tools/check.sh` | 0 | 28.19 | pass, 76 Rust tests and the test-hooks build | `runs/r4-gate` |
+| `python3 -m unittest discover -s tests/postgres -p 'test_*.py'` | 0 | 3.02 | pass, 64 Python tests | `runs/r4-unit` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 0 | 136.71 | pass, reconfigured and all legacy arms | `runs/r4-probe/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 77.35 | expected negative demonstration, complete other-channel listing | `runs/r4-catalogue-red/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 94.89 | expected negative demonstration, duplicate kept stale progress | `runs/r4-old-progress-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 105.28 | expected negative demonstration, incomplete alternate protected a stale single match | `runs/r4-partial-duplicate-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 84.07 | expected negative demonstration, duplicate kept reserved | `runs/r4-duplicate-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 69.81 | expected negative demonstration, positive evidence discarded | `runs/r4-progress-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1` | 1 | 62.79 | expected negative demonstration, order under a second operation ID | `runs/r4-cross-id-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1` | 0 | 87.37 | pass, two-channel union and same-key replay | `runs/r4-channels/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_skipped_passes --jobs 1` | 0 | 103.09 | pass | `runs/r4-skipped/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_aged_wait_end --jobs 1` | 0 | 126.71 | pass | `runs/r4-aged/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_unsearched_close --jobs 1` | 0 | 104.65 | pass, expected no-search refusal | `runs/r4-unsearched/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_one_channel` | 1 | 71.66 | expected negative demonstration, one channel searched | `runs/r4-one/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_incomplete_complete` | 1 | 72.40 | expected negative demonstration, incomplete listing counted as complete | `runs/r4-incomplete/evidence.json` |
+| `python3 tests/postgres/harness.py --phase controls --case w6_controls --jobs 1` | 0 | 201.59 | pass, six expected negative demonstrations | `runs/r4-controls/evidence.json` |
+
+The W6 control group recorded all six intended failures as expected negative demonstrations: `w6_blind_repeat` (14.25 s), `w6_non_exact` (13.55 s), `w6_release_timeout` (14.28 s), `w6_skip_startup` (12.79 s), `w6_one_channel` (10.00 s), `w6_incomplete_complete` (11.27 s).
+
+The complete empty listings left the reconfigured and legacy creates open with the
+commitment released. A reported in-progress legacy order and an exact legacy match
+each kept the original 43 sat commitment open, with settlement still left to the
+operator. Two exact matches cleared a stale single-match flag even when the
+alternate reply was incomplete. A later complete search for a legacy order
+previously in progress cleared the stale progress flag on two confirmed
+matches. Each duplicate stayed open for the operator with 0 reserved sats.
+In scratch, restoring the old catalogue-only policy recreated false absence.
+Keeping either stale flag reproduced a commitment incorrectly left open.
+Discarding positive evidence recreated the premature release. Sending an
+extra order to the simulator under a different operation ID triggered the
+aggregate check “one order request through incomplete-channel recovery”. All
+focused manifests recorded passing cleanup. The intentional patches are recorded
+against the candidate source.
+
+| Scratch patch in packet e1lr | SHA-256 |
+|---|---|
+| `scratch/cnf281-catalogue-r4.patch` | `71c76568da2fb22719abeaafbbc9f0042b7dbef172d0ddcac597ee22b8f9d23f` |
+| `scratch/cnf281-old-progress-r4.patch` | `9f233439fb474b17b7a50d3fcdced9c9c1b2fd82c86d6426e3e291abc2b85860` |
+| `scratch/cnf281-partial-duplicate-r4.patch` | `e71b31e51c8075b80998ec3ebc3adb1416fb0dbad318bf1e67ef044bce74c54a` |
+| `scratch/cnf281-duplicate-r4.patch` | `662587dd230a97872d3b9fdac216fe1e6da0bc9a5ed19a9e78eaf0a26a3d1274` |
+| `scratch/cnf281-progress-r4.patch` | `8b5c0fa74a254dc64c16cdfefa78371cc06a6f2f3f99c25f3faaaa7da6402772` |
+| `scratch/cnf281-cross-id-r4.patch` | `c29ba5f948add7f4e2ade44e11f726a5025d60eaa3e17629fdbb9e7be2a05d9c` |
+
+The channel-specific progress repair's development runs used the same versions and
+development shell listed in D-99. All focused commands used local PostgreSQL and
+simulators, with port base 25500 and an explicit `--evidence` path. The eight
+intentional defects ran in separate patched scratch trees. All other commands
+used the candidate worktree. Times include setup and cleanup.
+
+| Command in the development shell | Exit | Wall (s) | Result | Logs |
+|---|---:|---:|---|---|
+| `python3 -m py_compile tests/postgres/controls.py tests/postgres/harness.py tests/postgres/simulator.py tests/postgres/w6.py` | 0 | 1.40 | pass | `runs/r5-compile` |
+| `bash tools/check.sh` | 0 | 41.47 | pass, 76 Rust tests and the test-hooks build | `runs/r5-gate` |
+| `python3 -m unittest discover -s tests/postgres -p 'test_*.py'` | 0 | 2.67 | pass, 64 Python tests | `runs/r5-unit` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 0 | 146.70 | pass, reconfigured and all legacy arms | `runs/r5-probe/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 108.90 | expected negative demonstration, complete other-channel listing | `runs/r5-catalogue-red/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 112.20 | expected negative demonstration, known dispatch-channel progress lost | `runs/r5-unsearched-order-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 108.70 | expected negative demonstration, legacy progress source ignored | `runs/r5-unsearched-progress-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 106.67 | expected negative demonstration, duplicate kept stale progress | `runs/r5-old-progress-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 149.26 | expected negative demonstration, incomplete alternate protected a stale single match | `runs/r5-partial-duplicate-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 127.94 | expected negative demonstration, duplicate kept reserved | `runs/r5-duplicate-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 123.10 | expected negative demonstration, positive evidence discarded | `runs/r5-progress-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1` | 1 | 94.95 | expected negative demonstration, order under a second operation ID | `runs/r5-cross-id-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1` | 0 | 86.50 | pass, two-channel union and same-key replay | `runs/r5-channels/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_skipped_passes --jobs 1` | 0 | 116.38 | pass | `runs/r5-skipped/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_aged_wait_end --jobs 1` | 0 | 100.53 | pass | `runs/r5-aged/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_unsearched_close --jobs 1` | 0 | 83.23 | pass, expected no-search refusal | `runs/r5-unsearched/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_one_channel` | 1 | 97.76 | expected negative demonstration, one channel searched | `runs/r5-one/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_incomplete_complete` | 1 | 96.39 | expected negative demonstration, incomplete listing counted as complete | `runs/r5-incomplete/evidence.json` |
+| `python3 tests/postgres/harness.py --phase controls --case w6_controls --jobs 1` | 0 | 362.58 | pass, six expected negative demonstrations | `runs/r5-controls/evidence.json` |
+
+The W6 control group recorded all six intended failures as expected negative demonstrations: `w6_blind_repeat` (54.53 s), `w6_non_exact` (37.47 s), `w6_release_timeout` (30.82 s), `w6_skip_startup` (30.31 s), `w6_one_channel` (28.55 s), `w6_incomplete_complete` (31.83 s).
+
+The complete empty listings left the reconfigured and legacy creates open with the
+commitment released. A reported in-progress legacy order and an exact legacy match
+each kept the original 43 sat commitment open, with settlement still left to the
+operator. Two exact matches cleared a stale single-match flag even when the
+alternate reply was incomplete. A later complete search for a legacy order
+previously in progress cleared the stale progress flag on two confirmed
+matches on the channel that had reported progress. Each of these duplicates
+stayed open for the operator with 0 reserved sats. In both reconfigured
+in-progress arms, `orders` supplied the progress report and a later complete
+search on `alternate` supplied the duplicates. Each kept 43 sats reserved.
+Scratch copies that ignored the source released the commitments too early.
+In scratch, restoring the old catalogue-only policy recreated false absence.
+Keeping either stale flag reproduced a commitment incorrectly left open.
+Discarding positive evidence recreated the premature release. Sending an
+extra order to the simulator under a different operation ID triggered the
+aggregate check “one order request through incomplete-channel recovery”. All
+focused manifests recorded passing cleanup. The intentional patches are recorded
+against the candidate source.
+
+| Scratch patch in packet e1lr | SHA-256 |
+|---|---|
+| `scratch/cnf281-catalogue-r5.patch` | `e08a9b161e122f6997f1f436f96c7e2b819c7bb28420f7f08c3c5be74f4af84c` |
+| `scratch/cnf281-unsearched-order-r5.patch` | `9a4d30833b0a3ffe9e6684c32fd63fef6659f57a60edcd6dba550ebb1570405f` |
+| `scratch/cnf281-unsearched-progress-r5.patch` | `b8d923bfd3c2d470429af4c24a253e0a32ff9fdd5595b5bda4ce316c6515a7b9` |
+| `scratch/cnf281-old-progress-r5.patch` | `6d8186398c2c1438d8172c6fbd5bff2ea4cbddd10a4a07339cd9bcc01e35a80e` |
+| `scratch/cnf281-partial-duplicate-r5.patch` | `85cb3f143c14f147c368a99bc37501080f6c49740bb6e7c0ff1a24187abf3c02` |
+| `scratch/cnf281-duplicate-r5.patch` | `04ce4f0b3dcd83165d2901cf6aad36fb8962702759d6156ac5cf0190ab3836d2` |
+| `scratch/cnf281-progress-r5.patch` | `13390aa59e787bb8a03aeaef2c2723b5dec2d8ea7ba4a70bb61b1b3fa1b4d669` |
+| `scratch/cnf281-cross-id-r5.patch` | `c653b9c4d6a13d21e8f9a91b22c1510b02085161d5bccb6fdd588913fb1d9801` |
+
+The subsequent OPS-33 repair clears progress from a covered source on an
+authoritative duplicate listing even when the licensed channel is unsearched.
+The `alternate-progress` arm in `w6_channels_reconfigured` licenses the order
+on `orders` and obtains an authoritative in-progress report on `alternate`
+after the negative window. The next authoritative `alternate` reply confirms
+two distinct exact matches and reports no current progress. The repaired
+resolver releases the 43-sat commitment and leaves the create open for the
+operator. The simulator journal records one order request through both searches.
+The scratch copy restores the old guard and leaves all 43 sats reserved. That run fails
+the duplicate-release assertion after seeing the same evidence. The two
+existing cases still retain 43 sats when the search omits the channel that
+reported progress, with and without a recorded order channel.
+
+The repair used the D-99 tool versions and development shell. The focused
+commands used the simulator and PostgreSQL, port base 25500 and the evidence
+paths shown below. Times include setup and cleanup. Only the expected
+negative `r6-alternate-progress-defect` used a scratch copy of the prior
+resolver with the new test. Its patch relative to the repaired source is
+`scratch/cnf281-alternate-progress-r6.patch` in packet e1lr, SHA-256
+`b3b62e3ea2bf18f490f1ff722e753db48775bcc9ffc941a2903f76b3bcdfaeaf`.
+
+| Command in the development shell | Exit | Wall (s) | Result | Logs |
+|---|---:|---:|---|---|
+| `python3 -m py_compile tests/postgres/controls.py tests/postgres/harness.py tests/postgres/simulator.py tests/postgres/w6.py` | 0 | 1.35 | pass | `runs/r6-compile` |
+| `bash tools/check.sh` | 0 | 31.67 | pass, 76 Rust tests and the test-hooks build | `runs/r6-gate` |
+| `python3 -m unittest discover -s tests/postgres -p 'test_*.py'` | 0 | 2.99 | pass, 64 Python tests | `runs/r6-unit` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 0 | 128.63 | pass, covered source releases and omitted source retains | `runs/r6-probe/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_reconfigured --jobs 1` | 1 | 147.32 | expected negative demonstration, stale alternate progress kept 43 sats | `runs/r6-alternate-progress-defect/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1` | 0 | 96.08 | pass, complete union and same-key replay | `runs/r6-channels/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_skipped_passes --jobs 1` | 0 | 126.13 | pass | `runs/r6-skipped/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_aged_wait_end --jobs 1` | 0 | 105.51 | pass | `runs/r6-aged/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels_unsearched_close --jobs 1` | 0 | 87.83 | pass, expected no-search refusal | `runs/r6-unsearched/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_one_channel` | 1 | 86.89 | expected negative demonstration, one channel searched | `runs/r6-one/evidence.json` |
+| `python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1 --defect w6_incomplete_complete` | 1 | 97.20 | expected negative demonstration, incomplete reply counted as complete | `runs/r6-incomplete/evidence.json` |
+| `python3 tests/postgres/harness.py --phase controls --case w6_controls --jobs 1` | 0 | 232.73 | pass, six expected negative demonstrations | `runs/r6-controls/evidence.json` |
+
+The W6 control set verified these six intended failures and their activations: `w6_blind_repeat` (12.52 s), `w6_non_exact` (18.41 s), `w6_release_timeout` (8.97 s), `w6_skip_startup` (9.38 s), `w6_one_channel` (11.96 s), `w6_incomplete_complete` (15.03 s).
+
 ## Open
 
 

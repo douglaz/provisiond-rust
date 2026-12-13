@@ -323,17 +323,20 @@ impl Engine {
         self.order_step(c, component, e, 7).await?;
         d.client.validate(r, descriptor, current, &c.id)?;
         self.order_step(c, component, e, 8).await?;
+        let channel = descriptor["channel"].as_str().context("ordering channel")?;
         if crate::store::test_defect("w4_ack") {
             d.client.call(component,descriptor,"/order",&json!({"account":account,"operation":c.id,"correlator":c.id,"channel":descriptor["channel"],"request":r})).await?;
             component.trace(json!({"event":"defect_ack_boundary_bypassed","operation":c.id}));
         }
         let claim = c.clone();
+        let licensed_channel = channel.to_owned();
         let licensed = self
             .transaction_stoppable(
                 component,
                 &mut move |tx| {
                     let claim = claim.clone();
-                    Box::pin(async move { tx.license_order(&claim).await })
+                    let channel = licensed_channel.clone();
+                    Box::pin(async move { tx.license_order(&claim, &channel).await })
                 },
                 Some(&e.stopped),
                 None,
@@ -359,7 +362,7 @@ impl Engine {
         .into_iter()
         .filter_map(|key| r.get(key).map(|value| (key.to_owned(), value.clone())))
         .collect();
-        let command = json!({"account":account,"operation":c.id,"correlator":c.id,"channel":descriptor["channel"],"request":forwarded});
+        let command = json!({"account":account,"operation":c.id,"correlator":c.id,"channel":channel,"request":forwarded});
         // PRV-9 temporary-key mode is a real branch; it is separately exercised.
         let owned_key = if descriptor["temporary_keys"] == true {
             self.credential_mutation(c, component, d, "/keys", &command, e)

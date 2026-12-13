@@ -679,7 +679,8 @@ def incomplete_search(w,p,op,account):
     proofs=[e for e in journal if e['stage']=='evidence_control_activated' and e['value'].get('operation')==op]
     posted=proofs[-1]['sequence'] if proofs and proofs[-1]['value'].get('incomplete_channel')=='alternate' else None
     replied=posted is not None and any(e['stage']=='resolution_evidence_returned' and e.get('command')==op
-        and e['sequence']>posted and e['authoritative'] is False and e['timestamp']<closed for e in journal)
+        and e['channel']=='alternate' and e['sequence']>posted and e['authoritative'] is False
+        and e['timestamp']<closed for e in journal)
     refused=set();searches=[]
     for e in events(p):
         if e.get('event')=='resolution_read_refused' and e.get('operation')==op:refused.add(e.get('channel'))
@@ -703,8 +704,20 @@ def wider_window(w,op,account):
     w.h.event('w6_forced_window',operation=op,account=account,sample_seconds='age since wait end plus 60',basis='one recorded sample widens the account window after the step read it; declaration and ordinary bounds unchanged')
 
 
+def order_request_count(w):
+    return sum(e['path']=='/order' for e in w.external()['events'] if e['stage']=='request_received')
+
+
+def age_past_search_windows(w,op):
+    aged=int(w.h.sql(f"SELECT greatest(61,ceil(greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))::bigint+1) FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account WHERE o.id='{op}'"))
+    w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-{aged}*interval '1 second' WHERE id='{op}'")
+    return aged
+
+
 def channels(w,force=None):
-    t,_,op,hold=lost(w,'all-channels',search='normal')
+    key='all-channels'
+    before_create=order_request_count(w)
+    t,body,op,hold=lost(w,key,search='normal')
     if force=='aged':
         # pvr-jp4o forcing: the setup since lost() set wait end took past OPS-33's 60 s negative window.
         w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
@@ -715,6 +728,7 @@ def channels(w,force=None):
     other=dict(resource,channel='alternate',external_id=resource['external_id']+'-independent-candidate')
     proof(w,op,channels={'orders':[resource],'alternate':[other]})
     if force=='skipped':proof(w,op,channels={'orders':[resource],'alternate':[other]},incomplete_channel='alternate')
+    before_union=external(w,op)[-1]['sequence']
     # pvr-jp4o, OPS-33/PRV-36: the commitment closes 60 s after wait end, and the first search
     # waits the effective window from it. Set it just before this engine starts, as before the
     # incomplete-channel step below, so setup time since lost() counts against neither.
@@ -730,31 +744,188 @@ def channels(w,force=None):
     # OPS-33 closes the commitment 60 s after wait end; it must still be open here so the
     # incomplete-channel step below is the one that closes it.
     state=snapshot(w,op);machines=state['machines'];commitment=state['commitment']['state'];earlier=[e['evidence'] for e in incomplete]
+    searched=sorted({e['channel'] for e in external(w,op) if e['sequence']>before_union
+        and e['stage']=='request_received' and e['path']=='/search' and e['resolution'] is True})
+    w.h.event('w6_channel_union_search',operation=op,searched_channels=searched,machines=machines,
+        commitment=commitment,evidence=seen['evidence'],incomplete_searches=earlier)
     assert seen['evidence']['matches']==2 and not machines and commitment=='open' and not pending(w,op)['machines'],(
-        f"complete two-channel search: matches={seen['evidence']['matches']} machines={machines} commitment={commitment} evidence={seen['evidence']} earlier incomplete searches={earlier}")
+        'resolution searches every declared channel')
     checkpoint(w,op,'union across both channels before cardinality; one purchase, independently seeded second candidate',evidence=seen['evidence'],incomplete_searches=earlier)
     proof(w,op,channels={'orders':[],'alternate':[]},incomplete_channel='alternate')
     # pvr-4fyf, OPS-33/PRV-36: OPS-33 closes the commitment 60 s after wait end with no read, while
     # PRV-36 forbids the read inside the account's effective window, which no bound keeps below 61 s
     # (samples only widen it, STO-53). Age the wait end past both, the window read now with no engine
     # running, so the first pass of the engine below is due to search op before it closes the commitment.
-    aged=int(w.h.sql(f"SELECT greatest(61,ceil(greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))::bigint+1) FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account WHERE o.id='{op}'"))
-    w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-{aged}*interval '1 second' WHERE id='{op}'")
+    aged=age_past_search_windows(w,op)
     w.h.event('w6_fixture_clock',operation=op,negative_seconds=60,elapsed_seconds=aged,basis='past the negative window and the effective window read before the incomplete-channel engine start; ordinary bounds unchanged')
     if force=='unsearched':wider_window(w,op,t['account'])
     p=w.start_engine();eventually(lambda:snapshot(w,op)['commitment']['state']=='closed')
     search,searches,alternate=incomplete_search(w,p,op,t['account'])
     w.stop_engine()
-    w.h.event('w6_incomplete_channel_search',operation=op,aged_seconds=aged,search=search,searches=searches,alternate=alternate)
+    resolution=snapshot(w,op)['operation']['resolution']
+    absent_recorded=any(e['operation']==op and e['resolution']=='absent' and e['affected'] is True
+        for e in events(p,'resolution_recorded'))
+    w.h.event('w6_incomplete_channel_search',operation=op,aged_seconds=aged,search=search,searches=searches,
+        alternate=alternate,resolution=resolution,absent_recorded=absent_recorded)
+    assert resolution is None,'incomplete channel cannot establish absence'
     assert search,(f"{UNSEARCHED}: OPS-33 closed it while PRV-36 skipped the read; searches of op that engine traced "
         f"before its first pass of op's account ended={searches}; alternate channel evidence={alternate}")
-    assert pending(w,op)['operation']['resolution'] is None,'incomplete channel cannot establish absence'
+    pending(w,op)
     if force=='unsearched':return
+    # OPS-28/33 and API-11: a released commitment leaves the create open, with one order and the same replay.
+    one_purchase(w,op)
+    before_replay=order_request_count(w)
+    replay=w.request('POST','/v1/machines',body,t,key,status=202)
+    after_replay=order_request_count(w)
+    w.h.event('w6_pending_create_replay',operation=op,replayed_operation=replay.get('id'),
+        order_requests_before_create=before_create,order_requests_before_replay=before_replay,
+        order_requests_after_replay=after_replay)
+    assert before_replay==before_create+1,'one order request through incomplete-channel recovery'
+    assert replay.get('id')==op,'replaying the pending create returns the same operation'
+    assert after_replay==before_create+1,'replaying the pending create sends no order request'
     proof(w,op,channels={'orders':[resource],'alternate':[dict(resource,channel='alternate')]})
     hold_step=w.control/'hold-step-101';hold_step.touch();w.start_engine();w.wait_status(op,'succeeded');w.stop_engine();hold_step.unlink()
     assert len(snapshot(w,op)['machines'])==1,'same external identity across channels deduplicates before cardinality'
     one_purchase(w,op)
+    assert order_request_count(w)==before_create+1,'replaying the pending create sends no order request'
     w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(original),t['account']))
+
+
+def cnf281_duplicate_after_positive(w,op,account,descriptor,purchase,arm,before_create):
+    before=external(w,op)[-1]['sequence']
+    incomplete=arm=='legacy-single-match-incomplete'
+    unsearched_progress=arm.endswith('reconfigured-in-progress')
+    alternate_only=unsearched_progress or arm=='alternate-progress'
+    matching_channel='alternate' if alternate_only else 'orders'
+    channels=['orders','alternate'] if incomplete else [matching_channel]
+    if incomplete or alternate_only:
+        descriptor=dict(descriptor,channel=matching_channel,channels=channels)
+        w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(descriptor),account))
+    if alternate_only:
+        other=dict(purchase,channel='alternate')
+        duplicate=dict(other,external_id=other['external_id']+'-duplicate')
+        proof(w,op,channels={'alternate':[other,duplicate]})
+    else:
+        proof(w,op,search='many',incomplete_channel='alternate' if incomplete else None)
+    p=w.start_engine()
+    eventually(lambda:any(e['provider_account']==account for e in events(p,'account_pass_complete')))
+    w.stop_engine()
+    state=pending(w,op)
+    replies=[e for e in external(w,op) if e['stage']=='resolution_evidence_returned'
+        and e['sequence']>before]
+    evidence=state['operation']['error']['details']['reconciliation']
+    order_requests=order_request_count(w)-before_create
+    w.h.event('w6_cnf281_duplicate_after_match',operation=op,arm=arm,search_replies=replies,
+        reconciliation=evidence,status=state['operation']['status'],
+        resolution=state['operation']['resolution'],order_requests=order_requests,
+        commitment=state['commitment']['state'],
+        reserved_sats=state['commitment']['reserved_sats'])
+    assert {e['channel'] for e in replies}==set(channels),'probe must exercise the declared channels'
+    assert all(e['authoritative'] is True and len({r['external_id'] for r in e['resources']})==2
+        for e in replies if e['channel']==matching_channel),(
+        'probe requires two distinct matches on the declared channel')
+    if incomplete:
+        assert all(e['authoritative'] is False and e['resources']==[]
+            for e in replies if e['channel']=='alternate'),'probe requires an incomplete alternate reply'
+    if arm=='alternate-progress':
+        assert all(e['search']=='normal' for e in replies),'duplicate reply reports no current progress'
+        assert order_requests==1,'one order request through duplicate recovery'
+    if unsearched_progress:
+        assert evidence['matches']==2 and not evidence['single_match'],'two exact matches supersede single-match evidence'
+        assert evidence['in_progress'] is True and state['commitment']['state']=='open' and state['commitment']['reserved_sats']==43,(
+            'OPS-33 retains known progress on an unsearched channel')
+        assert evidence.get('in_progress_channels')==['orders'],'progress retains its source channel'
+    else:
+        assert evidence['matches']==2 and not evidence['single_match'] and not evidence['in_progress'] and state['commitment']['state']=='closed' and state['commitment']['reserved_sats']==0,(
+            'OPS-33 releases the commitment when the search confirms duplicate matches')
+    one_purchase(w,op)
+
+
+def cnf281_uncovered(w,account,arm,search):
+    legacy=arm.startswith('legacy-')
+    before_create=order_request_count(w)
+    _,_,op,hold=lost(w,'cnf281-'+arm,search=search)
+    purchase=next(e['value'] for e in external(w,op) if e['stage']=='resource_created')
+    assert purchase['account']==account and purchase['channel']=='orders'
+    summary=snapshot(w,op)['operation']['request_summary']
+    licensed=summary['correlator'].get('channel')
+    original=json.loads(w.h.sql(f"SELECT descriptor FROM provisiond.provider_accounts WHERE account='{account}'"))
+    channel='alternate' if arm in ('reconfigured','alternate-progress') else 'orders'
+    descriptor=dict(original,channel=channel,channels=[channel])
+    try:
+        if legacy:
+            # An older licence has only the correlator kind and value.
+            w.h.sql(f"UPDATE provisiond.operations SET request_summary=request_summary #- '{{correlator,channel}}' WHERE id='{op}'")
+        w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(descriptor),account))
+        aged=age_past_search_windows(w,op)
+        p=w.start_engine();hold.unlink()
+        eventually(lambda:any(e['provider_account']==account for e in events(p,'account_pass_complete')))
+        w.stop_engine()
+        final=snapshot(w,op)
+        journal=w.external()
+        replies=[e for e in journal['events'] if e.get('command')==op
+            and e['stage']=='resolution_evidence_returned']
+        present=journal['resources'][purchase['external_id']]['present']
+        recorded=[e for e in events(p,'resolution_recorded') if e['operation']==op]
+        operation=final['operation']
+        stored=operation['request_summary']['correlator'].get('channel')
+        evidence=(operation['error']['details'].get('reconciliation',{})
+            if operation['resolution'] is None else {})
+        w.h.event('w6_cnf281_reconfigured',operation=op,arm=arm,ordered_channel=purchase['channel'],
+            licensed_channel=licensed,stored_channel=stored,declared_channels=[channel],
+            aged_seconds=aged,search_replies=replies,provider_resource_present=present,recorded=recorded,
+            status=operation['status'],resolution=operation['resolution'],reconciliation=evidence,
+            commitment=final['commitment']['state'],reserved_sats=final['commitment']['reserved_sats'],
+            machines=len(final['machines']))
+        assert replies and {e['channel'] for e in replies}=={channel} and all(
+            e['authoritative'] is True and e['search']==search for e in replies),(
+            'probe requires a complete search of only the declared channel')
+        if arm.startswith('legacy-single-match'):
+            assert all([r['external_id'] for r in e['resources']]==[purchase['external_id']]
+                for e in replies),'probe requires one exact provider match'
+        else:
+            assert all(e['resources']==[] for e in replies),'probe requires an empty resource listing'
+        assert present is True,'probe lost the original orders-channel resource'
+        one_purchase(w,op)
+        assert operation['resolution'] is None,(
+            'CNF-281 unrecorded order channel cannot establish absence' if legacy else
+            'CNF-281 other-channel search cannot establish absence')
+        assert licensed=='orders' and stored==(None if legacy else 'orders'),(
+            'order licence records the dispatch channel and reconciliation preserves it')
+        assert operation['status']=='needs_reconciliation' and not final['machines']
+        if search=='in_progress' or legacy and search=='normal':
+            marker='in_progress' if search=='in_progress' else 'single_match'
+            assert evidence.get(marker) is True and final['commitment']['state']=='open' and final['commitment']['reserved_sats']==43,(
+                'OPS-33 retains the commitment while positive evidence awaits resolution')
+            if search=='in_progress':
+                assert evidence.get('in_progress_channels')==[channel],'progress records the searched channel'
+            cnf281_duplicate_after_positive(w,op,account,descriptor,purchase,arm,before_create)
+        else:
+            assert final['commitment']['state']=='closed' and final['commitment']['reserved_sats']==0,(
+                'OPS-33 releases the commitment while the create remains open')
+    finally:
+        w.stop_engine()
+        if hold.exists():hold.unlink()
+        w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(original),account))
+
+
+def cnf281_reconfigured(w):
+    """CNF-281: empty listings cannot settle a lost reply with unproven channel coverage."""
+    from w6_continuation import dedicated_account
+    from w6_forced_waits import retire
+    account='sim-cnf281'
+    saved=dedicated_account(w,account)
+    try:
+        cnf281_uncovered(w,account,'reconfigured','normal')
+        cnf281_uncovered(w,account,'legacy-empty','empty')
+        cnf281_uncovered(w,account,'legacy-single-match','normal')
+        cnf281_uncovered(w,account,'legacy-in-progress','in_progress')
+        cnf281_uncovered(w,account,'legacy-single-match-incomplete','normal')
+        cnf281_uncovered(w,account,'reconfigured-in-progress','in_progress')
+        cnf281_uncovered(w,account,'legacy-reconfigured-in-progress','in_progress')
+        cnf281_uncovered(w,account,'alternate-progress','in_progress')
+    finally:
+        retire(w,account,saved)
 
 from w6_edges import measurement,episode_order,meter_edges,default_hooks
 
@@ -788,6 +959,8 @@ from w6_forced_waits import CHANNELS_FORCED,EPISODE_FORCED
 CASES[CASES.index('w6_read_stamps')+1:CASES.index('w6_read_stamps')+1]=list(CHANNELS_FORCED)
 CASES[CASES.index('w6_episode_order')+1:CASES.index('w6_episode_order')+1]=list(EPISODE_FORCED)
 SCENARIOS.update(CHANNELS_FORCED);SCENARIOS.update(EPISODE_FORCED)
+CASES.insert(CASES.index('w6_channels')+1,'w6_channels_reconfigured')
+SCENARIOS['w6_channels_reconfigured']=cnf281_reconfigured
 
 def w6(h,case=None,defect=None):
     global eventually,http

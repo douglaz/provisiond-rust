@@ -788,10 +788,14 @@ def worker_refusals(w,t):
     h.results.append(dict(test='W4-worker-first-refusals-and-zero-unit',result='pass',cases=len(cases)))
 
 
+# OPS-43 step 8: identify the licence write independently of the SET layout.
+ORDER_LICENCE_WRITE = "correlator_kind=COALESCE(correlator_kind,'operation_uuid')"
+
+
 def licensing(w,t):
     h=w.h;w.stop_engine()
     op=w.request('POST','/v1/machines',w.create_body(t),t,'licensing-ack-test',status=202)['id']
-    gate=h.proxy.arm('SET correlator_kind=COALESCE','send')
+    gate=h.proxy.arm(ORDER_LICENCE_WRITE,'send')
     w.start_engine();connection=gate.wait()
     reply=h.proxy.arm('store COMMIT','commit_reply',session=connection['pid']);gate.release();reply.wait()
     assert h.sql(f"SELECT about_to_order_at IS NOT NULL FROM provisiond.operations WHERE id='{op}'")=='t'
@@ -1027,7 +1031,7 @@ def lost_ack_refusals(w):
     w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]})
     for target in ['account','tenant']:
         op=w.request('POST','/v1/machines',w.create_body(t),t,'lost-ack-refusal-'+target,status=202)['id']
-        statement=h.proxy.arm('SET correlator_kind=COALESCE','send');w.start_engine();connection=statement.wait()
+        statement=h.proxy.arm(ORDER_LICENCE_WRITE,'send');w.start_engine();connection=statement.wait()
         reply=h.proxy.arm('store COMMIT','commit_reply',session=connection['pid']);statement.release();reply.wait()
         marker=h.sql(f"SELECT correlator_value||':'||about_to_order_at FROM provisiond.operations WHERE id='{op}'")
         if target=='account':h.sql(f"UPDATE provisiond.provider_account_status SET status='account_unreachable' WHERE provider_account='{account}'")
