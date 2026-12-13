@@ -124,7 +124,8 @@ def verification_stop(w,only=None):
             assert stored['error']['details'].get('provider_identifiers')==expected, 'OPS-13 survived verification stop must preserve learned provider identifiers in stored error.details'
             assert stored['error']==view['error'] and stored['error']['details']['accepted'] is True
             assert stored['error']['details']['attempted']=='create_machine'
-            assert stored['summary']==dict(admitted['summary'],correlator={'kind':'operation_uuid','value':op})
+            correlator=dict(kind='operation_uuid',value=op,channel=order[2]['value']['channel'])
+            assert stored['summary']==dict(admitted['summary'],correlator=correlator)
             assert stored['correlator']==op and stored['summary']['offer']['offer_id']=='test-small'
             assert stored['summary']['setup_fee'] and stored['summary']['first_unit']
             assert stored['request_purged'] and stored['result'] is None and stored['machine'] is None
@@ -324,7 +325,8 @@ def accepted_identifiers(w):
             assert stored['error']['details']['attempted']=='create_machine'
             if mode=='search_throttle':assert stored['error']['details']['retry_after_ms']==1000
             if mode=='get_error':assert stored['error']['details']['status']==404
-            assert stored['summary']==dict(admitted['summary'],correlator={'kind':'operation_uuid','value':op})
+            correlator=dict(kind='operation_uuid',value=op,channel=order[2]['value']['channel'])
+            assert stored['summary']==dict(admitted['summary'],correlator=correlator)
             assert stored['correlator']==op
             assert stored['summary']['offer']['offer_id']=='test-small'
             assert stored['summary']['setup_fee'] and stored['summary']['first_unit']

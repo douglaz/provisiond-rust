@@ -89,7 +89,8 @@ def read_deadline(w):
             if path in ('/get','/search'):
                 assert stored['error']['kind']=='timeout' and stored['error']['retryable'] is False
                 details=stored['error']['details'];external=orders[0]['sequence']
-                created=next(e['resource'] for e in records if e['stage']=='resource_created')
+                resource=next(e for e in records if e['stage']=='resource_created')
+                created=resource['resource']
                 assert created=='SIMULATOR-RESOURCE-'+str(external)
                 identifiers={'order_reply':[created]}
                 if path=='/get':identifiers['search']=[created]
@@ -100,7 +101,8 @@ def read_deadline(w):
                     expected_details['reconciliation']=dict(authoritative=True,matches=1,single_match=True,in_progress=False)
                 assert details==expected_details
                 view=w.operation_reads(t,op,'timeout',False,details)
-                assert stored['summary']==dict(admitted['summary'],correlator={'kind':'operation_uuid','value':op})
+                correlator=dict(kind='operation_uuid',value=op,channel=resource['value']['channel'])
+                assert stored['summary']==dict(admitted['summary'],correlator=correlator)
                 assert stored['request_purged'] and stored['result'] is None and stored['machine'] is None
                 assert stored['reserved']==43 and stored['commitment_state']=='open' and stored['debits']==0
                 assert h.sql(f"SELECT to_jsonb(c) FROM provisiond.commitments c WHERE operation_id='{op}'")==commitment
