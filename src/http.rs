@@ -109,3 +109,129 @@ pub(crate) async fn call(
   Ok(serde_json::from_slice(&bytes[at+4..])?)
  }).await.context("simulator call deadline")?
 }
+
+pub(crate) struct SignedReply {
+    pub status: Option<u16>,
+    pub sent: bool,
+    pub body: std::io::Result<Vec<u8>>,
+}
+
+/// PRV-5: preserve whether bytes left the client and any final status line received.
+pub(crate) async fn call_signed(
+    address: SocketAddr,
+    request: &Request,
+    deadline: tokio::time::Instant,
+) -> SignedReply {
+    use std::io::{Error, ErrorKind};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    const MAX_HEADERS: u64 = 16_384;
+    const MAX_BODY: u64 = 2_097_152;
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid provider HTTP response");
+    let mut status = None;
+    let mut sent = false;
+    let body = tokio::time::timeout_at(deadline, async {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::from(ErrorKind::TimedOut));
+        }
+        if !address.ip().is_loopback() || address.port() == 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid loopback address",
+            ));
+        }
+        let stream = TcpStream::connect(address).await?;
+        // HTTP/1.0 tells the server to use a length or close framing, without chunking.
+        let mut head = format!("{} {} HTTP/1.0\r\n", request.method, request.target);
+        for (key, value) in &request.headers {
+            head.push_str(&format!("{key}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        for mut remaining in [head.as_bytes(), request.body.as_slice()] {
+            while !remaining.is_empty() {
+                stream.writable().await?;
+                // PRV-5: readiness can resume after the timer has expired.
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Error::from(ErrorKind::TimedOut));
+                }
+                match stream.try_write(remaining) {
+                    Ok(0) => return Err(Error::from(ErrorKind::WriteZero)),
+                    Ok(written) => {
+                        sent = true;
+                        remaining = &remaining[written..];
+                    }
+                    Err(failure) if failure.kind() == ErrorKind::WouldBlock => continue,
+                    Err(failure) => return Err(failure),
+                }
+            }
+        }
+
+        let mut stream = BufReader::new(stream).take(MAX_HEADERS);
+        let mut line = Vec::new();
+        stream.read_until(b'\n', &mut line).await?;
+        if !line.ends_with(b"\r\n") {
+            return Err(Error::from(ErrorKind::UnexpectedEof));
+        }
+        let start = std::str::from_utf8(&line[..line.len() - 2]).map_err(|_| invalid())?;
+        let mut parts = start.splitn(3, ' ');
+        if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+            return Err(invalid());
+        }
+        let code = parts
+            .next()
+            .filter(|p| p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse().ok())
+            .filter(|code| (200..600).contains(code))
+            .ok_or_else(invalid)?;
+        status = Some(code);
+        if !(200..300).contains(&code) {
+            // PRV-7: an HTTP error needs only the status. Discard all provider text.
+            return Ok(Vec::new());
+        }
+
+        let mut length = None;
+        loop {
+            line.clear();
+            stream.read_until(b'\n', &mut line).await?;
+            if line == b"\r\n" {
+                break;
+            }
+            if !line.ends_with(b"\r\n") {
+                return Err(if stream.limit() == 0 {
+                    invalid()
+                } else {
+                    Error::from(ErrorKind::UnexpectedEof)
+                });
+            }
+            let header = std::str::from_utf8(&line).map_err(|_| invalid())?;
+            let (key, value) = header.split_once(':').ok_or_else(invalid)?;
+            if key.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(invalid());
+            }
+            if key.eq_ignore_ascii_case("content-length") {
+                let len = value.trim().parse::<u64>().map_err(|_| invalid())?;
+                if length.replace(len).is_some() || len > MAX_BODY {
+                    return Err(invalid());
+                }
+            }
+        }
+        let mut body = Vec::new();
+        let has_no_body = matches!(code, 204 | 205);
+        let length = if has_no_body { Some(0) } else { length };
+        stream
+            .into_inner()
+            .take(length.unwrap_or(MAX_BODY + 1))
+            .read_to_end(&mut body)
+            .await?;
+        if length.is_some_and(|len| body.len() as u64 != len) {
+            return Err(Error::from(ErrorKind::UnexpectedEof));
+        }
+        if body.len() as u64 > MAX_BODY {
+            return Err(invalid());
+        }
+        Ok(body)
+    })
+    .await
+    .unwrap_or_else(|_| Err(Error::from(ErrorKind::TimedOut)));
+    SignedReply { status, sent, body }
+}

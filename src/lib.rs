@@ -6,11 +6,12 @@
 pub mod engine;
 pub mod entry;
 pub mod ledger;
+pub mod lnvps;
 pub mod store;
 pub mod wire;
 
 /// The specification commit this crate is written against.
-pub const SPEC_COMMIT: &str = "d0847f7e2f809f80896b836a4e5635d4b21d2bf2";
+pub const SPEC_COMMIT: &str = "3e5fb4446a957ce8d9c55d9cc903dee1111b273e";
 
 /// The refusal every entry point prints until it implements something.
 pub fn not_implemented(entry_point: &str) -> String {

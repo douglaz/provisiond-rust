@@ -1,0 +1,866 @@
+//! Loopback LNVPS client. PRV-4 and DOM-16 leave engine ordering disabled.
+use crate::{http, wire};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use k256::schnorr::SigningKey;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::ErrorKind,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::Mutex as AsyncMutex,
+    time::{Instant, timeout_at},
+};
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, wire::Error>;
+type Credential = (SocketAddr, [u8; 32]);
+type FirstContact = Arc<AsyncMutex<Option<Result<()>>>>;
+
+const SSH_KEYS_PATH: &str = "/api/v1/ssh-key";
+static FIRST_CONTACTS: Mutex<BTreeMap<Credential, FirstContact>> = Mutex::new(BTreeMap::new());
+
+pub struct Client {
+    address: SocketAddr,
+    account: String,
+    key: SigningKey,
+    contact: FirstContact,
+    bound: Duration,
+    observer: Option<Box<dyn Fn(RequestEvidence) + Send + Sync>>,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("key", &wire::REDACTED)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Client {
+    pub fn new(base_url: &str, account: String, key: SigningKey) -> Result<Self> {
+        let host = base_url.strip_prefix("http://").unwrap_or_default();
+        let address = http::loopback(host.strip_suffix('/').unwrap_or(host))
+            .map_err(|_| invalid_request("expected a loopback HTTP URL with an explicit port"))?;
+        let credential = (address, key.verifying_key().to_bytes().into());
+        let contact = FIRST_CONTACTS
+            .lock()
+            .expect("first-contact registry")
+            .entry(credential)
+            .or_default()
+            .clone();
+        Ok(Self {
+            address,
+            account,
+            key,
+            contact,
+            bound: Duration::from_secs(10),
+            observer: None,
+        })
+    }
+
+    pub fn with_observer(
+        mut self,
+        observer: impl Fn(RequestEvidence) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Box::new(observer));
+        self
+    }
+
+    /// PRV-4/33/40/44/51, DOM-16. The order budget is the upstream account limit.
+    pub fn describe_capabilities(&self) -> Descriptor<'_> {
+        Descriptor {
+            account: &self.account,
+            kind: "lnvps",
+            capabilities: ["list_offers"],
+            ordering_channels: [OrderingChannel {
+                correlator: "none",
+                offer_is_resource: false,
+                provider_payment: "pay_first",
+                order_budget: OrderBudget {
+                    limit: 20,
+                    per: 3600,
+                },
+            }],
+            allow_orders: false,
+            evidence_sources: [],
+            visibility_window: Visibility {
+                declared_seconds: None,
+                sample_size: 0,
+                unmeasured: true,
+            },
+            cancellation_bound: None,
+            traffic_bound: None,
+            billing_unit: None,
+            rescue_address_family: None,
+            surviving_attachments: [],
+        }
+    }
+
+    /// PRV-50, DOM-9. Internal catalogue; no offer is admitted for customer sale.
+    pub async fn list_offers(&self) -> Result<Vec<Offer>> {
+        let reply = self
+            .request::<Catalogue>("GET", "/api/v1/vm/templates", None)
+            .await?;
+        reply.map(|catalogue| {
+            let mut offers = Vec::new();
+            for raw in catalogue.templates {
+                offers.extend(offer(raw)?);
+            }
+            Some(offers)
+        })
+    }
+
+    pub async fn list_images(&self) -> Result<Vec<Image>> {
+        Ok(self.request("GET", "/api/v1/image", None).await?.data)
+    }
+
+    pub async fn list_machines(&self) -> Result<Vec<Machine<'_>>> {
+        let reply = self.request::<Vec<Vm>>("GET", "/api/v1/vm", None).await?;
+        reply.map(|vms| {
+            vms.into_iter()
+                .map(|vm| vm.machine(&self.account))
+                .collect()
+        })
+    }
+
+    /// PRV-3/12. Require a response for the machine requested on this account.
+    pub async fn get_machine(&self, id: &str) -> Result<Machine<'_>> {
+        let id = decimal_id(id)?;
+        let reply = self
+            .request::<Vm>("GET", &format!("/api/v1/vm/{id}"), None)
+            .await?;
+        reply.map(|vm| (vm.id == id).then_some(vm)?.machine(&self.account))
+    }
+
+    pub async fn list_ssh_keys(&self) -> Result<Vec<SshKey>> {
+        Ok(self.request("GET", SSH_KEYS_PATH, None).await?.data)
+    }
+
+    pub async fn get_subscription(&self, id: &str) -> Result<Subscription> {
+        let id = decimal_id(id)?;
+        self.request::<Subscription>("GET", &format!("/api/v1/subscriptions/{id}"), None)
+            .await?
+            .map(|subscription| (subscription.id == id).then_some(subscription))
+    }
+
+    /// One provider page, including its total. Payment credentials are discarded.
+    pub async fn list_payments(&self, id: &str) -> Result<PaymentPage> {
+        let id = decimal_id(id)?;
+        let page = self
+            .exchange("GET", &format!("/api/v1/subscriptions/{id}/payments"), None)
+            .await?;
+        page.map(|page: PaymentPage| {
+            page.data
+                .iter()
+                .all(|p| p.subscription_id == id)
+                .then_some(page)
+        })
+    }
+
+    pub async fn register_ssh_key(&self, name: &str, public_key: &str) -> Result<SshKey> {
+        let mut fields = public_key.split_ascii_whitespace();
+        if public_key.contains(['\r', '\n'])
+            || !fields.next().is_some_and(|kind| {
+                ["ssh-", "ecdsa-sha2-", "sk-"]
+                    .iter()
+                    .any(|prefix| kind.starts_with(prefix))
+            })
+            || fields.next().is_none()
+        {
+            return Err(invalid_request("expected an OpenSSH public key"));
+        }
+        let body = json!({"name": name, "key_data": public_key});
+        Ok(self.request("POST", SSH_KEYS_PATH, Some(body)).await?.data)
+    }
+
+    /// PRV-51 step 1. A successful response must describe an unpaid order for these inputs.
+    pub async fn order_unpaid(
+        &self,
+        template_id: u64,
+        image_id: u64,
+        ssh_key_id: u64,
+    ) -> Result<Machine<'_>> {
+        let body =
+            json!({"template_id": template_id, "image_id": image_id, "ssh_key_id": ssh_key_id});
+        let reply = self.request::<Vm>("POST", "/api/v1/vm", Some(body)).await?;
+        reply.map(|vm| {
+            let matches = vm.template.id == template_id
+                && vm.image.id == image_id
+                && vm.ssh_key.id == ssh_key_id;
+            let machine = vm.machine(&self.account)?;
+            (matches && machine.state == MachineState::Requested).then_some(machine)
+        })
+    }
+
+    /// PRV-51 step 2 starts here. The caller reads back the subscription independently.
+    pub async fn disable_renewal(&self, id: &str) -> Result<Subscription> {
+        let id = decimal_id(id)?;
+        self.request::<Subscription>(
+            "PATCH",
+            &format!("/api/v1/subscriptions/{id}"),
+            Some(json!({"auto_renewal_enabled": false})),
+        )
+        .await?
+        .map(|subscription| (subscription.id == id).then_some(subscription))
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Decoded<T>> {
+        let reply = self.exchange::<Envelope<T>>(method, path, body).await?;
+        Ok(Decoded {
+            data: reply.data.data,
+            status: reply.status,
+            write: reply.write,
+        })
+    }
+
+    async fn exchange<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Decoded<T>> {
+        let deadline = Instant::now() + self.bound;
+        self.first_contact(deadline).await?;
+        self.send(method, path, body, deadline).await
+    }
+
+    // PRV-52. LNVPS upserts the account before reading its SSH-key and VM lists.
+    async fn first_contact(&self, deadline: Instant) -> Result<()> {
+        let mut contact = timeout_at(deadline, self.contact.lock())
+            .await
+            .map_err(|_| {
+                error(
+                    "timeout",
+                    "LNVPS first contact timed out",
+                    None,
+                    Some(false),
+                )
+            })?;
+        if let Some(result) = &*contact {
+            return result.clone();
+        }
+        let result = self
+            .send::<Envelope<Vec<SshKey>>>("GET", SSH_KEYS_PATH, None, deadline)
+            .await
+            .map(|_| ())
+            .map_err(|mut failure| {
+                if failure.0["kind"] == "not_found" {
+                    failure.0["kind"] = json!("provider");
+                }
+                failure.0["message"] = json!("LNVPS first contact failed");
+                failure
+            });
+        // PRV-41. Keep authentication rejection for this credential. Other
+        // failures stop this operation and leave contact open for a later one.
+        if result.is_ok()
+            || matches!(&result, Err(failure) if failure.0["kind"] == "authentication")
+        {
+            *contact = Some(result.clone());
+        }
+        result
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        deadline: Instant,
+    ) -> Result<Decoded<T>> {
+        let write = body.is_some();
+        let bytes = body
+            .map(|body| body.to_string().into_bytes())
+            .unwrap_or_default();
+        let url = format!("http://{}{path}", self.address);
+        let event = Event::sign(
+            &self.key,
+            chrono::Utc::now().timestamp(),
+            Uuid::new_v4(),
+            &url,
+            method,
+            write.then_some(bytes.as_slice()),
+        )?;
+        let event = serde_json::to_vec(&event).map_err(|_| {
+            error(
+                "internal",
+                "authorization encoding failed",
+                None,
+                Some(false),
+            )
+        })?;
+        let mut headers = BTreeMap::from([
+            ("Host".into(), self.address.to_string()),
+            ("Connection".into(), "close".into()),
+            (
+                "Authorization".into(),
+                format!("Nostr {}", STANDARD.encode(event)),
+            ),
+        ]);
+        if write {
+            headers.insert("Content-Type".into(), "application/json".into());
+            headers.insert("Content-Length".into(), bytes.len().to_string());
+        }
+        let request = http::Request {
+            method: method.into(),
+            target: path.into(),
+            headers,
+            body: bytes,
+        };
+        let reply = http::call_signed(self.address, &request, deadline).await;
+        if let Some(observer) = &self.observer {
+            observer(RequestEvidence::from_request(&request, reply.status));
+        }
+        let accepted = match (write, reply.status) {
+            (false, _) => Some(false),
+            (true, Some(200..=299)) => Some(true),
+            (true, Some(300..=499)) => Some(false),
+            (true, _) if reply.sent => None,
+            (true, _) => Some(false),
+        };
+        if let Some(status @ 300..=599) = reply.status {
+            let kind = match status {
+                401 => "authentication",
+                404 => "not_found",
+                409 => "conflict",
+                429 => "rate_limited",
+                _ => "provider",
+            };
+            return Err(error(
+                kind,
+                "LNVPS returned an HTTP error",
+                Some(status),
+                accepted,
+            ));
+        }
+        let body = reply.body.map_err(|failure| {
+            let kind = match failure.kind() {
+                ErrorKind::TimedOut => "timeout",
+                ErrorKind::InvalidData => "provider",
+                _ => "network",
+            };
+            error(
+                kind,
+                "LNVPS request did not yield a complete response",
+                reply.status,
+                accepted,
+            )
+        })?;
+        let status = reply.status.expect("a complete HTTP response has a status");
+        let data = serde_json::from_slice(&body).map_err(|_| bad_reply(status, write))?;
+        Ok(Decoded {
+            data,
+            status,
+            write,
+        })
+    }
+}
+
+// PRV-5/7/41. Use a closed kind and fixed messages. Discard provider text and never retry.
+fn error(kind: &str, message: &str, status: Option<u16>, accepted: Option<bool>) -> wire::Error {
+    wire::Error::new(
+        kind,
+        message,
+        false,
+        json!({"status": status, "accepted": accepted}),
+    )
+}
+
+fn bad_reply(status: u16, write: bool) -> wire::Error {
+    error(
+        "provider",
+        "invalid LNVPS response data",
+        Some(status),
+        Some(write),
+    )
+}
+
+fn invalid_request(message: &str) -> wire::Error {
+    error("invalid_request", message, None, Some(false))
+}
+
+fn decimal_id(id: &str) -> Result<u64> {
+    // PRV-6. Only decimal digits are accepted. Digits are unreserved in a percent-encoded path.
+    id.parse()
+        .ok()
+        .filter(|_| id.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| invalid_request("expected a decimal LNVPS id"))
+}
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    data: T,
+}
+
+struct Decoded<T> {
+    data: T,
+    status: u16,
+    write: bool,
+}
+
+impl<T> Decoded<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> Option<U>) -> Result<U> {
+        f(self.data).ok_or_else(|| bad_reply(self.status, self.write))
+    }
+}
+
+const HTTP_AUTH: u16 = 27235;
+
+#[derive(Serialize, Deserialize)]
+struct Event {
+    id: String,
+    pubkey: String,
+    created_at: i64,
+    kind: u16,
+    tags: Vec<[String; 2]>,
+    content: String,
+    sig: String,
+}
+
+impl Event {
+    fn id_digest(&self) -> [u8; 32] {
+        let canonical = json!([
+            0,
+            self.pubkey,
+            self.created_at,
+            self.kind,
+            self.tags,
+            self.content
+        ]);
+        Sha256::digest(canonical.to_string().as_bytes()).into()
+    }
+
+    fn sign(
+        key: &SigningKey,
+        created_at: i64,
+        nonce: Uuid,
+        url: &str,
+        method: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Self> {
+        let mut tags = vec![
+            ["u".into(), url.into()],
+            ["method".into(), method.into()],
+            ["nonce".into(), nonce.to_string()],
+        ];
+        if let Some(body) = body {
+            tags.push(["payload".into(), format!("{:x}", Sha256::digest(body))]);
+        }
+        let mut event = Self {
+            pubkey: key
+                .verifying_key()
+                .to_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            created_at,
+            kind: HTTP_AUTH,
+            tags,
+            content: String::new(),
+            id: String::new(),
+            sig: String::new(),
+        };
+        let digest = event.id_digest();
+        let sig = key.sign_raw(&digest, &[0; 32]).map_err(|_| {
+            error(
+                "internal",
+                "unable to sign LNVPS request",
+                None,
+                Some(false),
+            )
+        })?;
+        event.id = format!("{:x}", sha2::digest::Output::<Sha256>::from(digest));
+        event.sig = sig
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(event)
+    }
+}
+
+/// Safe evidence decoded from the authorization header on the same request the transport uses.
+#[derive(Serialize)]
+pub struct RequestEvidence {
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub event_id: Option<String>,
+    pub kind: Option<u16>,
+    pub tag_names: Vec<String>,
+    pub payload_digest: Option<String>,
+    pub binding_matches: bool,
+}
+
+impl RequestEvidence {
+    fn from_request(request: &http::Request, status: Option<u16>) -> Self {
+        let method = request.method.clone();
+        let url = format!("http://{}{}", request.headers["Host"], request.target);
+        let event: Option<Event> = request.headers["Authorization"]
+            .strip_prefix("Nostr ")
+            .and_then(|header| STANDARD.decode(header).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let mut evidence = Self {
+            method,
+            url,
+            status,
+            event_id: None,
+            kind: None,
+            tag_names: Vec::new(),
+            payload_digest: None,
+            binding_matches: false,
+        };
+        if let Some(event) = event {
+            let tag = |name| {
+                event
+                    .tags
+                    .iter()
+                    .find(|t| t[0] == name)
+                    .map(|t| t[1].as_str())
+            };
+            let digest =
+                (!request.body.is_empty()).then(|| format!("{:x}", Sha256::digest(&request.body)));
+            evidence.binding_matches = tag("u") == Some(&evidence.url)
+                && tag("method") == Some(&evidence.method)
+                && tag("payload") == digest.as_deref()
+                && event.content.is_empty()
+                && event.id
+                    == format!(
+                        "{:x}",
+                        sha2::digest::Output::<Sha256>::from(event.id_digest())
+                    );
+            evidence.payload_digest = tag("payload")
+                .filter(|tag| Some(*tag) == digest.as_deref())
+                .map(str::to_owned);
+            evidence.tag_names = event.tags.into_iter().map(|[name, _]| name).collect();
+            evidence.event_id = Some(event.id);
+            evidence.kind = Some(event.kind);
+        }
+        evidence
+    }
+}
+
+#[derive(Serialize)]
+pub struct Descriptor<'a> {
+    pub account: &'a str,
+    pub kind: &'static str,
+    pub capabilities: [&'static str; 1],
+    pub ordering_channels: [OrderingChannel; 1],
+    pub allow_orders: bool,
+    pub evidence_sources: [&'static str; 0],
+    pub visibility_window: Visibility,
+    pub cancellation_bound: Option<String>,
+    pub traffic_bound: Option<TrafficBound>,
+    pub billing_unit: Option<BillingUnit>,
+    pub rescue_address_family: Option<&'static str>,
+    pub surviving_attachments: [&'static str; 0],
+}
+
+#[derive(Serialize)]
+pub struct OrderingChannel {
+    pub correlator: &'static str,
+    pub offer_is_resource: bool,
+    pub provider_payment: &'static str,
+    pub order_budget: OrderBudget,
+}
+
+#[derive(Serialize)]
+pub struct OrderBudget {
+    pub limit: u64,
+    pub per: u64,
+}
+
+#[derive(Serialize)]
+pub struct Visibility {
+    pub declared_seconds: Option<u64>,
+    pub sample_size: u64,
+    pub unmeasured: bool,
+}
+
+#[derive(Deserialize)]
+struct Catalogue {
+    templates: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct CostPlan {
+    currency: String,
+    amount: u64,
+    interval_amount: u64,
+    interval_type: String,
+}
+
+#[derive(Deserialize)]
+struct Template {
+    id: u64,
+    name: String,
+    region: Id,
+    cost_plan: CostPlan,
+    transfer_gb: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct Offer {
+    pub id: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub regions: [String; 1],
+    pub currency: String,
+    pub recurring_price: String,
+    pub recurring_period: &'static str,
+    pub setup_fee: &'static str,
+    pub install_strategies: [&'static str; 0],
+    pub max_image_bytes: Option<u64>,
+    pub guest_requirements: Option<&'static str>,
+    pub setup_fee_sats: u64,
+    pub first_unit_sats: Option<u64>,
+    pub min_runway_seconds: Option<u64>,
+    pub max_rate_outage_seconds: Option<u64>,
+    pub billing_unit: Option<BillingUnit>,
+    pub billing_unit_seconds: Option<u64>,
+    pub cancellation_bound: Option<String>,
+    pub traffic_bound: Option<TrafficBound>,
+    pub sellable: bool,
+    pub metadata: Value,
+}
+
+#[derive(Serialize)]
+pub struct BillingUnit {
+    pub seconds: u64,
+    pub native_floor: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficBound {
+    Unlimited,
+}
+
+fn decimal_price(amount: u64, scale: usize) -> String {
+    let factor = 10_u64.pow(scale as u32);
+    if amount % factor == 0 {
+        return (amount / factor).to_string();
+    }
+    format!("{}.{:0scale$}", amount / factor, amount % factor)
+        .trim_end_matches('0')
+        .to_string()
+}
+
+// DOM-9, PRV-13c/44/51: preserve exact native price and never approximate a calendar period.
+fn offer(raw: Value) -> Option<Option<Offer>> {
+    let template = Template::deserialize(&raw).ok()?;
+    let cp = template.cost_plan;
+    let (period, seconds) = match (cp.interval_type.as_str(), cp.interval_amount) {
+        ("hour", 1) => ("hour", Some(3600)),
+        ("month", 1) => ("month", None),
+        _ => return Some(None),
+    };
+    let scale = match cp.currency.as_str() {
+        "BTC" => 11,                                        // millisatoshis per BTC
+        "EUR" | "USD" | "GBP" | "CAD" | "CHF" | "AUD" => 2, // cents
+        _ => return Some(None),
+    };
+    Some(Some(Offer {
+        id: template.id.to_string(),
+        name: template.name,
+        kind: "virtual",
+        regions: [template.region.id.to_string()],
+        recurring_price: decimal_price(cp.amount, scale),
+        currency: cp.currency,
+        recurring_period: period,
+        setup_fee: "0", // Upstream standard VM order writes a zero setup amount.
+        install_strategies: [],
+        max_image_bytes: None,
+        guest_requirements: None,
+        setup_fee_sats: 0,
+        first_unit_sats: None,
+        min_runway_seconds: None,
+        max_rate_outage_seconds: None,
+        billing_unit: seconds.map(|seconds| BillingUnit {
+            seconds,
+            native_floor: None,
+        }),
+        billing_unit_seconds: seconds,
+        cancellation_bound: None,
+        traffic_bound: template
+            .transfer_gb
+            .is_none()
+            .then_some(TrafficBound::Unlimited),
+        sellable: false,
+        metadata: wire::redact(raw),
+    }))
+}
+
+#[derive(Deserialize)]
+struct Id {
+    id: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Image {
+    pub id: u64,
+    pub distribution: String,
+    pub flavour: String,
+    pub version: String,
+    pub cpu_arch: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub struct SshKey {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Subscription {
+    pub id: u64,
+    #[serde(deserialize_with = "nullable")]
+    pub expires: Option<String>,
+    pub is_active: bool,
+    pub auto_renewal_enabled: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PaymentPage {
+    pub data: Vec<Payment>,
+    pub total: u64,
+    pub limit: u64,
+    pub offset: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Payment {
+    pub id: String,
+    pub subscription_id: u64,
+    pub expires: String,
+    pub is_paid: bool,
+}
+
+#[derive(Serialize, Debug, Copy, Clone, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineState {
+    Requested,
+    Provisioning,
+    Running,
+    Stopped,
+    Unknown,
+}
+
+#[derive(Serialize)]
+pub struct Machine<'a> {
+    pub provider_account: &'a str,
+    pub external_id: String,
+    pub kind: &'static str,
+    pub name: Option<String>,
+    pub region: String,
+    pub state: MachineState,
+    pub public_ips: Vec<IpAddr>,
+    pub reverse_dns: BTreeMap<IpAddr, String>,
+    pub created_at: String,
+    pub metadata: Value,
+    pub expires: Option<String>,
+    pub subscription_id: Option<u64>,
+    pub template_id: u64,
+    pub image_id: u64,
+    pub ssh_key_id: u64,
+}
+
+#[derive(Deserialize)]
+struct Vm {
+    id: u64,
+    created: String,
+    #[serde(deserialize_with = "nullable")]
+    expires: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    subscription_id: Option<u64>,
+    mac_address: String,
+    template: VmTemplate,
+    image: Id,
+    ssh_key: Id,
+    ip_assignments: Vec<Assignment>,
+    status: VmStatus,
+}
+
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+#[derive(Deserialize)]
+struct VmTemplate {
+    id: u64,
+    region: Id,
+}
+
+#[derive(Deserialize)]
+struct VmStatus {
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct Assignment {
+    ip: String,
+    reverse_dns: Option<String>,
+}
+
+impl Vm {
+    fn machine(self, account: &str) -> Option<Machine<'_>> {
+        let mut public_ips = Vec::new();
+        let mut reverse_dns = BTreeMap::new();
+        for assigned in self.ip_assignments {
+            let (ip, _) = assigned.ip.split_once('/')?;
+            let ip = ip.parse().ok()?;
+            public_ips.push(ip);
+            if let Some(ptr) = assigned.reverse_dns {
+                reverse_dns.insert(ip, ptr);
+            }
+        }
+        // DOM-7: lack of an observation alone does not tell us an order is unpaid.
+        let state = match self.status.state.as_str() {
+            "running" => MachineState::Running,
+            "stopped" => MachineState::Stopped,
+            "creating" | "waitingforip" => MachineState::Provisioning,
+            "unknown"
+                if self.expires.is_none()
+                    && self.subscription_id.is_some()
+                    && self.mac_address == "ff:ff:ff:ff:ff:ff"
+                    && public_ips.is_empty() =>
+            {
+                MachineState::Requested
+            }
+            _ => MachineState::Unknown,
+        };
+        Some(Machine {
+            provider_account: account,
+            external_id: self.id.to_string(),
+            kind: "virtual",
+            name: None,
+            region: self.template.region.id.to_string(),
+            state,
+            public_ips,
+            reverse_dns,
+            created_at: self.created,
+            metadata: json!({"mac_address": self.mac_address, "state": self.status.state}),
+            expires: self.expires,
+            subscription_id: self.subscription_id,
+            template_id: self.template.id,
+            image_id: self.image.id,
+            ssh_key_id: self.ssh_key.id,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
