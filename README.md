@@ -80,13 +80,16 @@ serial execution; the final recorded run used `--jobs 1`.
 For each iteration, run the quick checks, Python units, W7 and controls together:
 
 ```sh
-PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/iteration.sh --seed 20261113 --evidence "$PROVISIOND_HARNESS_ROOT/iteration.json"
+PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/iteration.sh --jobs 3 --seed 20261124 --evidence "$PROVISIOND_HARNESS_ROOT/iteration.json"
 ```
 
-`--phase iteration` selects W7 and controls in one harness invocation. `tools/iteration.sh`
-adds the quick checks and Python units, reports every exit and elapsed time, and returns the
-first nonzero exit. It performs no automatic rerun. The recorded iteration took 475.5 seconds;
-the planning estimate is about 11 minutes. A known checkout-deadline or timing-window failure
+`--phase iteration` selects W7 and controls in one harness invocation: 23 W7 children, 44
+controls and five candidate reds on three workers. It queues the seven exclusive children after
+the ordinary ones, builds the historical candidate beside the two feature builds, and runs the
+controls and candidate reds in one pool. `tools/iteration.sh` adds the quick checks and Python
+units, reports every exit and elapsed time, and returns the first nonzero exit. It performs no
+automatic rerun. Its time follows the disk's synced-write load more than processor load;
+D-85 records the measured times. A known checkout-deadline or timing-window failure
 gets one explicitly recorded rerun. The full suite still runs once before the PR, with the
 recorded rerun rule if needed, and may take longer than 20 minutes. Both commands require the
 same capped unit, private root and TMPDIR described above; use a private `CARGO_TARGET_DIR`.

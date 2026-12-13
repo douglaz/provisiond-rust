@@ -603,6 +603,14 @@ def main():
         return dispatch(args)
 
 
+def exclusive(phase,case,defect):
+    # STO-7/54, PRV-36: isolate recorded fixed-window histories from competing
+    # backup I/O. The serial W6 phase upgrades only around default_hooks;
+    # focused default_hooks and the non-exact control start with all tokens.
+    return (phase=='w7' and case in ('w7_lossy','w7_lossy_widened','w7_lossy_late_poll','w7_reporting')
+        or phase=='w6' and case=='w6_default_hooks' or defect=='w6_non_exact')
+
+
 def dispatch(args):
     if args.phase=='controls':
         from controls import controls
@@ -611,6 +619,10 @@ def dispatch(args):
         from runner import PHASES,children
         cap_check()
         phases=PHASES if args.phase=='all' else ['w7','controls']
+        if args.phase=='iteration':
+            # Queue every exclusive case after the ordinary ones (runner.children),
+            # so no pool thread idles on one early. The full suite keeps its order.
+            os.environ['PROVISIOND_HARNESS_EXCLUSIVE_LAST']='1'
         root=Path(tempfile.mkdtemp(prefix=args.phase+'-',dir=ROOT))
         jobs=[]
         for phase in phases:
@@ -632,12 +644,7 @@ def dispatch(args):
         print(json.dumps(manifest),flush=True)
         return status
     from runner import worker_slot
-    # STO-7/54, PRV-36: isolate recorded fixed-window histories from competing
-    # backup I/O. The serial W6 phase upgrades only around default_hooks;
-    # focused default_hooks and the non-exact control start with all tokens.
-    exclusive=(args.phase=='w7' and args.case in ('w7_lossy','w7_lossy_widened','w7_lossy_late_poll','w7_reporting')
-        or args.phase=='w6' and args.case=='w6_default_hooks' or args.defect=='w6_non_exact')
-    slot=worker_slot(exclusive=exclusive);alone=slot.__enter__()
+    slot=worker_slot(exclusive=exclusive(args.phase,args.case,args.defect));alone=slot.__enter__()
     try:h=Harness(args.phase,args.seed)
     except BaseException:
         slot.__exit__(None,None,None)

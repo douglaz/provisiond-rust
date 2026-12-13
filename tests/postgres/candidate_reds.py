@@ -29,16 +29,25 @@ def main():
     return harness_main()
 
 
-def controls(root,seed):
-    from runner import children
-    jobs=[]
+def jobs(root,seed):
+    """One foreground child per candidate red, in ASSERTIONS order."""
+    scheduled=[]
     for case in ASSERTIONS:
         path=root/('candidate-'+case+'.json')
         command=[sys.executable,'tests/postgres/candidate_reds.py','--phase','w7','--case',case,
                  '--seed',str(seed),'--evidence',str(path)]
-        jobs.append((command,path,None))
+        scheduled.append((command,path,None))
+    return scheduled
+
+
+def controls(root,seed,finished=None):
+    """Recognize each candidate red; `finished` holds their child records when the
+    caller ran them in its own pool, otherwise they run here."""
+    if finished is None:
+        from runner import children
+        finished=children(jobs(root,seed))
     records=[]
-    for (case,assertion),record in zip(ASSERTIONS.items(),children(jobs),strict=True):
+    for (case,assertion),record in zip(ASSERTIONS.items(),finished,strict=True):
         path=Path(record['path'])
         manifest=json.loads(path.read_text()) if path.exists() else {}
         events=manifest.get('events',[])

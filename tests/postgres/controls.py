@@ -63,13 +63,20 @@ def controls(seed,evidence,w5_only=False,w6_only=False,w7_only=False):
     release_probe=sensitivity(root)
     if release_probe['result']!='pass':return 1
     from runner import children
+    from candidate_reds import controls as candidate_controls,jobs as candidate_jobs
+    subset=w5_only or w6_only or w7_only
     jobs=[]
     for defect,phase,case,assertion,observation in required:
         raw=root/(defect+'.json')
         command=['python3','tests/postgres/harness.py','--phase',phase,'--case',case,
                  '--defect',defect,'--seed',str(seed),'--evidence',str(raw)]
         jobs.append((command,raw,None))
-    for (defect,phase,case,assertion,observation),child in zip(required,children(jobs),strict=True):
+    # The candidate reds share one pool with the controls, so neither waits for
+    # the other to finish; each is still recognized at its own assertion below.
+    extra=[] if subset else candidate_jobs(root,seed)
+    finished=children(jobs+extra)
+    finished_controls,finished_candidates=finished[:len(jobs)],finished[len(jobs):]
+    for (defect,phase,case,assertion,observation),child in zip(required,finished_controls,strict=True):
         raw=root/(defect+'.json')
         command=['python3','tests/postgres/harness.py','--phase',phase,'--case',case,
                  '--defect',defect,'--seed',str(seed),'--evidence',str(raw)]
@@ -123,8 +130,7 @@ def controls(seed,evidence,w5_only=False,w6_only=False,w7_only=False):
                 manifest['command']=['nix','develop','--command',*command[:-1],'<run-dir>/control-manifest.json']
                 path.write_text(json.dumps(manifest,indent=2)+'\n')
                 results[-1]['evidence']=str(path)
-    from candidate_reds import controls as candidate_controls
-    candidates=candidate_controls(root,seed) if not (w5_only or w6_only or w7_only) else []
+    candidates=[] if subset else candidate_controls(root,seed,finished_candidates)
     status=0 if (len(results)==len(required) and all(r['result']=='expected negative demonstration' for r in results)
                  and all(r['result']=='expected negative demonstration' for r in candidates)) else 1
     if evidence:

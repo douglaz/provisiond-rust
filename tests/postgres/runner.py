@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -100,8 +101,22 @@ def invocation(root,jobs,candidates=False):
     previous=dict(os.environ)
     os.environ.update(PROVISIOND_HARNESS_INVOCATION=str(owned),PROVISIOND_HARNESS_JOBS=str(jobs),
                       PROVISIOND_HARNESS_SLOT_BASE=os.environ['PROVISIOND_HARNESS_PORT_BASE'])
-    records=[]
+    records=[];candidate=None
     try:
+        if candidates:
+            # The historical candidate builds from its own exported source into its
+            # own target directory, so it runs beside the two feature builds below.
+            # Every build finishes before any worker starts.
+            export=owned/'candidate-source';export.mkdir()
+            paths=list(historical['baseline'])
+            for path,data in historical['baseline'].items():
+                dest=export/path;dest.parent.mkdir(parents=True,exist_ok=True)
+                dest.write_bytes(data)
+            protected={p:hashlib.sha256((export/p).read_bytes()).hexdigest() for p in paths}
+            candidate_command=['cargo','build','--manifest-path',str(export/'Cargo.toml'),'--bins','--examples','--features','store-test-hooks','--locked','--jobs','2']
+            candidate_started=time.monotonic()
+            with (owned/'candidate.stdout').open('w') as out,(owned/'candidate.stderr').open('w') as err:
+                candidate=subprocess.Popen(candidate_command,env=dict(os.environ,CARGO_TARGET_DIR=str(owned/'candidate-target')),stdout=out,stderr=err,start_new_session=True)
         # Compile sequentially, sharing dependency artifacts; freeze each feature
         # variant before building the next. Workers never write this build tree.
         for variant,features in [('hooks',['--features','store-test-hooks']),('default',[])]:
@@ -121,23 +136,14 @@ def invocation(root,jobs,candidates=False):
                 dest.parent.mkdir(parents=True,exist_ok=True)
                 shutil.copy2(source,dest)
         if candidates:
-            export=owned/'candidate-source';export.mkdir()
-            paths=list(historical['baseline'])
-            for path,data in historical['baseline'].items():
-                dest=export/path;dest.parent.mkdir(parents=True,exist_ok=True)
-                dest.write_bytes(data)
-            protected={p:hashlib.sha256((export/p).read_bytes()).hexdigest() for p in paths}
-            command=['cargo','build','--manifest-path',str(export/'Cargo.toml'),'--bins','--examples','--features','store-test-hooks','--locked','--jobs','2']
-            started=time.monotonic()
-            with (owned/'candidate.stdout').open('w') as out,(owned/'candidate.stderr').open('w') as err:
-                child=subprocess.run(command,env=dict(os.environ,CARGO_TARGET_DIR=str(owned/'candidate-target')),stdout=out,stderr=err)
-            records.append(dict(command=command,exit_status=child.returncode,wall_seconds=time.monotonic()-started,variant='candidate',baseline=BASE))
+            returncode=candidate.wait();candidate=None
+            records.append(dict(command=candidate_command,exit_status=returncode,wall_seconds=time.monotonic()-candidate_started,variant='candidate',baseline=BASE))
             (owned/'builds.json').write_text(json.dumps(records,indent=2)+'\n')
             after={p:hashlib.sha256((export/p).read_bytes()).hexdigest() for p in paths}
             assert protected==after,'candidate baseline source changed during build'
             (owned/'candidate-source-proof.json').write_text(json.dumps(dict(baseline=BASE,before=protected,after=after,
                 historical_inputs=historical['proof']),indent=2)+'\n')
-            if child.returncode:raise RuntimeError(f'candidate build failed: {owned}/candidate.stderr')
+            if returncode:raise RuntimeError(f'candidate build failed: {owned}/candidate.stderr')
             for name in ['api','engine','migrate','recovery',*['examples/'+name for name in EXAMPLES]]:
                 dest=owned/'candidate'/name;dest.parent.mkdir(parents=True,exist_ok=True)
                 shutil.copy2(owned/'candidate-target/debug'/name,dest)
@@ -145,6 +151,9 @@ def invocation(root,jobs,candidates=False):
             shutil.rmtree(export)
         with port_pool(owned,base):yield
     finally:
+        if candidate is not None:
+            # A feature build failed first: stop and reap the candidate build before cleanup.
+            os.killpg(candidate.pid,signal.SIGTERM);candidate.wait()
         # Keep raw build logs and identities; discard only this invocation's binaries.
         for name in ('target','hooks','default','candidate','candidate-source','candidate-target'):
             shutil.rmtree(owned/name,ignore_errors=True)
@@ -240,8 +249,21 @@ def reuse_build(h,command):
     return subprocess.CompletedProcess(['invocation-build-reuse',variant,*names],0,'','')
 
 
+def exclusive_command(command):
+    """Whether a harness child command selects a case that runs alone (harness.exclusive)."""
+    from harness import exclusive
+    def value(flag):
+        return command[command.index(flag)+1] if flag in command else None
+    return exclusive(value('--phase'),value('--case'),value('--defect'))
+
+
 def children(jobs):
-    """Return in inventory order, retaining every true exit and private stream."""
+    """Return in inventory order, retaining every true exit and private stream.
+
+    Under the iteration check, exclusive children are queued after the ordinary
+    ones: a waiting exclusive child holds a pool thread and starts only once
+    every token is free, so early it would idle that thread. The returned
+    records keep the inventory order either way."""
     def run(job):
         command,path,env=job
         started=time.monotonic()
@@ -249,5 +271,9 @@ def children(jobs):
             result=subprocess.run(command,env=env,stdout=out,stderr=err,check=False)
         return dict(command=command,exit_status=result.returncode,
                     wall_seconds=time.monotonic()-started,path=str(path))
+    order=list(range(len(jobs)))
+    if os.environ.get('PROVISIOND_HARNESS_EXCLUSIVE_LAST')=='1':
+        order.sort(key=lambda i:exclusive_command(jobs[i][0]))
     with ThreadPoolExecutor(max_workers=int(os.environ['PROVISIOND_HARNESS_JOBS'])) as pool:
-        return list(pool.map(run,jobs))
+        futures={i:pool.submit(run,jobs[i]) for i in order}
+        return [futures[i].result() for i in range(len(jobs))]

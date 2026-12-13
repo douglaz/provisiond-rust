@@ -1980,7 +1980,8 @@ is retained as a failure.
 full run used `--jobs 1`, following the one recorded three-worker failure described in D-65.
 [Iteration measurements](../evidence/w7/iteration-validation.json) and
 [final validation](../evidence/w7/validation.json) keep the two scopes distinct. The full
-suite's duration is accepted here; neither coverage nor assertions are removed.
+suite's duration is accepted here; neither coverage nor assertions are removed. D-85
+(2026-12-04) records the iteration check's current command, scheduling and measured times.
 
 ### D-70. Offline release declarations and bounded local saturation policy
 
@@ -3251,6 +3252,92 @@ specification are unchanged; no migration, no backfill, no new dependency.
   `w6_delete` is in neither. The case itself gains four reads and one replay after the delete, and one
   SQL update with the same reads and replay again: about a second, within its run-to-run spread
   (54.1 s in `f2`).
+
+### D-85. The per-iteration check: same inventory, tighter schedule, three workers
+
+**Project decisions 2026-11-14 and 2026-12-03.** The rule: "Test suite or similar processes that
+run during iterations should not take more than 20min. If it takes more than that then the process
+should be optimized to try to reduce that value without disabling important tests. If even after
+optimization it takes more than that then process should halt and a proposal should be made to
+reorganize the suite and the process". The packet: "Run the small packet that measures the controls
+phase cases, then splits the phase or makes its setup cheaper, local only, tests and tools only,
+target under 15 minutes at today load". No file under `src/` or `migrations/` changes; no
+dependency, pin or bound changes.
+
+- **What the check runs, unchanged.** `tools/iteration.sh --jobs 3 --seed 20261124` runs
+  `tools/check.sh`, the Python units and `harness.py --phase iteration`: the W7 phase (23
+  children) and the controls phase (44 defect controls, five historical candidate reds and the
+  four OPS-49 release probes). Every child keeps its command, isolation (own ten-port allocation,
+  directories and generated credentials), bounds, waits, faults and recognized assertion. The seven
+  exclusive children (`w7_lossy`, `w7_lossy_widened`, `w7_lossy_late_poll`, `w7_reporting`, controls
+  `w6_non_exact` and `w7_finite_guess`, candidate red `w7_reporting`) still hold every worker token.
+  `test_iteration.py` pins the 23, 44 and five, and fails if the controls pool, the W7 phase or the
+  iteration selection leaves one out.
+- **Where the time went (base 6e146f5, run `base1`).** Exit 0 in 782.8 s at 1-minute load 17.2 at
+  launch, 4.3 to 17.2 during and 8.1 at the end: `check.sh` 59 s, units 3 s, harness 720 s. Inside
+  the harness: 72.7 s of serial builds (hooks 30.6, default 12.1, historical candidate 30.0), then
+  the 72 worker children on three tokens. Their own run time summed to 1280 s, of which bootstrap
+  (initdb, base backup, standby start) 483 s, later backups and server starts 235 s, teardown 137 s
+  and the cases' own work and waits 417 s. The seven exclusive children took 209 s that no worker
+  count shortens. Exclusive children waited up to 479 s for every token to be free and then ran
+  one by one between ordinary ones, leaving tokens idle around each.
+- **What the slowdown follows.** Synced writes. System CPU pressure stayed 0 in every run while
+  load ranged 3 to 24; the unit used 0.2 to 2 processors. Bootstrap steps took about 4 s at
+  system IO pressure 2 to 5% and 21 to 35 s at 15 to 28%. A six-worker run (development run `d1`)
+  drove system IO pressure to 30 to 49% and fsync probes to 1.2 s and moved the ordinary work no
+  faster than three workers had; a four-worker run (`c1`) failed in its busiest IO window (below).
+- **What changed, all in test tooling.** (1) `runner.invocation` starts the historical candidate's
+  build, which has its own exported source and target directory, beside the two feature builds;
+  every build still finishes before any worker starts, and a failed feature build stops and reaps
+  it. Builds took 50.4 s and 50.2 s (`c3`, `c4`) instead of 72.7 s; under heavy outside load
+  (`c2`) 74.9 s, no gain. (2) Under `--phase iteration` only,
+  `runner.children` queues exclusive children after the ordinary ones
+  (`PROVISIOND_HARNESS_EXCLUSIVE_LAST`), so no pool thread idles on one early and the exclusive
+  children run back to back at the end; returned records keep inventory order. (3) The controls
+  phase runs its 44 controls and five candidate reds in one pool instead of two in sequence; each is
+  recognized at its own assertion as before. (4) `harness.exclusive` names the exclusive selection
+  once for the slot and the queue; the selection is unchanged. The full suite (`tools/postgres.sh`)
+  keeps its order and inventory: it never sets the queue flag, so its `--jobs 1` form still runs one
+  phase at a time, and only the candidate build overlap and the single controls pool reach it.
+- **Rejected after measurement.** Six and four workers (disk-bound: more workers raised IO stall and
+  the four-worker run failed at a checkout deadline in its busiest window), starting exclusive
+  children first (they then ran in the IO-heavy window right after the builds; two such runs each
+  failed one exclusive child at a checkout deadline), and skipping the final flush of initdb and of
+  the bootstrap base backup (that only moves the writes into case time on this file system).
+- **Candidate measurements, three workers.** `tools/iteration.sh --jobs 3 --seed 20261124`, three
+  runs one after another:
+
+  | Run | Launch (UTC) | Load at launch / during / end | Exit | Wall s | check.sh / units / harness s |
+  |---|---|---|---:|---:|---|
+  | `c2` | 2026-12-04 01:26:00 | 3.03 / 3.0 to 32.5 / 9.09 | 1 | 1504.0 | 58 / 2 / 1444 |
+  | `c3` | 2026-12-04 01:53:08 | 4.10 / 4.0 to 8.1 / 4.87 | 1 | 638.8 | 60 / 3 / 575 |
+  | `c4` | 2026-12-04 02:04:54 | 3.83 / 3.8 to 17.9 / 8.20 | 0 | 660.4 | 55 / 2 / 603 |
+
+  On quieter stretches the check took 0.82 and 0.84 of the base's 782.8 s; token use rose from 87%
+  to 98%. `c2` ran while other work held system IO stall at 15 to 44%. Each run executed all 23 W7
+  children, 44 controls, five candidate reds and four release probes exactly once; the only
+  outcome differences are two children that stopped at the 250 ms whole-checkout bound, both
+  recorded kinds: `c2` control `w7_retry_reset` (API start, bound spent creating the connection,
+  pvr-1y4y) and `c3` `w7_attachment_order` (replacement standby reporting 0/6000000 against target
+  0/6001050, pvr-wzcf, at a boundary its list does not name, on a calm disk). No case's code,
+  bound or fault changed; at three workers the candidate runs no more cases side by side than the
+  base, and one base run against three candidate runs cannot settle whether their rate changed.
+- **Memory and clusters.** Base: peak 4.94 GB (cgroup peak, page cache included), at most six
+  PostgreSQL clusters alive at once. Candidate at three workers: peak 3.47, 3.97 and 5.74 GB, six
+  clusters. Four workers: 6.19 GB, eight clusters; six: 5.30 GB, twelve. Ports stayed within 25500
+  to 25999.
+- **Tested.** Clean base 6e146f5 and the uncommitted candidate on branch `iteration-check-time`
+  (the same test code in `c2`, `c3` and `c4`; only these records changed between them),
+  PostgreSQL 18.6, Rust 1.97.1, Cargo 1.97.0, Python 3.14.7, Nix 2.35.6, port base 25500, each run its own capped
+  unit (16G, no swap), test databases on the plain disk. Raw records stay with their run folders
+  (`base1`, `d1`, `d2`, `c1`, `c2`, `c3`, `c4`).
+- **What remains.** The target (at most 900 s on a machine as busy as on 2026-12-03, or 0.72 of the
+  base on a quiet one) is not met, and the one busy-machine measurement (1504.0 s) is over 1200 s:
+  the check is bound by synced writes on a disk shared with other work, and no allowed change
+  removes them. A reorganization proposal is with the owner: repair pvr-wzcf first, then either
+  put the per-iteration test databases on storage not shared with other work or move the seven
+  exclusive children to the full suite only, or start the check only on a quiet disk. None of it is
+  carried out here.
 
 ### D-6 provisional W2 parameters — measured local prototype
 
