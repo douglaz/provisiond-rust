@@ -182,6 +182,7 @@ def multiple(w):
     w.stop_engine();one_purchase(w,op)
 
 def operator(w,path,body=None,key=None,status=200,token=None,method='POST',headers=None):
+    from workflow import http
     code,value,hs=http(w.h.ports[7],method,path,body,token or w.operator_tokens[0],key,headers=headers)
     assert not any(k.startswith('Access-Control-') for k in hs),'operator response must not expose customer CORS'
     assert code==status,(code,value)

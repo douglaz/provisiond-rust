@@ -248,7 +248,7 @@ async fn prv5_order_deadline_prevents_the_first_write_after_connect() {
         client.first_contact(Instant::now() + Duration::from_secs(5)),
         server
     );
-    contact.unwrap();
+    drop(contact.unwrap());
 
     let mut order = std::pin::pin!(client.order_unpaid(1, 1, 1));
     // Hold the call at the connect await until the socket is ready and the deadline has passed.
@@ -383,4 +383,60 @@ fn prv6_loopback_prv44_declaration_and_dom16_refusal() {
     assert_eq!(descriptor["ordering_channels"][0]["correlator"], "none");
     assert!(crate::pricing::validate_descriptor(&descriptor).is_err());
     assert!(format!("{client:?}").contains(wire::REDACTED));
+}
+
+#[tokio::test]
+async fn prv41_late_authentication_failure_stops_the_shared_credential() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let first = client(address);
+    let server = async {
+        reply_empty_list(&mut accept_first_contact(&listener).await).await;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        assert!(
+            read_head(&mut stream)
+                .await
+                .starts_with("GET /api/v1/vm HTTP/1.0")
+        );
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.0 401 Error\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (reply, ()) = tokio::join!(first.list_machines(), server);
+    check_error(
+        reply.err().unwrap(),
+        "authentication",
+        Some(401),
+        Some(false),
+    );
+    let second = client_with_key(address, first.key.clone());
+    check_error(
+        second.order_unpaid(1, 1, 1).await.err().unwrap(),
+        "authentication",
+        Some(401),
+        Some(false),
+    );
+    assert!(
+        timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn prv51_adapter_only_adds_the_invoice_request() {
+    for (method, path) in [
+        ("POST", "/api/v1/vm/1/renew"),
+        ("DELETE", "/api/v1/vm/1"),
+        ("POST", "/api/v1/vm/1/pay"),
+        ("GET", "/api/v1/vm/1/start"),
+        ("POST", "/api/v1/subscriptions/1/payments"),
+        ("GET", "/api/v1/vm/1/renew?credit=true"),
+    ] {
+        assert!(!allowed_request(method, path), "{method} {path}");
+    }
+    assert!(allowed_request("GET", "/api/v1/vm/1/renew"));
 }

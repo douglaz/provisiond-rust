@@ -3,6 +3,7 @@
 mod deletion;
 mod dispatch;
 mod listing;
+mod pay_first;
 mod reconciliation;
 use crate::store::{
     Claim, CommitOutcome, Component, EngineDatabase, FatalEngine, Store, Transaction,
@@ -36,6 +37,10 @@ pub enum Outcome {
     VerifiedCreate {
         external_id: String,
         earliest_date: Option<String>,
+    },
+    PayFirstCreate {
+        machine: Value,
+        observed_at: chrono::DateTime<chrono::Utc>,
     },
     Settled {
         status: String,
@@ -1218,6 +1223,19 @@ async fn apply_outcome(tx: &mut Transaction, c: &Claim, outcome: &Outcome) -> Re
         } => {
             tx.settle_verified_create(c, external_id, earliest_date.as_deref())
                 .await
+        }
+        Outcome::PayFirstCreate {
+            machine,
+            observed_at,
+        } => {
+            let external = machine["external_id"]
+                .as_str()
+                .context("paid machine identity")?;
+            if !tx.settle_verified_create(c, external, None).await? {
+                return Ok(false);
+            }
+            tx.attach_details(c, machine, observed_at).await?;
+            Ok(true)
         }
         Outcome::Settled {
             status,

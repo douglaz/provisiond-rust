@@ -198,6 +198,7 @@ impl Engine {
         account: &str,
         descriptor: &Value,
     ) -> Result<Instant> {
+        let driver = d.driver(account)?;
         let stopped = || {
             self.rejected_credentials
                 .lock()
@@ -211,10 +212,14 @@ impl Engine {
             Value::Null
         } else {
             let owned = account.to_owned();
+            let credential = driver.credential_id();
             self.transaction(component, move |tx| {
                 let account = owned.clone();
+                let credential = credential.clone();
                 Box::pin(async move {
-                    let rows = tx.rows("SELECT COALESCE((SELECT to_jsonb(status) FROM provisiond.provider_account_status WHERE provider_account=$1),'null'::jsonb)::text", &[&account]).await?;
+                    let rows = tx
+                        .rows(crate::provider::ACCOUNT_STATUS, &[&account, &credential])
+                        .await?;
                     Ok(serde_json::from_str::<Value>(&rows[0].get::<_, String>(0))?)
                 })
             })
@@ -229,8 +234,7 @@ impl Engine {
         // held across it (the component's external permit refuses one while a transaction is open).
         let dispatched = Instant::now();
         let read_at = chrono::Utc::now();
-        let result = d
-            .client
+        let result = driver
             .call(
                 component,
                 descriptor,
@@ -239,7 +243,7 @@ impl Engine {
             )
             .await;
         let result = self
-            .credential_result(component, account, "/offers", result)
+            .credential_result(component, account, driver, "/offers", result)
             .await?;
         let offers = match result {
             Ok(offers) if offers.is_array() => offers,

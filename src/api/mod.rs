@@ -871,7 +871,12 @@ impl State {
             .catalog
             .get(account)
             .context("missing configured descriptor")?;
-        let snapshot:Value=serde_json::from_str(&tx.rows("SELECT jsonb_build_object('status',s.status,'offers',COALESCE(l.offers,'[]'::jsonb),'stale',l.read_at IS NULL OR l.read_at<transaction_timestamp()-$2::bigint*interval '1 second','solvency',(SELECT solvency_halt FROM provisiond.funding_health WHERE singleton),'rate',r.value,'rate_available',COALESCE(r.available,false),'closed_ms',COALESCE((SELECT greatest(0,ceil(extract(epoch FROM closed_until-transaction_timestamp())*1000))::bigint FROM provisiond.channel_closures WHERE provider_account=$1 AND channel=$3),0),'ledger_valid',(SELECT ledger_valid FROM provisiond.spending_health WHERE singleton),'effective_visibility',ceil(COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0)))::text FROM provisiond.provider_account_status s LEFT JOIN provisiond.offer_listings l USING(provider_account) LEFT JOIN provisiond.current_rates r ON r.currency=$4 WHERE s.provider_account=$1",&[&account,&self.p.n("listing_age_seconds"),&descriptor["channel"].as_str(),&descriptor["currency"].as_str()]).await?[0].get::<_,String>(0))?;
+        let mut snapshot:Value=serde_json::from_str(&tx.rows("SELECT jsonb_build_object('status',s.status,'offers',COALESCE(l.offers,'[]'::jsonb),'stale',l.read_at IS NULL OR l.read_at<transaction_timestamp()-$2::bigint*interval '1 second','solvency',(SELECT solvency_halt FROM provisiond.funding_health WHERE singleton),'rate',r.value,'rate_available',COALESCE(r.available,false),'closed_ms',COALESCE((SELECT greatest(0,ceil(extract(epoch FROM closed_until-transaction_timestamp())*1000))::bigint FROM provisiond.channel_closures WHERE provider_account=$1 AND channel=$3),0),'ledger_valid',(SELECT ledger_valid FROM provisiond.spending_health WHERE singleton),'effective_visibility',ceil(COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0)))::text FROM provisiond.provider_account_status s LEFT JOIN provisiond.offer_listings l USING(provider_account) LEFT JOIN provisiond.current_rates r ON r.currency=$4 WHERE s.provider_account=$1",&[&account,&self.p.n("listing_age_seconds"),&descriptor["channel"].as_str(),&descriptor["currency"].as_str()]).await?[0].get::<_,String>(0))?;
+        let pay_first = pricing::pay_first(descriptor);
+        if pay_first {
+            snapshot["rate"] = pricing::btc_rate();
+            snapshot["rate_available"] = json!(true);
+        }
         let effective = pricing::with_visibility(
             descriptor,
             snapshot["effective_visibility"].as_i64().unwrap_or(0),
@@ -1032,7 +1037,7 @@ impl State {
             reserved_sats: price.reserve,
             setup: price.setup.clone(),
             first_unit: price.unit.clone(),
-            offer_snapshot: json!({"offer_id":offer_id,"machine_kind":o["kind"],"install_strategies":o["install_strategies"],"recurring_price":o["recurring_price"],"currency":o["currency"],"recurring_period":"hour","declared_cancellation_bound":declared,"billing_unit_seconds":o["billing_unit"]["seconds"],"accepted_terms":{"offer":o,"rate":snapshot["rate"],"pricing_descriptor":descriptor,"wind_sats":price.wind_sats,"customer_num":price.per_second_num,"customer_den":price.per_second_den,"channel":descriptor["channel"]}}),
+            offer_snapshot: json!({"offer_id":offer_id,"machine_kind":o["kind"],"install_strategies":o["install_strategies"],"recurring_price":o["recurring_price"],"currency":o["currency"],"recurring_period":if pay_first {"month"} else {"hour"},"declared_cancellation_bound":declared,"billing_unit_seconds":o["billing_unit"]["seconds"],"accepted_terms":{"offer":o,"rate":snapshot["rate"],"pricing_descriptor":descriptor,"wind_sats":price.wind_sats,"customer_num":price.per_second_num,"customer_den":price.per_second_den,"channel":descriptor["channel"]}}),
         };
         let id = self.queue.enqueue(tx, &request).await.map_err(|e| {
             if e.to_string().contains("resource offer already") {
@@ -1099,7 +1104,18 @@ impl State {
             return Ok(v);
         }
         if path == "/v1/providers" {
-            return self.store.value("SELECT jsonb_build_object('providers',COALESCE(jsonb_agg(jsonb_build_object('account',a.provider_account,'kind',p.descriptor->'kind','capabilities',p.descriptor->'capabilities') ORDER BY a.provider_account),'[]'::jsonb))::text FROM provisiond.tenant_provider_accounts a JOIN provisiond.provider_account_status s USING(provider_account) JOIN provisiond.provider_accounts p ON p.account=a.provider_account WHERE a.tenant_id=$1 AND s.status='healthy'",&[&tenant]).await;
+            let mut result = self.store.value("SELECT jsonb_build_object('providers',COALESCE(jsonb_agg(jsonb_build_object('account',a.provider_account,'kind',p.descriptor->'kind','capabilities',p.descriptor->'capabilities') ORDER BY a.provider_account),'[]'::jsonb))::text FROM provisiond.tenant_provider_accounts a JOIN provisiond.provider_account_status s USING(provider_account) JOIN provisiond.provider_accounts p ON p.account=a.provider_account WHERE a.tenant_id=$1 AND s.status='healthy'",&[&tenant]).await?;
+            for provider in result["providers"]
+                .as_array_mut()
+                .context("provider list")?
+            {
+                if provider["kind"] == "lnvps" {
+                    let account = provider["account"].as_str().context("provider account")?;
+                    provider["capabilities"] =
+                        self.catalog.get(account).context("descriptor")?["capabilities"].clone();
+                }
+            }
+            return Ok(result);
         }
         if let Some(account) = path
             .strip_prefix("/v1/providers/")
@@ -1117,17 +1133,23 @@ impl State {
                 .into());
             }
             let v=self.store.value("SELECT jsonb_build_object('offers',COALESCE(l.offers,'[]'::jsonb),'read_at',provisiond.wire_time(l.read_at),'rate',r.value,'rate_available',r.available)::text FROM provisiond.provider_accounts a LEFT JOIN provisiond.offer_listings l ON l.provider_account=a.account LEFT JOIN provisiond.current_rates r ON r.currency=$2 WHERE a.account=$1",&[&account,&d["currency"].as_str()]).await?;
-            if v["rate_available"] != true {
+            let pay_first = pricing::pay_first(d);
+            if v["rate_available"] != true && !pay_first {
                 return Err(gate("rate_unavailable").into());
             }
+            let rate = if pay_first {
+                pricing::btc_rate()
+            } else {
+                v["rate"].clone()
+            };
             let mut out = Vec::new();
             for o in v["offers"].as_array().context("listing")? {
                 if !pricing::sellable(o, d) {
                     continue;
                 }
                 let min = pricing::wind_seconds(d)?;
-                let price = pricing::calculate(o, d, &v["rate"], min)?;
-                out.push(json!({"id":o["id"],"name":o["name"],"kind":o["kind"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":"hour"},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":o["billing_unit"]["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":d["max_rate_outage_seconds"],"traffic_bound":"unlimited","install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
+                let price = pricing::calculate(o, d, &rate, min)?;
+                out.push(json!({"id":o["id"],"name":o["name"],"kind":o["kind"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":o["billing_unit"]["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":d["max_rate_outage_seconds"],"traffic_bound":"unlimited","install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
             }
             return Ok(json!({"offers":out}));
         }
@@ -1416,19 +1438,12 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         authority.exclude_customer_credentials(&store).await?;
     }
     let descriptors=store.value("SELECT COALESCE(jsonb_object_agg(account,descriptor),'{}'::jsonb)::text FROM provisiond.provider_accounts",&[]).await?;
-    for descriptor in descriptors
-        .as_object()
-        .context("configured descriptors")?
-        .values()
-    {
-        pricing::validate_descriptor(descriptor)?;
-    }
     let catalog = descriptors
         .as_object()
         .context("catalog")?
         .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+        .map(|(k, v)| Ok((k.clone(), crate::lnvps::engine_descriptor(k, v)?)))
+        .collect::<Result<_>>()?;
     let admission = Admission::new(
         p.n("admission_delay_ms") as u64,
         p.n("admission_validity_seconds"),

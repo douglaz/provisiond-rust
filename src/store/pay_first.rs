@@ -1,0 +1,438 @@
+//! PRV-51: operation step evidence and the write-once invoice request licence.
+use super::{Claim, Transaction};
+use anyhow::{Result, ensure};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub(super) enum PayFirstResolution<'a> {
+    Observed {
+        read: Value,
+        observed_at: DateTime<Utc>,
+    },
+    Released(i64, &'a Value),
+}
+
+/// PRV-51 steps 6 and 7: only the operator chooses the outcome. The payer's
+/// record remains the operator's external check and is referenced by operator_ref.
+pub(super) fn check_resolution<'a>(
+    history: &'a Value,
+    verb: &str,
+    external: &Value,
+) -> Result<PayFirstResolution<'a>> {
+    use PayFirstResolution::*;
+    let evidence = &history["resolution_read"];
+    let refuse = || crate::wire::Error::conflict("state");
+    let paid = evidence["paid_seen"] == true || history["payment"]["status"] == "paid";
+    let paid_msat = evidence["paid_msat"].as_i64().or_else(|| {
+        (history["payment"]["status"] == "paid" && evidence["paid_amount_unconfirmed"] != true)
+            .then(|| history["payment"]["amount_msat"].as_i64())
+            .flatten()
+    });
+    let delivery = paid_delivery(history);
+    let expiry = &history["unpaid_expiry_read"];
+    let unpaid_expired = expiry["all_unpaid_expired"] == true;
+    match verb {
+        "observed" => {
+            let (read, observed_at) = delivery
+                .filter(|(read, _)| *external == read["machine"]["external_id"])
+                .ok_or_else(refuse)?;
+            Ok(Observed { read, observed_at })
+        }
+        "absent" if !paid && delivery.is_none() && unpaid_expired => Ok(Released(0, expiry)),
+        "absent" if paid && delivery.is_none() && evidence["delivery_bound_elapsed"] == true => {
+            Ok(Released(paid_msat.ok_or_else(refuse)?, evidence))
+        }
+        "abandoned" if delivery.is_none() => {
+            let loss = if paid {
+                paid_msat.ok_or_else(refuse)?
+            } else if unpaid_expired {
+                return Ok(Released(0, expiry));
+            } else if history["payable"]["status"] != "payable" {
+                0
+            } else {
+                // OPS-31/LDG-39: abandonment accepts the exposure on a payable
+                // invoice whose settlement could not be established.
+                history["invoice"]["decoded"]["amount_msat"]
+                    .as_i64()
+                    .filter(|&amount| amount > 0)
+                    .ok_or_else(refuse)?
+            };
+            Ok(Released(loss, evidence))
+        }
+        _ => Err(refuse().into()),
+    }
+}
+
+fn instant(value: &Value) -> Option<DateTime<Utc>> {
+    Some(
+        DateTime::parse_from_rfc3339(value.as_str()?)
+            .ok()?
+            .with_timezone(&Utc),
+    )
+}
+
+// PRV-51: use the original observation and expiry even after a failed refresh or restart.
+fn paid_delivery(history: &Value) -> Option<(Value, DateTime<Utc>)> {
+    let order = &history["order"];
+    let (vm, subscription) = (order["vm_id"].as_str()?, order["subscription_id"].as_str()?);
+    let delivered_at = |machine: &Value, read_at: &Value| {
+        let at = instant(read_at)?;
+        (machine["external_id"] == vm
+            && machine["subscription_id"].as_u64()?.to_string() == subscription
+            && instant(&machine["expires"])? > at)
+            .then_some(at)
+    };
+    let read = &history["delivery_read"];
+    if let Some(at) = delivered_at(&read["machine"], &read["observed_at"])
+        .filter(|_| read["recorded_invoice_paid"] == true || read["recorded_payment_seen"] == true)
+    {
+        return Some((read.clone(), at));
+    }
+    let payment = &history["payment"];
+    let hash = history["invoice"]["decoded"]["payment_hash"].as_str()?;
+    let delivery = &history["delivery"];
+    if payment["status"] != "paid"
+        || payment["payment_hash"] != hash
+        || delivery["status"] != "delivered"
+    {
+        return None;
+    }
+    let at = delivered_at(&delivery["machine"], &delivery["read_at"])?;
+    Some((
+        json!({"recorded_invoice_paid":true,"payment":payment,
+        "machine":delivery["machine"],"observed_at":at}),
+        at,
+    ))
+}
+
+fn listed_expiries(read: &Value) -> impl Iterator<Item = (&str, Option<DateTime<Utc>>)> {
+    read["payment_hashes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| {
+            let hash = id.as_str()?;
+            Some((hash, instant(&read["invoice_expiries"][hash])))
+        })
+}
+
+// PRV-51 step 6: a visible new hash or expiry survives later missing reads.
+fn unpaid_expiry_proof(reads: &[Value]) -> Option<&Value> {
+    let mut observed = BTreeMap::new();
+    let mut proof = None;
+    for read in reads {
+        let covered: BTreeMap<_, _> = listed_expiries(read).collect();
+        for (&hash, &expiry) in &covered {
+            if observed.get(hash).is_none_or(|bound| expiry > *bound) {
+                observed.insert(hash, expiry);
+                proof = None;
+            }
+        }
+        let started = instant(&read["read_at"]);
+        if read["all_unpaid_expired"] == true
+            && !covered.is_empty()
+            && observed.iter().all(|(hash, bound)| {
+                covered.get(hash).is_some_and(|reported| {
+                    bound <= reported || bound.zip(started).is_some_and(|(end, at)| at > end)
+                })
+            })
+        {
+            proof = Some(read);
+        }
+    }
+    proof
+}
+
+impl Transaction {
+    pub(crate) async fn pay_first_step(
+        &mut self,
+        claim: &Claim,
+        step: &str,
+        outcome: &Value,
+    ) -> Result<bool> {
+        ensure!(
+            self.engine_fenced,
+            "pay-first step requires generation fence"
+        );
+        let running = self
+            .rows(
+                "SELECT id FROM provisiond.operations WHERE id=$1::text::uuid AND kind='create'
+             AND status='running' AND claim_number=$2 AND about_to_order_at IS NOT NULL FOR UPDATE",
+                &[&claim.id, &claim.number],
+            )
+            .await?;
+        if running.is_empty() {
+            return Ok(false);
+        }
+        let content = outcome.to_string();
+        self.rows(
+            "INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
+             SELECT $1::text::uuid,$2,$3::text::jsonb
+             WHERE ($2<>'payable' OR $3::text::jsonb->>'status'<>'payable'
+                OR EXISTS (SELECT 1 FROM provisiond.pay_first_steps
+                           WHERE operation_id=$1::text::uuid AND step='invoice'
+                             AND (outcome->'decoded'->>'expires_at')::timestamptz>clock_timestamp()))
+                AND ($2 NOT IN ('payment_listing','delivery_in_progress') OR $3::text::jsonb IS DISTINCT FROM
+                    (SELECT outcome FROM provisiond.pay_first_steps WHERE operation_id=$1::text::uuid
+                     AND step=$2 ORDER BY sequence DESC LIMIT 1))
+             ON CONFLICT DO NOTHING RETURNING sequence",
+            &[&claim.id, &step, &content],
+        )
+        .await?;
+        // OPS-49 transaction repeats retain the same content, including the unique
+        // invocation ID on the request mark. A second invocation cannot reuse it.
+        Ok(self
+            .rows(
+                "SELECT outcome=$3::text::jsonb FROM provisiond.pay_first_steps
+             WHERE operation_id=$1::text::uuid AND step=$2 ORDER BY sequence DESC LIMIT 1",
+                &[&claim.id, &step, &content],
+            )
+            .await?
+            .first()
+            .is_some_and(|row| row.get(0)))
+    }
+
+    pub(crate) async fn pay_first_history(&mut self, id: &str) -> Result<Value> {
+        let rows = self
+            .rows(
+                "SELECT COALESCE(jsonb_object_agg(evidence_key,outcome-'encoded_invoice'),'{}')::text
+             FROM (SELECT DISTINCT ON(evidence_key) evidence_key,outcome
+                   FROM provisiond.pay_first_steps s
+                   CROSS JOIN LATERAL (VALUES (s.step),
+                       (CASE WHEN s.step='resolution_read' AND jsonb_typeof(s.outcome->'machine')='object'
+                              AND (s.outcome->>'recorded_invoice_paid'='true'
+                                   OR s.outcome->>'recorded_payment_seen'='true')
+                             THEN 'delivery_read' END)
+                   ) AS evidence(evidence_key)
+                   WHERE operation_id=$1::text::uuid AND evidence_key IS NOT NULL
+                   ORDER BY evidence_key,
+                       CASE WHEN evidence_key='delivery_read' AND s.outcome->>'recorded_invoice_paid'='true'
+                            THEN 1 ELSE 0 END DESC,
+                       sequence DESC) latest",
+                &[&id],
+            )
+            .await?;
+        Ok(serde_json::from_str(&rows[0].get::<_, String>(0))?)
+    }
+
+    pub(super) async fn pay_first_expiry_proof(&mut self, id: &str) -> Result<Value> {
+        let reads = self.pay_first_payment_reads(id).await?;
+        Ok(unpaid_expiry_proof(&reads).cloned().unwrap_or(Value::Null))
+    }
+
+    async fn pay_first_payment_reads(&mut self, id: &str) -> Result<Vec<Value>> {
+        let reads = self
+            .rows(
+                "SELECT outcome::text FROM provisiond.pay_first_steps
+             WHERE operation_id=$1::text::uuid AND step IN ('payment_listing','payment','resolution_read')
+               AND outcome ? 'payment_hashes' ORDER BY sequence",
+                &[&id],
+            )
+            .await?
+            .iter()
+            .map(|row| serde_json::from_str(&row.get::<_, String>(0)))
+            .collect::<serde_json::Result<Vec<Value>>>()?;
+        Ok(reads)
+    }
+
+    pub(crate) async fn record_pay_first_resolution_read(
+        &mut self,
+        id: &str,
+        outcome: &Value,
+    ) -> Result<()> {
+        ensure!(
+            self.engine_fenced,
+            "pay-first read requires generation fence"
+        );
+        let pending = self
+            .rows(
+                "SELECT id FROM provisiond.operations WHERE id=$1::text::uuid
+             AND status='needs_reconciliation' AND resolution IS NULL FOR UPDATE",
+                &[&id],
+            )
+            .await?;
+        if !pending.is_empty() {
+            let mut outcome = outcome.clone();
+            // PRV-51: persist the transition when an otherwise identical list is first
+            // read after a previously known expiry, even if the displayed expiry shrank.
+            if outcome["all_unpaid_expired"] == true {
+                let mut reads = self.pay_first_payment_reads(id).await?;
+                reads.push(outcome.clone());
+                outcome["all_unpaid_expired"] = json!(unpaid_expiry_proof(&reads) == reads.last());
+            }
+            self.rows(
+                "INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
+                 SELECT $1::text::uuid,'resolution_read',$2::text::jsonb
+                 WHERE ($2::text::jsonb-'observed_at'-'read_at') IS DISTINCT FROM
+                   (SELECT outcome-'observed_at'-'read_at' FROM provisiond.pay_first_steps
+                    WHERE operation_id=$1::text::uuid AND step='resolution_read'
+                    ORDER BY sequence DESC LIMIT 1) RETURNING sequence",
+                &[&id, &outcome.to_string()],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// LDG-39/66: a pay-first loss carries the exact invoice amount in millisatoshis.
+    /// The opening conversion is the unit identity (one sat per 1,000 msat).
+    pub(crate) async fn pay_first_deficiency(
+        &mut self,
+        id: &str,
+        account: &str,
+        msat: i64,
+    ) -> Result<()> {
+        if msat > 0 {
+            self.rows(
+                "INSERT INTO provisiond.operator_deficiencies
+                    (provider_account,machine_id,subject_kind,subject_id,operation_id,cause,
+                     absorbed_seconds,native_minor,currency,rate_num,rate_den,idempotency_key)
+                 VALUES($1,NULL,'operation',$2::text::uuid,$2::text::uuid,'unrecoverable_first_unit',
+                        0,$3,'BTC',1,1000,'unrecoverable_first_unit:'||$2)
+                 ON CONFLICT(idempotency_key) DO NOTHING RETURNING id", &[&account,&id,&msat],
+            ).await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn prv51_resolution_requires_the_paid_record_or_post_expiry_absence() {
+        let mut history = json!({
+            "invoice":{"decoded":{"amount_msat":99123}},
+            "payable":{"status":"payable"},
+            "resolution_read":{"recorded_invoice_paid":false,"all_unpaid_expired":false,
+                "observed_at":"2026-12-13T17:00:00Z"}
+        });
+        assert!(check_resolution(&history, "observed", &json!("7")).is_err());
+        assert!(check_resolution(&history, "absent", &Value::Null).is_err());
+        assert!(
+            matches!(
+                check_resolution(&history, "abandoned", &Value::Null),
+                Ok(PayFirstResolution::Released(99123, _))
+            ),
+            "an unavailable payable invoice can be abandoned at its recorded exposure"
+        );
+        history["unpaid_expiry_read"] = json!({"all_unpaid_expired":true});
+        for verb in ["absent", "abandoned"] {
+            assert!(
+                matches!(
+                    check_resolution(&history, verb, &Value::Null),
+                    Ok(PayFirstResolution::Released(0, read)) if read == &history["unpaid_expiry_read"]
+                ),
+                "retained unpaid expiry licenses {verb} after the listing disappears"
+            );
+        }
+        history["unpaid_expiry_read"] = Value::Null;
+        history["resolution_read"]["paid_seen"] = json!(true);
+        history["resolution_read"]["paid_msat"] = json!(99123);
+        history["resolution_read"]["machine"] = Value::Null;
+        assert!(check_resolution(&history, "absent", &Value::Null).is_err());
+        assert!(matches!(
+            check_resolution(&history, "abandoned", &Value::Null).unwrap(),
+            PayFirstResolution::Released(99123, _)
+        ));
+        history["resolution_read"]["delivery_bound_elapsed"] = json!(true);
+        assert!(matches!(
+            check_resolution(&history, "absent", &Value::Null).unwrap(),
+            PayFirstResolution::Released(99123, _)
+        ));
+        assert!(check_resolution(&history, "observed", &json!("7")).is_err());
+        history["order"] = json!({"vm_id":"7","subscription_id":"3"});
+        history["delivery_read"] = json!({"recorded_invoice_paid":true,
+            "observed_at":"2026-12-13T17:00:00Z", "machine":{
+                "external_id":"7","subscription_id":3,"expires":"2999-01-01T00:00:00Z"}});
+        assert!(check_resolution(&history, "observed", &json!("8")).is_err());
+        assert!(matches!(
+            check_resolution(&history, "observed", &json!("7")).unwrap(),
+            PayFirstResolution::Observed { .. }
+        ));
+    }
+
+    #[test]
+    fn prv51_recorded_delivery_resolves_observed_after_expiry() {
+        let mut history = json!({
+            "order":{"vm_id":"7","subscription_id":"3"},
+            "invoice":{"decoded":{"payment_hash":"paid-hash"}},
+            "payment":{"status":"paid","payment_hash":"paid-hash","amount_msat":99123},
+            "delivery":{"status":"delivered","read_at":"2025-01-01T00:00:00Z",
+                "machine":{"external_id":"7","subscription_id":3,"expires":"2025-02-01T00:00:00Z"}}
+        });
+        for after_refresh in [false, true] {
+            if after_refresh {
+                history["delivery_read"] = json!({"recorded_payment_seen":true,
+                    "machine":history["delivery"]["machine"],"observed_at":history["delivery"]["read_at"]});
+                history["delivery"] = Value::Null;
+                history["resolution_read"] =
+                    json!({"paid_seen":true,"delivery_bound_elapsed":true});
+            }
+            let PayFirstResolution::Observed { read, observed_at } =
+                check_resolution(&history, "observed", &json!("7"))
+                    .expect("retained delivery should settle observed after expiry")
+            else {
+                panic!("expected observed");
+            };
+            assert_eq!(read["machine"]["expires"], "2025-02-01T00:00:00Z");
+            assert_eq!(json!(observed_at), "2025-01-01T00:00:00Z");
+            for verb in ["abandoned", "absent"] {
+                assert!(check_resolution(&history, verb, &Value::Null).is_err());
+            }
+        }
+        history["delivery_read"]["machine"]["subscription_id"] = json!(99);
+        assert!(check_resolution(&history, "observed", &json!("7")).is_err());
+    }
+
+    #[test]
+    fn prv51_new_invoice_evidence_supersedes_an_unpaid_expiry_proof() {
+        let payment = json!({"status":"unpaid_expired","all_unpaid_expired":true,
+            "payment_hashes":["a"],"invoice_expiries":{"a":"2025-01-01T00:00:00Z"}});
+        let purge = json!({"provider_complete":true,"payment_hashes":[]});
+        let unavailable = json!({"provider_complete":false,"payment_hashes":[]});
+        let mut reads = vec![payment, purge, unavailable.clone()];
+        assert_eq!(unpaid_expiry_proof(&reads), reads.first());
+
+        reads.push(json!({"provider_complete":false,"payment_hashes":["a"],
+            "invoice_expiries":{"a":"2025-02-01T00:00:00Z"}}));
+        reads.push(unavailable.clone());
+        assert!(
+            unpaid_expiry_proof(&reads).is_none(),
+            "a later expiry invalidates the old proof"
+        );
+        reads.push(json!({"all_unpaid_expired":true,"payment_hashes":["a"],
+            "invoice_expiries":{"a":"2025-02-01T00:00:00Z"}}));
+        assert_eq!(unpaid_expiry_proof(&reads), reads.last());
+
+        reads.push(json!({"provider_complete":false,"payment_hashes":["b"],
+            "invoice_expiries":{"b":"2025-03-01T00:00:00Z"}}));
+        reads.push(unavailable);
+        assert!(
+            unpaid_expiry_proof(&reads).is_none(),
+            "a new invoice invalidates the old proof"
+        );
+        reads.push(json!({"all_unpaid_expired":true,"payment_hashes":["a","b"],
+            "invoice_expiries":{"a":"2025-02-01T00:00:00Z","b":"2025-03-01T00:00:00Z"}}));
+        assert_eq!(unpaid_expiry_proof(&reads), reads.last());
+    }
+
+    #[test]
+    fn prv51_complete_read_after_the_prior_expiry_can_confirm_absence() {
+        let mut reads = vec![
+            json!({"payment_hashes":["b"],
+            "invoice_expiries":{"b":"2025-02-03T00:00:00Z"}}),
+            json!({"all_unpaid_expired":true,"read_at":"2025-02-03T00:00:00Z",
+                "payment_hashes":["b"],"invoice_expiries":{"b":"2025-02-01T00:00:00Z"}}),
+        ];
+        assert!(unpaid_expiry_proof(&reads).is_none());
+        reads[1]["read_at"] = json!("2025-02-03T00:00:01Z");
+        assert_eq!(unpaid_expiry_proof(&reads), reads.last());
+        reads.push(json!({"payment_hashes":["b"],
+            "invoice_expiries":{"b":"2025-02-04T00:00:00Z"}}));
+        assert!(unpaid_expiry_proof(&reads).is_none());
+    }
+}

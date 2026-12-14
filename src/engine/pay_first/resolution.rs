@@ -1,0 +1,165 @@
+//! PRV-33/51: collect provider evidence for OPS-31 without resolving the operation.
+use super::*;
+
+impl Engine {
+    pub(in crate::engine) async fn read_pay_first_resolution(
+        &self,
+        component: &Component,
+        dispatcher: &Dispatcher,
+        account: &str,
+        id: &str,
+    ) -> Result<()> {
+        let descriptor = &dispatcher.catalog[account];
+        let read_id = id.to_owned();
+        let history = self
+            .transaction(component, move |tx| {
+                let id = read_id.clone();
+                Box::pin(async move { tx.pay_first_history(&id).await })
+            })
+            .await?;
+        let order = &history["order"];
+        let (Some(vm), Some(subscription)) =
+            (order["vm_id"].as_str(), order["subscription_id"].as_str())
+        else {
+            return Ok(());
+        };
+        if history["invoice_requested"].is_null() {
+            return Ok(());
+        }
+
+        let started = Utc::now();
+        let read = self
+            .credential_read(
+                component,
+                dispatcher,
+                descriptor,
+                "/payments",
+                &json!({"account":account,"operation":id,"subscription":subscription}),
+                ReadTiming::default(),
+            )
+            .await?;
+        let page = read.unwrap_or(Value::Null);
+        let mut evidence = payment_evidence(&history, &page, started);
+        let worker_progress = &history["delivery_in_progress"];
+        let mut matched_in_progress = history["resolution_read"]["matched_in_progress"]
+            .as_bool()
+            .or_else(|| worker_progress["matched_in_progress"].as_bool())
+            .unwrap_or_else(|| worker_progress.is_object());
+        if evidence["paid_seen"] == true {
+            let read = self
+                .credential_read(
+                    component,
+                    dispatcher,
+                    descriptor,
+                    "/get",
+                    &json!({"account":account,"operation":id,"external_id":vm}),
+                    ReadTiming::default(),
+                )
+                .await?;
+            let observed_at = Utc::now();
+            if let Ok(machine) = read {
+                let same_machine = matches_machine(&machine, vm, subscription);
+                match provisioning_match(&machine, vm, subscription) {
+                    Some(false) => matched_in_progress = false,
+                    Some(true) if evidence["recorded_payment_seen"] == true => {
+                        matched_in_progress = true;
+                    }
+                    _ => (),
+                }
+                let no_delivery = machine.is_null()
+                    || (same_machine
+                        && machine["state"] != "unknown"
+                        && (machine["state"] != "running"
+                            || machine["public_ips"].as_array().is_some_and(Vec::is_empty)));
+                let bound = descriptor["delivery_seconds"]
+                    .as_i64()
+                    .context("LNVPS delivery bound")?;
+                evidence["delivery_bound_elapsed"] = json!(
+                    no_delivery
+                        && instant(&evidence["paid_since"])
+                            .is_some_and(
+                                |t| started.signed_duration_since(t).num_seconds() >= bound
+                            )
+                );
+                if evidence["recorded_payment_seen"] == true
+                    && delivered(&machine, vm, subscription, observed_at)
+                {
+                    evidence["machine"] = machine;
+                }
+            }
+            evidence["observed_at"] = json!(observed_at);
+        } else {
+            evidence["observed_at"] = json!(Utc::now());
+        }
+        evidence["matched_in_progress"] = json!(matched_in_progress);
+        let id = id.to_owned();
+        self.transaction(component, move |tx| {
+            let (id, evidence) = (id.clone(), evidence.clone());
+            Box::pin(async move { tx.record_pay_first_resolution_read(&id, &evidence).await })
+        })
+        .await
+    }
+}
+
+fn payment_evidence(history: &Value, page: &Value, read_started: DateTime<Utc>) -> Value {
+    let prior = &history["resolution_read"];
+    let invoice = &history["invoice"];
+    let known_hash = invoice["decoded"]["payment_hash"]
+        .as_str()
+        .filter(|_| history["payable"]["status"] == "payable");
+    let empty = Vec::new();
+    let payments = page["payments"].as_array().unwrap_or(&empty);
+    let paid: Vec<_> = payments.iter().filter(|row| row["paid"] == true).collect();
+    let matched = known_hash.is_some_and(|hash| paid.iter().any(|row| row["id"] == hash));
+    let known_paid = prior["paid_seen"] == true || history["payment"]["status"] == "paid";
+    let paid_seen = known_paid || !paid.is_empty();
+    let paid_since = instant(&prior["paid_since"])
+        .or_else(|| {
+            (history["payment"]["status"] == "paid")
+                .then(|| instant(&history["payment"]["read_at"]))
+                .flatten()
+        })
+        .or_else(|| paid_seen.then_some(read_started));
+    let amount = paid
+        .iter()
+        .try_fold(0_i64, |sum, row| {
+            let amount = row["decoded"]["amount_msat"].as_i64().or_else(|| {
+                (row["id"] == invoice["decoded"]["payment_hash"])
+                    .then(|| invoice["decoded"]["amount_msat"].as_i64())
+                    .flatten()
+            })?;
+            sum.checked_add(amount)
+        })
+        .filter(|amount| *amount > 0);
+    let recorded_amount = (history["payment"]["status"] == "paid")
+        .then(|| history["payment"]["amount_msat"].as_i64())
+        .flatten();
+    let amount_unconfirmed = (prior["paid_amount_unconfirmed"] == true && paid.is_empty())
+        || (!paid.is_empty() && (page["complete"] != true || amount.is_none()));
+    let paid_msat = [amount, recorded_amount, prior["paid_msat"].as_i64()]
+        .into_iter()
+        .flatten()
+        .max()
+        .filter(|_| !amount_unconfirmed);
+    let mut evidence = unpaid_expiry_evidence(
+        page,
+        invoice["provider_payment_id"].as_str(),
+        instant(&invoice["decoded"]["expires_at"]),
+        read_started,
+    );
+    if paid_seen {
+        evidence["all_unpaid_expired"] = json!(false);
+    }
+    evidence["paid_seen"] = json!(paid_seen);
+    evidence["paid_msat"] = json!(paid_msat);
+    evidence["paid_since"] = json!(paid_since);
+    evidence["paid_amount_unconfirmed"] = json!(amount_unconfirmed);
+    evidence["recorded_invoice_paid"] = json!(matched);
+    evidence["recorded_payment_seen"] = json!(
+        matched
+            || prior["recorded_invoice_paid"] == true
+            || prior["recorded_payment_seen"] == true
+            || history["payment"]["status"] == "paid"
+    );
+    evidence
+}

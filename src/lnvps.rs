@@ -1,5 +1,8 @@
-//! Loopback LNVPS client. PRV-4 and DOM-16 leave engine ordering disabled.
+//! Loopback LNVPS client.
+mod adapter;
+pub(crate) mod invoice;
 use crate::{http, wire};
+pub(crate) use adapter::{engine_descriptor, engine_offer, validate_create};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use k256::schnorr::SigningKey;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -32,6 +35,8 @@ pub struct Client {
     key: SigningKey,
     contact: FirstContact,
     bound: Duration,
+    call_bound: Option<Duration>,
+    allow_orders: bool,
     observer: Option<Box<dyn Fn(RequestEvidence) + Send + Sync>>,
 }
 
@@ -44,10 +49,16 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
+    /// PRV-41: identify the endpoint and public key across account labels and restarts.
+    pub(crate) fn credential_id(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(self.address.to_string());
+        digest.update(self.key.verifying_key().to_bytes());
+        format!("{:x}", digest.finalize())
+    }
+
     pub fn new(base_url: &str, account: String, key: SigningKey) -> Result<Self> {
-        let host = base_url.strip_prefix("http://").unwrap_or_default();
-        let address = http::loopback(host.strip_suffix('/').unwrap_or(host))
-            .map_err(|_| invalid_request("expected a loopback HTTP URL with an explicit port"))?;
+        let address = loopback(base_url)?;
         let credential = (address, key.verifying_key().to_bytes().into());
         let contact = FIRST_CONTACTS
             .lock()
@@ -61,8 +72,44 @@ impl Client {
             key,
             contact,
             bound: Duration::from_secs(10),
+            call_bound: None,
+            allow_orders: false,
             observer: None,
         })
+    }
+
+    pub(crate) fn configured(
+        descriptor: &Value,
+        observer: impl Fn(RequestEvidence) + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+
+        let key = crate::entry::lnvps_signing_key(
+            descriptor["credential_name"]
+                .as_str()
+                .context("LNVPS credential setting")?,
+        )?;
+        let mut client = Self::new(
+            descriptor["base_url"].as_str().context("LNVPS base URL")?,
+            descriptor["account"]
+                .as_str()
+                .context("LNVPS account")?
+                .into(),
+            key,
+        )?
+        .with_observer(observer);
+        client.allow_orders = descriptor["allow_orders"] == true;
+        client.bound = Duration::from_secs(
+            descriptor["read_seconds"]
+                .as_u64()
+                .context("LNVPS read bound")?,
+        );
+        client.call_bound = Some(Duration::from_secs(
+            descriptor["call_seconds"]
+                .as_u64()
+                .context("LNVPS call bound")?,
+        ));
+        Ok(client)
     }
 
     pub fn with_observer(
@@ -75,32 +122,7 @@ impl Client {
 
     /// PRV-4/33/40/44/51, DOM-16. The order budget is the upstream account limit.
     pub fn describe_capabilities(&self) -> Descriptor<'_> {
-        Descriptor {
-            account: &self.account,
-            kind: "lnvps",
-            capabilities: ["list_offers"],
-            ordering_channels: [OrderingChannel {
-                correlator: "none",
-                offer_is_resource: false,
-                provider_payment: "pay_first",
-                order_budget: OrderBudget {
-                    limit: 20,
-                    per: 3600,
-                },
-            }],
-            allow_orders: false,
-            evidence_sources: [],
-            visibility_window: Visibility {
-                declared_seconds: None,
-                sample_size: 0,
-                unmeasured: true,
-            },
-            cancellation_bound: None,
-            traffic_bound: None,
-            billing_unit: None,
-            rescue_address_family: None,
-            surviving_attachments: [],
-        }
+        declaration(&self.account, self.allow_orders)
     }
 
     /// PRV-50, DOM-9. Internal catalogue; no offer is admitted for customer sale.
@@ -211,6 +233,14 @@ impl Client {
         .map(|subscription| (subscription.id == id).then_some(subscription))
     }
 
+    /// PRV-51 step 3. This GET creates an interactive Lightning invoice.
+    pub(crate) async fn request_invoice(&self, id: &str) -> Result<InvoiceReply> {
+        let id = decimal_id(id)?;
+        let path = format!("/api/v1/vm/{id}/renew");
+        let reply = self.request::<InvoiceReply>("GET", &path, None).await?;
+        reply.map(|invoice| (invoice.vm_id == id).then_some(invoice))
+    }
+
     async fn request<T: DeserializeOwned>(
         &self,
         method: &str,
@@ -231,45 +261,69 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> Result<Decoded<T>> {
-        let deadline = Instant::now() + self.bound;
-        self.first_contact(deadline).await?;
-        self.send(method, path, body, deadline).await
+        let write = body.is_some() || path.ends_with("/renew");
+        let bound = if write {
+            self.call_bound.unwrap_or(self.bound)
+        } else {
+            self.bound
+        };
+        let deadline = Instant::now() + bound;
+        let mut contact = self.first_contact(deadline).await?;
+        let result = self.send(method, path, body, write, deadline).await;
+        if let Err(failure) = &result
+            && failure.0["kind"] == "authentication"
+        {
+            *contact = Some(Err(error(
+                "authentication",
+                "LNVPS credential rejected",
+                Some(401),
+                Some(false),
+            )));
+        }
+        result
     }
 
-    // PRV-52. LNVPS upserts the account before reading its SSH-key and VM lists.
-    async fn first_contact(&self, deadline: Instant) -> Result<()> {
+    async fn first_contact(
+        &self,
+        deadline: Instant,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<Result<()>>>> {
+        // PRV-41: serialize requests sharing a credential so a 401 prevents
+        // the next send, even when another account label uses the same key.
         let mut contact = timeout_at(deadline, self.contact.lock())
             .await
             .map_err(|_| {
                 error(
                     "timeout",
-                    "LNVPS first contact timed out",
+                    "LNVPS credential wait timed out",
                     None,
                     Some(false),
                 )
             })?;
-        if let Some(result) = &*contact {
-            return result.clone();
+        if let Some(Err(failure)) = &*contact {
+            return Err(failure.clone());
         }
-        let result = self
-            .send::<Envelope<Vec<SshKey>>>("GET", SSH_KEYS_PATH, None, deadline)
-            .await
-            .map(|_| ())
-            .map_err(|mut failure| {
-                if failure.0["kind"] == "not_found" {
-                    failure.0["kind"] = json!("provider");
-                }
-                failure.0["message"] = json!("LNVPS first contact failed");
-                failure
-            });
-        // PRV-41. Keep authentication rejection for this credential. Other
-        // failures stop this operation and leave contact open for a later one.
-        if result.is_ok()
-            || matches!(&result, Err(failure) if failure.0["kind"] == "authentication")
-        {
-            *contact = Some(result.clone());
+        if contact.is_none() {
+            // PRV-52: the first authenticated request is always a separate key list.
+            let contact_deadline = deadline.min(Instant::now() + self.bound);
+            let result = self
+                .send::<Envelope<Vec<SshKey>>>("GET", SSH_KEYS_PATH, None, false, contact_deadline)
+                .await
+                .map(|_| ())
+                .map_err(|mut failure| {
+                    if failure.0["kind"] == "not_found" {
+                        failure.0["kind"] = json!("provider");
+                    }
+                    failure.0["message"] = json!("LNVPS first contact failed");
+                    failure
+                });
+            if result.is_ok()
+                || matches!(&result, Err(failure) if failure.0["kind"] == "authentication")
+            {
+                *contact = Some(result.clone());
+            }
+            result?;
         }
-        result
+        Ok(contact)
     }
 
     async fn send<T: DeserializeOwned>(
@@ -277,9 +331,18 @@ impl Client {
         method: &str,
         path: &str,
         body: Option<Value>,
+        write: bool,
         deadline: Instant,
     ) -> Result<Decoded<T>> {
-        let write = body.is_some();
+        if !allowed_request(method, path) {
+            return Err(error(
+                "unsupported",
+                "LNVPS request is outside the driver",
+                None,
+                Some(false),
+            ));
+        }
+        let has_payload = body.is_some();
         let bytes = body
             .map(|body| body.to_string().into_bytes())
             .unwrap_or_default();
@@ -290,7 +353,7 @@ impl Client {
             Uuid::new_v4(),
             &url,
             method,
-            write.then_some(bytes.as_slice()),
+            has_payload.then_some(bytes.as_slice()),
         )?;
         let event = serde_json::to_vec(&event).map_err(|_| {
             error(
@@ -308,7 +371,7 @@ impl Client {
                 format!("Nostr {}", STANDARD.encode(event)),
             ),
         ]);
-        if write {
+        if has_payload {
             headers.insert("Content-Type".into(), "application/json".into());
             headers.insert("Content-Length".into(), bytes.len().to_string());
         }
@@ -365,6 +428,26 @@ impl Client {
             write,
         })
     }
+}
+
+fn allowed_request(method: &str, path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    match (method, parts.as_slice()) {
+        ("GET", ["", "api", "v1", "ssh-key" | "image" | "vm"])
+        | ("GET", ["", "api", "v1", "vm", "templates"])
+        | ("POST", ["", "api", "v1", "ssh-key" | "vm"]) => true,
+        ("GET", ["", "api", "v1", "vm" | "subscriptions", id])
+        | ("GET", ["", "api", "v1", "vm", id, "renew"])
+        | ("GET", ["", "api", "v1", "subscriptions", id, "payments"])
+        | ("PATCH", ["", "api", "v1", "subscriptions", id]) => decimal_id(id).is_ok(),
+        _ => false,
+    }
+}
+
+fn loopback(base_url: &str) -> Result<SocketAddr> {
+    let host = base_url.strip_prefix("http://").unwrap_or_default();
+    http::loopback(host.strip_suffix('/').unwrap_or(host))
+        .map_err(|_| invalid_request("expected a loopback HTTP URL with an explicit port"))
 }
 
 // PRV-5/7/41. Use a closed kind and fixed messages. Discard provider text and never retry.
@@ -555,7 +638,7 @@ impl RequestEvidence {
 pub struct Descriptor<'a> {
     pub account: &'a str,
     pub kind: &'static str,
-    pub capabilities: [&'static str; 1],
+    pub capabilities: &'static [&'static str],
     pub ordering_channels: [OrderingChannel; 1],
     pub allow_orders: bool,
     pub evidence_sources: [&'static str; 0],
@@ -565,6 +648,39 @@ pub struct Descriptor<'a> {
     pub billing_unit: Option<BillingUnit>,
     pub rescue_address_family: Option<&'static str>,
     pub surviving_attachments: [&'static str; 0],
+}
+
+fn declaration(account: &str, allow_orders: bool) -> Descriptor<'_> {
+    Descriptor {
+        account,
+        kind: "lnvps",
+        capabilities: if allow_orders {
+            &["list_offers", "provision_virtual"]
+        } else {
+            &["list_offers"]
+        },
+        ordering_channels: [OrderingChannel {
+            correlator: "none",
+            offer_is_resource: false,
+            provider_payment: "pay_first",
+            order_budget: OrderBudget {
+                limit: 20,
+                per: 3600,
+            },
+        }],
+        allow_orders,
+        evidence_sources: [],
+        visibility_window: Visibility {
+            declared_seconds: None,
+            sample_size: 0,
+            unmeasured: true,
+        },
+        cancellation_bound: None,
+        traffic_bound: None,
+        billing_unit: None,
+        rescue_address_family: None,
+        surviving_attachments: [],
+    }
 }
 
 #[derive(Serialize)]
@@ -745,6 +861,23 @@ pub struct Payment {
     pub subscription_id: u64,
     pub expires: String,
     pub is_paid: bool,
+    #[serde(default, rename = "data", skip_serializing)]
+    invoice: Value,
+}
+
+impl Payment {
+    pub(crate) fn decoded_invoice(&self) -> Option<invoice::Invoice> {
+        let decoded = invoice::decode(self.invoice["lightning"].as_str()?)?;
+        (decoded.payment_hash == self.id).then_some(decoded)
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct InvoiceReply {
+    pub id: String,
+    vm_id: u64,
+    #[serde(default)]
+    pub data: Value,
 }
 
 #[derive(Serialize, Debug, Copy, Clone, Eq, PartialEq)]

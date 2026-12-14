@@ -1,7 +1,47 @@
 //! OPS-27/28/29/30/32/33: read-only provider evidence, retained across store retries.
 use super::dispatch::provider_io;
 use super::*;
+use crate::provider::{self, Driver};
 use crate::store::Resolution;
+
+#[derive(Default)]
+pub(super) struct ReadTiming<'a> {
+    pub execution: Option<&'a Execution>,
+    pub deadline: Option<tokio::time::Instant>,
+}
+
+impl<'a> From<&'a Execution> for ReadTiming<'a> {
+    fn from(execution: &'a Execution) -> Self {
+        Self {
+            execution: Some(execution),
+            deadline: None,
+        }
+    }
+}
+
+// PRV-51: limit the provider read itself. The store checks around it have their own bounds.
+pub(super) async fn read_before<T>(
+    deadline: Option<tokio::time::Instant>,
+    read: impl std::future::Future<Output = std::result::Result<T, crate::wire::Error>>,
+) -> std::result::Result<T, crate::wire::Error> {
+    let Some(deadline) = deadline else {
+        return read.await;
+    };
+    let expired = || {
+        crate::wire::Error::new(
+            "timeout",
+            "LNVPS delivery bound elapsed",
+            false,
+            json!({"accepted":false}),
+        )
+    };
+    if tokio::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or_else(|_| Err(expired()))
+}
 
 impl Engine {
     /// PRV-41: every reconciliation read and key cleanup uses the same durable
@@ -14,7 +54,7 @@ impl Engine {
         path: &str,
         body: &Value,
     ) -> Result<std::result::Result<Value, crate::wire::Error>> {
-        self.credential_read(component, d, descriptor, path, body, None)
+        self.credential_read(component, d, descriptor, path, body, ReadTiming::default())
             .await
     }
     /// PRV-41/OPS-21: ordinary verification and periodic reads share the durable
@@ -26,24 +66,26 @@ impl Engine {
         descriptor: &Value,
         path: &str,
         body: &Value,
-        execution: Option<&Execution>,
+        timing: ReadTiming<'_>,
     ) -> Result<std::result::Result<Value, crate::wire::Error>> {
         let account = body["account"].as_str().context("provider account")?;
+        let driver = d.driver(account)?;
         if !self
-            .credential_healthy(component, account, execution)
+            .credential_healthy(component, account, driver, timing.execution)
             .await?
         {
             return Ok(Err(crate::wire::Error::conflict("state")));
         }
-        let result = if let Some(execution) = execution {
-            provider_io(execution, async {
-                Ok(d.client.call(component, descriptor, path, body).await)
-            })
-            .await?
+        let read = read_before(
+            timing.deadline,
+            driver.call(component, descriptor, path, body),
+        );
+        let result = if let Some(execution) = timing.execution {
+            provider_io(execution, async { Ok(read.await) }).await?
         } else {
-            d.client.call(component, descriptor, path, body).await
+            read.await
         };
-        self.credential_result(component, account, path, result)
+        self.credential_result(component, account, driver, path, result)
             .await
     }
     /// PRV-41/OPS-12: store checks and rejection records surround one external
@@ -59,8 +101,9 @@ impl Engine {
     ) -> Result<Value> {
         let account = body["account"].as_str().context("provider account")?;
         let descriptor = d.catalog.get(account).context("provider descriptor")?;
+        let driver = d.driver(account)?;
         if !self
-            .credential_healthy(component, account, Some(execution))
+            .credential_healthy(component, account, driver, Some(execution))
             .await?
         {
             return Err(crate::wire::Error::conflict("state").into());
@@ -83,18 +126,19 @@ impl Engine {
             permit
         };
         let result = provider_io(execution, async {
-            Ok(d.client.call_entered(descriptor, path, body).await)
+            Ok(driver.call_entered(descriptor, path, body).await)
         })
         .await;
         drop(permit);
         Ok(self
-            .credential_result(component, account, path, result?)
+            .credential_result(component, account, driver, path, result?)
             .await??)
     }
     async fn credential_healthy(
         &self,
         component: &Component,
         account: &str,
+        driver: &Driver,
         execution: Option<&Execution>,
     ) -> Result<bool> {
         if self
@@ -106,14 +150,26 @@ impl Engine {
             return Ok(false);
         }
         let query_account = account.to_owned();
+        let credential = driver.credential_id();
         // OPS-21/49: this worker read may finish a sent attempt, but a stop
         // forbids beginning or repeating another transaction before dispatch.
-        let healthy = self.transaction_stoppable(component, &mut move |tx| {
-            let account = query_account.clone();
-            Box::pin(async move {
-                Ok(tx.rows("SELECT status='healthy' FROM provisiond.provider_account_status WHERE provider_account=$1", &[&account]).await?.first().is_some_and(|row| row.get::<_,bool>(0)))
-            })
-        }, execution.map(|e| &e.stopped), None).await?;
+        let healthy = self
+            .transaction_stoppable(
+                component,
+                &mut move |tx| {
+                    let account = query_account.clone();
+                    let credential = credential.clone();
+                    Box::pin(async move {
+                        let rows = tx
+                            .rows(provider::ACCOUNT_STATUS, &[&account, &credential])
+                            .await?;
+                        Ok(serde_json::from_str::<Value>(rows[0].get::<_, &str>(0))? == "healthy")
+                    })
+                },
+                execution.map(|e| &e.stopped),
+                None,
+            )
+            .await?;
         Ok(healthy
             && !self
                 .rejected_credentials
@@ -125,6 +181,7 @@ impl Engine {
         &self,
         component: &Component,
         account: &str,
+        driver: &Driver,
         path: &str,
         result: std::result::Result<Value, crate::wire::Error>,
     ) -> Result<std::result::Result<Value, crate::wire::Error>> {
@@ -138,13 +195,15 @@ impl Engine {
                 .expect("credential state")
                 .insert(account.clone());
             component.trace(json!({"event":"provider_credentials_rejected","provider_account":account,"path":path,"scheduled_retry":false}));
+            let credential = driver.credential_id();
             self.transaction(component, move |tx| {
                 let account = account.clone();
+                let credential = credential.clone();
                 Box::pin(async move {
-                    tx.rows("UPDATE provisiond.provider_account_status SET status='credentials_rejected',source='provider',observed_at=clock_timestamp() WHERE provider_account=$1 AND status<>'terminated' RETURNING provider_account", &[&account]).await?;
-                    Ok(())
+                    provider::reject_credential(tx, &account, credential.as_deref()).await
                 })
-            }).await?;
+            })
+            .await?;
         }
         Ok(result)
     }
@@ -275,8 +334,14 @@ impl Engine {
                 continue;
             };
             if row["kind"] == "create" {
-                self.reconcile_create(&component, d, descriptor, row)
-                    .await?;
+                if crate::pricing::pay_first(descriptor) {
+                    let id = row["id"].as_str().context("pay-first operation")?;
+                    self.read_pay_first_resolution(&component, d, account, id)
+                        .await?;
+                } else {
+                    self.reconcile_create(&component, d, descriptor, row)
+                        .await?;
+                }
             } else if row["kind"] == "delete" {
                 self.reconcile_delete(&component, d, descriptor, row)
                     .await?;
@@ -376,7 +441,10 @@ impl Engine {
                 .as_str()
                 .context("managed identity")?;
             known.insert(external.to_owned());
-            if !machine["meter_stopped_at"].is_null() {
+            if !machine["meter_stopped_at"].is_null()
+                || crate::pricing::pay_first(descriptor)
+                    && machine["state"] == "cancellation_scheduled"
+            {
                 continue;
             }
             let observation = if let Some(resource) = resources.get(external) {

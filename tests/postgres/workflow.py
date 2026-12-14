@@ -205,7 +205,7 @@ class Workflow:
         count=sum(1 for c in self.children if getattr(c,'name',None)==name)
         log=h.root/f'{name}-{count}.stdout';err=h.root/f'{name}-{count}.stderr'
         with log.open('w') as out,err.open('w') as errors:
-            p=subprocess.Popen([str(h.target/'debug'/name)],env=dict(h.env,**environment(h),**(extra or {})),stdout=out,stderr=errors,text=True)
+            p=subprocess.Popen([str(h.target/'debug'/name)],env={**h.env,**environment(h),**(extra or {})},stdout=out,stderr=errors,text=True)
         p.name=name;p.log=log;p.error=err;self.children.append(p);h.extra.append(p)
         return p
     def build_identity(self,path,features):

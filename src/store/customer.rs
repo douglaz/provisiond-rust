@@ -1,7 +1,7 @@
 //! WIR-11/15/16/25/26/27, API-54: read-only customer projections.
 use super::{CloseUnlessFinished, DiscardUnlessFinished, Store};
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_postgres::types::ToSql;
 impl super::Session {
     pub(crate) async fn value(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Value> {
@@ -66,7 +66,12 @@ impl Store {
 impl super::Transaction {
     /// OPS-43 step 8, API-63: both contending rows precede the operation claim guard.
     /// CNF-281: retain the dispatch channel atomically with the correlator and licence.
-    pub(crate) async fn license_order(&mut self, c: &super::Claim, channel: &str) -> Result<bool> {
+    pub(crate) async fn license_order(
+        &mut self,
+        c: &super::Claim,
+        channel: &str,
+        pay_first: bool,
+    ) -> Result<bool> {
         anyhow::ensure!(
             self.engine_fenced,
             "engine-only transaction requires generation fence"
@@ -87,6 +92,18 @@ impl super::Transaction {
             .unwrap_or_else(|| "account_unreachable".into());
         if self.rows("UPDATE provisiond.provider_account_status SET status=status WHERE provider_account=$1 AND status='healthy' RETURNING provider_account",&[&account]).await?.is_empty(){return Err(crate::wire::Error::new("conflict","provider account unavailable",status!="terminated",serde_json::json!({"reason":if status=="terminated"{"account_terminated"}else{"state"}})).into());}
         if self.rows("UPDATE provisiond.tenants SET status=status WHERE id=$1 AND status<>'suspended' RETURNING id",&[&c.tenant]).await?.is_empty(){return Err(crate::wire::Error::conflict("tenant_suspended").into());}
+        if pay_first {
+            // PRV-33: no provider correlator. The claim still gets the OPS-43 licence.
+            return Ok(!self.rows(
+                "UPDATE provisiond.operations SET
+                   about_to_order_at=COALESCE(about_to_order_at,transaction_timestamp()),
+                   revision=revision+CASE WHEN about_to_order_at IS NULL THEN 1 ELSE 0 END,
+                   updated_at=CASE WHEN about_to_order_at IS NULL THEN clock_timestamp() ELSE updated_at END
+                 WHERE id=$1::text::uuid AND status='running' AND kind='create' AND claim_number=$2
+                 RETURNING id",
+                &[&c.id, &c.number],
+            ).await?.is_empty());
+        }
         let rows = self
             .rows(
                 "UPDATE provisiond.operations SET
@@ -140,6 +157,19 @@ impl super::Transaction {
         let descriptor = self
             .effective_descriptor(summary["provider_account"].as_str().context("account")?)
             .await?;
+        let pay_first = crate::pricing::pay_first(&descriptor);
+        let (rate, paid_expiry) = if pay_first {
+            let expiry = machine["expires"]
+                .as_str()
+                .context("provider paid expiry")?;
+            chrono::DateTime::parse_from_rfc3339(expiry)?;
+            (
+                json!({"available":true,"value":crate::pricing::btc_rate()}),
+                Some(expiry),
+            )
+        } else {
+            (rate, None)
+        };
         // LDG-33/40: settle the accepted effect even without a current rate,
         // but halt re-derivation rather than publishing a stale-rate runway.
         let price = (rate["available"] == true)
@@ -160,12 +190,18 @@ impl super::Transaction {
             .context("unit seconds")?;
         let seed_seconds = if row.get::<_, bool>(2) { seconds } else { 0 };
         let observed_at = observed_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        self.rows("UPDATE provisiond.machines SET name=$2,region=$3,public_ips=$4::text::jsonb,state=$5,state_observed_at=$11::text::timestamptz,correlator_kind='operation_uuid',correlator_value=$6,customer_rate_num=$7,customer_rate_den=$8,protected_sats=$9,meter_seed_at=transaction_timestamp()+$10::bigint*interval '1 second' WHERE id=$1::text::uuid AND state_observed_at IS NULL RETURNING id",&[&id,&machine["name"].as_str(),&machine["region"].as_str(),&machine["public_ips"].to_string(),&machine["state"].as_str().unwrap_or("unknown"),&c.id,&customer_num,&customer_den,&protected,&seed_seconds,&observed_at]).await?;
+        let state = if pay_first {
+            "cancellation_scheduled"
+        } else {
+            machine["state"].as_str().unwrap_or("unknown")
+        };
+        let correlator = (!pay_first).then_some(c.id.as_str());
+        self.rows("UPDATE provisiond.machines SET name=$2,region=$3,public_ips=$4::text::jsonb,state=$5,state_observed_at=$11::text::timestamptz,correlator_kind=CASE WHEN $6::text IS NOT NULL THEN 'operation_uuid' END,correlator_value=$6,customer_rate_num=$7,customer_rate_den=$8,protected_sats=$9,meter_seed_at=transaction_timestamp()+$10::bigint*interval '1 second',effective_cancellation_date=COALESCE($12::text::timestamptz,effective_cancellation_date) WHERE id=$1::text::uuid AND state_observed_at IS NULL RETURNING id",&[&id,&machine["name"].as_str(),&machine["region"].as_str(),&machine["public_ips"].to_string(),&state,&correlator,&customer_num,&customer_den,&protected,&seed_seconds,&observed_at,&paid_expiry]).await?;
         self.rows("INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark) SELECT 'machine',id,to_char(transaction_timestamp() AT TIME ZONE 'UTC','YYYY-MM'),meter_seed_at FROM provisiond.machines WHERE id=$1::text::uuid ON CONFLICT DO NOTHING RETURNING subject_id",&[&id]).await?;
         if price.is_some() {
             self.rows("UPDATE provisiond.machines m SET runway_until=greatest(transaction_timestamp(),meter_seed_at)+CASE WHEN customer_rate_num>0 THEN floor(greatest(0,c.reserved_sats-protected_sats)::numeric*customer_rate_den/customer_rate_num)::bigint ELSE 0 END*interval '1 second' FROM provisiond.commitments c WHERE m.id=$1::text::uuid AND c.machine_id=m.id AND c.state='open' RETURNING m.id",&[&id]).await?;
         }
-        if row.get::<_, String>(4) == "suspended" {
+        if !pay_first && row.get::<_, String>(4) == "suspended" {
             self.enqueue_cleanup(&id, "tenant_suspended").await?;
         }
         Ok(())
