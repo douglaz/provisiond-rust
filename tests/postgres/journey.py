@@ -167,7 +167,7 @@ class Journey:
 
     def failure(self, error):
         position = traceback.extract_tb(error.__traceback__)[-1]
-        # Arbitrary exception text can include request values. Named checks use fixed assertions.
+        # Arbitrary exception text can include request values. Named failures carry evidence messages.
         named = isinstance(error, CheckFailure)
         record = dict(type='AssertionError' if named else type(error).__name__,
                       file=Path(position.filename).name, line=position.lineno)
@@ -636,14 +636,25 @@ class LnvpsJourney(Journey):
         assert begin == 'BEGIN' and end == 'COMMIT' and len(rows) <= 1
         return json.loads(rows[0]) if rows else None
 
-    def payable(self, name):
+    def payable(self, key):
         from harness import eventually
         from uuid import UUID
         w = self.workflow
         body = dict(w.create_body(self.tenant), offer=self.offer['id'], region=self.offer['regions'][0],
                     ssh_public_keys=[self.guest_key.with_suffix('.pub').read_text().strip()],
                     max_commitment_sats=15_000)
-        operation = str(UUID(w.request('POST','/v1/machines',body,self.tenant,name,status=202)['id']))
+        try:
+            created = w.request('POST','/v1/machines',body,self.tenant,key,status=202)
+        except AssertionError as error:
+            # WIR-9. Keep the API's refusal kind and message without its details.
+            match error.args:
+                case (('POST', '/v1/machines', int(status), {
+                    'error': {'kind': str(kind), 'message': str(message)}
+                }),) if status >= 400:
+                    raise CheckFailure(f'POST /v1/machines returned {status} {kind}. {message}') from None
+                case _:
+                    raise
+        operation = str(UUID(created['id']))
         invoice = eventually(lambda: self.payable_invoice(operation), 30)
         history = self.steps_for(operation)
         order, decoded = history['order'], invoice['decoded']
@@ -663,7 +674,8 @@ class LnvpsJourney(Journey):
         return dict(operation=operation, invoice=invoice, order=order, steps=history, provider=remote, store=state)
 
     def first_order(self):
-        self.first = self.payable('lnvps-a')
+        # API-8/9. The two creates use distinct keys of at least eight characters.
+        self.first = self.payable('lnvps-order-a')
         return self.save('step-4', self.first)
 
     def approve(self, order):
@@ -733,7 +745,7 @@ class LnvpsJourney(Journey):
     def restarted_order(self):
         from harness import eventually
         from w6 import operator
-        order = self.payable('lnvps-b')
+        order = self.payable('lnvps-order-b')
         self.approve(order)
         w, operation = self.workflow, order['operation']
         previous = w.engine
