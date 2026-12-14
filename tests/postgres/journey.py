@@ -938,13 +938,26 @@ class LnvpsJourney(Journey):
         assert [request for _, request in ordered] == [credit, renew_d, delete_d, credit, credit, renew_c]
         assert ('GET', f'/api/v1/vm/{vm_d}', 404) in paths[ordered[2][0]+1:ordered[3][0]]
         counts = self.witness('counts')
-        assert all(counts[name] == self.baseline[name] + 2 for name in ('vms','subscriptions','subscription_payments'))
+        assert all(counts[name] == self.baseline[name] + 2 for name in ('vms','subscriptions'))
+        assert counts['subscription_payments'] == self.baseline['subscription_payments'] + 3
         payments, orders = [], []
-        for order in (self.d, self.c):
+        for order, deleted in ((self.d, True), (self.c, False)):
             payments.append(self.payer_record(order))
-            remote = self.witness('order', order['order']['vm_id'], order['order']['subscription_id'])
-            assert remote['payments'] == [dict(hash=order['invoice']['decoded']['payment_hash'], paid=True)]
-            orders.append(remote)
+            vm, sub = (order['order'][key] for key in ('vm_id', 'subscription_id'))
+            rows = self.witness('subscription-payments', sub)
+            purchase, *other = rows
+            invoice = order['invoice']['decoded']
+            assert purchase == dict(hash=invoice['payment_hash'], paid=True, payment_type=0,
+                                    currency='BTC', amount=invoice['amount_msat'])
+            if deleted:
+                # PRV-51: the provider's refund row accounts for its returned credit.
+                (refund,) = other
+                assert refund['payment_type'] == 3 and refund['paid'] is True and refund['currency'] == 'BTC'
+                assert refund['amount'] == self.btc_credit(self.d_credit)
+            else:
+                assert not other
+            remote = self.witness('order', vm, sub)
+            orders.append(dict(remote, payment_rows=rows))
         audit = self.witness('audit')
         assert audit['restrict_on'] is True and audit['egress_counters'] == self.baseline_audit['egress_counters']
         assert counts['saved_payment_methods'] == self.baseline['saved_payment_methods'] == 0
