@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from core import binary, environment, offline_migration
+from core import RELEASE_HISTORY, binary, environment, offline_migration
 from harness import eventually
 from w6 import create
 
@@ -177,7 +177,8 @@ def migrate_audit(h, range_failure=None, *, lose_reply=False):
     finally:
         if range_failure:
             h.sql('DROP EVENT TRIGGER audit_range_fixture; DROP FUNCTION fixture.inject_meter_range();')
-    assert h.sql("SELECT string_agg(version::text,',' ORDER BY version) FROM provisiond.schema_migrations") == '1,2,3,4,5,6'
+    history = h.sql('SELECT json_agg(json_build_array(version,semantics) ORDER BY version) FROM provisiond.schema_migrations')
+    assert json.loads(history) == RELEASE_HISTORY, history
     return alarms(result.stderr)
 
 
