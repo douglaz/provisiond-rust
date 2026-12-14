@@ -374,7 +374,12 @@ fn prv6_loopback_prv44_declaration_and_dom16_refusal() {
     }
     let client = client("127.0.0.1:80".parse().unwrap());
     let descriptor = serde_json::to_value(client.describe_capabilities()).unwrap();
-    assert_eq!(descriptor["capabilities"], json!(["list_offers"]));
+    assert_eq!(
+        descriptor["capabilities"],
+        json!(["list_offers", "delete_machine"])
+    );
+    assert_eq!(descriptor["stop_cost"], true);
+    assert_eq!(descriptor["delete_shape"], "immediate_destroy");
     assert_eq!(descriptor["allow_orders"], false);
     assert_eq!(
         descriptor["ordering_channels"][0]["provider_payment"],
@@ -427,10 +432,17 @@ async fn prv41_late_authentication_failure_stops_the_shared_credential() {
 }
 
 #[test]
-fn prv51_adapter_only_adds_the_invoice_request() {
+fn prv13_prv51_adapter_allows_only_the_declared_calls() {
     for (method, path) in [
         ("POST", "/api/v1/vm/1/renew"),
-        ("DELETE", "/api/v1/vm/1"),
+        ("DELETE", "/api/v1/vm"),
+        ("DELETE", "/api/v1/vm/abc"),
+        ("DELETE", "/api/v1/vm/1/renew"),
+        ("DELETE", "/api/v1/ssh-key/1"),
+        ("PATCH", "/api/v1/account/credit"),
+        ("POST", "/api/v1/account/credit/topup"),
+        ("GET", "/api/v1/account/credit/events"),
+        ("GET", "/api/v1/account/credit?auto_apply=true"),
         ("POST", "/api/v1/vm/1/pay"),
         ("GET", "/api/v1/vm/1/start"),
         ("POST", "/api/v1/subscriptions/1/payments"),
@@ -439,4 +451,6 @@ fn prv51_adapter_only_adds_the_invoice_request() {
         assert!(!allowed_request(method, path), "{method} {path}");
     }
     assert!(allowed_request("GET", "/api/v1/vm/1/renew"));
+    assert!(allowed_request("DELETE", "/api/v1/vm/1"));
+    assert!(allowed_request("GET", "/api/v1/account/credit"));
 }

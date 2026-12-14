@@ -2,8 +2,9 @@
 mod adapter;
 pub(crate) mod invoice;
 use crate::{http, wire};
-pub(crate) use adapter::{engine_descriptor, engine_offer, validate_create};
+pub(crate) use adapter::{MONTH_BOUND, engine_descriptor, engine_offer, validate_create};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, SubsecRound, Utc};
 use k256::schnorr::SigningKey;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -161,6 +162,27 @@ impl Client {
         reply.map(|vm| (vm.id == id).then_some(vm)?.machine(&self.account))
     }
 
+    /// PRV-13/OPS-11: a queued delete or an already absent VM needs a direct read.
+    pub(crate) async fn delete_machine(&self, id: &str) -> Result<bool> {
+        let id = decimal_id(id)?;
+        match self
+            .request::<()>("DELETE", &format!("/api/v1/vm/{id}"), None)
+            .await
+        {
+            Ok(_) => Ok(false),
+            Err(error) if error.0["kind"] == "not_found" => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// PRV-51: read credit in provider minor units, including the opt-in setting.
+    pub(crate) async fn account_credit(&self) -> Result<AccountCredit> {
+        Ok(self
+            .request("GET", "/api/v1/account/credit", None)
+            .await?
+            .data)
+    }
+
     pub async fn list_ssh_keys(&self) -> Result<Vec<SshKey>> {
         Ok(self.request("GET", SSH_KEYS_PATH, None).await?.data)
     }
@@ -261,7 +283,7 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> Result<Decoded<T>> {
-        let write = body.is_some() || path.ends_with("/renew");
+        let write = method != "GET" || path.ends_with("/renew");
         let bound = if write {
             self.call_bound.unwrap_or(self.bound)
         } else {
@@ -381,9 +403,19 @@ impl Client {
             headers,
             body: bytes,
         };
-        let reply = http::call_signed(self.address, &request, deadline).await;
+        let confirms_absence = matches!(method, "GET" | "DELETE")
+            && path
+                .strip_prefix("/api/v1/vm/")
+                .is_some_and(|id| decimal_id(id).is_ok());
+        let reply = http::call_signed(self.address, &request, deadline, confirms_absence).await;
+        // LDG-74: keep one receipt time for the observation and its trace, at store precision.
+        let reply_observed_at = Utc::now().trunc_subsecs(6);
         if let Some(observer) = &self.observer {
-            observer(RequestEvidence::from_request(&request, reply.status));
+            observer(RequestEvidence::from_request(
+                &request,
+                reply.status,
+                reply_observed_at,
+            ));
         }
         let accepted = match (write, reply.status) {
             (false, _) => Some(false),
@@ -400,12 +432,11 @@ impl Client {
                 429 => "rate_limited",
                 _ => "provider",
             };
-            return Err(error(
-                kind,
-                "LNVPS returned an HTTP error",
-                Some(status),
-                accepted,
-            ));
+            let mut failure = error(kind, "LNVPS returned an HTTP error", Some(status), accepted);
+            if status == 404 && confirms_absence && method == "GET" {
+                failure.0["details"]["reply_observed_at"] = json!(reply_observed_at);
+            }
+            return Err(failure);
         }
         let body = reply.body.map_err(|failure| {
             let kind = match failure.kind() {
@@ -435,8 +466,10 @@ fn allowed_request(method: &str, path: &str) -> bool {
     match (method, parts.as_slice()) {
         ("GET", ["", "api", "v1", "ssh-key" | "image" | "vm"])
         | ("GET", ["", "api", "v1", "vm", "templates"])
+        | ("GET", ["", "api", "v1", "account", "credit"])
         | ("POST", ["", "api", "v1", "ssh-key" | "vm"]) => true,
         ("GET", ["", "api", "v1", "vm" | "subscriptions", id])
+        | ("DELETE", ["", "api", "v1", "vm", id])
         | ("GET", ["", "api", "v1", "vm", id, "renew"])
         | ("GET", ["", "api", "v1", "subscriptions", id, "payments"])
         | ("PATCH", ["", "api", "v1", "subscriptions", id]) => decimal_id(id).is_ok(),
@@ -579,6 +612,8 @@ pub struct RequestEvidence {
     pub method: String,
     pub url: String,
     pub status: Option<u16>,
+    #[serde(skip)]
+    pub(crate) reply_observed_at: DateTime<Utc>,
     pub event_id: Option<String>,
     pub kind: Option<u16>,
     pub tag_names: Vec<String>,
@@ -587,7 +622,11 @@ pub struct RequestEvidence {
 }
 
 impl RequestEvidence {
-    fn from_request(request: &http::Request, status: Option<u16>) -> Self {
+    fn from_request(
+        request: &http::Request,
+        status: Option<u16>,
+        reply_observed_at: DateTime<Utc>,
+    ) -> Self {
         let method = request.method.clone();
         let url = format!("http://{}{}", request.headers["Host"], request.target);
         let event: Option<Event> = request.headers["Authorization"]
@@ -598,6 +637,7 @@ impl RequestEvidence {
             method,
             url,
             status,
+            reply_observed_at,
             event_id: None,
             kind: None,
             tag_names: Vec::new(),
@@ -647,6 +687,8 @@ pub struct Descriptor<'a> {
     pub traffic_bound: Option<TrafficBound>,
     pub billing_unit: Option<BillingUnit>,
     pub rescue_address_family: Option<&'static str>,
+    pub stop_cost: bool,
+    pub delete_shape: &'static str,
     pub surviving_attachments: [&'static str; 0],
 }
 
@@ -655,9 +697,9 @@ fn declaration(account: &str, allow_orders: bool) -> Descriptor<'_> {
         account,
         kind: "lnvps",
         capabilities: if allow_orders {
-            &["list_offers", "provision_virtual"]
+            &["list_offers", "provision_virtual", "delete_machine"]
         } else {
-            &["list_offers"]
+            &["list_offers", "delete_machine"]
         },
         ordering_channels: [OrderingChannel {
             correlator: "none",
@@ -679,6 +721,9 @@ fn declaration(account: &str, allow_orders: bool) -> Descriptor<'_> {
         traffic_bound: None,
         billing_unit: None,
         rescue_address_family: None,
+        // PRV-13/13a/13b: absent read completes the queued immediate destroy.
+        stop_cost: true,
+        delete_shape: "immediate_destroy",
         surviving_attachments: [],
     }
 }
@@ -821,6 +866,18 @@ fn offer(raw: Value) -> Option<Option<Offer>> {
 #[derive(Deserialize)]
 struct Id {
     id: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct AccountCredit {
+    auto_apply: bool,
+    balances: Vec<CreditBalance>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CreditBalance {
+    currency: String,
+    balance: u64,
 }
 
 #[derive(Serialize, Deserialize)]

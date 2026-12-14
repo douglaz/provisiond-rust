@@ -97,6 +97,11 @@ impl Engine {
             json!({"event":"delete_marker_acknowledged","operation":c.id,"claim_number":c.number}),
         );
         self.order_step(c, component, e, 103).await?;
+        if crate::pricing::pay_first(descriptor) {
+            return Ok(Some(
+                self.run_pay_first_delete(c, component, e, d, &data).await?,
+            ));
+        }
         let result = self
             .credential_mutation(
                 c,

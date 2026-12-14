@@ -4,6 +4,7 @@ use anyhow::{Context, ensure};
 use serde_json::Map;
 
 pub(crate) const MONTH_BOUND: u64 = 31 * 24 * 3600;
+const DEFAULT_DELETE_SECONDS: u64 = 30;
 
 /// Each DB-backed account retains its deployment terms. Only the driver owns
 /// the capability and channel declarations.
@@ -15,6 +16,12 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
             .context("LNVPS allow_orders")?;
         let base = config["base_url"].as_str().context("LNVPS base URL")?;
         super::loopback(base)?;
+        // PRV-13: keep existing A2 account records usable with a finite bound.
+        let delete_seconds = config
+            .get("delete_seconds")
+            .map_or(Some(DEFAULT_DELETE_SECONDS), Value::as_u64)
+            .filter(|&n| n > 0 && n <= i32::MAX as u64)
+            .context("invalid LNVPS delete bound")?;
         ensure!(
             config["network"]
                 .as_str()
@@ -40,6 +47,9 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
                 "offer_is_resource": channel.offer_is_resource,
                 "order_budget": {"limit": channel.order_budget.limit, "per_seconds": channel.order_budget.per},
                 "temporary_keys": false,
+                "stop_cost": declared.stop_cost,
+                "delete_shape": declared.delete_shape,
+                "delete_seconds": delete_seconds,
                 "surviving_attachments": declared.surviving_attachments,
                 "currency": "BTC",
             }))?,

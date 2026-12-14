@@ -1,4 +1,5 @@
 //! PRV-51/OPS-43: pay-first steps after the worker's order licence.
+mod deletion;
 mod resolution;
 
 use super::reconciliation::ReadTiming;
@@ -47,18 +48,19 @@ trait Steps: Sync {
     fn pause(&self, until: tokio::time::Instant) -> impl Future<Output = Result<()>> + Send;
 }
 
-struct Worker<'a> {
+struct OperationSteps<'a> {
     engine: &'a Engine,
-    claim: &'a Claim,
+    id: &'a str,
     component: &'a Component,
-    execution: &'a Execution,
+    worker: Option<(&'a Claim, &'a Execution)>,
     dispatcher: &'a Dispatcher,
     account: &'a str,
 }
 
-impl Steps for Worker<'_> {
+impl Steps for OperationSteps<'_> {
     async fn pause(&self, until: tokio::time::Instant) -> Result<()> {
-        super::dispatch::provider_io(self.execution, async {
+        let (_, execution) = self.worker.context("pay-first worker")?;
+        super::dispatch::provider_io(execution, async {
             tokio::time::sleep_until(until).await;
             Ok(())
         })
@@ -72,16 +74,20 @@ impl Steps for Worker<'_> {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Value> {
         fields["account"] = json!(self.account);
-        fields["operation"] = json!(self.claim.id);
-        if matches!(path, "/keys" | "/order" | "/renewal_off" | "/invoice") {
+        fields["operation"] = json!(self.id);
+        if matches!(
+            path,
+            "/keys" | "/order" | "/renewal_off" | "/invoice" | "/delete"
+        ) {
+            let (claim, execution) = self.worker.context("pay-first mutation worker")?;
             self.engine
                 .credential_mutation(
-                    self.claim,
+                    claim,
                     self.component,
                     self.dispatcher,
                     path,
                     &fields,
-                    self.execution,
+                    execution,
                 )
                 .await
         } else {
@@ -94,7 +100,7 @@ impl Steps for Worker<'_> {
                     path,
                     &fields,
                     ReadTiming {
-                        execution: Some(self.execution),
+                        execution: self.worker.map(|(_, execution)| execution),
                         deadline,
                     },
                 )
@@ -103,17 +109,20 @@ impl Steps for Worker<'_> {
     }
 
     async fn record(&self, step: &str, outcome: Value) -> Result<()> {
-        let claim = self.claim.clone();
+        let id = self.id.to_owned();
+        let claim_number = self.worker.map(|(claim, _)| claim.number);
         let step = step.to_owned();
         let recorded = self
             .engine
             .transaction_stoppable(
                 self.component,
                 &mut move |tx| {
-                    let (claim, step, outcome) = (claim.clone(), step.clone(), outcome.clone());
-                    Box::pin(async move { tx.pay_first_step(&claim, &step, &outcome).await })
+                    let (id, step, outcome) = (id.clone(), step.clone(), outcome.clone());
+                    Box::pin(
+                        async move { tx.pay_first_step(&id, claim_number, &step, &outcome).await },
+                    )
                 },
-                Some(&self.execution.stopped),
+                self.worker.map(|(_, execution)| &execution.stopped),
                 None,
             )
             .await?;
@@ -134,11 +143,11 @@ impl Engine {
         account: &str,
         terms: Terms<'_>,
     ) -> Result<Outcome> {
-        let worker = Worker {
+        let worker = OperationSteps {
             engine: self,
-            claim,
+            id: &claim.id,
             component,
-            execution,
+            worker: Some((claim, execution)),
             dispatcher,
             account,
         };
@@ -248,6 +257,16 @@ async fn after_order(
     .await?;
     if readback["auto_renewal_enabled"] != false {
         return Err(failure("conflict", "LNVPS renewal did not read back off").into());
+    }
+    // PRV-51 step 2, D-105: account credit must read back opted out before invoicing.
+    let mut credit = credit_read(steps, "refused").await?;
+    let may_invoice = credit["auto_apply"] == false;
+    if !may_invoice {
+        credit["status"] = json!("refused");
+    }
+    steps.record("credit_setting", credit).await?;
+    if !may_invoice {
+        return Err(failure("conflict", "LNVPS credit auto-apply did not read back off").into());
     }
     steps
         .record(
@@ -410,9 +429,9 @@ async fn after_order(
                         observed_at,
                     });
                 }
-                if let Some(in_progress) = provisioning_match(&machine, vm, subscription)
-                    .filter(|in_progress| *in_progress != matched_in_progress)
-                {
+                let in_progress =
+                    provisioning_match(&machine, vm, subscription).unwrap_or(matched_in_progress);
+                if in_progress != matched_in_progress {
                     steps
                         .record(
                             "delivery_in_progress",
@@ -472,7 +491,7 @@ fn invoice_refusal(
     }
 }
 
-fn instant(value: &Value) -> Option<DateTime<Utc>> {
+pub(super) fn instant(value: &Value) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value.as_str()?)
         .ok()
         .map(|t| t.with_timezone(&Utc))
@@ -529,14 +548,27 @@ fn provisioning_match(machine: &Value, vm: &str, subscription: &str) -> Option<b
     match machine["state"].as_str() {
         Some("provisioning") => Some(true),
         Some("stopped") => Some(false),
-        Some("running")
-            if machine["public_ips"]
-                .as_array()
-                .is_some_and(|ips| !ips.is_empty()) =>
-        {
-            Some(false)
-        }
+        // A running match still needs a usable expiry to settle. An incomplete
+        // read cannot end an already observed paid provisioning match.
         _ => None,
+    }
+}
+
+async fn credit_read(steps: &impl Steps, failure_status: &str) -> Result<Value> {
+    let result = steps.call("/credit", json!({}), None).await;
+    let at = steps.now();
+    match result {
+        Ok(value) if value["auto_apply"].is_boolean() && value["balances"].is_array() => {
+            Ok(json!({"status":"observed","auto_apply":value["auto_apply"],
+                "balances":value["balances"],"read_at":at}))
+        }
+        Ok(_) => {
+            Ok(json!({"status":failure_status,"read_at":at,"error":"incomplete credit reply"}))
+        }
+        Err(error) if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() => Err(error),
+        Err(error) => {
+            Ok(json!({"status":failure_status,"read_at":at,"error":driver_failure(&error).0}))
+        }
     }
 }
 

@@ -6545,16 +6545,17 @@ Engine and operator recovery provider calls use the configured account's driver.
 `margin_bps`, `max_rate_outage_seconds`, `negative_seconds` and `delivery_seconds`. The adapter projects
 the driver's listing capability and, if orders are enabled, virtual provisioning capability and the
 `pay_first` channel with `correlator: none`. The engine reads one 32-byte hex NIP-98 key with an optional
-trailing newline at startup from the directory in D-79 and D-80. Use a dedicated provider account with zero
-available provider credit and no saved payment method. First contact is the separately signed SSH-key list
+trailing newline at startup from the directory in D-79 and D-80. Use a dedicated provider account with
+credit auto-apply disabled and no saved payment method. First contact is the separately signed SSH-key list
 from D-103. A 401 stops the endpoint and signing key in the process. The account's status retains a digest
 of the canonical endpoint and public key so the stop also applies across restarts and aliases. Simulator
 configuration is needed only for simulator accounts. Recovery commits a rejected LNVPS credential before
 checking another account or writing the preparation step mark.
 
 The sale gate takes a one-month, standard BTC template with an exact micro-BTC price, zero setup, unlimited
-traffic and a cancellation bound of today in the provider's UTC date. Renewal off and independently read back
-is the cost stop under [PRV-31](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L696).
+traffic and a cancellation bound of today in the provider's UTC date. The deletion capability supplies the
+cost stop under [PRV-31](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L696)
+and [D-105](#d-105-pay-first-expiry-and-delete).
 Hourly plans consume provider credit (upstream `lnvps_api/src/subscription/mod.rs:243–262` at
 `4da5d8a2a28a7dd72567e1cc1ecbc0b2c4191d1b`). The monthly period and billing unit both use 2,678,400 seconds,
 the 31-day upper bound, so one first unit costs one month. The provider's recorded expiry is the entitlement end
@@ -6603,7 +6604,8 @@ Put a reference to that evidence in
 verb. The engine requires a complete, nonempty provider list with every invoice unpaid past its latest
 expiry. The worker records a newly listed hash or extended expiry before its next poll. The retained
 proof survives a later empty list or failed read. A later list that identifies a new hash or an
-extended expiry requires a complete proof that covers it, even when that later list was partial.
+extended expiry keeps the retained proof if it already includes the hash and its read began strictly
+after the newly known expiry. Otherwise it takes a fresh complete proof.
 A complete unpaid listing can establish proof once its read starts after an earlier known expiry
 that the provider no longer displays. The write-once resolution includes the proof used. If the
 invoice was payable and its settlement is unknown, `abandoned` accepts the recorded invoice amount
@@ -6617,8 +6619,10 @@ observed and the original provider expiry. The settlement and
 [LDG-39](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/12-billing-and-ledger.md#L1227)
 debit are atomic while the original commitment funds the debit. A recorded matching payment protects the
 commitment through its delivery bound. The worker records changes in whether a matching paid VM is
-provisioning. A provisioning match prevents negative release until a later worker or reconciliation
-read confirms that provisioning ended. Recorded delivery also prevents negative release.
+provisioning. A provisioning match prevents negative release through incomplete and failed reads,
+including a running VM with an address and no usable expiry. It also prevents an operator's paid
+`absent` resolution after the delivery bound. A stopped or absent read clears that match.
+Recorded delivery also prevents negative release.
 [OPS-33](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/03-operation-lifecycle.md#L1742)
 still releases the reservation when its bounded negative search elapses, including when an unpaid invoice is
 still payable. The external payer record remains open and the LDG-39 clamp applies after release. Renewal is
@@ -6633,14 +6637,14 @@ The named specification follow-ups from the pay-first design review are reflecte
 - **The encoded invoice is not among the recorded fields, and the persistence enumeration is not amended.**
   Retain it in the step table alongside the decoded fields.
 - **The provider may apply account credit to the invoice request.** Starting with an empty, dedicated account
-  isolates the pilot from held credit. Credit on delete and its future treatment belong to A3.
+  isolated the A2 pilot. D-105 records the guard for accounts that have accumulated credit.
 - **An abandoned paid order's deficiency uses the parked amounts, not the amount paid.** Record the exact
   paid invoice amount with its unit identity. Recognition under the payables estimate remains a specification
   follow-up.
 - **Runway may extend past the paid period.** Keep the accepted reserve formula and record the paid expiry as
-  the stop. The lifecycle after expiry belongs to A3.
-- **A sweep may overwrite `cancellation_scheduled` with `stopped` during the provider's grace.** Leave the
-  scheduled state in place for A3 to handle expiry passing, refresh, deletion and credit.
+  the stop. D-105 records when the commitment closes.
+- **A sweep may overwrite `cancellation_scheduled` with `stopped` during the provider's grace.** D-105
+  keeps the scheduled state and records the provider's reading beside it.
 - **No read for step 6 when no invoice was issued.** The absence arm stays closed without expiry evidence.
   The operator can abandon an order with no payable invoice through OPS-31.
 - **OPS-27's automatic absent row versus step 6** and **the OPS-50 note implies an undefined gate on new creates.**
@@ -6656,4 +6660,85 @@ disabled. The offline Cargo gate (`nix develop --command bash tools/check.sh` wi
 environment) exited 0 in 35.007 seconds, including the resolution cases, bounded delivery read, loopback
 failure cases and BOLT11 vectors. The packet handoff records the run under `checks/r3-check/` and the
 bounded blocking gate separately.
-The LNVPS engine demonstration is pending.
+The A2 regtest journey passed on `b3ef208f0b987ffbdee7c9c163b576769696b5f0` on 2026-12-14.
+It recorded first contact and the monthly offer, paid two recorded invoices through the external payer,
+settled one delivered VM during the worker run, and resolved the other `observed` after an engine restart.
+Each settlement posted one first-unit debit and retained its paid expiry. The A2 packet's
+`manifest.json` records the run. [D-105](#d-105-pay-first-expiry-and-delete) records the A3 lifecycle run.
+
+### D-105. Pay-first expiry and delete
+
+**Status.** Implemented for the local profile. The A3 regtest smoke and full journey passed on
+`90c156f552990726e223e7452f24ed2a2df2027a` on 2026-12-14. The A3 packet's `manifest.json` binds
+the commit to the saved runs. The smoke exited 0 in 38.955 seconds and the full journey exited 0
+in 201.125 seconds, as recorded in `live/smoke/summary.json` and `live/full/summary.json` with
+the corresponding unit exits.
+
+The full journey witnessed external payment and settlement for both orders, customer deletion with
+a direct 404 and a provider credit record for D, and a refreshed provider stop for C while it remained
+`cancellation_scheduled`. The commitment stayed open through C's grace and closed on a sweep's
+confirming 404. The expiry substitute moved the provider record with both clocks unchanged. Step 8
+matched one paid purchase per order and D's provider refund row to the account credit. The store unit
+test covers the operator's `absent` after the delivery bound while a paid match is provisioning.
+
+The provider basis is LNVPS `4da5d8a2a28a7dd72567e1cc1ecbc0b2c4191d1b` and the 2026-12-13
+trial's `delete-1-response.json`, `delete-2-db-rows.txt` and `delete-3-account-credit.json`.
+The trial observed a queued success response, a deleted VM and address row, and 9,999,902 msat of BTC
+credit. The corresponding upstream reads are in `lnvps_api/src/api/routes.rs:1872–1928,3280–3291`
+and `lnvps_api/src/api/credit.rs`. The A3 packet handoff records the local build and check evidence.
+
+**Refresh and stop.** The existing account pass refreshes pay-first machines without a caller
+([DOM-8](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/01-domain-model.md#L127),
+[OPS-32](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/03-operation-lifecycle.md#L1631)).
+Presence advances `state_observed_at` and records the read source, provider state and provider expiry
+in `machines.metadata.provider_observation`. The machine stays `cancellation_scheduled`, including
+through grace and while a queued delete is pending. This applies
+[DOM-19](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/01-domain-model.md#L118)
+to PRV-51's paid expiry and addresses the specification follow-up on a sweep writing `stopped` in grace.
+An account-pass absence requires a complete listing, the effective visibility window and a direct 404.
+The account pass uses the receipt time of that complete reply as the gone observation, as required by
+[LDG-74](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/12-billing-and-ledger.md#L544).
+The cadence is the engine's existing one-second wait between passes.
+
+Settlement or `observed` writes the paid expiry once. Later differences remain readings and the commitment
+size stays fixed under PRV-31. No path renews the period. On gone,
+[LDG-38](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/12-billing-and-ledger.md#L668)
+clips the exit to the earlier of that stored date and the observation in the tenant transaction.
+An exit ending at or behind the mark leaves it and posted entries in place. Passing the date alone
+triggers no exit write. The run uses a labelled provider-record move for the stop and grace expiry.
+It uses the unit test for the stop boundary beyond the first-unit mark.
+
+The specification follow-up **Runway may extend past the paid period** remains open. Keep the D-104
+reserve formula, including the customer's requested runway, and clip billing at the stored expiry.
+The reserve stays open through provider grace until confirmed gone. With no billable survivor,
+[LDG-32](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/12-billing-and-ledger.md#L317)
+releases the balance then. Upstream's grace tiers and stop are in
+`lnvps_api_common/src/model.rs:357–381` and `lnvps_api/src/worker.rs:693–760` at the trial pin.
+
+**Queued delete.** The LNVPS descriptor declares `delete_machine`, `stop_cost: true`,
+`immediate_destroy` and an empty `surviving_attachments` under
+[PRV-13](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L340).
+The sale gate requires both the capability and the cost stop. The driver sends one DELETE and treats its
+404 as the goal-state acknowledgement. Both that and a queued success require a direct GET returning
+404 with a complete HTTP reply to complete. The VM GET and DELETE use HTTP/1.1 with the connection
+closed after the reply. Absence requires a well-formed HTTP/1.1 status line and complete, bounded framing.
+`delete_seconds` is a positive account term, defaults to 30 seconds for existing
+descriptors, and bounds the worker's confirmation reads after the delete response. At the bound, the
+accepted attempt with no absence evidence goes to `needs_reconciliation`. A present read in automatic
+resolution leaves the attempt open. A recorded 404 resolves `applied` after restart, including if the
+credential has since been rejected. Refusals such as 409 use OPS-11's
+ordinary path. Registered SSH keys stay on the account and the leftover provider firewall filter is
+non-billable in the trial.
+
+**Credit.** After obtaining and recording the absent read, the engine reads
+`GET /api/v1/account/credit` once. `pay_first_steps.provider_credit` records the balances in provider
+minor units, `auto_apply`, read time and `refund: false`, or records a failed read. The request mark prevents
+a second read when a restart loses the first read's outcome. No credit outcome changes the ledger,
+provider cost, deficiency or tenant balance.
+
+For the specification follow-up **The provider may apply account credit to the invoice request**, the
+account's `auto_apply` must read back false after renewal reads off and before the one invoice request
+under PRV-51 step 2. An enabled or unreadable setting refuses the invoice. The driver never changes
+the account setting. The dedicated account and its opt-out remain operator controls during the
+read-to-invoice window. If the setting changes in that window, upstream can settle a fully credit-funded
+payment inside the invoice request (`lnvps_api/src/subscription/mod.rs:1562–1574,2150–2161,2339–2365`).

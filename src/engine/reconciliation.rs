@@ -30,7 +30,7 @@ pub(super) async fn read_before<T>(
     let expired = || {
         crate::wire::Error::new(
             "timeout",
-            "LNVPS delivery bound elapsed",
+            "LNVPS read bound elapsed",
             false,
             json!({"accepted":false}),
         )
@@ -252,33 +252,33 @@ impl Engine {
         let external = row["request_summary"]["external_id"]
             .as_str()
             .context("retained delete identity")?;
-        let result = self
-            .reconciliation_call(
-                component,
-                d,
-                descriptor,
-                "/get",
-                &json!({"account":account,"operation":id,"external_id":external,"resolution":true}),
-            )
-            .await?;
-        let observed_at = chrono::Utc::now();
-        let verb = match result {
-            Ok(v)
-                if v.is_null()
-                    || v["present"] == false
-                        && v["external_id"] == external
-                        && v["account"] == account =>
-            {
-                Some("applied")
-            }
-            Ok(v)
-                if v["present"] == true
-                    && v["external_id"] == external
-                    && v["account"] == account =>
-            {
-                Some("not_applied")
-            }
-            _ => None,
+        let (verb, observed_at) = if crate::pricing::pay_first(descriptor) {
+            let at = self
+                .read_pay_first_delete_resolution(component, d, row)
+                .await?;
+            (at.map(|_| "applied"), at.unwrap_or_else(chrono::Utc::now))
+        } else {
+            let result = self
+                .reconciliation_call(
+                    component,
+                    d,
+                    descriptor,
+                    "/get",
+                    &json!({"account":account,"operation":id,"external_id":external,"resolution":true}),
+                )
+                .await?;
+            let verb = match result {
+                Ok(v) if v.is_null() => Some("applied"),
+                Ok(v) if v["external_id"] == external && v["account"] == account => {
+                    match v["present"].as_bool() {
+                        Some(false) => Some("applied"),
+                        Some(true) => Some("not_applied"),
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            (verb, chrono::Utc::now())
         };
         self.reconciliation_read_boundary(component, id).await?;
         component.trace(json!({"event":"delete_resolution_read","operation":id,"resolution":verb}));
@@ -322,7 +322,17 @@ impl Engine {
                 crate::ledger::serialize(tx,&[&tenant]).await?;
                 tx.rows("UPDATE provisiond.operations SET mutation_wait_ended_at=updated_at WHERE id=$1::text::uuid AND tenant_id=$2 AND status='needs_reconciliation' AND mutation_wait_ended_at IS NULL RETURNING id",&[&id,&tenant]).await?;
             }
-            let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(o)||jsonb_build_object('wait_ended',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_visibility',greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))),'[]')::text FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account WHERE o.status='needs_reconciliation' AND o.resolution IS NULL AND EXISTS(SELECT 1 FROM provisiond.provider_account_status s WHERE s.provider_account=o.provider_account AND s.status='healthy')",&[]).await?;
+            // OPS-27: a durable LNVPS absence is usable even after credential rejection.
+            let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(o)||jsonb_build_object('wait_ended',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_visibility',greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))),'[]')::text
+             FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account
+             WHERE o.status='needs_reconciliation' AND o.resolution IS NULL AND (
+                EXISTS(SELECT 1 FROM provisiond.provider_account_status s WHERE s.provider_account=o.provider_account AND s.status='healthy')
+                OR (o.kind='delete' AND a.descriptor->>'kind'='lnvps' AND EXISTS(
+                    SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=o.id
+                       AND s.step IN ('resolution_read','delete_gone') AND s.outcome->>'status'='absent'
+                       AND s.outcome->>'http_status'='404'
+                       AND s.outcome->>'external_id'=o.request_summary->>'external_id'))
+             )",&[]).await?;
             Ok(serde_json::from_str::<Value>(&rows[0].get::<_,String>(0))?)
         })).await?;
         for row in pending.as_array().context("pending operations")? {
@@ -436,19 +446,17 @@ impl Engine {
             Ok(serde_json::from_str::<Value>(&rows[0].get::<_,String>(0))?)
         })}).await?;
         let mut known = std::collections::BTreeSet::new();
+        let pay_first = crate::pricing::pay_first(descriptor);
         for machine in managed.as_array().context("managed account machines")? {
             let external = machine["external_id"]
                 .as_str()
                 .context("managed identity")?;
             known.insert(external.to_owned());
-            if !machine["meter_stopped_at"].is_null()
-                || crate::pricing::pay_first(descriptor)
-                    && machine["state"] == "cancellation_scheduled"
-            {
+            if !machine["meter_stopped_at"].is_null() {
                 continue;
             }
             let observation = if let Some(resource) = resources.get(external) {
-                Some((false, resource.clone(), observed_at))
+                Some((false, resource.clone(), observed_at, "account_list"))
             } else if complete && recovery_absence {
                 let eligible = machine["wait_end"]
                     .as_str()
@@ -463,37 +471,43 @@ impl Engine {
                 if !eligible {
                     continue;
                 }
+                let mut get = json!({"account":account,"external_id":external,"resolution":true});
+                if pay_first {
+                    get["observe_absence"] = json!(true);
+                }
                 match self
-                    .reconciliation_call(
-                        component,
-                        d,
-                        descriptor,
-                        "/get",
-                        &json!({"account":account,"external_id":external,"resolution":true}),
-                    )
+                    .reconciliation_call(component, d, descriptor, "/get", &get)
                     .await?
                 {
-                    Ok(v) if v.is_null() => Some((true, v, chrono::Utc::now())),
+                    Ok(v) if !pay_first && v.is_null() => {
+                        Some((true, v, chrono::Utc::now(), "direct_read"))
+                    }
                     Ok(v)
                         if v["present"] == false
                             && v["external_id"] == external
                             && v["account"] == account =>
                     {
-                        Some((true, v, chrono::Utc::now()))
+                        let at = if pay_first {
+                            serde_json::from_value(v["reply_observed_at"].clone())
+                                .context("LNVPS absence reply time")?
+                        } else {
+                            chrono::Utc::now()
+                        };
+                        Some((true, v, at, "direct_read"))
                     }
                     Ok(v)
                         if v["present"] == true
                             && v["external_id"] == external
                             && v["account"] == account =>
                     {
-                        Some((false, v, chrono::Utc::now()))
+                        Some((false, v, chrono::Utc::now(), "direct_read"))
                     }
                     _ => None,
                 }
             } else {
                 None
             };
-            if let Some((gone, resource, at)) = observation {
+            if let Some((gone, resource, at, source)) = observation {
                 let id = machine["id"].as_str().context("machine id")?.to_owned();
                 let tenant = machine["tenant_id"]
                     .as_str()
@@ -501,7 +515,13 @@ impl Engine {
                     .to_owned();
                 self.transaction(component,move|tx|{let id=id.clone();let tenant=tenant.clone();let resource=resource.clone();Box::pin(async move{
                     crate::ledger::serialize(tx,&[&tenant]).await?;
-                    if gone {tx.record_gone(&id,&at).await?;} else if resource["present"]==true {
+                    if pay_first && (gone || resource["present"]==true) {
+                        let evidence = json!({"source":source,"present":!gone,"observed_at":at,
+                            "state":resource["state"],"expires":resource["expires"],
+                            "http_status":if gone {Some(404)} else {None}});
+                        tx.record_pay_first_observation(&id,&evidence,&at).await?;
+                    }
+                    if gone {tx.record_gone(&id,&at).await?;} else if !pay_first && resource["present"]==true {
                         tx.rows("UPDATE provisiond.machines SET state=$2,state_observed_at=$3::text::timestamptz WHERE id=$1::text::uuid AND meter_stopped_at IS NULL AND (state_observed_at IS NULL OR state_observed_at<=$3::text::timestamptz) RETURNING id",&[&id,&resource["state"].as_str().unwrap_or("unknown"),&at.to_rfc3339()]).await?;
                     }
                     Ok(())

@@ -17,6 +17,11 @@ impl Dispatcher {
         let component = engine.component();
         for (account, config) in v.as_object().context("configured descriptors")? {
             let (descriptor, driver) = Driver::configured(&component, account, config)?;
+            if pricing::pay_first(&descriptor) {
+                component.trace(json!({"event":"lnvps_descriptor","provider_account":account,
+                    "capabilities":descriptor["capabilities"],"stop_cost":descriptor["stop_cost"],
+                    "delete_shape":descriptor["delete_shape"],"delete_seconds":descriptor["delete_seconds"]}));
+            }
             drivers.insert(account.clone(), driver);
             catalog.insert(account.clone(), descriptor);
         }

@@ -242,13 +242,33 @@ impl Transaction {
         machine: &str,
         observed: &DateTime<Utc>,
     ) -> Result<()> {
-        let rows=self.rows("SELECT tenant_id,state,meter_stopped_at IS NOT NULL FROM provisiond.machines WHERE id=$1::text::uuid",&[&machine]).await?;
+        let rows = self
+            .rows(
+                "SELECT tenant_id FROM provisiond.machines WHERE id=$1::text::uuid",
+                &[&machine],
+            )
+            .await?;
         let row = rows.first().context("gone machine")?;
         let tenant: String = row.get(0);
         ledger::serialize(self, &[&tenant]).await?;
-        if self.rows("SELECT meter_stopped_at IS NOT NULL FROM provisiond.machines WHERE id=$1::text::uuid",&[&machine]).await?[0].get::<_,bool>(0) {return Ok(())}
-        self.exit_increment(machine, &tenant, observed).await?;
-        self.rows("UPDATE provisiond.machines SET state='deleted',state_observed_at=$2::text::timestamptz,meter_stopped_at=$2::text::timestamptz,destroy_committed=NULL,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND meter_stopped_at IS NULL RETURNING id",&[&machine,&observed.to_rfc3339()]).await?;
+        let rows = self
+            .rows(
+                "SELECT state,effective_cancellation_date::text,meter_stopped_at IS NOT NULL
+             FROM provisiond.machines WHERE id=$1::text::uuid",
+                &[&machine],
+            )
+            .await?;
+        let row = rows.first().context("gone machine")?;
+        if row.get::<_, bool>(2) {
+            return Ok(());
+        }
+        let paid_end = row
+            .get::<_, Option<&str>>(1)
+            .map(parse_pg_time)
+            .transpose()?;
+        let stop = exit_boundary(row.get(0), paid_end, *observed);
+        self.exit_increment(machine, &tenant, &stop).await?;
+        self.rows("UPDATE provisiond.machines SET state='deleted',state_observed_at=$2::text::timestamptz,meter_stopped_at=$3::text::timestamptz,destroy_committed=NULL,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND meter_stopped_at IS NULL RETURNING id",&[&machine,&observed.to_rfc3339(),&stop.to_rfc3339()]).await?;
         self.rows("UPDATE provisiond.episodes SET state='closed',close_reason='resource_gone',closed_at=transaction_timestamp() WHERE machine_id=$1::text::uuid AND state<>'closed' RETURNING id",&[&machine]).await?;
         self.rows("UPDATE provisiond.commitments SET state='closed',reserved_sats=0,version=version+1,closed_at=clock_timestamp() WHERE machine_id=$1::text::uuid AND state='open' RETURNING id",&[&machine]).await?;
         Ok(())
@@ -425,6 +445,20 @@ impl Transaction {
         Ok(())
     }
 }
+
+// LDG-38/74: the scheduled stop can precede the gone-write that closes the increment.
+fn exit_boundary(
+    state: &str,
+    effective_date: Option<DateTime<Utc>>,
+    observed_gone: DateTime<Utc>,
+) -> DateTime<Utc> {
+    if state == "cancellation_scheduled" {
+        observed_gone.min(effective_date.unwrap_or(observed_gone))
+    } else {
+        observed_gone
+    }
+}
+
 fn parse_pg_time(s: &str) -> Result<DateTime<Utc>> {
     let mut s = s.replace(' ', "T");
     if s.ends_with("+00") {
@@ -454,4 +488,30 @@ fn native_elapsed(terms: &Value, from: DateTime<Utc>, until: DateTime<Utc>) -> R
     Ok(i64::try_from(
         (i128::from(native) * i128::from(micros) + denominator - 1) / denominator,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ldg38_scheduled_meter_boundary_clips_gone_even_behind_the_first_unit_mark() {
+        let instant = |seconds| DateTime::from_timestamp(seconds, 0).unwrap();
+        let (expiry, mark, after_grace) = (instant(100), instant(110), instant(120));
+        let stop = exit_boundary("cancellation_scheduled", Some(expiry), after_grace);
+        assert_eq!(stop, expiry);
+        assert!(stop <= mark);
+        assert_eq!(
+            exit_boundary("cancellation_scheduled", Some(expiry), instant(90)),
+            instant(90)
+        );
+        assert_eq!(
+            exit_boundary("cancellation_scheduled", None, after_grace),
+            after_grace
+        );
+        assert_eq!(
+            exit_boundary("running", Some(expiry), after_grace),
+            after_grace
+        );
+    }
 }

@@ -116,11 +116,12 @@ pub(crate) struct SignedReply {
     pub body: std::io::Result<Vec<u8>>,
 }
 
-/// PRV-5: preserve whether bytes left the client and any final status line received.
+/// PRV-5: preserve whether bytes left the client and the final status when known.
 pub(crate) async fn call_signed(
     address: SocketAddr,
     request: &Request,
     deadline: tokio::time::Instant,
+    confirms_absence: bool,
 ) -> SignedReply {
     use std::io::{Error, ErrorKind};
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -141,8 +142,13 @@ pub(crate) async fn call_signed(
             ));
         }
         let stream = TcpStream::connect(address).await?;
-        // HTTP/1.0 tells the server to use a length or close framing, without chunking.
-        let mut head = format!("{} {} HTTP/1.0\r\n", request.method, request.target);
+        // VM absence requires HTTP/1.1. Other requests use HTTP/1.0 to avoid chunking.
+        let version = if confirms_absence {
+            "HTTP/1.1"
+        } else {
+            "HTTP/1.0"
+        };
+        let mut head = format!("{} {} {version}\r\n", request.method, request.target);
         for (key, value) in &request.headers {
             head.push_str(&format!("{key}: {value}\r\n"));
         }
@@ -174,7 +180,8 @@ pub(crate) async fn call_signed(
         }
         let start = std::str::from_utf8(&line[..line.len() - 2]).map_err(|_| invalid())?;
         let mut parts = start.splitn(3, ' ');
-        if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        let version = parts.next();
+        if !matches!(version, Some("HTTP/1.0" | "HTTP/1.1")) {
             return Err(invalid());
         }
         let code = parts
@@ -183,8 +190,20 @@ pub(crate) async fn call_signed(
             .and_then(|p| p.parse().ok())
             .filter(|code| (200..600).contains(code))
             .ok_or_else(invalid)?;
-        status = Some(code);
-        if !(200..300).contains(&code) {
+        if code != 404 {
+            status = Some(code);
+        } else if confirms_absence {
+            // PRV-12: require the status separator and reject controls in the reason phrase.
+            let reason = parts.next().ok_or_else(invalid)?;
+            if version != Some("HTTP/1.1")
+                || reason
+                    .bytes()
+                    .any(|byte| byte.is_ascii_control() && byte != b'\t')
+            {
+                return Err(invalid());
+            }
+        }
+        if code != 404 && !(200..300).contains(&code) {
             // PRV-7: an HTTP error needs only the status. Discard all provider text.
             return Ok(Vec::new());
         }
@@ -203,13 +222,32 @@ pub(crate) async fn call_signed(
                     Error::from(ErrorKind::UnexpectedEof)
                 });
             }
-            let header = std::str::from_utf8(&line).map_err(|_| invalid())?;
+            let header = std::str::from_utf8(&line[..line.len() - 2]).map_err(|_| invalid())?;
             let (key, value) = header.split_once(':').ok_or_else(invalid)?;
+            // PRV-12: malformed fields cannot turn a framed 404 into a close-delimited one.
+            if code == 404
+                && (key.is_empty()
+                    || !key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&b))
+                    || value.bytes().any(|b| b.is_ascii_control() && b != b'\t'))
+            {
+                return Err(invalid());
+            }
             if key.eq_ignore_ascii_case("transfer-encoding") {
                 return Err(invalid());
             }
             if key.eq_ignore_ascii_case("content-length") {
-                let len = value.trim().parse::<u64>().map_err(|_| invalid())?;
+                let value = if code == 404 {
+                    let digits = value.trim_matches([' ', '\t']);
+                    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(invalid());
+                    }
+                    digits
+                } else {
+                    value.trim()
+                };
+                let len = value.parse::<u64>().map_err(|_| invalid())?;
                 if length.replace(len).is_some() || len > MAX_BODY {
                     return Err(invalid());
                 }
@@ -228,6 +266,11 @@ pub(crate) async fn call_signed(
         }
         if body.len() as u64 > MAX_BODY {
             return Err(invalid());
+        }
+        // PRV-12: a 404 can prove the resource gone only with complete framing.
+        if code == 404 {
+            status = Some(code);
+            body.clear();
         }
         Ok(body)
     })

@@ -1,13 +1,149 @@
 """Local checks for launching and resuming the LNVPS journey."""
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
 from pathlib import Path
+import secrets
+from threading import Thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, mock_open, patch
+from unittest.mock import Mock, mock_open, patch
+from uuid import UUID
 
-from journey import LnvpsJourney, LnvpsWorkflow
+import harness
+from harness import Harness, eventually
+from journey import Journey, LnvpsJourney, LnvpsWorkflow, appended_ledger
+from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
+from w5 import snapshot
+from w6 import operator
+
+
+def paid_reserve_after_worker(w, journey, upstream, expires, payment_hash):
+    """OPS-33/LDG-39: continue from the matching paid provisioning step of the Rust case."""
+    tenant = journey.tenant
+    offer = journey.offer
+    body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
+                max_commitment_sats=15_000)
+    before = journey.money_rows()
+    w.stop_engine()
+    queued = w.request('POST', '/v1/machines', body, tenant, 'paid-gap-create', status=202)
+    op = str(UUID(queued['id']))
+    reserve = snapshot(w, op)['commitment']
+    assert reserve['state'] == 'open' and reserve['reserved_sats'] >= 10_000
+    # Age only this fixture's retained evidence past the 120s delivery and 900s negative windows.
+    marked = datetime.now(timezone.utc) - timedelta(minutes=20)
+    history = dict(order=dict(vm_id='1', subscription_id='1'), invoice_requested={},
+                   invoice=dict(provider_payment_id=payment_hash, decoded=dict(
+                       payment_hash=payment_hash, amount_msat=10_000_000, expires_at=expires)),
+                   payable=dict(status='payable'),
+                   payment=dict(status='paid', payment_hash=payment_hash, amount_msat=10_000_000,
+                                read_at=marked.isoformat()),
+                   delivery_in_progress=dict(matched_in_progress=True))
+    w.h.sql(f"""BEGIN;
+        UPDATE provisiond.operations SET status='needs_reconciliation', request=NULL,
+          claim_number=1, about_to_order_at='{marked}', mutation_wait_ended_at='{marked}' WHERE id='{op}';
+        INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome,recorded_at)
+          SELECT '{op}', key, value, '{marked}' FROM jsonb_each('{json.dumps(history)}'::jsonb);
+        COMMIT;""")
+    w.start_engine()
+
+    def completed_read(status):
+        seen = False
+        for event in w.events('engine'):
+            if event.get('event') == 'lnvps_request':
+                seen |= journey.request_shape(event['request']) == ('GET', '/api/v1/vm/1', status)
+            if seen and event.get('event') == 'account_pass_complete':
+                return journey.steps_for(op)['resolution_read']
+
+    for stage, code in [('incomplete', 200), ('outage', 503)]:
+        upstream.stage = stage
+        observed = eventually(lambda: completed_read(code))
+        assert observed['matched_in_progress'] is True, f'{stage} cleared the paid match'
+        assert snapshot(w, op)['commitment'] == reserve, f'{stage} released the reserve'
+        assert journey.money_rows() == before
+    upstream.stage = 'delivered'
+    eventually(lambda: journey.steps_for(op)['resolution_read'].get('machine', {}).get('expires') == expires)
+    path = f'/v1/operations/{op}/actions/resolve'
+    body = dict(resolution='observed', external_id='1', operator_ref='paid-gap-fixture')
+    response = operator(w, path, body, 'paid-gap-resolution')
+    assert operator(w, path, body, 'paid-gap-resolution') == response
+    final = snapshot(w, op)
+    (debit,) = appended_ledger(before, journey.money_rows())
+    assert final['operation']['resolution'] == 'observed'
+    assert final['commitment']['state'] == 'open' and final['commitment']['reserved_sats'] == reserve['reserved_sats'] - 10_000
+    assert debit['kind'] == 'first_unit_debit' and debit['amount_sats'] == -10_000
+    assert final['machines'][0]['first_unit_debit_id'] == debit['id']
+    w.h.event('ops33_ldg39_paid_gap', commitment_retained=True, first_unit_debit_sats=debit['amount_sats'])
 
 
 class LnvpsJourneyTests(unittest.TestCase):
+    def test_paid_reserve_survives_expiry_gap_through_settlement(self):
+        expires = (datetime.now(timezone.utc) + timedelta(days=30)).replace(microsecond=0).isoformat()
+        payment_hash = 'a' * 64
+        upstream = SimpleNamespace(stage='incomplete')
+        template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
+                        cost_plan=dict(currency='BTC', amount=10_000_000, interval_amount=1, interval_type='month'))
+        payments = dict(data=[dict(id=payment_hash, subscription_id=1, expires=expires, is_paid=True)],
+                        total=1, limit=50, offset=0)
+        vm = dict(id=1, template=template, image=dict(id=1), ssh_key=dict(id=1), subscription_id=1,
+                  created=datetime.now(timezone.utc).isoformat(), mac_address='02:00:00:00:00:01',
+                  status=dict(state='running'),
+                  ip_assignments=[dict(ip='192.0.2.1/24')])
+
+        class Provider(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                stage = upstream.stage
+                data = {'/api/v1/ssh-key': [], '/api/v1/vm': [], '/api/v1/vm/templates': dict(templates=[template]),
+                        '/api/v1/vm/1': dict(vm, expires=expires if stage == 'delivered' else None)}.get(self.path)
+                status = 503 if self.path == '/api/v1/vm/1' and stage == 'outage' else 200
+                if self.path == '/api/v1/subscriptions/1/payments':
+                    reply = payments
+                else:
+                    if data is None:
+                        status = 404
+                    reply = dict(data=data)
+                encoded = json.dumps(reply).encode()
+                self.send_response(status)
+                self.send_header('Content-Length', str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        cache = journey_target(os.environ.get('CARGO_TARGET_DIR', 'target'))
+        ready = cache / WARM_BUILD / 'ready.json'
+        prepared = ready.exists() and json.loads(ready.read_text())['source'] == checkout_identity()
+        root = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
+        unit = os.environ['PROVISIOND_HARNESS_UNIT']
+        with patch.multiple(harness, ROOT=root, UNIT=unit), \
+                invocation(root, 1, journey_variant='default', prepared=prepared), worker_slot():
+            h = Harness('journey', 1)
+            path = h.root / 'fixture-signer'
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
+                out.write(secrets.token_hex(32))
+            args = SimpleNamespace(smoke=False, key_file=path, run_dir=h.root)
+            journey = LnvpsJourney(h, args)
+            try:
+                h.release_port(h.ports[5])
+                with ThreadingHTTPServer(('127.0.0.1', h.ports[5]), Provider) as server:
+                    args.base_url = f'http://127.0.0.1:{server.server_port}'
+                    thread = Thread(target=server.serve_forever)
+                    thread.start()
+                    try:
+                        Journey.boot(journey)
+                        journey.offer, = eventually(lambda: json.loads(h.sql(
+                            "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
+                        journey.customer()
+                        paid_reserve_after_worker(journey.workflow, journey, upstream, expires, payment_hash)
+                    finally:
+                        server.shutdown()
+                        thread.join()
+            finally:
+                path.unlink(missing_ok=True)
+                self.assertTrue(journey.cleanup())
+
     def test_engine_start_disables_the_simulator(self):
         workflow = LnvpsWorkflow.__new__(LnvpsWorkflow)
         workflow.h = SimpleNamespace(root=Path("fixture"), target=Path("fixture/target"),
@@ -32,32 +168,24 @@ class LnvpsJourneyTests(unittest.TestCase):
         self.assertEqual(env["PROVISIOND_PROVIDER_SIMULATOR"], "")
         self.assertEqual(env["CREDENTIALS_DIRECTORY"], str(workflow.credentials))
 
-    def test_restarted_order_sends_both_operator_resolutions(self):
-        journey = Mock(spec=LnvpsJourney)
-        journey.workflow = workflow = Mock()
-        workflow.h.ports = list(range(25500, 25510))
-        workflow.operator_tokens = ["fixture"]
-        workflow.engine.pid = 1
-        workflow.engine.poll.return_value = 0
-        workflow.start_engine.side_effect = lambda: setattr(workflow, "engine", SimpleNamespace(pid=2))
-        journey.payable.return_value = {"operation": "test-order", "order": {"vm_id": "test-vm"}}
-        journey.steps_for.return_value = {
-            "resolution_read": {"recorded_invoice_paid": True, "machine": {"external_id": "test-vm"}},
-        }
-        journey.baseline = dict(vms=0, subscriptions=0, subscription_payments=0)
-        journey.witness.return_value = dict.fromkeys(journey.baseline, 2)
-        journey.settled.return_value = {}
-        pending = {"operation": {"status": "needs_reconciliation"}, "ledger": [], "machines": []}
+    def test_expiry_command_only_gets_provider_identity_and_stage(self):
+        journey = LnvpsJourney.__new__(LnvpsJourney)
+        journey.args = SimpleNamespace(expire_command=Path(__file__), run_dir=Path.cwd())
+        with patch("journey.subprocess.run") as run, \
+                patch.dict("os.environ", {"PROVISIOND_HARNESS_UNIT": "fixture.service", "PGPORT": "25500"}):
+            journey.move_provider_expiry("23", "stop")
+            with self.assertRaises(AssertionError):
+                journey.move_provider_expiry("23", "renew")
+        run.assert_called_once()
+        args, = run.call_args.args
+        self.assertEqual(args, [Path(__file__).resolve(), "23", "stop"])
+        self.assertNotIn("PGPORT", run.call_args.kwargs["env"])
+        self.assertNotIn("PROVISIOND_HARNESS_UNIT", run.call_args.kwargs["env"])
 
-        with patch("journey.snapshot", return_value=pending), patch("workflow.http") as send:
-            send.side_effect = [(409, {"error": {"kind": "conflict"}}, {}), (200, {}, {})]
-            LnvpsJourney.restarted_order(journey)
-
-        path = "/v1/operations/test-order/actions/resolve"
-        reference = "lnvps-approval-test-order"
-        self.assertEqual(send.call_args_list, [
-            call(25507, "POST", path, dict(resolution="absent", operator_ref=reference),
-                 "fixture", "lnvps-absent", headers=None),
-            call(25507, "POST", path, dict(resolution="observed", operator_ref=reference, external_id="test-vm"),
-                 "fixture", "lnvps-observed", headers=None),
-        ])
+    def test_credit_witness_requires_a_unique_btc_balance_and_opt_out(self):
+        record = {"auto_apply": False, "balances": [{"currency": "BTC", "balance": 9_999_902}]}
+        self.assertEqual(LnvpsJourney.btc_credit(record), 9_999_902)
+        with self.assertRaises(AssertionError):
+            LnvpsJourney.btc_credit(dict(record, auto_apply=True))
+        with self.assertRaises(ValueError):
+            LnvpsJourney.btc_credit(dict(record, balances=record["balances"] * 2))

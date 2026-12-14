@@ -160,14 +160,17 @@ class Proxy:
                     offset=body.index(b'\0')+1;offset=body.index(b'\0',offset)+1
                     formats=struct.unpack('!H',body[offset:offset+2])[0];offset+=2+2*formats
                     count=struct.unpack('!H',body[offset:offset+2])[0];offset+=2
-                    assert count==2,'gone-write timestamp observation requires its two known parameters'
+                    # LDG-38: the meter stop shares the observation parameter in
+                    # the original write and has its own parameter in the clipped write.
+                    stop_assignment=f',meter_stopped_at=${count}::text::timestamptz,'
+                    assert count in (2,3) and stop_assignment in c['query'],'unexpected gone-write parameters'
                     values=[]
                     for _ in range(count):
                         size=struct.unpack('!i',body[offset:offset+4])[0];offset+=4
                         assert size>=0
                         values.append(body[offset:offset+size]);offset+=size
                     if values[0].decode()==self.exit_stop_machine:
-                        instant=values[1].decode()
+                        instant=values[-1].decode()
                         assert len(instant)<=64 and 'T' in instant
                         self.h.event('w6_exit_stop_input',machine=self.exit_stop_machine,
                                      observed_at=instant,session=c['pid'])
