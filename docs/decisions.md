@@ -6533,3 +6533,127 @@ its HTTP status. The process retains a credential's authentication rejection, wh
 operation can make its own contact attempt after other failures. Probe step 2 shows the separate
 request and its successful response. The engine and provider-record checks for CNF-376 remain
 pending.
+
+### D-104. LNVPS pay-first creates
+
+[ADR-0050](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/docs/adr/0050-a-pay-first-order-is-paid-outside-the-engine.md)
+sets the deployment boundary. [PRV-51](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L242)
+owns the ordered steps and the paid-and-delivered condition.
+
+Engine and operator recovery provider calls use the configured account's driver. An LNVPS account has an explicit loopback
+`base_url`, `credential_name`, `image_id`, `network` and `allow_orders` along with the seven wind-down terms,
+`margin_bps`, `max_rate_outage_seconds`, `negative_seconds` and `delivery_seconds`. The adapter projects
+the driver's listing capability and, if orders are enabled, virtual provisioning capability and the
+`pay_first` channel with `correlator: none`. The engine reads one 32-byte hex NIP-98 key with an optional
+trailing newline at startup from the directory in D-79 and D-80. Use a dedicated provider account with zero
+available provider credit and no saved payment method. First contact is the separately signed SSH-key list
+from D-103. A 401 stops the endpoint and signing key in the process. The account's status retains a digest
+of the canonical endpoint and public key so the stop also applies across restarts and aliases. Simulator
+configuration is needed only for simulator accounts. Recovery commits a rejected LNVPS credential before
+checking another account or writing the preparation step mark.
+
+The sale gate takes a one-month, standard BTC template with an exact micro-BTC price, zero setup, unlimited
+traffic and a cancellation bound of today in the provider's UTC date. Renewal off and independently read back
+is the cost stop under [PRV-31](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L696).
+Hourly plans consume provider credit (upstream `lnvps_api/src/subscription/mod.rs:243–262` at
+`4da5d8a2a28a7dd72567e1cc1ecbc0b2c4191d1b`). The monthly period and billing unit both use 2,678,400 seconds,
+the 31-day upper bound, so one first unit costs one month. The provider's recorded expiry is the entitlement end
+even in a shorter month. This is the reading tracked by the calendar-month period declaration follow-up.
+The BTC conversion uses the unit identity of 100 sat per micro-BTC, with zero haircut and no feed. Its evidence
+source `btc_unit_identity` uses the fixed timestamp `1970-01-01T00:00:00Z` for the timeless definition.
+
+The engine uses [PRV-47](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/02-provider-contract.md#L203)
+to verify the configured image or null and the first OpenSSH ed25519 key before mutation. It registers that
+public key under the operation ID. Release 7 adds `pay_first_steps` at shared-row semantics 5. The table retains
+append-only, timestamped outcomes by operation ID, including the encoded invoice, and keeps the closed
+[STO-50](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/05-persistence.md#L608)
+`request_summary` shape. The migration adds the effective cancellation date to the machine row and its views.
+The worker commits the unique `invoice_requested` mark before the single
+`GET /api/v1/vm/{id}/renew` and settles only after recording payment and delivery. The amount comparison
+uses the accepted native terms in exact millisatoshis. The decoder checks the Bech32 checksum and extracts the
+network, amount, timestamp, payment hash and expiry from [BOLT11](https://github.com/lightning/bolts/blob/master/11-payment-encoding.md).
+The decoder requires one description or description hash and a payment secret of the prescribed length. The
+provider's payment listing supplies settlement evidence. The payer verifies the invoice separately. The delivery
+deadline bounds the provider read itself. Durable store checks and recording use their normal transaction bounds.
+
+The operator reads the current payable invoice on the authoritative primary using a read-only session and a
+bound operation UUID. Approval and Lightning credentials belong to the external payer.
+
+```sql
+SELECT i.outcome
+FROM provisiond.pay_first_steps i
+JOIN provisiond.pay_first_steps p USING (operation_id)
+JOIN provisiond.operations o ON o.id = i.operation_id
+WHERE i.operation_id = $1::uuid AND i.step = 'invoice' AND p.step = 'payable'
+  AND o.status IN ('running', 'needs_reconciliation') AND o.resolution IS NULL
+  AND p.outcome->>'status' = 'payable'
+  AND p.outcome->>'payment_hash' = i.outcome->'decoded'->>'payment_hash'
+  AND (i.outcome->'decoded'->>'expires_at')::timestamptz > clock_timestamp()
+  AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s
+                  WHERE s.operation_id = i.operation_id AND s.step = 'payment');
+```
+
+The payer's approval names the operation ID and payment hash. Before approving, check its payment record
+for the same hash and preserve the approval and payer record under the operator's own reference. Before
+resolving an unpaid order `absent`, inspect the retained `payment` or `resolution_read` with
+`all_unpaid_expired` and the earlier `payment_listing` records. Check that the payer has no pending
+or successful entry for the recorded hashes.
+Put a reference to that evidence in
+`operator_ref` on the existing [OPS-31](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/03-operation-lifecycle.md#L1440)
+verb. The engine requires a complete, nonempty provider list with every invoice unpaid past its latest
+expiry. The worker records a newly listed hash or extended expiry before its next poll. The retained
+proof survives a later empty list or failed read. A later list that identifies a new hash or an
+extended expiry requires a complete proof that covers it, even when that later list was partial.
+A complete unpaid listing can establish proof once its read starts after an earlier known expiry
+that the provider no longer displays. The write-once resolution includes the proof used. If the
+invoice was payable and its settlement is unknown, `abandoned` accepts the recorded invoice amount
+as the operator's exposure and releases the customer commitment. A complete unpaid-expiry proof
+releases it with zero loss. Evidence of delivery rules out recording a paid order as an undelivered loss.
+For `observed`, the engine uses its own retained matching paid-invoice and delivered-machine evidence
+and includes it on the write-once resolution row. The machine must have been within its paid period
+when delivery was observed. Ordinary restarts leave the create in `needs_reconciliation` and the
+operator selects its outcome. A delivered machine lands with `cancellation_scheduled`, the time it was
+observed and the original provider expiry. The settlement and
+[LDG-39](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/12-billing-and-ledger.md#L1227)
+debit are atomic while the original commitment funds the debit. A recorded matching payment protects the
+commitment through its delivery bound. The worker records changes in whether a matching paid VM is
+provisioning. A provisioning match prevents negative release until a later worker or reconciliation
+read confirms that provisioning ended. Recorded delivery also prevents negative release.
+[OPS-33](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/03-operation-lifecycle.md#L1742)
+still releases the reservation when its bounded negative search elapses, including when an unpaid invoice is
+still payable. The external payer record remains open and the LDG-39 clamp applies after release. Renewal is
+already off and late attachment records the paid expiry as its scheduled end. Pay-first deficiencies use
+millisatoshis with the one-sat-per-1,000-msat identity rate. For an undelivered paid order this is the known
+amount paid.
+
+The named specification follow-ups from the pay-first design review are reflected in these choices.
+
+- **How a recorded invoice reaches the payer, and how the payer's record reaches the operator.** Use the
+  operator's read-only store query and carry the external payer record by reference on resolution.
+- **The encoded invoice is not among the recorded fields, and the persistence enumeration is not amended.**
+  Retain it in the step table alongside the decoded fields.
+- **The provider may apply account credit to the invoice request.** Starting with an empty, dedicated account
+  isolates the pilot from held credit. Credit on delete and its future treatment belong to A3.
+- **An abandoned paid order's deficiency uses the parked amounts, not the amount paid.** Record the exact
+  paid invoice amount with its unit identity. Recognition under the payables estimate remains a specification
+  follow-up.
+- **Runway may extend past the paid period.** Keep the accepted reserve formula and record the paid expiry as
+  the stop. The lifecycle after expiry belongs to A3.
+- **A sweep may overwrite `cancellation_scheduled` with `stopped` during the provider's grace.** Leave the
+  scheduled state in place for A3 to handle expiry passing, refresh, deletion and credit.
+- **No read for step 6 when no invoice was issued.** The absence arm stays closed without expiry evidence.
+  The operator can abandon an order with no payable invoice through OPS-31.
+- **OPS-27's automatic absent row versus step 6** and **the OPS-50 note implies an undefined gate on new creates.**
+  This channel has no correlator. The existing operator verb resolves the attempt, with a new create needed
+  for another order.
+- **The currency refusal happens after acceptance, though it is known before ordering.** The sale and claim
+  gates require a monthly BTC offer. The invoice decoder requires a Bitcoin prefix and the configured network.
+- **The worker's own settlement is not stated to wait for payment** and **a machine read for the order resolves
+  nothing.** Require paid-and-delivered evidence for worker settlement and for the operator's observed arm.
+
+Development evidence used Rust 1.97.1, PostgreSQL 18.6 and `bech32` 0.11.1 with default features
+disabled. The offline Cargo gate (`nix develop --command bash tools/check.sh` with the packet's Cargo
+environment) exited 0 in 35.007 seconds, including the resolution cases, bounded delivery read, loopback
+failure cases and BOLT11 vectors. The packet handoff records the run under `checks/r3-check/` and the
+bounded blocking gate separately.
+The LNVPS engine demonstration is pending.

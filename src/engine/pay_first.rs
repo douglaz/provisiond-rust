@@ -1,0 +1,596 @@
+//! PRV-51/OPS-43: pay-first steps after the worker's order licence.
+mod resolution;
+
+use super::reconciliation::ReadTiming;
+use super::*;
+use crate::{lnvps::invoice, pricing, wire::Error};
+use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
+use std::future::Future;
+
+pub(super) struct Terms<'a> {
+    template_id: u64,
+    public_key: &'a str,
+    limit_msat: u64,
+}
+
+impl<'a> Terms<'a> {
+    pub(super) fn new(request: &'a Value, offer: &Value) -> Result<Self> {
+        let price =
+            |field: &str| pricing::minor(offer[field].as_str().context("accepted price")?, 6);
+        let recurring = price("recurring_price")?;
+        let setup = price("setup_fee")?;
+        Ok(Self {
+            template_id: request["offer"]
+                .as_str()
+                .context("LNVPS template")?
+                .parse()?,
+            public_key: request["ssh_public_keys"][0]
+                .as_str()
+                .context("LNVPS key")?,
+            limit_msat: u64::try_from((i128::from(recurring) + i128::from(setup)) * 100_000)?,
+        })
+    }
+}
+
+trait Steps: Sync {
+    fn call(
+        &self,
+        path: &str,
+        fields: Value,
+        deadline: Option<tokio::time::Instant>,
+    ) -> impl Future<Output = Result<Value>> + Send;
+    fn record(&self, step: &str, outcome: Value) -> impl Future<Output = Result<()>> + Send;
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+    fn pause(&self, until: tokio::time::Instant) -> impl Future<Output = Result<()>> + Send;
+}
+
+struct Worker<'a> {
+    engine: &'a Engine,
+    claim: &'a Claim,
+    component: &'a Component,
+    execution: &'a Execution,
+    dispatcher: &'a Dispatcher,
+    account: &'a str,
+}
+
+impl Steps for Worker<'_> {
+    async fn pause(&self, until: tokio::time::Instant) -> Result<()> {
+        super::dispatch::provider_io(self.execution, async {
+            tokio::time::sleep_until(until).await;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn call(
+        &self,
+        path: &str,
+        mut fields: Value,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Value> {
+        fields["account"] = json!(self.account);
+        fields["operation"] = json!(self.claim.id);
+        if matches!(path, "/keys" | "/order" | "/renewal_off" | "/invoice") {
+            self.engine
+                .credential_mutation(
+                    self.claim,
+                    self.component,
+                    self.dispatcher,
+                    path,
+                    &fields,
+                    self.execution,
+                )
+                .await
+        } else {
+            Ok(self
+                .engine
+                .credential_read(
+                    self.component,
+                    self.dispatcher,
+                    &self.dispatcher.catalog[self.account],
+                    path,
+                    &fields,
+                    ReadTiming {
+                        execution: Some(self.execution),
+                        deadline,
+                    },
+                )
+                .await??)
+        }
+    }
+
+    async fn record(&self, step: &str, outcome: Value) -> Result<()> {
+        let claim = self.claim.clone();
+        let step = step.to_owned();
+        let recorded = self
+            .engine
+            .transaction_stoppable(
+                self.component,
+                &mut move |tx| {
+                    let (claim, step, outcome) = (claim.clone(), step.clone(), outcome.clone());
+                    Box::pin(async move { tx.pay_first_step(&claim, &step, &outcome).await })
+                },
+                Some(&self.execution.stopped),
+                None,
+            )
+            .await?;
+        if !recorded {
+            return Err(Error::conflict("state").into());
+        }
+        Ok(())
+    }
+}
+
+impl Engine {
+    pub(super) async fn run_pay_first(
+        &self,
+        claim: &Claim,
+        component: &Component,
+        execution: &Execution,
+        dispatcher: &Dispatcher,
+        account: &str,
+        terms: Terms<'_>,
+    ) -> Result<Outcome> {
+        let worker = Worker {
+            engine: self,
+            claim,
+            component,
+            execution,
+            dispatcher,
+            account,
+        };
+        let descriptor = &dispatcher.catalog[account];
+        let network = descriptor["network"].as_str().context("LNVPS network")?;
+        let delivery = Duration::from_secs(
+            descriptor["delivery_seconds"]
+                .as_u64()
+                .context("LNVPS delivery bound")?,
+        );
+        run(&worker, terms, network, delivery, Duration::from_secs(1)).await
+    }
+}
+
+async fn record_call(
+    steps: &impl Steps,
+    step: &str,
+    path: &str,
+    args: Value,
+    project: impl FnOnce(&Value) -> Option<Value> + Send,
+) -> Result<Value> {
+    let result = steps.call(path, args, None).await.and_then(|value| {
+        project(&value).ok_or_else(|| failure("provider", "incomplete pay-first reply").into())
+    });
+    match result {
+        Ok(outcome) => {
+            steps.record(step, outcome.clone()).await?;
+            Ok(outcome)
+        }
+        Err(error) if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() => Err(error),
+        Err(error) => {
+            let error = driver_failure(&error);
+            steps
+                .record(
+                    step,
+                    json!({"accepted":error.0["details"]["accepted"],"error":error.0}),
+                )
+                .await?;
+            Err(error.into())
+        }
+    }
+}
+
+async fn run(
+    steps: &impl Steps,
+    terms: Terms<'_>,
+    network: &str,
+    delivery: Duration,
+    interval: Duration,
+) -> Result<Outcome> {
+    let key = match record_call(
+        steps,
+        "ssh_key",
+        "/keys",
+        json!({"public_key":terms.public_key}),
+        |v| Some(json!({"id":v["id"].as_u64()?})),
+    )
+    .await
+    {
+        Ok(key) => key,
+        Err(error) => return disposition(error, Some(false)),
+    };
+    let order = match record_call(
+        steps,
+        "order",
+        "/order",
+        json!({
+            "template_id":terms.template_id, "ssh_key_id":key["id"],
+        }),
+        |v| {
+            Some(json!({"accepted":true,"vm_id":v["external_id"].as_str()?,
+                    "subscription_id":v["subscription_id"].as_u64()?.to_string()}))
+        },
+    )
+    .await
+    {
+        Ok(order) => order,
+        Err(error) => return disposition(error, None),
+    };
+    let vm = order["vm_id"].as_str().context("LNVPS VM")?;
+    let subscription = order["subscription_id"]
+        .as_str()
+        .context("LNVPS subscription")?;
+    match after_order(steps, vm, subscription, &terms, network, delivery, interval).await {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => disposition(error, Some(true)),
+    }
+}
+
+async fn after_order(
+    steps: &impl Steps,
+    vm: &str,
+    subscription: &str,
+    terms: &Terms<'_>,
+    network: &str,
+    delivery: Duration,
+    interval: Duration,
+) -> Result<Outcome> {
+    let sub = json!({"subscription":subscription});
+    record_call(steps, "renewal_change", "/renewal_off", sub.clone(), |v| {
+        Some(json!({"auto_renewal_enabled":v["auto_renewal_enabled"].as_bool()?}))
+    })
+    .await?;
+    let readback = record_call(steps, "renewal_read", "/subscription", sub.clone(), |v| {
+        Some(json!({"auto_renewal_enabled":v["auto_renewal_enabled"].as_bool()?}))
+    })
+    .await?;
+    if readback["auto_renewal_enabled"] != false {
+        return Err(failure("conflict", "LNVPS renewal did not read back off").into());
+    }
+    steps
+        .record(
+            "invoice_requested",
+            json!({"request_id":uuid::Uuid::new_v4().to_string()}),
+        )
+        .await?;
+    let reply = match steps
+        .call("/invoice", json!({"external_id":vm}), None)
+        .await
+    {
+        Ok(reply) => reply,
+        Err(error) if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() => {
+            return Err(error);
+        }
+        Err(error) => {
+            let error = driver_failure(&error);
+            steps
+                .record("invoice", json!({"status":"unavailable","error":error.0}))
+                .await?;
+            return Err(error.into());
+        }
+    };
+    let encoded = reply["invoice"].as_str();
+    let decoded = encoded.and_then(invoice::decode);
+    let refusal = invoice_refusal(
+        decoded.as_ref(),
+        &reply["payment_id"],
+        terms.limit_msat,
+        network,
+        steps.now(),
+    );
+    steps
+        .record(
+            "invoice",
+            json!({
+                "status": if refusal.is_some() {"refused"} else {"recorded"},
+                "reason":refusal, "provider_payment_id":reply["payment_id"],
+                "decoded":decoded, "encoded_invoice":encoded,
+            }),
+        )
+        .await?;
+    if refusal.is_some() {
+        return Err(failure("provider", "LNVPS invoice refused").into());
+    }
+    let decoded = decoded.context("decoded pay-first invoice")?;
+    if decoded.expires_at <= steps.now() {
+        // The request and decoded reply survive even when the store outwaits expiry.
+        steps
+            .record(
+                "payable",
+                json!({"status":"expired","payment_hash":decoded.payment_hash}),
+            )
+            .await?;
+        return Err(failure("provider", "LNVPS invoice expired before becoming payable").into());
+    }
+    steps
+        .record(
+            "payable",
+            json!({"status":"payable","payment_hash":decoded.payment_hash}),
+        )
+        .await?;
+
+    let mut listed_expiries =
+        BTreeMap::from([(decoded.payment_hash.clone(), Some(decoded.expires_at))]);
+    loop {
+        let read_started = steps.now();
+        let page = match steps.call("/payments", sub.clone(), None).await {
+            Ok(page) => page,
+            Err(error) if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() => {
+                return Err(error);
+            }
+            Err(error) => {
+                let error = driver_failure(&error);
+                if read_started <= decoded.expires_at && can_poll(&error) {
+                    steps.pause(tokio::time::Instant::now() + interval).await?;
+                    continue;
+                }
+                steps
+                    .record("payment", json!({"status":"unavailable","error":error.0}))
+                    .await?;
+                return Err(error.into());
+            }
+        };
+        let payment = page["payments"]
+            .as_array()
+            .and_then(|list| list.iter().find(|p| p["id"] == decoded.payment_hash));
+        if payment.is_some_and(|p| p["paid"] == true) {
+            steps
+                .record(
+                    "payment",
+                    json!({"status":"paid","payment_hash":decoded.payment_hash,
+                "amount_msat":decoded.amount_msat,"read_at":steps.now()}),
+                )
+                .await?;
+            break;
+        }
+        let mut evidence = unpaid_expiry_evidence(
+            &page,
+            Some(&decoded.payment_hash),
+            Some(decoded.expires_at),
+            read_started,
+        );
+        if read_started > decoded.expires_at {
+            let status = if payment.is_some_and(|p| p["paid"] == false) {
+                "unpaid_expired"
+            } else {
+                "unconfirmed_after_expiry"
+            };
+            evidence["status"] = json!(status);
+            evidence["payment_hash"] = json!(decoded.payment_hash);
+            steps.record("payment", evidence).await?;
+            return Err(
+                failure("provider", "LNVPS payment unconfirmed after invoice expiry").into(),
+            );
+        }
+        // PRV-51 step 6: a later page can omit a previously listed invoice.
+        let mut added_expiry = false;
+        for (hash, expiry) in evidence["invoice_expiries"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            let expiry = instant(expiry);
+            if listed_expiries
+                .get(hash)
+                .is_none_or(|known| expiry > *known)
+            {
+                listed_expiries.insert(hash.clone(), expiry);
+                added_expiry = true;
+            }
+        }
+        if added_expiry {
+            steps.record("payment_listing", evidence).await?;
+        }
+        steps.pause(tokio::time::Instant::now() + interval).await?;
+    }
+
+    // PRV-51 step 7: bound provider I/O without cancelling a store transaction.
+    let deadline = tokio::time::Instant::now() + delivery;
+    let mut matched_in_progress = false;
+    let delivery_error = loop {
+        match steps
+            .call("/get", json!({"external_id":vm}), Some(deadline))
+            .await
+        {
+            Ok(machine) => {
+                let observed_at = steps.now();
+                if tokio::time::Instant::now() < deadline
+                    && delivered(&machine, vm, subscription, observed_at)
+                {
+                    steps
+                        .record(
+                            "delivery",
+                            json!({"status":"delivered","machine":machine,"read_at":observed_at}),
+                        )
+                        .await?;
+                    return Ok(Outcome::PayFirstCreate {
+                        machine,
+                        observed_at,
+                    });
+                }
+                if let Some(in_progress) = provisioning_match(&machine, vm, subscription)
+                    .filter(|in_progress| *in_progress != matched_in_progress)
+                {
+                    steps
+                        .record(
+                            "delivery_in_progress",
+                            json!({"matched_in_progress":in_progress,
+                                "machine":machine,"read_at":observed_at}),
+                        )
+                        .await?;
+                    matched_in_progress = in_progress;
+                }
+            }
+            Err(error) if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() => {
+                return Err(error);
+            }
+            Err(error) => {
+                let error = driver_failure(&error);
+                if !can_poll(&error) {
+                    break error;
+                }
+            }
+        }
+        steps
+            .pause((tokio::time::Instant::now() + interval).min(deadline))
+            .await?;
+        if tokio::time::Instant::now() >= deadline {
+            break failure("timeout", "LNVPS delivery bound elapsed");
+        }
+    };
+    steps
+        .record(
+            "delivery",
+            json!({"status":"unconfirmed","error":delivery_error.0}),
+        )
+        .await?;
+    Err(delivery_error.into())
+}
+
+fn invoice_refusal(
+    invoice: Option<&invoice::Invoice>,
+    provider_id: &Value,
+    limit_msat: u64,
+    network: &str,
+    now: DateTime<Utc>,
+) -> Option<&'static str> {
+    let Some(invoice) = invoice else {
+        return Some("undecodable");
+    };
+    if invoice.network != network {
+        Some("network")
+    } else if *provider_id != invoice.payment_hash {
+        Some("hash")
+    } else if invoice.amount_msat.is_none_or(|amount| amount > limit_msat) {
+        Some("amount")
+    } else if invoice.expires_at <= now {
+        Some("expired")
+    } else {
+        None
+    }
+}
+
+fn instant(value: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+// PRV-51 step 6: both polling paths retain the actual list and expiry bounds.
+fn unpaid_expiry_evidence(
+    page: &Value,
+    invoice_id: Option<&str>,
+    invoice_expiry: Option<DateTime<Utc>>,
+    started: DateTime<Utc>,
+) -> Value {
+    let mut expiries = BTreeMap::new();
+    let mut all_unpaid_expired = page["complete"] == true;
+    for payment in page["payments"].as_array().into_iter().flatten() {
+        let provider_expiry = instant(&payment["expires"]);
+        let expiry = provider_expiry.max(instant(&payment["decoded"]["expires_at"]));
+        all_unpaid_expired &= payment["paid"] == false
+            && provider_expiry.is_some()
+            && expiry.is_some_and(|at| started > at);
+        if let Some(hash) = payment["id"].as_str() {
+            let known = expiries.entry(hash).or_insert(None);
+            *known = (*known).max(expiry);
+        } else {
+            all_unpaid_expired = false;
+        }
+    }
+    all_unpaid_expired &= !expiries.is_empty()
+        && invoice_id.is_none_or(|hash| expiries.contains_key(hash))
+        && invoice_expiry.is_none_or(|at| started > at);
+    if let Some(bound) = invoice_id.and_then(|hash| expiries.get_mut(hash)) {
+        *bound = (*bound).max(invoice_expiry);
+    }
+    json!({"provider_complete":page["complete"] == true,
+        "payment_hashes":expiries.keys().collect::<Vec<_>>(), "invoice_expiries":expiries,
+        "all_unpaid_expired":all_unpaid_expired, "read_at":started})
+}
+
+fn matches_machine(machine: &Value, vm: &str, subscription: &str) -> bool {
+    machine["external_id"] == vm
+        && machine["subscription_id"]
+            .as_u64()
+            .is_some_and(|id| id.to_string() == subscription)
+}
+
+// OPS-33: unavailable or indeterminate reads leave a positive match in force.
+fn provisioning_match(machine: &Value, vm: &str, subscription: &str) -> Option<bool> {
+    if machine.is_null() {
+        return Some(false);
+    }
+    if !matches_machine(machine, vm, subscription) {
+        return None;
+    }
+    match machine["state"].as_str() {
+        Some("provisioning") => Some(true),
+        Some("stopped") => Some(false),
+        Some("running")
+            if machine["public_ips"]
+                .as_array()
+                .is_some_and(|ips| !ips.is_empty()) =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+fn delivered(machine: &Value, vm: &str, subscription: &str, when: DateTime<Utc>) -> bool {
+    matches_machine(machine, vm, subscription)
+        && machine["state"] == "running"
+        && machine["public_ips"]
+            .as_array()
+            .is_some_and(|ips| !ips.is_empty())
+        && instant(&machine["expires"]).is_some_and(|expires| expires > when)
+}
+
+fn failure(kind: &str, message: &str) -> Error {
+    Error::new(kind, message, false, json!({"accepted":null,"status":null}))
+}
+
+fn can_poll(error: &Error) -> bool {
+    matches!(
+        error.0["kind"].as_str(),
+        Some("network" | "timeout" | "rate_limited" | "provider")
+    )
+}
+
+fn driver_failure(error: &anyhow::Error) -> Error {
+    error
+        .downcast_ref::<Error>()
+        .cloned()
+        .unwrap_or_else(|| failure("internal", "pay-first step failed"))
+}
+
+fn disposition(error: anyhow::Error, accepted: Option<bool>) -> Result<Outcome> {
+    if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() {
+        return Err(error);
+    }
+    let mut error = driver_failure(&error);
+    if let Some(accepted) = accepted {
+        error.0["details"]["accepted"] = json!(accepted);
+    }
+    let ambiguous = error.0["details"]["accepted"] != false;
+    if ambiguous {
+        error.0["details"]["attempted"] = json!("create_machine");
+        error.0["retryable"] = json!(false);
+    }
+    Ok(Outcome::Settled {
+        status: if ambiguous {
+            "needs_reconciliation"
+        } else {
+            "failed"
+        }
+        .into(),
+        result: Value::Null,
+        error: error.0,
+    })
+}
+
+#[cfg(test)]
+mod tests;

@@ -761,6 +761,15 @@ impl State {
         let row = row.first().ok_or_else(Error::missing)?;
         let account: String = row.get(0);
         let external: String = row.get(1);
+        if self.catalog.get(&account).is_some_and(pricing::pay_first) {
+            return Err(Error::new(
+                "unsupported",
+                "provider operation unavailable",
+                false,
+                json!({"provider_account":account,"capability":"delete_machine"}),
+            )
+            .into());
+        }
         if !self
             .catalog
             .get(&account)

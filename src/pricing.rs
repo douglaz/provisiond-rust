@@ -111,11 +111,21 @@ pub(crate) fn with_visibility(d: &Value, seconds: i64) -> Value {
 }
 pub fn sellable(o: &Value, d: &Value) -> bool {
     let today = chrono::Utc::now().date_naive();
-    o["period_seconds"] == 3600
+    // PRV-13b/31/51: renewal off and read back is the pay-first cost stop.
+    let product = if pay_first(d) {
+        o["kind"] == "virtual"
+            && o["currency"] == "BTC"
+            && o["recurring_period"] == "month"
+            && o["period_seconds"].as_u64().is_some_and(|n| n > 0)
+            && o["period_seconds"] == o["billing_unit"]["seconds"]
+            && o["setup_fee"] == "0"
+            && o["cancellation_bound"] == today.to_string()
+    } else {
+        o["period_seconds"] == 3600 && d["stop_cost"] == true && has(d, "delete_machine")
+    };
+    product
         && o["traffic_bound"] == "unlimited"
         && o["attachments"].as_array().is_some_and(|a| a.is_empty())
-        && d["stop_cost"] == true
-        && has(d, "delete_machine")
         && o["sellable"] == true
         && [o.get("cancellation_bound"), d.get("cancellation_bound")]
             .iter()
@@ -128,6 +138,16 @@ pub fn sellable(o: &Value, d: &Value) -> bool {
             })
         && (o["cancellation_bound"].is_string() || d["cancellation_bound"].is_string())
 }
+pub(crate) fn pay_first(descriptor: &Value) -> bool {
+    descriptor["kind"] == "lnvps" && descriptor["provider_payment"] == "pay_first"
+}
+
+/// PRV-13c/D-104: a micro-BTC is exactly 100 satoshis.
+pub(crate) fn btc_rate() -> Value {
+    json!({"currency":"BTC","minor_scale":6,"rate_num":100,"rate_den":1,"haircut_bps":0,
+           "source":"btc_unit_identity","observed_at":"1970-01-01T00:00:00Z"})
+}
+
 pub fn capability(kind: &str) -> &'static str {
     if kind == "bare_metal" {
         "provision_bare_metal"
@@ -276,11 +296,13 @@ pub(crate) fn native_coverage_shortfall(
 }
 /// PRV-44/OVR-19: explicit simulator ordering channels and immediate destruction.
 pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
+    let pay_first = pay_first(d);
     ensure!(
-        d["delete_shape"] == "immediate_destroy"
-            && d["surviving_attachments"]
-                .as_array()
-                .is_some_and(|a| a.is_empty()),
+        pay_first
+            || d["delete_shape"] == "immediate_destroy"
+                && d["surviving_attachments"]
+                    .as_array()
+                    .is_some_and(|a| a.is_empty()),
         "local deletion requires an explicit no-survivor immediate-destroy declaration"
     );
     ensure!(
@@ -290,7 +312,7 @@ pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
         "missing bounded provider negative window"
     );
     ensure!(
-        d["kind"] == "local_simulator"
+        (d["kind"] == "local_simulator" || pay_first)
             && d["channels"].as_array().is_some_and(|a| !a.is_empty()
                 && a.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
                 && a.contains(&d["channel"])
@@ -348,6 +370,31 @@ mod tests {
         assert_eq!(minor("12.34", 2).unwrap(), 1234);
         for s in ["1e2", "-1", "1.001", "NaN"] {
             assert!(minor(s, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn prv51_sale_opens_only_the_monthly_pay_first_gate() {
+        let descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":false});
+        let mut offer = json!({"kind":"virtual","currency":"BTC","recurring_period":"month",
+            "period_seconds":2678400,"billing_unit":{"seconds":2678400},"setup_fee":"0",
+            "cancellation_bound":chrono::Utc::now().date_naive().to_string(),
+            "traffic_bound":"unlimited","attachments":[],"sellable":true});
+        assert!(sellable(&offer, &descriptor));
+        assert!(!sellable(
+            &offer,
+            &json!({"stop_cost":true,"capabilities":["delete_machine"]})
+        ));
+        for (key, invalid) in [
+            ("period_seconds", json!(3600)),
+            ("currency", json!("USD")),
+            ("setup_fee", json!("0.1")),
+            ("recurring_period", json!("hour")),
+            ("traffic_bound", Value::Null),
+        ] {
+            let valid = std::mem::replace(&mut offer[key], invalid);
+            assert!(!sellable(&offer, &descriptor), "{key}");
+            offer[key] = valid;
         }
     }
 }

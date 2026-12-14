@@ -1,11 +1,219 @@
 //! PRV-44/47/50: independent local simulator driver, private to engine.
 use crate::{
-    http, pricing,
-    store::{Component, ExternalKind},
+    http, lnvps, pricing,
+    store::{Component, ExternalKind, Transaction},
     wire::{self, Error},
 };
 use serde_json::{Value, json};
 use std::{net::SocketAddr, time::Duration};
+
+pub(crate) enum Driver {
+    Simulator(Client),
+    Lnvps(Box<lnvps::Client>),
+}
+
+/// PRV-41: a retained rejection applies to any label using the same LNVPS credential.
+pub(crate) const ACCOUNT_STATUS: &str = "SELECT COALESCE((SELECT to_jsonb(CASE
+    WHEN a.status<>'terminated' AND EXISTS(SELECT 1 FROM provisiond.provider_account_status r
+        WHERE $2::text=ANY(r.rejected_lnvps_credentials)) THEN 'credentials_rejected'
+    ELSE a.status END) FROM provisiond.provider_account_status a WHERE a.provider_account=$1),
+    'null'::jsonb)::text";
+
+pub(crate) async fn reject_credential(
+    tx: &mut Transaction,
+    account: &str,
+    credential: Option<&str>,
+) -> anyhow::Result<()> {
+    tx.rows(
+        "UPDATE provisiond.provider_account_status SET
+            status=CASE WHEN status='terminated' THEN status ELSE 'credentials_rejected' END,
+            source=CASE WHEN status='terminated' THEN source ELSE 'provider' END,
+            observed_at=CASE WHEN status='terminated' THEN observed_at ELSE clock_timestamp() END,
+            rejected_lnvps_credentials=CASE WHEN $2::text IS NULL OR $2=ANY(rejected_lnvps_credentials)
+                THEN rejected_lnvps_credentials ELSE array_append(rejected_lnvps_credentials,$2) END
+         WHERE provider_account=$1 AND (status<>'terminated' OR $2 IS NOT NULL) RETURNING provider_account",
+        &[&account, &credential],
+    ).await?;
+    Ok(())
+}
+
+impl Driver {
+    /// PRV-44/STO-54: ordinary dispatch and recovery use the same account configuration.
+    pub(crate) fn configured(
+        component: &Component,
+        account: &str,
+        config: &Value,
+    ) -> anyhow::Result<(Value, Self)> {
+        let descriptor = lnvps::engine_descriptor(account, config)?;
+        let driver = if pricing::pay_first(&descriptor) {
+            let component = component.clone();
+            let account = account.to_owned();
+            Self::Lnvps(Box::new(lnvps::Client::configured(
+                &descriptor,
+                move |evidence| {
+                    component.trace(
+                        json!({"event":"lnvps_request","account":account,"request":evidence}),
+                    );
+                },
+            )?))
+        } else {
+            Self::Simulator(Client::configured()?)
+        };
+        Ok((descriptor, driver))
+    }
+
+    pub(crate) fn credential_id(&self) -> Option<String> {
+        match self {
+            Self::Lnvps(client) => Some(client.credential_id()),
+            Self::Simulator(_) => None,
+        }
+    }
+
+    pub(crate) async fn call(
+        &self,
+        component: &Component,
+        descriptor: &Value,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, Error> {
+        match self {
+            Self::Simulator(client) => client.call(component, descriptor, path, body).await,
+            Self::Lnvps(_) => {
+                let _permit = component.external(ExternalKind::Provider).map_err(|_| {
+                    Error::new(
+                        "internal",
+                        "external ownership refused",
+                        false,
+                        json!({"accepted":false}),
+                    )
+                })?;
+                self.call_entered(descriptor, path, body).await
+            }
+        }
+    }
+
+    pub(crate) async fn call_entered(
+        &self,
+        descriptor: &Value,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, Error> {
+        match self {
+            Self::Simulator(client) => client.call_entered(descriptor, path, body).await,
+            Self::Lnvps(client) => lnvps_call(client, descriptor, path, body).await,
+        }
+    }
+
+    pub(crate) fn validate(
+        &self,
+        request: &Value,
+        descriptor: &Value,
+        offer: &Value,
+        operation: &str,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Simulator(client) => client.validate(request, descriptor, offer, operation),
+            Self::Lnvps(_) => lnvps::validate_create(request, descriptor, offer),
+        }
+    }
+}
+
+async fn lnvps_call(
+    client: &lnvps::Client,
+    descriptor: &Value,
+    path: &str,
+    body: &Value,
+) -> Result<Value, Error> {
+    let account = &descriptor["account"];
+    let internal = || {
+        Error::new(
+            "internal",
+            "missing LNVPS driver input",
+            false,
+            json!({"accepted":false}),
+        )
+    };
+    let field = |key: &str| body[key].as_str().ok_or_else(internal);
+    let unsupported = || {
+        Error::new(
+            "unsupported",
+            "provider operation unavailable",
+            false,
+            json!({"provider_account":account,"capability":if path == "/delete" { "delete_machine" } else { path },"accepted":false}),
+        )
+    };
+    let machine = |m: lnvps::Machine<'_>| {
+        let mut result = json!(m);
+        result["account"] = account.clone();
+        result["present"] = json!(true);
+        result
+    };
+    match path {
+        "/offers" => Ok(Value::Array(
+            client
+                .list_offers()
+                .await?
+                .into_iter()
+                .map(lnvps::engine_offer)
+                .collect(),
+        )),
+        "/get" => match client.get_machine(field("external_id")?).await {
+            Ok(vm) => Ok(machine(vm)),
+            Err(error) if error.0["kind"] == "not_found" => Ok(Value::Null),
+            Err(error) => Err(error),
+        },
+        "/enumerate" => {
+            let resources: Vec<_> = client
+                .list_machines()
+                .await?
+                .into_iter()
+                .map(machine)
+                .collect();
+            Ok(json!({"resources":resources,"next":null,"complete":true}))
+        }
+        "/keys" if descriptor["allow_orders"] == true => Ok(json!(
+            client
+                .register_ssh_key(field("operation")?, field("public_key")?)
+                .await?
+        )),
+        "/order" if descriptor["allow_orders"] == true => Ok(machine(
+            client
+                .order_unpaid(
+                    body["template_id"].as_u64().ok_or_else(internal)?,
+                    descriptor["image_id"].as_u64().ok_or_else(internal)?,
+                    body["ssh_key_id"].as_u64().ok_or_else(internal)?,
+                )
+                .await?,
+        )),
+        "/renewal_off" if descriptor["allow_orders"] == true => {
+            Ok(json!(client.disable_renewal(field("subscription")?).await?))
+        }
+        "/subscription" => Ok(json!(
+            client.get_subscription(field("subscription")?).await?
+        )),
+        "/invoice" if descriptor["allow_orders"] == true => {
+            let reply = client.request_invoice(field("external_id")?).await?;
+            Ok(json!({"payment_id": reply.id, "invoice": reply.data["lightning"].as_str()}))
+        }
+        "/payments" => {
+            let page = client.list_payments(field("subscription")?).await?;
+            let complete = page.offset == 0 && page.total == page.data.len() as u64;
+            let entries: Vec<_> = page
+                .data
+                .into_iter()
+                .map(|payment| {
+                    json!({
+                        "id": payment.id, "expires": payment.expires, "paid": payment.is_paid,
+                        "decoded": payment.decoded_invoice(),
+                    })
+                })
+                .collect();
+            Ok(json!({"complete":complete,"payments":entries}))
+        }
+        _ => Err(unsupported()),
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Client {
     address: SocketAddr,
@@ -180,30 +388,9 @@ impl Client {
         if !r["image"].is_null() && r["image"] != "test-image" {
             bad.push("/image".into());
         }
-        use base64::{
-            Engine as _,
-            engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
-        };
         if let Some(keys) = r["ssh_public_keys"].as_array() {
             for (index, key) in keys.iter().enumerate() {
-                let valid = key.as_str().is_some_and(|text| {
-                    let mut words = text.split_whitespace();
-                    words.next() == Some("ssh-ed25519")
-                        && !text.contains(['\r', '\n'])
-                        && words
-                            .next()
-                            .and_then(|v| {
-                                STANDARD
-                                    .decode(v)
-                                    .or_else(|_| STANDARD_NO_PAD.decode(v))
-                                    .ok()
-                            })
-                            .is_some_and(|blob| {
-                                blob.len() == 51
-                                    && blob.starts_with(b"\0\0\0\x0bssh-ed25519\0\0\0\x20")
-                            })
-                });
-                if !valid {
+                if !key.as_str().is_some_and(is_ed25519) {
                     bad.push(format!("/ssh_public_keys/{index}"));
                 }
             }
@@ -273,6 +460,28 @@ impl Client {
         )))
     }
 }
+pub(crate) fn is_ed25519(text: &str) -> bool {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    };
+
+    let mut words = text.split_whitespace();
+    words.next() == Some("ssh-ed25519")
+        && !text.contains(['\r', '\n'])
+        && words
+            .next()
+            .and_then(|v| {
+                STANDARD
+                    .decode(v)
+                    .or_else(|_| STANDARD_NO_PAD.decode(v))
+                    .ok()
+            })
+            .is_some_and(|blob| {
+                blob.len() == 51 && blob.starts_with(b"\0\0\0\x0bssh-ed25519\0\0\0\x20")
+            })
+}
+
 fn unix_us(t: std::time::SystemTime) -> u64 {
     t.duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_micros() as u64)

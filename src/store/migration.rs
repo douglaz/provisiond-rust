@@ -4,7 +4,7 @@ use super::{CommitOutcome, Store};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 
-const MIGRATIONS: [(&str, i64, bool); 6] = [
+const MIGRATIONS: [(&str, i64, bool); 7] = [
     (include_str!("../../migrations/0001-core.sql"), 1, true),
     (
         include_str!("../../migrations/0002-local-service.sql"),
@@ -24,6 +24,11 @@ const MIGRATIONS: [(&str, i64, bool); 6] = [
     ),
     (
         include_str!("../../migrations/0006-deposit-expiry-index.sql"),
+        5,
+        false,
+    ),
+    (
+        include_str!("../../migrations/0007-pay-first-steps.sql"),
         5,
         false,
     ),

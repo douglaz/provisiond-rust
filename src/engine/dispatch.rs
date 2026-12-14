@@ -2,29 +2,31 @@
 use super::*;
 use crate::{
     pricing,
-    provider::Client,
+    provider::{Client, Driver},
     wire::{self, Error},
 };
 pub struct Dispatcher {
-    pub(super) client: Client,
+    drivers: BTreeMap<String, Driver>,
     pub(super) catalog: BTreeMap<String, Value>,
 }
 impl Dispatcher {
     pub async fn load(engine: &Arc<Engine>) -> Result<Self> {
         let v = engine.configuration().await?;
-        for descriptor in v.as_object().context("configured descriptors")?.values() {
-            pricing::validate_descriptor(descriptor)?;
+        let mut catalog = BTreeMap::new();
+        let mut drivers = BTreeMap::new();
+        let component = engine.component();
+        for (account, config) in v.as_object().context("configured descriptors")? {
+            let (descriptor, driver) = Driver::configured(&component, account, config)?;
+            drivers.insert(account.clone(), driver);
+            catalog.insert(account.clone(), descriptor);
         }
-        let catalog = v
-            .as_object()
-            .context("configured descriptors")?
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        Ok(Self {
-            client: Client::configured()?,
-            catalog,
-        })
+        Ok(Self { drivers, catalog })
+    }
+
+    pub(super) fn driver(&self, account: &str) -> Result<&Driver> {
+        self.drivers
+            .get(account)
+            .context("missing configured driver")
     }
 }
 impl Engine {
@@ -289,7 +291,7 @@ impl Engine {
                 descriptor,
                 "/offers",
                 &json!({"account":account,"operation":c.id}),
-                Some(e),
+                e.into(),
             )
             .await??;
         self.order_step(c, component, e, 5).await?;
@@ -321,11 +323,18 @@ impl Engine {
             return Err(error.into());
         }
         self.order_step(c, component, e, 7).await?;
-        d.client.validate(r, descriptor, current, &c.id)?;
+        let driver = d.driver(account)?;
+        driver.validate(r, descriptor, current, &c.id)?;
+        let pay_first = pricing::pay_first(descriptor);
+        let template = if pay_first {
+            Some(super::pay_first::Terms::new(r, accepted)?)
+        } else {
+            None
+        };
         self.order_step(c, component, e, 8).await?;
         let channel = descriptor["channel"].as_str().context("ordering channel")?;
-        if crate::store::test_defect("w4_ack") {
-            d.client.call(component,descriptor,"/order",&json!({"account":account,"operation":c.id,"correlator":c.id,"channel":descriptor["channel"],"request":r})).await?;
+        if !pay_first && crate::store::test_defect("w4_ack") {
+            driver.call(component,descriptor,"/order",&json!({"account":account,"operation":c.id,"correlator":c.id,"channel":descriptor["channel"],"request":r})).await?;
             component.trace(json!({"event":"defect_ack_boundary_bypassed","operation":c.id}));
         }
         let claim = c.clone();
@@ -336,7 +345,7 @@ impl Engine {
                 &mut move |tx| {
                     let claim = claim.clone();
                     let channel = licensed_channel.clone();
-                    Box::pin(async move { tx.license_order(&claim, &channel).await })
+                    Box::pin(async move { tx.license_order(&claim, &channel, pay_first).await })
                 },
                 Some(&e.stopped),
                 None,
@@ -348,6 +357,12 @@ impl Engine {
         }
         component.trace(json!({"event":"dispatch_license_acknowledged","operation":c.id,"claim_number":c.number}));
         self.order_step(c, component, e, 9).await?;
+        if let Some(terms) = template {
+            return self
+                .run_pay_first(c, component, e, d, account, terms)
+                .await
+                .map(Some);
+        }
         // OPS-21: same arbitration as the W3 executor; position changes at invocation.
         let forwarded: serde_json::Map<String, Value> = [
             "offer",
@@ -385,7 +400,7 @@ impl Engine {
                 {
                     component.trace(json!({"event":"defect_provider_retry","operation":c.id}));
                     let _permit = component.external(crate::store::ExternalKind::Provider)?;
-                    let _ = d.client.call_entered(descriptor, "/order", &command).await;
+                    let _ = driver.call_entered(descriptor, "/order", &command).await;
                 }
                 if owned_key
                     && error.downcast_ref::<Error>().is_some_and(|error| {
@@ -415,7 +430,7 @@ impl Engine {
             .as_array()
             .context("reachable ordering channels")?
         {
-            let found=self.credential_read(component,d,descriptor,"/search",&json!({"account":account,"operation":c.id,"correlator":c.id,"channel":channel}),Some(e)).await?.map_err(|mut error| {error.0["details"]["accepted"]=json!(true);error})?;
+            let found=self.credential_read(component,d,descriptor,"/search",&json!({"account":account,"operation":c.id,"correlator":c.id,"channel":channel}),e.into()).await?.map_err(|mut error| {error.0["details"]["accepted"]=json!(true);error})?;
             if let Some(resources) = found["resources"].as_array() {
                 for resource in resources {
                     identifiers.remember("search", resource);
@@ -456,7 +471,7 @@ impl Engine {
         identifiers.single_match = identifiers.by_source.get("search").is_some_and(|ids| ids.contains(external));
         let machine = self.credential_read(
             component, d, descriptor, "/get",
-            &json!({"account":account,"operation":c.id,"external_id":external}), Some(e),
+            &json!({"account":account,"operation":c.id,"external_id":external}), e.into(),
         ).await?.map_err(|mut error| {
             error.0["details"]["accepted"] = json!(true);
             error
@@ -477,7 +492,7 @@ impl Engine {
         // PRV-13c: one post-confirmation read. Failure leaves null, never reclassifies success.
         let constraints = self.credential_read(
             component, d, descriptor, "/constraints",
-            &json!({"account":account,"operation":c.id,"external_id":external}), Some(e),
+            &json!({"account":account,"operation":c.id,"external_id":external}), e.into(),
         ).await;
         let date = match constraints {
             Ok(result) => result.ok().and_then(|v| v["earliest_cancellation_date"].as_str().map(str::to_owned)),
@@ -562,6 +577,7 @@ fn validate_admission_fields(
 ) -> Result<()> {
     let snapshot = &s["offer"];
     let accepted = &snapshot["accepted_terms"]["offer"];
+    let pay_first = pricing::pay_first(&snapshot["accepted_terms"]["pricing_descriptor"]);
     let rate = &snapshot["accepted_terms"]["rate"];
     let admitted = admitted_sats
         .as_i64()
@@ -602,8 +618,14 @@ fn validate_admission_fields(
             && snapshot["currency"] == accepted["currency"]
             && accepted["currency"] == rate["currency"]
             && snapshot["recurring_price"] == accepted["recurring_price"]
-            && snapshot["recurring_period"] == "hour"
-            && accepted["period_seconds"] == 3600,
+            && if pay_first {
+                snapshot["recurring_period"] == "month"
+                    && accepted["recurring_period"] == "month"
+                    && accepted["period_seconds"] == accepted["billing_unit"]["seconds"]
+                    && *rate == pricing::btc_rate()
+            } else {
+                snapshot["recurring_period"] == "hour" && accepted["period_seconds"] == 3600
+            },
         "accepted native currency/price/period"
     );
     let scale = u32::try_from(rate["minor_scale"].as_u64().context("native precision")?)?;

@@ -1,0 +1,112 @@
+//! PRV-44/47/51: translate LNVPS declarations and catalogue terms for the engine.
+use super::*;
+use anyhow::{Context, ensure};
+use serde_json::Map;
+
+pub(crate) const MONTH_BOUND: u64 = 31 * 24 * 3600;
+
+/// Each DB-backed account retains its deployment terms. Only the driver owns
+/// the capability and channel declarations.
+pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result<Value> {
+    let mut descriptor = config.clone();
+    if config["kind"] == "lnvps" {
+        let allow_orders = config["allow_orders"]
+            .as_bool()
+            .context("LNVPS allow_orders")?;
+        let base = config["base_url"].as_str().context("LNVPS base URL")?;
+        super::loopback(base)?;
+        ensure!(
+            config["network"]
+                .as_str()
+                .is_some_and(|s| invoice::NETWORKS.contains(&s))
+                && config["image_id"].as_u64().is_some_and(|n| n > 0)
+                && config["delivery_seconds"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0 && n <= i32::MAX as u64),
+            "invalid LNVPS network, image or delivery bound"
+        );
+        let declared = declaration(account, allow_orders);
+        let channel = &declared.ordering_channels[0];
+        descriptor.as_object_mut().context("LNVPS account configuration")?.extend(
+            serde_json::from_value::<Map<String, Value>>(json!({
+                "account": declared.account,
+                "kind": declared.kind,
+                "capabilities": declared.capabilities,
+                "allow_orders": declared.allow_orders,
+                "channel": "pay_first",
+                "channels": ["pay_first"],
+                "provider_payment": channel.provider_payment,
+                "correlator": channel.correlator,
+                "offer_is_resource": channel.offer_is_resource,
+                "order_budget": {"limit": channel.order_budget.limit, "per_seconds": channel.order_budget.per},
+                "temporary_keys": false,
+                "surviving_attachments": declared.surviving_attachments,
+                "currency": "BTC",
+            }))?,
+        );
+    }
+    crate::pricing::validate_descriptor(&descriptor)?;
+    Ok(descriptor)
+}
+
+pub(crate) fn engine_offer(offer: Offer) -> Value {
+    let sellable = offer.currency == "BTC"
+        && offer.recurring_period == "month"
+        && crate::pricing::minor(&offer.recurring_price, 6).is_ok_and(|price| price > 0)
+        && matches!(offer.traffic_bound, Some(TrafficBound::Unlimited));
+    let mut mapped = json!(offer);
+    mapped["attachments"] = json!([]);
+    mapped["period_seconds"] = json!(offer.billing_unit_seconds);
+    if sellable {
+        // PRV-31 and D-104. The pinned provider's dates use UTC.
+        mapped["cancellation_bound"] = json!(chrono::Utc::now().date_naive().to_string());
+        mapped["billing_unit"] = json!({"seconds": MONTH_BOUND, "native_floor": null});
+        mapped["billing_unit_seconds"] = json!(MONTH_BOUND);
+        mapped["period_seconds"] = json!(MONTH_BOUND);
+        mapped["sellable"] = json!(true);
+    }
+    mapped
+}
+
+/// PRV-47: validate the caller values that the engine will use to place the order.
+pub(crate) fn validate_create(request: &Value, descriptor: &Value, offer: &Value) -> Result<()> {
+    let mut bad = Vec::new();
+    if !request["image"].is_null()
+        && request["image"].as_str() != Some(&descriptor["image_id"].to_string())
+    {
+        bad.push("/image".into());
+    }
+    if !request["region"].is_null()
+        && !offer["regions"]
+            .as_array()
+            .is_some_and(|list| list.contains(&request["region"]))
+    {
+        bad.push("/region".into());
+    }
+    if !request["ssh_public_keys"][0]
+        .as_str()
+        .is_some_and(crate::provider::is_ed25519)
+    {
+        bad.push("/ssh_public_keys/0".into());
+    }
+    if !request["offer"]
+        .as_str()
+        .is_some_and(|id| decimal_id(id).is_ok())
+    {
+        bad.push("/offer".into());
+    }
+    if !request["user_data"].is_null() {
+        bad.push("/user_data".into());
+    }
+    for option in request["provider_options"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        bad.push(format!("/provider_options{}", wire::pointer(option.0)));
+    }
+    wire::least(bad).map_err(|mut error| {
+        error.0["details"]["accepted"] = json!(false);
+        error
+    })
+}

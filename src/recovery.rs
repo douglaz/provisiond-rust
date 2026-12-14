@@ -1,7 +1,7 @@
 //! STO-54/56: operator incident entry, persisted progress and possible-loss reports.
 //! This actor never takes the engine startup lock or advances its generation.
 use crate::store::{CommitOutcome, Store, Transaction};
-use crate::wire;
+use crate::{provider, wire};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -178,7 +178,6 @@ pub async fn prepare(store: std::sync::Arc<Store>) -> Result<()> {
         return crate::entry::report_meter_quarantines(&store, "recovery").await;
     }
     let id = incident["id"].as_str().context("incident ID")?;
-    let client = crate::provider::Client::configured()?;
     let accounts = store.value("SELECT COALESCE(jsonb_agg(jsonb_build_object('account',p.account,'descriptor',p.descriptor,'status',s.status) ORDER BY p.account),'[]'::jsonb)::text FROM provisiond.provider_accounts p JOIN provisiond.provider_account_status s ON s.provider_account=p.account", &[]).await?;
     let mut statuses = Vec::new();
     for account in accounts.as_array().context("configured accounts")? {
@@ -187,21 +186,43 @@ pub async fn prepare(store: std::sync::Arc<Store>) -> Result<()> {
         let status = if matches!(old, "terminated" | "credentials_rejected") {
             old
         } else {
-            match client
-                .call(
-                    &component,
-                    &account["descriptor"],
-                    "/offers",
-                    &json!({"account":name,"recovery":true}),
-                )
-                .await
-            {
-                Ok(v) if v.is_array() => "healthy",
-                Err(error) if error.0["kind"] == "authentication" => "credentials_rejected",
-                _ => "account_unreachable",
+            let (descriptor, driver) =
+                provider::Driver::configured(&component, name, &account["descriptor"])?;
+            let credential = driver.credential_id();
+            let status = component
+                .value(provider::ACCOUNT_STATUS, &[&name, &credential])
+                .await?;
+            match status.as_str() {
+                Some("credentials_rejected") => "credentials_rejected",
+                Some("terminated") => "terminated",
+                _ => match driver
+                    .call(
+                        &component,
+                        &descriptor,
+                        "/offers",
+                        &json!({"account":name,"recovery":true}),
+                    )
+                    .await
+                {
+                    Ok(v) if v.is_array() => "healthy",
+                    Err(error) if error.0["kind"] == "authentication" => {
+                        if let Some(credential) = credential.as_deref() {
+                            // PRV-41: persist before another account or the
+                            // recovery audit can fail. The step mark is separate.
+                            let mut tx = component.begin().await?;
+                            provider::reject_credential(&mut tx, name, Some(credential)).await?;
+                            ensure!(
+                                component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
+                                "LNVPS credential rejection unacknowledged"
+                            );
+                        }
+                        "credentials_rejected"
+                    }
+                    _ => "account_unreachable",
+                },
             }
         };
-        statuses.push((name.to_owned(), status.to_owned()));
+        statuses.push((name.to_owned(), status));
     }
     let mut tx = component.begin().await?;
     lock(&mut tx).await?;

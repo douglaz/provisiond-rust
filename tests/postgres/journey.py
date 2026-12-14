@@ -10,6 +10,24 @@ import subprocess
 import time
 import traceback
 
+def lnvps_arguments():
+    import argparse
+    parser = argparse.ArgumentParser(description='Run the named regtest LNVPS journey in a capped harness unit')
+    parser.add_argument('case', choices=['lnvps'])
+    parser.add_argument('--base-url', required=True)
+    parser.add_argument('--key-file', type=Path, required=True, help='throwaway NIP-98 credential (0600)')
+    parser.add_argument('--run-dir', type=Path, required=True)
+    parser.add_argument('--read-command', type=Path, required=True, help='VM witness for counts, order, payment and ssh')
+    parser.add_argument('--payer-command', type=Path, help='external payer accepting operation, invoice and hash')
+    parser.add_argument('--smoke', action='store_true', help='only boot, check first contact and read the listing')
+    args = parser.parse_args()
+    if not args.smoke and args.payer_command is None:
+        parser.error('the full journey requires --payer-command')
+    return args
+
+
+LNVPS_ARGS = lnvps_arguments() if __name__ == '__main__' else None
+
 from harness import Harness, ROOT, source_digest
 from runner import BLOCKING_CLEANUP_SECONDS, invocation, invocation_leftovers, worker_slot
 from w5 import snapshot
@@ -182,8 +200,7 @@ class Journey:
                    and record['implementation_commit'] == self.h.source
                    and record['tested_source_sha256'] == self.h.tree,
                    'journey build does not match the tested checkout')
-        self.workflow = Workflow(self.h, default_build=not hooked, defect=self.defect if hooked else None,
-                                 drain_provider=True)
+        self.workflow = self.boot_workflow(hooked)
         self.workflow.case = self.case
         self.build = dict(record, executables=self.workflow.builds)
         frozen = {name: artifact['sha256'] for name, artifact in record['artifacts'].items()}
@@ -191,6 +208,10 @@ class Journey:
         self.check('build_artifacts', frozen == deployed, 'journey deployed executables differ from the build')
         self.workflow.start_engine()
         return True
+
+    def boot_workflow(self, hooked):
+        return Workflow(self.h, default_build=not hooked, defect=self.defect if hooked else None,
+                        drain_provider=True)
 
     def enrol(self):
         self.tenant = self.workflow.enrol()
@@ -344,6 +365,7 @@ class Journey:
         try:
             if self.workflow is not None:
                 self.workflow.close()
+            if self.workflow is not None and self.workflow.drain_provider:
                 (journal,) = [e['records'] for e in h.events if e['event'] == 'independent_simulator_evidence'
                               and e['simulator_kind'] == 'provider']
                 self.check('provider_drain', bool(journal and journal[-1]['stage'] == 'provider_drained'),
@@ -488,3 +510,303 @@ def run(args):
         except CheckFailure as error:
             journey.failure(error)
         return journey.publish(args.evidence)
+
+
+class LnvpsWorkflow(Workflow):
+    def __init__(self, h, args):
+        self.account = dict(kind='lnvps', allow_orders=True, base_url=args.base_url, network='regtest',
+                            credential_name='lnvps-lab', image_id=1, delivery_seconds=120,
+                            meter_seconds=1, call_seconds=5, visibility_seconds=5, resolution_seconds=5,
+                            read_seconds=5, hold_seconds=1, margin_seconds=1, margin_bps=0,
+                            max_rate_outage_seconds=600, negative_seconds=900)
+        self.credentials = h.root/'credentials'
+        self.credentials.mkdir(mode=0o700)
+        assert args.key_file.stat().st_mode & 0o777 == 0o600, 'expected a private NIP-98 credential'
+        with (self.credentials/self.account['credential_name']).open('xb') as target:
+            with args.key_file.open('rb') as source:
+                shutil.copyfileobj(source, target)
+        super().__init__(h, default_build=True, operator=True)
+
+    def simulator(self, kind, offset):
+        if kind == 'rail':
+            return super().simulator(kind, offset)
+
+    def provider_control(self, **_value):
+        pass
+
+    def launch_api(self):
+        self.h.sql("""
+            DELETE FROM provisiond.offer_listings;
+            DELETE FROM provisiond.provider_account_status;
+            DELETE FROM provisiond.provider_accounts;
+            DELETE FROM provisiond.rates WHERE currency='USD';
+        """)
+        descriptor = json.dumps(self.account).replace("'", "''")
+        self.h.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) "
+                   f"VALUES('lab',true,'{descriptor}')")
+        return super().launch_api()
+
+    def start_engine(self, extra=None):
+        return super().start_engine(dict(PROVISIOND_PROVIDER_SIMULATOR='',
+                                         CREDENTIALS_DIRECTORY=str(self.credentials)))
+
+
+LNVPS_INVOICE_QUERY = """
+    SELECT i.outcome::text FROM provisiond.pay_first_steps i
+    JOIN provisiond.pay_first_steps p USING (operation_id)
+    JOIN provisiond.operations o ON o.id=i.operation_id
+    WHERE i.operation_id='{operation}'::uuid AND i.step='invoice' AND p.step='payable'
+      AND o.status IN ('running','needs_reconciliation') AND o.resolution IS NULL
+      AND p.outcome->>'status'='payable'
+      AND p.outcome->>'payment_hash'=i.outcome->'decoded'->>'payment_hash'
+      AND (i.outcome->'decoded'->>'expires_at')::timestamptz>clock_timestamp()
+      AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s
+                      WHERE s.operation_id=i.operation_id AND s.step='payment')
+"""
+
+
+class LnvpsJourney(Journey):
+    def __init__(self, h, args):
+        super().__init__(h, 'journey_smoke', None, expected_findings=())
+        self.case, self.args = 'lnvps', args
+        self.steps = (LnvpsJourney.boot,) if args.smoke else (
+            LnvpsJourney.boot, LnvpsJourney.customer, LnvpsJourney.first_order,
+            LnvpsJourney.first_payment, LnvpsJourney.first_settlement, LnvpsJourney.restarted_order)
+
+    def save(self, name, evidence):
+        with (self.args.run_dir/f'{name}.json').open('x') as output:
+            json.dump(evidence, output, indent=2)
+            output.write('\n')
+        return True
+
+    def witness(self, action, *args):
+        return json.loads(subprocess.check_output([self.args.read_command, action, *args], timeout=125))
+
+    def boot_workflow(self, _hooked):
+        return LnvpsWorkflow(self.h, self.args)
+
+    def boot(self):
+        from harness import eventually
+        before = self.witness('counts')
+        super().boot()
+        (offer,) = eventually(lambda: json.loads(self.h.sql(
+            "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
+        request = self.workflow.events('engine', 'lnvps_request')[0]['request']
+        after = self.witness('counts')
+        assert before.keys() == after.keys() and {'users','ssh_keys','vms','subscriptions','subscription_payments'} <= before.keys()
+        assert request['method'] == 'GET' and request['url'].endswith('/api/v1/ssh-key')
+        assert request['status'] == 200 and request['binding_matches'] is True
+        assert after == dict(before, users=before['users'] + 1)
+        assert offer['sellable'] is True and offer['currency'] == 'BTC' and offer['recurring_price'] == '0.0001'
+        assert offer['recurring_period'] == 'month' and offer['billing_unit']['seconds'] == offer['period_seconds'] == 2678400
+        assert offer['cancellation_bound'] == time.strftime('%Y-%m-%d', time.gmtime())
+        assert offer['setup_fee'] == '0' and offer['traffic_bound'] == 'unlimited'
+        self.offer, self.baseline = offer, after
+        return self.save('step-2', dict(build=self.build, first_request=request, before=before, after=after, offer=offer))
+
+    def customer(self):
+        from harness import eventually
+        self.enrol()
+        self.fund()
+        w = self.workflow
+        # Supplement the shared enrolment credit through its simulated rail.
+        amount = 50_000
+        deposit = w.request('POST','/v1/deposits',{'amount_sats':amount}, self.tenant,'lnvps-topup')
+        payment_hash = self.h.sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{deposit['id']}'")
+        payment = dict(rail='lightning', destination=deposit['lightning']['invoice'], payment_hash=payment_hash,
+                       amount_sats=amount, settled=True, preimage_known=True,
+                       settled_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+        assert deposit['lightning']['invoice'].startswith('TEST/SIMULATOR/NONPAYABLE/')
+        w.settlement(payment)
+        w.processed(payment, True)
+        eventually(lambda: w.request('GET','/v1/deposits/'+deposit['id'], tenant=self.tenant)['credited_sats'] == amount)
+        self.guest_key = self.h.root/'guest-key'
+        subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',self.guest_key], check=True, timeout=10)
+        return self.save('step-3', dict(tenant_id=self.tenant['tenant_id'], deposit=deposit['id'], credited_sats=amount))
+
+    def steps_for(self, operation):
+        return json.loads(self.h.sql(f"""
+            SELECT COALESCE(jsonb_object_agg(step,outcome || jsonb_build_object('recorded_at',recorded_at)
+                ORDER BY sequence),'{{}}')::text FROM provisiond.pay_first_steps WHERE operation_id='{operation}'
+        """))
+
+    def payable_invoice(self, operation):
+        query = LNVPS_INVOICE_QUERY.format(operation=operation)
+        begin, *rows, end = self.h.sql(f'BEGIN READ ONLY;\n{query};\nCOMMIT;').splitlines()
+        assert begin == 'BEGIN' and end == 'COMMIT' and len(rows) <= 1
+        return json.loads(rows[0]) if rows else None
+
+    def payable(self, name):
+        from harness import eventually
+        from uuid import UUID
+        w = self.workflow
+        body = dict(w.create_body(self.tenant), offer=self.offer['id'], region=self.offer['regions'][0],
+                    ssh_public_keys=[self.guest_key.with_suffix('.pub').read_text().strip()],
+                    max_commitment_sats=15_000)
+        operation = str(UUID(w.request('POST','/v1/machines',body,self.tenant,name,status=202)['id']))
+        invoice = eventually(lambda: self.payable_invoice(operation), 30)
+        history = self.steps_for(operation)
+        order, decoded = history['order'], invoice['decoded']
+        assert order['accepted'] is True and order['vm_id'] and order['subscription_id']
+        assert history['renewal_read']['auto_renewal_enabled'] is False
+        assert decoded['network'] == 'regtest' and decoded['currency'] == 'BTC' and decoded['amount_msat'] == 10_000_000
+        assert invoice['provider_payment_id'] == decoded['payment_hash'] and invoice['encoded_invoice'].startswith('lnbcrt')
+        assert history['invoice_requested']['recorded_at'] <= history['invoice']['recorded_at'] <= history['payable']['recorded_at']
+        state = snapshot(w, operation)
+        assert state['operation']['status'] == 'running' and state['machines'] == state['ledger'] == []
+        accepted = state['operation']['request_summary']
+        terms = accepted['offer']['accepted_terms']['offer']
+        assert terms['recurring_price'] == '0.0001' and terms['setup_fee'] == '0'
+        remote = self.witness('order', order['vm_id'], order['subscription_id'])
+        assert remote['auto_renewal_enabled'] is False and remote['addresses'] == [] and remote['state'] != 'running'
+        assert remote['payments'] == [dict(hash=decoded['payment_hash'], paid=False)]
+        return dict(operation=operation, invoice=invoice, order=order, steps=history, provider=remote, store=state)
+
+    def first_order(self):
+        self.first = self.payable('lnvps-a')
+        return self.save('step-4', self.first)
+
+    def approve(self, order):
+        return self.save('approval-'+order['operation'],
+                         dict(operation=order['operation'], payment_hash=order['invoice']['decoded']['payment_hash']))
+
+    def payer_record(self, order):
+        payment_hash = order['invoice']['decoded']['payment_hash']
+        record = self.witness('payment', payment_hash)
+        assert record['payments'] == [dict(hash=payment_hash, status='SUCCEEDED')]
+        assert record['receiver'] == dict(hash=payment_hash, state='SETTLED')
+        return record
+
+    def pay(self, order):
+        invoice = order['invoice']
+        assert self.payable_invoice(order['operation']) == invoice
+        subprocess.run([self.args.payer_command, order['operation'], invoice['encoded_invoice'],
+                        invoice['decoded']['payment_hash']], check=True, timeout=125,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return self.payer_record(order)
+
+    def first_payment(self):
+        self.approve(self.first)
+        return self.save('step-5', self.pay(self.first))
+
+    def settled(self, order, resolution, proof):
+        from datetime import datetime
+        from harness import eventually
+        w, operation = self.workflow, order['operation']
+        eventually(lambda: w.status(operation) == 'succeeded', 150)
+        state = snapshot(w, operation)
+        (machine,), (debit,) = state['machines'], state['ledger']
+        vm, sub = (order['order'][key] for key in ('vm_id','subscription_id'))
+        remote = self.witness('order', vm, sub)
+        assert remote['payments'] == [dict(hash=order['invoice']['decoded']['payment_hash'], paid=True)]
+        assert remote['state'] == 'running' and remote['addresses']
+        assert state['operation']['resolution'] == resolution and machine['external_id'] == vm
+        if resolution == 'observed':
+            provider_read = state['operation']['resolution_evidence']['provider_read']
+            assert provider_read['recorded_invoice_paid'] is True and provider_read['machine']['external_id'] == vm
+        assert machine['state'] == 'cancellation_scheduled'
+        expiry = datetime.fromisoformat(remote['subscription_expires'])
+        assert datetime.fromisoformat(machine['effective_cancellation_date']) == expiry
+        view = w.request('GET', '/v1/machines/'+machine['id'], tenant=self.tenant)
+        assert view['state'] == 'cancellation_scheduled'
+        assert datetime.fromisoformat(view['effective_cancellation_date']) == expiry.replace(microsecond=0)
+        assert debit['kind'] == 'first_unit_debit' and debit['amount_sats'] == -10_000 and debit['id'] == machine['first_unit_debit_id']
+        assert datetime.fromisoformat(debit['created_at']) >= datetime.fromisoformat(proof['recorded_at'])
+        requests = [event['request'] for event in w.events('engine','lnvps_request')
+                    if event['request']['url'].endswith('/renew')]
+        assert len(requests) == (1 if resolution is None else 2)
+        renew = [request for request in requests if request['url'].endswith(f'/api/v1/vm/{vm}/renew')]
+        assert len(renew) == 1 and renew[0]['method'] == 'GET' and renew[0]['status'] == 200
+        return dict(store=state, provider=remote, invoice_request=renew[0], paid_and_delivered=proof)
+
+    def first_settlement(self):
+        from harness import eventually
+        history = eventually(lambda: self.steps_for(self.first['operation']).get('delivery'), 150)
+        payment = self.steps_for(self.first['operation'])['payment']
+        assert history['status'] == 'delivered' and payment['status'] == 'paid'
+        assert payment['payment_hash'] == self.first['invoice']['decoded']['payment_hash']
+        result = self.settled(self.first, None, history)
+        result['ssh'] = self.witness('ssh', result['provider']['addresses'][0], str(self.guest_key))
+        assert result['ssh'] == {'user':'debian','authenticated':True}
+        return self.save('step-6', result)
+
+    def restarted_order(self):
+        from harness import eventually
+        from w6 import operator
+        order = self.payable('lnvps-b')
+        self.approve(order)
+        w, operation = self.workflow, order['operation']
+        previous = w.engine
+        w.stop_engine()
+        assert previous.poll() is not None
+        payer = self.pay(order)
+        w.start_engine()
+        assert w.engine.pid != previous.pid
+        pending = snapshot(w, operation)
+        assert pending['operation']['status'] == 'needs_reconciliation' and pending['ledger'] == pending['machines'] == []
+        def observed_payment():
+            read = self.steps_for(operation).get('resolution_read', {})
+            return read if read.get('recorded_invoice_paid') is True else None
+        eventually(observed_payment, 60)
+        path = f'/v1/operations/{operation}/actions/resolve'
+        reference = 'lnvps-approval-'+operation
+        absent = operator(w, path, dict(resolution='absent', operator_ref=reference), 'lnvps-absent', status=409)
+        proof = eventually(lambda: (read := observed_payment()) and read.get('machine') and read, 150)
+        operator(w, path, dict(resolution='observed', operator_ref=reference, external_id=order['order']['vm_id']),
+                 'lnvps-observed')
+        result = self.settled(order, 'observed', proof)
+        counts = self.witness('counts')
+        assert all(counts[name] == self.baseline[name] + 2 for name in ('vms','subscriptions','subscription_payments'))
+        return self.save('step-7', dict(order=order, pending=pending, payer=payer, absent=absent, counts=counts, **result))
+
+    def cleanup(self):
+        try:
+            return super().cleanup()
+        finally:
+            credentials = self.h.root/'credentials'
+            if credentials.exists():
+                shutil.rmtree(credentials)
+            for name in ('guest-key','guest-key.pub'):
+                (self.h.root/name).unlink(missing_ok=True)
+
+
+def run_lnvps(args):
+    from harness import cap_check
+    from urllib.parse import urlsplit
+    import ipaddress
+    address = urlsplit(args.base_url)
+    assert __debug__ and address.scheme == 'http' and ipaddress.ip_address(address.hostname).is_loopback
+    assert address.port and not (address.username or address.password or address.query or address.fragment)
+    assert address.path in ('', '/')
+    args.run_dir = args.run_dir.resolve()
+    args.run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    assert not (args.run_dir/'summary.json').exists()
+    cap_check()
+    with deadline() as end:
+        host_preflight()
+        with invocation(ROOT, 1, journey_variant='default') as owned, worker_slot():
+            h = Harness.__new__(Harness)
+            journey = LnvpsJourney(h, args)
+            try:
+                h.__init__('journey', 1)
+                for step in journey.steps:
+                    journey.step(step)
+            except (Exception, DeadlineExpired) as error:
+                journey.failure(error)
+            finally:
+                arm(end)
+                try:
+                    journey.step(LnvpsJourney.cleanup)
+                    if not journey.failures:
+                        journey.inventory()
+                except (Exception, DeadlineExpired) as error:
+                    journey.failure(error)
+        remaining = invocation_leftovers(owned)
+        if remaining:
+            journey.failure(CheckFailure(f'{CLEANUP}: {remaining}'))
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        return journey.publish(args.run_dir/'summary.json')
+
+
+if __name__ == '__main__':
+    raise SystemExit(run_lnvps(LNVPS_ARGS))
