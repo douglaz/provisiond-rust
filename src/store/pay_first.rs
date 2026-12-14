@@ -15,6 +15,7 @@ pub(super) enum PayFirstResolution<'a> {
 
 /// PRV-51 steps 6 and 7: only the operator chooses the outcome. The payer's
 /// record remains the operator's external check and is referenced by operator_ref.
+/// OPS-33: a retained provisioning match bars paid absence even past the delivery bound.
 pub(super) fn check_resolution<'a>(
     history: &'a Value,
     verb: &str,
@@ -40,7 +41,12 @@ pub(super) fn check_resolution<'a>(
             Ok(Observed { read, observed_at })
         }
         "absent" if !paid && delivery.is_none() && unpaid_expired => Ok(Released(0, expiry)),
-        "absent" if paid && delivery.is_none() && evidence["delivery_bound_elapsed"] == true => {
+        "absent"
+            if paid
+                && delivery.is_none()
+                && evidence["delivery_bound_elapsed"] == true
+                && evidence["matched_in_progress"] != true =>
+        {
             Ok(Released(paid_msat.ok_or_else(refuse)?, evidence))
         }
         "abandoned" if delivery.is_none() => {
@@ -370,6 +376,12 @@ mod tests {
             PayFirstResolution::Released(99123, _)
         ));
         history["resolution_read"]["delivery_bound_elapsed"] = json!(true);
+        history["resolution_read"]["matched_in_progress"] = json!(true);
+        assert!(
+            check_resolution(&history, "absent", &Value::Null).is_err(),
+            "OPS-33 protects a provisioning match past the delivery bound"
+        );
+        history["resolution_read"]["matched_in_progress"] = json!(false);
         assert!(matches!(
             check_resolution(&history, "absent", &Value::Null).unwrap(),
             PayFirstResolution::Released(99123, _)

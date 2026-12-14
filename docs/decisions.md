@@ -6620,8 +6620,9 @@ observed and the original provider expiry. The settlement and
 debit are atomic while the original commitment funds the debit. A recorded matching payment protects the
 commitment through its delivery bound. The worker records changes in whether a matching paid VM is
 provisioning. A provisioning match prevents negative release through incomplete and failed reads,
-including a running VM with an address and no usable expiry. A stopped or absent read clears that
-match. Recorded delivery also prevents negative release.
+including a running VM with an address and no usable expiry. It also prevents an operator's paid
+`absent` resolution after the delivery bound. A stopped or absent read clears that match.
+Recorded delivery also prevents negative release.
 [OPS-33](https://github.com/douglaz/provisiond/blob/3e5fb4446a957ce8d9c55d9cc903dee1111b273e/03-operation-lifecycle.md#L1742)
 still releases the reservation when its bounded negative search elapses, including when an unpaid invoice is
 still payable. The external payer record remains open and the LDG-39 clamp applies after release. Renewal is
@@ -6663,11 +6664,23 @@ The A2 regtest journey passed on `b3ef208f0b987ffbdee7c9c163b576769696b5f0` on 2
 It recorded first contact and the monthly offer, paid two recorded invoices through the external payer,
 settled one delivered VM during the worker run, and resolved the other `observed` after an engine restart.
 Each settlement posted one first-unit debit and retained its paid expiry. The A2 packet's
-`manifest.json` records the run. [D-105](#d-105-pay-first-expiry-and-delete) describes the next lifecycle run.
+`manifest.json` records the run. [D-105](#d-105-pay-first-expiry-and-delete) records the A3 lifecycle run.
 
 ### D-105. Pay-first expiry and delete
 
-**Status.** Implemented for the local profile. The A3 regtest journey follows on the reviewed candidate.
+**Status.** Implemented for the local profile. The A3 regtest smoke and full journey passed on
+`90c156f552990726e223e7452f24ed2a2df2027a` on 2026-12-14. The A3 packet's `manifest.json` binds
+the commit to the saved runs. The smoke exited 0 in 38.955 seconds and the full journey exited 0
+in 201.125 seconds, as recorded in `live/smoke/summary.json` and `live/full/summary.json` with
+the corresponding unit exits.
+
+The full journey witnessed external payment and settlement for both orders, customer deletion with
+a direct 404 and a provider credit record for D, and a refreshed provider stop for C while it remained
+`cancellation_scheduled`. The commitment stayed open through C's grace and closed on a sweep's
+confirming 404. The expiry substitute moved the provider record with both clocks unchanged. Step 8
+matched one paid purchase per order and D's provider refund row to the account credit. The store unit
+test covers the operator's `absent` after the delivery bound while a paid match is provisioning.
+
 The provider basis is LNVPS `4da5d8a2a28a7dd72567e1cc1ecbc0b2c4191d1b` and the 2026-12-13
 trial's `delete-1-response.json`, `delete-2-db-rows.txt` and `delete-3-account-credit.json`.
 The trial observed a queued success response, a deleted VM and address row, and 9,999,902 msat of BTC
