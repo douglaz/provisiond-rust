@@ -52,7 +52,8 @@ impl Driver {
                 &descriptor,
                 move |evidence| {
                     component.trace(
-                        json!({"event":"lnvps_request","account":account,"request":evidence}),
+                        json!({"event":"lnvps_request","account":account,"request":evidence,
+                            "reply_observed_at":evidence.reply_observed_at}),
                     );
                 },
             )?))
@@ -139,7 +140,7 @@ async fn lnvps_call(
             "unsupported",
             "provider operation unavailable",
             false,
-            json!({"provider_account":account,"capability":if path == "/delete" { "delete_machine" } else { path },"accepted":false}),
+            json!({"provider_account":account,"capability":path,"accepted":false}),
         )
     };
     let machine = |m: lnvps::Machine<'_>| {
@@ -159,9 +160,18 @@ async fn lnvps_call(
         )),
         "/get" => match client.get_machine(field("external_id")?).await {
             Ok(vm) => Ok(machine(vm)),
+            Err(error) if error.0["kind"] == "not_found" && body["observe_absence"] == true => Ok(
+                json!({"present":false,"account":account,"external_id":body["external_id"],
+                    "reply_observed_at":error.0["details"]["reply_observed_at"]}),
+            ),
             Err(error) if error.0["kind"] == "not_found" => Ok(Value::Null),
             Err(error) => Err(error),
         },
+        "/delete" => {
+            let already_absent = client.delete_machine(field("external_id")?).await?;
+            Ok(json!({"accepted":true,"already_absent":already_absent}))
+        }
+        "/credit" => Ok(json!(client.account_credit().await?)),
         "/enumerate" => {
             let resources: Vec<_> = client
                 .list_machines()

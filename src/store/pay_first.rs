@@ -1,5 +1,5 @@
 //! PRV-51: operation step evidence and the write-once invoice request licence.
-use super::{Claim, Transaction};
+use super::Transaction;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -120,24 +120,29 @@ fn listed_expiries(read: &Value) -> impl Iterator<Item = (&str, Option<DateTime<
 // PRV-51 step 6: a visible new hash or expiry survives later missing reads.
 fn unpaid_expiry_proof(reads: &[Value]) -> Option<&Value> {
     let mut observed = BTreeMap::new();
-    let mut proof = None;
+    let mut proof: Option<&Value> = None;
     for read in reads {
-        let covered: BTreeMap<_, _> = listed_expiries(read).collect();
-        for (&hash, &expiry) in &covered {
-            if observed.get(hash).is_none_or(|bound| expiry > *bound) {
-                observed.insert(hash, expiry);
-                proof = None;
-            }
+        if read["paid_seen"] == true || read["status"] == "paid" {
+            return None;
         }
-        let started = instant(&read["read_at"]);
-        if read["all_unpaid_expired"] == true
-            && !covered.is_empty()
-            && observed.iter().all(|(hash, bound)| {
-                covered.get(hash).is_some_and(|reported| {
-                    bound <= reported || bound.zip(started).is_some_and(|(end, at)| at > end)
+        for (hash, expiry) in listed_expiries(read) {
+            let bound = observed.entry(hash).or_insert(None);
+            *bound = (*bound).max(expiry);
+        }
+        let covers = |candidate: &Value| {
+            let Some(started) = instant(&candidate["read_at"]) else {
+                return false;
+            };
+            let listed: BTreeMap<_, _> = listed_expiries(candidate).collect();
+            !listed.is_empty()
+                && observed.iter().all(|(hash, bound)| {
+                    listed.contains_key(hash) && bound.is_some_and(|end| started > end)
                 })
-            })
-        {
+        };
+        if proof.is_some_and(|prior| !covers(prior)) {
+            proof = None;
+        }
+        if read["all_unpaid_expired"] == true && covers(read) {
             proof = Some(read);
         }
     }
@@ -145,9 +150,30 @@ fn unpaid_expiry_proof(reads: &[Value]) -> Option<&Value> {
 }
 
 impl Transaction {
+    /// OPS-32/DOM-19/PRV-51: cache the reading under tenant serialization.
+    pub(crate) async fn record_pay_first_observation(
+        &mut self,
+        machine: &str,
+        evidence: &Value,
+        at: &DateTime<Utc>,
+    ) -> Result<()> {
+        self.rows(
+            "UPDATE provisiond.machines SET
+                metadata=metadata||jsonb_build_object('provider_observation',$2::text::jsonb),
+                state_observed_at=$3::text::timestamptz
+             WHERE id=$1::text::uuid AND state='cancellation_scheduled' AND meter_stopped_at IS NULL
+               AND (state_observed_at IS NULL OR state_observed_at<=$3::text::timestamptz)
+             RETURNING id",
+            &[&machine, &evidence.to_string(), &at.to_rfc3339()],
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn pay_first_step(
         &mut self,
-        claim: &Claim,
+        id: &str,
+        claim_number: Option<i64>,
         step: &str,
         outcome: &Value,
     ) -> Result<bool> {
@@ -157,9 +183,14 @@ impl Transaction {
         );
         let running = self
             .rows(
-                "SELECT id FROM provisiond.operations WHERE id=$1::text::uuid AND kind='create'
-             AND status='running' AND claim_number=$2 AND about_to_order_at IS NOT NULL FOR UPDATE",
-                &[&claim.id, &claim.number],
+                "SELECT id FROM provisiond.operations WHERE id=$1::text::uuid AND (
+                    (status='running' AND claim_number=$2::bigint AND
+                         ((kind='create' AND about_to_order_at IS NOT NULL) OR
+                          (kind='delete' AND write_started_at IS NOT NULL)))
+                    OR ($2::bigint IS NULL AND kind='delete' AND status='needs_reconciliation'
+                         AND resolution IS NULL)
+                 ) FOR UPDATE",
+                &[&id, &claim_number],
             )
             .await?;
         if running.is_empty() {
@@ -173,11 +204,11 @@ impl Transaction {
                 OR EXISTS (SELECT 1 FROM provisiond.pay_first_steps
                            WHERE operation_id=$1::text::uuid AND step='invoice'
                              AND (outcome->'decoded'->>'expires_at')::timestamptz>clock_timestamp()))
-                AND ($2 NOT IN ('payment_listing','delivery_in_progress') OR $3::text::jsonb IS DISTINCT FROM
+                AND ($2 NOT IN ('payment_listing','delivery_in_progress','resolution_read') OR $3::text::jsonb IS DISTINCT FROM
                     (SELECT outcome FROM provisiond.pay_first_steps WHERE operation_id=$1::text::uuid
                      AND step=$2 ORDER BY sequence DESC LIMIT 1))
              ON CONFLICT DO NOTHING RETURNING sequence",
-            &[&claim.id, &step, &content],
+            &[&id, &step, &content],
         )
         .await?;
         // OPS-49 transaction repeats retain the same content, including the unique
@@ -186,7 +217,7 @@ impl Transaction {
             .rows(
                 "SELECT outcome=$3::text::jsonb FROM provisiond.pay_first_steps
              WHERE operation_id=$1::text::uuid AND step=$2 ORDER BY sequence DESC LIMIT 1",
-                &[&claim.id, &step, &content],
+                &[&id, &step, &content],
             )
             .await?
             .first()
@@ -391,6 +422,7 @@ mod tests {
     #[test]
     fn prv51_new_invoice_evidence_supersedes_an_unpaid_expiry_proof() {
         let payment = json!({"status":"unpaid_expired","all_unpaid_expired":true,
+            "read_at":"2025-01-01T00:00:01Z",
             "payment_hashes":["a"],"invoice_expiries":{"a":"2025-01-01T00:00:00Z"}});
         let purge = json!({"provider_complete":true,"payment_hashes":[]});
         let unavailable = json!({"provider_complete":false,"payment_hashes":[]});
@@ -405,6 +437,7 @@ mod tests {
             "a later expiry invalidates the old proof"
         );
         reads.push(json!({"all_unpaid_expired":true,"payment_hashes":["a"],
+            "read_at":"2025-02-01T00:00:01Z",
             "invoice_expiries":{"a":"2025-02-01T00:00:00Z"}}));
         assert_eq!(unpaid_expiry_proof(&reads), reads.last());
 
@@ -416,6 +449,7 @@ mod tests {
             "a new invoice invalidates the old proof"
         );
         reads.push(json!({"all_unpaid_expired":true,"payment_hashes":["a","b"],
+            "read_at":"2025-03-01T00:00:01Z",
             "invoice_expiries":{"a":"2025-02-01T00:00:00Z","b":"2025-03-01T00:00:00Z"}}));
         assert_eq!(unpaid_expiry_proof(&reads), reads.last());
     }
@@ -434,5 +468,28 @@ mod tests {
         reads.push(json!({"payment_hashes":["b"],
             "invoice_expiries":{"b":"2025-02-04T00:00:00Z"}}));
         assert!(unpaid_expiry_proof(&reads).is_none());
+    }
+
+    #[test]
+    fn prv51_partial_read_keeps_an_unpaid_proof_covering_its_new_bound() {
+        let expiry = |at| format!("2026-12-14T{at}:00Z");
+        let partial = |hash: &str, at| {
+            json!({"provider_complete":false,
+            "payment_hashes":[hash],"invoice_expiries":{hash:expiry(at)}})
+        };
+        let proof = json!({"all_unpaid_expired":true,"read_at":expiry("12:30"),
+            "payment_hashes":["b"],"invoice_expiries":{"b":expiry("11:50")}});
+        let mut reads = vec![partial("b", "12:00"), proof.clone(), partial("b", "12:15")];
+        assert_eq!(unpaid_expiry_proof(&reads), Some(&proof));
+        for uncovered in [
+            partial("new", "11:00"),
+            partial("b", "12:30"),
+            partial("b", "12:45"),
+            json!({"paid_seen":true,"payment_hashes":["b"]}),
+        ] {
+            reads.push(uncovered);
+            assert!(unpaid_expiry_proof(&reads).is_none());
+            reads.pop();
+        }
     }
 }

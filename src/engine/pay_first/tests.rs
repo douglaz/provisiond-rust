@@ -43,7 +43,10 @@ impl Steps for Fixture {
 
     async fn record(&self, step: &str, value: Value) -> Result<()> {
         let mut history = self.steps.lock().unwrap();
-        if !matches!(step, "payment_listing" | "delivery_in_progress") {
+        if !matches!(
+            step,
+            "payment_listing" | "delivery_in_progress" | "resolution_read"
+        ) {
             assert!(!history.iter().any(|(name, _)| name == step));
         }
         history.push((step.into(), value));
@@ -59,6 +62,8 @@ impl Steps for Fixture {
 enum Fault {
     OrderLost,
     RenewalOn,
+    CreditOn,
+    CreditUnreadable,
     InvoiceLost,
     Amount,
     Network,
@@ -70,7 +75,14 @@ enum Fault {
     Undelivered,
     Provisioning,
     ProvisioningEnds,
+    ProvisioningExpiryGap,
     StalledDelivery,
+    Delete {
+        status: u16,
+        absent_on: u32,
+        credit_fails: bool,
+        partial_404: &'static [u8],
+    },
     None,
 }
 
@@ -94,6 +106,7 @@ async fn provider(listener: TcpListener, fixture: &Fixture, fault: Fault) {
         Fault::Undelivered
             | Fault::Provisioning
             | Fault::ProvisioningEnds
+            | Fault::ProvisioningExpiryGap
             | Fault::StalledDelivery
             | Fault::None
     );
@@ -115,7 +128,12 @@ async fn provider(listener: TcpListener, fixture: &Fixture, fault: Fault) {
             .map_or(0, |len| len.parse().unwrap());
         let mut body = vec![0; len];
         stream.read_exact(&mut body).await.unwrap();
-        let line = head.lines().next().unwrap().trim_end_matches(" HTTP/1.0");
+        let (line, version) = head.lines().next().unwrap().rsplit_once(' ').unwrap();
+        let expected = match line {
+            "GET /api/v1/vm/1" | "DELETE /api/v1/vm/1" => "HTTP/1.1",
+            _ => "HTTP/1.0",
+        };
+        assert_eq!(version, expected);
         let count = counts.entry(line.to_owned()).or_insert(0);
         *count += 1;
         assert!(
@@ -155,8 +173,29 @@ async fn provider(listener: TcpListener, fixture: &Fixture, fault: Fault) {
                 assert!(has_step(if read { "renewal_change" } else { "order" }));
                 json!({"id":1,"expires":null,"is_active":false,"auto_renewal_enabled":read && matches!(fault, Fault::RenewalOn)})
             }
+            "GET /api/v1/account/credit" => {
+                if let Fault::Delete { credit_fails, .. } = fault {
+                    assert!(has_step("delete_gone") && has_step("provider_credit_requested"));
+                    assert!(fixture.steps.lock().unwrap().iter().any(|(step, read)| {
+                        step == "resolution_read" && read["http_status"] == 404
+                    }));
+                    if credit_fails {
+                        status_reply(stream, 500).await;
+                        continue;
+                    }
+                    json!({"auto_apply":false,"balances":[{"currency":"BTC","balance":9999902}]})
+                } else {
+                    assert!(has_step("renewal_read") && !has_step("invoice_requested"));
+                    if matches!(fault, Fault::CreditUnreadable) {
+                        json!({"balances":[]})
+                    } else {
+                        json!({"auto_apply":matches!(fault, Fault::CreditOn),"balances":[]})
+                    }
+                }
+            }
             "GET /api/v1/vm/1/renew" => {
-                assert!(has_step("invoice_requested") && has_step("renewal_read"));
+                assert!(has_step("invoice_requested") && has_step("credit_setting"));
+                assert!(!matches!(fault, Fault::CreditOn | Fault::CreditUnreadable));
                 if matches!(fault, Fault::InvoiceLost) {
                     continue;
                 }
@@ -177,7 +216,43 @@ async fn provider(listener: TcpListener, fixture: &Fixture, fault: Fault) {
                 respond(stream, page).await;
                 continue;
             }
+            "DELETE /api/v1/vm/1" => {
+                let Fault::Delete { status, .. } = fault else {
+                    panic!("unexpected delete")
+                };
+                assert!(!has_step("delete_request"));
+                if status != 200 {
+                    status_reply(stream, status).await;
+                    continue;
+                }
+                Value::Null
+            }
             "GET /api/v1/vm/1" => {
+                if let Fault::Delete {
+                    absent_on,
+                    partial_404,
+                    ..
+                } = fault
+                {
+                    let recorded_reads = fixture
+                        .steps
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(name, _)| name == "resolution_read")
+                        .count();
+                    assert_eq!(recorded_reads, *count as usize - 1);
+                    if *count == 1 && !partial_404.is_empty() {
+                        stream.get_mut().write_all(partial_404).await.unwrap();
+                        continue;
+                    }
+                    if *count >= absent_on {
+                        status_reply(stream, 404).await;
+                        continue;
+                    }
+                    respond(stream, json!({"data":vm})).await;
+                    continue;
+                }
                 assert!(has_step("payment"));
                 if matches!(fault, Fault::StalledDelivery) {
                     assert_eq!(stream.read(&mut [0_u8]).await.unwrap(), 0);
@@ -196,6 +271,15 @@ async fn provider(listener: TcpListener, fixture: &Fixture, fault: Fault) {
                         2 => json!("stopped"),
                         _ => continue,
                     };
+                } else if matches!(fault, Fault::ProvisioningExpiryGap) {
+                    vm["status"]["state"] = match *count {
+                        1 => json!("creating"),
+                        2 => json!("running"),
+                        _ => continue,
+                    };
+                    if *count == 2 {
+                        vm["ip_assignments"] = json!([{"ip":"192.0.2.1/24"}]);
+                    }
                 }
                 vm
             }
@@ -218,15 +302,19 @@ async fn respond(mut stream: BufReader<tokio::net::TcpStream>, reply: Value) {
         .unwrap();
 }
 
-async fn run_fixture(fault: Fault) -> (Outcome, Vec<(String, Value)>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn status_reply(mut stream: BufReader<tokio::net::TcpStream>, status: u16) {
+    let header = format!("HTTP/1.1 {status} response\r\nContent-Length: 0\r\n\r\n");
+    stream.get_mut().write_all(header.as_bytes()).await.unwrap();
+}
+
+fn fixture(listener: &TcpListener, fault: Fault) -> Fixture {
     let client = crate::lnvps::Client::new(
         &format!("http://{}", listener.local_addr().unwrap()),
         "fixture".into(),
         SigningKey::random(&mut OsRng),
     )
     .unwrap();
-    let fixture = Fixture {
+    Fixture {
         provider: crate::provider::Driver::Lnvps(Box::new(client)),
         steps: Mutex::default(),
         timestamp: AtomicI64::new(Utc::now().timestamp()),
@@ -234,14 +322,22 @@ async fn run_fixture(fault: Fault) -> (Outcome, Vec<(String, Value)>) {
             fault,
             Fault::Expired | Fault::ExpiredPartial | Fault::ExpiredAfterSecondInvoice
         ),
-    };
+    }
+}
+
+async fn run_fixture(fault: Fault) -> (Outcome, Vec<(String, Value)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = fixture(&listener, fault);
     let terms = Terms {
         template_id: 1,
         public_key: "ssh-ed25519 fixture",
         limit_msat: 10_000_000,
     };
     let delivery = Duration::from_millis(
-        if matches!(fault, Fault::Provisioning | Fault::ProvisioningEnds) {
+        if matches!(
+            fault,
+            Fault::Provisioning | Fault::ProvisioningEnds | Fault::ProvisioningExpiryGap
+        ) {
             250
         } else {
             60
@@ -261,6 +357,8 @@ async fn prv51_loopback_outcomes_are_recorded_before_the_next_call() {
     for (fault, last, value) in [
         (Fault::OrderLost, "order", json!(null)),
         (Fault::RenewalOn, "renewal_read", json!(true)),
+        (Fault::CreditOn, "credit_setting", json!("refused")),
+        (Fault::CreditUnreadable, "credit_setting", json!("refused")),
         (Fault::InvoiceLost, "invoice", json!("unavailable")),
         (Fault::Amount, "invoice", json!("amount")),
         (Fault::Network, "invoice", json!("network")),
@@ -273,7 +371,9 @@ async fn prv51_loopback_outcomes_are_recorded_before_the_next_call() {
         let (outcome, history) = run_fixture(fault).await;
         match (fault, outcome) {
             (Fault::None, Outcome::PayFirstCreate { machine, .. }) => {
-                assert_eq!(machine["external_id"], "1")
+                assert_eq!(machine["external_id"], "1");
+                assert!(history.iter().any(|(step, read)|
+                    step == "credit_setting" && read["auto_apply"] == false));
             }
             (fault, Outcome::Settled { status, error, .. }) if !matches!(fault, Fault::None) => {
                 assert_eq!(status, "needs_reconciliation", "{fault:?}");
@@ -362,4 +462,168 @@ async fn ops33_worker_records_when_confirmed_provisioning_ends() {
     assert_eq!(states, ["provisioning", "stopped"]);
     let (_, stopped) = &history[history.len() - 2];
     assert_eq!(stopped["matched_in_progress"], false);
+}
+
+#[tokio::test]
+async fn ops33_running_with_address_and_unconfirmed_expiry_keeps_the_paid_match() {
+    let (outcome, history) = run_fixture(Fault::ProvisioningExpiryGap).await;
+    assert!(matches!(outcome, Outcome::Settled { status, .. } if status == "needs_reconciliation"));
+    let progress: Vec<_> = history
+        .iter()
+        .filter(|(step, _)| step == "delivery_in_progress")
+        .collect();
+    let [(_, progress)] = progress.as_slice() else {
+        panic!("the incomplete reading and outage must not clear the match");
+    };
+    assert_eq!(progress["matched_in_progress"], true);
+    let now = Utc::now();
+    let mut vm = json!({"external_id":"1","subscription_id":1,"state":"running",
+        "public_ips":["192.0.2.1"],"expires":null});
+    assert_eq!(provisioning_match(&vm, "1", "1"), None);
+    vm["expires"] = json!(now - TimeDelta::seconds(1));
+    assert!(!delivered(&vm, "1", "1", now));
+    assert_eq!(provisioning_match(&vm, "1", "1"), None);
+    vm["state"] = json!("stopped");
+    assert_eq!(provisioning_match(&vm, "1", "1"), Some(false));
+    assert_eq!(provisioning_match(&Value::Null, "1", "1"), Some(false));
+}
+
+#[tokio::test]
+async fn prv13_queued_delete_waits_for_absence_and_records_credit_once() {
+    let rejected_replies: &[&[u8]] = &[
+        b"HTTP/1.1 404 Not\rFound\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 404\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 404 Not Found\r\n",
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\na",
+        b"HTTP/1.1 404 Not Found\r\nContent-Length : 2\r\n\r\na",
+    ];
+    let cases = [
+        (200, 1, false, &b""[..]),
+        (200, 2, true, &b""[..]),
+        (200, u32::MAX, false, &b""[..]),
+        (404, 1, false, &b""[..]),
+        (409, 1, false, &b""[..]),
+    ];
+    let partial = rejected_replies
+        .iter()
+        .map(|&reply| (200, u32::MAX, false, reply));
+    for (status, absent_on, credit_fails, partial_404) in cases.into_iter().chain(partial) {
+        let fault = Fault::Delete {
+            status,
+            absent_on,
+            credit_fails,
+            partial_404,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let steps = fixture(&listener, fault);
+        let result = tokio::select! {
+            result = deletion::run_delete(&steps, "1", Duration::from_millis(200), Duration::from_millis(35)) => result,
+            () = provider(listener, &steps, fault) => panic!("fixture listener stopped"),
+        };
+        let history = steps.steps.into_inner().unwrap();
+        assert_eq!(history[0].0, "delete_request");
+        if status == 409 || absent_on == u32::MAX {
+            let error = driver_failure(&result.expect_err("unconfirmed delete must not succeed"));
+            assert_eq!(error.0["details"]["accepted"], status != 409);
+            assert!(!history.iter().any(|(step, _)| step == "provider_credit"));
+            assert_eq!(
+                history.iter().any(|(step, _)| step == "resolution_read"),
+                status != 409
+            );
+            if !partial_404.is_empty() {
+                assert_eq!(history[1].1["status"], "failed");
+            }
+        } else {
+            assert_eq!(history[0].1["already_absent"], status == 404);
+            let reads: Vec<_> = history
+                .iter()
+                .filter(|(step, _)| step == "resolution_read")
+                .collect();
+            assert_eq!(reads.len(), absent_on as usize);
+            assert!(
+                reads[..reads.len() - 1]
+                    .iter()
+                    .all(|(_, read)| read["status"] == "present")
+            );
+            assert_eq!(reads.last().unwrap().1["status"], "absent");
+            let Ok(Outcome::DeleteGone { observed_at }) = result else {
+                panic!("expected gone")
+            };
+            assert_eq!(json!(observed_at), reads.last().unwrap().1["read_at"]);
+            let (name, credit) = history.last().unwrap();
+            assert_eq!(name, "provider_credit");
+            assert_eq!(credit["refund"], false);
+            if credit_fails {
+                assert_eq!(credit["status"], "failed");
+            } else {
+                assert_eq!(credit["auto_apply"], false);
+                assert_eq!(credit["balances"][0]["balance"], 9999902);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ops27_pay_first_delete_resolution_waits_while_present() {
+    let fault = Fault::Delete {
+        status: 200,
+        absent_on: 2,
+        credit_fails: false,
+        partial_404: b"",
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let steps = fixture(&listener, fault);
+    tokio::select! {
+        () = async {
+            assert_eq!(deletion::pending_delete(&steps, "1", &Value::Null).await.unwrap(), None);
+            assert!(deletion::pending_delete(&steps, "1", &Value::Null).await.unwrap().is_some());
+        } => (),
+        () = provider(listener, &steps, fault) => panic!("fixture listener stopped"),
+    }
+    let history = steps.steps.into_inner().unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|(step, _)| step.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "resolution_read",
+            "resolution_read",
+            "delete_gone",
+            "provider_credit_requested",
+            "provider_credit"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ops27_delete_replays_a_durable_404_before_the_gone_step() {
+    let fault = Fault::Delete {
+        status: 200,
+        absent_on: 1,
+        credit_fails: false,
+        partial_404: b"",
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let steps = fixture(&listener, fault);
+    let at = steps.now() - TimeDelta::seconds(1);
+    let read = json!({"status":"absent","http_status":404,"external_id":"1","read_at":at});
+    let history = json!({"resolution_read":read});
+    let result = tokio::select! {
+        answer = async {
+            let first = steps.call("/get", json!({"external_id":"1"}), None).await.unwrap();
+            assert!(first.is_null());
+            steps.record("resolution_read", history["resolution_read"].clone()).await.unwrap();
+            deletion::pending_delete(&steps, "1", &history).await.unwrap()
+        } => answer,
+        () = provider(listener, &steps, fault) => panic!("fixture listener stopped"),
+    };
+    assert_eq!(result, Some(at));
+    let saved = steps.steps.into_inner().unwrap();
+    assert_eq!(
+        saved[1],
+        ("delete_gone".to_owned(), history["resolution_read"].clone())
+    );
+    assert_eq!(saved.last().unwrap().0, "provider_credit");
 }

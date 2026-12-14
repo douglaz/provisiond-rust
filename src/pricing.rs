@@ -111,19 +111,21 @@ pub(crate) fn with_visibility(d: &Value, seconds: i64) -> Value {
 }
 pub fn sellable(o: &Value, d: &Value) -> bool {
     let today = chrono::Utc::now().date_naive();
-    // PRV-13b/31/51: renewal off and read back is the pay-first cost stop.
+    // PRV-13b/31/51: both products need a provider cost stop and delete path.
     let product = if pay_first(d) {
         o["kind"] == "virtual"
             && o["currency"] == "BTC"
             && o["recurring_period"] == "month"
-            && o["period_seconds"].as_u64().is_some_and(|n| n > 0)
+            && o["period_seconds"] == crate::lnvps::MONTH_BOUND
             && o["period_seconds"] == o["billing_unit"]["seconds"]
             && o["setup_fee"] == "0"
             && o["cancellation_bound"] == today.to_string()
     } else {
-        o["period_seconds"] == 3600 && d["stop_cost"] == true && has(d, "delete_machine")
+        o["period_seconds"] == 3600
     };
     product
+        && d["stop_cost"] == true
+        && has(d, "delete_machine")
         && o["traffic_bound"] == "unlimited"
         && o["attachments"].as_array().is_some_and(|a| a.is_empty())
         && o["sellable"] == true
@@ -298,11 +300,10 @@ pub(crate) fn native_coverage_shortfall(
 pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
     let pay_first = pay_first(d);
     ensure!(
-        pay_first
-            || d["delete_shape"] == "immediate_destroy"
-                && d["surviving_attachments"]
-                    .as_array()
-                    .is_some_and(|a| a.is_empty()),
+        d["delete_shape"] == "immediate_destroy"
+            && d["surviving_attachments"]
+                .as_array()
+                .is_some_and(|a| a.is_empty()),
         "local deletion requires an explicit no-survivor immediate-destroy declaration"
     );
     ensure!(
@@ -375,7 +376,8 @@ mod tests {
 
     #[test]
     fn prv51_sale_opens_only_the_monthly_pay_first_gate() {
-        let descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":false});
+        let mut descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":true,
+            "capabilities":["delete_machine"]});
         let mut offer = json!({"kind":"virtual","currency":"BTC","recurring_period":"month",
             "period_seconds":2678400,"billing_unit":{"seconds":2678400},"setup_fee":"0",
             "cancellation_bound":chrono::Utc::now().date_naive().to_string(),
@@ -385,6 +387,12 @@ mod tests {
             &offer,
             &json!({"stop_cost":true,"capabilities":["delete_machine"]})
         ));
+        descriptor["stop_cost"] = json!(false);
+        assert!(!sellable(&offer, &descriptor));
+        descriptor["stop_cost"] = json!(true);
+        descriptor["capabilities"] = json!([]);
+        assert!(!sellable(&offer, &descriptor));
+        descriptor["capabilities"] = json!(["delete_machine"]);
         for (key, invalid) in [
             ("period_seconds", json!(3600)),
             ("currency", json!("USD")),
