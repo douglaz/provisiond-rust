@@ -139,12 +139,13 @@ impl Transaction {
         };
         // STO-19: include the provider proof in the original write-once resolution.
         self.rows(
-            "UPDATE provisiond.operations SET status=$2,resolution=$3,resolved_by=$4,
-             resolution_evidence=$5::text::jsonb,resolved_at=transaction_timestamp(),
-             result=$6::text::jsonb,revision=revision+1,updated_at=clock_timestamp()
-             WHERE id=$1::text::uuid RETURNING id",
+            "UPDATE provisiond.operations SET status=$3,resolution=$4,resolved_by=$5,
+             resolution_evidence=$6::text::jsonb,resolved_at=transaction_timestamp(),
+             result=$7::text::jsonb,revision=revision+1,updated_at=clock_timestamp()
+             WHERE id=$1::text::uuid AND tenant_id=$2 RETURNING id",
             &[
                 &r.id,
+                &r.tenant,
                 &status,
                 &r.verb,
                 &r.resolver,

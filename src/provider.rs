@@ -31,7 +31,7 @@ pub(crate) async fn reject_credential(
             observed_at=CASE WHEN status='terminated' THEN observed_at ELSE clock_timestamp() END,
             rejected_lnvps_credentials=CASE WHEN $2::text IS NULL OR $2=ANY(rejected_lnvps_credentials)
                 THEN rejected_lnvps_credentials ELSE array_append(rejected_lnvps_credentials,$2) END
-         WHERE provider_account=$1 AND (status<>'terminated' OR $2 IS NOT NULL) RETURNING provider_account",
+         WHERE provider_account=$1 AND (status<>'terminated' OR $2::text IS NOT NULL) RETURNING provider_account",
         &[&account, &credential],
     ).await?;
     Ok(())
