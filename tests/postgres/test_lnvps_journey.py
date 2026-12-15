@@ -64,6 +64,10 @@ def paid_reserve_after_worker(w, journey, upstream, expires, payment_hash):
         assert journey.money_rows() == before
     upstream.stage = 'delivered'
     eventually(lambda: journey.steps_for(op)['resolution_read'].get('machine', {}).get('expires') == expires)
+    w.stop_engine()
+    # API-58/OPS-27: the local fixture supplies an existing suspended tenant.
+    # Hold the engine down so the settlement transaction alone can enqueue cleanup.
+    w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant['tenant_id']}'")
     path = f'/v1/operations/{op}/actions/resolve'
     body = dict(resolution='observed', external_id='1', operator_ref='paid-gap-fixture')
     response = operator(w, path, body, 'paid-gap-resolution')
@@ -74,10 +78,19 @@ def paid_reserve_after_worker(w, journey, upstream, expires, payment_hash):
     assert final['commitment']['state'] == 'open' and final['commitment']['reserved_sats'] == reserve['reserved_sats'] - 10_000
     assert debit['kind'] == 'first_unit_debit' and debit['amount_sats'] == -10_000
     assert final['machines'][0]['first_unit_debit_id'] == debit['id']
+    assert w.h.sql(f"""SELECT count(*) FROM provisiond.operations o
+        JOIN provisiond.episodes e ON e.id=o.episode_id AND e.current_operation_id=o.id
+        JOIN provisiond.operations c ON c.machine_id=o.machine_id
+        WHERE c.id='{op}' AND o.kind='delete' AND o.status='queued'
+          AND o.requested_by='system' AND o.system_reason='tenant_suspended'
+          AND e.key='delete' AND e.reasons ? 'tenant_suspended'""") == '1', (
+              'OPS-27 must enqueue exactly one cancellation on suspended pay-first attach')
     w.h.event('ops33_ldg39_paid_gap', commitment_retained=True, first_unit_debit_sats=debit['amount_sats'])
 
 
 class LnvpsJourneyTests(unittest.TestCase):
+    @unittest.skipIf(os.environ.get('PROVISIOND_BLOCKING_UNITS') == '1',
+                     'real PostgreSQL journey runs in the iteration gate')
     def test_paid_reserve_survives_expiry_gap_through_settlement(self):
         expires = (datetime.now(timezone.utc) + timedelta(days=30)).replace(microsecond=0).isoformat()
         payment_hash = 'a' * 64

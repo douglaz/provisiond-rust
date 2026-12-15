@@ -201,7 +201,8 @@ impl super::Transaction {
         if price.is_some() {
             self.rows("UPDATE provisiond.machines m SET runway_until=greatest(transaction_timestamp(),meter_seed_at)+CASE WHEN customer_rate_num>0 THEN floor(greatest(0,c.reserved_sats-protected_sats)::numeric*customer_rate_den/customer_rate_num)::bigint ELSE 0 END*interval '1 second' FROM provisiond.commitments c WHERE m.id=$1::text::uuid AND c.machine_id=m.id AND c.state='open' RETURNING m.id",&[&id]).await?;
         }
-        if !pay_first && row.get::<_, String>(4) == "suspended" {
+        // OPS-27/API-58/SEC-45: an earlier suspension must also cancel a paid delivery.
+        if row.get::<_, String>(4) == "suspended" {
             self.enqueue_cleanup(&id, "tenant_suspended").await?;
         }
         Ok(())

@@ -80,8 +80,9 @@ def kill_group(pid):
 def gate_and_units(gate_env, end):
     # Unit tests also exercise the harness's port band. Join these two checks
     # before smoke starts its private database and simulators.
+    unit_env = dict(os.environ, PROVISIOND_BLOCKING_UNITS='1')
     with subprocess.Popen(GATE, env=gate_env, start_new_session=True) as gate, \
-         subprocess.Popen(UNITS, start_new_session=True) as units:
+         subprocess.Popen(UNITS, env=unit_env, start_new_session=True) as units:
         try:
             gate_status = gate.wait(timeout=max(0, end-time.monotonic()))
             unit_status = units.wait(timeout=max(0, end-time.monotonic()))
