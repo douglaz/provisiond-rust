@@ -181,11 +181,26 @@ async fn lnvps_call(
                 .collect();
             Ok(json!({"resources":resources,"next":null,"complete":true}))
         }
-        "/keys" if descriptor["allow_orders"] == true => Ok(json!(
+        "/keys/list" => Ok(Value::Array(
             client
-                .register_ssh_key(field("operation")?, field("public_key")?)
+                .unused_ssh_keys()
                 .await?
+                .into_iter()
+                .map(|key| json!({"id":key.id,"operation":key.name}))
+                .collect(),
         )),
+        "/keys/delete" => {
+            client
+                .delete_ssh_key(body["key_id"].as_u64().ok_or_else(internal)?)
+                .await?;
+            Ok(json!({"gone":true}))
+        }
+        "/keys" if descriptor["allow_orders"] == true => {
+            let key = client
+                .register_ssh_key(field("operation")?, field("public_key")?)
+                .await?;
+            Ok(json!({"id":key.id,"name":key.name,"provider_account":account}))
+        }
         "/order" if descriptor["allow_orders"] == true => Ok(machine(
             client
                 .order_unpaid(

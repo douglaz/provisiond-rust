@@ -606,11 +606,10 @@ def retained_checkouts(w):
     from w4_regressions import funded
     from workflow import http
     h=w.h;t=funded(w,'w5-retained');body=w.create_body(t);key='w5-retained-key';correlation='w5-retained'
-    # The actual local API has one write and one independently budgeted read slot.
-    read_marker=len(h.events)
+    # D-93 reserves one request slot in each pool alongside periodic slots.
+    # Establish a checked read connection before the pause. Any checked session
+    # can serve the later read while the sent write retains its request slot.
     w.request('GET','/v1/balance',tenant=t)
-    read_session=[e['session'] for e in h.events[read_marker:] if e['event']=='bytes_transmitted' and e.get('query','').startswith("SELECT jsonb_build_object('balance_sats'")][-1]
-    assert any(e.get('session')==read_session for e in events(w.api,'session_admitted'))
     hold=w.control/'hold-funding';hold.touch()
     cancel=w.control/'cancel-disconnected';cancel.touch()
     gate=h.proxy.arm('store COMMIT','send');conn=None;paused=False
@@ -618,6 +617,7 @@ def retained_checkouts(w):
         conn=socket_request(w,t,body,key,correlation)
         connection=gate.wait();pid=connection['pid']
         owner=[e for e in events(w.api,'commit_possible_dispatch') if e['session']==pid][-1]['owner']
+        admitted_sessions={e['session'] for e in events(w.api,'session_admitted')}
         pause_standby(h);paused=True;gate.release()
         eventually(lambda:h.sql(f"SELECT count(*) FROM pg_stat_activity WHERE pid={pid} AND wait_event='SyncRep'")=='1')
         conn.close()
@@ -639,10 +639,18 @@ def retained_checkouts(w):
         assert code==503 and value['error']['kind']=='overloaded' and value['error']['details']['retry_after_ms']==250
         assert len(events(w.api,'http_business_begin'))==start
         assert h.sql(f"SELECT count(*) FROM provisiond.idempotency_records WHERE scope_id='{t['tenant_id']}' AND key='{fresh}'")=='0'
-        read_marker=len(h.events)
-        w.request('GET','/v1/balance',tenant=t)
-        actual=[e['session'] for e in h.events[read_marker:] if e['event']=='bytes_transmitted' and e.get('query','').startswith("SELECT jsonb_build_object('balance_sats'")]
-        assert actual==[read_session], 'CNF-296 read must retain established checked physical session'
+        def checked_read():
+            marker=len(h.events)
+            code,value,_=http(h.ports[4],'GET','/v1/balance',token=t['spending_token'])
+            if code==503 and value['error']['kind']=='overloaded':
+                # A periodic actor may briefly own an established read session.
+                return False
+            assert code==200, (code,value)
+            actual=[e['session'] for e in h.events[marker:] if e['event']=='bytes_transmitted' and e.get('query','').startswith("SELECT jsonb_build_object('balance_sats'")]
+            assert len(actual)==1 and actual[0] in admitted_sessions, (
+                'CNF-296 read must use an established checked physical session')
+            return actual[0]
+        read_session=eventually(checked_read,seconds=3)
         assert h.sql(f"SELECT count(*) FROM pg_stat_activity WHERE pid={pid} AND wait_event='SyncRep'")=='1'
         h.event('w5_retained_overload',session=pid,fresh_key_business_begin=False,receipt=False,read_succeeded=True)
     finally:

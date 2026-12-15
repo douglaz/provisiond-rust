@@ -29,11 +29,13 @@ def paid_reserve_after_worker(w, journey, upstream, expires, payment_hash):
     w.stop_engine()
     queued = w.request('POST', '/v1/machines', body, tenant, 'paid-gap-create', status=202)
     op = str(UUID(queued['id']))
+    # PRV-9: only the first key is attributable to the create.
+    upstream.keys.update({1: op, 2: op, 3: 'operator-fixture'})
     reserve = snapshot(w, op)['commitment']
     assert reserve['state'] == 'open' and reserve['reserved_sats'] >= 10_000
     # Age only this fixture's retained evidence past the 120s delivery and 900s negative windows.
     marked = datetime.now(timezone.utc) - timedelta(minutes=20)
-    history = dict(order=dict(vm_id='1', subscription_id='1'), invoice_requested={},
+    history = dict(ssh_key=dict(id=1), order=dict(vm_id='1', subscription_id='1'), invoice_requested={},
                    invoice=dict(provider_payment_id=payment_hash, decoded=dict(
                        payment_hash=payment_hash, amount_msat=10_000_000, expires_at=expires)),
                    payable=dict(status='payable'),
@@ -62,6 +64,7 @@ def paid_reserve_after_worker(w, journey, upstream, expires, payment_hash):
         assert observed['matched_in_progress'] is True, f'{stage} cleared the paid match'
         assert snapshot(w, op)['commitment'] == reserve, f'{stage} released the reserve'
         assert journey.money_rows() == before
+        assert upstream.deleted_keys == [], "PRV-9 retains a pending create's key"
     upstream.stage = 'delivered'
     eventually(lambda: journey.steps_for(op)['resolution_read'].get('machine', {}).get('expires') == expires)
     w.stop_engine()
@@ -78,14 +81,28 @@ def paid_reserve_after_worker(w, journey, upstream, expires, payment_hash):
     assert final['commitment']['state'] == 'open' and final['commitment']['reserved_sats'] == reserve['reserved_sats'] - 10_000
     assert debit['kind'] == 'first_unit_debit' and debit['amount_sats'] == -10_000
     assert final['machines'][0]['first_unit_debit_id'] == debit['id']
-    assert w.h.sql(f"""SELECT count(*) FROM provisiond.operations o
+    cancellations = w.h.sql(f"""SELECT o.id FROM provisiond.operations o
         JOIN provisiond.episodes e ON e.id=o.episode_id AND e.current_operation_id=o.id
         JOIN provisiond.operations c ON c.machine_id=o.machine_id
         WHERE c.id='{op}' AND o.kind='delete' AND o.status='queued'
           AND o.requested_by='system' AND o.system_reason='tenant_suspended'
-          AND e.key='delete' AND e.reasons ? 'tenant_suspended'""") == '1', (
-              'OPS-27 must enqueue exactly one cancellation on suspended pay-first attach')
+          AND e.key='delete' AND e.reasons ? 'tenant_suspended'""").splitlines()
+    assert len(cancellations) == 1, 'OPS-27 must enqueue exactly one cancellation on suspended pay-first attach'
     w.h.event('ops33_ldg39_paid_gap', commitment_retained=True, first_unit_debit_sats=debit['amount_sats'])
+
+    # The pinned provider keeps the registration while a VM references it.
+    w.start_engine()
+    eventually(lambda: upstream.vm_delete_started)
+    pass_count = len(w.events('engine', 'account_pass_complete'))
+    eventually(lambda: len(w.events('engine', 'account_pass_complete')) >= pass_count + 2)
+    assert upstream.deleted_keys == [], 'PRV-9 sweep must retain keys used by the provider VM'
+
+    upstream.stage = 'gone'
+    w.wait_status(cancellations[0], 'succeeded')
+    pass_count = len(w.events('engine', 'account_pass_complete'))
+    eventually(lambda: len(w.events('engine', 'account_pass_complete')) >= pass_count + 2)
+    assert upstream.deleted_keys == [1], "PRV-9 must sweep the settled operation's owned key once unbound"
+    assert set(upstream.keys) == {2, 3}, 'PRV-9 must retain keys without registration evidence'
 
 
 class LnvpsJourneyTests(unittest.TestCase):
@@ -94,7 +111,7 @@ class LnvpsJourneyTests(unittest.TestCase):
     def test_paid_reserve_survives_expiry_gap_through_settlement(self):
         expires = (datetime.now(timezone.utc) + timedelta(days=30)).replace(microsecond=0).isoformat()
         payment_hash = 'a' * 64
-        upstream = SimpleNamespace(stage='incomplete')
+        upstream = SimpleNamespace(stage='incomplete', keys={}, deleted_keys=[], vm_delete_started=False)
         template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                         cost_plan=dict(currency='BTC', amount=10_000_000, interval_amount=1, interval_type='month'))
         payments = dict(data=[dict(id=payment_hash, subscription_id=1, expires=expires, is_paid=True)],
@@ -105,25 +122,49 @@ class LnvpsJourneyTests(unittest.TestCase):
                   ip_assignments=[dict(ip='192.0.2.1/24')])
 
         class Provider(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
             def log_message(self, *_):
                 pass
 
-            def do_GET(self):
-                stage = upstream.stage
-                data = {'/api/v1/ssh-key': [], '/api/v1/vm': [], '/api/v1/vm/templates': dict(templates=[template]),
-                        '/api/v1/vm/1': dict(vm, expires=expires if stage == 'delivered' else None)}.get(self.path)
-                status = 503 if self.path == '/api/v1/vm/1' and stage == 'outage' else 200
-                if self.path == '/api/v1/subscriptions/1/payments':
-                    reply = payments
-                else:
-                    if data is None:
-                        status = 404
-                    reply = dict(data=data)
-                encoded = json.dumps(reply).encode()
+            def reply(self, status, value):
+                encoded = json.dumps(value).encode()
                 self.send_response(status)
                 self.send_header('Content-Length', str(len(encoded)))
                 self.end_headers()
                 self.wfile.write(encoded)
+
+            def do_GET(self):
+                stage = upstream.stage
+                if self.path == '/api/v1/ssh-key':
+                    keys = [dict(id=key, name=name, vms=[1] if key == 1 and stage == 'delivered' else [])
+                            for key, name in upstream.keys.items()]
+                    self.reply(200, dict(data=keys))
+                    return
+                if self.path == '/api/v1/subscriptions/1/payments':
+                    self.reply(200, payments)
+                    return
+                machine = dict(vm, expires=expires if stage == 'delivered' else None)
+                data = {'/api/v1/vm': [machine] if stage == 'delivered' else [],
+                        '/api/v1/vm/templates': dict(templates=[template]),
+                        '/api/v1/account/credit': dict(balances=[], auto_apply=False),
+                        '/api/v1/vm/1': machine if stage != 'gone' else None}.get(self.path)
+                status = 503 if self.path == '/api/v1/vm/1' and stage == 'outage' else 200 if data is not None else 404
+                self.reply(status, dict(data=data))
+
+            def do_DELETE(self):
+                if self.path == '/api/v1/vm/1':
+                    upstream.vm_delete_started = True
+                    self.reply(200, dict(data=None))
+                elif self.path == '/api/v1/ssh-key/1' and upstream.stage == 'delivered':
+                    self.reply(409, dict(data=None))
+                elif self.path.startswith('/api/v1/ssh-key/'):
+                    key = int(self.path.rsplit('/', 1)[1])
+                    upstream.keys.pop(key, None)
+                    upstream.deleted_keys.append(key)
+                    self.reply(200, dict(data=None))
+                else:
+                    self.reply(404, dict(data=None))
 
         cache = journey_target(os.environ.get('CARGO_TARGET_DIR', 'target'))
         ready = cache / WARM_BUILD / 'ready.json'

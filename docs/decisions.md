@@ -6727,8 +6727,8 @@ descriptors, and bounds the worker's confirmation reads after the delete respons
 accepted attempt with no absence evidence goes to `needs_reconciliation`. A present read in automatic
 resolution leaves the attempt open. A recorded 404 resolves `applied` after restart, including if the
 credential has since been rejected. Refusals such as 409 use OPS-11's
-ordinary path. Registered SSH keys stay on the account and the leftover provider firewall filter is
-non-billable in the trial.
+ordinary path. The trial left registered SSH keys on the account and a non-billable provider
+firewall filter. [D-106](#d-106-maintenance-after-the-pay-first-lifecycle) covers the later key sweep.
 
 **Credit.** After obtaining and recording the absent read, the engine reads
 `GET /api/v1/account/credit` once. `pay_first_steps.provider_credit` records the balances in provider
@@ -6742,3 +6742,62 @@ under PRV-51 step 2. An enabled or unreadable setting refuses the invoice. The d
 the account setting. The dedicated account and its opt-out remain operator controls during the
 read-to-invoice window. If the setting changes in that window, upstream can settle a fully credit-funded
 payment inside the invoice request (`lnvps_api/src/subscription/mod.rs:1562–1574,2150–2161,2339–2365`).
+
+### D-106. Maintenance after the pay-first lifecycle
+
+**2026-12-15.** The local prototype sets `account_sweep_seconds` to one second in
+the engine profile (pvr-fvph). Startup validates the positive whole seconds before
+taking the lifetime lock. The operation resolver keeps its one-second delay. The
+two schedules share the existing periodic reservation, and operation evidence is
+processed first when both are due. The sweep interval bounds the scheduled wait.
+Provider reads and store work still take their own time.
+
+The pay-first attachment transaction uses the existing system delete episode
+when the tenant is suspended (pvr-7ku9). The loopback regression stops the engine
+before operator resolution and checks the queued episode alongside the settled
+create, its first-unit debit and the remaining commitment. The test-only
+`claim_attempt_started` event now shares the lock-loss ordering guard
+(pvr-yi6t). The existing checked-BEGIN guard still owns transaction admission.
+
+The pinned LNVPS API declines deletion while an active VM references the key.
+The account sweep can remove an unused registration with a matching operation tag,
+key ID and durable account ownership. The loopback regression covers a pending
+create, a key referenced by a running VM, a settled create with an unused key
+and two registrations without matching evidence. pvr-tb4o stays open for keys
+the provider keeps bound after settlement and keys whose ownership evidence was
+lost. A supported key-detach operation or a specification decision about bound
+keys is needed for the rest of PRV-9. [Pinned delete handler](https://github.com/LNVPS/api/blob/4da5d8a2a28a7dd72567e1cc1ecbc0b2c4191d1b/lnvps_api/src/api/routes.rs#L1405-L1426).
+
+OPS-49 and STO-7 exclude actual synchronous standby wait time. The W5 observer
+failure fixture records a wait during an observation gap and an ordinary
+exhaustion exit. D-37's stock PostgreSQL observer measures matching intervals and
+charges the gaps. pvr-5ejq stays open for a decision on measuring the full wait or
+amending the specification's treatment of observation gaps. The fixture continues
+to require evidence of the existing exhaustion and exactly one settlement.
+[Recorded accounting exercise](../evidence/w5/accounting.json).
+
+The blocking tier runs Python units and one private PostgreSQL smoke. The
+additional LNVPS PostgreSQL journey runs in the iteration tier (pvr-c9i0).
+Under Rust 1.97.1, Cargo 1.97.0, PostgreSQL 18.6 and Python 3.14.7 in the offline
+shell, two blocking runs before that routing change reached the smoke with
+10.15 and 13.09 seconds of setup time left. Both exited 1 at the fixture deadline.
+The blocking run after the routing change exited 0 in 94.205 seconds.
+The maintenance run records are `suspend-quick`, `suspend-quick2` and
+`suspend-quick3`.
+
+The offline `python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py`
+run triggered the PRV-9 assertion after two account sweeps on the unfixed driver
+(exit 1 in 78.575 seconds, `key-red`). The repaired driver passed all four tests
+(exit 0 in 65.182 seconds, `focused-green`). With
+`python3 tests/postgres/harness.py --phase core --case queued_claim --jobs 1 --seed 20261124`,
+the held claim owner reproduced the post-loss trace on the base (exit 1 in
+127 seconds, `p1-red`). The repaired case exited 0 in 49.868 seconds and
+`--phase w5 --case w5_lock_loss` exited 0 in 51.203 seconds with the same
+seed and worker count (`focused-green`). These runs use the local fixtures.
+
+The W5 retained-checkout fixture accepts any previously checked read session
+(pvr-cb7g). Its write retention checks still require the original owner and
+physical checkout. Two `--phase w5 --case w5_retained_checkouts --jobs 1
+--seed 20261124` runs exited 0 with the corrected fixture. The
+`w5-retained-checkouts-final1` and `w5-retained-checkouts-final2` manifests
+record each case.

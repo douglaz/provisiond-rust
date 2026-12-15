@@ -459,6 +459,7 @@ impl Engine {
         })}).await?;
         let mut known = std::collections::BTreeSet::new();
         let pay_first = crate::pricing::pay_first(descriptor);
+        let mut throttled = false;
         for machine in managed.as_array().context("managed account machines")? {
             let external = machine["external_id"]
                 .as_str()
@@ -469,7 +470,7 @@ impl Engine {
             }
             let observation = if let Some(resource) = resources.get(external) {
                 Some((false, resource.clone(), observed_at, "account_list"))
-            } else if complete && recovery_absence {
+            } else if complete && recovery_absence && !throttled {
                 let eligible = machine["wait_end"]
                     .as_str()
                     .map(|s| {
@@ -514,6 +515,10 @@ impl Engine {
                     {
                         Some((false, v, chrono::Utc::now(), "direct_read"))
                     }
+                    Err(error) if pay_first && error.0["kind"] == "rate_limited" => {
+                        throttled = true;
+                        None
+                    }
                     _ => None,
                 }
             } else {
@@ -553,37 +558,60 @@ impl Engine {
         }
         // OPS-32/PRV-9: key cleanup is independent of create resolution. A pending
         // operation or provisioning machine never licenses deletion of its key.
-        if descriptor["temporary_keys"] == true {
-            if let Ok(keys) = self
-                .reconciliation_call(
-                    component,
-                    d,
-                    descriptor,
-                    "/keys/list",
-                    &json!({"account":account,"resolution":true}),
-                )
-                .await?
-            {
-                for key in keys.as_array().context("temporary keys")? {
-                    let Some(operation) = key["operation"]
-                        .as_str()
-                        .filter(|s| uuid::Uuid::parse_str(s).is_ok())
-                    else {
-                        continue;
-                    };
-                    let id = operation.to_owned();
-                    let eligible=self.transaction(component,move|tx|{let id=id.clone();Box::pin(async move{Ok(tx.rows("SELECT NOT EXISTS(SELECT 1 FROM provisiond.operations WHERE id::text=$1 AND status NOT IN ('succeeded','failed')) AND NOT EXISTS(SELECT 1 FROM provisiond.machines WHERE correlator_kind='operation_uuid' AND correlator_value=$1 AND state='provisioning')",&[&id]).await?[0].get::<_,bool>(0))})}).await?;
-                    if eligible {
-                        let _ = self
-                            .reconciliation_call(
-                                component,
-                                d,
-                                descriptor,
-                                "/keys/delete",
-                                &json!({"account":account,"operation":operation}),
-                            )
-                            .await?;
-                    }
+        if descriptor["temporary_keys"] != true || throttled || (pay_first && !complete) {
+            return Ok(());
+        }
+        let Ok(keys) = self
+            .reconciliation_call(
+                component,
+                d,
+                descriptor,
+                "/keys/list",
+                &json!({"account":account,"resolution":true}),
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        for key in keys.as_array().context("temporary keys")? {
+            let Some(operation) = key["operation"]
+                .as_str()
+                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+            else {
+                continue;
+            };
+            let id = operation.to_owned();
+            let mut command = json!({"account":account,"operation":operation});
+            let eligible = if pay_first {
+                let Some(key_id) = key["id"].as_u64() else {
+                    continue;
+                };
+                let account = account.to_owned();
+                let key_text = key_id.to_string();
+                let vm = self
+                    .transaction(component, move |tx| {
+                        let (id, account, key_text) =
+                            (id.clone(), account.clone(), key_text.clone());
+                        Box::pin(
+                            async move { tx.pay_first_ssh_cleanup(&id, &account, &key_text).await },
+                        )
+                    })
+                    .await?;
+                command["key_id"] = json!(key_id);
+                vm.is_some_and(|vm| {
+                    !resources
+                        .get(&vm)
+                        .is_some_and(|item| item["state"] == "provisioning")
+                })
+            } else {
+                self.transaction(component,move|tx|{let id=id.clone();Box::pin(async move{Ok(tx.rows("SELECT NOT EXISTS(SELECT 1 FROM provisiond.operations WHERE id::text=$1 AND status NOT IN ('succeeded','failed')) AND NOT EXISTS(SELECT 1 FROM provisiond.machines WHERE correlator_kind='operation_uuid' AND correlator_value=$1 AND state='provisioning')",&[&id]).await?[0].get::<_,bool>(0))})}).await?
+            };
+            if eligible {
+                let reply = self
+                    .reconciliation_call(component, d, descriptor, "/keys/delete", &command)
+                    .await?;
+                if pay_first && reply.is_err_and(|error| error.0["kind"] == "rate_limited") {
+                    break;
                 }
             }
         }

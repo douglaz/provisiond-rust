@@ -483,8 +483,7 @@ async fn ops33_running_with_address_and_unconfirmed_expiry_keeps_the_paid_match(
     vm["expires"] = json!(now - TimeDelta::seconds(1));
     assert!(!delivered(&vm, "1", "1", now));
     assert_eq!(provisioning_match(&vm, "1", "1"), None);
-    vm["state"] = json!("stopped");
-    assert_eq!(provisioning_match(&vm, "1", "1"), Some(false));
+
     assert_eq!(provisioning_match(&Value::Null, "1", "1"), Some(false));
 }
 

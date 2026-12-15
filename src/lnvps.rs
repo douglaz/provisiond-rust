@@ -187,6 +187,30 @@ impl Client {
         Ok(self.request("GET", SSH_KEYS_PATH, None).await?.data)
     }
 
+    /// PRV-9: the provider refuses removal while a VM still uses the registration.
+    pub(crate) async fn unused_ssh_keys(&self) -> Result<Vec<SshKey>> {
+        let reply = self
+            .request::<Vec<SshKeyUsage>>("GET", SSH_KEYS_PATH, None)
+            .await?;
+        Ok(reply
+            .data
+            .into_iter()
+            .filter(|entry| entry.vms.as_ref().is_some_and(Vec::is_empty))
+            .map(|entry| entry.key)
+            .collect())
+    }
+
+    pub(crate) async fn delete_ssh_key(&self, id: u64) -> Result<()> {
+        match self
+            .request::<()>("DELETE", &format!("{SSH_KEYS_PATH}/{id}"), None)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.0["kind"] == "not_found" => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn get_subscription(&self, id: &str) -> Result<Subscription> {
         let id = decimal_id(id)?;
         self.request::<Subscription>("GET", &format!("/api/v1/subscriptions/{id}"), None)
@@ -469,7 +493,7 @@ fn allowed_request(method: &str, path: &str) -> bool {
         | ("GET", ["", "api", "v1", "account", "credit"])
         | ("POST", ["", "api", "v1", "ssh-key" | "vm"]) => true,
         ("GET", ["", "api", "v1", "vm" | "subscriptions", id])
-        | ("DELETE", ["", "api", "v1", "vm", id])
+        | ("DELETE", ["", "api", "v1", "vm" | "ssh-key", id])
         | ("GET", ["", "api", "v1", "vm", id, "renew"])
         | ("GET", ["", "api", "v1", "subscriptions", id, "payments"])
         | ("PATCH", ["", "api", "v1", "subscriptions", id]) => decimal_id(id).is_ok(),
@@ -893,6 +917,13 @@ pub struct Image {
 pub struct SshKey {
     pub id: u64,
     pub name: String,
+}
+
+#[derive(Deserialize)]
+struct SshKeyUsage {
+    #[serde(flatten)]
+    key: SshKey,
+    vms: Option<Vec<u64>>,
 }
 
 #[derive(Serialize, Deserialize)]

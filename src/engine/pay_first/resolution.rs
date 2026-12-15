@@ -107,8 +107,10 @@ fn payment_evidence(history: &Value, page: &Value, read_started: DateTime<Utc>) 
     let known_hash = invoice["decoded"]["payment_hash"]
         .as_str()
         .filter(|_| history["payable"]["status"] == "payable");
-    let empty = Vec::new();
-    let payments = page["payments"].as_array().unwrap_or(&empty);
+    let payments = page["payments"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let paid: Vec<_> = payments.iter().filter(|row| row["paid"] == true).collect();
     let matched = known_hash.is_some_and(|hash| paid.iter().any(|row| row["id"] == hash));
     let known_paid = prior["paid_seen"] == true || history["payment"]["status"] == "paid";

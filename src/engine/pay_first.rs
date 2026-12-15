@@ -203,7 +203,7 @@ async fn run(
         "ssh_key",
         "/keys",
         json!({"public_key":terms.public_key}),
-        |v| Some(json!({"id":v["id"].as_u64()?})),
+        |v| Some(json!({"id":v["id"].as_u64()?,"provider_account":v["provider_account"]})),
     )
     .await
     {

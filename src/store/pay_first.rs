@@ -312,6 +312,30 @@ impl Transaction {
         Ok(())
     }
 
+    /// PRV-9: match the registered key ID and account against durable ownership.
+    /// The result carries the ordered VM ID when an order reply was retained.
+    pub(crate) async fn pay_first_ssh_cleanup(
+        &mut self,
+        operation: &str,
+        account: &str,
+        key_id: &str,
+    ) -> Result<Option<String>> {
+        let rows = self
+            .rows(
+                "SELECT COALESCE(vm.outcome->>'vm_id','')
+                 FROM provisiond.pay_first_steps k
+                 LEFT JOIN provisiond.operations o ON o.id=k.operation_id
+                 LEFT JOIN provisiond.pay_first_steps vm
+                     ON vm.operation_id=k.operation_id AND vm.step='order'
+                 WHERE k.operation_id=$1::text::uuid AND k.step='ssh_key' AND k.outcome->>'id'=$3
+                   AND ((o.provider_account=$2 AND o.kind='create' AND o.status IN ('succeeded','failed'))
+                        OR (o.id IS NULL AND k.outcome->>'provider_account'=$2))",
+                &[&operation, &account, &key_id],
+            )
+            .await?;
+        Ok(rows.first().map(|row| row.get(0)))
+    }
+
     /// LDG-39/66: a pay-first loss carries the exact invoice amount in millisatoshis.
     /// The opening conversion is the unit identity (one sat per 1,000 msat).
     pub(crate) async fn pay_first_deficiency(

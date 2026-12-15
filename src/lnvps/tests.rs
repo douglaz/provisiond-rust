@@ -438,7 +438,7 @@ fn prv13_prv51_adapter_allows_only_the_declared_calls() {
         ("DELETE", "/api/v1/vm"),
         ("DELETE", "/api/v1/vm/abc"),
         ("DELETE", "/api/v1/vm/1/renew"),
-        ("DELETE", "/api/v1/ssh-key/1"),
+        ("DELETE", "/api/v1/ssh-key/invalid"),
         ("PATCH", "/api/v1/account/credit"),
         ("POST", "/api/v1/account/credit/topup"),
         ("GET", "/api/v1/account/credit/events"),
@@ -452,5 +452,6 @@ fn prv13_prv51_adapter_allows_only_the_declared_calls() {
     }
     assert!(allowed_request("GET", "/api/v1/vm/1/renew"));
     assert!(allowed_request("DELETE", "/api/v1/vm/1"));
+    assert!(allowed_request("DELETE", "/api/v1/ssh-key/1"));
     assert!(allowed_request("GET", "/api/v1/account/credit"));
 }

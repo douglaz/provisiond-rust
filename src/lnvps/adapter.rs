@@ -46,7 +46,7 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
                 "correlator": channel.correlator,
                 "offer_is_resource": channel.offer_is_resource,
                 "order_budget": {"limit": channel.order_budget.limit, "per_seconds": channel.order_budget.per},
-                "temporary_keys": false,
+                "temporary_keys": true,
                 "stop_cost": declared.stop_cost,
                 "delete_shape": declared.delete_shape,
                 "delete_seconds": delete_seconds,
