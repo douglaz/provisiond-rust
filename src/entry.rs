@@ -90,6 +90,26 @@ pub fn local_api_store(process: Arc<Process>, trace: Trace) -> Result<Store> {
     let (read, write) = pool_sizes(API_READ_REQUESTS, API_WRITE_REQUESTS, API_PERIODIC);
     local_store_sized(process, trace, read, write)
 }
+/// OVR-19, OPS-32/51 and LDG-74: load both periodic settings before taking the startup lock.
+pub fn local_engine_intervals() -> Result<(crate::engine::ListingRefresh, Duration)> {
+    let parameters = crate::local::Parameters::load()?;
+    let sweep_seconds = parameters.n("account_sweep_seconds");
+    ensure!(
+        (1..=crate::wire::SAFE_INTEGER).contains(&sweep_seconds),
+        "missing or invalid parameter account_sweep_seconds"
+    );
+    let sweep_interval = Duration::from_secs(sweep_seconds as u64);
+    ensure!(
+        tokio::time::Instant::now()
+            .checked_add(sweep_interval)
+            .is_some(),
+        "missing or invalid parameter account_sweep_seconds"
+    );
+    Ok((
+        crate::engine::ListingRefresh::from_parameters(&parameters)?,
+        sweep_interval,
+    ))
+}
 /// The engine: its stated workers plus its periodic components.
 pub fn local_engine_store(process: Arc<Process>, trace: Trace) -> Result<Store> {
     let workers = env::var("PROVISIOND_WORKERS")

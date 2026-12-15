@@ -89,11 +89,14 @@ incremental_outage_cost(T) = outage_scenario_cost(T) - normal_control_scenario_c
 
 For each machine or attachment, clip the elapsed interval at the earlier of the
 horizon and its already accepted stop. The normal run also clips at the normal
-schedule's effective time if earlier. Charge the first whole unit at the larger of its
-price and floor even if the resource stops at hour zero. Charge each subsequent
-whole unit as soon as it starts. For exact elapsed billing, multiply by the elapsed
-span and add any first-unit floor once. That zero-length unit buys no time. The
-first unit and a fee outstanding at hour zero remain due in both schedules. A later fixed fee applies once if its
+schedule's effective time if earlier. A machine owes its prepaid first whole unit at
+the larger of its price and floor, including at an hour-zero stop. A whole-unit
+attachment stopped at hour zero owes only the minimum specified by its terms.
+When time accrues, charge the first whole unit at the larger of its price and floor,
+then charge each subsequent whole unit as soon as it starts. For exact elapsed
+billing, multiply by the elapsed span and add any first-unit floor once. That
+zero-length unit buys no time. A fee outstanding at hour zero remains due in both
+schedules. A later fixed fee applies once if its
 due time precedes the resource's effective stop and the outage horizon. The model
 assumes no new resources start during the outage. Use exact fractions throughout
 and round up to whole minor units once per currency for each displayed money

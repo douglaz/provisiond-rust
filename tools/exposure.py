@@ -123,15 +123,17 @@ def cost(item, hours, *stops):
     # PRV-13/45: each subject has its own effective stop. PRV-44: model the
     # selected contract's elapsed/whole units and the first unit's price floor.
     elapsed = min((hours, *(stop for stop in stops if stop is not None)))
-    # PRV-13b: the landed order owes its setup fee and its first unit even at an onset stop.
+    # PRV-13b and LDG-38: only a machine owes the prepaid first unit at an onset stop.
     fee = item["fee"] if item["fee_due"] == 0 or item["fee_due"] < elapsed else 0
     rate, unit, floor = item["hourly_rate"], item["unit"], item["floor"]
-    if unit:
+    if not unit:
+        running = floor + elapsed * rate
+    elif elapsed or item["parent"] is None:
         unit_price = unit * rate
         subsequent_units = max(0, ceil(elapsed / unit) - 1)
         running = max(floor, unit_price) + subsequent_units * unit_price
     else:
-        running = floor + elapsed * rate
+        running = floor
     return running + fee
 
 

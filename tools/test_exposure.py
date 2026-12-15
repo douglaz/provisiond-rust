@@ -82,6 +82,14 @@ class ExposureTest(unittest.TestCase):
         small["scheduled_stop"]["effective_hour"] = 0
         self.assertEqual(self.amounts(), [(3, 0), (3, 0), (3, 0), (3, 0)])
 
+    def test_prv_13b_attachment_owes_only_its_own_minimum_at_onset(self):
+        volume = self.data["fleet"]["large-volume"]
+        volume["billing"].update(rule="whole_unit", unit_hours="1")
+        self.data["normal_schedule"] = {"large-volume": {"effective_hour": 0}}
+        self.assertEqual(self.amounts()[0], (19, 1))
+        volume["billing"]["first_unit_floor_minor"] = "2"
+        self.assertEqual(self.amounts()[0], (20, 0))
+
     def test_increment_never_exceeds_gross_or_charges_when_no_change_is_due(self):
         self.data["normal_schedule"] = {}
         self.assertEqual(self.amounts(), [(19, 0), (49, 0), (157, 0), (319, 0)])

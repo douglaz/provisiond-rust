@@ -544,9 +544,18 @@ impl Engine {
                     last_error.as_ref(),
                 );
             }
-            #[cfg(feature = "store-test-hooks")]
-            component.trace(json!({"event":"claim_attempt_started"}));
+            self.test_boundary("claim_attempt").await;
             self.database.ensure_new_work()?;
+            #[cfg(feature = "store-test-hooks")]
+            {
+                // OPS-47: order the attempt trace against startup lock loss.
+                let loss = self.database.lock_loss_state();
+                ensure!(
+                    loss.is_none(),
+                    "engine stopping: no claims or periodic passes"
+                );
+                component.trace(json!({"event":"claim_attempt_started"}));
+            }
             let started = Instant::now();
             let attempt = async {
                 let mut tx = component.begin_new_work().await?;

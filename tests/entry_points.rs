@@ -208,3 +208,54 @@ fn shipped_api_unit_passes_operator_tokens_as_credentials() {
         assert!(runbook.contains(text), "runbook: {text}");
     }
 }
+
+/// OVR-19/OPS-32: an invalid account sweep interval refuses engine startup.
+#[test]
+fn engine_refuses_an_invalid_account_sweep_interval() {
+    let profile = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("account-sweep-{}.json", std::process::id()));
+    let mut settings = serde_json::json!({
+        "activation_sats": 100, "deposit_seconds": 3600, "finality_seconds": 600,
+        "tenant_seconds": 10800, "pending_limit": 64, "admission_delay_ms": 50,
+        "admission_validity_seconds": 60, "admission_capacity": 256, "source_concurrency": 2,
+        "rate_interval_ms": 1000, "read_limit": 1000, "write_limit": 1000,
+        "created_limit": 100, "spend_limit": 1000000, "ceiling_seconds": 3600,
+        "retention_seconds": 86400, "receipt_seconds": 86400, "listing_age_seconds": 3600,
+        "listing_refresh_seconds": 1800, "lightning_floor_sats": 1, "onchain_floor_sats": 20,
+        "confirmation_depth": 2
+    });
+    let database = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve fixture port");
+    let port = database.local_addr().expect("fixture address").port();
+    let database_url =
+        format!("host=127.0.0.1 port={port} user=app dbname=postgres sslmode=disable");
+    let setting = "account_sweep_seconds";
+    for invalid in [
+        None,
+        Some(serde_json::json!(0)),
+        Some(serde_json::json!(1.5)),
+    ] {
+        if let Some(value) = invalid {
+            settings[setting] = value;
+        }
+        std::fs::write(&profile, settings.to_string()).expect("write profile fixture");
+
+        let output = Command::new(env!("CARGO_BIN_EXE_engine"))
+            .env_clear()
+            .env("PROVISIOND_PROFILE", "local-simulator")
+            .env("PROVISIOND_LOCAL_PARAMETERS", &profile)
+            .env("PROVISIOND_STARTUP_WAIT_MS", "500")
+            .env("PROVISIOND_DATABASE_URL", &database_url)
+            .env("PROVISIOND_STANDBY_NAME", "provisiond_sync")
+            .env("PROVISIOND_STANDBY_ROLE", "replicator")
+            .env("PROVISIOND_STANDBY_ADDRESS", "127.0.0.1")
+            .output()
+            .expect("start engine with invalid profile");
+        std::fs::remove_file(&profile).expect("remove profile fixture");
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("missing or invalid parameter account_sweep_seconds"),
+            "OVR-19 must refuse the sweep setting before opening a connection: {stderr}"
+        );
+    }
+}

@@ -38,7 +38,10 @@ Before this procedure, or any start of a component, uses a database that a build
    change both unit names and event filenames to match the templates' `%i` specifier.
 
    Template configuration files are `%h/.config/provisiond/local-engine.env` and
-   `local-api.env`.
+   `local-api.env`. In the engine's `PROVISIOND_LOCAL_PARAMETERS` JSON file, set
+   `account_sweep_seconds` to a positive whole number of seconds (OVR-19,
+   OPS-32, LDG-74). Use `1` for the existing local profile. The engine refuses
+   startup before acquiring its lock if the value is missing or invalid.
 
    The units take the database address (`PROVISIOND_DATABASE_URL`, which can carry the password)
    only as a systemd credential, never from those files (SEC-3, pvr-w6nq). Put each component's

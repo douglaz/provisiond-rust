@@ -17,7 +17,7 @@ async fn main() {
         let wait = startup_milliseconds(&std::env::var("PROVISIOND_STARTUP_WAIT_MS")?)?;
         // OVR-19, OPS-51 (D-94): the profile's offer-listing refresh interval is validated with
         // the rest of the profile before the startup lock, the generation advance or any claim.
-        let refresh = ListingRefresh::from_profile()?;
+        let (refresh, sweep_interval) = entry::local_engine_intervals()?;
         entry::continue_pre_lock(&store, trace).await?;
         let engine = Engine::start(
             store,
@@ -32,7 +32,7 @@ async fn main() {
         // claim COMMIT. Keep both futures alive until whole-process exit: neither
         // a pending claim receipt nor its sent transaction is a shutdown lever.
         let dispatch = dispatch(engine.clone(), dispatcher.clone());
-        let reconciliation = reconcile(engine.clone(), dispatcher.clone());
+        let reconciliation = reconcile(engine.clone(), dispatcher.clone(), sweep_interval);
         let listings = refresh_listings(engine.clone(), dispatcher, refresh);
         let observation = observe(engine.clone());
         let controls = test_stops(engine);
@@ -76,12 +76,41 @@ async fn main() {
 async fn reconcile(
     engine: Arc<Engine>,
     dispatcher: Arc<provisiond::engine::Dispatcher>,
+    sweep_interval: Duration,
 ) -> anyhow::Result<()> {
+    use tokio::time::{Instant, sleep_until};
+
+    // OPS-27/32/33 and LDG-74: share the periodic checkout and track each
+    // scheduled wait independently. On equal deadlines resolve evidence first.
+    let resolution_interval = Duration::from_secs(1);
+    let now = Instant::now();
+    let mut next_resolution = now + resolution_interval;
+    let mut next_sweep = now + sweep_interval;
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        if let Err(error) = engine.reconcile(&dispatcher).await {
+        sleep_until(next_resolution.min(next_sweep)).await;
+        let now = Instant::now();
+        let resolve = now >= next_resolution;
+        let sweep = now >= next_sweep;
+        let result = async {
+            if resolve {
+                engine.reconcile_operations(&dispatcher).await?;
+            }
+            if sweep {
+                engine.sweep_accounts(&dispatcher).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
             engine.observe_lock().await?;
             return Err(error);
+        }
+        let finished = Instant::now();
+        if resolve {
+            next_resolution = finished + resolution_interval;
+        }
+        if sweep {
+            next_sweep = finished + sweep_interval;
         }
     }
 }

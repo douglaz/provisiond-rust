@@ -308,6 +308,11 @@ impl Engine {
     /// OPS-47/50/49: supervised periodic work uses generation-first transactions
     /// and refuses a new pass after detected lifetime-lock loss.
     pub async fn reconcile(&self, d: &Dispatcher) -> Result<()> {
+        self.reconcile_operations(d).await?;
+        self.sweep_accounts(d).await
+    }
+
+    pub async fn reconcile_operations(&self, d: &Dispatcher) -> Result<()> {
         self.database.ensure_new_work()?;
         // OPS-32/LDG-69: no worker permit or machine hold is acquired, and no
         // pool checkout is retained across the provider reads below. STO-55: this
@@ -368,6 +373,13 @@ impl Engine {
             }
             Ok(())
         })).await?;
+        Ok(())
+    }
+
+    /// OPS-32/47: run the scheduled account pass in the shared periodic reservation.
+    pub async fn sweep_accounts(&self, d: &Dispatcher) -> Result<()> {
+        self.database.ensure_new_work()?;
+        let component = self.database.periodic_component();
         for (account, descriptor) in &d.catalog {
             self.database.ensure_new_work()?;
             let account_owned = account.clone();

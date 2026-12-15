@@ -201,6 +201,29 @@ def queued_claim(h,defect=None,only=None):
             assert h.sql(f"SELECT status||':'||claim_number FROM provisiond.operations WHERE id='{queued}'")=='queued:0'
         assert h.sql(f"SELECT status FROM provisiond.operations WHERE id='{active}'")=='failed'
     h.results.append(dict(test='queued-claim-lock-loss',result='pass',arms='entry mutex and pool waits refused before BEGIN; already-dispatched claim retains stop ownership'))
+    if only is None:
+        lock_loss_before_claim_attempt(h)
+
+
+def lock_loss_before_claim_attempt(h):
+    """OPS-47: an owner submitted before detection must not announce a later attempt."""
+    empty_queue(h)
+    operation = enqueue(h, 'claim-before-attempt-loss', 'claim-before-attempt-loss')
+    probe = core_probe(h, boundary='claim_attempt')
+    startup = probe.command('engine_start')['value']
+    probe.command('claim_start')
+    held(probe, 'claim_attempt')
+    terminate_lock(h, probe, startup['lock_pid'])
+    probe.command('new_work', ok=False)
+    loss = next(i for i, event in enumerate(probe.events) if event.get('event') == 'startup_lock_lost')
+    probe.command('boundary_release')
+    refused = probe.command('claim_join', ok=False)
+    probe.finish()
+    assert 'no claims or periodic passes' in refused['error']
+    assert h.sql(f"SELECT status||':'||claim_number FROM provisiond.operations WHERE id='{operation}'") == 'queued:0'
+    assert not any(event.get('event') == 'claim_attempt_started' for event in probe.events[loss + 1:]), (
+        'OPS-47 claim attempt was reported after lock loss')
+    h.results.append(dict(test='claim-attempt-lock-loss-order', result='pass'))
 
 
 def displaced_record(h,defect=None):
