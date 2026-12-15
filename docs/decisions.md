@@ -6771,8 +6771,10 @@ keys is needed for the rest of PRV-9. [Pinned delete handler](https://github.com
 OPS-49 and STO-7 exclude actual synchronous standby wait time. The W5 observer
 failure fixture records a wait during an observation gap and an ordinary
 exhaustion exit. D-37's stock PostgreSQL observer measures matching intervals and
-charges the gaps. pvr-5ejq stays open for a decision on measuring the full wait or
-amending the specification's treatment of observation gaps. The fixture continues
+charges the gaps. The specification amendment merged as douglaz/provisiond#85
+(`c9576e7`) settles pvr-5ejq: standby wait the observer did not sample may count
+against the store retry bound. Citing it from the conformance map waits for the
+specification pin to move past `3e5fb44` (pvr-rpdq). The fixture continues
 to require evidence of the existing exhaustion and exactly one settlement.
 [Recorded accounting exercise](../evidence/w5/accounting.json).
 
