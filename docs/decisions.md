@@ -1,7 +1,7 @@
 # Implementation decisions
 
 This file records implementation and operating choices the pinned specification
-(`douglaz/provisiond@3e5fb4446a957ce8d9c55d9cc903dee1111b273e`) leaves open. A decision here never
+(`douglaz/provisiond@2be7224d83de08cdd40ace298cb7a60d77e960c5`) leaves open. A decision here never
 creates or changes a provisiond requirement. If a choice turns out to need a requirement change, stop
 the affected path and raise it against the specification instead.
 
@@ -6768,14 +6768,13 @@ the provider keeps bound after settlement and keys whose ownership evidence was
 lost. A supported key-detach operation or a specification decision about bound
 keys is needed for the rest of PRV-9. [Pinned delete handler](https://github.com/LNVPS/api/blob/4da5d8a2a28a7dd72567e1cc1ecbc0b2c4191d1b/lnvps_api/src/api/routes.rs#L1405-L1426).
 
-OPS-49 and STO-7 exclude actual synchronous standby wait time. The W5 observer
-failure fixture records a wait during an observation gap and an ordinary
-exhaustion exit. D-37's stock PostgreSQL observer measures matching intervals and
-charges the gaps. The specification amendment merged as douglaz/provisiond#85
-(`c9576e7`) settles pvr-5ejq: standby wait the observer did not sample may count
-against the store retry bound. Citing it from the conformance map waits for the
-specification pin to move past `3e5fb44` (pvr-rpdq). The fixture continues
-to require evidence of the existing exhaustion and exactly one settlement.
+[OPS-49](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/03-operation-lifecycle.md#L1996) excludes observed synchronous standby wait from retry accounting and allows
+unsampled wait to count. [STO-7](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/05-persistence.md#L180) excludes the standby wait from the store-call deadline
+and keeps ownership of a sent COMMIT. The W5 observer failure fixture records a wait during
+an observation gap and one ordinary alarmed retry-budget exit, followed by exactly one settlement.
+D-37's stock PostgreSQL observer measures attributed intervals and charges the gaps. The
+amendment merged in douglaz/provisiond#85 (`c9576e7`) settles pvr-5ejq. The repin to
+`2be7224` closes the citation follow-up pvr-rpdq.
 [Recorded accounting exercise](../evidence/w5/accounting.json).
 
 The blocking tier runs Python units and one private PostgreSQL smoke. The
