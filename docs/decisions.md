@@ -6802,3 +6802,49 @@ physical checkout. Two `--phase w5 --case w5_retained_checkouts --jobs 1
 --seed 20261124` runs exited 0 with the corrected fixture. The
 `w5-retained-checkouts-final1` and `w5-retained-checkouts-final2` manifests
 record each case.
+
+### D-107. Internal pilot preparation on loopback
+
+**2026-12-16.** The configuration loader applies the per-account `allow_orders` flag before
+validating the effective descriptor. When disabled, the descriptor keeps read and delete
+capabilities and omits virtual ordering. Effective descriptors retained in accepted-price
+records still use the existing validator. The API and engine share the loader. A create
+admitted with ordering enabled and queued through restart fails at claim step 3. The existing
+machine can still refresh and delete. [DOM-16](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/01-domain-model.md#L611),
+[OPS-43 step 3](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/03-operation-lifecycle.md#L814),
+[CNF-55](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/10-conformance-checklist.md#L379).
+
+The specification moves from `3e5fb44` to `2be7224`. The lock records 20 checked source
+blobs, SHA-256 hashes and byte counts. D-106 and the W5 map row cite the revised treatment
+of unsampled standby wait and ordinary retry-budget exhaustion. [OPS-49](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/03-operation-lifecycle.md#L1996),
+[STO-7](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/05-persistence.md#L180),
+[CNF-294](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/10-conformance-checklist.md#L2051).
+
+The fixture engine uses the provider's loopback NIP-98 signer. A simulated wallet in the
+separate test controller uses a read-only PostgreSQL session and approval tied to the
+operation and payment hash. It refused the same invoice before the payable record existed,
+and a separate 9,999-sat budget refused it after recording. With a fixed 10,001-sat cap,
+the wallet recorded a single simulated outgoing payment of 10,000 sat plus a 1-sat fee
+and refused a replay. The provider received one order and issued one invoice. One
+first-unit debit posted after the provider recorded payment and delivered the machine.
+
+After restart with ordering disabled, the API refused a fresh create and the machine
+refreshed. The operation-tagged SSH registration remained while the VM referenced it.
+After the customer delete and a direct HTTP 404 from the provider fixture, an account
+sweep deleted the registration once. The unrelated registrations in the paid-reserve
+fixture survived. pvr-tb4o remains open for bound keys and missing ownership evidence.
+The rehearse-and-stop cases cover a subset of the pilot and pay-first assertions. Hosted
+facts, live payer operation, full admission and provider-payables accrual remain open.
+[OVR-20](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/00-overview.md#L368),
+[CNF-374](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/10-conformance-checklist.md#L4893),
+[CNF-375](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/10-conformance-checklist.md#L4980),
+[PRV-9](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L157).
+
+With Rust 1.97.1, PostgreSQL 18.6 and Python 3.14.7, the recorded checks were:
+
+- `nix --offline develop --command python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py -k test_stop_lever_refuses_queued_simulator_order`
+  exited 1 in 71.205 seconds on the original runtime at API startup with the intended
+  descriptor refusal. It exited 0 in 67.430 seconds after the stop-lever change. Both used
+  the disk-backed PostgreSQL fixture.
+- `nix --offline develop --command python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py`
+  exited 0 in 34.839 seconds with seven tests and an isolated tmpfs PostgreSQL root.

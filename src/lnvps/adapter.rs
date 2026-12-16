@@ -54,16 +54,14 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
                 "currency": "BTC",
             }))?,
         );
+    } else if config["allow_orders"] == false
+        && let Some(capabilities) = descriptor["capabilities"].as_array_mut()
+    {
+        // DOM-16: a simulator configuration lists the capabilities it supports.
+        // The effective descriptor exposes ordering only while the account has opted in.
+        capabilities.retain(|capability| capability != "provision_virtual");
     }
     crate::pricing::validate_descriptor(&descriptor)?;
-    // DOM-16: the simulator stores its supported capabilities in configuration.
-    // Apply the opt-in after validation so malformed declarations still fail startup.
-    if descriptor["allow_orders"] == false {
-        descriptor["capabilities"]
-            .as_array_mut()
-            .expect("validated capabilities")
-            .retain(|capability| capability != "provision_virtual");
-    }
     Ok(descriptor)
 }
 

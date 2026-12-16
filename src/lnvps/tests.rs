@@ -361,6 +361,10 @@ fn dom16_disabled_account_keeps_read_and_delete_capabilities() {
     });
     assert_eq!(engine_descriptor("lab", &config).unwrap(), config);
     config["allow_orders"] = json!(false);
+    assert!(
+        crate::pricing::validate_descriptor(&config).is_err(),
+        "a persisted effective descriptor must not retain disabled ordering"
+    );
     assert_eq!(
         engine_descriptor("lab", &config).unwrap()["capabilities"],
         json!(["list_offers", "delete_machine"])

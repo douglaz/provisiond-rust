@@ -24,6 +24,11 @@ The local LNVPS journeys cover selected [CNF-375](https://github.com/douglaz/pro
 The standalone probe and named journey exercise the first-contact request for [CNF-376](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/10-conformance-checklist.md#L5033).
 Full checklist evidence for both items remains open.
 
+The M4 loopback rehearsal exercised a fixed simulated wallet cap outside the engine, refused
+unrecorded and over-cap payments, and settled a single LNVPS machine. With ordering disabled,
+a new create was refused and the existing machine could refresh and delete. The sweep removed
+its operation-tagged key after confirmed VM absence. [D-107](decisions.md#d-107-internal-pilot-preparation-on-loopback).
+
 ## What exists
 
 | Category | Contents | Status |
