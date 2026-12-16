@@ -6825,16 +6825,22 @@ separate test controller uses a read-only PostgreSQL session and approval tied t
 operation and payment hash. It refused the same invoice before the payable record existed,
 and a separate 9,999-sat budget refused it after recording. With a fixed 10,001-sat cap,
 the wallet recorded a single simulated outgoing payment of 10,000 sat plus a 1-sat fee
-and refused a replay. The provider received one order and issued one invoice. One
-first-unit debit posted after the provider recorded payment and delivered the machine.
+and refused a replay. The provider received one order and issued one invoice. The test
+exposed the delivered VM while the provider still reported the invoice unpaid and checked
+for no recorded payment, attached machine or debit after an unpaid polling cycle. One
+first-unit debit posted once the provider confirmed payment.
 
 After restart with ordering disabled, the API refused a fresh create and the machine
 refreshed. The operation-tagged SSH registration remained while the VM referenced it.
 After the customer delete and a direct HTTP 404 from the provider fixture, an account
 sweep deleted the registration once. The unrelated registrations in the paid-reserve
 fixture survived. pvr-tb4o remains open for bound keys and missing ownership evidence.
-The rehearse-and-stop cases cover a subset of the pilot and pay-first assertions. Hosted
-facts, live payer operation, full admission and provider-payables accrual remain open.
+The rehearsal covers selected pilot and pay-first assertions. Hosted facts, live payer
+operation and full admission remain open. The preexisting gap in retained cost attribution
+and order-only payables coverage remains open in pvr-17vs.
+[STO-61](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/05-persistence.md#L641),
+[LDG-75](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/12-billing-and-ledger.md#L2158).
+
 [OVR-20](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/00-overview.md#L368),
 [CNF-374](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/10-conformance-checklist.md#L4893),
 [CNF-375](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/10-conformance-checklist.md#L4980),
@@ -6848,3 +6854,7 @@ With Rust 1.97.1, PostgreSQL 18.6 and Python 3.14.7, the recorded checks were:
   the disk-backed PostgreSQL fixture.
 - `nix --offline develop --command python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py`
   exited 0 in 34.839 seconds with seven tests and an isolated tmpfs PostgreSQL root.
+- `nix --offline develop --command python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py -k test_internal_pilot_payer_stop_and_cleanup`
+  exited 1 in 36.076 seconds at the unpaid assertion with a deliberately faulty worker that
+  accepted delivery as payment evidence. The seven-test command above then exited 0 in
+  57.845 seconds with the branch runtime, a fresh Cargo target and isolated tmpfs PostgreSQL.

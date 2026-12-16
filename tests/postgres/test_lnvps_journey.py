@@ -22,10 +22,12 @@ from w6 import deletion, operator
 from workflow import Workflow
 
 
-def paid_reserve_after_worker(w, journey, upstream, expires, payment_hash):
+def paid_reserve_after_worker(journey, upstream):
     """OPS-33/LDG-39: continue from the matching paid provisioning step of the Rust case."""
-    tenant = journey.tenant
+    w, tenant = journey.workflow, journey.tenant
     offer = journey.offer
+    expires = upstream.expires
+    payment_hash, _, _ = upstream.invoice
     body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
                 max_commitment_sats=15_000)
     before = journey.money_rows()
@@ -361,7 +363,7 @@ class LnvpsJourneyTests(unittest.TestCase):
     @iteration_only
     def test_paid_reserve_survives_expiry_gap_through_settlement(self):
         with lnvps_database(paid=True) as (journey, upstream):
-            paid_reserve_after_worker(journey.workflow, journey, upstream, upstream.expires, upstream.invoice[0])
+            paid_reserve_after_worker(journey, upstream)
 
     @iteration_only
     def test_internal_pilot_payer_stop_and_cleanup(self):
@@ -400,13 +402,17 @@ class LnvpsJourneyTests(unittest.TestCase):
             assert funded.payments == {payment_hash: 10_001}
             assert funded.pay(op, approval, upstream.invoice) == 'duplicate'
 
+            # CNF-375: a simulated wallet success and a delivered VM still need
+            # provider payment evidence. The second poll follows handling of the
+            # first unpaid reply. Also stop waiting if a faulty worker records payment.
+            upstream.stage = 'delivered'
             payment_read = ('GET', '/api/v1/subscriptions/1/payments', 200)
             reads = upstream.requests[payment_read]
-            eventually(lambda: upstream.requests[payment_read] > reads)
+            eventually(lambda: upstream.requests[payment_read] >= reads + 2 or 'payment' in journey.steps_for(op))
+            assert 'payment' not in journey.steps_for(op), 'provider still lists the invoice as unpaid'
             unpaid = snapshot(w, op)
             assert unpaid['operation']['status'] == 'running' and not unpaid['ledger'] and not unpaid['machines']
             upstream.paid = True
-            upstream.stage = 'delivered'
             w.wait_status(op, 'succeeded')
             settled = snapshot(w, op)
             (machine,), (debit,) = settled['machines'], appended_ledger(before, journey.money_rows())
