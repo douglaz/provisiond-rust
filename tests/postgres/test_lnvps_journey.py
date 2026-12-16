@@ -1,4 +1,6 @@
-"""Local checks for launching and resuming the LNVPS journey."""
+"""Offline checks for the stop lever and the LNVPS journey."""
+from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -13,16 +15,19 @@ from uuid import UUID
 
 import harness
 from harness import Harness, eventually
-from journey import Journey, LnvpsJourney, LnvpsWorkflow, appended_ledger
+from journey import LNVPS_INVOICE_QUERY, Journey, LnvpsJourney, LnvpsWorkflow, appended_ledger
 from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
 from w5 import snapshot
-from w6 import operator
+from w6 import deletion, operator
+from workflow import Workflow
 
 
-def paid_reserve_after_worker(w, journey, upstream, expires, payment_hash):
+def paid_reserve_after_worker(journey, upstream):
     """OPS-33/LDG-39: continue from the matching paid provisioning step of the Rust case."""
-    tenant = journey.tenant
+    w, tenant = journey.workflow, journey.tenant
     offer = journey.offer
+    expires = upstream.expires
+    payment_hash, _, _ = upstream.invoice
     body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
                 max_commitment_sats=15_000)
     before = journey.money_rows()
@@ -105,98 +110,353 @@ def paid_reserve_after_worker(w, journey, upstream, expires, payment_hash):
     assert set(upstream.keys) == {2, 3}, 'PRV-9 must retain keys without registration evidence'
 
 
-class LnvpsJourneyTests(unittest.TestCase):
-    @unittest.skipIf(os.environ.get('PROVISIOND_BLOCKING_UNITS') == '1',
-                     'real PostgreSQL journey runs in the iteration gate')
-    def test_paid_reserve_survives_expiry_gap_through_settlement(self):
-        expires = (datetime.now(timezone.utc) + timedelta(days=30)).replace(microsecond=0).isoformat()
-        payment_hash = 'a' * 64
-        upstream = SimpleNamespace(stage='incomplete', keys={}, deleted_keys=[], vm_delete_started=False)
-        template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
-                        cost_plan=dict(currency='BTC', amount=10_000_000, interval_amount=1, interval_type='month'))
-        payments = dict(data=[dict(id=payment_hash, subscription_id=1, expires=expires, is_paid=True)],
-                        total=1, limit=50, offset=0)
-        vm = dict(id=1, template=template, image=dict(id=1), ssh_key=dict(id=1), subscription_id=1,
-                  created=datetime.now(timezone.utc).isoformat(), mac_address='02:00:00:00:00:01',
-                  status=dict(state='running'),
-                  ip_assignments=[dict(ip='192.0.2.1/24')])
+iteration_only = unittest.skipIf(os.environ.get('PROVISIOND_BLOCKING_UNITS') == '1',
+                                 'real PostgreSQL journey runs in the iteration gate')
 
-        class Provider(BaseHTTPRequestHandler):
-            protocol_version = 'HTTP/1.1'
 
-            def log_message(self, *_):
-                pass
+@contextmanager
+def journey_database():
+    cache = journey_target(os.environ.get('CARGO_TARGET_DIR', 'target'))
+    ready = cache / WARM_BUILD / 'ready.json'
+    prepared = ready.exists() and json.loads(ready.read_text())['source'] == checkout_identity()
+    root = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
+    unit = os.environ['PROVISIOND_HARNESS_UNIT']
+    with patch.multiple(harness, ROOT=root, UNIT=unit), \
+            invocation(root, 1, journey_variant='default', prepared=prepared), worker_slot():
+        yield Harness('journey', 20261124)
 
-            def reply(self, status, value):
-                encoded = json.dumps(value).encode()
-                self.send_response(status)
-                self.send_header('Content-Length', str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
 
-            def do_GET(self):
-                stage = upstream.stage
-                if self.path == '/api/v1/ssh-key':
-                    keys = [dict(id=key, name=name, vms=[1] if key == 1 and stage == 'delivered' else [])
-                            for key, name in upstream.keys.items()]
-                    self.reply(200, dict(data=keys))
-                    return
-                if self.path == '/api/v1/subscriptions/1/payments':
-                    self.reply(200, payments)
-                    return
+def disable_orders(w, account):
+    w.stop_engine()
+    w.stop_api()
+    w.h.sql(f"""UPDATE provisiond.provider_accounts
+        SET descriptor=jsonb_set(descriptor, '{{allow_orders}}', 'false')
+        WHERE account='{account}'""")
+    # Restart the API with the retained accounts, offers and machine rows.
+    Workflow.launch_api(w)
+    w.start_engine()
+
+
+def assert_create_disabled(w, tenant, body):
+    result = w.request('POST', '/v1/machines', body, tenant, 'stopped-new', status=501)
+    error = result['error']
+    assert error['kind'] == 'unsupported' and error['retryable'] is False
+    assert error['details'] == dict(provider_account=tenant['account'], capability='provision_virtual')
+
+
+# OVR-20 / PRV-51 / CNF-375. This wallet lives in the test controller.
+# The simulated provider reveals settlement only when the test publishes it.
+class SimulatedPayer:
+    def __init__(self, cap_sats, read_payable):
+        self.cap_sats = cap_sats
+        self.read_payable = read_payable
+        self.payments = {}
+
+    def pay(self, operation, approval, invoice):
+        payment_hash, encoded, amount_msat = invoice
+        if approval != (operation, payment_hash):
+            return 'unapproved'
+        record = self.read_payable(operation)
+        if record is None or record['encoded_invoice'] != encoded:
+            return 'unrecorded'
+        decoded = record['decoded']
+        if (decoded['payment_hash'], decoded['amount_msat'], decoded['network']) != (
+                payment_hash, amount_msat, 'regtest'):
+            return 'mismatch'
+        if payment_hash in self.payments:
+            return 'duplicate'
+        # Round the outgoing amount up and include the fixture's one-sat fee.
+        outgoing_sats = (amount_msat + 999) // 1000 + 1
+        if sum(self.payments.values()) + outgoing_sats > self.cap_sats:
+            return 'over_cap'
+        self.payments[payment_hash] = outgoing_sats
+        return 'paid'
+
+
+def simulated_invoice(now):
+    # BOLT11-shaped regtest data for the loopback provider. The dummy signature
+    # makes it suitable only for this fixture, which simulates payment.
+    alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
+    hrp = 'lnbcrt100u'
+    payment_hash = '11' * 32
+    words = [(int(now.timestamp()) >> shift) & 31 for shift in range(30, -1, -5)]
+    digest = int(payment_hash, 16) << 4
+    words += [alphabet.index('p'), 1, 20] + [(digest >> shift) & 31 for shift in range(255, -1, -5)]
+    words += [alphabet.index('s'), 1, 20] + [0] * 52
+    words += [alphabet.index('d'), 0, 2, 12, 4] + [0] * 104
+    checksum = 1
+    expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    for word in expanded + words + [0] * 6:
+        top, checksum = checksum >> 25, ((checksum & 0x1ffffff) << 5) ^ word
+        for bit, generator in enumerate((0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)):
+            if top & (1 << bit):
+                checksum ^= generator
+    checksum ^= 1
+    words += [(checksum >> shift) & 31 for shift in range(25, -1, -5)]
+    return payment_hash, hrp + '1' + ''.join(alphabet[word] for word in words), 10_000_000
+
+
+@contextmanager
+def lnvps_database(*, paid=False):
+    now = datetime.now(timezone.utc)
+    expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
+    invoice = simulated_invoice(now)
+    payment_hash, encoded, _ = invoice
+    upstream = SimpleNamespace(stage='incomplete' if paid else 'absent', keys={}, deleted_keys=[],
+                               vm_delete_started=False, paid=paid, renewal=True, requests=Counter(),
+                               expires=expires, invoice=invoice)
+    template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
+                    cost_plan=dict(currency='BTC', amount=10_000_000, interval_amount=1, interval_type='month'))
+    vm = dict(id=1, template=template, image=dict(id=1), ssh_key=dict(id=1), subscription_id=1,
+              created=now.isoformat(), mac_address='02:00:00:00:00:01',
+              status=dict(state='running'), ip_assignments=[dict(ip='192.0.2.1/24')])
+
+    unpaid_vm = dict(vm, expires=None, status=dict(state='unknown'), ip_assignments=[],
+                     mac_address='ff:ff:ff:ff:ff:ff')
+
+    class Provider(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *_):
+            pass
+
+        def reply(self, status, data):
+            upstream.requests[self.command, self.path, status] += 1
+            value = data if self.path.endswith('/payments') else dict(data=data)
+            encoded = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header('Content-Length', str(len(encoded)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self):
+            stage = upstream.stage
+            if self.path == '/api/v1/subscriptions/1/payments':
+                payment = dict(id=payment_hash, subscription_id=1, expires=expires,
+                               is_paid=upstream.paid, data=dict(lightning=encoded))
+                self.reply(200, dict(data=[payment], total=1, limit=50, offset=0))
+                return
+            if stage == 'unpaid':
+                machine = unpaid_vm
+            else:
                 machine = dict(vm, expires=expires if stage == 'delivered' else None)
-                data = {'/api/v1/vm': [machine] if stage == 'delivered' else [],
-                        '/api/v1/vm/templates': dict(templates=[template]),
-                        '/api/v1/account/credit': dict(balances=[], auto_apply=False),
-                        '/api/v1/vm/1': machine if stage != 'gone' else None}.get(self.path)
-                status = 503 if self.path == '/api/v1/vm/1' and stage == 'outage' else 200 if data is not None else 404
-                self.reply(status, dict(data=data))
+            keys = [dict(id=key, name=name, vms=[1] if key == 1 and stage in ('unpaid', 'delivered') else [])
+                    for key, name in upstream.keys.items()]
+            data = {
+                '/api/v1/ssh-key': keys,
+                '/api/v1/vm': [machine] if stage == 'delivered' else [],
+                '/api/v1/vm/templates': dict(templates=[template]),
+                '/api/v1/account/credit': dict(balances=[], auto_apply=False),
+                '/api/v1/vm/1': machine if stage not in ('absent', 'gone') else None,
+                '/api/v1/subscriptions/1': dict(id=1, expires=None, is_active=False,
+                                                auto_renewal_enabled=upstream.renewal),
+                '/api/v1/vm/1/renew': dict(id=payment_hash, vm_id=1, data=dict(lightning=encoded)),
+            }.get(self.path)
+            status = 503 if self.path == '/api/v1/vm/1' and stage == 'outage' else 200 if data is not None else 404
+            self.reply(status, data)
 
-            def do_DELETE(self):
-                if self.path == '/api/v1/vm/1':
-                    upstream.vm_delete_started = True
-                    self.reply(200, dict(data=None))
-                elif self.path == '/api/v1/ssh-key/1' and upstream.stage == 'delivered':
-                    self.reply(409, dict(data=None))
-                elif self.path.startswith('/api/v1/ssh-key/'):
-                    key = int(self.path.rsplit('/', 1)[1])
-                    upstream.keys.pop(key, None)
-                    upstream.deleted_keys.append(key)
-                    self.reply(200, dict(data=None))
-                else:
-                    self.reply(404, dict(data=None))
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if self.path == '/api/v1/ssh-key' and not upstream.keys:
+                upstream.keys[1] = body['name']
+                self.reply(200, dict(id=1, name=body['name']))
+            elif self.path == '/api/v1/vm' and upstream.stage == 'absent' and body == {
+                    'template_id': 1, 'image_id': 1, 'ssh_key_id': 1}:
+                upstream.stage = 'unpaid'
+                self.reply(200, unpaid_vm)
+            else:
+                self.reply(409, None)
 
-        cache = journey_target(os.environ.get('CARGO_TARGET_DIR', 'target'))
-        ready = cache / WARM_BUILD / 'ready.json'
-        prepared = ready.exists() and json.loads(ready.read_text())['source'] == checkout_identity()
-        root = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
-        unit = os.environ['PROVISIOND_HARNESS_UNIT']
-        with patch.multiple(harness, ROOT=root, UNIT=unit), \
-                invocation(root, 1, journey_variant='default', prepared=prepared), worker_slot():
-            h = Harness('journey', 1)
-            path = h.root / 'fixture-signer'
-            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
-                out.write(secrets.token_hex(32))
-            args = SimpleNamespace(smoke=False, key_file=path, run_dir=h.root)
-            journey = LnvpsJourney(h, args)
+        def do_PATCH(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if self.path == '/api/v1/subscriptions/1' and body == {'auto_renewal_enabled': False}:
+                upstream.renewal = False
+                self.reply(200, dict(id=1, expires=None, is_active=False, auto_renewal_enabled=False))
+            else:
+                self.reply(404, None)
+
+        def do_DELETE(self):
+            if self.path == '/api/v1/vm/1':
+                upstream.vm_delete_started = True
+                self.reply(200, None)
+            elif self.path == '/api/v1/ssh-key/1' and upstream.stage == 'delivered':
+                self.reply(409, None)
+            elif self.path.startswith('/api/v1/ssh-key/'):
+                key = int(self.path.rsplit('/', 1)[1])
+                upstream.keys.pop(key, None)
+                upstream.deleted_keys.append(key)
+                self.reply(200, None)
+            else:
+                self.reply(404, None)
+
+    with journey_database() as h:
+        path = h.root / 'fixture-signer'
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
+            out.write(secrets.token_hex(32))
+        args = SimpleNamespace(smoke=False, key_file=path, run_dir=h.root)
+        journey = LnvpsJourney(h, args)
+        try:
+            h.release_port(h.ports[5])
+            with ThreadingHTTPServer(('127.0.0.1', h.ports[5]), Provider) as server:
+                args.base_url = f'http://127.0.0.1:{server.server_port}'
+                thread = Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    Journey.boot(journey)
+                    journey.offer, = eventually(lambda: json.loads(h.sql(
+                        "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
+                    journey.customer()
+                    yield journey, upstream
+                finally:
+                    server.shutdown()
+                    thread.join()
+        finally:
+            path.unlink(missing_ok=True)
+            assert journey.cleanup()
+
+
+class LnvpsJourneyTests(unittest.TestCase):
+    @iteration_only
+    def test_stop_lever_refuses_queued_simulator_order(self):
+        # DOM-16 / OPS-43 / CNF-55: change only the persisted opt-in flag.
+        with journey_database() as h:
+            journey = Journey(h, 'journey_smoke', None, expected_findings=())
             try:
-                h.release_port(h.ports[5])
-                with ThreadingHTTPServer(('127.0.0.1', h.ports[5]), Provider) as server:
-                    args.base_url = f'http://127.0.0.1:{server.server_port}'
-                    thread = Thread(target=server.serve_forever)
-                    thread.start()
-                    try:
-                        Journey.boot(journey)
-                        journey.offer, = eventually(lambda: json.loads(h.sql(
-                            "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
-                        journey.customer()
-                        paid_reserve_after_worker(journey.workflow, journey, upstream, expires, payment_hash)
-                    finally:
-                        server.shutdown()
-                        thread.join()
+                journey.boot()
+                journey.enrol()
+                journey.fund()
+                journey.order_claim_settlement()
+                w, tenant = journey.workflow, journey.tenant
+                account = tenant['account']
+                observed = snapshot(w, journey.order)['machines'][0]['state_observed_at']
+                w.stop_engine()
+                body = w.create_body(tenant)
+                queued = w.request('POST', '/v1/machines', body, tenant, 'stopped-queued', status=202)
+                op = str(UUID(queued['id']))
+                before = snapshot(w, op)
+                assert before['operation']['status'] == 'queued' and before['operation']['claim_number'] == 0
+                assert before['commitment']['state'] == 'open' and before['commitment']['reserved_sats'] > 0
+
+                disable_orders(w, account)
+                assert_create_disabled(w, tenant, body)
+                w.wait_status(op, 'failed')
+                replay = w.request('POST', '/v1/machines', body, tenant, 'stopped-queued', status=202)
+                assert replay['id'] == op and replay['status'] == 'failed'
+                w.operation_reads(tenant, op, 'unsupported', details=dict(
+                    provider_account=account, capability='provision_virtual'))
+                after = snapshot(w, op)
+                assert after['operation']['claim_number'] == 1 and after['operation']['about_to_order_at'] is None
+                assert after['commitment']['state'] == 'closed' and after['commitment']['reserved_sats'] == 0
+                assert not after['ledger'] and not after['machines']
+                steps = [e['step'] for e in w.events('engine', 'dispatch_step') if e['operation'] == op]
+                assert steps == [1, 2, 3]
+                assert not [e for e in w.external()['events'] if e.get('command') == op]
+
+                eventually(lambda: snapshot(w, journey.order)['machines'][0]['state_observed_at'] > observed)
+                journey.delete()
+                h.event('stop_lever_observed', queued_claim_steps=steps, new_create_refused=True,
+                        queued_commitment_released=True, provider_order_count=1, refresh_and_delete=True)
             finally:
-                path.unlink(missing_ok=True)
                 self.assertTrue(journey.cleanup())
+
+    @iteration_only
+    def test_paid_reserve_survives_expiry_gap_through_settlement(self):
+        with lnvps_database(paid=True) as (journey, upstream):
+            paid_reserve_after_worker(journey, upstream)
+
+    @iteration_only
+    def test_internal_pilot_payer_stop_and_cleanup(self):
+        # OVR-20 / CNF-374 / CNF-375: one external fixture payment, one machine.
+        with lnvps_database() as (journey, upstream):
+            h, w, tenant = journey.h, journey.workflow, journey.tenant
+            h.sql("""GRANT USAGE ON SCHEMA provisiond TO observer;
+                GRANT SELECT ON provisiond.pay_first_steps TO observer;
+                GRANT SELECT (id, status, resolution) ON provisiond.operations TO observer;""")
+            assert {p.name for p in w.credentials.iterdir()} == {w.account['credential_name']}
+            body = dict(w.create_body(tenant), offer=journey.offer['id'], region=journey.offer['regions'][0],
+                        ssh_public_keys=[journey.guest_key.with_suffix('.pub').read_text().strip()],
+                        max_commitment_sats=15_000)
+            w.stop_engine()
+            before = journey.money_rows()
+            queued = w.request('POST', '/v1/machines', body, tenant, 'pilot-order', status=202)
+            op = str(UUID(queued['id']))
+            payment_hash, encoded, _ = upstream.invoice
+            approval = (op, payment_hash)
+
+            def read_payable(operation):
+                query = LNVPS_INVOICE_QUERY.format(operation=UUID(operation))
+                rows = h.sql(f'BEGIN READ ONLY;\n{query};\nCOMMIT;', role='observer').splitlines()
+                assert rows[0] == 'BEGIN' and rows[-1] == 'COMMIT' and len(rows) in (2, 3)
+                return json.loads(rows[1]) if len(rows) == 3 else None
+
+            funded = SimulatedPayer(10_001, read_payable)
+            assert funded.pay(op, approval, upstream.invoice) == 'unrecorded'
+            assert not funded.payments
+            w.start_engine()
+            eventually(lambda: read_payable(op))
+            short = SimulatedPayer(9_999, read_payable)
+            assert short.pay(op, approval, upstream.invoice) == 'over_cap'
+            assert not short.payments
+            assert funded.pay(op, approval, upstream.invoice) == 'paid'
+            assert funded.payments == {payment_hash: 10_001}
+            assert funded.pay(op, approval, upstream.invoice) == 'duplicate'
+
+            # CNF-375: a simulated wallet success and a delivered VM still need
+            # provider payment evidence. The second poll follows handling of the
+            # first unpaid reply. Also stop waiting if a faulty worker records payment.
+            upstream.stage = 'delivered'
+            payment_read = ('GET', '/api/v1/subscriptions/1/payments', 200)
+            reads = upstream.requests[payment_read]
+            eventually(lambda: upstream.requests[payment_read] >= reads + 2 or 'payment' in journey.steps_for(op))
+            assert 'payment' not in journey.steps_for(op), 'provider still lists the invoice as unpaid'
+            unpaid = snapshot(w, op)
+            assert unpaid['operation']['status'] == 'running' and not unpaid['ledger'] and not unpaid['machines']
+            upstream.paid = True
+            w.wait_status(op, 'succeeded')
+            settled = snapshot(w, op)
+            (machine,), (debit,) = settled['machines'], appended_ledger(before, journey.money_rows())
+            assert debit['amount_sats'] == -10_000 and debit['kind'] == 'first_unit_debit'
+            assert journey.steps_for(op)['payment']['payment_hash'] == payment_hash
+            assert machine['state'] == 'cancellation_scheduled' and upstream.keys == {1: op}
+            assert encoded not in json.dumps(w.request('GET', f'/v1/operations/{op}', tenant=tenant))
+            assert encoded not in json.dumps(settled['operation']['request_summary'])
+
+            disable_orders(w, 'lab')
+            assert_create_disabled(w, tenant, body)
+            eventually(lambda: snapshot(w, op)['machines'][0]['state_observed_at'] > machine['state_observed_at'])
+            view = w.request('GET', f"/v1/machines/{machine['id']}", tenant=tenant)
+            assert view['state'] == 'cancellation_scheduled' and upstream.keys == {1: op}
+            deleted = deletion(w, tenant, machine['id'], 'pilot-delete')
+            eventually(lambda: upstream.vm_delete_started)
+            assert upstream.keys == {1: op}
+            upstream.stage = 'gone'
+            w.wait_status(deleted, 'succeeded')
+            assert journey.steps_for(deleted)['delete_gone']['http_status'] == 404
+            passes = len(w.events('engine', 'account_pass_complete'))
+            eventually(lambda: len(w.events('engine', 'account_pass_complete')) > passes
+                       and upstream.deleted_keys == [1])
+            state = snapshot(w, op)
+            assert state['machines'][0]['state'] == 'deleted' and state['commitment']['state'] == 'closed'
+            assert not upstream.keys
+            requests = upstream.requests.copy()
+            orders = sum(count for (method, path, _), count in requests.items()
+                         if (method, path) == ('POST', '/api/v1/vm'))
+            invoices = sum(count for (method, path, _), count in requests.items()
+                           if (method, path) == ('GET', '/api/v1/vm/1/renew'))
+            assert orders == invoices == 1
+            h.event('internal_pilot_observed', payer_cap_sats=10_001, gross_paid_sats=10_001,
+                    insufficient_funds_sats=9_999, provider_orders=orders, provider_invoices=invoices,
+                    recorded_only=True, new_create_refused=True, provider_gone_http_status=404,
+                    operation_keys_deleted=len(upstream.deleted_keys))
+
+    def test_payer_reserves_the_cap_including_fees(self):
+        record = dict(encoded_invoice='fixture', decoded=dict(payment_hash='first', amount_msat=1000, network='regtest'))
+        payer = SimulatedPayer(3, lambda _: record)
+        assert payer.pay('op', ('op', 'first'), ('first', 'fixture', 1000)) == 'paid'
+        record['decoded']['payment_hash'] = 'second'
+        assert payer.pay('op2', ('op2', 'second'), ('second', 'fixture', 1000)) == 'over_cap'
+        assert payer.payments == {'first': 2}
 
     def test_engine_start_disables_the_simulator(self):
         workflow = LnvpsWorkflow.__new__(LnvpsWorkflow)

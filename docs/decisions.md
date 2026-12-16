@@ -1,7 +1,7 @@
 # Implementation decisions
 
 This file records implementation and operating choices the pinned specification
-(`douglaz/provisiond@3e5fb4446a957ce8d9c55d9cc903dee1111b273e`) leaves open. A decision here never
+(`douglaz/provisiond@2be7224d83de08cdd40ace298cb7a60d77e960c5`) leaves open. A decision here never
 creates or changes a provisiond requirement. If a choice turns out to need a requirement change, stop
 the affected path and raise it against the specification instead.
 
@@ -6768,14 +6768,13 @@ the provider keeps bound after settlement and keys whose ownership evidence was
 lost. A supported key-detach operation or a specification decision about bound
 keys is needed for the rest of PRV-9. [Pinned delete handler](https://github.com/LNVPS/api/blob/4da5d8a2a28a7dd72567e1cc1ecbc0b2c4191d1b/lnvps_api/src/api/routes.rs#L1405-L1426).
 
-OPS-49 and STO-7 exclude actual synchronous standby wait time. The W5 observer
-failure fixture records a wait during an observation gap and an ordinary
-exhaustion exit. D-37's stock PostgreSQL observer measures matching intervals and
-charges the gaps. The specification amendment merged as douglaz/provisiond#85
-(`c9576e7`) settles pvr-5ejq: standby wait the observer did not sample may count
-against the store retry bound. Citing it from the conformance map waits for the
-specification pin to move past `3e5fb44` (pvr-rpdq). The fixture continues
-to require evidence of the existing exhaustion and exactly one settlement.
+[OPS-49](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/03-operation-lifecycle.md#L1996) excludes observed synchronous standby wait from retry accounting and allows
+unsampled wait to count. [STO-7](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/05-persistence.md#L180) excludes the standby wait from the store-call deadline
+and keeps ownership of a sent COMMIT. The W5 observer failure fixture records a wait during
+an observation gap and one ordinary alarmed retry-budget exit, followed by exactly one settlement.
+D-37's stock PostgreSQL observer measures attributed intervals and charges the gaps. The
+amendment merged in douglaz/provisiond#85 (`c9576e7`) settles pvr-5ejq. The repin to
+`2be7224` closes the citation follow-up pvr-rpdq.
 [Recorded accounting exercise](../evidence/w5/accounting.json).
 
 The blocking tier runs Python units and one private PostgreSQL smoke. The
@@ -6803,3 +6802,59 @@ physical checkout. Two `--phase w5 --case w5_retained_checkouts --jobs 1
 --seed 20261124` runs exited 0 with the corrected fixture. The
 `w5-retained-checkouts-final1` and `w5-retained-checkouts-final2` manifests
 record each case.
+
+### D-107. Internal pilot preparation on loopback
+
+**2026-12-16.** The configuration loader applies the per-account `allow_orders` flag before
+validating the effective descriptor. When disabled, the descriptor keeps read and delete
+capabilities and omits virtual ordering. Effective descriptors retained in accepted-price
+records still use the existing validator. The API and engine share the loader. A create
+admitted with ordering enabled and queued through restart fails at claim step 3. The existing
+machine can still refresh and delete. [DOM-16](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/01-domain-model.md#L611),
+[OPS-43 step 3](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/03-operation-lifecycle.md#L814),
+[CNF-55](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/10-conformance-checklist.md#L379).
+
+The specification moves from `3e5fb44` to `2be7224`. The lock records 20 checked source
+blobs, SHA-256 hashes and byte counts. D-106 and the W5 map row cite the revised treatment
+of unsampled standby wait and ordinary retry-budget exhaustion. [OPS-49](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/03-operation-lifecycle.md#L1996),
+[STO-7](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/05-persistence.md#L180),
+[CNF-294](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/10-conformance-checklist.md#L2051).
+
+The fixture engine uses the provider's loopback NIP-98 signer. A simulated wallet in the
+separate test controller uses a read-only PostgreSQL session and approval tied to the
+operation and payment hash. It refused the same invoice before the payable record existed,
+and a separate 9,999-sat budget refused it after recording. With a fixed 10,001-sat cap,
+the wallet recorded a single simulated outgoing payment of 10,000 sat plus a 1-sat fee
+and refused a replay. The provider received one order and issued one invoice. The test
+exposed the delivered VM while the provider still reported the invoice unpaid and checked
+for no recorded payment, attached machine or debit after an unpaid polling cycle. One
+first-unit debit posted once the provider confirmed payment.
+
+After restart with ordering disabled, the API refused a fresh create and the machine
+refreshed. The operation-tagged SSH registration remained while the VM referenced it.
+After the customer delete and a direct HTTP 404 from the provider fixture, an account
+sweep deleted the registration once. The unrelated registrations in the paid-reserve
+fixture survived. pvr-tb4o remains open for bound keys and missing ownership evidence.
+The rehearsal covers selected pilot and pay-first assertions. Hosted facts, live payer
+operation and full admission remain open. The preexisting gap in retained cost attribution
+and order-only payables coverage remains open in pvr-17vs.
+[STO-61](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/05-persistence.md#L641),
+[LDG-75](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/12-billing-and-ledger.md#L2158).
+
+[OVR-20](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/00-overview.md#L368),
+[CNF-374](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/10-conformance-checklist.md#L4893),
+[CNF-375](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/10-conformance-checklist.md#L4980),
+[PRV-9](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L157).
+
+With Rust 1.97.1, PostgreSQL 18.6 and Python 3.14.7, the recorded checks were:
+
+- `nix --offline develop --command python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py -k test_stop_lever_refuses_queued_simulator_order`
+  exited 1 in 71.205 seconds on the original runtime at API startup with the intended
+  descriptor refusal. It exited 0 in 67.430 seconds after the stop-lever change. Both used
+  the disk-backed PostgreSQL fixture.
+- `nix --offline develop --command python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py`
+  exited 0 in 34.839 seconds with seven tests and an isolated tmpfs PostgreSQL root.
+- `nix --offline develop --command python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py -k test_internal_pilot_payer_stop_and_cleanup`
+  exited 1 in 36.076 seconds at the unpaid assertion with a deliberately faulty worker that
+  accepted delivery as payment evidence. The seven-test command above then exited 0 in
+  57.845 seconds with the branch runtime, a fresh Cargo target and isolated tmpfs PostgreSQL.

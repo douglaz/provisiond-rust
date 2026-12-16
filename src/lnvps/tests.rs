@@ -347,6 +347,38 @@ fn dom9_and_prv12_trial_shapes() {
 }
 
 #[test]
+fn dom16_disabled_account_keeps_read_and_delete_capabilities() {
+    let mut config = json!({
+        "kind":"local_simulator", "account":"lab",
+        "capabilities":["list_offers","provision_virtual","delete_machine"],
+        "allow_orders":true, "channel":"orders", "channels":["orders"],
+        "correlator":"operation_id", "temporary_keys":false, "offer_is_resource":false,
+        "delete_shape":"immediate_destroy", "surviving_attachments":[], "negative_seconds":60,
+        "order_budget":{"limit":1,"per_seconds":60}, "stop_cost":true,
+        "margin_bps":0, "max_rate_outage_seconds":60, "meter_seconds":1,
+        "call_seconds":1, "visibility_seconds":1, "resolution_seconds":1,
+        "read_seconds":1, "hold_seconds":1, "margin_seconds":1
+    });
+    assert_eq!(engine_descriptor("lab", &config).unwrap(), config);
+    config["allow_orders"] = json!(false);
+    assert!(
+        crate::pricing::validate_descriptor(&config).is_err(),
+        "a persisted effective descriptor must not retain disabled ordering"
+    );
+    assert_eq!(
+        engine_descriptor("lab", &config).unwrap()["capabilities"],
+        json!(["list_offers", "delete_machine"])
+    );
+    config["capabilities"][1] = json!("unknown");
+    assert!(engine_descriptor("lab", &config).is_err());
+    config["capabilities"][1] = json!("provision_virtual");
+    config["allow_orders"] = json!("false");
+    assert!(engine_descriptor("lab", &config).is_err());
+    config.as_object_mut().unwrap().remove("allow_orders");
+    assert!(engine_descriptor("lab", &config).is_err());
+}
+
+#[test]
 fn prv6_loopback_prv44_declaration_and_dom16_refusal() {
     for address in [
         "https://127.0.0.1:80",

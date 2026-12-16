@@ -54,6 +54,12 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
                 "currency": "BTC",
             }))?,
         );
+    } else if config["allow_orders"] == false {
+        if let Some(capabilities) = descriptor["capabilities"].as_array_mut() {
+            // DOM-16: a simulator configuration lists the capabilities it supports.
+            // The effective descriptor exposes ordering only while the account has opted in.
+            capabilities.retain(|capability| capability != "provision_virtual");
+        }
     }
     crate::pricing::validate_descriptor(&descriptor)?;
     Ok(descriptor)
