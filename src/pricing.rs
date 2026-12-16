@@ -349,10 +349,6 @@ pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
         "unsupported local capability"
     );
     ensure!(
-        d["allow_orders"] == true || !has(d, "provision_virtual"),
-        "ordering capability requires allow_orders"
-    );
-    ensure!(
         d["margin_bps"]
             .as_i64()
             .is_some_and(|n| (0..=10000).contains(&n))

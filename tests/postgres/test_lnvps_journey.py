@@ -1,4 +1,5 @@
-"""Local checks for launching and resuming the LNVPS journey."""
+"""Offline checks for the stop lever and the LNVPS journey."""
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -16,7 +17,8 @@ from harness import Harness, eventually
 from journey import Journey, LnvpsJourney, LnvpsWorkflow, appended_ledger
 from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
 from w5 import snapshot
-from w6 import operator
+from w6 import deletion, operator
+from workflow import Workflow
 
 
 def paid_reserve_after_worker(w, journey, upstream, expires, payment_hash):
@@ -105,9 +107,84 @@ def paid_reserve_after_worker(w, journey, upstream, expires, payment_hash):
     assert set(upstream.keys) == {2, 3}, 'PRV-9 must retain keys without registration evidence'
 
 
+iteration_only = unittest.skipIf(os.environ.get('PROVISIOND_BLOCKING_UNITS') == '1',
+                                 'real PostgreSQL journey runs in the iteration gate')
+
+
+@contextmanager
+def journey_database():
+    cache = journey_target(os.environ.get('CARGO_TARGET_DIR', 'target'))
+    ready = cache / WARM_BUILD / 'ready.json'
+    prepared = ready.exists() and json.loads(ready.read_text())['source'] == checkout_identity()
+    root = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
+    unit = os.environ['PROVISIOND_HARNESS_UNIT']
+    with patch.multiple(harness, ROOT=root, UNIT=unit), \
+            invocation(root, 1, journey_variant='default', prepared=prepared), worker_slot():
+        yield Harness('journey', 20261124)
+
+
+def disable_orders(w, account):
+    w.stop_engine()
+    w.stop_api()
+    w.h.sql(f"""UPDATE provisiond.provider_accounts
+        SET descriptor=jsonb_set(descriptor, '{{allow_orders}}', 'false')
+        WHERE account='{account}'""")
+    # Restart the API with the retained accounts, offers and machine rows.
+    Workflow.launch_api(w)
+    w.start_engine()
+
+
+def assert_create_disabled(w, tenant, body):
+    result = w.request('POST', '/v1/machines', body, tenant, 'stopped-new', status=501)
+    error = result['error']
+    assert error['kind'] == 'unsupported' and error['retryable'] is False
+    assert error['details'] == dict(provider_account=tenant['account'], capability='provision_virtual')
+
+
 class LnvpsJourneyTests(unittest.TestCase):
-    @unittest.skipIf(os.environ.get('PROVISIOND_BLOCKING_UNITS') == '1',
-                     'real PostgreSQL journey runs in the iteration gate')
+    @iteration_only
+    def test_stop_lever_refuses_queued_simulator_order(self):
+        # DOM-16 / OPS-43 / CNF-55: change only the persisted opt-in flag.
+        with journey_database() as h:
+            journey = Journey(h, 'journey_smoke', None, expected_findings=())
+            try:
+                journey.boot()
+                journey.enrol()
+                journey.fund()
+                journey.order_claim_settlement()
+                w, tenant = journey.workflow, journey.tenant
+                account = tenant['account']
+                observed = snapshot(w, journey.order)['machines'][0]['state_observed_at']
+                w.stop_engine()
+                body = w.create_body(tenant)
+                queued = w.request('POST', '/v1/machines', body, tenant, 'stopped-queued', status=202)
+                op = str(UUID(queued['id']))
+                before = snapshot(w, op)
+                assert before['operation']['status'] == 'queued' and before['operation']['claim_number'] == 0
+                assert before['commitment']['state'] == 'open' and before['commitment']['reserved_sats'] > 0
+
+                disable_orders(w, account)
+                assert_create_disabled(w, tenant, body)
+                assert w.request('POST', '/v1/machines', body, tenant, 'stopped-queued', status=202) == queued
+                w.wait_status(op, 'failed')
+                w.operation_reads(tenant, op, 'unsupported', details=dict(
+                    provider_account=account, capability='provision_virtual'))
+                after = snapshot(w, op)
+                assert after['operation']['claim_number'] == 1 and after['operation']['about_to_order_at'] is None
+                assert after['commitment']['state'] == 'closed' and after['commitment']['reserved_sats'] == 0
+                assert not after['ledger'] and not after['machines']
+                steps = [e['step'] for e in w.events('engine', 'dispatch_step') if e['operation'] == op]
+                assert steps == [1, 2, 3]
+                assert not [e for e in w.external()['events'] if e.get('command') == op]
+
+                eventually(lambda: snapshot(w, journey.order)['machines'][0]['state_observed_at'] > observed)
+                journey.delete()
+                h.event('stop_lever_observed', queued_claim_steps=steps, new_create_refused=True,
+                        queued_commitment_released=True, provider_order_count=1, refresh_and_delete=True)
+            finally:
+                self.assertTrue(journey.cleanup())
+
+    @iteration_only
     def test_paid_reserve_survives_expiry_gap_through_settlement(self):
         expires = (datetime.now(timezone.utc) + timedelta(days=30)).replace(microsecond=0).isoformat()
         payment_hash = 'a' * 64
@@ -166,14 +243,7 @@ class LnvpsJourneyTests(unittest.TestCase):
                 else:
                     self.reply(404, dict(data=None))
 
-        cache = journey_target(os.environ.get('CARGO_TARGET_DIR', 'target'))
-        ready = cache / WARM_BUILD / 'ready.json'
-        prepared = ready.exists() and json.loads(ready.read_text())['source'] == checkout_identity()
-        root = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
-        unit = os.environ['PROVISIOND_HARNESS_UNIT']
-        with patch.multiple(harness, ROOT=root, UNIT=unit), \
-                invocation(root, 1, journey_variant='default', prepared=prepared), worker_slot():
-            h = Harness('journey', 1)
+        with journey_database() as h:
             path = h.root / 'fixture-signer'
             with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
                 out.write(secrets.token_hex(32))

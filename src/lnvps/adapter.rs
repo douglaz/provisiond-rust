@@ -56,6 +56,14 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
         );
     }
     crate::pricing::validate_descriptor(&descriptor)?;
+    // DOM-16: the simulator stores its supported capabilities in configuration.
+    // Apply the opt-in after validation so malformed declarations still fail startup.
+    if descriptor["allow_orders"] == false {
+        descriptor["capabilities"]
+            .as_array_mut()
+            .expect("validated capabilities")
+            .retain(|capability| capability != "provision_virtual");
+    }
     Ok(descriptor)
 }
 
