@@ -226,7 +226,14 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         account_overrides = dict(currency='EUR', custom_offers=[valid] + [
             dict(valid, id=f'ineligible-{i}') | change for i, change in enumerate(variants)])
     if pilot_cap is not None:
-        account_overrides['internal_pilot'] = dict(max_invoice_sats=pilot_cap)
+        # OVR-20 / D-110: the pilot admission record approves the basis and traffic terms.
+        account_overrides['internal_pilot'] = dict(
+            max_invoice_sats=pilot_cap, dedicated_payer=True, operator_only=True,
+            eur_rate=dict(source='lnvps_exchange_rate', max_age_seconds=900,
+                          offers=['custom:monthly-fixture'], approval='fixture admission record'),
+            traffic_evidence=[dict(offer='custom:monthly-fixture', throttled_no_overage_gb=500,
+                                   billed_overage=False, post_pay_traffic=False,
+                                   observed_on='2026-12-17', reference='fixture admission record')])
     if late_delivery:
         account_overrides.update(delivery_seconds=3, negative_seconds=1)
     vm = dict(id=1, template=template, image=dict(id=1), ssh_key=dict(id=1), subscription_id=1,

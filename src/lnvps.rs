@@ -4,8 +4,8 @@ mod catalogue;
 pub(crate) mod invoice;
 use crate::{http, wire};
 pub(crate) use adapter::{
-    MONTH_BOUND, OrderTemplate, engine_descriptor, engine_offer, order_template, pilot_limit_msat,
-    validate_create,
+    MONTH_BOUND, OrderTemplate, engine_descriptor, engine_offer, eur_basis, order_template,
+    pilot_limit_msat, validate_create,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 pub use catalogue::{ExchangeRates, PublicCatalogue, read_public_catalogue};

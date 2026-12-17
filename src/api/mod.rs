@@ -901,7 +901,9 @@ impl State {
             && pricing::lnvps_currency(descriptor) == Some("EUR")
             && crate::lnvps::pilot_limit_msat(descriptor)?.is_some();
         let offer_rate = pilot_eur
-            .then(|| offer.and_then(|o| pricing::pay_first_rate(o, descriptor)))
+            .then(|| {
+                offer.and_then(|o| pricing::fresh_pay_first_rate(o, descriptor, chrono::Utc::now()))
+            })
             .flatten();
         let (accepted_rate, rate) = if pilot_eur {
             (
@@ -1157,7 +1159,11 @@ impl State {
                 }
                 let min = pricing::wind_seconds(d)?;
                 let rate = if pay_first {
-                    pricing::pay_first_rate(o, d).context("pay-first quote rate")?
+                    // OVR-20: withhold a converted quote without a fresh approved rate.
+                    let Some(rate) = pricing::fresh_pay_first_rate(o, d, chrono::Utc::now()) else {
+                        continue;
+                    };
+                    rate
                 } else {
                     v["rate"].clone()
                 };

@@ -156,17 +156,24 @@ pub(crate) fn lnvps_sale_terms(offer: &Value, descriptor: &Value) -> bool {
     offer["id"]
         .as_str()
         .is_some_and(|id| crate::lnvps::order_template(id, descriptor).is_ok())
-        && pay_first_rate(offer, descriptor).is_some_and(|rate| {
-            let scale = if rate["currency"] == "BTC" { 6 } else { 2 };
+        && approved_pair(offer, descriptor).is_some_and(|scale| {
             offer["recurring_price"]
                 .as_str()
                 .is_some_and(|price| minor(price, scale).is_ok_and(|n| n > 0))
-                && (scale == 6
-                    || wind_seconds(descriptor)
-                        .and_then(|runway| calculate(offer, descriptor, &rate, runway))
-                        .is_ok()
-                        && invoice_limit_msat(offer, &rate).is_ok_and(|n| n > 0))
         })
+}
+
+/// PRV-51 step 3, OVR-20: BTC pays BTC; EUR needs the pilot's basis for this offer.
+/// The claim re-check uses the accepted rate, so sale does not need a current one.
+fn approved_pair(offer: &Value, descriptor: &Value) -> Option<u32> {
+    let pilot = crate::lnvps::pilot_limit_msat(descriptor).ok()?;
+    match (lnvps_currency(descriptor)?, offer["currency"].as_str()?) {
+        ("BTC", "BTC") => Some(6),
+        ("EUR", "EUR") if pilot.is_some() => {
+            crate::lnvps::eur_basis(descriptor, offer["id"].as_str()?).map(|_| 2)
+        }
+        _ => None,
+    }
 }
 
 /// PRV-44: the typed traffic bound of one offer.
@@ -277,10 +284,9 @@ pub(crate) fn traffic_disclosure(offer: &Value, descriptor: &Value) -> (Value, V
 
 /// LDG-4/28 and D-109: select the conversion carried by the offer for this profile.
 pub(crate) fn pay_first_rate(offer: &Value, descriptor: &Value) -> Option<Value> {
-    let pilot = crate::lnvps::pilot_limit_msat(descriptor).ok()?;
-    match (lnvps_currency(descriptor)?, offer["currency"].as_str()?) {
-        ("BTC", "BTC") => Some(btc_rate()),
-        ("EUR", "EUR") if pilot.is_some() => {
+    match approved_pair(offer, descriptor)? {
+        6 => Some(btc_rate()),
+        _ => {
             let rate = &offer["metadata"]["quote_rate"];
             (rate["currency"] == "EUR"
                 && rate["minor_scale"] == 2
@@ -293,8 +299,25 @@ pub(crate) fn pay_first_rate(offer: &Value, descriptor: &Value) -> Option<Value>
                     .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()))
             .then(|| rate.clone())
         }
-        _ => None,
     }
+}
+
+/// OVR-20: quotes and acceptance need a positive observation within the approved age.
+pub(crate) fn fresh_pay_first_rate(
+    offer: &Value,
+    descriptor: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Value> {
+    let rate = pay_first_rate(offer, descriptor)?;
+    if rate["currency"] == "BTC" {
+        return Some(rate);
+    }
+    let basis = crate::lnvps::eur_basis(descriptor, offer["id"].as_str()?)?;
+    let observed = chrono::DateTime::parse_from_rfc3339(rate["observed_at"].as_str()?).ok()?;
+    let age = now.signed_duration_since(observed).num_seconds();
+    (0..=i64::try_from(basis.max_age_seconds).ok()?)
+        .contains(&age)
+        .then_some(rate)
 }
 
 /// PRV-51 step 3, D-109: bound the invoice by the accepted native price before margin.
