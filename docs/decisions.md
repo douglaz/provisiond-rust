@@ -7056,7 +7056,9 @@ resolution, or after release before observed delivery, the loss is valued from t
 BTC keeps the paid millisatoshis with the `1/1000` opening rate. EUR divides the paid satoshis by
 the accepted rational, rounds up once to a cent, and caps a payment within the ceiling at the
 claimed period plus setup. The setup portion becomes `unrecoverable_setup_fee` and the remainder
-`unrecoverable_first_unit`, each keyed by cause, provider account and invoice hash. The LNVPS
+`unrecoverable_first_unit`, each keyed by cause, provider account and invoice hash, or by the
+operation after a lost invoice reply (pvr-6ngd). An observed delivery whose latest read could not
+confirm the paid amount is valued at the recorded invoice amount (pvr-9l5t). The LNVPS
 payment record carries no native charge, so the BTC fallback always applies. Routing fees stay in
 the external payer's record. A BTC create recorded before the basis existed keeps the unit
 identity. An EUR create without a retained rational records no deficiency, and its resolution
@@ -7076,4 +7078,5 @@ the admission price (11,826,000 against 10,643,000 msat, pvr-nwle) and
 450 cents). `python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py` ran
 16 tests with exit 0 in 716.136 seconds in a capped unit with a private harness root. That run
 covered the journey assertions above. The loss-key fallback for a lost invoice reply (pvr-6ngd)
-has no journey fixture, and its red run was not performed.
+and the invoice-amount fallback for an unconfirmed observed payment (pvr-9l5t) have no journey
+fixture, and their red runs were not performed.
