@@ -7129,8 +7129,11 @@ The €4.51 quote at 42283.123456789013 EUR/BTC returned 500 on both routes, and
 change reached key upload and order despite changing the accepted bound. The same commands
 exited 0 with the fixes (`units/pr73fix-cached-red` and `units/pr73fix-green`).
 
-The flake shell could not initialize offline because a bootstrap input was absent. Verification
-used a cached Nix shell with Rust and Cargo 1.97.1, PostgreSQL 18.6, Python 3.14.7 and Nix 2.35.6.
+The flake shell could not initialize offline: `nix --offline develop` exited 1 because source
+archives for its bootstrap toolchain were not in the local store and local builds were disabled.
+Verification used a cached Nix shell for Python 3.14.7 and the build tools, with an installed
+Rust 1.97.1 toolchain (rustc and Cargo 1.97.1, where the flake shell has Cargo 1.97.0) and the
+PostgreSQL 18.6 package placed first on `PATH`, under Nix 2.35.6.
 The run's `runs/notes.md` records the exact-commit results for `tools/check.sh`,
 `tools/iteration.sh --jobs 3 --seed 20261124` and `tools/postgres.sh --jobs 1 --seed 20261124`
 with their unit records.
