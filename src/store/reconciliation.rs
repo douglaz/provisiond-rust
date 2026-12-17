@@ -211,7 +211,7 @@ impl Transaction {
             self.release_create(&r.id, commitment.as_deref()).await?;
             if let Some(PayFirstResolution::Released(msat, _)) = proof {
                 return self
-                    .pay_first_deficiency(&r.id, &account, msat)
+                    .pay_first_deficiency(&r.id, &account, msat, None)
                     .await
                     .map(|()| true);
             }

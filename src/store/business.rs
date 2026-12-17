@@ -502,10 +502,28 @@ impl Transaction {
         self.rows("UPDATE provisiond.commitments SET machine_id=$2::text::uuid WHERE id=$1::text::uuid AND machine_id IS NULL RETURNING id",&[&commitment,&machine]).await?;
         let pay_first =
             crate::pricing::pay_first(&summary["offer"]["accepted_terms"]["pricing_descriptor"]);
+        let released = self
+            .rows(
+                "SELECT state<>'open' FROM provisiond.commitments WHERE id=$1::text::uuid",
+                &[&commitment],
+            )
+            .await?[0]
+            .get::<_, bool>(0);
+        if pay_first && released {
+            // LDG-39: no customer debit after release; value the confirmed payment.
+            let history = self.pay_first_history(&c.id).await?;
+            if let Some(msat) = super::pay_first::paid_msat(&history) {
+                self.pay_first_deficiency(&c.id, &account, msat, Some(&machine))
+                    .await?;
+            }
+        }
         for (field, kind) in [
             ("setup_fee", "setup_fee_debit"),
             ("first_unit", "first_unit_debit"),
-        ] {
+        ]
+        .into_iter()
+        .filter(|_| !(pay_first && released))
+        {
             let charge = &summary[field];
             let requested = charge["sats"].as_i64().unwrap_or(0);
             if requested == 0 {

@@ -357,6 +357,41 @@ pub(crate) fn invoice_basis(offer: &Value, rate: &Value, caps: [Option<u64>; 2])
     )
 }
 
+/// LDG-39: value a confirmed pay-first payment in the offer's native unit as
+/// `[setup, first unit]`. BTC uses the paid millisatoshis (LDG-4). A fiat price divides
+/// the paid satoshis by the accepted rational and rounds up once, capped at the claimed
+/// period plus setup for a payment within the ceiling. `None` keeps the payment for
+/// native-cost reconciliation instead of copying satoshis as native units.
+pub(crate) fn pay_first_loss(paid_msat: i64, basis: &Value) -> Option<[i64; 2]> {
+    let num = i128::from(basis["rate_num"].as_i64().filter(|&n| n > 0)?);
+    let den = i128::from(basis["rate_den"].as_i64().filter(|&n| n > 0)?);
+    let (period, setup) = (
+        basis["period_minor"].as_i64()?,
+        basis["setup_minor"].as_i64()?,
+    );
+    let (total, setup) = if basis["currency"] == "BTC" {
+        let setup = Q::new(setup.into(), 1).ok()?.mul(num * 1000, den).ok()?;
+        (paid_msat, setup.ceil().ok()?)
+    } else {
+        let native = Q::new(paid_msat.into(), 1)
+            .ok()?
+            .mul(den, num * 1000)
+            .ok()?;
+        let within = u64::try_from(paid_msat).ok()? <= basis["ceiling_msat"].as_u64()?;
+        let native = native.ceil().ok()?;
+        (
+            if within {
+                native.min(period + setup)
+            } else {
+                native
+            },
+            setup,
+        )
+    };
+    let setup = setup.min(total);
+    Some([setup, total - setup])
+}
+
 /// LDG-4/28/58: exact cents-to-satoshi basis for an indicative single-source quote.
 pub(crate) fn indicative_eur_rate(
     decimal: &str,
@@ -759,6 +794,27 @@ mod tests {
             descriptor["traffic_evidence"] = malformed;
             assert!(traffic_evidence(&descriptor).is_err());
         }
+    }
+
+    #[test]
+    fn cnf380_ldg39_values_a_btc_payment_in_native_minor_units() {
+        let basis = |period: i64, setup: i64| {
+            json!({"currency":"EUR","period_minor":period,"setup_minor":setup,
+                "rate_num":1_000_000,"rate_den":42_283,"ceiling_msat":10_643_000})
+        };
+        // 10,643 sats at 1,000,000/42,283 sats per cent is 450.02 cents, capped at 450.
+        assert_eq!(pay_first_loss(10_643_000, &basis(450, 0)), Some([0, 450]));
+        assert_eq!(pay_first_loss(10_643_000, &basis(400, 50)), Some([50, 400]));
+        // A lower cap paid less: 422.83 cents rounds up once. Above the ceiling, no cap.
+        assert_eq!(pay_first_loss(10_000_000, &basis(450, 0)), Some([0, 423]));
+        assert_eq!(pay_first_loss(10_643_001, &basis(450, 0)), Some([0, 451]));
+        let mut missing = basis(450, 0);
+        missing.as_object_mut().unwrap().remove("rate_num");
+        assert_eq!(pay_first_loss(10_643_000, &missing), None);
+        assert_eq!(pay_first_loss(10_643_000, &Value::Null), None);
+        let btc = json!({"currency":"BTC","period_minor":106,"setup_minor":0,
+            "rate_num":100,"rate_den":1,"ceiling_msat":10_600_000});
+        assert_eq!(pay_first_loss(10_600_001, &btc), Some([0, 10_600_001]));
     }
 
     #[test]
