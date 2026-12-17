@@ -7080,3 +7080,13 @@ the admission price (11,826,000 against 10,643,000 msat, pvr-nwle) and
 covered the journey assertions above. The loss-key fallback for a lost invoice reply (pvr-6ngd)
 and the invoice-amount fallback for an unconfirmed observed payment (pvr-9l5t) have no journey
 fixture, and their red runs were not performed.
+
+The candidate `e9bccde1fbd51e8b0213323bed6619bef295fe16` then passed the full gates in sequence,
+each in a capped unit. `tools/check.sh` exited 0. `tools/iteration.sh --jobs 3 --seed 20261124`
+exited 0: the quick checks in 13 seconds, the Python units in 95 seconds and W7 with controls in
+397 seconds. `tools/postgres.sh --jobs 1 --seed 20261124` exited 0, with every phase passing
+(`w1`, `checks`, `commits`, `regressions`, `corrections`, `core`, `workflow`,
+`default-workflow`, `w5`, `w6`, `w7` and `controls`). Both suites used a private memory-backed
+harness root, mounted inside the run directory in an unprivileged user and mount namespace. Two
+earlier iteration attempts on a disk-backed root failed W7 timing bounds (pvr-gw11), and a longer
+root path first exceeded the Unix socket path limit in the Python units.
