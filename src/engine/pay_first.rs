@@ -4,32 +4,41 @@ mod resolution;
 
 use super::reconciliation::ReadTiming;
 use super::*;
-use crate::{lnvps::invoice, pricing, wire::Error};
+use crate::{
+    lnvps::{self, OrderTemplate, invoice},
+    pricing,
+    wire::Error,
+};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::future::Future;
 
 pub(super) struct Terms<'a> {
-    template_id: u64,
+    template: OrderTemplate<'a>,
     public_key: &'a str,
     limit_msat: u64,
 }
 
 impl<'a> Terms<'a> {
-    pub(super) fn new(request: &'a Value, offer: &Value) -> Result<Self> {
-        let price =
-            |field: &str| pricing::minor(offer[field].as_str().context("accepted price")?, 6);
-        let recurring = price("recurring_price")?;
-        let setup = price("setup_fee")?;
+    pub(super) fn new(request: &'a Value, accepted: &Value, descriptor: &Value) -> Result<Self> {
+        let quoted = pricing::invoice_limit_msat(&accepted["offer"], &accepted["rate"])?;
+        // PRV-51 step 3, D-109: a change in account configuration cannot raise a queued limit.
+        let limit_msat = [
+            lnvps::pilot_limit_msat(&accepted["pricing_descriptor"])?,
+            lnvps::pilot_limit_msat(descriptor)?,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(quoted, u64::min);
         Ok(Self {
-            template_id: request["offer"]
-                .as_str()
-                .context("LNVPS template")?
-                .parse()?,
+            template: lnvps::order_template(
+                request["offer"].as_str().context("LNVPS template")?,
+                descriptor,
+            )?,
             public_key: request["ssh_public_keys"][0]
                 .as_str()
                 .context("LNVPS key")?,
-            limit_msat: u64::try_from((i128::from(recurring) + i128::from(setup)) * 100_000)?,
+            limit_msat,
         })
     }
 }
@@ -210,18 +219,14 @@ async fn run(
         Ok(key) => key,
         Err(error) => return disposition(error, Some(false)),
     };
-    let order = match record_call(
-        steps,
-        "order",
-        "/order",
-        json!({
-            "template_id":terms.template_id, "ssh_key_id":key["id"],
-        }),
-        |v| {
-            Some(json!({"accepted":true,"vm_id":v["external_id"].as_str()?,
+    let args = match terms.template {
+        OrderTemplate::Standard(id) => json!({"template_id":id,"ssh_key_id":key["id"]}),
+        OrderTemplate::Custom(id) => json!({"custom_offer_id":id,"ssh_key_id":key["id"]}),
+    };
+    let order = match record_call(steps, "order", "/order", args, |v| {
+        Some(json!({"accepted":true,"vm_id":v["external_id"].as_str()?,
                     "subscription_id":v["subscription_id"].as_u64()?.to_string()}))
-        },
-    )
+    })
     .await
     {
         Ok(order) => order,

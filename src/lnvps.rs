@@ -3,7 +3,10 @@ mod adapter;
 mod catalogue;
 pub(crate) mod invoice;
 use crate::{http, wire};
-pub(crate) use adapter::{MONTH_BOUND, engine_descriptor, engine_offer, validate_create};
+pub(crate) use adapter::{
+    MONTH_BOUND, OrderTemplate, engine_descriptor, engine_offer, order_template, pilot_limit_msat,
+    validate_create,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 pub use catalogue::{ExchangeRates, PublicCatalogue, read_public_catalogue};
 use chrono::{DateTime, SubsecRound, Utc};
@@ -31,6 +34,7 @@ type FirstContact = Arc<AsyncMutex<Option<Result<()>>>>;
 
 const SSH_KEYS_PATH: &str = "/api/v1/ssh-key";
 const SAVED_PAYMENT_METHODS_PATH: &str = "/api/v1/payment-methods";
+const CUSTOM_ORDER_PATH: &str = "/api/v1/vm/custom-template";
 static FIRST_CONTACTS: Mutex<BTreeMap<Credential, FirstContact>> = Mutex::new(BTreeMap::new());
 
 pub struct Client {
@@ -41,6 +45,7 @@ pub struct Client {
     bound: Duration,
     call_bound: Option<Duration>,
     allow_orders: bool,
+    internal_pilot: bool,
     custom_offers: Vec<catalogue::CustomOffer>,
     observer: Option<Box<dyn Fn(RequestEvidence) + Send + Sync>>,
 }
@@ -83,6 +88,7 @@ impl Client {
             bound: Duration::from_secs(10),
             call_bound: None,
             allow_orders: false,
+            internal_pilot: false,
             custom_offers: Vec::new(),
             observer: None,
         })
@@ -109,6 +115,7 @@ impl Client {
         )?
         .with_observer(observer);
         client.allow_orders = descriptor["allow_orders"] == true;
+        client.internal_pilot = pilot_limit_msat(descriptor)?.is_some();
         client.custom_offers = catalogue::custom_offers(descriptor)?;
         client.bound = Duration::from_secs(
             descriptor["read_seconds"]
@@ -270,6 +277,30 @@ impl Client {
             let matches = vm.template.id == template_id
                 && vm.image.id == image_id
                 && vm.ssh_key.id == ssh_key_id;
+            let machine = vm.machine(&self.account)?;
+            (matches && machine.state == MachineState::Requested).then_some(machine)
+        })
+    }
+
+    /// PRV-51 step 1, D-109: order the exact configuration used for the custom quote.
+    pub(crate) async fn order_custom_unpaid(
+        &self,
+        offer_id: &str,
+        image_id: u64,
+        ssh_key_id: u64,
+    ) -> Result<Machine<'_>> {
+        let mut body = self
+            .custom_order_spec(offer_id)
+            .filter(|_| self.allow_orders && self.internal_pilot)
+            .ok_or_else(|| invalid_request("LNVPS custom order unavailable"))?;
+        body["image_id"] = json!(image_id);
+        body["ssh_key_id"] = json!(ssh_key_id);
+        let reply = self
+            .request::<Vm>("POST", CUSTOM_ORDER_PATH, Some(body))
+            .await?;
+        reply.map(|vm| {
+            // The generated VM template has its own ID, separate from the pricing ID.
+            let matches = vm.image.id == image_id && vm.ssh_key.id == ssh_key_id;
             let machine = vm.machine(&self.account)?;
             (matches && machine.state == MachineState::Requested).then_some(machine)
         })
@@ -537,7 +568,10 @@ fn allowed_request(method: &str, path: &str) -> bool {
         | ("GET", ["", "api", "v1", "vm", id, "renew"])
         | ("GET", ["", "api", "v1", "subscriptions", id, "payments"])
         | ("PATCH", ["", "api", "v1", "subscriptions", id]) => decimal_id(id).is_ok(),
-        _ => method == "GET" && path == SAVED_PAYMENT_METHODS_PATH,
+        _ => {
+            (method == "GET" && path == SAVED_PAYMENT_METHODS_PATH)
+                || (method == "POST" && path == CUSTOM_ORDER_PATH)
+        }
     }
 }
 

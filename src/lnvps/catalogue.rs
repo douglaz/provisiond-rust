@@ -66,6 +66,14 @@ fn one_address() -> u16 {
     1
 }
 
+pub(super) fn valid_offer_name(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 249
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+}
+
 pub(super) fn custom_offers(config: &Value) -> anyhow::Result<Vec<CustomOffer>> {
     let Some(settings) = config.get("custom_offers") else {
         return Ok(Vec::new());
@@ -75,12 +83,7 @@ pub(super) fn custom_offers(config: &Value) -> anyhow::Result<Vec<CustomOffer>> 
     let mut ids = BTreeSet::new();
     for offer in &offers {
         ensure!(
-            !offer.id.is_empty()
-                && offer.id.len() <= 249
-                && offer
-                    .id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+            valid_offer_name(&offer.id)
                 && ids.insert(offer.id.as_str())
                 && !offer.name.trim().is_empty()
                 && !offer.name.chars().any(char::is_control)
@@ -239,7 +242,14 @@ pub async fn read_public_catalogue(base_url: &str) -> Result<PublicCatalogue> {
 }
 
 impl Client {
-    /// PRV-50, DOM-9: internal catalogue, including custom quotes withheld from sale.
+    pub(super) fn custom_order_spec(&self, id: &str) -> Option<Value> {
+        self.custom_offers
+            .iter()
+            .find(|offer| offer.id == id)
+            .map(CustomOffer::spec)
+    }
+
+    /// PRV-50, DOM-9: internal catalogue, including native custom quotes.
     pub async fn list_offers(&self) -> Result<Vec<Offer>> {
         let deadline = Instant::now() + self.bound;
         let (mut offers, templates) = self
@@ -251,7 +261,11 @@ impl Client {
         let mut custom = public
             .custom_quotes(&templates, &self.custom_offers, deadline, offers.is_empty())
             .await?;
-        if Instant::now() < deadline && custom.iter().any(|offer| offer.currency == "EUR") {
+        let mut quoted = custom
+            .iter_mut()
+            .chain(offers.iter_mut().filter(|_| self.internal_pilot))
+            .filter(|offer| offer.currency == "EUR");
+        if let Some(first) = quoted.next().filter(|_| Instant::now() < deadline) {
             // DOM-9: the native price remains valid without an indicative conversion.
             let quote_rate = public
                 .exchange_rates(deadline)
@@ -259,7 +273,7 @@ impl Client {
                 .ok()
                 .and_then(|rates| rates.eur_snapshot().ok());
             if let Some(quote_rate) = quote_rate {
-                for offer in custom.iter_mut().filter(|offer| offer.currency == "EUR") {
+                for offer in std::iter::once(first).chain(quoted) {
                     offer.metadata["quote_rate"] = quote_rate.clone();
                 }
             }
@@ -332,6 +346,14 @@ impl PublicReads<'_> {
         let mut first_failure = None;
         for offer in offers {
             if Instant::now() >= deadline {
+                first_failure.get_or_insert_with(|| {
+                    error(
+                        "timeout",
+                        "LNVPS custom quote deadline elapsed",
+                        None,
+                        Some(false),
+                    )
+                });
                 break;
             }
             let mut matching = templates
@@ -382,5 +404,31 @@ impl ExchangeRates {
     fn eur_snapshot(&self) -> anyhow::Result<Value> {
         let rate = self.rates.get("EUR").context("missing EUR exchange rate")?;
         crate::pricing::indicative_eur_rate(rate.get(), self.updated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prv50_required_quote_times_out_before_first_attempt() {
+        let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 1));
+        let endpoint = endpoint(&format!("http://{address}")).unwrap();
+        let public = PublicReads {
+            endpoint: &endpoint,
+        };
+        let offers = custom_offers(&json!({"custom_offers":[{
+            "id":"fixture","name":"Fixture","pricing_id":1,"cpu":1,"memory":1,"disk":1,
+            "disk_type":"ssd","disk_interface":"pcie","transfer_gb":1
+        }]}))
+        .unwrap();
+        let result = public
+            .custom_quotes(&[], &offers, Instant::now(), true)
+            .await;
+        assert_eq!(
+            result.err().map(|error| error.0["kind"].clone()),
+            Some(json!("timeout"))
+        );
     }
 }

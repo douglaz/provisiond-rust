@@ -29,12 +29,20 @@ unrecorded and over-cap payments, and settled a single LNVPS machine. With order
 a new create was refused and the existing machine could refresh and delete. The sweep removed
 its operation-tagged key after confirmed VM absence. [D-107](decisions.md#d-107-internal-pilot-preparation-on-loopback).
 
-M5 adds certificate-verified HTTPS, the saved-method invoice guard and indicative
-custom-template quotes with native EUR pricing and an exact provider rate snapshot.
-PRV-13b, PRV-44, PRV-51 and LDG-58 keep custom and EUR offers outside customer sale
-under the current pin. The existing BTC lifecycle is exercised on loopback. Real
-provider accounts, orders and funds require the owner's explicit approval.
+The LNVPS client supports certificate-verified HTTPS, a saved-method invoice guard
+and indicative custom-template quotes with native EUR pricing. The strict v1
+sale profile requires an unlimited monthly BTC offer and a decimal template ID.
+PRV-13b, PRV-44, PRV-51 and LDG-58 still govern that profile.
 [D-108](decisions.md#d-108-hosted-lnvps-catalogue-and-transport).
+
+An explicitly configured `internal_pilot` account can exercise monthly BTC or
+EUR orders for decimal or configured custom templates on loopback. Eligible
+traffic terms are unlimited or throttled with no overage charges. EUR orders
+retain the offer's provider rate, and decoded invoices must fit both the accepted
+quote and the configured satoshi ceiling before becoming payable. This is an
+offline prototype profile. Real provider accounts, orders and funds require
+the owner's explicit approval and pilot admission.
+[D-109](decisions.md#d-109-capped-internal-pilot-custom-orders).
 
 ## What exists
 

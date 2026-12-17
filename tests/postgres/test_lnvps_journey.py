@@ -173,11 +173,11 @@ class SimulatedPayer:
         return 'paid'
 
 
-def simulated_invoice(now):
+def simulated_invoice(now, amount_sats=10_000):
     # BOLT11-shaped regtest data for the loopback provider. The dummy signature
     # makes it suitable only for this fixture, which simulates payment.
     alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
-    hrp = 'lnbcrt100u'
+    hrp = f'lnbcrt{amount_sats * 10}n'
     payment_hash = '11' * 32
     words = [(int(now.timestamp()) >> shift) & 31 for shift in range(30, -1, -5)]
     digest = int(payment_hash, 16) << 4
@@ -193,14 +193,15 @@ def simulated_invoice(now):
                 checksum ^= generator
     checksum ^= 1
     words += [(checksum >> shift) & 31 for shift in range(25, -1, -5)]
-    return payment_hash, hrp + '1' + ''.join(alphabet[word] for word in words), 10_000_000
+    return payment_hash, hrp + '1' + ''.join(alphabet[word] for word in words), amount_sats * 1000
 
 
 @contextmanager
-def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available=True):
+def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available=True,
+                   pilot_cap=None, invoice_sats=10_000):
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
-    invoice = simulated_invoice(now)
+    invoice = simulated_invoice(now, invoice_sats)
     payment_hash, encoded, _ = invoice
     upstream = SimpleNamespace(stage='incomplete' if paid else 'absent', keys={}, deleted_keys=[],
                                vm_delete_started=False, paid=paid, renewal=True, requests=Counter(),
@@ -223,9 +224,13 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                     dict(ip6_count=0), dict(transfer_gb=499), dict(pricing_id=9)]
         account_overrides = dict(currency='EUR', custom_offers=[valid] + [
             dict(valid, id=f'ineligible-{i}') | change for i, change in enumerate(variants)])
+    if pilot_cap is not None:
+        account_overrides['internal_pilot'] = dict(max_invoice_sats=pilot_cap)
     vm = dict(id=1, template=template, image=dict(id=1), ssh_key=dict(id=1), subscription_id=1,
               created=now.isoformat(), mac_address='02:00:00:00:00:01',
               status=dict(state='running'), ip_assignments=[dict(ip='192.0.2.1/24')])
+    if custom:
+        vm['template'] = dict(id=8, region=template['region'])
 
     unpaid_vm = dict(vm, expires=None, status=dict(state='unknown'), ip_assignments=[],
                      mac_address='ff:ff:ff:ff:ff:ff')
@@ -291,7 +296,12 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             elif self.path == '/api/v1/ssh-key' and not upstream.keys:
                 upstream.keys[1] = body['name']
                 self.reply(200, dict(id=1, name=body['name']))
-            elif self.path == '/api/v1/vm' and upstream.stage == 'absent' and body == {
+            elif custom and self.path == '/api/v1/vm/custom-template' and upstream.stage == 'absent' and (
+                    body == dict(spec, ip4_count=1, ip6_count=1, image_id=1, ssh_key_id=1)
+                    and 'Authorization' in self.headers):
+                upstream.stage = 'unpaid'
+                self.reply(200, unpaid_vm)
+            elif not custom and self.path == '/api/v1/vm' and upstream.stage == 'absent' and body == {
                     'template_id': 1, 'image_id': 1, 'ssh_key_id': 1}:
                 upstream.stage = 'unpaid'
                 self.reply(200, unpaid_vm)
@@ -337,6 +347,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                     if custom:
                         journey.enrol()
                         journey.fund()
+                        if pilot_cap is not None:
+                            journey.top_up()
                     else:
                         journey.offer, = listed_offers(h)
                         journey.customer()
@@ -439,6 +451,58 @@ class LnvpsJourneyTests(unittest.TestCase):
                              ('custom:monthly-fixture', 'EUR', '4.5'))
             self.assertNotIn('quote_rate', offer['metadata'])
             self.assertFalse(offer['sellable'])
+
+    @iteration_only
+    def test_internal_pilot_custom_eur_order(self):
+        # D-109 / PRV-51 / CNF-375: pay only through the durable approval boundary.
+        with lnvps_database(custom=True, pilot_cap=10_000) as (journey, upstream):
+            w, tenant = journey.workflow, journey.tenant
+            (native,) = listed_offers(w.h)
+            self.assertTrue(native['sellable'])
+            (quote,) = w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers']
+            self.assertEqual((quote['id'], quote['first_unit_sats'], quote['traffic_bound']),
+                             (native['id'], 10_918, {'throttled_no_overage_gb': 500}))
+            body = dict(w.create_body(tenant), offer=quote['id'], region=quote['regions'][0],
+                        max_commitment_sats=15_000)
+            before = journey.money_rows()
+            queued = w.request('POST', '/v1/machines', body, tenant, 'custom-order', status=202)
+            op = str(UUID(queued['id']))
+            payable = eventually(lambda: journey.payable_invoice(op))
+            self.assertEqual(payable['decoded']['amount_msat'], 10_000_000)
+            self.assertEqual(upstream.requests['POST', '/api/v1/vm/custom-template', 200], 1)
+            history = journey.steps_for(op)
+            self.assertTrue(history['saved_payment_methods']['empty'])
+            self.assertLess(history['saved_payment_methods']['recorded_at'], history['invoice_requested']['recorded_at'])
+            payer = SimulatedPayer(10_001, journey.payable_invoice)
+            self.assertEqual(payer.pay(op, (op, upstream.invoice[0]), upstream.invoice), 'paid')
+            upstream.stage, upstream.paid = 'delivered', True
+            w.wait_status(op, 'succeeded')
+            self.assertEqual(journey.steps_for(op)['delivery']['machine']['state'], 'running')
+            (machine,) = snapshot(w, op)['machines']
+            self.assertEqual(machine['state'], 'cancellation_scheduled')
+            (debit,) = appended_ledger(before, journey.money_rows())
+            self.assertEqual((debit['kind'], debit['amount_sats']), ('first_unit_debit', -10_918))
+
+    @iteration_only
+    def test_internal_pilot_custom_eur_refuses_invoice_above_either_cap(self):
+        # The two cases isolate the operator ceiling and the accepted quote ceiling.
+        for cap_sats, invoice_sats in [(9_999, 10_000), (12_000, 10_918)]:
+            with self.subTest(cap_sats=cap_sats, invoice_sats=invoice_sats), \
+                    lnvps_database(custom=True, pilot_cap=cap_sats, invoice_sats=invoice_sats) as (journey, upstream):
+                w, tenant = journey.workflow, journey.tenant
+                (offer,) = listed_offers(w.h)
+                body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
+                            max_commitment_sats=15_000)
+                before = journey.money_rows()
+                queued = w.request('POST', '/v1/machines', body, tenant, 'custom-over-cap', status=202)
+                op = str(UUID(queued['id']))
+                history = eventually(lambda: journey.steps_for(op).get('invoice'))
+                self.assertEqual((history['status'], history['reason']), ('refused', 'amount'))
+                w.wait_status(op, 'needs_reconciliation')
+                self.assertNotIn('payable', journey.steps_for(op))
+                self.assertIsNone(journey.payable_invoice(op))
+                self.assertEqual(journey.money_rows()['ledger'], before['ledger'])
+                self.assertFalse(upstream.paid)
 
     @iteration_only
     def test_saved_payment_method_refuses_invoice(self):

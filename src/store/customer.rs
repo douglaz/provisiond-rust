@@ -164,7 +164,7 @@ impl super::Transaction {
                 .context("provider paid expiry")?;
             chrono::DateTime::parse_from_rfc3339(expiry)?;
             (
-                json!({"available":true,"value":crate::pricing::btc_rate()}),
+                json!({"available":true,"value":terms["rate"]}),
                 Some(expiry),
             )
         } else {

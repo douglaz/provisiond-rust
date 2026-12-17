@@ -897,6 +897,20 @@ impl State {
         let offer = snapshot["offers"]
             .as_array()
             .and_then(|a| a.iter().find(|o| o["id"] == offer_id));
+        let pilot_eur = pay_first
+            && pricing::lnvps_currency(descriptor) == Some("EUR")
+            && crate::lnvps::pilot_limit_msat(descriptor)?.is_some();
+        let offer_rate = pilot_eur
+            .then(|| offer.and_then(|o| pricing::pay_first_rate(o, descriptor)))
+            .flatten();
+        let (accepted_rate, rate) = if pilot_eur {
+            (
+                offer_rate.as_ref().unwrap_or(&Value::Null),
+                offer_rate.is_some(),
+            )
+        } else {
+            (&snapshot["rate"], snapshot["rate_available"] == true)
+        };
         if let Some(o) = offer {
             let cap = pricing::capability(o["kind"].as_str().unwrap_or(""));
             if !pricing::has(descriptor, cap) {
@@ -912,7 +926,6 @@ impl State {
         let mut refusals = Vec::new();
         let healthy = snapshot["status"] == "healthy";
         let sellable = offer.is_some_and(|o| pricing::sellable(o, descriptor));
-        let rate = snapshot["rate_available"] == true;
         if !healthy {
             refusals.push(Error::new(
                 "conflict",
@@ -964,7 +977,7 @@ impl State {
             let price = pricing::calculate(
                 o,
                 descriptor,
-                &snapshot["rate"],
+                accepted_rate,
                 v["runway_seconds"].as_i64().context("runway")?,
             )?;
             if let Some(cap) = cap {
@@ -1037,7 +1050,7 @@ impl State {
             reserved_sats: price.reserve,
             setup: price.setup.clone(),
             first_unit: price.unit.clone(),
-            offer_snapshot: json!({"offer_id":offer_id,"machine_kind":o["kind"],"install_strategies":o["install_strategies"],"recurring_price":o["recurring_price"],"currency":o["currency"],"recurring_period":if pay_first {"month"} else {"hour"},"declared_cancellation_bound":declared,"billing_unit_seconds":o["billing_unit"]["seconds"],"accepted_terms":{"offer":o,"rate":snapshot["rate"],"pricing_descriptor":descriptor,"wind_sats":price.wind_sats,"customer_num":price.per_second_num,"customer_den":price.per_second_den,"channel":descriptor["channel"]}}),
+            offer_snapshot: json!({"offer_id":offer_id,"machine_kind":o["kind"],"install_strategies":o["install_strategies"],"recurring_price":o["recurring_price"],"currency":o["currency"],"recurring_period":if pay_first {"month"} else {"hour"},"declared_cancellation_bound":declared,"billing_unit_seconds":o["billing_unit"]["seconds"],"accepted_terms":{"offer":o,"rate":accepted_rate,"pricing_descriptor":descriptor,"wind_sats":price.wind_sats,"customer_num":price.per_second_num,"customer_den":price.per_second_den,"channel":descriptor["channel"]}}),
         };
         let id = self.queue.enqueue(tx, &request).await.map_err(|e| {
             if e.to_string().contains("resource offer already") {
@@ -1137,19 +1150,19 @@ impl State {
             if v["rate_available"] != true && !pay_first {
                 return Err(gate("rate_unavailable").into());
             }
-            let rate = if pay_first && pricing::lnvps_currency(d) == Some("BTC") {
-                pricing::btc_rate()
-            } else {
-                v["rate"].clone()
-            };
             let mut out = Vec::new();
             for o in v["offers"].as_array().context("listing")? {
                 if !pricing::sellable(o, d) {
                     continue;
                 }
                 let min = pricing::wind_seconds(d)?;
+                let rate = if pay_first {
+                    pricing::pay_first_rate(o, d).context("pay-first quote rate")?
+                } else {
+                    v["rate"].clone()
+                };
                 let price = pricing::calculate(o, d, &rate, min)?;
-                out.push(json!({"id":o["id"],"name":o["name"],"kind":o["kind"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":o["billing_unit"]["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":d["max_rate_outage_seconds"],"traffic_bound":"unlimited","install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
+                out.push(json!({"id":o["id"],"name":o["name"],"kind":o["kind"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":o["billing_unit"]["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":d["max_rate_outage_seconds"],"traffic_bound":o["traffic_bound"],"install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
             }
             return Ok(json!({"offers":out}));
         }

@@ -317,6 +317,15 @@ impl Engine {
         let current = current.context("current offer")?;
         self.order_step(c, component, e, 6).await?;
         let terms = &summary["offer"]["accepted_terms"];
+        let pay_first = pricing::pay_first(descriptor);
+        if pay_first
+            && current["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("custom:"))
+            && current["metadata"]["custom_spec"] != accepted["metadata"]["custom_spec"]
+        {
+            return Err(Error::conflict("state").into());
+        }
         if let Some(error) = Client::price_moved(
             current,
             accepted,
@@ -330,9 +339,8 @@ impl Engine {
         self.order_step(c, component, e, 7).await?;
         let driver = d.driver(account)?;
         driver.validate(r, descriptor, current, &c.id)?;
-        let pay_first = pricing::pay_first(descriptor);
         let template = if pay_first {
-            Some(super::pay_first::Terms::new(r, accepted)?)
+            Some(super::pay_first::Terms::new(r, terms, descriptor)?)
         } else {
             None
         };
@@ -627,7 +635,12 @@ fn validate_admission_fields(
                 snapshot["recurring_period"] == "month"
                     && accepted["recurring_period"] == "month"
                     && accepted["period_seconds"] == accepted["billing_unit"]["seconds"]
-                    && *rate == pricing::btc_rate()
+                    && pricing::pay_first_rate(
+                        accepted,
+                        &snapshot["accepted_terms"]["pricing_descriptor"],
+                    )
+                    .as_ref()
+                        == Some(rate)
             } else {
                 snapshot["recurring_period"] == "hour" && accepted["period_seconds"] == 3600
             },

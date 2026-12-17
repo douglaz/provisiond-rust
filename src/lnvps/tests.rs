@@ -703,6 +703,83 @@ fn dom16_disabled_account_keeps_read_and_delete_capabilities() {
 }
 
 #[test]
+fn d109_pilot_descriptor_requires_a_bounded_positive_integer() {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+    let mut config = json!({"kind":"lnvps","allow_orders":true,"base_url":format!("http://{address}"),
+        "currency":"EUR","network":"regtest","image_id":1,"delivery_seconds":1,"negative_seconds":1,
+        "meter_seconds":1,"call_seconds":1,"visibility_seconds":1,"resolution_seconds":1,
+        "read_seconds":1,"hold_seconds":1,"margin_seconds":1,"max_rate_outage_seconds":1,"margin_bps":0});
+    assert!(
+        engine_descriptor("lab", &config)
+            .unwrap()
+            .get("internal_pilot")
+            .is_none()
+    );
+    let largest = u64::MAX / 1000;
+    config["internal_pilot"] = json!({"max_invoice_sats":largest});
+    let descriptor = engine_descriptor("lab", &config).unwrap();
+    assert_eq!(pilot_limit_msat(&descriptor).unwrap(), Some(largest * 1000));
+    for invalid in [
+        Value::Null,
+        json!([]),
+        json!({}),
+        json!({"max_invoice_sats":0}),
+        json!({"max_invoice_sats":-1}),
+        json!({"max_invoice_sats":1.5}),
+        json!({"max_invoice_sats":"1"}),
+        json!({"max_invoice_sats":largest+1}),
+        json!({"max_invoice_sats":1,"extra":true}),
+    ] {
+        config["internal_pilot"] = invalid;
+        assert_eq!(
+            engine_descriptor("lab", &config).unwrap_err().to_string(),
+            "invalid LNVPS internal_pilot"
+        );
+    }
+}
+
+#[test]
+fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
+    use crate::pricing::{indicative_eur_rate, invoice_limit_msat, sellable};
+    let mut descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":true,
+        "capabilities":["delete_machine"],"currency":"EUR","margin_bps":0,
+        "meter_seconds":1,"call_seconds":1,"visibility_seconds":1,"resolution_seconds":1,
+        "read_seconds":1,"hold_seconds":1,"margin_seconds":1});
+    let quote = indicative_eur_rate("41218.25", Utc::now()).unwrap();
+    let mut offer = json!({"id":"custom:fixture","kind":"virtual","currency":"EUR","recurring_price":"4.5",
+        "setup_fee":"0","recurring_period":"month","period_seconds":MONTH_BOUND,
+        "billing_unit":{"seconds":MONTH_BOUND},"cancellation_bound":Utc::now().date_naive().to_string(),
+        "traffic_bound":{"throttled_no_overage_gb":500},"attachments":[],"sellable":true,
+        "metadata":{"quote_rate":quote}});
+    assert!(!sellable(&offer, &descriptor));
+    assert!(order_template("custom:fixture", &descriptor).is_err());
+    descriptor["internal_pilot"] = json!({"max_invoice_sats":10_000});
+    assert!(sellable(&offer, &descriptor));
+    assert_eq!(invoice_limit_msat(&offer, &quote).unwrap(), 10_917_494);
+    for traffic in [
+        json!({"metered_overage_gb":500}),
+        json!({"throttled_no_overage_gb":0}),
+        Value::Null,
+    ] {
+        offer["traffic_bound"] = traffic;
+        assert!(!sellable(&offer, &descriptor));
+    }
+    offer["id"] = json!("1");
+    offer["traffic_bound"] = json!("unlimited");
+    assert!(sellable(&offer, &descriptor));
+    offer["id"] = json!("custom:fixture");
+    for numerator in [json!(0), json!("NaN"), json!(f64::INFINITY)] {
+        offer["metadata"]["quote_rate"]["rate_num"] = numerator;
+        assert!(!sellable(&offer, &descriptor));
+    }
+    offer["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("quote_rate");
+    assert!(!sellable(&offer, &descriptor));
+}
+
+#[test]
 fn prv6_loopback_prv44_declaration_and_dom16_refusal() {
     for address in [
         "http://192.0.2.1:80",

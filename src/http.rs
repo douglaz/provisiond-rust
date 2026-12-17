@@ -421,6 +421,7 @@ async fn read_provider_reply(
         return Ok(Vec::new());
     }
 
+    let has_no_body = matches!(code, 204 | 205);
     let mut length = None;
     let mut chunked = false;
     loop {
@@ -439,7 +440,8 @@ async fn read_provider_reply(
         // PRV-12: malformed fields cannot turn a framed 404 into a close-delimited one.
         let (key, value) = response_field(&line[..line.len() - 2])?;
         if key.eq_ignore_ascii_case("transfer-encoding") {
-            if code == 404
+            if has_no_body
+                || code == 404
                 || !is_http11
                 || chunked
                 || !value
@@ -473,7 +475,6 @@ async fn read_provider_reply(
         return read_chunked(stream.into_inner()).await;
     }
     let mut body = Vec::new();
-    let has_no_body = matches!(code, 204 | 205);
     let length = if has_no_body { Some(0) } else { length };
     stream
         .into_inner()
@@ -635,6 +636,19 @@ mod tests {
                     .is_err(),
                 "{bytes:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn prv5_rejects_chunked_no_content() {
+        for code in [204, 205] {
+            let response = format!(
+                "HTTP/1.1 {code} No Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n"
+            );
+            let error = read_provider_reply(response.as_bytes(), false, &mut None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
         }
     }
 

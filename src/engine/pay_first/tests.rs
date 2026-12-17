@@ -342,7 +342,7 @@ async fn run_fixture(fault: Fault) -> (Outcome, Vec<(String, Value)>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = fixture(&listener, fault);
     let terms = Terms {
-        template_id: 1,
+        template: OrderTemplate::Standard(1),
         public_key: "ssh-ed25519 fixture",
         limit_msat: 10_000_000,
     };
