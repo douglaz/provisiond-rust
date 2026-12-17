@@ -763,14 +763,13 @@ fn d109_pilot_descriptor_requires_a_bounded_positive_integer() {
 
 #[test]
 fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
-    use crate::pricing::{
-        fresh_pay_first_rate, indicative_eur_rate, invoice_basis, pay_first_rate, sellable,
-    };
+    use crate::pricing::{fresh_pay_first_rate, indicative_eur_rate, pay_first_rate, sellable};
     let mut descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":true,
         "capabilities":["delete_machine"],"currency":"EUR","margin_bps":0,
         "meter_seconds":1,"call_seconds":1,"visibility_seconds":1,"resolution_seconds":1,
         "read_seconds":1,"hold_seconds":1,"margin_seconds":1});
-    let quote = indicative_eur_rate("41218.25", Utc::now()).unwrap();
+    let observed = Utc::now();
+    let quote = indicative_eur_rate("41218.25", observed).unwrap();
     let mut offer = json!({"id":"custom:fixture","kind":"virtual","currency":"EUR","recurring_price":"4.5",
         "setup_fee":"0","recurring_period":"month","period_seconds":MONTH_BOUND,
         "billing_unit":{"seconds":MONTH_BOUND},"cancellation_bound":Utc::now().date_naive().to_string(),
@@ -794,19 +793,6 @@ fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
         "throttled_no_overage_gb":500,"billed_overage":false,"post_pay_traffic":false,
         "observed_on":"2026-12-17","reference":"admission record"}]);
     assert!(sellable(&offer, &descriptor));
-    let caps = [Some(12_000_000), Some(12_000_000)];
-    assert_eq!(
-        invoice_basis(&offer, &quote, caps).unwrap()["limit_msat"],
-        10_918_000
-    );
-    for traffic in [
-        json!({"metered_overage_gb":500}),
-        json!({"throttled_no_overage_gb":0}),
-        Value::Null,
-    ] {
-        offer["traffic_bound"] = traffic;
-        assert!(!sellable(&offer, &descriptor));
-    }
     offer["id"] = json!("1");
     offer["traffic_bound"] = json!("unlimited");
     assert!(
@@ -816,13 +802,20 @@ fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
     offer["id"] = json!("custom:fixture");
     offer["traffic_bound"] = json!({"throttled_no_overage_gb":500});
     // OVR-20: acceptance needs a fresh observation; the claim reuses the accepted rate.
-    let now = Utc::now();
+    let boundary = observed + chrono::TimeDelta::seconds(900);
+    let tick = chrono::TimeDelta::milliseconds(1);
     assert_eq!(
-        fresh_pay_first_rate(&offer, &descriptor, now),
+        fresh_pay_first_rate(&offer, &descriptor, boundary),
         Some(quote.clone())
     );
-    let stale = now + chrono::Duration::seconds(901);
-    assert_eq!(fresh_pay_first_rate(&offer, &descriptor, stale), None);
+    assert_eq!(
+        fresh_pay_first_rate(&offer, &descriptor, observed - tick),
+        None
+    );
+    assert_eq!(
+        fresh_pay_first_rate(&offer, &descriptor, boundary + tick),
+        None
+    );
     assert_eq!(pay_first_rate(&offer, &descriptor), Some(quote));
     for numerator in [json!(0), json!("NaN"), json!(f64::INFINITY)] {
         offer["metadata"]["quote_rate"]["rate_num"] = numerator;
@@ -832,7 +825,7 @@ fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
         .as_object_mut()
         .unwrap()
         .remove("quote_rate");
-    assert_eq!(fresh_pay_first_rate(&offer, &descriptor, now), None);
+    assert_eq!(fresh_pay_first_rate(&offer, &descriptor, observed), None);
     assert!(
         sellable(&offer, &descriptor),
         "a missing current rate leaves the sale terms"

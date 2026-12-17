@@ -200,7 +200,7 @@ def simulated_invoice(now, amount_msat=10_000_000):
 @contextmanager
 def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available=True,
                    pilot_cap=None, invoice_msat=10_000_000, late_delivery=False, reject_delete=False,
-                   evidence='pilot', rate_age=timedelta(0)):
+                   evidence='pilot', rate_age=timedelta(0), lose_invoice_reply=False):
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
     invoice = simulated_invoice(now, invoice_msat)
@@ -209,7 +209,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
     upstream = SimpleNamespace(stage='incomplete' if paid else 'absent', keys={}, deleted_keys=[],
                                vm_delete_started=False, paid=paid, renewal=True, requests=Counter(),
                                expires=expires, invoice=invoice, eur_rate=42_283,
-                               rate_updated=(now - rate_age).isoformat())
+                               rate_updated=(now - rate_age).isoformat(), payment_page_complete=True)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=10_000_000, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
@@ -236,7 +236,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             eur_rate=dict(source='lnvps_exchange_rate', max_age_seconds=900,
                           offers=['custom:monthly-fixture'], approval='fixture admission record'))
         terms = [dict(offer='custom:monthly-fixture', throttled_no_overage_gb=500, billed_overage=False,
-                      post_pay_traffic=False, observed_on='2026-12-17', reference=f'fixture {evidence}')]
+                      post_pay_traffic=False, observed_on=(now.date() - timedelta(days=1)).isoformat(),
+                      reference=f'fixture {evidence}')]
         if evidence == 'pilot':
             account_overrides['internal_pilot']['traffic_evidence'] = terms
         else:
@@ -273,7 +274,11 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             if self.path == '/api/v1/subscriptions/1/payments':
                 payment = dict(id=payment_hash, subscription_id=1, expires=expires,
                                is_paid=upstream.paid, data=dict(lightning=encoded))
-                self.reply(200, dict(data=[payment], total=1, limit=50, offset=0))
+                total = 1 if upstream.payment_page_complete else 2
+                self.reply(200, dict(data=[payment], total=total, limit=50, offset=0))
+                return
+            if self.path == '/api/v1/vm/1/renew' and lose_invoice_reply:
+                self.reply(503, None)
                 return
             if stage == 'unpaid':
                 machine = unpaid_vm
@@ -553,8 +558,11 @@ class LnvpsJourneyTests(unittest.TestCase):
             w.stop_engine()
             op = str(UUID(w.request('POST', '/v1/machines', body, tenant, 'terms-changed', status=202)['id']))
             w.stop_api()
-            w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(descriptor,
-                '{internal_pilot,traffic_evidence,0,billed_overage}', 'true') WHERE account='lab'""")
+            w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor ||
+                jsonb_build_object('traffic_evidence', jsonb_build_array(
+                    (descriptor #> '{internal_pilot,traffic_evidence,0}') ||
+                    jsonb_build_object('billed_overage', true, 'observed_on', CURRENT_DATE)))
+                WHERE account='lab'""")
             Workflow.launch_api(w)
             w.start_engine()
             w.wait_status(op, 'failed')
@@ -566,9 +574,10 @@ class LnvpsJourneyTests(unittest.TestCase):
                               and path in ('/api/v1/ssh-key', '/api/v1/vm/custom-template')])
 
     @iteration_only
-    def test_internal_pilot_stale_rate_withholds_eur_sale(self):
-        # CNF-380 / OVR-20: a stale observation cannot supply the EUR conversion at acceptance.
-        with lnvps_database(custom=True, pilot_cap=12_000, rate_age=timedelta(hours=1)) as (journey, upstream):
+    def test_internal_pilot_paid_loss_without_invoice_reply(self):
+        # OVR-20 / CNF-380: reject stale evidence before taking a commitment.
+        with lnvps_database(custom=True, pilot_cap=12_000, rate_age=timedelta(hours=1),
+                            invoice_msat=10_643_000, lose_invoice_reply=True) as (journey, upstream):
             w, tenant = journey.workflow, journey.tenant
             (offer,) = listed_offers(w.h)
             self.assertTrue(offer['sellable'])
@@ -580,6 +589,33 @@ class LnvpsJourneyTests(unittest.TestCase):
             refused = w.request('POST', '/v1/machines', body, tenant, 'stale-rate', status=503)
             self.assertEqual(refused['error']['details']['gate'], 'rate_unavailable')
             self.assertEqual(journey.money_rows(), before)
+
+            # Age the cached listing to ask the ordinary scheduler to refresh it on restart.
+            w.stop_engine()
+            upstream.rate_updated = datetime.now(timezone.utc).isoformat()
+            w.h.sql("""UPDATE provisiond.offer_listings SET read_at=now() - interval '16 minutes'
+                       WHERE provider_account='lab'""")
+            w.start_engine()
+            eventually(lambda: w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers'])
+            op = str(UUID(w.request('POST', '/v1/machines', body, tenant, 'lost-reply', status=202)['id']))
+            w.wait_status(op, 'needs_reconciliation')
+            history = journey.steps_for(op)
+            self.assertEqual(history['invoice']['status'], 'unavailable')
+            self.assertIsNone(journey.payable_invoice(op))
+
+            # LDG-39 / pvr-6ngd: settlement is discovered on the provider's later read.
+            upstream.stage, upstream.paid = 'gone', True
+            eventually(lambda: journey.steps_for(op).get('resolution_read', {}).get('paid_msat') == 10_643_000)
+            operator(w, f'/v1/operations/{op}/actions/resolve',
+                     dict(resolution='abandoned', operator_ref='lost-invoice-reply'), 'lost-reply-resolution')
+            self.assertEqual(upstream.requests['GET', '/api/v1/vm/1/renew', 503], 1)
+            settled = operation_state(w, op)
+            self.assertEqual(settled['ledger'], [])
+            (loss,) = settled['deficiencies']
+            self.assertEqual((loss['cause'], loss['currency'], loss['native_minor']),
+                             ('unrecoverable_first_unit', 'EUR', 450))
+            self.assertEqual(w.h.sql("SELECT idempotency_key FROM provisiond.operator_deficiencies"),
+                             f'unrecoverable_first_unit:lab:{op}')
 
     @iteration_only
     def test_internal_pilot_eur_late_delivery_deficiency(self):
@@ -596,10 +632,15 @@ class LnvpsJourneyTests(unittest.TestCase):
             self.assertEqual(journey.steps_for(op)['payment']['status'], 'paid')
             charge = pending['operation']['request_summary']['first_unit']
 
+            # pvr-9l5t: the matching paid invoice is visible on an incomplete page.
+            upstream.payment_page_complete = False
             upstream.stage = 'delivered'
             # CNF-380: a provider rate replaced before recovery leaves the accepted rational.
             upstream.eur_rate = 30_000
-            eventually(lambda: journey.steps_for(op).get('resolution_read', {}).get('machine'))
+            def observed():
+                read = journey.steps_for(op).get('resolution_read', {})
+                return read if read.get('machine') and read.get('paid_amount_unconfirmed') else None
+            self.assertIsNone(eventually(observed)['paid_msat'])
             path, body = f'/v1/operations/{op}/actions/resolve', dict(
                 resolution='observed', external_id='1', operator_ref='late-delivery')
             response = operator(w, path, body, 'eur-observed')

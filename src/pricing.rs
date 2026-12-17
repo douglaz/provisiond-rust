@@ -256,12 +256,14 @@ pub(crate) fn traffic_sellable(offer: &Value, descriptor: &Value) -> bool {
         Some(Traffic::Throttled(gb)) => {
             let today = chrono::Utc::now().date_naive();
             traffic_evidence(descriptor).is_ok_and(|all| {
-                all.iter().any(|e| {
-                    offer["id"] == e.offer.as_str()
-                        && e.throttled_no_overage_gb == gb
-                        && !e.billed_overage
-                        && !e.post_pay_traffic
-                        && e.observed_on <= today
+                let applicable = all
+                    .iter()
+                    .filter(|e| offer["id"] == e.offer.as_str() && e.observed_on <= today);
+                let Some(latest) = applicable.clone().map(|e| e.observed_on).max() else {
+                    return false;
+                };
+                applicable.filter(|e| e.observed_on == latest).all(|e| {
+                    e.throttled_no_overage_gb == gb && !e.billed_overage && !e.post_pay_traffic
                 })
             })
         }
@@ -314,8 +316,10 @@ pub(crate) fn fresh_pay_first_rate(
     }
     let basis = crate::lnvps::eur_basis(descriptor, offer["id"].as_str()?)?;
     let observed = chrono::DateTime::parse_from_rfc3339(rate["observed_at"].as_str()?).ok()?;
-    let age = now.signed_duration_since(observed).num_seconds();
-    (0..=i64::try_from(basis.max_age_seconds).ok()?)
+    let age = now.signed_duration_since(observed);
+    let bound = chrono::TimeDelta::try_seconds(i64::try_from(basis.max_age_seconds).ok()?)
+        .unwrap_or(chrono::TimeDelta::MAX);
+    (chrono::TimeDelta::zero()..=bound)
         .contains(&age)
         .then_some(rate)
 }
@@ -788,6 +792,12 @@ mod tests {
             sellable(&offer, &descriptor),
             "pilot admission record evidence"
         );
+        let mut billed = evidence("s1", 500);
+        billed["billed_overage"] = json!(true);
+        descriptor["internal_pilot"]["traffic_evidence"][0]["observed_on"] =
+            json!((today - chrono::Days::new(1)).to_string());
+        descriptor["traffic_evidence"] = json!([billed]);
+        assert!(!sellable(&offer, &descriptor), "newer billed traffic terms");
         let mut blank = evidence("s1", 500);
         blank["reference"] = json!(" ");
         for malformed in [json!({"offer":"s1"}), json!([blank])] {
