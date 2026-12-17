@@ -762,6 +762,32 @@ fn d109_pilot_descriptor_requires_a_bounded_positive_integer() {
 }
 
 #[test]
+fn cnf380_pilot_rejects_positional_records() {
+    let config = json!({"internal_pilot":[12_000, true, true, null, [{
+        "offer":"1","throttled_no_overage_gb":500,"billed_overage":true,
+        "post_pay_traffic":false,"observed_on":"2026-12-17","reference":"fixture terms"
+    }]]});
+    assert_eq!(
+        pilot_limit_msat(&config).unwrap_err().to_string(),
+        "invalid LNVPS internal_pilot"
+    );
+}
+
+#[test]
+fn cnf380_pilot_requires_representable_rate_age() {
+    let mut config = json!({"internal_pilot":{"max_invoice_sats":12_000,
+        "dedicated_payer":true,"operator_only":true,"eur_rate":{"source":"lnvps_exchange_rate",
+        "max_age_seconds":900,"offers":["1"],"approval":"fixture admission record"}}});
+    assert_eq!(pilot_limit_msat(&config).unwrap(), Some(12_000_000));
+    assert!(eur_basis(&config, "1").is_some());
+    for seconds in [i64::MAX as u64 + 1, i64::MAX as u64] {
+        config["internal_pilot"]["eur_rate"]["max_age_seconds"] = json!(seconds);
+        assert!(pilot_limit_msat(&config).is_err(), "{seconds}");
+        assert!(eur_basis(&config, "1").is_none());
+    }
+}
+
+#[test]
 fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
     use crate::pricing::{fresh_pay_first_rate, indicative_eur_rate, pay_first_rate, sellable};
     let mut descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":true,

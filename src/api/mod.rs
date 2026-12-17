@@ -927,7 +927,21 @@ impl State {
         }
         let mut refusals = Vec::new();
         let healthy = snapshot["status"] == "healthy";
-        let sellable = offer.is_some_and(|o| pricing::sellable(o, descriptor));
+        let mut sellable = offer.is_some_and(|o| pricing::sellable(o, descriptor));
+        // API-7: collect a quote failure as a sale refusal once a rate is available.
+        let priced = if healthy && sellable && rate {
+            let quote = pricing::customer_quote(
+                offer.context("offer")?,
+                descriptor,
+                accepted_rate,
+                v["runway_seconds"].as_i64().context("runway")?,
+            )
+            .ok();
+            sellable = quote.is_some();
+            quote
+        } else {
+            None
+        };
         if !healthy {
             refusals.push(Error::new(
                 "conflict",
@@ -974,14 +988,7 @@ impl State {
                 }
             }
         }
-        let priced = if healthy && sellable && rate {
-            let o = offer.context("offer")?;
-            let price = pricing::calculate(
-                o,
-                descriptor,
-                accepted_rate,
-                v["runway_seconds"].as_i64().context("runway")?,
-            )?;
+        if let Some(price) = &priced {
             if let Some(cap) = cap {
                 if cap < price.reserve {
                     refusals.push(Error::new("invalid_request","commitment exceeds supplied cap",false,json!({"field":"/max_commitment_sats","max_commitment_sats":cap,"required_sats":price.reserve})));
@@ -996,10 +1003,7 @@ impl State {
                     json!({"available_sats":available,"required_sats":price.reserve}),
                 ));
             }
-            Some(price)
-        } else {
-            None
-        };
+        }
         if !refusals.is_empty() {
             return Err(tail_error(refusals, unchecked).into());
         }
@@ -1167,7 +1171,9 @@ impl State {
                 } else {
                     v["rate"].clone()
                 };
-                let price = pricing::calculate(o, d, &rate, min)?;
+                let Ok(price) = pricing::customer_quote(o, d, &rate, min) else {
+                    continue;
+                };
                 let (traffic, disclosure) = pricing::traffic_disclosure(o, d);
                 out.push(json!({"id":o["id"],"name":o["name"],"kind":o["kind"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":o["billing_unit"]["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":d["max_rate_outage_seconds"],"traffic_bound":traffic,"traffic_disclosure":disclosure,"install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
             }

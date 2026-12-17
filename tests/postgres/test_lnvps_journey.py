@@ -200,7 +200,8 @@ def simulated_invoice(now, amount_msat=10_000_000):
 @contextmanager
 def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available=True,
                    pilot_cap=None, invoice_msat=10_000_000, late_delivery=False, reject_delete=False,
-                   evidence='pilot', rate_age=timedelta(0), lose_invoice_reply=False):
+                   evidence='pilot', rate_age=timedelta(0), lose_invoice_reply=False,
+                   standard_throttle_gb=None):
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
     invoice = simulated_invoice(now, invoice_msat)
@@ -214,6 +215,15 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                     cost_plan=dict(currency='BTC', amount=10_000_000, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
     account_overrides = {}
+    if standard_throttle_gb is not None:
+        # Standard offers with a transfer quota take their bound from the descriptor.
+        template['transfer_gb'] = standard_throttle_gb
+        account_overrides = dict(
+            traffic_bound={'1': dict(throttled_no_overage_gb=standard_throttle_gb)},
+            traffic_evidence=[dict(
+                offer='1', throttled_no_overage_gb=standard_throttle_gb, billed_overage=False,
+                post_pay_traffic=False, observed_on=(now.date() - timedelta(days=1)).isoformat(),
+                reference='fixture provider terms')])
     if custom:
         spec = dict(pricing_id=7, cpu=1, memory=1 << 30, disk=10 << 30, disk_type='ssd',
                     disk_interface='pcie', transfer_gb=500)
@@ -546,6 +556,70 @@ class LnvpsJourneyTests(unittest.TestCase):
                              (10_643_000, 'BTC'))
             # OVR-20: the provider observation never enters the LDG-58 customer window.
             self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.rates WHERE currency='EUR'"), '0')
+
+    @iteration_only
+    def test_unpriceable_eur_offer_is_withheld_and_refused(self):
+        # API-7 / WIR-30: one unavailable quote leaves the other offers usable.
+        with lnvps_database(custom=True, pilot_cap=12_000) as (journey, _):
+            w, tenant = journey.workflow, journey.tenant
+            (valid,) = listed_offers(w.h)
+            w.stop_engine()
+            w.stop_api()
+            # Both offers have the same fresh 42283.123456789013 EUR/BTC rate.
+            # Only the 451-cent price has a reduced per-second denominator above i64::MAX.
+            rate = Fraction(1_000_000) / Fraction('42283.123456789013')
+            valid['metadata']['quote_rate'].update(
+                rate_num=rate.numerator, rate_den=rate.denominator,
+                observed_at=datetime.now(timezone.utc).isoformat())
+            invalid = dict(valid, id='custom:unpriceable', recurring_price='4.51')
+            w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor ||
+                jsonb_build_object(
+                    'internal_pilot', jsonb_set(descriptor->'internal_pilot', '{eur_rate,offers}',
+                        '["custom:monthly-fixture","custom:unpriceable"]'),
+                    'traffic_evidence', jsonb_build_array(
+                        (descriptor #> '{internal_pilot,traffic_evidence,0}') ||
+                        '{"offer":"custom:unpriceable"}'))
+                WHERE account='lab'""")
+            w.h.sql(f"""UPDATE provisiond.offer_listings SET offers='{json.dumps([invalid, valid])}',
+                read_at=clock_timestamp() WHERE provider_account='lab'""")
+            Workflow.launch_api(w)
+            with self.subTest(route='listing'):
+                quotes = w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers']
+                self.assertEqual([o['id'] for o in quotes], [valid['id']])
+            with self.subTest(route='create'):
+                body = dict(w.create_body(tenant), offer=invalid['id'], region=invalid['regions'][0])
+                error = w.request('POST', '/v1/machines', body, tenant, 'overflow-quote', status=400)['error']
+                self.assertEqual((error['kind'], error['details']['reason']),
+                                 ('invalid_request', 'offer_not_sellable'))
+                self.assertEqual(error['details']['not_checked'], [
+                    dict(check=check, because='offer_not_sellable') for check in ('commitment_cap', 'balance')])
+
+    @iteration_only
+    def test_standard_throttle_change_refuses_claim_before_mutation(self):
+        # CNF-378 / OPS-43: fresh evidence keeps the offer sellable at the new bound.
+        with lnvps_database(standard_throttle_gb=500) as (journey, upstream):
+            w, tenant = journey.workflow, journey.tenant
+            (quote,) = w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers']
+            self.assertEqual((quote['id'], quote['traffic_bound']), ('1', dict(throttled_no_overage_gb=500)))
+            body = dict(w.create_body(tenant), offer='1', region=quote['regions'][0], max_commitment_sats=15_000)
+            w.stop_engine()
+            op = str(UUID(w.request('POST', '/v1/machines', body, tenant, 'standard-terms', status=202)['id']))
+            w.stop_api()
+            w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor ||
+                jsonb_build_object(
+                    'traffic_bound', '{"1":{"throttled_no_overage_gb":400}}'::jsonb,
+                    'traffic_evidence', jsonb_build_array((descriptor #> '{traffic_evidence,0}') ||
+                        jsonb_build_object('throttled_no_overage_gb', 400, 'observed_on', CURRENT_DATE)))
+                WHERE account='lab'""")
+            Workflow.launch_api(w)
+            w.start_engine()
+            mutations = lambda: [path for method, path, _ in upstream.requests.copy()
+                                 if method == 'POST' and path in ('/api/v1/ssh-key', '/api/v1/vm')]
+            eventually(lambda: w.status(op) == 'failed' or mutations())
+            self.assertEqual(mutations(), [])
+            w.operation_reads(tenant, op, 'conflict', details=dict(reason='state'))
+            (current,) = w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers']
+            self.assertEqual(current['traffic_bound'], dict(throttled_no_overage_gb=400))
 
     @iteration_only
     def test_throttle_terms_change_before_claim_refuses_before_key_upload(self):

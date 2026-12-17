@@ -317,8 +317,7 @@ pub(crate) fn fresh_pay_first_rate(
     let basis = crate::lnvps::eur_basis(descriptor, offer["id"].as_str()?)?;
     let observed = chrono::DateTime::parse_from_rfc3339(rate["observed_at"].as_str()?).ok()?;
     let age = now.signed_duration_since(observed);
-    let bound = chrono::TimeDelta::try_seconds(i64::try_from(basis.max_age_seconds).ok()?)
-        .unwrap_or(chrono::TimeDelta::MAX);
+    let bound = basis.max_age()?;
     (chrono::TimeDelta::zero()..=bound)
         .contains(&age)
         .then_some(rate)
@@ -446,6 +445,21 @@ pub fn has(d: &Value, cap: &str) -> bool {
         .as_array()
         .is_some_and(|a| a.iter().any(|v| v == cap))
 }
+/// WIR-30, API-7 and PRV-51: price customer quotes and verify pay-first conversion.
+pub(crate) fn customer_quote(
+    offer: &Value,
+    descriptor: &Value,
+    rate: &Value,
+    runway: i64,
+) -> Result<Price> {
+    let price = calculate(offer, descriptor, rate, runway)?;
+    if pay_first(descriptor) {
+        let cap = crate::lnvps::pilot_limit_msat(descriptor)?;
+        invoice_basis(offer, rate, [cap; 2])?;
+    }
+    Ok(price)
+}
+
 pub fn calculate(o: &Value, d: &Value, r: &Value, runway: i64) -> Result<Price> {
     ensure!(o["currency"] == r["currency"], "currency mismatch");
     let scale = r["minor_scale"]

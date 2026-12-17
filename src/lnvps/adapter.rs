@@ -25,15 +25,25 @@ struct Pilot {
 #[serde(deny_unknown_fields)]
 pub(crate) struct EurBasis {
     pub source: String,
-    pub max_age_seconds: u64,
+    max_age_seconds: u64,
     pub offers: Vec<String>,
     pub approval: String,
+}
+
+impl EurBasis {
+    pub(crate) fn max_age(&self) -> Option<chrono::TimeDelta> {
+        i64::try_from(self.max_age_seconds)
+            .ok()
+            .filter(|&seconds| seconds > 0)
+            .and_then(chrono::TimeDelta::try_seconds)
+    }
 }
 
 fn pilot(config: &Value) -> anyhow::Result<Option<Pilot>> {
     let Some(record) = config.get("internal_pilot") else {
         return Ok(None);
     };
+    ensure!(record.is_object(), "invalid LNVPS internal_pilot");
     serde_json::from_value::<Pilot>(record.clone())
         .ok()
         .filter(|p| {
@@ -44,7 +54,7 @@ fn pilot(config: &Value) -> anyhow::Result<Option<Pilot>> {
                 && p.operator_only
                 && p.eur_rate.as_ref().is_none_or(|basis| {
                     basis.source == "lnvps_exchange_rate"
-                        && basis.max_age_seconds > 0
+                        && basis.max_age().is_some()
                         && !basis.offers.is_empty()
                         && !basis.approval.trim().is_empty()
                 })

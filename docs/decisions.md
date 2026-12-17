@@ -7114,3 +7114,23 @@ one 450-cent deficiency with no customer debit. The harness unit records are `ma
 `maint-green3` (the observed-loss and claim cases) and `maint-green4` (the lost-reply case).
 The lost-reply case shares the stale-rate fixture. W7 passed in the prescribed memory-backed
 profile under D-85 and D-86, so the disk-root timing report was closed as environmental.
+
+**PR #73 review fixes.** API-7 and WIR-30 use the active rate to withhold unpriceable quotes
+and refuse direct creates with `offer_not_sellable`. This leaves the claim sale re-test
+rate-independent. OPS-43 checks the current declared traffic bound against the accepted bound
+for every offer before key upload or order. The OVR-20 pilot record must be an object, and
+its EUR age limit must be a positive duration representable by `chrono::TimeDelta`. The five
+conformance rows that cite only this decision are marked `implemented`.
+
+On the original candidate, `cargo test --locked --lib cnf380_pilot_` exited 101 when the pilot
+parser accepted positional input and an age above `i64::MAX`. The two focused
+`test_lnvps_journey.py` tests for unpriceable EUR and standard-template traffic changes exited 1.
+The €4.51 quote at 42283.123456789013 EUR/BTC returned 500 on both routes, and the 500-to-400 GB
+change reached key upload and order despite changing the accepted bound. The same commands
+exited 0 with the fixes (`units/pr73fix-cached-red` and `units/pr73fix-green`).
+
+The flake shell could not initialize offline because a bootstrap input was absent. Verification
+used a cached Nix shell with Rust and Cargo 1.97.1, PostgreSQL 18.6, Python 3.14.7 and Nix 2.35.6.
+The run's `runs/notes.md` records the exact-commit results for `tools/check.sh`,
+`tools/iteration.sh --jobs 3 --seed 20261124` and `tools/postgres.sh --jobs 1 --seed 20261124`
+with their unit records.
