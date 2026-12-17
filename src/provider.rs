@@ -204,15 +204,24 @@ async fn lnvps_call(
                 .await?;
             Ok(json!({"id":key.id,"name":key.name,"provider_account":account}))
         }
-        "/order" if descriptor["allow_orders"] == true => Ok(machine(
-            client
-                .order_unpaid(
-                    body["template_id"].as_u64().ok_or_else(internal)?,
-                    descriptor["image_id"].as_u64().ok_or_else(internal)?,
-                    body["ssh_key_id"].as_u64().ok_or_else(internal)?,
-                )
-                .await?,
-        )),
+        "/order" if descriptor["allow_orders"] == true => {
+            let image = descriptor["image_id"].as_u64().ok_or_else(internal)?;
+            let key = body["ssh_key_id"].as_u64().ok_or_else(internal)?;
+            let vm = if let Some(custom) = body.get("custom_offer_id") {
+                client
+                    .order_custom_unpaid(custom.as_str().ok_or_else(internal)?, image, key)
+                    .await?
+            } else {
+                client
+                    .order_unpaid(
+                        body["template_id"].as_u64().ok_or_else(internal)?,
+                        image,
+                        key,
+                    )
+                    .await?
+            };
+            Ok(machine(vm))
+        }
         "/renewal_off" if descriptor["allow_orders"] == true => {
             Ok(json!(client.disable_renewal(field("subscription")?).await?))
         }

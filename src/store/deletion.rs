@@ -107,20 +107,28 @@ impl Transaction {
     }
     /// LDG-33/65: no rate leaves the stored date unchanged, never a stale reprice.
     pub(crate) async fn derive_runway(&mut self, machine: &str) -> Result<Option<bool>> {
-        let rows=self.rows("SELECT m.native_terms::text,p.descriptor::text,r.value::text FROM provisiond.machines m JOIN provisiond.provider_accounts p ON p.account=m.provider_account JOIN provisiond.current_rates r ON r.currency=m.native_terms->'offer'->>'currency' AND r.available WHERE m.id=$1::text::uuid",&[&machine]).await?;
+        let rows=self.rows("SELECT m.native_terms::text,m.provider_account FROM provisiond.machines m JOIN provisiond.provider_accounts p ON p.account=m.provider_account WHERE m.id=$1::text::uuid AND m.native_terms IS NOT NULL",&[&machine]).await?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
         let terms: Value = serde_json::from_str(&row.get::<_, String>(0))?;
-        let account: String = self
-            .rows(
-                "SELECT provider_account FROM provisiond.machines WHERE id=$1::text::uuid",
-                &[&machine],
-            )
-            .await?[0]
-            .get(0);
+        let account: String = row.get(1);
         let descriptor = self.effective_descriptor(&account).await?;
-        let rate = serde_json::from_str(&row.get::<_, String>(2))?;
+        let currency = &terms["offer"]["currency"];
+        // PRV-51 / D-109: retain the accepted EUR conversion for the paid period.
+        if pricing::pay_first(&descriptor) && currency == "EUR" {
+            return Ok(None);
+        }
+        let rates = self
+            .rows(
+                "SELECT value::text FROM provisiond.current_rates WHERE currency=$1 AND available",
+                &[&currency.as_str()],
+            )
+            .await?;
+        let Some(rate) = rates.first() else {
+            return Ok(None);
+        };
+        let rate = serde_json::from_str(&rate.get::<_, String>(0))?;
         let price = pricing::calculate(
             &terms["offer"],
             &descriptor,

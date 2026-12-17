@@ -342,7 +342,7 @@ async fn run_fixture(fault: Fault) -> (Outcome, Vec<(String, Value)>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = fixture(&listener, fault);
     let terms = Terms {
-        template_id: 1,
+        template: OrderTemplate::Standard(1),
         public_key: "ssh-ed25519 fixture",
         limit_msat: 10_000_000,
     };
@@ -363,6 +363,30 @@ async fn run_fixture(fault: Fault) -> (Outcome, Vec<(String, Value)>) {
         }
     }).await.unwrap_or_else(|_| panic!("{fault:?} did not settle within the test bound"));
     (outcome, fixture.steps.into_inner().unwrap())
+}
+
+#[test]
+fn d109_queued_order_keeps_its_accepted_invoice_ceiling() {
+    let request = json!({"offer":"1","ssh_public_keys":["ssh-ed25519 fixture"]});
+    let accepted = json!({
+        "offer":{"currency":"BTC","recurring_price":"0.0001","setup_fee":"0"},
+        "rate":pricing::btc_rate(),
+        "pricing_descriptor":{"internal_pilot":{"max_invoice_sats":9_000}}
+    });
+    for (descriptor, expected_msat) in [
+        (
+            json!({"internal_pilot":{"max_invoice_sats":12_000}}),
+            9_000_000,
+        ),
+        (json!({}), 9_000_000),
+        (
+            json!({"internal_pilot":{"max_invoice_sats":8_000}}),
+            8_000_000,
+        ),
+    ] {
+        let terms = Terms::new(&request, &accepted, &descriptor).unwrap();
+        assert_eq!(terms.limit_msat, expected_msat);
+    }
 }
 
 #[tokio::test]

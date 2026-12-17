@@ -6952,3 +6952,55 @@ returned 503 and the native offer was missing. With the fix,
 `python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py -k hosted_custom`
 exited 0 in 19.457 seconds and covered both the indicative-rate and native-only
 listing paths (pvr-1p8m).
+
+### D-109. Capped internal pilot custom orders
+
+An LNVPS account opts in with `"internal_pilot": {"max_invoice_sats": N}`.
+`N` is a positive integer whose millisatoshi equivalent fits in `u64`. The
+descriptor rejects missing or extra fields. Ordering also requires the account's
+existing `allow_orders` switch. Without the opt-in, customer sale still requires
+a decimal template ID, BTC and unlimited traffic.
+
+The pilot uses the configured monthly offer and matching account currency. It
+accepts unlimited or explicitly throttled, no-overage traffic. A custom order
+reuses the exact configured quote parameters, with the image and registered SSH
+key IDs, in the signed custom-template request. The worker checks that the custom
+configuration still matches the accepted offer before dispatch. Both order paths
+use the existing renewal readback, saved-method check (pvr-litt) and credit
+opt-out check before the single invoice request.
+
+For EUR the accepted terms retain the provider's observed cents-to-satoshis
+rational. The customer price rounds up to whole satoshis. The invoice ceiling
+uses the same whole-satoshi rounding on the quoted native amount before customer
+margin. For example, a quote of 10,917.494… sats allows a 10,918-sat invoice
+only when the operator ceiling also covers it. BTC keeps its exact conversion.
+Before recording an invoice as payable, the engine applies the lowest of the
+quote ceiling and the operator ceilings at admission and dispatch. The external
+payer remains responsible for payment approval.
+
+An observed EUR delivery after reserve release records the deficiency in cents
+at the accepted conversion. Delete decisions and operator keep leave the paid
+EUR machine's accepted rate, protection and runway in place.
+
+This is an offline profile exercising selected PRV-51 and CNF-375 steps. The
+multi-tenant requirements and specification follow-ups pvr-6yt0, pvr-kxca and
+pvr-zmks retain their existing status. [Strict v1 requirements and follow-ups](#d-108-hosted-lnvps-catalogue-and-transport).
+
+The two P2 regression tests reached their intended assertions on the original
+parser and catalogue code, with exit status 101 for each targeted test. Both
+targeted tests passed after the fixes. The `d109` descriptor and sellability
+tests passed in the same offline run. The commands were
+`cargo test --locked --lib prv5_rejects_chunked_no_content`,
+`cargo test --locked --lib prv50_required_quote_times_out_before_first_attempt`
+and `cargo test --locked --lib d109`, in the pinned development shell with
+`CARGO_NET_OFFLINE=true`.
+
+**Offline verification.** The EUR invoice ceiling candidate
+`407fb94ca070739e0b263f7430ee656f35a78556` used Rust 1.97.1, Cargo 1.97.0,
+PostgreSQL 18.6, Python 3.14.7 and Nix 2.35.6. The gates ran sequentially in
+`nix --offline develop` with `CARGO_NET_OFFLINE=true` and a private PostgreSQL
+tmpfs. `tools/check.sh` exited 0. `tools/iteration.sh --jobs 3 --seed 20261124`
+exited 0, and both `w7` and `controls` passed with exit 0.
+`tools/postgres.sh --jobs 1 --seed 20261124` exited 0. Each phase passed with
+exit 0 (`w1`, `checks`, `commits`, `regressions`, `corrections`, `core`,
+`workflow`, `default-workflow`, `w5`, `w6`, `w7` and `controls`).

@@ -114,20 +114,18 @@ pub fn sellable(o: &Value, d: &Value) -> bool {
     // PRV-13b/31/51: both products need a provider cost stop and delete path.
     let product = if pay_first(d) {
         o["kind"] == "virtual"
-            && o["currency"] == "BTC"
-            && lnvps_currency(d) == Some("BTC")
             && o["recurring_period"] == "month"
             && o["period_seconds"] == crate::lnvps::MONTH_BOUND
             && o["period_seconds"] == o["billing_unit"]["seconds"]
             && o["setup_fee"] == "0"
             && o["cancellation_bound"] == today.to_string()
+            && lnvps_sale_terms(o, d)
     } else {
-        o["period_seconds"] == 3600
+        o["period_seconds"] == 3600 && o["traffic_bound"] == "unlimited"
     };
     product
         && d["stop_cost"] == true
         && has(d, "delete_machine")
-        && o["traffic_bound"] == "unlimited"
         && o["attachments"].as_array().is_some_and(|a| a.is_empty())
         && o["sellable"] == true
         && [o.get("cancellation_bound"), d.get("cancellation_bound")]
@@ -150,6 +148,76 @@ pub(crate) fn lnvps_currency(descriptor: &Value) -> Option<&str> {
         None => Some("BTC"),
         Some(value) => value.as_str().filter(|code| matches!(*code, "BTC" | "EUR")),
     }
+}
+
+/// PRV-13b/44/51, D-109: keep the strict BTC profile as the default.
+pub(crate) fn lnvps_sale_terms(offer: &Value, descriptor: &Value) -> bool {
+    let pilot = crate::lnvps::pilot_limit_msat(descriptor).is_ok_and(|limit| limit.is_some());
+    let traffic = &offer["traffic_bound"];
+    offer["id"]
+        .as_str()
+        .is_some_and(|id| crate::lnvps::order_template(id, descriptor).is_ok())
+        && (traffic == "unlimited"
+            || pilot
+                && traffic.as_object().is_some_and(|fields| {
+                    fields.len() == 1
+                        && traffic["throttled_no_overage_gb"]
+                            .as_u64()
+                            .is_some_and(|n| n > 0 && u32::try_from(n).is_ok())
+                }))
+        && pay_first_rate(offer, descriptor).is_some_and(|rate| {
+            let scale = if rate["currency"] == "BTC" { 6 } else { 2 };
+            offer["recurring_price"]
+                .as_str()
+                .is_some_and(|price| minor(price, scale).is_ok_and(|n| n > 0))
+                && (scale == 6
+                    || wind_seconds(descriptor)
+                        .and_then(|runway| calculate(offer, descriptor, &rate, runway))
+                        .is_ok()
+                        && invoice_limit_msat(offer, &rate).is_ok_and(|n| n > 0))
+        })
+}
+
+/// LDG-4/28 and D-109: select the conversion carried by the offer for this profile.
+pub(crate) fn pay_first_rate(offer: &Value, descriptor: &Value) -> Option<Value> {
+    let pilot = crate::lnvps::pilot_limit_msat(descriptor).ok()?;
+    match (lnvps_currency(descriptor)?, offer["currency"].as_str()?) {
+        ("BTC", "BTC") => Some(btc_rate()),
+        ("EUR", "EUR") if pilot.is_some() => {
+            let rate = &offer["metadata"]["quote_rate"];
+            (rate["currency"] == "EUR"
+                && rate["minor_scale"] == 2
+                && rate["source"] == "lnvps_exchange_rate"
+                && rate["haircut_bps"] == 0
+                && rate["rate_num"].as_i64().is_some_and(|n| n > 0)
+                && rate["rate_den"].as_i64().is_some_and(|n| n > 0)
+                && rate["observed_at"]
+                    .as_str()
+                    .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()))
+            .then(|| rate.clone())
+        }
+        _ => None,
+    }
+}
+
+/// PRV-51 step 3, D-109: bound the invoice by the accepted native price before margin.
+pub(crate) fn invoice_limit_msat(offer: &Value, rate: &Value) -> Result<u64> {
+    let scale = u32::try_from(rate["minor_scale"].as_u64().context("native precision")?)?;
+    let amount = |key: &str| -> Result<i128> {
+        Ok(minor(offer[key].as_str().context("accepted price")?, scale)?.into())
+    };
+    let num = i128::from(rate["rate_num"].as_i64().context("rate numerator")?);
+    let den = i128::from(rate["rate_den"].as_i64().context("rate denominator")?);
+    ensure!(num > 0, "invalid invoice rate");
+    let sats = Q::new(amount("recurring_price")? + amount("setup_fee")?, 1)?.mul(num, den)?;
+    if rate["currency"] == "EUR" {
+        // Match the quoted whole-sat rounding before applying either operator cap.
+        return u64::try_from(sats.ceil()?)?
+            .checked_mul(1000)
+            .context("invoice limit overflow");
+    }
+    let msat = sats.mul(1000, 1)?;
+    Ok(u64::try_from(msat.n / msat.d)?)
 }
 
 /// LDG-4/28/58: exact cents-to-satoshi basis for an indicative single-source quote.
@@ -422,7 +490,7 @@ mod tests {
     fn prv51_sale_opens_only_the_monthly_pay_first_gate() {
         let mut descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":true,
             "capabilities":["delete_machine"]});
-        let mut offer = json!({"kind":"virtual","currency":"BTC","recurring_period":"month",
+        let mut offer = json!({"id":"1","kind":"virtual","currency":"BTC","recurring_period":"month","recurring_price":"0.0001",
             "period_seconds":2678400,"billing_unit":{"seconds":2678400},"setup_fee":"0",
             "cancellation_bound":chrono::Utc::now().date_naive().to_string(),
             "traffic_bound":"unlimited","attachments":[],"sellable":true});

@@ -616,10 +616,8 @@ class LnvpsJourney(Journey):
         return self.save('step-2', dict(build=self.build, first_request=request, before=before, after=after,
                                         offer=offer, descriptor=descriptor))
 
-    def customer(self):
+    def top_up(self):
         from harness import eventually
-        self.enrol()
-        self.fund()
         w = self.workflow
         # Supplement the shared enrolment credit through its simulated rail.
         amount = 50_000
@@ -632,6 +630,13 @@ class LnvpsJourney(Journey):
         w.settlement(payment)
         w.processed(payment, True)
         eventually(lambda: w.request('GET','/v1/deposits/'+deposit['id'], tenant=self.tenant)['credited_sats'] == amount)
+        return deposit, amount
+
+    def customer(self):
+        self.enrol()
+        self.fund()
+        deposit, amount = self.top_up()
+        w = self.workflow
         (offer,) = w.request('GET','/v1/providers/lab/offers',tenant=self.tenant)['offers']
         assert offer['id'] == self.offer['id'] and offer['first_unit_sats'] == 10_000
         self.guest_key = self.h.root/'guest-key'

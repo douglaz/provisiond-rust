@@ -560,15 +560,21 @@ impl Transaction {
                 } else {
                     "clamp_overflow"
                 };
-                // LDG-39/66: all pay-first losses use the provider's millisatoshi unit.
+                // LDG-39/66: BTC pay-first losses use the provider's millisatoshi unit.
                 let deficit = native - customer_native;
-                let (deficit, rate_num, rate_den) = if pay_first {
+                let (deficit, rate_num, rate_den) = if pay_first && charge["currency"] == "BTC" {
                     (
                         deficit
                             .checked_mul(100_000)
                             .context("BTC deficiency amount")?,
                         Some(1_i64),
                         Some(1_000_i64),
+                    )
+                } else if pay_first {
+                    (
+                        deficit,
+                        charge["rate_num"].as_i64(),
+                        charge["rate_den"].as_i64(),
                     )
                 } else {
                     (deficit, None, None)

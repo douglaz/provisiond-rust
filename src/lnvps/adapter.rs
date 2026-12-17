@@ -6,11 +6,47 @@ use serde_json::Map;
 pub(crate) const MONTH_BOUND: u64 = 31 * 24 * 3600;
 const DEFAULT_DELETE_SECONDS: u64 = 30;
 
+/// D-109: validate the optional operator ceiling without exposing configuration values.
+pub(crate) fn pilot_limit_msat(config: &Value) -> anyhow::Result<Option<u64>> {
+    config
+        .get("internal_pilot")
+        .map(|pilot| {
+            pilot
+                .as_object()
+                .filter(|fields| fields.len() == 1)
+                .and_then(|fields| fields.get("max_invoice_sats"))
+                .and_then(Value::as_u64)
+                .filter(|&sats| sats > 0)
+                .and_then(|sats| sats.checked_mul(1000))
+                .context("invalid LNVPS internal_pilot")
+        })
+        .transpose()
+}
+
+pub(crate) enum OrderTemplate<'a> {
+    Standard(u64),
+    Custom(&'a str),
+}
+
+/// PRV-47/51, D-109: only a pilot account can use a namespaced custom offer.
+pub(crate) fn order_template<'a>(id: &'a str, descriptor: &Value) -> Result<OrderTemplate<'a>> {
+    match id.strip_prefix("custom:") {
+        Some(name)
+            if pilot_limit_msat(descriptor).is_ok_and(|limit| limit.is_some())
+                && catalogue::valid_offer_name(name) =>
+        {
+            Ok(OrderTemplate::Custom(name))
+        }
+        _ => decimal_id(id).map(OrderTemplate::Standard),
+    }
+}
+
 /// Each DB-backed account retains its deployment terms. Only the driver owns
 /// the capability and channel declarations.
 pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result<Value> {
     let mut descriptor = config.clone();
     if config["kind"] == "lnvps" {
+        pilot_limit_msat(config)?;
         let allow_orders = config["allow_orders"]
             .as_bool()
             .context("LNVPS allow_orders")?;
@@ -87,12 +123,7 @@ pub(crate) fn engine_offer(offer: Offer, descriptor: &Value) -> Value {
         mapped["billing_unit"] = json!({"seconds": MONTH_BOUND, "native_floor": null});
         mapped["billing_unit_seconds"] = json!(MONTH_BOUND);
         mapped["period_seconds"] = json!(MONTH_BOUND);
-        // PRV-13b/44 and PRV-51: only the supported BTC unlimited profile may sell.
-        mapped["sellable"] = json!(
-            crate::pricing::lnvps_currency(descriptor) == Some("BTC")
-                && offer.currency == "BTC"
-                && matches!(offer.traffic_bound, Some(TrafficBound::Unlimited))
-        );
+        mapped["sellable"] = json!(crate::pricing::lnvps_sale_terms(&mapped, descriptor));
     }
     mapped
 }
@@ -120,7 +151,7 @@ pub(crate) fn validate_create(request: &Value, descriptor: &Value, offer: &Value
     }
     if !request["offer"]
         .as_str()
-        .is_some_and(|id| decimal_id(id).is_ok())
+        .is_some_and(|id| order_template(id, descriptor).is_ok())
     {
         bad.push("/offer".into());
     }
