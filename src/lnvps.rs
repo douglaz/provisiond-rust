@@ -1,9 +1,11 @@
 //! LNVPS client for HTTPS and loopback HTTP.
 mod adapter;
+mod catalogue;
 pub(crate) mod invoice;
 use crate::{http, wire};
 pub(crate) use adapter::{MONTH_BOUND, engine_descriptor, engine_offer, validate_create};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+pub use catalogue::{ExchangeRates, PublicCatalogue, read_public_catalogue};
 use chrono::{DateTime, SubsecRound, Utc};
 use k256::schnorr::SigningKey;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -39,6 +41,7 @@ pub struct Client {
     bound: Duration,
     call_bound: Option<Duration>,
     allow_orders: bool,
+    custom_offers: Vec<catalogue::CustomOffer>,
     observer: Option<Box<dyn Fn(RequestEvidence) + Send + Sync>>,
 }
 
@@ -80,6 +83,7 @@ impl Client {
             bound: Duration::from_secs(10),
             call_bound: None,
             allow_orders: false,
+            custom_offers: Vec::new(),
             observer: None,
         })
     }
@@ -105,6 +109,7 @@ impl Client {
         )?
         .with_observer(observer);
         client.allow_orders = descriptor["allow_orders"] == true;
+        client.custom_offers = catalogue::custom_offers(descriptor)?;
         client.bound = Duration::from_secs(
             descriptor["read_seconds"]
                 .as_u64()
@@ -129,20 +134,6 @@ impl Client {
     /// PRV-4/33/40/44/51, DOM-16. The order budget is the upstream account limit.
     pub fn describe_capabilities(&self) -> Descriptor<'_> {
         declaration(&self.account, self.allow_orders)
-    }
-
-    /// PRV-50, DOM-9. Internal catalogue; no offer is admitted for customer sale.
-    pub async fn list_offers(&self) -> Result<Vec<Offer>> {
-        let reply = self
-            .request::<Catalogue>("GET", "/api/v1/vm/templates", None)
-            .await?;
-        reply.map(|catalogue| {
-            let mut offers = Vec::new();
-            for raw in catalogue.templates {
-                offers.extend(offer(raw)?);
-            }
-            Some(offers)
-        })
     }
 
     pub async fn list_images(&self) -> Result<Vec<Image>> {
@@ -307,11 +298,7 @@ impl Client {
         body: Option<Value>,
     ) -> Result<Decoded<T>> {
         let reply = self.exchange::<Envelope<T>>(method, path, body).await?;
-        Ok(Decoded {
-            data: reply.data.data,
-            status: reply.status,
-            write: reply.write,
-        })
+        Ok(reply.unpack())
     }
 
     async fn exchange<T: DeserializeOwned>(
@@ -399,10 +386,7 @@ impl Client {
                 Some(false),
             ));
         }
-        let has_payload = body.is_some();
-        let bytes = body
-            .map(|body| body.to_string().into_bytes())
-            .unwrap_or_default();
+        let body = body.map(|value| value.to_string().into_bytes());
         let url = format!("{}{path}", self.endpoint.origin());
         let event = Event::sign(
             &self.key,
@@ -410,7 +394,7 @@ impl Client {
             Uuid::new_v4(),
             &url,
             method,
-            has_payload.then_some(bytes.as_slice()),
+            body.as_deref(),
         )?;
         let event = serde_json::to_vec(&event).map_err(|_| {
             error(
@@ -420,81 +404,109 @@ impl Client {
                 Some(false),
             )
         })?;
-        let mut headers = BTreeMap::from([
-            ("Host".into(), self.endpoint.authority()),
-            ("Connection".into(), "close".into()),
-            (
-                "Authorization".into(),
-                format!("Nostr {}", STANDARD.encode(event)),
-            ),
-        ]);
-        if has_payload {
-            headers.insert("Content-Type".into(), "application/json".into());
-            headers.insert("Content-Length".into(), bytes.len().to_string());
-        }
-        let request = http::Request {
-            method: method.into(),
-            target: path.into(),
-            headers,
-            body: bytes,
-        };
+        let mut request = provider_request(&self.endpoint, method, path, body);
+        request.headers.insert(
+            "Authorization".into(),
+            format!("Nostr {}", STANDARD.encode(event)),
+        );
         let confirms_absence = matches!(method, "GET" | "DELETE")
             && path
                 .strip_prefix("/api/v1/vm/")
                 .is_some_and(|id| decimal_id(id).is_ok());
-        let reply = http::call_signed(&self.endpoint, &request, deadline, confirms_absence).await;
-        // LDG-74: keep one receipt time for the observation and its trace, at store precision.
-        let reply_observed_at = Utc::now().trunc_subsecs(6);
-        if let Some(observer) = &self.observer {
-            observer(RequestEvidence::from_request(
-                &request,
-                self.endpoint.is_https(),
-                reply.status,
-                reply_observed_at,
-            ));
-        }
-        let accepted = match (write, reply.status) {
-            (false, _) => Some(false),
-            (true, Some(200..=299)) => Some(true),
-            (true, Some(300..=499)) => Some(false),
-            (true, _) if reply.sent => None,
-            (true, _) => Some(false),
-        };
-        if let Some(status @ 300..=599) = reply.status {
-            let kind = match status {
-                401 => "authentication",
-                404 => "not_found",
-                409 => "conflict",
-                429 => "rate_limited",
-                _ => "provider",
-            };
-            let mut failure = error(kind, "LNVPS returned an HTTP error", Some(status), accepted);
-            if status == 404 && confirms_absence && method == "GET" {
-                failure.0["details"]["reply_observed_at"] = json!(reply_observed_at);
-            }
-            return Err(failure);
-        }
-        let body = reply.body.map_err(|failure| {
-            let kind = match failure.kind() {
-                ErrorKind::TimedOut => "timeout",
-                ErrorKind::InvalidData => "provider",
-                _ => "network",
-            };
-            error(
-                kind,
-                "LNVPS request did not yield a complete response",
-                reply.status,
-                accepted,
-            )
-        })?;
-        let status = reply.status.expect("a complete HTTP response has a status");
-        let data = serde_json::from_slice(&body).map_err(|_| bad_reply(status, write))?;
-        Ok(Decoded {
-            data,
-            status,
+        send_request(
+            &self.endpoint,
+            &request,
             write,
-        })
+            deadline,
+            confirms_absence,
+            self.observer.as_deref(),
+        )
+        .await
     }
+}
+
+fn provider_request(
+    endpoint: &http::Endpoint,
+    method: &str,
+    path: &str,
+    body: Option<Vec<u8>>,
+) -> http::Request {
+    let mut headers = BTreeMap::from([
+        ("Host".into(), endpoint.authority()),
+        ("Connection".into(), "close".into()),
+    ]);
+    if let Some(bytes) = &body {
+        headers.insert("Content-Type".into(), "application/json".into());
+        headers.insert("Content-Length".into(), bytes.len().to_string());
+    }
+    http::Request {
+        method: method.into(),
+        target: path.into(),
+        headers,
+        body: body.unwrap_or_default(),
+    }
+}
+
+async fn send_request<T: DeserializeOwned>(
+    endpoint: &http::Endpoint,
+    request: &http::Request,
+    write: bool,
+    deadline: Instant,
+    confirms_absence: bool,
+    observer: Option<&(dyn Fn(RequestEvidence) + Send + Sync)>,
+) -> Result<Decoded<T>> {
+    let reply = http::call_provider(endpoint, request, deadline, confirms_absence).await;
+    // LDG-74: keep one receipt time for the observation and its trace, at store precision.
+    let reply_observed_at = Utc::now().trunc_subsecs(6);
+    if let Some(observer) = observer {
+        observer(RequestEvidence::from_request(
+            request,
+            endpoint.is_https(),
+            reply.status,
+            reply_observed_at,
+        ));
+    }
+    let accepted = match (write, reply.status) {
+        (false, _) => Some(false),
+        (true, Some(200..=299)) => Some(true),
+        (true, Some(300..=499)) => Some(false),
+        (true, _) if reply.sent => None,
+        (true, _) => Some(false),
+    };
+    if let Some(status @ 300..=599) = reply.status {
+        let kind = match status {
+            401 => "authentication",
+            404 => "not_found",
+            409 => "conflict",
+            429 => "rate_limited",
+            _ => "provider",
+        };
+        let mut failure = error(kind, "LNVPS returned an HTTP error", Some(status), accepted);
+        if status == 404 && confirms_absence && request.method == "GET" {
+            failure.0["details"]["reply_observed_at"] = json!(reply_observed_at);
+        }
+        return Err(failure);
+    }
+    let body = reply.body.map_err(|failure| {
+        let kind = match failure.kind() {
+            ErrorKind::TimedOut => "timeout",
+            ErrorKind::InvalidData => "provider",
+            _ => "network",
+        };
+        error(
+            kind,
+            "LNVPS request did not yield a complete response",
+            reply.status,
+            accepted,
+        )
+    })?;
+    let status = reply.status.expect("a complete HTTP response has a status");
+    let data = serde_json::from_slice(&body).map_err(|_| bad_reply(status, write))?;
+    Ok(Decoded {
+        data,
+        status,
+        write,
+    })
 }
 
 fn allowed_request(method: &str, path: &str) -> bool {
@@ -558,6 +570,16 @@ struct Decoded<T> {
     data: T,
     status: u16,
     write: bool,
+}
+
+impl<T> Decoded<Envelope<T>> {
+    fn unpack(self) -> Decoded<T> {
+        Decoded {
+            data: self.data.data,
+            status: self.status,
+            write: self.write,
+        }
+    }
 }
 
 impl<T> Decoded<T> {
@@ -787,11 +809,6 @@ pub struct Visibility {
 }
 
 #[derive(Deserialize)]
-struct Catalogue {
-    templates: Vec<Value>,
-}
-
-#[derive(Deserialize)]
 struct CostPlan {
     currency: String,
     amount: u64,
@@ -843,6 +860,8 @@ pub struct BillingUnit {
 #[serde(rename_all = "snake_case")]
 pub enum TrafficBound {
     Unlimited,
+    #[serde(rename = "throttled_no_overage_gb")]
+    ThrottledNoOverage(u32),
 }
 
 fn decimal_price(amount: u64, scale: usize) -> String {
@@ -858,22 +877,42 @@ fn decimal_price(amount: u64, scale: usize) -> String {
 // DOM-9, PRV-13c/44/51: preserve exact native price and never approximate a calendar period.
 fn offer(raw: Value) -> Option<Option<Offer>> {
     let template = Template::deserialize(&raw).ok()?;
-    let cp = template.cost_plan;
+    Some(catalogue_offer(
+        template.id.to_string(),
+        template.name,
+        template.region.id,
+        template.cost_plan,
+        template
+            .transfer_gb
+            .is_none()
+            .then_some(TrafficBound::Unlimited),
+        wire::redact(raw),
+    ))
+}
+
+fn catalogue_offer(
+    id: String,
+    name: String,
+    region: u64,
+    cp: CostPlan,
+    traffic_bound: Option<TrafficBound>,
+    metadata: Value,
+) -> Option<Offer> {
     let (period, seconds) = match (cp.interval_type.as_str(), cp.interval_amount) {
         ("hour", 1) => ("hour", Some(3600)),
         ("month", 1) => ("month", None),
-        _ => return Some(None),
+        _ => return None,
     };
     let scale = match cp.currency.as_str() {
         "BTC" => 11,                                        // millisatoshis per BTC
         "EUR" | "USD" | "GBP" | "CAD" | "CHF" | "AUD" => 2, // cents
-        _ => return Some(None),
+        _ => return None,
     };
-    Some(Some(Offer {
-        id: template.id.to_string(),
-        name: template.name,
+    Some(Offer {
+        id,
+        name,
         kind: "virtual",
-        regions: [template.region.id.to_string()],
+        regions: [region.to_string()],
         recurring_price: decimal_price(cp.amount, scale),
         currency: cp.currency,
         recurring_period: period,
@@ -891,13 +930,10 @@ fn offer(raw: Value) -> Option<Option<Offer>> {
         }),
         billing_unit_seconds: seconds,
         cancellation_bound: None,
-        traffic_bound: template
-            .transfer_gb
-            .is_none()
-            .then_some(TrafficBound::Unlimited),
+        traffic_bound,
         sellable: false,
-        metadata: wire::redact(raw),
-    }))
+        metadata,
+    })
 }
 
 #[derive(Deserialize)]

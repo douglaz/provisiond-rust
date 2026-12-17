@@ -1,7 +1,7 @@
 //! Packet A1 live journey for the disposable loopback LNVPS stack.
 use anyhow::{Context, Result, ensure};
 use k256::{elliptic_curve::rand_core::OsRng, schnorr::SigningKey};
-use provisiond::lnvps::{Client, Machine, MachineState, RequestEvidence};
+use provisiond::lnvps::{Client, Machine, MachineState, RequestEvidence, read_public_catalogue};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const USAGE: &str = "Usage: lnvps-probe [--reads-only] BASE_URL SSH_PUBLIC_KEY_FILE EVIDENCE_DIR";
+const USAGE: &str = "Usage: lnvps-probe [--reads-only] LOOPBACK_URL SSH_PUBLIC_KEY_FILE EVIDENCE_DIR\n       lnvps-probe --public-catalog HTTPS_URL";
 const MISSING: &str = "18446744073709551615";
 
 #[tokio::main]
@@ -32,6 +32,13 @@ async fn run() -> Result<()> {
         println!("{USAGE}\n--reads-only runs steps 2 and 5 without opening the SSH key file.");
         return Ok(());
     }
+    if let [flag, base] = args.as_slice() {
+        if flag == "--public-catalog" {
+            let catalogue = read_public_catalogue(base).await?;
+            println!("{}", serde_json::to_string_pretty(&catalogue)?);
+            return Ok(());
+        }
+    }
     let (reads_only, positional) = match args.as_slice() {
         [flag, tail @ ..] if flag == "--reads-only" => (true, tail),
         other => (false, other),
@@ -40,6 +47,10 @@ async fn run() -> Result<()> {
         anyhow::bail!(USAGE);
     };
     ensure!(positional.iter().all(|p| !p.starts_with('-')), USAGE);
+    ensure!(
+        base.starts_with("http://"),
+        "the authenticated journey requires loopback HTTP"
+    );
     let dir = Path::new(directory);
     fs::create_dir_all(dir).context("create evidence directory")?;
     let summary = new_file(dir, "summary.json")?;

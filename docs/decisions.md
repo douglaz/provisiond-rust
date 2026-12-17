@@ -6858,3 +6858,86 @@ With Rust 1.97.1, PostgreSQL 18.6 and Python 3.14.7, the recorded checks were:
   exited 1 in 36.076 seconds at the unpaid assertion with a deliberately faulty worker that
   accepted delivery as payment evidence. The seven-test command above then exited 0 in
   57.845 seconds with the branch runtime, a fresh Cargo target and isolated tmpfs PostgreSQL.
+
+### D-108. Hosted LNVPS catalogue and transport
+
+**2026-12-17.** The client accepts HTTPS with the WebPKI trust roots and rustls
+0.23.49, tokio-rustls 0.26.6, ring 0.17.14 and webpki-roots 1.0.12. It checks
+the certificate against the parsed server name and signs the normalized origin
+and request path with NIP-98. An explicit HTTPS port 443 is omitted from the
+origin. Plain HTTP requires an explicit port on an IPv4 or IPv6 localhost
+address. Both streams use the same bounded response parser. The existing
+loopback credential fingerprint stays stable across restart. [PRV-5](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L33),
+[PRV-7](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L66),
+[PRV-12](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L343).
+
+The engine records whether the saved payment method list was empty after the
+renewal readback and before the credit check. A non-empty or unreadable list
+keeps the accepted unpaid order in reconciliation and prevents the invoice
+request. The pinned upstream route is signed `GET /api/v1/payment-methods`
+and the decision uses only list emptiness. The credit check still reads
+`auto_apply: false` immediately before the one invoice request. [PRV-51](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L242),
+[upstream route](https://github.com/LNVPS/api/blob/f22a6c2/lnvps_api/src/api/routes.rs#L95-L104),
+[upstream read](https://github.com/LNVPS/api/blob/f22a6c2/lnvps_api/src/api/routes.rs#L648-L656).
+
+An account declares `BTC` or `EUR` as its currency, with `BTC` as the
+default. Optional `custom_offers` pin `id`, `name`, `pricing_id`, `cpu`,
+`memory`, `disk`, `disk_type`, `disk_interface` and `transfer_gb`.
+Memory and disk use bytes. Both optional address counts, `ip4_count`
+and `ip6_count`, default to one.
+Each identifier has the `custom:` prefix in the internal catalogue. The
+driver checks the current monthly template and all resource bounds before
+requesting the exact configuration's public quote. It records the price in
+native units and the throttled traffic term as `throttled_no_overage_gb`.
+The Step 0 quote returned 450 EUR minor units for the 500 GB configuration.
+A separate public BTC-base rate read gives indicative EUR quotes an exact
+cents-to-satoshis rational and provider observation time. The rate remains
+catalogue metadata. The standalone `lnvps-probe --public-catalog HTTPS_URL`
+reads templates, images, exchange rates and a minimal monthly custom price
+without a signer. [DOM-9](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/01-domain-model.md#L187),
+[PRV-50](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L141),
+[LDG-4](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/12-billing-and-ledger.md#L42),
+[upstream quote](https://github.com/LNVPS/api/blob/f22a6c2/lnvps_api/src/api/routes.rs#L1271-L1286).
+
+**Sale remains gated.** With a EUR 4.50 offer and a BTC Lightning invoice,
+PRV-51 step 3 requires currency equality and an amount cap in the accepted
+native currency. A conversion alone cannot authorize this invoice. The
+specification needs an explicit payment currency and conversion basis with
+both native and payable amounts retained (pvr-6yt0). The 500 GB term
+triggers a 10 Mbps throttle with zero overage charges, while PRV-44 defines
+unlimited, allowance with headroom, and null. PRV-13b requires live evidence
+before sale of allowance-bearing offers. The specification needs to define
+admission evidence for a throttled term with zero overage charges (pvr-kxca).
+LDG-58 also requires three independent sources and a retained rate window
+for ledger conversion (pvr-zmks). Until those decisions are recorded,
+custom and EUR offers are quote-only. A create for the cached custom offer
+is refused before SSH key upload, order or invoice. The existing standard
+BTC path keeps its admitted price and lifecycle. Its inherited micro-BTC
+precision gap is pvr-c8g1. [PRV-51](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L242),
+[PRV-44](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L96),
+[PRV-13b](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L448),
+[LDG-58](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/12-billing-and-ledger.md#L1428),
+[upstream throttle](https://github.com/LNVPS/api/blob/f22a6c2/lnvps_api_common/src/traffic.rs#L49-L69).
+
+**Offline verification.** With Rust 1.97.1, Cargo 1.97.0, PostgreSQL 18.6 and
+Python 3.14.7, `CARGO_NET_OFFLINE=true nix --offline develop --command bash tools/warm.sh`
+on the transport candidate exited 0 in 102.363 seconds.
+`CARGO_NET_OFFLINE=true nix --offline develop --command bash tools/blocking.sh`
+exited 0 in 25.333 seconds. Its PostgreSQL smoke used a private tmpfs mount.
+The TLS fixture used its own loopback CA and rejected both untrusted and
+mismatched certificates. The saved-method route correction is pvr-litt.
+
+The corrected catalogue candidate ran
+`CARGO_NET_OFFLINE=true nix --offline develop --command python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py`
+with nine passing tests in 45.947 seconds. The capped unit used a private tmpfs
+PostgreSQL root and exited 0 in 52.098723635 seconds including the two focused
+Rust invocations. Those invocations ran `cargo test --locked --lib indicative`
+and `cargo test --locked --lib prv51_loopback_outcomes_are_recorded_before_the_next_call`.
+Both exited 0. The hosted-shaped fixture checked the 450-cent quote, unsellable
+offer, rate snapshot and absence of provider mutations. The BTC fixture checked
+the capped external payer, stop lever, confirmed delete and SSH key cleanup.
+Disabling the guard in a disposable checkout produced exit 101 at the intended
+invoice-request assertion. Before boxing the TLS future, the PostgreSQL worker
+aborted with stack overflow at the dispatch license boundary. The same targeted
+journey passed after boxing the TLS state, and the standard payer and refusal
+cases passed in the nine-test run (pvr-kke5).

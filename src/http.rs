@@ -34,7 +34,7 @@ fn tls_config(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
 
 #[allow(
     deprecated,
-    reason = "the deployment toolchain supports ring; its provider has no post-quantum algorithms"
+    reason = "ring is required by the deployment toolchain and has no post-quantum algorithms"
 )]
 pub(crate) fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -243,19 +243,19 @@ pub(crate) async fn call(
  }).await.context("simulator call deadline")?
 }
 
-pub(crate) struct SignedReply {
+pub(crate) struct ProviderReply {
     pub status: Option<u16>,
     pub sent: bool,
     pub body: std::io::Result<Vec<u8>>,
 }
 
 /// PRV-5: preserve whether bytes left the client and the final status when known.
-pub(crate) async fn call_signed(
+pub(crate) async fn call_provider(
     endpoint: &Endpoint,
     request: &Request,
     deadline: Instant,
     confirms_absence: bool,
-) -> SignedReply {
+) -> ProviderReply {
     let mut status = None;
     let mut sent = false;
     let body = tokio::time::timeout_at(deadline, async {
@@ -291,26 +291,31 @@ pub(crate) async fn call_signed(
                 server_name,
                 tls,
             } => {
-                let stream = TcpStream::connect((host.as_str(), *port)).await?;
-                let stream = tokio_rustls::TlsConnector::from(tls.clone())
-                    .connect(server_name.clone(), stream)
+                Box::pin(async {
+                    // Keep TLS state off the stack of nested engine futures,
+                    // including when an order uses the loopback TCP branch.
+                    let stream = TcpStream::connect((host.as_str(), *port)).await?;
+                    let stream = tokio_rustls::TlsConnector::from(tls.clone())
+                        .connect(server_name.clone(), stream)
+                        .await
+                        .map_err(|_| Error::other("provider TLS handshake failed"))?;
+                    exchange(
+                        stream,
+                        [head.as_bytes(), &request.body],
+                        deadline,
+                        confirms_absence,
+                        &mut sent,
+                        &mut status,
+                    )
                     .await
-                    .map_err(|_| Error::other("provider TLS handshake failed"))?;
-                exchange(
-                    stream,
-                    [head.as_bytes(), &request.body],
-                    deadline,
-                    confirms_absence,
-                    &mut sent,
-                    &mut status,
-                )
+                })
                 .await
             }
         }
     })
     .await
     .unwrap_or_else(|_| Err(Error::from(ErrorKind::TimedOut)));
-    SignedReply { status, sent, body }
+    ProviderReply { status, sent, body }
 }
 
 fn check_deadline(deadline: Instant) -> std::io::Result<()> {

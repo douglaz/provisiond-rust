@@ -203,6 +203,10 @@ async fn provider(listener: TcpListener, fixture: &Fixture, fault: Fault) {
                 }
             }
             "GET /api/v1/vm/1/renew" => {
+                assert!(
+                    !matches!(fault, Fault::SavedPaymentMethod),
+                    "saved method must refuse the invoice request"
+                );
                 assert!(has_step("invoice_requested") && has_step("credit_setting"));
                 assert!(!matches!(fault, Fault::CreditOn | Fault::CreditUnreadable));
                 if matches!(fault, Fault::InvoiceLost) {

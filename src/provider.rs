@@ -155,7 +155,7 @@ async fn lnvps_call(
                 .list_offers()
                 .await?
                 .into_iter()
-                .map(lnvps::engine_offer)
+                .map(|offer| lnvps::engine_offer(offer, descriptor))
                 .collect(),
         )),
         "/get" => match client.get_machine(field("external_id")?).await {

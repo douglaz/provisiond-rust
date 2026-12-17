@@ -115,6 +115,7 @@ pub fn sellable(o: &Value, d: &Value) -> bool {
     let product = if pay_first(d) {
         o["kind"] == "virtual"
             && o["currency"] == "BTC"
+            && lnvps_currency(d) == Some("BTC")
             && o["recurring_period"] == "month"
             && o["period_seconds"] == crate::lnvps::MONTH_BOUND
             && o["period_seconds"] == o["billing_unit"]["seconds"]
@@ -142,6 +143,45 @@ pub fn sellable(o: &Value, d: &Value) -> bool {
 }
 pub(crate) fn pay_first(descriptor: &Value) -> bool {
     descriptor["kind"] == "lnvps" && descriptor["provider_payment"] == "pay_first"
+}
+
+pub(crate) fn lnvps_currency(descriptor: &Value) -> Option<&str> {
+    match descriptor.get("currency") {
+        None => Some("BTC"),
+        Some(value) => value.as_str().filter(|code| matches!(*code, "BTC" | "EUR")),
+    }
+}
+
+/// LDG-4/28/58: exact cents-to-satoshi basis for an indicative single-source quote.
+pub(crate) fn indicative_eur_rate(
+    decimal: &str,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Value> {
+    let (mantissa, exponent) = decimal.split_once(['e', 'E']).unwrap_or((decimal, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    ensure!(
+        !whole.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
+        "invalid EUR per BTC rate"
+    );
+    let units: i128 = digits.parse()?;
+    let places = i32::try_from(fraction.len())?
+        .checked_sub(exponent.parse::<i32>()?)
+        .context("rate exponent overflow")?;
+    let factor = 10_i128
+        .checked_pow(places.unsigned_abs())
+        .context("rate overflow")?;
+    // (100,000,000 sats/BTC) / (100 cents/EUR * EUR/BTC).
+    let rate = if places >= 0 {
+        Q::new(1_000_000, units)?.mul(factor, 1)?
+    } else {
+        Q::new(1_000_000, units)?.mul(1, factor)?
+    };
+    Ok(
+        json!({"currency":"EUR","minor_scale":2,"rate_num":i64::try_from(rate.n)?,
+        "rate_den":i64::try_from(rate.d)?,"observed_at":observed_at,
+        "source":"lnvps_exchange_rate","haircut_bps":0}),
+    )
 }
 
 /// PRV-13c/D-104: a micro-BTC is exactly 100 satoshis.
@@ -300,6 +340,10 @@ pub(crate) fn native_coverage_shortfall(
 pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
     let pay_first = pay_first(d);
     ensure!(
+        !pay_first || lnvps_currency(d).is_some(),
+        "invalid LNVPS currency"
+    );
+    ensure!(
         d["delete_shape"] == "immediate_destroy"
             && d["surviving_attachments"]
                 .as_array()
@@ -399,10 +443,40 @@ mod tests {
             ("setup_fee", json!("0.1")),
             ("recurring_period", json!("hour")),
             ("traffic_bound", Value::Null),
+            ("traffic_bound", json!({"throttled_no_overage_gb":500})),
+            ("sellable", json!(false)),
         ] {
             let valid = std::mem::replace(&mut offer[key], invalid);
             assert!(!sellable(&offer, &descriptor), "{key}");
             offer[key] = valid;
+        }
+        descriptor["currency"] = json!("EUR");
+        assert!(!sellable(&offer, &descriptor));
+        offer["currency"] = json!("EUR");
+        assert!(!sellable(&offer, &descriptor));
+    }
+
+    #[test]
+    fn ldg4_ldg28_indicative_eur_quote_uses_the_observed_rational() {
+        let observed_at = "2026-12-17T00:26:00Z".parse().unwrap();
+        let rate = indicative_eur_rate("4.121825e4", observed_at).unwrap();
+        let offer = json!({"currency":"EUR","recurring_price":"4.5","setup_fee":"0",
+            "billing_unit":{"seconds":crate::lnvps::MONTH_BOUND},"period_seconds":crate::lnvps::MONTH_BOUND});
+        let descriptor = json!({"margin_bps":0,"meter_seconds":1,"call_seconds":1,
+            "visibility_seconds":1,"resolution_seconds":1,"read_seconds":1,"hold_seconds":1,"margin_seconds":1});
+        let price = calculate(&offer, &descriptor, &rate, 7).unwrap();
+        let unit = price.unit.unwrap();
+        assert_eq!(unit["native_minor"], 450);
+        assert_eq!(unit["rate_num"], 4_000_000);
+        assert_eq!(unit["rate_den"], 164_873);
+        assert_eq!(unit["rate_observed_at"], json!(observed_at));
+        assert_eq!(unit["sats"], 10_918);
+        assert_eq!(price.reserve, 10_918);
+        for invalid in ["0", "-1", "NaN", "1e99"] {
+            assert!(
+                indicative_eur_rate(invalid, observed_at).is_err(),
+                "{invalid}"
+            );
         }
     }
 }
