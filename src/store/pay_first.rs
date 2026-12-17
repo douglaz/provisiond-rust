@@ -372,9 +372,10 @@ impl Transaction {
                     "rate_num":100,"rate_den":1});
             }
         }
+        // A lost invoice reply leaves no recorded hash; the operation then names the loss.
         let hash = history["invoice"]["decoded"]["payment_hash"]
             .as_str()
-            .context("pay-first invoice hash")?;
+            .unwrap_or(id);
         // Without the accepted rational the resolution evidence keeps the payment.
         let Some(components) = crate::pricing::pay_first_loss(msat, &basis) else {
             return Ok(());
