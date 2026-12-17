@@ -209,20 +209,27 @@ pub async fn read_public_catalogue(base_url: &str) -> Result<PublicCatalogue> {
     }
     let public = PublicReads {
         endpoint: &endpoint,
-        bound: Duration::from_secs(10),
     };
+    let deadline = || Instant::now() + Duration::from_secs(10);
     let (mut offers, templates) = public
-        .request::<Catalogue>("GET", CATALOGUE_PATH, None)
+        .request::<Catalogue>("GET", CATALOGUE_PATH, None, deadline())
         .await?
         .map(Catalogue::split)?;
-    let images = public.request("GET", IMAGES_PATH, None).await?.data;
-    let exchange_rates = public.exchange_rates().await?;
+    let images = public
+        .request("GET", IMAGES_PATH, None, deadline())
+        .await?
+        .data;
+    let exchange_rates = public.exchange_rates(deadline()).await?;
     let minimum = templates
         .iter()
         .filter(|template| template.monthly())
         .find_map(|template| template.minimum().filter(|offer| template.matches(offer)));
     if let Some(minimum) = minimum {
-        offers.extend(public.custom_quotes(&templates, &[minimum]).await?);
+        offers.extend(
+            public
+                .custom_quotes(&templates, &[minimum], deadline(), true)
+                .await?,
+        );
     }
     Ok(PublicCatalogue {
         offers,
@@ -234,18 +241,20 @@ pub async fn read_public_catalogue(base_url: &str) -> Result<PublicCatalogue> {
 impl Client {
     /// PRV-50, DOM-9: internal catalogue, including custom quotes withheld from sale.
     pub async fn list_offers(&self) -> Result<Vec<Offer>> {
+        let deadline = Instant::now() + self.bound;
         let (mut offers, templates) = self
-            .request::<Catalogue>("GET", CATALOGUE_PATH, None)
+            .exchange_until::<Envelope<Catalogue>>("GET", CATALOGUE_PATH, None, false, deadline)
             .await?
+            .unpack()
             .map(Catalogue::split)?;
-        let mut custom = self
-            .public_reads()
-            .custom_quotes(&templates, &self.custom_offers)
+        let public = self.public_reads();
+        let mut custom = public
+            .custom_quotes(&templates, &self.custom_offers, deadline, offers.is_empty())
             .await?;
-        if custom.iter().any(|offer| offer.currency == "EUR") {
+        if Instant::now() < deadline && custom.iter().any(|offer| offer.currency == "EUR") {
             // DOM-9: the native price remains valid without an indicative conversion.
-            let quote_rate = self
-                .exchange_rates()
+            let quote_rate = public
+                .exchange_rates(deadline)
                 .await
                 .ok()
                 .and_then(|rates| rates.eur_snapshot().ok());
@@ -260,20 +269,20 @@ impl Client {
     }
 
     pub async fn exchange_rates(&self) -> Result<ExchangeRates> {
-        self.public_reads().exchange_rates().await
+        self.public_reads()
+            .exchange_rates(Instant::now() + self.bound)
+            .await
     }
 
     fn public_reads(&self) -> PublicReads<'_> {
         PublicReads {
             endpoint: &self.endpoint,
-            bound: self.bound,
         }
     }
 }
 
 struct PublicReads<'a> {
     endpoint: &'a http::Endpoint,
-    bound: Duration,
 }
 
 impl PublicReads<'_> {
@@ -282,6 +291,7 @@ impl PublicReads<'_> {
         method: &str,
         path: &str,
         body: Option<Value>,
+        deadline: Instant,
     ) -> Result<Decoded<T>> {
         debug_assert!(matches!(
             (method, path),
@@ -289,20 +299,14 @@ impl PublicReads<'_> {
         ));
         let body = body.map(|value| value.to_string().into_bytes());
         let request = provider_request(self.endpoint, method, path, body);
-        let reply = send_request::<Envelope<T>>(
-            self.endpoint,
-            &request,
-            false,
-            Instant::now() + self.bound,
-            false,
-            None,
-        )
-        .await?;
+        let reply =
+            send_request::<Envelope<T>>(self.endpoint, &request, false, deadline, false, None)
+                .await?;
         Ok(reply.unpack())
     }
 
-    async fn exchange_rates(&self) -> Result<ExchangeRates> {
-        self.request::<ExchangeRates>("GET", RATES_PATH, None)
+    async fn exchange_rates(&self, deadline: Instant) -> Result<ExchangeRates> {
+        self.request::<ExchangeRates>("GET", RATES_PATH, None, deadline)
             .await?
             .map(|reply| {
                 (reply.base == "BTC"
@@ -321,9 +325,15 @@ impl PublicReads<'_> {
         &self,
         templates: &[CustomTemplate],
         offers: &[CustomOffer],
+        deadline: Instant,
+        require_quote: bool,
     ) -> Result<Vec<Offer>> {
         let mut quoted = Vec::new();
+        let mut first_failure = None;
         for offer in offers {
+            if Instant::now() >= deadline {
+                break;
+            }
             let mut matching = templates
                 .iter()
                 .filter(|template| template.id == offer.pricing_id);
@@ -334,10 +344,16 @@ impl PublicReads<'_> {
                 continue;
             }
             let spec = offer.spec();
-            let reply = self
-                .request::<CostPlan>("POST", CUSTOM_PRICE_PATH, Some(spec.clone()))
-                .await?;
-            let cp = reply.data;
+            let cp = match self
+                .request::<CostPlan>("POST", CUSTOM_PRICE_PATH, Some(spec.clone()), deadline)
+                .await
+            {
+                Ok(reply) => reply.data,
+                Err(failure) => {
+                    first_failure.get_or_insert(failure);
+                    continue;
+                }
+            };
             if !matches!(cp.currency.as_str(), "EUR" | "BTC")
                 || cp.amount == 0
                 || cp.interval_amount != 1
@@ -353,6 +369,10 @@ impl PublicReads<'_> {
                 Some(TrafficBound::ThrottledNoOverage(offer.transfer_gb)),
                 json!({"custom_spec":spec}),
             ));
+        }
+        // PRV-50: preserve usable offers when optional quote reads fail.
+        if let Some(failure) = first_failure.filter(|_| require_quote && quoted.is_empty()) {
+            return Err(failure);
         }
         Ok(quoted)
     }

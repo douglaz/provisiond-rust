@@ -5,12 +5,15 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     io::{Error, ErrorKind},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv6Addr, SocketAddr},
     sync::{Arc, LazyLock},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader,
+    },
     net::TcpStream,
     time::Instant,
 };
@@ -55,12 +58,7 @@ impl Endpoint {
         let (scheme, authority) = base_url.split_once("://").context("URL scheme")?;
         let authority = authority.strip_suffix('/').unwrap_or(authority);
         if scheme == "http" {
-            let address = loopback(authority)?;
-            ensure!(
-                address.ip() == Ipv4Addr::LOCALHOST || address.ip() == Ipv6Addr::LOCALHOST,
-                "expected a localhost address"
-            );
-            return Ok(Self::Loopback(address));
+            return Ok(Self::Loopback(loopback(authority)?));
         }
         ensure!(scheme == "https", "expected an HTTPS URL");
         let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
@@ -359,14 +357,33 @@ async fn exchange(
     read_provider_reply(stream, confirms_absence, status).await
 }
 
+const MAX_HEADERS: u64 = 16_384;
+const MAX_BODY: u64 = 2_097_152;
+
+fn invalid_response() -> Error {
+    Error::new(ErrorKind::InvalidData, "invalid provider HTTP response")
+}
+
+fn response_field(line: &[u8]) -> std::io::Result<(&str, &str)> {
+    let header = std::str::from_utf8(line).map_err(|_| invalid_response())?;
+    let (key, value) = header.split_once(':').ok_or_else(invalid_response)?;
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&b))
+        || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+    {
+        return Err(invalid_response());
+    }
+    Ok((key, value))
+}
+
 async fn read_provider_reply(
     stream: impl AsyncRead + Unpin,
     confirms_absence: bool,
     status: &mut Option<u16>,
 ) -> std::io::Result<Vec<u8>> {
-    const MAX_HEADERS: u64 = 16_384;
-    const MAX_BODY: u64 = 2_097_152;
-    let invalid = || Error::new(ErrorKind::InvalidData, "invalid provider HTTP response");
+    let invalid = invalid_response;
     let mut stream = BufReader::new(stream).take(MAX_HEADERS);
     let mut line = Vec::new();
     stream.read_until(b'\n', &mut line).await?;
@@ -379,6 +396,7 @@ async fn read_provider_reply(
     if !matches!(version, Some("HTTP/1.0" | "HTTP/1.1")) {
         return Err(invalid());
     }
+    let is_http11 = version == Some("HTTP/1.1");
     let code = parts
         .next()
         .filter(|p| p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
@@ -390,7 +408,7 @@ async fn read_provider_reply(
     } else if confirms_absence {
         // PRV-12: require the status separator and reject controls in the reason phrase.
         let reason = parts.next().ok_or_else(invalid)?;
-        if version != Some("HTTP/1.1")
+        if !is_http11
             || reason
                 .bytes()
                 .any(|byte| byte.is_ascii_control() && byte != b'\t')
@@ -404,6 +422,7 @@ async fn read_provider_reply(
     }
 
     let mut length = None;
+    let mut chunked = false;
     loop {
         line.clear();
         stream.read_until(b'\n', &mut line).await?;
@@ -417,20 +436,19 @@ async fn read_provider_reply(
                 Error::from(ErrorKind::UnexpectedEof)
             });
         }
-        let header = std::str::from_utf8(&line[..line.len() - 2]).map_err(|_| invalid())?;
-        let (key, value) = header.split_once(':').ok_or_else(invalid)?;
         // PRV-12: malformed fields cannot turn a framed 404 into a close-delimited one.
-        if code == 404
-            && (key.is_empty()
-                || !key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&b))
-                || value.bytes().any(|b| b.is_ascii_control() && b != b'\t'))
-        {
-            return Err(invalid());
-        }
+        let (key, value) = response_field(&line[..line.len() - 2])?;
         if key.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(invalid());
+            if code == 404
+                || !is_http11
+                || chunked
+                || !value
+                    .trim_matches([' ', '\t'])
+                    .eq_ignore_ascii_case("chunked")
+            {
+                return Err(invalid());
+            }
+            chunked = true;
         }
         if key.eq_ignore_ascii_case("content-length") {
             let value = if code == 404 {
@@ -447,6 +465,12 @@ async fn read_provider_reply(
                 return Err(invalid());
             }
         }
+    }
+    if chunked {
+        if length.is_some() {
+            return Err(invalid());
+        }
+        return read_chunked(stream.into_inner()).await;
     }
     let mut body = Vec::new();
     let has_no_body = matches!(code, 204 | 205);
@@ -468,4 +492,175 @@ async fn read_provider_reply(
         body.clear();
     }
     Ok(body)
+}
+
+// PRV-5: bound decoded data and framing separately, including the final trailers.
+async fn read_chunked(mut stream: impl AsyncBufRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut line = Vec::new();
+    let mut framing = MAX_HEADERS;
+    loop {
+        read_chunk_line(&mut stream, &mut line, &mut framing).await?;
+        let header = std::str::from_utf8(&line).map_err(|_| invalid_response())?;
+        let digits = match header.split_once(';') {
+            Some((digits, _)) => digits.trim_end_matches([' ', '\t']),
+            None => header,
+        };
+        if !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || header
+                .bytes()
+                .any(|byte| byte.is_ascii_control() && byte != b'\t')
+        {
+            return Err(invalid_response());
+        }
+        let size = usize::from_str_radix(digits, 16).map_err(|_| invalid_response())?;
+        if size == 0 {
+            break;
+        }
+        let start = body.len();
+        if size > MAX_BODY as usize - start || framing < 2 {
+            return Err(invalid_response());
+        }
+        body.resize(start + size, 0);
+        stream.read_exact(&mut body[start..]).await?;
+        let mut end = [0; 2];
+        stream.read_exact(&mut end).await?;
+        if end != *b"\r\n" {
+            return Err(invalid_response());
+        }
+        framing -= 2;
+    }
+    loop {
+        read_chunk_line(&mut stream, &mut line, &mut framing).await?;
+        if line.is_empty() {
+            return Ok(body);
+        }
+        let (key, _) = response_field(&line)?;
+        if key.eq_ignore_ascii_case("content-length")
+            || key.eq_ignore_ascii_case("transfer-encoding")
+        {
+            return Err(invalid_response());
+        }
+    }
+}
+
+async fn read_chunk_line(
+    stream: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+    framing: &mut u64,
+) -> std::io::Result<()> {
+    line.clear();
+    let read = stream.take(*framing).read_until(b'\n', line).await?;
+    *framing -= read as u64;
+    if !line.ends_with(b"\r\n") {
+        return Err(if *framing == 0 || line.ends_with(b"\n") {
+            invalid_response()
+        } else {
+            Error::from(ErrorKind::UnexpectedEof)
+        });
+    }
+    line.truncate(line.len() - 2);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHUNKED_OK: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ChuNkEd\r\n\r\n";
+
+    #[test]
+    fn loopback_http_accepts_aliases_with_explicit_ports() {
+        let endpoint = Endpoint::parse("http://127.0.0.2:8080").unwrap();
+        assert_eq!(endpoint.origin(), "http://127.0.0.2:8080");
+        assert!(Endpoint::parse("http://192.0.2.1:8080").is_err());
+        assert!(Endpoint::parse("http://127.0.0.2").is_err());
+    }
+
+    #[tokio::test]
+    async fn prv5_chunked_ok_decodes_across_reads() {
+        let (mut writer, reader) = tokio::io::duplex(7);
+        let send = async {
+            writer.write_all(CHUNKED_OK).await?;
+            writer
+                .write_all(b"3\r\nabc\r\n2\r\nde\r\n0\r\nX-Trailer: value\r\n\r\n")
+                .await
+        };
+        let mut status = None;
+        let (reply, sent) = tokio::join!(read_provider_reply(reader, false, &mut status), send);
+        assert_eq!(reply.unwrap(), b"abcde");
+        assert_eq!(status, Some(200));
+        sent.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prv5_chunked_payload_and_overhead_are_bounded() {
+        let mut max = CHUNKED_OK.to_vec();
+        max.extend(b"1\r\na\r\n1fffff\r\n");
+        max.resize(max.len() + 2_097_151, b'b');
+        max.extend(b"\r\n0\r\n\r\n");
+        let body = read_provider_reply(max.as_slice(), false, &mut None)
+            .await
+            .unwrap();
+        assert_eq!(body.len(), 2_097_152);
+
+        for chunks in [
+            b"1\r\na\r\n200000\r\n".to_vec(),
+            b"1\r\na\r\n".repeat(16_384),
+        ] {
+            let mut reply = CHUNKED_OK.to_vec();
+            reply.extend(chunks);
+            let error = read_provider_reply(reply.as_slice(), false, &mut None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn prv5_rejects_malformed_chunked_success() {
+        for bytes in [
+            "+1\r\na\r\n0\r\n\r\n",
+            "x\r\n",
+            "1\na\r\n0\r\n\r\n",
+            "1\r\na\n0\r\n\r\n",
+            "1\r\na\r\n",
+            "0\r\n",
+        ] {
+            let mut reply = CHUNKED_OK.to_vec();
+            reply.extend(bytes.as_bytes());
+            assert!(
+                read_provider_reply(reply.as_slice(), false, &mut None)
+                    .await
+                    .is_err(),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prv5_prv12_rejects_ambiguous_or_unsupported_transfer_encoding() {
+        for headers in [
+            "Transfer-Encoding: chunked\r\nContent-Length: 0",
+            "Content-Length: 0\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: gzip, chunked",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+        ] {
+            let response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\n0\r\n\r\n");
+            assert!(
+                read_provider_reply(response.as_bytes(), false, &mut None)
+                    .await
+                    .is_err(),
+                "{headers}"
+            );
+        }
+        let response = b"HTTP/1.1 404 Missing\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let mut status = None;
+        assert!(
+            read_provider_reply(&response[..], true, &mut status)
+                .await
+                .is_err()
+        );
+        assert_eq!(status, None);
+    }
 }

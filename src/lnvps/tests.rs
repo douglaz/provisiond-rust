@@ -245,6 +245,227 @@ async fn reply_empty_list(stream: &mut BufReader<tokio::net::TcpStream>) {
         .unwrap();
 }
 
+async fn fixture_request(
+    listener: &TcpListener,
+    request: &str,
+    signed: bool,
+) -> tokio::net::TcpStream {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut stream = BufReader::new(stream);
+    let head = read_head(&mut stream).await;
+    assert!(
+        head.starts_with(&format!("{request} HTTP/")),
+        "expected {request}"
+    );
+    assert_eq!(head.contains("\r\nAuthorization: Nostr "), signed);
+    if let Some(length) = head
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length: "))
+    {
+        stream
+            .read_exact(&mut vec![0; length.parse().unwrap()])
+            .await
+            .unwrap();
+    }
+    stream.into_inner()
+}
+
+const TEMPLATES: &str = "GET /api/v1/vm/templates";
+const QUOTE: &str = "POST /api/v1/vm/custom-template/price";
+
+fn monthly_price(currency: &str, amount: u64) -> Value {
+    json!({"currency":currency, "amount":amount, "interval_type":"month", "interval_amount":1})
+}
+
+fn catalogue_fixture(client: &mut Client, ids: &[&str], standard: bool) -> Value {
+    client.custom_offers = catalogue::custom_offers(&json!({"custom_offers": ids.iter().map(|id| {
+        json!({"id":id, "name":id, "pricing_id":7, "cpu":1, "memory":1073741824_u64,
+               "disk":10737418240_u64, "disk_type":"ssd", "disk_interface":"pcie", "transfer_gb":500})
+    }).collect::<Vec<_>>()})).unwrap();
+    let templates = if standard {
+        vec![
+            json!({"id":1, "name":"Standard", "region":{"id":1}, "cost_plan":monthly_price("BTC", 10_000_000)}),
+        ]
+    } else {
+        vec![]
+    };
+    json!({"data":{"templates":templates, "custom_template":[{
+        "id":7, "name":"Custom", "region":{"id":1}, "interval_type":"month", "interval_amount":1,
+        "min_cpu":1, "max_cpu":1, "min_memory":1073741824_u64, "max_memory":1073741824_u64,
+        "min_ip4":1, "max_ip4":1, "min_ip6":1, "max_ip6":1,
+        "disks":[{"disk_type":"ssd", "disk_interface":"pcie", "min_disk":10737418240_u64, "max_disk":10737418240_u64}],
+        "transfer":{"min":500,"max":500}
+    }]}})
+}
+
+#[tokio::test]
+async fn prv41_only_signed_401_rejects_the_credential() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = client(listener.local_addr().unwrap());
+    let catalogue = catalogue_fixture(&mut client, &["fixture"], false);
+    let server = async {
+        reply_empty_list(&mut accept_first_contact(&listener).await).await;
+        let mut standard = fixture_request(&listener, TEMPLATES, true).await;
+        http::respond(&mut standard, 200, &catalogue, &[])
+            .await
+            .unwrap();
+        let mut quote = fixture_request(&listener, QUOTE, false).await;
+        http::respond(&mut quote, 401, &Value::Null, &[])
+            .await
+            .unwrap();
+        let mut signed = fixture_request(&listener, "GET /api/v1/ssh-key", true).await;
+        http::respond(&mut signed, 401, &Value::Null, &[])
+            .await
+            .unwrap();
+    };
+    let reads = async {
+        let quote = client.list_offers().await.err().unwrap();
+        assert!(matches!(&*client.contact.lock().await, Some(Ok(()))));
+        let signed = client.list_ssh_keys().await.err().unwrap();
+        (quote, signed)
+    };
+    let ((quote, signed), ()) = tokio::join!(reads, server);
+    check_error(quote, "provider", Some(401), Some(false));
+    check_error(signed, "authentication", Some(401), Some(false));
+    assert!(matches!(&*client.contact.lock().await, Some(Err(_))));
+}
+
+#[tokio::test]
+async fn prv50_quote_failure_preserves_orderable_standard_btc() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = client(listener.local_addr().unwrap());
+    let catalogue = catalogue_fixture(&mut client, &["unavailable", "available"], true);
+    let server = async {
+        reply_empty_list(&mut accept_first_contact(&listener).await).await;
+        let mut standard = fixture_request(&listener, TEMPLATES, true).await;
+        http::respond(&mut standard, 200, &catalogue, &[])
+            .await
+            .unwrap();
+        for (status, reply) in [
+            (503, Value::Null),
+            (200, json!({"data":monthly_price("BTC", 10_000_000)})),
+        ] {
+            let mut quote = fixture_request(&listener, QUOTE, false).await;
+            http::respond(&mut quote, status, &reply, &[])
+                .await
+                .unwrap();
+        }
+    };
+    let (offers, fixture) = tokio::join!(
+        client.list_offers(),
+        timeout(Duration::from_secs(2), server)
+    );
+    let mut offers = offers
+        .expect("a custom quote failure must preserve the standard catalogue")
+        .into_iter();
+    fixture.unwrap();
+    let descriptor = json!({"currency":"BTC", "image_id":1});
+    let standard = engine_offer(offers.next().unwrap(), &descriptor);
+    assert_eq!(standard["sellable"], true);
+    let mut key_blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
+    key_blob.extend([42; 32]);
+    validate_create(
+        &json!({"offer":standard["id"], "image":"1", "region":"1",
+        "ssh_public_keys":[format!("ssh-ed25519 {}", STANDARD.encode(key_blob))]}),
+        &descriptor,
+        &standard,
+    )
+    .unwrap();
+    assert_eq!(offers.next().unwrap().id, "custom:available");
+    assert!(offers.next().is_none());
+}
+
+#[tokio::test]
+async fn prv50_listing_shares_deadline_with_quotes_and_rate() {
+    for (ids, stalled_request) in [
+        (&["ready", "stalled", "skipped"][..], QUOTE),
+        (&["ready"][..], "GET /api/v1/exchange-rate"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = client(listener.local_addr().unwrap());
+        client.bound = Duration::from_millis(500);
+        let catalogue = catalogue_fixture(&mut client, ids, true);
+        let server = async {
+            reply_empty_list(&mut accept_first_contact(&listener).await).await;
+            let mut standard = fixture_request(&listener, TEMPLATES, true).await;
+            sleep(Duration::from_millis(300)).await;
+            http::respond(&mut standard, 200, &catalogue, &[])
+                .await
+                .unwrap();
+            let mut quote = fixture_request(&listener, QUOTE, false).await;
+            http::respond(
+                &mut quote,
+                200,
+                &json!({"data":monthly_price("EUR", 450)}),
+                &[],
+            )
+            .await
+            .unwrap();
+            let mut stalled = fixture_request(&listener, stalled_request, false).await;
+            assert_eq!(stalled.read(&mut [0]).await.unwrap(), 0);
+        };
+        let read = async {
+            let started = Instant::now();
+            let offers = client.list_offers().await;
+            assert!(
+                started.elapsed() < client.bound + Duration::from_millis(150),
+                "{stalled_request} exceeded the listing deadline: {:?}",
+                started.elapsed()
+            );
+            offers.unwrap()
+        };
+        let (offers, fixture) = tokio::join!(read, timeout(Duration::from_secs(2), server));
+        fixture.unwrap();
+        assert_eq!(offers.len(), 2);
+        assert_eq!(offers[0].id, "1");
+        assert_eq!(offers[1].id, "custom:ready");
+        assert_eq!(offers[1].recurring_price, "4.5");
+        assert!(offers[1].metadata.get("quote_rate").is_none());
+        assert!(
+            timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn prv51_saved_methods_require_an_object_with_array_data() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = client(listener.local_addr().unwrap());
+    let replies = [
+        json!([[]]),
+        json!({}),
+        json!({"data":{}}),
+        Value::Null,
+        json!({"data":[]}),
+        json!({"data":[{}]}),
+    ];
+    let server = async {
+        reply_empty_list(&mut accept_first_contact(&listener).await).await;
+        for reply in replies {
+            let mut stream = fixture_request(&listener, "GET /api/v1/payment-methods", true).await;
+            http::respond(&mut stream, 200, &reply, &[]).await.unwrap();
+        }
+    };
+    let reads = async {
+        for _ in 0..4 {
+            check_error(
+                client
+                    .saved_payment_methods_empty()
+                    .await
+                    .expect_err("malformed reply authorized invoice"),
+                "provider",
+                Some(200),
+                Some(false),
+            );
+        }
+        assert!(client.saved_payment_methods_empty().await.unwrap());
+        assert!(!client.saved_payment_methods_empty().await.unwrap());
+    };
+    tokio::join!(reads, server);
+}
+
 #[tokio::test]
 async fn prv52_first_contact_precedes_concurrent_operations_on_the_same_credential() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

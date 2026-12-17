@@ -181,10 +181,14 @@ impl Client {
 
     /// PRV-51: only the emptiness of the saved-method list is retained.
     pub(crate) async fn saved_payment_methods_empty(&self) -> Result<bool> {
-        let reply = self
-            .request::<Vec<Value>>("GET", SAVED_PAYMENT_METHODS_PATH, None)
-            .await?;
-        Ok(reply.data.is_empty())
+        self.exchange::<Value>("GET", SAVED_PAYMENT_METHODS_PATH, None)
+            .await?
+            .map(|reply| {
+                let Value::Array(items) = reply.as_object()?.get("data")? else {
+                    return None;
+                };
+                Some(items.is_empty())
+            })
     }
 
     pub async fn list_ssh_keys(&self) -> Result<Vec<SshKey>> {
@@ -313,7 +317,18 @@ impl Client {
         } else {
             self.bound
         };
-        let deadline = Instant::now() + bound;
+        self.exchange_until(method, path, body, write, Instant::now() + bound)
+            .await
+    }
+
+    async fn exchange_until<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        write: bool,
+        deadline: Instant,
+    ) -> Result<Decoded<T>> {
         let mut contact = self.first_contact(deadline).await?;
         let result = self.send(method, path, body, write, deadline).await;
         if matches!(&result, Err(failure) if failure.0["kind"] == "authentication") {
@@ -475,7 +490,8 @@ async fn send_request<T: DeserializeOwned>(
     };
     if let Some(status @ 300..=599) = reply.status {
         let kind = match status {
-            401 => "authentication",
+            // PRV-41: only a signed request can report credential rejection.
+            401 if request.headers.contains_key("Authorization") => "authentication",
             404 => "not_found",
             409 => "conflict",
             429 => "rate_limited",

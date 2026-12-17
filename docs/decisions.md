@@ -6871,6 +6871,8 @@ loopback credential fingerprint stays stable across restart. [PRV-5](https://git
 [PRV-7](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L66),
 [PRV-12](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L343).
 
+HTTP/1.1 success replies support bounded chunked framing, saved-method replies require an object with an array-valued `data` field, and optional quotes and rates share the listing deadline while preserving usable offers on failure.
+
 The engine records whether the saved payment method list was empty after the
 renewal readback and before the credit check. A non-empty or unreadable list
 keeps the accepted unpaid order in reconciliation and prevents the invoice
