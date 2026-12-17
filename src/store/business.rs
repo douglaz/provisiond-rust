@@ -510,9 +510,12 @@ impl Transaction {
             .await?[0]
             .get::<_, bool>(0);
         if pay_first && released {
-            // LDG-39: no customer debit after release; value the confirmed payment.
+            // LDG-39: no customer debit after release; value the confirmed payment. Observed
+            // delivery needs this order's paid evidence, so the recorded invoice bounds it.
             let history = self.pay_first_history(&c.id).await?;
-            if let Some(msat) = super::pay_first::paid_msat(&history) {
+            let paid = super::pay_first::paid_msat(&history)
+                .or_else(|| history["invoice"]["decoded"]["amount_msat"].as_i64());
+            if let Some(msat) = paid {
                 self.pay_first_deficiency(&c.id, &account, msat, Some(&machine))
                     .await?;
             }
