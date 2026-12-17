@@ -7018,10 +7018,11 @@ keeps existing simulator and LNVPS declarations unchanged. Two differing non-nul
 undeclared until pv-2s6 settles which source governs. A throttle is an object with one positive
 integer `throttled_no_overage_gb` no larger than `u32`. Zero, negative, fractional and string
 values declare nothing, and an invalid descriptor entry fails configuration. A throttled offer
-sells only with an evidence entry naming the offer and threshold, `billed_overage: false`,
-`post_pay_traffic: false`, an `observed_on` date no later than today and a non-empty
-`reference`. The account's `traffic_evidence` list stands for the provider notes and
-`internal_pilot.traffic_evidence` for the pilot admission record. Allowance and headroom offers
+sells only when the most recent evidence for that offer, dated no later than today, agrees on
+the threshold, zero billed overage and zero post-pay traffic charges. Each evidence entry needs a
+non-empty `reference`. The account's `traffic_evidence` list stands for the provider notes and
+`internal_pilot.traffic_evidence` for the pilot admission record. Both lists participate in the date
+check, and conflicting entries on the latest date withhold the offer. Allowance and headroom offers
 stay unsold, as CNF-341 requires. The customer listing reports the declared bound and a
 `traffic_disclosure` sentence for a throttle, null for an unlimited offer. The claim re-test reads
 the current descriptor, so changed evidence refuses before key upload.
@@ -7046,7 +7047,9 @@ once to a whole satoshi (`ceil-v1`), and requires the cap at both admission and 
 least of the ceiling and the caps governs. An unapproved pair, absent basis or missing cap is
 known before the order, so the claim refuses with `offer_not_sellable` before key upload rather
 than ordering and refusing the invoice. Network, amountless and amount refusals stay on the
-recorded invoice. The `invoice_requested` marker retains currency, scale, period and setup minor
+recorded invoice. The preceding OPS-43 coverage check bounds the claim-rechecked price by the
+existing commitment, which admission already bounded by any supplied `max_commitment_sats`.
+The `invoice_requested` marker retains currency, scale, period and setup minor
 units, the rational, its source and observation time, the approval reference, the rounding rule,
 both caps, the ceiling and the payable limit. The payment step records its currency.
 [PRV-51 step 3](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/02-provider-contract.md#L268), [STO-61](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/05-persistence.md#L641).
@@ -7090,3 +7093,24 @@ exited 0: the quick checks in 13 seconds, the Python units in 95 seconds and W7 
 harness root, mounted inside the run directory in an unprivileged user and mount namespace. Two
 earlier iteration attempts on a disk-backed root failed W7 timing bounds (pvr-gw11), and a longer
 root path first exceeded the Unix socket path limit in the Python units.
+
+**Maintenance verification.** At the same toolchain versions and in the same offline mode,
+`cargo test --locked --lib evidence_gated` and
+`cargo test --locked --lib d109_custom_and_eur_require` each exited 101 on the build candidate
+with their regression assertions added. An older favorable entry masked newer billed terms
+(pvr-0lxe), and a future observation supplied a rate when the age was truncated to whole seconds
+(pvr-b6c6). Both assertions pass in `bash tools/check.sh` after the fixes, including refusal
+just past the freshness bound. The throttle journey verifies that newer billed terms remove the
+offer from the listing, refuse a remembered ID and stop a queued create before provider mutation.
+
+Two focused PostgreSQL journeys ran with
+`PYTHONPATH=tests/postgres python3 -m unittest -v` and the methods
+`test_lnvps_journey.LnvpsJourneyTests.test_internal_pilot_paid_loss_without_invoice_reply`
+and `test_lnvps_journey.LnvpsJourneyTests.test_internal_pilot_eur_late_delivery_deficiency`.
+The run reverting both fallbacks exited 1: resolution returned 500 when it required the missing
+invoice hash (pvr-6ngd), and the incomplete payment read left zero deficiencies without the
+invoice-amount fallback (pvr-9l5t). With the fallbacks restored, each journey passed and recorded
+one 450-cent deficiency with no customer debit. The harness unit records are `maint-redloss`,
+`maint-green3` (the observed-loss and claim cases) and `maint-green4` (the lost-reply case).
+The lost-reply case shares the stale-rate fixture. W7 passed in the prescribed memory-backed
+profile under D-85 and D-86, so the disk-root timing report was closed as environmental.
