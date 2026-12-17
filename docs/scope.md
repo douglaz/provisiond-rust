@@ -29,6 +29,13 @@ unrecorded and over-cap payments, and settled a single LNVPS machine. With order
 a new create was refused and the existing machine could refresh and delete. The sweep removed
 its operation-tagged key after confirmed VM absence. [D-107](decisions.md#d-107-internal-pilot-preparation-on-loopback).
 
+M5 adds certificate-verified HTTPS, the saved-method invoice guard and indicative
+custom-template quotes with native EUR pricing and an exact provider rate snapshot.
+PRV-13b, PRV-44, PRV-51 and LDG-58 keep custom and EUR offers outside customer sale
+under the current pin. The existing BTC lifecycle is exercised on loopback. Real
+provider accounts, orders and funds require the owner's explicit approval.
+[D-108](decisions.md#d-108-hosted-lnvps-catalogue-and-transport).
+
 ## What exists
 
 | Category | Contents | Status |

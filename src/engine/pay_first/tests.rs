@@ -62,6 +62,7 @@ impl Steps for Fixture {
 enum Fault {
     OrderLost,
     RenewalOn,
+    SavedPaymentMethod,
     CreditOn,
     CreditUnreadable,
     InvoiceLost,
@@ -173,6 +174,14 @@ async fn provider(listener: TcpListener, fixture: &Fixture, fault: Fault) {
                 assert!(has_step(if read { "renewal_change" } else { "order" }));
                 json!({"id":1,"expires":null,"is_active":false,"auto_renewal_enabled":read && matches!(fault, Fault::RenewalOn)})
             }
+            "GET /api/v1/payment-methods" => {
+                assert!(has_step("renewal_read") && !has_step("invoice_requested"));
+                if matches!(fault, Fault::SavedPaymentMethod) {
+                    json!([{"id":1}])
+                } else {
+                    json!([])
+                }
+            }
             "GET /api/v1/account/credit" => {
                 if let Fault::Delete { credit_fails, .. } = fault {
                     assert!(has_step("delete_gone") && has_step("provider_credit_requested"));
@@ -185,7 +194,7 @@ async fn provider(listener: TcpListener, fixture: &Fixture, fault: Fault) {
                     }
                     json!({"auto_apply":false,"balances":[{"currency":"BTC","balance":9999902}]})
                 } else {
-                    assert!(has_step("renewal_read") && !has_step("invoice_requested"));
+                    assert!(has_step("saved_payment_methods") && !has_step("invoice_requested"));
                     if matches!(fault, Fault::CreditUnreadable) {
                         json!({"balances":[]})
                     } else {
@@ -194,6 +203,10 @@ async fn provider(listener: TcpListener, fixture: &Fixture, fault: Fault) {
                 }
             }
             "GET /api/v1/vm/1/renew" => {
+                assert!(
+                    !matches!(fault, Fault::SavedPaymentMethod),
+                    "saved method must refuse the invoice request"
+                );
                 assert!(has_step("invoice_requested") && has_step("credit_setting"));
                 assert!(!matches!(fault, Fault::CreditOn | Fault::CreditUnreadable));
                 if matches!(fault, Fault::InvoiceLost) {
@@ -357,6 +370,11 @@ async fn prv51_loopback_outcomes_are_recorded_before_the_next_call() {
     for (fault, last, value) in [
         (Fault::OrderLost, "order", json!(null)),
         (Fault::RenewalOn, "renewal_read", json!(true)),
+        (
+            Fault::SavedPaymentMethod,
+            "saved_payment_methods",
+            json!(false),
+        ),
         (Fault::CreditOn, "credit_setting", json!("refused")),
         (Fault::CreditUnreadable, "credit_setting", json!("refused")),
         (Fault::InvoiceLost, "invoice", json!("unavailable")),
@@ -392,6 +410,7 @@ async fn prv51_loopback_outcomes_are_recorded_before_the_next_call() {
         let field = match fault {
             Fault::OrderLost => "accepted",
             Fault::RenewalOn => "auto_renewal_enabled",
+            Fault::SavedPaymentMethod => "empty",
             Fault::Amount | Fault::Network | Fault::Hash | Fault::Invalid => "reason",
             _ => "status",
         };

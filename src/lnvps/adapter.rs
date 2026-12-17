@@ -15,7 +15,9 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
             .as_bool()
             .context("LNVPS allow_orders")?;
         let base = config["base_url"].as_str().context("LNVPS base URL")?;
-        super::loopback(base)?;
+        super::endpoint(base)?;
+        super::catalogue::custom_offers(config)?;
+        let currency = crate::pricing::lnvps_currency(config).context("invalid LNVPS currency")?;
         // PRV-13: keep existing A2 account records usable with a finite bound.
         let delete_seconds = config
             .get("delete_seconds")
@@ -51,7 +53,7 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
                 "delete_shape": declared.delete_shape,
                 "delete_seconds": delete_seconds,
                 "surviving_attachments": declared.surviving_attachments,
-                "currency": "BTC",
+                "currency": currency,
             }))?,
         );
     } else if config["allow_orders"] == false {
@@ -65,21 +67,32 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
     Ok(descriptor)
 }
 
-pub(crate) fn engine_offer(offer: Offer) -> Value {
-    let sellable = offer.currency == "BTC"
-        && offer.recurring_period == "month"
-        && crate::pricing::minor(&offer.recurring_price, 6).is_ok_and(|price| price > 0)
-        && matches!(offer.traffic_bound, Some(TrafficBound::Unlimited));
+pub(crate) fn engine_offer(offer: Offer, descriptor: &Value) -> Value {
+    let scale = match offer.currency.as_str() {
+        "BTC" => Some(6),
+        "EUR" => Some(2),
+        _ => None,
+    };
+    let monthly = offer.recurring_period == "month"
+        && offer.setup_fee == "0"
+        && scale.is_some_and(|scale| {
+            crate::pricing::minor(&offer.recurring_price, scale).is_ok_and(|price| price > 0)
+        });
     let mut mapped = json!(offer);
     mapped["attachments"] = json!([]);
     mapped["period_seconds"] = json!(offer.billing_unit_seconds);
-    if sellable {
+    if monthly {
         // PRV-31 and D-104. The pinned provider's dates use UTC.
         mapped["cancellation_bound"] = json!(chrono::Utc::now().date_naive().to_string());
         mapped["billing_unit"] = json!({"seconds": MONTH_BOUND, "native_floor": null});
         mapped["billing_unit_seconds"] = json!(MONTH_BOUND);
         mapped["period_seconds"] = json!(MONTH_BOUND);
-        mapped["sellable"] = json!(true);
+        // PRV-13b/44 and PRV-51: only the supported BTC unlimited profile may sell.
+        mapped["sellable"] = json!(
+            crate::pricing::lnvps_currency(descriptor) == Some("BTC")
+                && offer.currency == "BTC"
+                && matches!(offer.traffic_bound, Some(TrafficBound::Unlimited))
+        );
     }
     mapped
 }

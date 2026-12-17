@@ -523,6 +523,7 @@ class LnvpsWorkflow(Workflow):
                             meter_seconds=1, call_seconds=5, visibility_seconds=5, resolution_seconds=5,
                             read_seconds=5, hold_seconds=1, margin_seconds=1, margin_bps=0,
                             max_rate_outage_seconds=600, negative_seconds=900)
+        self.account.update(getattr(args, 'account_overrides', {}))
         self.credentials = h.root/'credentials'
         self.credentials.mkdir(mode=0o700)
         assert args.key_file.stat().st_mode & 0o777 == 0o600, 'expected a private NIP-98 credential'
@@ -674,12 +675,13 @@ class LnvpsJourney(Journey):
         order, decoded = history['order'], invoice['decoded']
         assert order['accepted'] is True and order['vm_id'] and order['subscription_id']
         assert history['renewal_read']['auto_renewal_enabled'] is False
+        assert history['saved_payment_methods']['empty'] is True
         credit = history['credit_setting']
         assert credit['status'] == 'observed' and credit['auto_apply'] is False
         assert decoded['network'] == 'regtest' and decoded['currency'] == 'BTC' and decoded['amount_msat'] == 10_000_000
         assert invoice['provider_payment_id'] == decoded['payment_hash'] and invoice['encoded_invoice'].startswith('lnbcrt')
         times = [datetime.fromisoformat(history[step]['recorded_at']) for step in (
-            'renewal_read', 'credit_setting', 'invoice_requested', 'invoice', 'payable')]
+            'renewal_read', 'saved_payment_methods', 'credit_setting', 'invoice_requested', 'invoice', 'payable')]
         assert times == sorted(times)
         state = snapshot(w, operation)
         assert state['operation']['status'] == 'running' and state['machines'] == state['ledger'] == []

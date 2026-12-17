@@ -873,7 +873,7 @@ impl State {
             .context("missing configured descriptor")?;
         let mut snapshot:Value=serde_json::from_str(&tx.rows("SELECT jsonb_build_object('status',s.status,'offers',COALESCE(l.offers,'[]'::jsonb),'stale',l.read_at IS NULL OR l.read_at<transaction_timestamp()-$2::bigint*interval '1 second','solvency',(SELECT solvency_halt FROM provisiond.funding_health WHERE singleton),'rate',r.value,'rate_available',COALESCE(r.available,false),'closed_ms',COALESCE((SELECT greatest(0,ceil(extract(epoch FROM closed_until-transaction_timestamp())*1000))::bigint FROM provisiond.channel_closures WHERE provider_account=$1 AND channel=$3),0),'ledger_valid',(SELECT ledger_valid FROM provisiond.spending_health WHERE singleton),'effective_visibility',ceil(COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0)))::text FROM provisiond.provider_account_status s LEFT JOIN provisiond.offer_listings l USING(provider_account) LEFT JOIN provisiond.current_rates r ON r.currency=$4 WHERE s.provider_account=$1",&[&account,&self.p.n("listing_age_seconds"),&descriptor["channel"].as_str(),&descriptor["currency"].as_str()]).await?[0].get::<_,String>(0))?;
         let pay_first = pricing::pay_first(descriptor);
-        if pay_first {
+        if pay_first && pricing::lnvps_currency(descriptor) == Some("BTC") {
             snapshot["rate"] = pricing::btc_rate();
             snapshot["rate_available"] = json!(true);
         }
@@ -1137,7 +1137,7 @@ impl State {
             if v["rate_available"] != true && !pay_first {
                 return Err(gate("rate_unavailable").into());
             }
-            let rate = if pay_first {
+            let rate = if pay_first && pricing::lnvps_currency(d) == Some("BTC") {
                 pricing::btc_rate()
             } else {
                 v["rate"].clone()

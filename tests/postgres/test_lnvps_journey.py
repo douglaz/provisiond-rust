@@ -197,7 +197,7 @@ def simulated_invoice(now):
 
 
 @contextmanager
-def lnvps_database(*, paid=False):
+def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available=True):
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
     invoice = simulated_invoice(now)
@@ -207,6 +207,22 @@ def lnvps_database(*, paid=False):
                                expires=expires, invoice=invoice)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=10_000_000, interval_amount=1, interval_type='month'))
+    catalogue = dict(templates=[template])
+    account_overrides = {}
+    if custom:
+        spec = dict(pricing_id=7, cpu=1, memory=1 << 30, disk=10 << 30, disk_type='ssd',
+                    disk_interface='pcie', transfer_gb=500)
+        bounds = dict(id=7, name='Fixture custom VM', region=dict(id=1), interval_type='month', interval_amount=1,
+                      min_cpu=1, max_cpu=1, min_memory=1 << 30, max_memory=24 << 30,
+                      min_ip4=1, max_ip4=1, min_ip6=1, max_ip6=1,
+                      disks=[dict(disk_type='ssd', disk_interface='pcie', min_disk=10 << 30, max_disk=500 << 30)],
+                      transfer=dict(min=500, max=200_000, default=1_000))
+        catalogue = dict(templates=[], custom_template=[bounds, dict(bounds, id=9, interval_type='hour')])
+        valid = dict(spec, id='monthly-fixture', name='Fixture monthly custom VM')
+        variants = [dict(cpu=2), dict(memory=1), dict(disk_type='hdd'), dict(ip4_count=2),
+                    dict(ip6_count=0), dict(transfer_gb=499), dict(pricing_id=9)]
+        account_overrides = dict(currency='EUR', custom_offers=[valid] + [
+            dict(valid, id=f'ineligible-{i}') | change for i, change in enumerate(variants)])
     vm = dict(id=1, template=template, image=dict(id=1), ssh_key=dict(id=1), subscription_id=1,
               created=now.isoformat(), mac_address='02:00:00:00:00:01',
               status=dict(state='running'), ip_assignments=[dict(ip='192.0.2.1/24')])
@@ -246,19 +262,33 @@ def lnvps_database(*, paid=False):
             data = {
                 '/api/v1/ssh-key': keys,
                 '/api/v1/vm': [machine] if stage == 'delivered' else [],
-                '/api/v1/vm/templates': dict(templates=[template]),
+                '/api/v1/vm/templates': catalogue,
                 '/api/v1/account/credit': dict(balances=[], auto_apply=False),
+                '/api/v1/payment-methods': list(saved_methods),
+                '/api/v1/exchange-rate': dict(base='BTC', rates=dict(EUR=41_218.25), updated=now.isoformat()),
                 '/api/v1/vm/1': machine if stage not in ('absent', 'gone') else None,
                 '/api/v1/subscriptions/1': dict(id=1, expires=None, is_active=False,
                                                 auto_renewal_enabled=upstream.renewal),
                 '/api/v1/vm/1/renew': dict(id=payment_hash, vm_id=1, data=dict(lightning=encoded)),
             }.get(self.path)
+            if self.path == '/api/v1/exchange-rate':
+                if 'Authorization' in self.headers:
+                    self.reply(400, None)
+                    return
+                if not rate_available:
+                    self.reply(503, None)
+                    return
             status = 503 if self.path == '/api/v1/vm/1' and stage == 'outage' else 200 if data is not None else 404
             self.reply(status, data)
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-            if self.path == '/api/v1/ssh-key' and not upstream.keys:
+            if self.path == '/api/v1/vm/custom-template/price' and custom:
+                if body == dict(spec, ip4_count=1, ip6_count=1) and 'Authorization' not in self.headers:
+                    self.reply(200, dict(currency='EUR', amount=450, interval_amount=1, interval_type='month'))
+                else:
+                    self.reply(400, None)
+            elif self.path == '/api/v1/ssh-key' and not upstream.keys:
                 upstream.keys[1] = body['name']
                 self.reply(200, dict(id=1, name=body['name']))
             elif self.path == '/api/v1/vm' and upstream.stage == 'absent' and body == {
@@ -294,7 +324,7 @@ def lnvps_database(*, paid=False):
         path = h.root / 'fixture-signer'
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
             out.write(secrets.token_hex(32))
-        args = SimpleNamespace(smoke=False, key_file=path, run_dir=h.root)
+        args = SimpleNamespace(smoke=False, key_file=path, run_dir=h.root, account_overrides=account_overrides)
         journey = LnvpsJourney(h, args)
         try:
             h.release_port(h.ports[5])
@@ -304,9 +334,12 @@ def lnvps_database(*, paid=False):
                 thread.start()
                 try:
                     Journey.boot(journey)
-                    journey.offer, = eventually(lambda: json.loads(h.sql(
-                        "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
-                    journey.customer()
+                    if custom:
+                        journey.enrol()
+                        journey.fund()
+                    else:
+                        journey.offer, = listed_offers(h)
+                        journey.customer()
                     yield journey, upstream
                 finally:
                     server.shutdown()
@@ -314,6 +347,11 @@ def lnvps_database(*, paid=False):
         finally:
             path.unlink(missing_ok=True)
             assert journey.cleanup()
+
+
+def listed_offers(h):
+    return eventually(lambda: json.loads(h.sql(
+        "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
 
 
 class LnvpsJourneyTests(unittest.TestCase):
@@ -364,6 +402,61 @@ class LnvpsJourneyTests(unittest.TestCase):
     def test_paid_reserve_survives_expiry_gap_through_settlement(self):
         with lnvps_database(paid=True) as (journey, upstream):
             paid_reserve_after_worker(journey, upstream)
+
+    @iteration_only
+    def test_hosted_custom_eur_catalogue_is_indicative(self):
+        # DOM-9/PRV-13b/44/51: validate the hosted quote and refuse purchase before any mutation.
+        with lnvps_database(custom=True) as (journey, upstream):
+            w, tenant = journey.workflow, journey.tenant
+            offer, = listed_offers(w.h)
+            self.assertEqual((offer['id'], offer['currency'], offer['recurring_price']),
+                             ('custom:monthly-fixture', 'EUR', '4.5'))
+            self.assertEqual(offer['traffic_bound'], dict(throttled_no_overage_gb=500))
+            spec = offer['metadata']['custom_spec']
+            self.assertEqual((spec['pricing_id'], spec['ip4_count'], spec['ip6_count']), (7, 1, 1))
+            rate = offer['metadata']['quote_rate']
+            self.assertEqual((rate['minor_scale'], rate['rate_num'], rate['rate_den']), (2, 4_000_000, 164_873))
+            self.assertFalse(offer['sellable'])
+            self.assertEqual(w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers'], [])
+            before = journey.money_rows()
+            body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0])
+            response = w.request('POST', '/v1/machines', body, tenant, 'hosted-quote-only', status=400)
+            self.assertEqual(response['error']['details']['reason'], 'offer_not_sellable')
+            self.assertEqual(journey.money_rows(), before)
+            requests = upstream.requests.copy()
+            self.assertGreater(requests['POST', '/api/v1/vm/custom-template/price', 200], 0)
+            self.assertGreater(requests['GET', '/api/v1/exchange-rate', 200], 0)
+            self.assertFalse([path for method, path, status in requests if method == 'POST'
+                              and (path != '/api/v1/vm/custom-template/price' or status != 200)])
+
+    @iteration_only
+    def test_hosted_custom_native_quote_survives_rate_outage(self):
+        # DOM-9: a missing indicative rate leaves the native quote available.
+        with lnvps_database(custom=True, rate_available=False) as (journey, upstream):
+            eventually(lambda: upstream.requests['GET', '/api/v1/exchange-rate', 503])
+            offer, = listed_offers(journey.workflow.h)
+            self.assertEqual((offer['id'], offer['currency'], offer['recurring_price']),
+                             ('custom:monthly-fixture', 'EUR', '4.5'))
+            self.assertNotIn('quote_rate', offer['metadata'])
+            self.assertFalse(offer['sellable'])
+
+    @iteration_only
+    def test_saved_payment_method_refuses_invoice(self):
+        # PRV-51: once the unpaid order is accepted, refusal leaves it in reconciliation.
+        with lnvps_database(saved_methods=[dict(id=1)]) as (journey, upstream):
+            w, tenant = journey.workflow, journey.tenant
+            before = journey.money_rows()
+            body = dict(w.create_body(tenant), offer=journey.offer['id'], region=journey.offer['regions'][0],
+                        max_commitment_sats=15_000)
+            queued = w.request('POST', '/v1/machines', body, tenant, 'saved-method-refusal', status=202)
+            op = str(UUID(queued['id']))
+            w.wait_status(op, 'needs_reconciliation')
+            history = journey.steps_for(op)
+            self.assertFalse(history['saved_payment_methods']['empty'])
+            self.assertTrue(history['order']['accepted'])
+            self.assertNotIn('invoice_requested', history)
+            self.assertEqual(journey.money_rows()['ledger'], before['ledger'])
+            self.assertEqual(upstream.requests['GET', '/api/v1/vm/1/renew', 200], 0)
 
     @iteration_only
     def test_internal_pilot_payer_stop_and_cleanup(self):
