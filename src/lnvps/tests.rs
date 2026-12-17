@@ -1,5 +1,7 @@
 use super::*;
 use k256::elliptic_curve::rand_core::OsRng;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpSocket},
@@ -22,6 +24,96 @@ fn client(address: SocketAddr) -> Client {
 
 fn client_with_key(address: SocketAddr, key: SigningKey) -> Client {
     Client::new(&format!("http://{address}"), "lab".into(), key).unwrap()
+}
+
+#[tokio::test]
+async fn prv5_prv52_https_validates_the_peer_and_signs_the_normalized_url() {
+    const PEM: &[u8] = include_bytes!("../../tests/lnvps/fixtures/loopback-tls.pem");
+    let mut certs = CertificateDer::pem_slice_iter(PEM);
+    let server = certs.next().unwrap().unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certs.next().unwrap().unwrap()).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(http::tls_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![server], PrivateKeyDer::from_pem_slice(PEM).unwrap())
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let ipv6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let address = ipv4.local_addr().unwrap();
+
+    let mut client = Client::new(&format!("https://{address}/"), "lab".into(), key())
+        .unwrap()
+        .with_observer(|entry| assert!(entry.binding_matches));
+    client.endpoint.set_test_roots(roots.clone());
+    let server = async {
+        for path in [SSH_KEYS_PATH, "/api/v1/image"] {
+            let (stream, _) = ipv4.accept().await.unwrap();
+            let mut stream = BufReader::new(acceptor.accept(stream).await.unwrap());
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+            let mut event = None;
+            loop {
+                line.clear();
+                assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(auth) = line.strip_prefix("Authorization: Nostr ") {
+                    let data = STANDARD.decode(auth.trim_end()).unwrap();
+                    event = Some(serde_json::from_slice::<Event>(&data).unwrap());
+                }
+            }
+            let event = event.unwrap();
+            assert_eq!(event.tags[0], ["u", &format!("https://{address}{path}")]);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"data\":[]}")
+                .await
+                .unwrap();
+        }
+    };
+    let (images, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client.list_images(), server)
+    })
+    .await
+    .unwrap();
+    assert!(images.unwrap().is_empty());
+
+    for (listener, trusted) in [(&ipv4, false), (&ipv6, true)] {
+        let mut client = Client::new(
+            &format!("https://{}", listener.local_addr().unwrap()),
+            "lab".into(),
+            SigningKey::random(&mut OsRng),
+        )
+        .unwrap();
+        if trusted {
+            client.endpoint.set_test_roots(roots.clone());
+        }
+        let (result, handshake) = timeout(Duration::from_secs(5), async {
+            tokio::join!(client.list_images(), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                acceptor.accept(stream).await
+            })
+        })
+        .await
+        .unwrap();
+        assert!(handshake.is_err());
+        check_error(
+            result.err().expect("TLS verification must fail"),
+            "network",
+            None,
+            Some(false),
+        );
+    }
+    assert!(endpoint(&format!("http://{}:443", Ipv4Addr::UNSPECIFIED)).is_err());
+    assert!(endpoint(&format!("http://{}", Ipv4Addr::LOCALHOST)).is_err());
+    let origin = endpoint(&format!("https://{}:443/", Ipv4Addr::LOCALHOST))
+        .unwrap()
+        .origin();
+    assert_eq!(origin, format!("https://{}", Ipv4Addr::LOCALHOST));
 }
 
 #[test]
@@ -381,7 +473,6 @@ fn dom16_disabled_account_keeps_read_and_delete_capabilities() {
 #[test]
 fn prv6_loopback_prv44_declaration_and_dom16_refusal() {
     for address in [
-        "https://127.0.0.1:80",
         "http://192.0.2.1:80",
         "http://localhost:80",
         "http://127.0.0.1",

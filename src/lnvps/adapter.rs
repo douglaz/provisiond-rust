@@ -15,7 +15,7 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
             .as_bool()
             .context("LNVPS allow_orders")?;
         let base = config["base_url"].as_str().context("LNVPS base URL")?;
-        super::loopback(base)?;
+        super::endpoint(base)?;
         // PRV-13: keep existing A2 account records usable with a finite bound.
         let delete_seconds = config
             .get("delete_seconds")

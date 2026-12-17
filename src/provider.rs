@@ -172,6 +172,9 @@ async fn lnvps_call(
             Ok(json!({"accepted":true,"already_absent":already_absent}))
         }
         "/credit" => Ok(json!(client.account_credit().await?)),
+        "/saved_payment_methods" => {
+            Ok(json!({"empty":client.saved_payment_methods_empty().await?}))
+        }
         "/enumerate" => {
             let resources: Vec<_> = client
                 .list_machines()

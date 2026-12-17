@@ -674,12 +674,13 @@ class LnvpsJourney(Journey):
         order, decoded = history['order'], invoice['decoded']
         assert order['accepted'] is True and order['vm_id'] and order['subscription_id']
         assert history['renewal_read']['auto_renewal_enabled'] is False
+        assert history['saved_payment_methods']['empty'] is True
         credit = history['credit_setting']
         assert credit['status'] == 'observed' and credit['auto_apply'] is False
         assert decoded['network'] == 'regtest' and decoded['currency'] == 'BTC' and decoded['amount_msat'] == 10_000_000
         assert invoice['provider_payment_id'] == decoded['payment_hash'] and invoice['encoded_invoice'].startswith('lnbcrt')
         times = [datetime.fromisoformat(history[step]['recorded_at']) for step in (
-            'renewal_read', 'credit_setting', 'invoice_requested', 'invoice', 'payable')]
+            'renewal_read', 'saved_payment_methods', 'credit_setting', 'invoice_requested', 'invoice', 'payable')]
         assert times == sorted(times)
         state = snapshot(w, operation)
         assert state['operation']['status'] == 'running' and state['machines'] == state['ledger'] == []

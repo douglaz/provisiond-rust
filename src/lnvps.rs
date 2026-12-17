@@ -1,4 +1,4 @@
-//! Loopback LNVPS client.
+//! LNVPS client for HTTPS and loopback HTTP.
 mod adapter;
 pub(crate) mod invoice;
 use crate::{http, wire};
@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     io::ErrorKind,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -24,14 +24,15 @@ use tokio::{
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, wire::Error>;
-type Credential = (SocketAddr, [u8; 32]);
+type Credential = (String, [u8; 32]);
 type FirstContact = Arc<AsyncMutex<Option<Result<()>>>>;
 
 const SSH_KEYS_PATH: &str = "/api/v1/ssh-key";
+const SAVED_PAYMENT_METHODS_PATH: &str = "/api/v1/payment-methods";
 static FIRST_CONTACTS: Mutex<BTreeMap<Credential, FirstContact>> = Mutex::new(BTreeMap::new());
 
 pub struct Client {
-    address: SocketAddr,
+    endpoint: http::Endpoint,
     account: String,
     key: SigningKey,
     contact: FirstContact,
@@ -53,14 +54,18 @@ impl Client {
     /// PRV-41: identify the endpoint and public key across account labels and restarts.
     pub(crate) fn credential_id(&self) -> String {
         let mut digest = Sha256::new();
-        digest.update(self.address.to_string());
+        // Keep durable credential IDs stable for existing loopback accounts.
+        match &self.endpoint {
+            http::Endpoint::Loopback(address) => digest.update(address.to_string()),
+            endpoint => digest.update(endpoint.origin()),
+        }
         digest.update(self.key.verifying_key().to_bytes());
         format!("{:x}", digest.finalize())
     }
 
     pub fn new(base_url: &str, account: String, key: SigningKey) -> Result<Self> {
-        let address = loopback(base_url)?;
-        let credential = (address, key.verifying_key().to_bytes().into());
+        let endpoint = endpoint(base_url)?;
+        let credential = (endpoint.origin(), key.verifying_key().to_bytes().into());
         let contact = FIRST_CONTACTS
             .lock()
             .expect("first-contact registry")
@@ -68,7 +73,7 @@ impl Client {
             .or_default()
             .clone();
         Ok(Self {
-            address,
+            endpoint,
             account,
             key,
             contact,
@@ -181,6 +186,14 @@ impl Client {
             .request("GET", "/api/v1/account/credit", None)
             .await?
             .data)
+    }
+
+    /// PRV-51: only the emptiness of the saved-method list is retained.
+    pub(crate) async fn saved_payment_methods_empty(&self) -> Result<bool> {
+        let reply = self
+            .request::<Vec<Value>>("GET", SAVED_PAYMENT_METHODS_PATH, None)
+            .await?;
+        Ok(reply.data.is_empty())
     }
 
     pub async fn list_ssh_keys(&self) -> Result<Vec<SshKey>> {
@@ -316,9 +329,7 @@ impl Client {
         let deadline = Instant::now() + bound;
         let mut contact = self.first_contact(deadline).await?;
         let result = self.send(method, path, body, write, deadline).await;
-        if let Err(failure) = &result
-            && failure.0["kind"] == "authentication"
-        {
+        if matches!(&result, Err(failure) if failure.0["kind"] == "authentication") {
             *contact = Some(Err(error(
                 "authentication",
                 "LNVPS credential rejected",
@@ -392,7 +403,7 @@ impl Client {
         let bytes = body
             .map(|body| body.to_string().into_bytes())
             .unwrap_or_default();
-        let url = format!("http://{}{path}", self.address);
+        let url = format!("{}{path}", self.endpoint.origin());
         let event = Event::sign(
             &self.key,
             chrono::Utc::now().timestamp(),
@@ -410,7 +421,7 @@ impl Client {
             )
         })?;
         let mut headers = BTreeMap::from([
-            ("Host".into(), self.address.to_string()),
+            ("Host".into(), self.endpoint.authority()),
             ("Connection".into(), "close".into()),
             (
                 "Authorization".into(),
@@ -431,12 +442,13 @@ impl Client {
             && path
                 .strip_prefix("/api/v1/vm/")
                 .is_some_and(|id| decimal_id(id).is_ok());
-        let reply = http::call_signed(self.address, &request, deadline, confirms_absence).await;
+        let reply = http::call_signed(&self.endpoint, &request, deadline, confirms_absence).await;
         // LDG-74: keep one receipt time for the observation and its trace, at store precision.
         let reply_observed_at = Utc::now().trunc_subsecs(6);
         if let Some(observer) = &self.observer {
             observer(RequestEvidence::from_request(
                 &request,
+                self.endpoint.is_https(),
                 reply.status,
                 reply_observed_at,
             ));
@@ -497,14 +509,13 @@ fn allowed_request(method: &str, path: &str) -> bool {
         | ("GET", ["", "api", "v1", "vm", id, "renew"])
         | ("GET", ["", "api", "v1", "subscriptions", id, "payments"])
         | ("PATCH", ["", "api", "v1", "subscriptions", id]) => decimal_id(id).is_ok(),
-        _ => false,
+        _ => method == "GET" && path == SAVED_PAYMENT_METHODS_PATH,
     }
 }
 
-fn loopback(base_url: &str) -> Result<SocketAddr> {
-    let host = base_url.strip_prefix("http://").unwrap_or_default();
-    http::loopback(host.strip_suffix('/').unwrap_or(host))
-        .map_err(|_| invalid_request("expected a loopback HTTP URL with an explicit port"))
+fn endpoint(base_url: &str) -> Result<http::Endpoint> {
+    http::Endpoint::parse(base_url)
+        .map_err(|_| invalid_request("expected HTTPS or localhost HTTP with an explicit port"))
 }
 
 // PRV-5/7/41. Use a closed kind and fixed messages. Discard provider text and never retry.
@@ -648,11 +659,13 @@ pub struct RequestEvidence {
 impl RequestEvidence {
     fn from_request(
         request: &http::Request,
+        https: bool,
         status: Option<u16>,
         reply_observed_at: DateTime<Utc>,
     ) -> Self {
         let method = request.method.clone();
-        let url = format!("http://{}{}", request.headers["Host"], request.target);
+        let scheme = if https { "https" } else { "http" };
+        let url = format!("{scheme}://{}{}", request.headers["Host"], request.target);
         let event: Option<Event> = request.headers["Authorization"]
             .strip_prefix("Nostr ")
             .and_then(|header| STANDARD.decode(header).ok())

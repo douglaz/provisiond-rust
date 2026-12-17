@@ -248,6 +248,7 @@ def lnvps_database(*, paid=False):
                 '/api/v1/vm': [machine] if stage == 'delivered' else [],
                 '/api/v1/vm/templates': dict(templates=[template]),
                 '/api/v1/account/credit': dict(balances=[], auto_apply=False),
+                '/api/v1/payment-methods': [],
                 '/api/v1/vm/1': machine if stage not in ('absent', 'gone') else None,
                 '/api/v1/subscriptions/1': dict(id=1, expires=None, is_active=False,
                                                 auto_renewal_enabled=upstream.renewal),

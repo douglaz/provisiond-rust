@@ -258,6 +258,18 @@ async fn after_order(
     if readback["auto_renewal_enabled"] != false {
         return Err(failure("conflict", "LNVPS renewal did not read back off").into());
     }
+    // PRV-51: refuse saved methods before the last credit check and invoice request.
+    let methods = record_call(
+        steps,
+        "saved_payment_methods",
+        "/saved_payment_methods",
+        json!({}),
+        |v| Some(json!({"empty":v["empty"].as_bool()?})),
+    )
+    .await?;
+    if methods["empty"] != true {
+        return Err(failure("conflict", "LNVPS account has saved payment methods").into());
+    }
     // PRV-51 step 2, D-105: account credit must read back opted out before invoicing.
     let mut credit = credit_read(steps, "refused").await?;
     let may_invoice = credit["auto_apply"] == false;
