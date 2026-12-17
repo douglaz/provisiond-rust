@@ -355,12 +355,28 @@ impl Transaction {
             return Ok(());
         }
         let history = self.pay_first_history(id).await?;
-        let basis = &history["invoice_requested"]["basis"];
+        let mut basis = history["invoice_requested"]["basis"].clone();
+        if basis.is_null() {
+            // A create recorded before the STO-61 basis keeps the BTC unit identity.
+            let currency = self
+                .rows(
+                    "SELECT request_summary->'offer'->'accepted_terms'->'rate'->>'currency'
+                     FROM provisiond.operations WHERE id=$1::text::uuid",
+                    &[&id],
+                )
+                .await?
+                .first()
+                .and_then(|row| row.get::<_, Option<String>>(0));
+            if currency.as_deref() == Some("BTC") {
+                basis = json!({"currency":"BTC","period_minor":0,"setup_minor":0,
+                    "rate_num":100,"rate_den":1});
+            }
+        }
         let hash = history["invoice"]["decoded"]["payment_hash"]
             .as_str()
             .context("pay-first invoice hash")?;
         // Without the accepted rational the resolution evidence keeps the payment.
-        let Some(components) = crate::pricing::pay_first_loss(msat, basis) else {
+        let Some(components) = crate::pricing::pay_first_loss(msat, &basis) else {
             return Ok(());
         };
         let (rate_num, rate_den) = if basis["currency"] == "BTC" {
