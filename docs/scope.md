@@ -31,18 +31,26 @@ its operation-tagged key after confirmed VM absence. [D-107](decisions.md#d-107-
 
 The LNVPS client supports certificate-verified HTTPS, a saved-method invoice guard
 and indicative custom-template quotes with native EUR pricing. The strict v1
-sale profile requires an unlimited monthly BTC offer and a decimal template ID.
+sale profile requires a monthly BTC offer with a decimal template ID. Its traffic
+is unlimited, or throttled without overage under matching dated evidence. A lone
+provider rate never authorizes a customer EUR sale.
 PRV-13b, PRV-44, PRV-51 and LDG-58 still govern that profile.
 [D-108](decisions.md#d-108-hosted-lnvps-catalogue-and-transport).
 
 An explicitly configured `internal_pilot` account can exercise monthly BTC or
-EUR orders for decimal or configured custom templates on loopback. Eligible
-traffic terms are unlimited or throttled with no overage charges. EUR orders
-retain the offer's provider rate, and decoded invoices must fit both the accepted
-quote and the configured satoshi ceiling before becoming payable. This is an
+EUR orders for decimal or configured custom templates on loopback. Its record
+states the invoice cap, the dedicated payer and operator-only access. For EUR it
+approves the provider rate for named offers with a freshness bound. A throttle
+needs dated zero-overage evidence in the account or the pilot record. Quotes and
+acceptance need a fresh observation. The claim re-check, invoice ceiling and loss
+valuation reuse the accepted rational. A decoded invoice must fit the
+claim-rechecked price, converted and rounded up once, and the lower of the
+admission and dispatch caps. A loss after release is recorded in the offer's
+currency from the paid satoshis. This is an
 offline prototype profile. Real provider accounts, orders and funds require
 the owner's explicit approval and pilot admission.
-[D-109](decisions.md#d-109-capped-internal-pilot-custom-orders).
+[D-109](decisions.md#d-109-capped-internal-pilot-custom-orders),
+[D-110](decisions.md#d-110-hosted-lnvps-invoice-and-traffic-terms).
 
 ## What exists
 

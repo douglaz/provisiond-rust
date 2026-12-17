@@ -7004,3 +7004,76 @@ exited 0, and both `w7` and `controls` passed with exit 0.
 `tools/postgres.sh --jobs 1 --seed 20261124` exited 0. Each phase passed with
 exit 0 (`w1`, `checks`, `commits`, `regressions`, `corrections`, `core`,
 `workflow`, `default-workflow`, `w5`, `w6`, `w7` and `controls`).
+
+### D-110. Hosted LNVPS invoice and traffic terms
+
+**2026-12-17.** The specification moves from `2be7224` to `aa3e976`. The lock records 21
+checked source blobs, adding [ADR-0053](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/docs/adr/0053-hosted-lnvps-eur-custom-offers-and-throttled-traffic.md).
+Every conformance-map, scope and exposure link was remapped through unchanged text, including the
+visible line labels. Earlier decisions keep the pin they were written against.
+
+**Traffic bound.** A descriptor may carry a `traffic_bound` map from offer ID to a bound. A
+non-null entry declares the bound. A null or missing entry defers to the offer's own value, which
+keeps existing simulator and LNVPS declarations unchanged. Two differing non-null values stay
+undeclared until pv-2s6 settles which source governs. A throttle is an object with one positive
+integer `throttled_no_overage_gb` no larger than `u32`. Zero, negative, fractional and string
+values declare nothing, and an invalid descriptor entry fails configuration. A throttled offer
+sells only with an evidence entry naming the offer and threshold, `billed_overage: false`,
+`post_pay_traffic: false`, an `observed_on` date no later than today and a non-empty
+`reference`. The account's `traffic_evidence` list stands for the provider notes and
+`internal_pilot.traffic_evidence` for the pilot admission record. Allowance and headroom offers
+stay unsold, as CNF-341 requires. The customer listing reports the declared bound and a
+`traffic_disclosure` sentence for a throttle, null for an unlimited offer. The claim re-test reads
+the current descriptor, so changed evidence refuses before key upload.
+[PRV-44](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/02-provider-contract.md#L103), [PRV-13b](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/02-provider-contract.md#L477), [WIR-30](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/13-wire-contract.md#L1126).
+
+**Pilot record and EUR basis.** `internal_pilot` now requires `max_invoice_sats`,
+`dedicated_payer: true` and `operator_only: true`. The deployment cannot verify the payer wallet;
+the operator states it in the record, and operator-only access remains the operator's
+provider-account assignment. An optional `eur_rate` names `source: "lnvps_exchange_rate"`, a
+positive `max_age_seconds`, the approved offer IDs and an approval reference. A converted quote
+and acceptance require an observation no older than that bound and not in the future. Customer
+sale itself no longer needs a current rate: the claim re-check, invoice ceiling and loss valuation
+reuse the accepted rational. Without the pilot and an approval for the offer, an EUR LNVPS
+offer is unsellable, so a lone provider rate never authorizes a customer EUR sale. The provider
+rate stays in offer metadata and never enters `provisiond.rates`.
+[OVR-20](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/00-overview.md#L499), [LDG-58](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/12-billing-and-ledger.md#L1439).
+
+**Invoice ceiling.** The ceiling converts the period and setup that the OPS-43 claim re-check
+accepted, at the accepted rate. The previous code used the admission price (pvr-nwle). A matching
+BTC pair compares exact millisatoshis. An EUR price adds period and setup in cents and rounds up
+once to a whole satoshi (`ceil-v1`), and requires the cap at both admission and dispatch. The
+least of the ceiling and the caps governs. An unapproved pair, absent basis or missing cap is
+known before the order, so the claim refuses with `offer_not_sellable` before key upload rather
+than ordering and refusing the invoice. Network, amountless and amount refusals stay on the
+recorded invoice. The `invoice_requested` marker retains currency, scale, period and setup minor
+units, the rational, its source and observation time, the approval reference, the rounding rule,
+both caps, the ceiling and the payable limit. The payment step records its currency.
+[PRV-51 step 3](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/02-provider-contract.md#L268), [STO-61](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/05-persistence.md#L641).
+
+**Loss valuation.** When a confirmed payment has no customer debit after absent or abandoned
+resolution, or after release before observed delivery, the loss is valued from the retained basis.
+BTC keeps the paid millisatoshis with the `1/1000` opening rate. EUR divides the paid satoshis by
+the accepted rational, rounds up once to a cent, and caps a payment within the ceiling at the
+claimed period plus setup. The setup portion becomes `unrecoverable_setup_fee` and the remainder
+`unrecoverable_first_unit`, each keyed by cause, provider account and invoice hash. The LNVPS
+payment record carries no native charge, so the BTC fallback always applies. Routing fees stay in
+the external payer's record. A BTC create recorded before the basis existed keeps the unit
+identity. An EUR create without a retained rational records no deficiency, and its resolution
+evidence keeps the paid millisatoshis for native-cost reconciliation.
+Operation retention and order-only payables remain open in pvr-17vs.
+[LDG-39](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/12-billing-and-ledger.md#L1297).
+
+**Offline verification.** Rust 1.97.1, Cargo 1.97.0, PostgreSQL 18.6, Python 3.14.7 and
+Nix 2.35.6 ran every command in `nix --offline develop` with `CARGO_NET_OFFLINE=true`.
+`tools/check.sh` exited 0 on the base `e87af43` and on each commit of this change. Each
+targeted unit test failed at its intended assertion with the guard removed in a disposable
+edit, then passed: `cnf377_cnf378_throttle_is_typed_disclosed_and_evidence_gated` without the
+billed-overage condition, `d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms`
+without the age bound, `cnf379_invoice_ceiling_uses_the_claimed_price_and_the_least_cap` with
+the admission price (11,826,000 against 10,643,000 msat, pvr-nwle) and
+`cnf380_ldg39_values_a_btc_payment_in_native_minor_units` without the ceiling cap (451 against
+450 cents). `python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py` ran
+16 tests with exit 0 in 716.136 seconds in a capped unit with a private harness root. That run
+covered the journey assertions above. The loss-key fallback for a lost invoice reply (pvr-6ngd)
+has no journey fixture, and its red run was not performed.
