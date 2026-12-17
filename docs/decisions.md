@@ -6971,10 +6971,12 @@ opt-out check before the single invoice request.
 
 For EUR the accepted terms retain the provider's observed cents-to-satoshis
 rational. The customer price rounds up to whole satoshis. The invoice ceiling
-rounds down to millisatoshis on the quoted native amount before customer margin.
-The engine applies the lower of that bound and the operator ceiling before it
-records an invoice as payable. A lower operator ceiling at dispatch still applies
-to a queued order. The external payer remains responsible for payment approval.
+uses the same whole-satoshi rounding on the quoted native amount before customer
+margin. For example, a quote of 10,917.494… sats allows a 10,918-sat invoice
+only when the operator ceiling also covers it. BTC keeps its exact conversion.
+Before recording an invoice as payable, the engine applies the lowest of the
+quote ceiling and the operator ceilings at admission and dispatch. The external
+payer remains responsible for payment approval.
 
 This is an offline profile exercising selected PRV-51 and CNF-375 steps. The
 multi-tenant requirements and specification follow-ups pvr-6yt0, pvr-kxca and

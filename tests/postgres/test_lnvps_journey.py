@@ -455,7 +455,7 @@ class LnvpsJourneyTests(unittest.TestCase):
     @iteration_only
     def test_internal_pilot_custom_eur_order(self):
         # D-109 / PRV-51 / CNF-375: pay only through the durable approval boundary.
-        with lnvps_database(custom=True, pilot_cap=10_000) as (journey, upstream):
+        with lnvps_database(custom=True, pilot_cap=10_918, invoice_sats=10_918) as (journey, upstream):
             w, tenant = journey.workflow, journey.tenant
             (native,) = listed_offers(w.h)
             self.assertTrue(native['sellable'])
@@ -468,12 +468,12 @@ class LnvpsJourneyTests(unittest.TestCase):
             queued = w.request('POST', '/v1/machines', body, tenant, 'custom-order', status=202)
             op = str(UUID(queued['id']))
             payable = eventually(lambda: journey.payable_invoice(op))
-            self.assertEqual(payable['decoded']['amount_msat'], 10_000_000)
+            self.assertEqual(payable['decoded']['amount_msat'], 10_918_000)
             self.assertEqual(upstream.requests['POST', '/api/v1/vm/custom-template', 200], 1)
             history = journey.steps_for(op)
             self.assertTrue(history['saved_payment_methods']['empty'])
             self.assertLess(history['saved_payment_methods']['recorded_at'], history['invoice_requested']['recorded_at'])
-            payer = SimulatedPayer(10_001, journey.payable_invoice)
+            payer = SimulatedPayer(10_919, journey.payable_invoice)
             self.assertEqual(payer.pay(op, (op, upstream.invoice[0]), upstream.invoice), 'paid')
             upstream.stage, upstream.paid = 'delivered', True
             w.wait_status(op, 'succeeded')
@@ -486,7 +486,7 @@ class LnvpsJourneyTests(unittest.TestCase):
     @iteration_only
     def test_internal_pilot_custom_eur_refuses_invoice_above_either_cap(self):
         # The two cases isolate the operator ceiling and the accepted quote ceiling.
-        for cap_sats, invoice_sats in [(9_999, 10_000), (12_000, 10_918)]:
+        for cap_sats, invoice_sats in [(10_917, 10_918), (12_000, 10_919)]:
             with self.subTest(cap_sats=cap_sats, invoice_sats=invoice_sats), \
                     lnvps_database(custom=True, pilot_cap=cap_sats, invoice_sats=invoice_sats) as (journey, upstream):
                 w, tenant = journey.workflow, journey.tenant
