@@ -2,6 +2,7 @@
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -18,7 +19,7 @@ from harness import Harness, eventually
 from journey import LNVPS_INVOICE_QUERY, Journey, LnvpsJourney, LnvpsWorkflow, appended_ledger
 from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
 from w5 import snapshot
-from w6 import deletion, operator
+from w6 import deletion, operation_state, operator
 from workflow import Workflow
 
 
@@ -198,7 +199,7 @@ def simulated_invoice(now, amount_sats=10_000):
 
 @contextmanager
 def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available=True,
-                   pilot_cap=None, invoice_sats=10_000):
+                   pilot_cap=None, invoice_sats=10_000, late_delivery=False, reject_delete=False):
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
     invoice = simulated_invoice(now, invoice_sats)
@@ -226,6 +227,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             dict(valid, id=f'ineligible-{i}') | change for i, change in enumerate(variants)])
     if pilot_cap is not None:
         account_overrides['internal_pilot'] = dict(max_invoice_sats=pilot_cap)
+    if late_delivery:
+        account_overrides.update(delivery_seconds=3, negative_seconds=1)
     vm = dict(id=1, template=template, image=dict(id=1), ssh_key=dict(id=1), subscription_id=1,
               created=now.isoformat(), mac_address='02:00:00:00:00:01',
               status=dict(state='running'), ip_assignments=[dict(ip='192.0.2.1/24')])
@@ -319,7 +322,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         def do_DELETE(self):
             if self.path == '/api/v1/vm/1':
                 upstream.vm_delete_started = True
-                self.reply(200, None)
+                self.reply(409 if reject_delete else 200, None)
             elif self.path == '/api/v1/ssh-key/1' and upstream.stage == 'delivered':
                 self.reply(409, None)
             elif self.path.startswith('/api/v1/ssh-key/'):
@@ -364,6 +367,18 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
 def listed_offers(h):
     return eventually(lambda: json.loads(h.sql(
         "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
+
+
+def pay_eur_pilot(journey, upstream, key):
+    w, tenant = journey.workflow, journey.tenant
+    (offer,) = listed_offers(w.h)
+    body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
+                max_commitment_sats=15_000)
+    op = str(UUID(w.request('POST', '/v1/machines', body, tenant, key, status=202)['id']))
+    eventually(lambda: journey.payable_invoice(op))
+    payer = SimulatedPayer(10_919, journey.payable_invoice)
+    assert payer.pay(op, (op, upstream.invoice[0]), upstream.invoice) == 'paid'
+    return op
 
 
 class LnvpsJourneyTests(unittest.TestCase):
@@ -482,6 +497,68 @@ class LnvpsJourneyTests(unittest.TestCase):
             self.assertEqual(machine['state'], 'cancellation_scheduled')
             (debit,) = appended_ledger(before, journey.money_rows())
             self.assertEqual((debit['kind'], debit['amount_sats']), ('first_unit_debit', -10_918))
+
+    @iteration_only
+    def test_internal_pilot_eur_late_delivery_deficiency(self):
+        # OPS-33 / LDG-39/66: post the native loss after the expired reserve is released.
+        with lnvps_database(custom=True, pilot_cap=10_918, invoice_sats=10_918,
+                            late_delivery=True) as (journey, upstream):
+            w = journey.workflow
+            op = pay_eur_pilot(journey, upstream, 'eur-late-delivery')
+            upstream.stage, upstream.paid = 'gone', True
+            w.wait_status(op, 'needs_reconciliation')
+            eventually(lambda: snapshot(w, op)['commitment']['state'] == 'closed')
+            pending = snapshot(w, op)
+            self.assertEqual(pending['commitment']['reserved_sats'], 0)
+            self.assertEqual(journey.steps_for(op)['payment']['status'], 'paid')
+            charge = pending['operation']['request_summary']['first_unit']
+
+            upstream.stage = 'delivered'
+            eventually(lambda: journey.steps_for(op).get('resolution_read', {}).get('machine'))
+            operator(w, f'/v1/operations/{op}/actions/resolve',
+                     dict(resolution='observed', external_id='1', operator_ref='late-delivery'), 'eur-observed')
+            settled = operation_state(w, op)
+            self.assertEqual(settled['operation']['resolution'], 'observed')
+            self.assertEqual(settled['ledger'], [])
+            (loss,) = settled['deficiencies']
+            self.assertEqual(loss['cause'], 'unrecoverable_first_unit')
+            self.assertEqual((loss['currency'], loss['native_minor'], loss['rate_num'], loss['rate_den']),
+                             ('EUR', 450, charge['rate_num'], charge['rate_den']))
+
+    @iteration_only
+    def test_internal_pilot_eur_keep_retains_runway(self):
+        # PRV-51 / API-68: operator keep retains the accepted paid-period pricing.
+        with lnvps_database(custom=True, pilot_cap=10_918, invoice_sats=10_918,
+                            reject_delete=True) as (journey, upstream):
+            w = journey.workflow
+            op = pay_eur_pilot(journey, upstream, 'eur-keep')
+            terms = snapshot(w, op)['operation']['request_summary']['offer']['accepted_terms']
+            rate = dict(terms['rate'], rate_num=1_000, rate_den=1)
+            w.h.sql(f"INSERT INTO provisiond.rates VALUES('EUR','{json.dumps(rate)}',true)")
+            w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{journey.tenant['tenant_id']}'")
+
+            upstream.stage, upstream.paid = 'delivered', True
+            w.wait_status(op, 'succeeded')
+            (episode,) = operation_state(w, op)['episodes']
+            w.wait_status(episode['current_operation_id'], 'failed')
+            before = operation_state(w, op)
+            self.assertEqual(before['episodes'][0]['state'], 'stalled')
+            self.assertEqual(upstream.requests['DELETE', '/api/v1/vm/1', 409], 1)
+            self.assertEqual(w.h.sql("SELECT value->>'rate_num' FROM provisiond.current_rates "
+                                     "WHERE currency='EUR' AND available"), '1000')
+
+            fields = ('customer_rate_num', 'customer_rate_den', 'protected_sats', 'runway_until')
+            runway = tuple(before['machine'][field] for field in fields)
+            accepted = Fraction(450 * terms['rate']['rate_num'],
+                                terms['offer']['period_seconds'] * terms['rate']['rate_den'])
+            self.assertEqual(Fraction(*runway[:2]), accepted)
+            self.assertGreater(runway[2], 0)
+            self.assertIsNotNone(runway[3])
+            kept = operator(w, f"/v1/episodes/{episode['id']}/actions/keep",
+                            dict(operator_ref='keep-paid-eur'), 'eur-episode-keep')
+            self.assertEqual((kept['state'], kept['close_reason']), ('closed', 'kept'))
+            after = operation_state(w, op)['machine']
+            self.assertEqual(tuple(after[field] for field in fields), runway)
 
     @iteration_only
     def test_internal_pilot_custom_eur_refuses_invoice_above_either_cap(self):
