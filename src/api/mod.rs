@@ -1162,7 +1162,8 @@ impl State {
                     v["rate"].clone()
                 };
                 let price = pricing::calculate(o, d, &rate, min)?;
-                out.push(json!({"id":o["id"],"name":o["name"],"kind":o["kind"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":o["billing_unit"]["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":d["max_rate_outage_seconds"],"traffic_bound":o["traffic_bound"],"install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
+                let (traffic, disclosure) = pricing::traffic_disclosure(o, d);
+                out.push(json!({"id":o["id"],"name":o["name"],"kind":o["kind"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":o["billing_unit"]["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":d["max_rate_outage_seconds"],"traffic_bound":traffic,"traffic_disclosure":disclosure,"install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
             }
             return Ok(json!({"offers":out}));
         }

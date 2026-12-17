@@ -754,6 +754,13 @@ fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
     assert!(!sellable(&offer, &descriptor));
     assert!(order_template("custom:fixture", &descriptor).is_err());
     descriptor["internal_pilot"] = json!({"max_invoice_sats":10_000});
+    assert!(
+        !sellable(&offer, &descriptor),
+        "PRV-13b: a throttle needs dated evidence"
+    );
+    descriptor["internal_pilot"]["traffic_evidence"] = json!([{"offer":"custom:fixture",
+        "throttled_no_overage_gb":500,"billed_overage":false,"post_pay_traffic":false,
+        "observed_on":"2026-12-17","reference":"admission record"}]);
     assert!(sellable(&offer, &descriptor));
     assert_eq!(invoice_limit_msat(&offer, &quote).unwrap(), 10_918_000);
     for traffic in [

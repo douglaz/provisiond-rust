@@ -121,9 +121,10 @@ pub fn sellable(o: &Value, d: &Value) -> bool {
             && o["cancellation_bound"] == today.to_string()
             && lnvps_sale_terms(o, d)
     } else {
-        o["period_seconds"] == 3600 && o["traffic_bound"] == "unlimited"
+        o["period_seconds"] == 3600
     };
     product
+        && traffic_sellable(o, d)
         && d["stop_cost"] == true
         && has(d, "delete_machine")
         && o["attachments"].as_array().is_some_and(|a| a.is_empty())
@@ -152,19 +153,9 @@ pub(crate) fn lnvps_currency(descriptor: &Value) -> Option<&str> {
 
 /// PRV-13b/44/51, D-109: keep the strict BTC profile as the default.
 pub(crate) fn lnvps_sale_terms(offer: &Value, descriptor: &Value) -> bool {
-    let pilot = crate::lnvps::pilot_limit_msat(descriptor).is_ok_and(|limit| limit.is_some());
-    let traffic = &offer["traffic_bound"];
     offer["id"]
         .as_str()
         .is_some_and(|id| crate::lnvps::order_template(id, descriptor).is_ok())
-        && (traffic == "unlimited"
-            || pilot
-                && traffic.as_object().is_some_and(|fields| {
-                    fields.len() == 1
-                        && traffic["throttled_no_overage_gb"]
-                            .as_u64()
-                            .is_some_and(|n| n > 0 && u32::try_from(n).is_ok())
-                }))
         && pay_first_rate(offer, descriptor).is_some_and(|rate| {
             let scale = if rate["currency"] == "BTC" { 6 } else { 2 };
             offer["recurring_price"]
@@ -176,6 +167,112 @@ pub(crate) fn lnvps_sale_terms(offer: &Value, descriptor: &Value) -> bool {
                         .is_ok()
                         && invoice_limit_msat(offer, &rate).is_ok_and(|n| n > 0))
         })
+}
+
+/// PRV-44: the typed traffic bound of one offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Traffic {
+    Unlimited,
+    Throttled(u64),
+    Allowance,
+}
+
+fn traffic(value: &Value) -> Option<Traffic> {
+    let fields = match value {
+        Value::String(s) if s == "unlimited" => return Some(Traffic::Unlimited),
+        Value::Object(fields) => fields,
+        _ => return None,
+    };
+    if let Some(gb) = fields.get("throttled_no_overage_gb") {
+        // Zero, negative, fractional and oversized thresholds declare nothing.
+        let gb = gb.as_u64().filter(|&n| n > 0 && u32::try_from(n).is_ok());
+        return gb.filter(|_| fields.len() == 1).map(Traffic::Throttled);
+    }
+    let bytes = |key| fields.get(key).and_then(Value::as_u64);
+    let (allowance, headroom) = (bytes("allowance_bytes")?, bytes("headroom_bytes")?);
+    (fields.len() == 2 && 0 < headroom && headroom <= allowance).then_some(Traffic::Allowance)
+}
+
+/// PRV-13b/44: a non-null descriptor entry declares the bound. An explicit null
+/// entry, or no entry, defers to the offer. Two differing values stay undeclared (pv-2s6).
+pub(crate) fn declared_traffic(offer: &Value, descriptor: &Value) -> Option<Traffic> {
+    let entry = offer["id"]
+        .as_str()
+        .map_or(&Value::Null, |id| &descriptor["traffic_bound"][id]);
+    let offered = &offer["traffic_bound"];
+    if entry.is_null() {
+        traffic(offered)
+    } else if offered.is_null() || offered == entry {
+        traffic(entry)
+    } else {
+        None
+    }
+}
+
+/// PRV-13b: dated terms that throttle a stated threshold without billed overage.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrafficEvidence {
+    offer: String,
+    throttled_no_overage_gb: u64,
+    billed_overage: bool,
+    post_pay_traffic: bool,
+    observed_on: chrono::NaiveDate,
+    reference: String,
+}
+
+/// Provider-notes evidence lives on the account; admission evidence in its pilot record.
+fn traffic_evidence(descriptor: &Value) -> Result<Vec<TrafficEvidence>> {
+    let mut all = Vec::new();
+    for list in [
+        &descriptor["traffic_evidence"],
+        &descriptor["internal_pilot"]["traffic_evidence"],
+    ] {
+        if !list.is_null() {
+            let entries: Vec<TrafficEvidence> =
+                serde_json::from_value(list.clone()).context("invalid traffic evidence")?;
+            ensure!(
+                entries.iter().all(|e| !e.reference.trim().is_empty()),
+                "invalid traffic evidence"
+            );
+            all.extend(entries);
+        }
+    }
+    Ok(all)
+}
+
+/// PRV-13b, ADR-0039/0053: unlimited sells; a throttle sells only with matching
+/// evidence; allowance and headroom wait for the live counter gate (CNF-341).
+pub(crate) fn traffic_sellable(offer: &Value, descriptor: &Value) -> bool {
+    match declared_traffic(offer, descriptor) {
+        Some(Traffic::Unlimited) => true,
+        Some(Traffic::Throttled(gb)) => {
+            let today = chrono::Utc::now().date_naive();
+            traffic_evidence(descriptor).is_ok_and(|all| {
+                all.iter().any(|e| {
+                    offer["id"] == e.offer.as_str()
+                        && e.throttled_no_overage_gb == gb
+                        && !e.billed_overage
+                        && !e.post_pay_traffic
+                        && e.observed_on <= today
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+/// WIR-30: the listed bound and its before-purchase disclosure for a sellable offer.
+pub(crate) fn traffic_disclosure(offer: &Value, descriptor: &Value) -> (Value, Value) {
+    match declared_traffic(offer, descriptor) {
+        Some(Traffic::Throttled(gb)) => (
+            json!({"throttled_no_overage_gb": gb}),
+            json!(format!(
+                "Traffic above {gb} GB is throttled. Exceeding it adds no traffic overage charge."
+            )),
+        ),
+        _ => (json!("unlimited"), Value::Null),
+    }
 }
 
 /// LDG-4/28 and D-109: select the conversion carried by the offer for this profile.
@@ -471,6 +568,14 @@ pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
             && d["max_rate_outage_seconds"].as_i64().is_some_and(|n| n > 0),
         "invalid margin/outage configuration"
     );
+    ensure!(
+        d.get("traffic_bound").is_none_or(|map| map.is_null()
+            || map.as_object().is_some_and(|entries| entries
+                .values()
+                .all(|v| v.is_null() || traffic(v).is_some()))),
+        "invalid traffic bound declaration"
+    );
+    traffic_evidence(d)?;
     wind_seconds(d)?;
     Ok(())
 }
@@ -522,6 +627,98 @@ mod tests {
         assert!(!sellable(&offer, &descriptor));
         offer["currency"] = json!("EUR");
         assert!(!sellable(&offer, &descriptor));
+    }
+
+    #[test]
+    fn cnf377_cnf378_throttle_is_typed_disclosed_and_evidence_gated() {
+        let today = chrono::Utc::now().date_naive();
+        let evidence = |offer: &str, gb: u64| {
+            json!({"offer":offer,"throttled_no_overage_gb":gb,"billed_overage":false,
+                "post_pay_traffic":false,"observed_on":today.to_string(),"reference":"notes"})
+        };
+        let throttle = json!({"throttled_no_overage_gb":500});
+        let mut offer = json!({"id":"s1","period_seconds":3600,"traffic_bound":throttle,
+            "attachments":[],"sellable":true,"cancellation_bound":today.to_string()});
+        let mut descriptor = json!({"stop_cost":true,"capabilities":["delete_machine"],
+            "traffic_bound":{"s1":null},"traffic_evidence":[evidence("s1", 500)]});
+        let disclosed = |o: &Value, d: &Value| {
+            let (bound, text) = traffic_disclosure(o, d);
+            assert!(text.as_str().unwrap().contains("above 500 GB is throttled"));
+            assert!(text.as_str().unwrap().contains("no traffic overage charge"));
+            bound
+        };
+        // An offer-reported value under a null descriptor entry, then the descriptor entry.
+        assert!(sellable(&offer, &descriptor));
+        assert_eq!(disclosed(&offer, &descriptor), throttle);
+        offer["traffic_bound"] = Value::Null;
+        descriptor["traffic_bound"]["s1"] = throttle.clone();
+        assert!(sellable(&offer, &descriptor));
+        assert_eq!(disclosed(&offer, &descriptor), throttle);
+        offer["traffic_bound"] = json!({"throttled_no_overage_gb":400});
+        assert_eq!(
+            declared_traffic(&offer, &descriptor),
+            None,
+            "pv-2s6 conflict"
+        );
+        descriptor["traffic_bound"]["s1"] = Value::Null;
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("500"),
+            json!(1_u64 << 32),
+        ] {
+            offer["traffic_bound"] = json!({"throttled_no_overage_gb":invalid});
+            assert_eq!(declared_traffic(&offer, &descriptor), None, "{invalid}");
+            assert!(!sellable(&offer, &descriptor));
+        }
+        offer["traffic_bound"] = json!({"throttled_no_overage_gb":500,"extra":1});
+        assert_eq!(declared_traffic(&offer, &descriptor), None);
+        offer["traffic_bound"] = json!("unlimited");
+        descriptor["traffic_evidence"] = json!([]);
+        assert!(sellable(&offer, &descriptor));
+        assert_eq!(
+            traffic_disclosure(&offer, &descriptor),
+            (json!("unlimited"), Value::Null)
+        );
+        // CNF-341 stays closed: allowance and headroom need the live counter gate.
+        offer["traffic_bound"] = json!({"allowance_bytes":10,"headroom_bytes":1});
+        assert_eq!(
+            declared_traffic(&offer, &descriptor),
+            Some(Traffic::Allowance)
+        );
+        assert!(!sellable(&offer, &descriptor));
+
+        offer["traffic_bound"] = throttle;
+        let tomorrow = (today + chrono::Days::new(1)).to_string();
+        for (key, value) in [
+            ("offer", json!("s2")),
+            ("throttled_no_overage_gb", json!(400)),
+            ("billed_overage", json!(true)),
+            ("post_pay_traffic", json!(true)),
+            ("observed_on", json!(tomorrow)),
+        ] {
+            let mut changed = evidence("s1", 500);
+            changed[key] = value;
+            descriptor["traffic_evidence"] = json!([changed]);
+            assert!(!sellable(&offer, &descriptor), "{key}");
+        }
+        descriptor
+            .as_object_mut()
+            .unwrap()
+            .remove("traffic_evidence");
+        assert!(!sellable(&offer, &descriptor));
+        descriptor["internal_pilot"] = json!({"traffic_evidence":[evidence("s1", 500)]});
+        assert!(
+            sellable(&offer, &descriptor),
+            "pilot admission record evidence"
+        );
+        let mut blank = evidence("s1", 500);
+        blank["reference"] = json!(" ");
+        for malformed in [json!({"offer":"s1"}), json!([blank])] {
+            descriptor["traffic_evidence"] = malformed;
+            assert!(traffic_evidence(&descriptor).is_err());
+        }
     }
 
     #[test]

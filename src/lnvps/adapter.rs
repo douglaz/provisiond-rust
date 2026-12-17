@@ -13,7 +13,11 @@ pub(crate) fn pilot_limit_msat(config: &Value) -> anyhow::Result<Option<u64>> {
         .map(|pilot| {
             pilot
                 .as_object()
-                .filter(|fields| fields.len() == 1)
+                .filter(|fields| {
+                    fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "max_invoice_sats" | "traffic_evidence"))
+                })
                 .and_then(|fields| fields.get("max_invoice_sats"))
                 .and_then(Value::as_u64)
                 .filter(|&sats| sats > 0)
