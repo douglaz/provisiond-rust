@@ -345,6 +345,7 @@ async fn run_fixture(fault: Fault) -> (Outcome, Vec<(String, Value)>) {
         template: OrderTemplate::Standard(1),
         public_key: "ssh-ed25519 fixture",
         limit_msat: 10_000_000,
+        basis: Value::Null,
     };
     let delivery = Duration::from_millis(
         if matches!(
@@ -383,9 +384,91 @@ fn d109_queued_order_keeps_its_accepted_invoice_ceiling() {
         (json!({}), 9_000_000),
         (pilot(8_000), 8_000_000),
     ] {
-        let terms = Terms::new(&request, &accepted, &descriptor).unwrap();
+        let terms = Terms::new(&request, &accepted, &accepted["offer"], &descriptor).unwrap();
         assert_eq!(terms.limit_msat, expected_msat);
     }
+}
+
+#[test]
+fn cnf379_invoice_ceiling_uses_the_claimed_price_and_the_least_cap() {
+    let eur = |cap| {
+        let mut descriptor = pilot(cap);
+        descriptor["internal_pilot"]["eur_rate"] = json!({"source":"lnvps_exchange_rate",
+            "max_age_seconds":900,"offers":["custom:fixture"],"approval":"admission record"});
+        descriptor
+    };
+    let rate = json!({"currency":"EUR","minor_scale":2,"rate_num":1_000_000,"rate_den":42_283,
+        "source":"lnvps_exchange_rate","observed_at":"2026-12-17T00:00:00Z","haircut_bps":0});
+    let offer = |period: &str, setup: &str, currency: &str| json!({"currency":currency,"recurring_price":period,"setup_fee":setup});
+    let accepted = |admitted: Value| json!({"offer":offer("5", "0", "EUR"),"rate":rate,"pricing_descriptor":admitted});
+    let request = json!({"offer":"custom:fixture","ssh_public_keys":["ssh-ed25519 fixture"]});
+    let terms = |admitted, current: &Value, dispatched: &Value| {
+        Terms::new(&request, &accepted(admitted), current, dispatched)
+    };
+    let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let invoice = |amount_msat, network| invoice::Invoice {
+        payment_hash: TRIAL_HASH.into(),
+        amount_msat,
+        currency: "BTC",
+        network,
+        timestamp: now,
+        expires_at: now + TimeDelta::hours(1),
+    };
+    let refusal = |terms: &Terms, amount, network| {
+        invoice_refusal(
+            Some(&invoice(amount, network)),
+            &json!(TRIAL_HASH),
+            terms.limit_msat,
+            "regtest",
+            now,
+        )
+    };
+    // Admission accepted 500 cents; the claim re-check accepted 450 with zero setup.
+    let claimed = terms(eur(12_000), &offer("4.5", "0", "EUR"), &eur(12_000)).unwrap();
+    assert_eq!(claimed.limit_msat, 10_643_000);
+    assert_eq!(claimed.basis["approval"], "admission record");
+    assert_eq!(claimed.basis["rounding_rule_version"], "ceil-v1");
+    assert_eq!(refusal(&claimed, Some(10_643_000), "regtest"), None);
+    for (amount, network, reason) in [
+        (Some(10_643_001), "regtest", "amount"),
+        (None, "regtest", "amount"),
+        (Some(10_643_000), "bitcoin", "network"),
+    ] {
+        assert_eq!(refusal(&claimed, amount, network), Some(reason));
+    }
+    // Setup is added before one rounding: ceil(450 c) = 10,643, not 9,461 + 1,183 sats.
+    let setup = terms(eur(12_000), &offer("4", "0.5", "EUR"), &eur(12_000)).unwrap();
+    assert_eq!(setup.limit_msat, 10_643_000);
+    assert_eq!(
+        (&setup.basis["period_minor"], &setup.basis["setup_minor"]),
+        (&json!(400), &json!(50))
+    );
+    for (admitted, dispatched) in [(10_000, 12_000), (12_000, 10_000)] {
+        let capped = terms(eur(admitted), &offer("4.5", "0", "EUR"), &eur(dispatched)).unwrap();
+        assert_eq!(capped.limit_msat, 10_000_000, "{admitted}/{dispatched}");
+    }
+    // Refused before any key upload or order: unapproved pair, absent basis, missing cap.
+    for (admitted, current, dispatched) in [
+        (eur(12_000), offer("4.5", "0", "BTC"), eur(12_000)),
+        (pilot(12_000), offer("4.5", "0", "EUR"), eur(12_000)),
+        (eur(12_000), offer("4.5", "0", "EUR"), pilot(12_000)),
+        (json!({}), offer("4.5", "0", "EUR"), eur(12_000)),
+        (eur(12_000), offer("4.5", "0", "EUR"), json!({})),
+    ] {
+        let error = terms(admitted, &current, &dispatched).err().unwrap();
+        assert_eq!(
+            error.downcast::<Error>().unwrap().0["details"]["reason"],
+            "offer_not_sellable"
+        );
+    }
+    // A matching BTC pair compares exact millisatoshis without whole-satoshi rounding.
+    let btc = json!({"offer":offer("0.000106", "0", "BTC"),"rate":pricing::btc_rate(),
+        "pricing_descriptor":{}});
+    let request = json!({"offer":"1","ssh_public_keys":["ssh-ed25519 fixture"]});
+    let exact = Terms::new(&request, &btc, &btc["offer"], &json!({})).unwrap();
+    assert_eq!(exact.limit_msat, 10_600_000);
+    assert_eq!(refusal(&exact, Some(10_600_000), "regtest"), None);
+    assert_eq!(refusal(&exact, Some(10_600_001), "regtest"), Some("amount"));
 }
 
 #[tokio::test]

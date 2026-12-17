@@ -764,7 +764,7 @@ fn d109_pilot_descriptor_requires_a_bounded_positive_integer() {
 #[test]
 fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
     use crate::pricing::{
-        fresh_pay_first_rate, indicative_eur_rate, invoice_limit_msat, pay_first_rate, sellable,
+        fresh_pay_first_rate, indicative_eur_rate, invoice_basis, pay_first_rate, sellable,
     };
     let mut descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":true,
         "capabilities":["delete_machine"],"currency":"EUR","margin_bps":0,
@@ -794,7 +794,11 @@ fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
         "throttled_no_overage_gb":500,"billed_overage":false,"post_pay_traffic":false,
         "observed_on":"2026-12-17","reference":"admission record"}]);
     assert!(sellable(&offer, &descriptor));
-    assert_eq!(invoice_limit_msat(&offer, &quote).unwrap(), 10_918_000);
+    let caps = [Some(12_000_000), Some(12_000_000)];
+    assert_eq!(
+        invoice_basis(&offer, &quote, caps).unwrap()["limit_msat"],
+        10_918_000
+    );
     for traffic in [
         json!({"metered_overage_gb":500}),
         json!({"throttled_no_overage_gb":0}),

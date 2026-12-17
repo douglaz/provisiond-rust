@@ -17,28 +17,48 @@ pub(super) struct Terms<'a> {
     template: OrderTemplate<'a>,
     public_key: &'a str,
     limit_msat: u64,
+    basis: Value,
 }
 
 impl<'a> Terms<'a> {
-    pub(super) fn new(request: &'a Value, accepted: &Value, descriptor: &Value) -> Result<Self> {
-        let quoted = pricing::invoice_limit_msat(&accepted["offer"], &accepted["rate"])?;
-        // PRV-51 step 3, D-109: a change in account configuration cannot raise a queued limit.
-        let limit_msat = [
-            lnvps::pilot_limit_msat(&accepted["pricing_descriptor"])?,
+    /// PRV-51 step 3, OPS-43: `current` is the offer the claim re-check accepted.
+    pub(super) fn new(
+        request: &'a Value,
+        accepted: &Value,
+        current: &Value,
+        descriptor: &Value,
+    ) -> Result<Self> {
+        let offer = request["offer"].as_str().context("LNVPS template")?;
+        let admitted = &accepted["pricing_descriptor"];
+        let refuse = || {
+            Error::new(
+                "invalid_request",
+                "offer not sellable",
+                false,
+                json!({"reason":"offer_not_sellable"}),
+            )
+        };
+        // D-109: a change in account configuration cannot raise a queued limit.
+        let caps = [
+            lnvps::pilot_limit_msat(admitted)?,
             lnvps::pilot_limit_msat(descriptor)?,
-        ]
-        .into_iter()
-        .flatten()
-        .fold(quoted, u64::min);
+        ];
+        let mut basis =
+            pricing::invoice_basis(current, &accepted["rate"], caps).map_err(|_| refuse())?;
+        if accepted["rate"]["currency"] != "BTC" {
+            // OVR-20: the basis stays approved for this offer at admission and dispatch.
+            let approval = lnvps::eur_basis(admitted, offer)
+                .filter(|_| lnvps::eur_basis(descriptor, offer).is_some())
+                .ok_or_else(refuse)?;
+            basis["approval"] = json!(approval.approval);
+        }
         Ok(Self {
-            template: lnvps::order_template(
-                request["offer"].as_str().context("LNVPS template")?,
-                descriptor,
-            )?,
+            template: lnvps::order_template(offer, descriptor)?,
             public_key: request["ssh_public_keys"][0]
                 .as_str()
                 .context("LNVPS key")?,
-            limit_msat,
+            limit_msat: basis["limit_msat"].as_u64().context("invoice limit")?,
+            basis,
         })
     }
 }
@@ -285,10 +305,11 @@ async fn after_order(
     if !may_invoice {
         return Err(failure("conflict", "LNVPS credit auto-apply did not read back off").into());
     }
+    // STO-61: retain the payable basis with the request marker.
     steps
         .record(
             "invoice_requested",
-            json!({"request_id":uuid::Uuid::new_v4().to_string()}),
+            json!({"request_id":uuid::Uuid::new_v4().to_string(),"basis":terms.basis}),
         )
         .await?;
     let reply = match steps
@@ -376,7 +397,8 @@ async fn after_order(
                 .record(
                     "payment",
                     json!({"status":"paid","payment_hash":decoded.payment_hash,
-                "amount_msat":decoded.amount_msat,"read_at":steps.now()}),
+                "amount_msat":decoded.amount_msat,"currency":decoded.currency,
+                "read_at":steps.now()}),
                 )
                 .await?;
             break;

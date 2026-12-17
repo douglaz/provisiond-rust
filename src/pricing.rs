@@ -320,24 +320,41 @@ pub(crate) fn fresh_pay_first_rate(
         .then_some(rate)
 }
 
-/// PRV-51 step 3, D-109: bound the invoice by the accepted native price before margin.
-pub(crate) fn invoice_limit_msat(offer: &Value, rate: &Value) -> Result<u64> {
+/// PRV-51 step 3, STO-61: the claim-rechecked native price, converted at the accepted
+/// rate, bounds the invoice before margin, runway or wind-down. A matching BTC pair
+/// compares exact millisatoshis; a fiat price needs both operator caps and rounds the
+/// period plus setup up once to a whole satoshi (`ceil-v1`). The least limit governs.
+pub(crate) fn invoice_basis(offer: &Value, rate: &Value, caps: [Option<u64>; 2]) -> Result<Value> {
+    ensure!(
+        offer["currency"] == rate["currency"],
+        "unapproved currency pair"
+    );
     let scale = u32::try_from(rate["minor_scale"].as_u64().context("native precision")?)?;
-    let amount = |key: &str| -> Result<i128> {
-        Ok(minor(offer[key].as_str().context("accepted price")?, scale)?.into())
-    };
+    let amount = |key: &str| minor(offer[key].as_str().context("claimed price")?, scale);
+    let (period, setup) = (amount("recurring_price")?, amount("setup_fee")?);
     let num = i128::from(rate["rate_num"].as_i64().context("rate numerator")?);
     let den = i128::from(rate["rate_den"].as_i64().context("rate denominator")?);
     ensure!(num > 0, "invalid invoice rate");
-    let sats = Q::new(amount("recurring_price")? + amount("setup_fee")?, 1)?.mul(num, den)?;
-    if rate["currency"] == "EUR" {
-        // Match the quoted whole-sat rounding before applying either operator cap.
-        return u64::try_from(sats.ceil()?)?
-            .checked_mul(1000)
-            .context("invoice limit overflow");
-    }
-    let msat = sats.mul(1000, 1)?;
-    Ok(u64::try_from(msat.n / msat.d)?)
+    let sats = Q::new(i128::from(period) + i128::from(setup), 1)?.mul(num, den)?;
+    let (ceiling, rounding) = if rate["currency"] == "BTC" {
+        let msat = sats.mul(1000, 1)?;
+        (u64::try_from(msat.n / msat.d)?, "exact-msat")
+    } else {
+        ensure!(caps.iter().all(Option::is_some), "missing operator cap");
+        let whole = u64::try_from(sats.ceil()?)?;
+        (
+            whole.checked_mul(1000).context("invoice limit overflow")?,
+            "ceil-v1",
+        )
+    };
+    let limit = caps.into_iter().flatten().fold(ceiling, u64::min);
+    Ok(
+        json!({"currency":offer["currency"],"minor_scale":scale,"period_minor":period,
+        "setup_minor":setup,"rate_num":num,"rate_den":den,"rate_source":rate["source"],
+        "rate_observed_at":rate["observed_at"],"rounding_rule_version":rounding,
+        "ceiling_msat":ceiling,"admission_cap_msat":caps[0],"dispatch_cap_msat":caps[1],
+        "limit_msat":limit}),
+    )
 }
 
 /// LDG-4/28/58: exact cents-to-satoshi basis for an indicative single-source quote.

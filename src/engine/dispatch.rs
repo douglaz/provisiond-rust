@@ -340,7 +340,7 @@ impl Engine {
         let driver = d.driver(account)?;
         driver.validate(r, descriptor, current, &c.id)?;
         let template = if pay_first {
-            Some(super::pay_first::Terms::new(r, terms, descriptor)?)
+            Some(super::pay_first::Terms::new(r, terms, current, descriptor)?)
         } else {
             None
         };
