@@ -243,8 +243,13 @@ impl Client {
             .custom_quotes(&templates, &self.custom_offers)
             .await?;
         if custom.iter().any(|offer| offer.currency == "EUR") {
-            let rates = self.exchange_rates().await?;
-            if let Ok(quote_rate) = rates.eur_snapshot() {
+            // DOM-9: the native price remains valid without an indicative conversion.
+            let quote_rate = self
+                .exchange_rates()
+                .await
+                .ok()
+                .and_then(|rates| rates.eur_snapshot().ok());
+            if let Some(quote_rate) = quote_rate {
                 for offer in custom.iter_mut().filter(|offer| offer.currency == "EUR") {
                     offer.metadata["quote_rate"] = quote_rate.clone();
                 }

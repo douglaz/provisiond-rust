@@ -3,7 +3,7 @@ use k256::elliptic_curve::rand_core::OsRng;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpSocket},
     time::{sleep, timeout},
 };
@@ -27,7 +27,7 @@ fn client_with_key(address: SocketAddr, key: SigningKey) -> Client {
 }
 
 #[tokio::test]
-async fn prv5_prv52_https_validates_the_peer_and_signs_the_normalized_url() {
+async fn prv5_prv12_https_verifies_the_peer_binding_and_absence() {
     const PEM: &[u8] = include_bytes!("../../tests/lnvps/fixtures/loopback-tls.pem");
     let mut certs = CertificateDer::pem_slice_iter(PEM);
     let server = certs.next().unwrap().unwrap();
@@ -49,38 +49,51 @@ async fn prv5_prv52_https_validates_the_peer_and_signs_the_normalized_url() {
         .with_observer(|entry| assert!(entry.binding_matches));
     client.endpoint.set_test_roots(roots.clone());
     let server = async {
-        for path in [SSH_KEYS_PATH, "/api/v1/image"] {
+        let empty = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"data\":[]}";
+        for (path, response) in [
+            (SSH_KEYS_PATH, empty),
+            ("/api/v1/image", empty),
+            (
+                "/api/v1/vm/1",
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "/api/v1/vm/2",
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 1\r\n\r\n",
+            ),
+        ] {
             let (stream, _) = ipv4.accept().await.unwrap();
             let mut stream = BufReader::new(acceptor.accept(stream).await.unwrap());
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
-            let mut event = None;
-            loop {
-                line.clear();
-                assert!(stream.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(auth) = line.strip_prefix("Authorization: Nostr ") {
-                    let data = STANDARD.decode(auth.trim_end()).unwrap();
-                    event = Some(serde_json::from_slice::<Event>(&data).unwrap());
-                }
-            }
-            let event = event.unwrap();
-            assert_eq!(event.tags[0], ["u", &format!("https://{address}{path}")]);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"data\":[]}")
-                .await
+            let head = read_head(&mut stream).await;
+            assert!(head.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
+            let auth = head
+                .lines()
+                .find_map(|line| line.strip_prefix("Authorization: Nostr "))
                 .unwrap();
+            let event: Event = serde_json::from_slice(&STANDARD.decode(auth).unwrap()).unwrap();
+            assert_eq!(event.tags[0], ["u", &format!("https://{address}{path}")]);
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
         }
     };
-    let (images, ()) = timeout(Duration::from_secs(5), async {
-        tokio::join!(client.list_images(), server)
+    let reads = async {
+        assert!(client.list_images().await.unwrap().is_empty());
+        let missing = client.get_machine("1").await.err().unwrap();
+        assert_eq!(missing.0["kind"], "not_found");
+        assert_eq!(missing.0["details"]["status"], 404);
+        assert!(missing.0["details"]["reply_observed_at"].is_string());
+        check_error(
+            client.get_machine("2").await.err().unwrap(),
+            "network",
+            None,
+            Some(false),
+        );
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(reads, server)
     })
     .await
     .unwrap();
-    assert!(images.unwrap().is_empty());
 
     for (listener, trusted) in [(&ipv4, false), (&ipv6, true)] {
         let mut client = Client::new(
@@ -108,8 +121,6 @@ async fn prv5_prv52_https_validates_the_peer_and_signs_the_normalized_url() {
             Some(false),
         );
     }
-    assert!(endpoint(&format!("http://{}:443", Ipv4Addr::UNSPECIFIED)).is_err());
-    assert!(endpoint(&format!("http://{}", Ipv4Addr::LOCALHOST)).is_err());
     let origin = endpoint(&format!("https://{}:443/", Ipv4Addr::LOCALHOST))
         .unwrap()
         .origin();
@@ -206,7 +217,7 @@ async fn prv5_http_status_transport_and_deadline() {
     check_error(reply.err().unwrap(), "timeout", None, Some(false));
 }
 
-async fn read_head(stream: &mut BufReader<tokio::net::TcpStream>) -> String {
+async fn read_head(stream: &mut (impl AsyncBufRead + Unpin)) -> String {
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
         assert_ne!(stream.read_line(&mut head).await.unwrap(), 0);

@@ -6892,9 +6892,10 @@ native units and the throttled traffic term as `throttled_no_overage_gb`.
 The Step 0 quote returned 450 EUR minor units for the 500 GB configuration.
 A separate public BTC-base rate read gives indicative EUR quotes an exact
 cents-to-satoshis rational and provider observation time. The rate remains
-catalogue metadata. The standalone `lnvps-probe --public-catalog HTTPS_URL`
-reads templates, images, exchange rates and a minimal monthly custom price
-without a signer. [DOM-9](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/01-domain-model.md#L187),
+catalogue metadata. If the rate is unavailable, the listing retains the
+native quote without conversion metadata. The standalone
+`lnvps-probe --public-catalog HTTPS_URL` reads templates, images, exchange
+rates and a minimal monthly custom price without a signer. [DOM-9](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/01-domain-model.md#L187),
 [PRV-50](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/02-provider-contract.md#L141),
 [LDG-4](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/12-billing-and-ledger.md#L42),
 [upstream quote](https://github.com/LNVPS/api/blob/f22a6c2/lnvps_api/src/api/routes.rs#L1271-L1286).
@@ -6941,3 +6942,11 @@ invoice-request assertion. Before boxing the TLS future, the PostgreSQL worker
 aborted with stack overflow at the dispatch license boundary. The same targeted
 journey passed after boxing the TLS state, and the standard payer and refusal
 cases passed in the nine-test run (pvr-kke5).
+
+The maintenance run used the same offline compiler and private tmpfs profile.
+`python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py -k native_quote_survives_rate_outage`
+exited 1 in 62.652 seconds on the original runtime after the rate endpoint
+returned 503 and the native offer was missing. With the fix,
+`python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py -k hosted_custom`
+exited 0 in 19.457 seconds and covered both the indicative-rate and native-only
+listing paths (pvr-1p8m).

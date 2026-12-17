@@ -197,7 +197,7 @@ def simulated_invoice(now):
 
 
 @contextmanager
-def lnvps_database(*, paid=False, custom=False, saved_methods=()):
+def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available=True):
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
     invoice = simulated_invoice(now)
@@ -271,9 +271,13 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=()):
                                                 auto_renewal_enabled=upstream.renewal),
                 '/api/v1/vm/1/renew': dict(id=payment_hash, vm_id=1, data=dict(lightning=encoded)),
             }.get(self.path)
-            if self.path == '/api/v1/exchange-rate' and 'Authorization' in self.headers:
-                self.reply(400, None)
-                return
+            if self.path == '/api/v1/exchange-rate':
+                if 'Authorization' in self.headers:
+                    self.reply(400, None)
+                    return
+                if not rate_available:
+                    self.reply(503, None)
+                    return
             status = 503 if self.path == '/api/v1/vm/1' and stage == 'outage' else 200 if data is not None else 404
             self.reply(status, data)
 
@@ -330,12 +334,11 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=()):
                 thread.start()
                 try:
                     Journey.boot(journey)
-                    journey.offer, = eventually(lambda: json.loads(h.sql(
-                        "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
                     if custom:
                         journey.enrol()
                         journey.fund()
                     else:
+                        journey.offer, = listed_offers(h)
                         journey.customer()
                     yield journey, upstream
                 finally:
@@ -344,6 +347,11 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=()):
         finally:
             path.unlink(missing_ok=True)
             assert journey.cleanup()
+
+
+def listed_offers(h):
+    return eventually(lambda: json.loads(h.sql(
+        "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
 
 
 class LnvpsJourneyTests(unittest.TestCase):
@@ -399,7 +407,8 @@ class LnvpsJourneyTests(unittest.TestCase):
     def test_hosted_custom_eur_catalogue_is_indicative(self):
         # DOM-9/PRV-13b/44/51: validate the hosted quote and refuse purchase before any mutation.
         with lnvps_database(custom=True) as (journey, upstream):
-            w, tenant, offer = journey.workflow, journey.tenant, journey.offer
+            w, tenant = journey.workflow, journey.tenant
+            offer, = listed_offers(w.h)
             self.assertEqual((offer['id'], offer['currency'], offer['recurring_price']),
                              ('custom:monthly-fixture', 'EUR', '4.5'))
             self.assertEqual(offer['traffic_bound'], dict(throttled_no_overage_gb=500))
@@ -419,6 +428,17 @@ class LnvpsJourneyTests(unittest.TestCase):
             self.assertGreater(requests['GET', '/api/v1/exchange-rate', 200], 0)
             self.assertFalse([path for method, path, status in requests if method == 'POST'
                               and (path != '/api/v1/vm/custom-template/price' or status != 200)])
+
+    @iteration_only
+    def test_hosted_custom_native_quote_survives_rate_outage(self):
+        # DOM-9: a missing indicative rate leaves the native quote available.
+        with lnvps_database(custom=True, rate_available=False) as (journey, upstream):
+            eventually(lambda: upstream.requests['GET', '/api/v1/exchange-rate', 503])
+            offer, = listed_offers(journey.workflow.h)
+            self.assertEqual((offer['id'], offer['currency'], offer['recurring_price']),
+                             ('custom:monthly-fixture', 'EUR', '4.5'))
+            self.assertNotIn('quote_rate', offer['metadata'])
+            self.assertFalse(offer['sellable'])
 
     @iteration_only
     def test_saved_payment_method_refuses_invoice(self):
