@@ -174,11 +174,11 @@ class SimulatedPayer:
         return 'paid'
 
 
-def simulated_invoice(now, amount_sats=10_000):
+def simulated_invoice(now, amount_msat=10_000_000):
     # BOLT11-shaped regtest data for the loopback provider. The dummy signature
     # makes it suitable only for this fixture, which simulates payment.
     alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
-    hrp = f'lnbcrt{amount_sats * 10}n'
+    hrp = f'lnbcrt{amount_msat * 10}p'
     payment_hash = '11' * 32
     words = [(int(now.timestamp()) >> shift) & 31 for shift in range(30, -1, -5)]
     digest = int(payment_hash, 16) << 4
@@ -194,19 +194,22 @@ def simulated_invoice(now, amount_sats=10_000):
                 checksum ^= generator
     checksum ^= 1
     words += [(checksum >> shift) & 31 for shift in range(25, -1, -5)]
-    return payment_hash, hrp + '1' + ''.join(alphabet[word] for word in words), amount_sats * 1000
+    return payment_hash, hrp + '1' + ''.join(alphabet[word] for word in words), amount_msat
 
 
 @contextmanager
 def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available=True,
-                   pilot_cap=None, invoice_sats=10_000, late_delivery=False, reject_delete=False):
+                   pilot_cap=None, invoice_msat=10_000_000, late_delivery=False, reject_delete=False,
+                   evidence='pilot', rate_age=timedelta(0)):
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
-    invoice = simulated_invoice(now, invoice_sats)
+    invoice = simulated_invoice(now, invoice_msat)
     payment_hash, encoded, _ = invoice
+    # CNF-379/380 fixture: 42,283 EUR/BTC is 1,000,000/42,283 sats per cent.
     upstream = SimpleNamespace(stage='incomplete' if paid else 'absent', keys={}, deleted_keys=[],
                                vm_delete_started=False, paid=paid, renewal=True, requests=Counter(),
-                               expires=expires, invoice=invoice)
+                               expires=expires, invoice=invoice, eur_rate=42_283,
+                               rate_updated=(now - rate_age).isoformat())
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=10_000_000, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
@@ -226,14 +229,18 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         account_overrides = dict(currency='EUR', custom_offers=[valid] + [
             dict(valid, id=f'ineligible-{i}') | change for i, change in enumerate(variants)])
     if pilot_cap is not None:
-        # OVR-20 / D-110: the pilot admission record approves the basis and traffic terms.
+        # OVR-20 / D-110: the pilot admission record approves the basis. PRV-13b evidence for
+        # the throttle sits in that record or in the account's provider-notes evidence.
         account_overrides['internal_pilot'] = dict(
             max_invoice_sats=pilot_cap, dedicated_payer=True, operator_only=True,
             eur_rate=dict(source='lnvps_exchange_rate', max_age_seconds=900,
-                          offers=['custom:monthly-fixture'], approval='fixture admission record'),
-            traffic_evidence=[dict(offer='custom:monthly-fixture', throttled_no_overage_gb=500,
-                                   billed_overage=False, post_pay_traffic=False,
-                                   observed_on='2026-12-17', reference='fixture admission record')])
+                          offers=['custom:monthly-fixture'], approval='fixture admission record'))
+        terms = [dict(offer='custom:monthly-fixture', throttled_no_overage_gb=500, billed_overage=False,
+                      post_pay_traffic=False, observed_on='2026-12-17', reference=f'fixture {evidence}')]
+        if evidence == 'pilot':
+            account_overrides['internal_pilot']['traffic_evidence'] = terms
+        else:
+            account_overrides['traffic_evidence'] = terms
     if late_delivery:
         account_overrides.update(delivery_seconds=3, negative_seconds=1)
     vm = dict(id=1, template=template, image=dict(id=1), ssh_key=dict(id=1), subscription_id=1,
@@ -280,7 +287,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                 '/api/v1/vm/templates': catalogue,
                 '/api/v1/account/credit': dict(balances=[], auto_apply=False),
                 '/api/v1/payment-methods': list(saved_methods),
-                '/api/v1/exchange-rate': dict(base='BTC', rates=dict(EUR=41_218.25), updated=now.isoformat()),
+                '/api/v1/exchange-rate': dict(base='BTC', rates=dict(EUR=upstream.eur_rate),
+                                              updated=upstream.rate_updated),
                 '/api/v1/vm/1': machine if stage not in ('absent', 'gone') else None,
                 '/api/v1/subscriptions/1': dict(id=1, expires=None, is_active=False,
                                                 auto_renewal_enabled=upstream.renewal),
@@ -449,8 +457,10 @@ class LnvpsJourneyTests(unittest.TestCase):
             spec = offer['metadata']['custom_spec']
             self.assertEqual((spec['pricing_id'], spec['ip4_count'], spec['ip6_count']), (7, 1, 1))
             rate = offer['metadata']['quote_rate']
-            self.assertEqual((rate['minor_scale'], rate['rate_num'], rate['rate_den']), (2, 4_000_000, 164_873))
+            self.assertEqual((rate['minor_scale'], rate['rate_num'], rate['rate_den']), (2, 1_000_000, 42_283))
+            # CNF-380 / OVR-20: outside the pilot a lone provider rate cannot sell EUR.
             self.assertFalse(offer['sellable'])
+            self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.rates WHERE currency='EUR'"), '0')
             self.assertEqual(w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers'], [])
             before = journey.money_rows()
             body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0])
@@ -476,22 +486,31 @@ class LnvpsJourneyTests(unittest.TestCase):
 
     @iteration_only
     def test_internal_pilot_custom_eur_order(self):
-        # D-109 / PRV-51 / CNF-375: pay only through the durable approval boundary.
-        with lnvps_database(custom=True, pilot_cap=10_918, invoice_sats=10_918) as (journey, upstream):
+        # CNF-377-380 / PRV-51 / STO-61: pay only through the durable approval boundary.
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000) as (journey, upstream):
             w, tenant = journey.workflow, journey.tenant
             (native,) = listed_offers(w.h)
             self.assertTrue(native['sellable'])
             (quote,) = w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers']
             self.assertEqual((quote['id'], quote['first_unit_sats'], quote['traffic_bound']),
-                             (native['id'], 10_918, {'throttled_no_overage_gb': 500}))
+                             (native['id'], 10_643, {'throttled_no_overage_gb': 500}))
+            self.assertIn('above 500 GB is throttled', quote['traffic_disclosure'])
+            self.assertIn('no traffic overage charge', quote['traffic_disclosure'])
             body = dict(w.create_body(tenant), offer=quote['id'], region=quote['regions'][0],
                         max_commitment_sats=15_000)
             before = journey.money_rows()
+            w.stop_engine()
             queued = w.request('POST', '/v1/machines', body, tenant, 'custom-order', status=202)
             op = str(UUID(queued['id']))
+            accepted = snapshot(w, op)['operation']['request_summary']['offer']['accepted_terms']['rate']
+            self.assertEqual((accepted['rate_num'], accepted['rate_den']), (1_000_000, 42_283))
+            # OVR-20: a provider rate replaced before claim leaves the accepted rational in force.
+            upstream.eur_rate = 21_000
+            w.start_engine()
             payable = eventually(lambda: journey.payable_invoice(op))
-            self.assertEqual(payable['decoded']['amount_msat'], 10_918_000)
+            self.assertEqual(payable['decoded']['amount_msat'], 10_643_000)
             self.assertEqual(upstream.requests['POST', '/api/v1/vm/custom-template', 200], 1)
+            self.assertEqual(upstream.requests['GET', '/api/v1/vm/1/renew', 200], 1)
             history = journey.steps_for(op)
             self.assertTrue(history['saved_payment_methods']['empty'])
             self.assertLess(history['saved_payment_methods']['recorded_at'], history['invoice_requested']['recorded_at'])
@@ -503,12 +522,69 @@ class LnvpsJourneyTests(unittest.TestCase):
             (machine,) = snapshot(w, op)['machines']
             self.assertEqual(machine['state'], 'cancellation_scheduled')
             (debit,) = appended_ledger(before, journey.money_rows())
-            self.assertEqual((debit['kind'], debit['amount_sats']), ('first_unit_debit', -10_918))
+            self.assertEqual((debit['kind'], debit['amount_sats']), ('first_unit_debit', -10_643))
+            # STO-61: the restricted record survives restart with the exact basis and invoice.
+            w.stop_engine()
+            w.start_engine()
+            history = journey.steps_for(op)
+            basis = history['invoice_requested']['basis']
+            self.assertEqual(basis, dict(
+                currency='EUR', minor_scale=2, period_minor=450, setup_minor=0, rate_num=1_000_000,
+                rate_den=42_283, rate_source='lnvps_exchange_rate', rate_observed_at=accepted['observed_at'],
+                rounding_rule_version='ceil-v1', ceiling_msat=10_643_000, admission_cap_msat=12_000_000,
+                dispatch_cap_msat=12_000_000, limit_msat=10_643_000, approval='fixture admission record'))
+            decoded = history['invoice']['decoded']
+            self.assertEqual((decoded['amount_msat'], decoded['currency'], decoded['network'],
+                              decoded['payment_hash'], decoded['expires_at'] > decoded['timestamp']),
+                             (10_643_000, 'BTC', 'regtest', upstream.invoice[0], True))
+            self.assertEqual((history['payment']['amount_msat'], history['payment']['currency']),
+                             (10_643_000, 'BTC'))
+            # OVR-20: the provider observation never enters the LDG-58 customer window.
+            self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.rates WHERE currency='EUR'"), '0')
+
+    @iteration_only
+    def test_throttle_terms_change_before_claim_refuses_before_key_upload(self):
+        # CNF-378 / OPS-43: terms that now bill overage fail the claim's sale re-test.
+        with lnvps_database(custom=True, pilot_cap=12_000) as (journey, upstream):
+            w, tenant = journey.workflow, journey.tenant
+            (offer,) = listed_offers(w.h)
+            body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
+                        max_commitment_sats=15_000)
+            w.stop_engine()
+            op = str(UUID(w.request('POST', '/v1/machines', body, tenant, 'terms-changed', status=202)['id']))
+            w.stop_api()
+            w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(descriptor,
+                '{internal_pilot,traffic_evidence,0,billed_overage}', 'true') WHERE account='lab'""")
+            Workflow.launch_api(w)
+            w.start_engine()
+            w.wait_status(op, 'failed')
+            w.operation_reads(tenant, op, 'invalid_request', details=dict(reason='offer_not_sellable'))
+            self.assertEqual(w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers'], [])
+            refused = w.request('POST', '/v1/machines', body, tenant, 'terms-changed-new', status=400)
+            self.assertEqual(refused['error']['details']['reason'], 'offer_not_sellable')
+            self.assertFalse([path for method, path, _ in upstream.requests if method == 'POST'
+                              and path in ('/api/v1/ssh-key', '/api/v1/vm/custom-template')])
+
+    @iteration_only
+    def test_internal_pilot_stale_rate_withholds_eur_sale(self):
+        # CNF-380 / OVR-20: a stale observation cannot supply the EUR conversion at acceptance.
+        with lnvps_database(custom=True, pilot_cap=12_000, rate_age=timedelta(hours=1)) as (journey, upstream):
+            w, tenant = journey.workflow, journey.tenant
+            (offer,) = listed_offers(w.h)
+            self.assertTrue(offer['sellable'])
+            self.assertIn('quote_rate', offer['metadata'])
+            self.assertEqual(w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers'], [])
+            before = journey.money_rows()
+            body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
+                        max_commitment_sats=15_000)
+            refused = w.request('POST', '/v1/machines', body, tenant, 'stale-rate', status=503)
+            self.assertEqual(refused['error']['details']['gate'], 'rate_unavailable')
+            self.assertEqual(journey.money_rows(), before)
 
     @iteration_only
     def test_internal_pilot_eur_late_delivery_deficiency(self):
         # OPS-33 / LDG-39/66: post the native loss after the expired reserve is released.
-        with lnvps_database(custom=True, pilot_cap=10_918, invoice_sats=10_918,
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000,
                             late_delivery=True) as (journey, upstream):
             w = journey.workflow
             op = pay_eur_pilot(journey, upstream, 'eur-late-delivery')
@@ -521,22 +597,31 @@ class LnvpsJourneyTests(unittest.TestCase):
             charge = pending['operation']['request_summary']['first_unit']
 
             upstream.stage = 'delivered'
+            # CNF-380: a provider rate replaced before recovery leaves the accepted rational.
+            upstream.eur_rate = 30_000
             eventually(lambda: journey.steps_for(op).get('resolution_read', {}).get('machine'))
-            operator(w, f'/v1/operations/{op}/actions/resolve',
-                     dict(resolution='observed', external_id='1', operator_ref='late-delivery'), 'eur-observed')
+            path, body = f'/v1/operations/{op}/actions/resolve', dict(
+                resolution='observed', external_id='1', operator_ref='late-delivery')
+            response = operator(w, path, body, 'eur-observed')
+            self.assertEqual(operator(w, path, body, 'eur-observed'), response)
             settled = operation_state(w, op)
             self.assertEqual(settled['operation']['resolution'], 'observed')
             self.assertEqual(settled['ledger'], [])
+            # LDG-39: 10,643 paid sats at the accepted rational is one 450-cent native loss.
             (loss,) = settled['deficiencies']
             self.assertEqual(loss['cause'], 'unrecoverable_first_unit')
+            self.assertEqual((charge['rate_num'], charge['rate_den']), (1_000_000, 42_283))
             self.assertEqual((loss['currency'], loss['native_minor'], loss['rate_num'], loss['rate_den']),
-                             ('EUR', 450, charge['rate_num'], charge['rate_den']))
+                             ('EUR', 450, 1_000_000, 42_283))
+            self.assertEqual(w.h.sql("SELECT idempotency_key FROM provisiond.operator_deficiencies"),
+                             f'unrecoverable_first_unit:lab:{upstream.invoice[0]}')
 
     @iteration_only
     def test_internal_pilot_eur_keep_retains_runway(self):
         # PRV-51 / API-68: operator keep retains the accepted paid-period pricing.
-        with lnvps_database(custom=True, pilot_cap=10_918, invoice_sats=10_918,
-                            reject_delete=True) as (journey, upstream):
+        # PRV-13b: this account's throttle evidence sits with its provider notes.
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000,
+                            reject_delete=True, evidence='notes') as (journey, upstream):
             w = journey.workflow
             op = pay_eur_pilot(journey, upstream, 'eur-keep')
             terms = snapshot(w, op)['operation']['request_summary']['offer']['accepted_terms']
@@ -569,10 +654,10 @@ class LnvpsJourneyTests(unittest.TestCase):
 
     @iteration_only
     def test_internal_pilot_custom_eur_refuses_invoice_above_either_cap(self):
-        # The two cases isolate the operator ceiling and the accepted quote ceiling.
-        for cap_sats, invoice_sats in [(10_917, 10_918), (12_000, 10_919)]:
-            with self.subTest(cap_sats=cap_sats, invoice_sats=invoice_sats), \
-                    lnvps_database(custom=True, pilot_cap=cap_sats, invoice_sats=invoice_sats) as (journey, upstream):
+        # CNF-379: the two cases isolate the operator cap and the exact converted ceiling.
+        for cap_sats, invoice_msat in [(10_642, 10_643_000), (12_000, 10_643_001)]:
+            with self.subTest(cap_sats=cap_sats, invoice_msat=invoice_msat), \
+                    lnvps_database(custom=True, pilot_cap=cap_sats, invoice_msat=invoice_msat) as (journey, upstream):
                 w, tenant = journey.workflow, journey.tenant
                 (offer,) = listed_offers(w.h)
                 body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
@@ -586,6 +671,7 @@ class LnvpsJourneyTests(unittest.TestCase):
                 self.assertNotIn('payable', journey.steps_for(op))
                 self.assertIsNone(journey.payable_invoice(op))
                 self.assertEqual(journey.money_rows()['ledger'], before['ledger'])
+                self.assertEqual(upstream.requests['GET', '/api/v1/vm/1/renew', 200], 1)
                 self.assertFalse(upstream.paid)
 
     @iteration_only
