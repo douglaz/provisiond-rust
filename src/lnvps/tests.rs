@@ -721,6 +721,12 @@ fn d109_pilot_descriptor_requires_a_bounded_positive_integer() {
             .get("internal_pilot")
             .is_none()
     );
+    // OVR-19: a stated false is an omitted flag. It states no cap and enables nothing.
+    config["internal_pilot"] = json!(false);
+    let disabled = engine_descriptor("lab", &config).unwrap();
+    assert_eq!(pilot_limit_msat(&disabled).unwrap(), None);
+    assert!(eur_basis(&disabled, "custom:fixture").is_none());
+    assert!(order_template("custom:fixture", &disabled).is_err());
     let largest = u64::MAX / 1000;
     let valid = json!({"max_invoice_sats":largest,"dedicated_payer":true,"operator_only":true,
         "eur_rate":{"source":"lnvps_exchange_rate","max_age_seconds":900,
@@ -730,7 +736,8 @@ fn d109_pilot_descriptor_requires_a_bounded_positive_integer() {
     assert_eq!(pilot_limit_msat(&descriptor).unwrap(), Some(largest * 1000));
     assert!(eur_basis(&descriptor, "custom:fixture").is_some());
     assert!(eur_basis(&descriptor, "custom:other").is_none());
-    let mut invalid_records = vec![Value::Null, json!([]), json!({})];
+    // OVR-19: enabling the pilot requires its positive per-invoice cap.
+    let mut invalid_records = vec![Value::Null, json!(true), json!([]), json!({})];
     // CNF-380: the cap, dedicated payer, operator-only isolation and an approved basis.
     for (pointer, value) in [
         ("/max_invoice_sats", json!(0)),

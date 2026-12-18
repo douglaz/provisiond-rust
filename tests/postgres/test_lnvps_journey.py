@@ -878,9 +878,9 @@ class LnvpsJourneyTests(unittest.TestCase):
         # OVR-20 / CNF-374 / CNF-375: one external fixture payment, one machine.
         with lnvps_database() as (journey, upstream):
             h, w, tenant = journey.h, journey.workflow, journey.tenant
+            # The payer's role reads the handoff view and nothing beneath it.
             h.sql("""GRANT USAGE ON SCHEMA provisiond TO observer;
-                GRANT SELECT ON provisiond.pay_first_steps TO observer;
-                GRANT SELECT (id, status, resolution) ON provisiond.operations TO observer;""")
+                GRANT SELECT ON provisiond.pay_first_payable TO observer;""")
             assert {p.name for p in w.credentials.iterdir()} == {w.account['credential_name']}
             body = dict(w.create_body(tenant), offer=journey.offer['id'], region=journey.offer['regions'][0],
                         ssh_public_keys=[journey.guest_key.with_suffix('.pub').read_text().strip()],
@@ -1201,6 +1201,53 @@ class LnvpsJourneyTests(unittest.TestCase):
         # LDG-39 (pvr-17vs): one split per provider account and invoice hash, whatever replays later.
         with self.late_btc_delivery(first_split=True):
             pass
+
+    @iteration_only
+    def test_disabling_the_pilot_withholds_the_payable_handoff(self):
+        # OVR-19 / OVR-20: with the pilot off, an approved but unsubmitted payment cannot be
+        # submitted and no new pilot order starts. Re-enabling needs a fresh approval.
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000) as (journey, upstream):
+            h, w, tenant = journey.h, journey.workflow, journey.tenant
+            op = payable_order(journey, 'pilot-disable')
+            approval = (op, upstream.invoice[0])
+            payer = SimulatedPayer(10_919, journey.payable_invoice)
+            before = journey.money_rows()
+            pilot = h.sql("SELECT descriptor->'internal_pilot' FROM provisiond.provider_accounts WHERE account='lab'")
+
+            def set_pilot(value):
+                w.stop_engine()
+                w.stop_api()
+                h.sql(f"""UPDATE provisiond.provider_accounts
+                    SET descriptor=jsonb_set(descriptor, '{{internal_pilot}}', $fixture${value}$fixture$)
+                    WHERE account='lab'""")
+                Workflow.launch_api(w)
+                w.start_engine()
+
+            # The stored flag withholds the handoff at once, before any restart.
+            h.sql("""UPDATE provisiond.provider_accounts
+                SET descriptor=jsonb_set(descriptor, '{internal_pilot}', 'false') WHERE account='lab'""")
+            self.assertIsNone(journey.payable_invoice(op))
+            self.assertEqual(payer.pay(op, approval, upstream.invoice), 'unrecorded')
+            # OVR-19: the deployment starts with a stated false and no cap.
+            set_pilot('false')
+            w.wait_status(op, 'needs_reconciliation')
+            self.assertIsNone(journey.payable_invoice(op))
+            self.assertEqual(payer.pay(op, approval, upstream.invoice), 'unrecorded')
+            self.assertEqual(payer.payments, {})
+            (offer,) = listed_offers(h)
+            body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
+                        max_commitment_sats=15_000)
+            refused = w.request('POST', '/v1/machines', body, tenant, 'pilot-off-create', status=400)
+            self.assertEqual(refused['error']['details']['reason'], 'offer_not_sellable')
+            self.assertEqual(upstream.requests['POST', '/api/v1/vm/custom-template', 200], 1)
+            self.assertEqual(journey.money_rows(), before)
+
+            # The suspended authorization stays unusable. A fresh approval pays the same invoice.
+            set_pilot(pilot)
+            self.assertEqual(journey.payable_invoice(op)['decoded']['payment_hash'], approval[1])
+            self.assertEqual(payer.pay(op, None, upstream.invoice), 'unapproved')
+            self.assertEqual(payer.pay(op, (op, upstream.invoice[0]), upstream.invoice), 'paid')
+            self.assertEqual(payer.payments, {approval[1]: 10_644})
 
     def test_payer_reserves_the_cap_including_fees(self):
         record = dict(encoded_invoice='fixture', decoded=dict(payment_hash='first', amount_msat=1000, network='regtest'))
