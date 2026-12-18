@@ -1053,9 +1053,14 @@ pub struct Payment {
 }
 
 impl Payment {
-    pub(crate) fn decoded_invoice(&self) -> Option<invoice::Invoice> {
-        let decoded = invoice::decode(self.invoice["lightning"].as_str()?)?;
-        (decoded.payment_hash == self.id).then_some(decoded)
+    pub(crate) fn decoded_invoice(&self) -> Option<invoice::InvoiceFields> {
+        let encoded = self.invoice["lightning"].as_str()?;
+        let fields = if self.is_paid {
+            invoice::paid_invoice_fields(encoded)?
+        } else {
+            invoice::decode(encoded)?.fields
+        };
+        (fields.payment_hash == self.id).then_some(fields)
     }
 }
 

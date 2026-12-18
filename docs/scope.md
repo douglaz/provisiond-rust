@@ -23,8 +23,9 @@ a previously claimed create still counts against the pilot until its outcome is 
 An opted-in account requires positive whole-satoshi ceilings for each invoice, UTC day and
 UTC month. Each payable verdict adds the decoded millisatoshis to gross spend at the PostgreSQL
 transaction's start instant. The record survives retention and restart. An open recovery incident
-withholds payer handoff. LNVPS invoices carry a recovered signing key, with the first payable
-invoice pinning the key for its account. Invoice lifetime is limited to 24 hours with up to
+withholds payer handoff. LNVPS invoices carry a recovered signing key. Confirmed payment of
+a payable invoice establishes account continuity, and the schema owner can record a verified
+key rotation. Invoice lifetime is limited to 24 hours with up to
 five minutes of future clock skew. See [OVR-21](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/00-overview.md#L613)
 and [D-112](decisions.md#d-112-utc-pilot-spend-and-invoice-guards).
 

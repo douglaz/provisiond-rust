@@ -16,7 +16,6 @@ class JourneyBuildIdentity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cache = root / 'cache'
-            targets = []
             for name in ('first', 'second'):
                 checkout = root / name
                 subprocess.run(['git', 'init', '-q', checkout], check=True)
@@ -26,7 +25,6 @@ class JourneyBuildIdentity(unittest.TestCase):
                 try:
                     os.chdir(checkout)
                     target = journey_target(cache)
-                    targets.append(target)
                     artifact = target / 'debug' / 'engine'
                     self.assertFalse(artifact.exists(), 'shared cache reused a foreign executable')
                     artifact.parent.mkdir(parents=True)
@@ -38,7 +36,6 @@ class JourneyBuildIdentity(unittest.TestCase):
                                          'shared cache reused an executable after a source edit')
                 finally:
                     os.chdir(original)
-            self.assertNotEqual(*targets)
 
 
 class ForegroundWorkers(unittest.TestCase):

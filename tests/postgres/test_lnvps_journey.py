@@ -154,9 +154,10 @@ def assert_create_disabled(w, tenant, body):
 # OVR-20 / PRV-51 / CNF-375. This wallet lives in the test controller.
 # The simulated provider reveals settlement only when the test publishes it.
 class SimulatedPayer:
-    def __init__(self, cap_sats, read_payable):
+    def __init__(self, cap_sats, read_payable, *, expected_payee=None):
         self.cap_sats = cap_sats
         self.read_payable = read_payable
+        self.expected_payee = expected_payee
         self.payments = {}
 
     def pay(self, operation, approval, invoice):
@@ -167,6 +168,8 @@ class SimulatedPayer:
         if record is None or record['encoded_invoice'] != encoded:
             return 'unrecorded'
         decoded = record['decoded']
+        if self.expected_payee is not None and decoded['payee_pubkey'] != self.expected_payee:
+            return 'unexpected_payee'
         if (decoded['payment_hash'], decoded['amount_msat'], decoded['network']) != (
                 payment_hash, amount_msat, 'regtest'):
             return 'mismatch'
@@ -271,6 +274,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                expires=expires, invoice=invoice, eur_rate=42_283,
                                payment_expires=None, balances=[],
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
+                               historical_payments=[],
                                before_invoice_read=lambda: None, before_payment_read=lambda: None)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
@@ -348,8 +352,9 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                 upstream.before_payment_read()
                 payment = dict(id=payment_hash, subscription_id=1, expires=upstream.payment_expires or expires,
                                is_paid=upstream.paid, data=dict(lightning=encoded))
-                total = 1 if upstream.payment_page_complete else 2
-                self.reply(200, dict(data=[payment], total=total, limit=50, offset=0))
+                payments = [payment, *upstream.historical_payments]
+                total = len(payments) + (not upstream.payment_page_complete)
+                self.reply(200, dict(data=payments, total=total, limit=50, offset=0))
                 return
             if self.path == '/api/v1/vm/1/renew':
                 upstream.before_invoice_read()
@@ -575,12 +580,12 @@ class SpendFixture:
                 'dedicated_payer',true,'operator_only',true))""")
         return label
 
-    def stage(self, account, instant, *, crossing=False, amount=10_643_000):
+    def stage(self, account, instant, *, crossing=False, amount=10_643_000, payee=None):
         op = uuid4()
         anchor = "now()+interval '2 seconds'" if crossing else 'NULL'
         # Start at the database entry after decoding. Driver tests exercise signed replies.
         expires = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
-        key = f'02{SECP_GENERATOR[0]:064x}'
+        key = payee or f'02{SECP_GENERATOR[0]:064x}'
         payload = json.dumps(dict(status='recorded', decoded=dict(
             payee_pubkey=key, payment_hash='12' * 32, amount_msat=amount, expires_at=expires)))
         self.h.sql(f"""BEGIN;
@@ -627,6 +632,83 @@ class SpendFixture:
 
 
 class PilotSpendTests(unittest.TestCase):
+    @iteration_only
+    def test_unpaid_first_payee_does_not_pin_the_account(self):
+        # PRV-51 steps 4–6: the external payer refuses the unexpected signing key.
+        with lnvps_database() as (journey, upstream):
+            h, w = journey.h, journey.workflow
+            expected = f'02{SECP_GENERATOR[0]:064x}'
+            payer = SimulatedPayer(10_001, journey.payable_invoice, expected_payee=expected)
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            upstream.invoice = simulated_invoice(now, signing_key=2, expiry=8)
+            upstream.payment_expires = (now + timedelta(seconds=8)).isoformat()
+            first = payable_order(journey, 'unexpected-payee')
+            self.assertEqual(payer.pay(first, (first, upstream.invoice[0]), upstream.invoice),
+                             'unexpected_payee')
+            w.wait_status(first, 'needs_reconciliation')
+            upstream.stage = 'absent'
+            eventually(lambda: journey.steps_for(first).get('resolution_read', {}).get('all_unpaid_expired'))
+            operator(w, f'/v1/operations/{first}/actions/resolve',
+                     dict(resolution='absent', operator_ref='fixture-unpaid-expiry'), 'unpaid-payee-absent')
+            retire(w, first)
+            eventually(lambda: not upstream.keys)
+            w.stop_engine()
+            w.start_engine()
+
+            upstream.payment_expires, upstream.renewal = None, True
+            upstream.invoice = simulated_invoice(datetime.now(timezone.utc), payment_hash='22' * 32)
+            second = submit_order(journey, 'expected-payee')
+            verdict = eventually(lambda: h.sql(f"SELECT status||':'||COALESCE(reason,'') "
+                                               f"FROM provisiond.pay_first_decisions "
+                                               f"WHERE operation_id='{second}'"))
+            self.assertEqual(verdict, 'payable:')
+            eventually(lambda: journey.payable_invoice(second))
+            self.assertEqual(payer.pay(second, (second, upstream.invoice[0]), upstream.invoice), 'paid')
+            upstream.paid, upstream.stage = True, 'delivered'
+            w.wait_status(second, 'succeeded')
+            self.assertEqual(h.sql("SELECT pubkey FROM provisiond.pay_first_active_payees WHERE provider_account='lab'"),
+                             expected)
+
+    @iteration_only
+    def test_confirmed_payee_refuses_other_keys_and_can_rotate(self):
+        # PRV-51: provider payment pins a key, and the owner can record a verified rotation.
+        with lnvps_database(pilot_cap=12_000) as (journey, upstream):
+            h, w = journey.h, journey.workflow
+            spend = SpendFixture(journey)
+            day = '2027-01-01T00:00:00Z'
+            other = f'02{point_add(SECP_GENERATOR, SECP_GENERATOR)[0]:064x}'
+            paid = spend.stage('lab', day)
+            self.assertTrue(spend.decide(paid))
+            h.sql(f"""INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
+                VALUES ('{paid}','payment',jsonb_build_object('status','paid','payment_hash',repeat('12',32)))""",
+                  role='app')
+            upstream.invoice = simulated_invoice(datetime.now(timezone.utc), signing_key=2)
+            wrong = submit_order(journey, 'different-payee')
+            self.assert_refused(journey, upstream, wrong, 'payee')
+            upstream.stage = 'absent'
+            operator(w, f'/v1/operations/{wrong}/actions/resolve',
+                     dict(resolution='abandoned', operator_ref='fixture-payee-refusal'), 'different-payee-abandoned')
+            eventually(lambda: not upstream.keys)
+            upstream.renewal = True
+            upstream.invoice = simulated_invoice(datetime.now(timezone.utc), payment_hash='44' * 32)
+            pending = payable_order(journey, 'before-payee-rotation')
+            self.assertEqual(h.sql("""SELECT to_regprocedure(
+                'provisiond.advance_pay_first_payee(text,bigint,text,text)') IS NOT NULL"""), 't')
+            active = h.sql("SELECT sequence FROM provisiond.pay_first_active_payees WHERE provider_account='lab'")
+            advance = f"SELECT provisiond.advance_pay_first_payee('lab',{active},'{other}','rotation-fixture')"
+            self.assertEqual(h.sql(advance, role='app', ok=False), '')
+            self.assertEqual(h.sql(advance, role='observer', ok=False), '')
+            self.assertTrue(h.sql(advance, role='migrator').isdigit())
+            self.assertEqual(h.sql(advance, role='migrator', ok=False), '')
+            self.assertIsNone(journey.payable_invoice(pending))
+            self.assertTrue(spend.decide(spend.stage('lab', day, payee=other)))
+            self.assertFalse(spend.decide(spend.stage('lab', day)))
+            self.assertEqual(h.sql("DELETE FROM provisiond.pay_first_payee_history WHERE sequence=" + active,
+                                   role='migrator', ok=False), '')
+            self.assertEqual(h.sql("""SELECT CASE WHEN payment_step IS NOT NULL THEN 'payment' ELSE operator_ref END
+                                       FROM provisiond.pay_first_payee_history ORDER BY sequence"""),
+                             'payment\nrotation-fixture')
+
     @iteration_only
     def test_cnf381_startup_validates_both_ceilings(self):
         # This standard BTC account starts with no opt-in and no pilot settings.
@@ -837,15 +919,12 @@ class PilotSpendTests(unittest.TestCase):
     @iteration_only
     def test_bolt11_refusals_never_reach_the_payer(self):
         cases = [
-            ('payee', dict(signing_key=2), 0),
             ('excessive_expiry', dict(expiry=86_401), 0),
             ('future_timestamp', {}, 3600),
             ('undecodable', dict(corrupt_signature=True), 0),
         ]
         for reason, options, offset in cases:
             with self.subTest(reason=reason), lnvps_database() as (journey, upstream):
-                journey.h.sql("INSERT INTO provisiond.pay_first_payees VALUES "
-                              f"('lab','02{SECP_GENERATOR[0]:064x}')")
                 upstream.invoice = simulated_invoice(datetime.now(timezone.utc) + timedelta(seconds=offset),
                                                      **options)
                 op = submit_order(journey, f'refuse-{reason}')
@@ -853,6 +932,29 @@ class PilotSpendTests(unittest.TestCase):
 
 
 class LnvpsJourneyTests(unittest.TestCase):
+    @iteration_only
+    def test_reconciliation_values_legacy_paid_sibling(self):
+        # PRV-51/STO-61: a complete provider listing values both confirmed payments.
+        with lnvps_database() as (journey, upstream):
+            w = journey.workflow
+            op = payable_order(journey, 'legacy-paid-sibling')
+            w.stop_engine()
+            old_hash, encoded, _ = simulated_invoice(
+                datetime.now(timezone.utc) - timedelta(days=1), 2_001,
+                payment_hash='33' * 32, corrupt_signature=True)
+            upstream.historical_payments = [dict(id=old_hash, subscription_id=1, expires=upstream.expires,
+                                                 is_paid=True, data=dict(lightning=encoded))]
+            upstream.paid = True
+            w.start_engine()
+            w.wait_status(op, 'needs_reconciliation')
+            read = eventually(lambda: journey.steps_for(op).get('resolution_read'))
+            self.assertEqual((read['paid_msat'], read['paid_amount_unconfirmed'],
+                              read['recorded_invoice_paid']), (10_002_001, False, True))
+            self.assertEqual(journey.h.sql("""
+                SELECT count(*) FROM provisiond.pay_first_payee_history k
+                JOIN provisiond.pay_first_steps s ON s.sequence=k.payment_step
+                WHERE k.provider_account='lab' AND s.step='resolution_read'"""), '1')
+
     @iteration_only
     def test_stop_lever_refuses_queued_simulator_order(self):
         # DOM-16 / OPS-43 / CNF-55: change only the persisted opt-in flag.

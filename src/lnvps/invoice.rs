@@ -19,8 +19,14 @@ impl Checksum for Bolt11Checksum {
 
 #[derive(Serialize)]
 pub(crate) struct Invoice {
-    pub payment_hash: String,
+    #[serde(flatten)]
+    pub fields: InvoiceFields,
     pub payee_pubkey: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct InvoiceFields {
+    pub payment_hash: String,
     pub amount_msat: Option<u64>,
     pub currency: &'static str,
     pub network: &'static str,
@@ -29,6 +35,36 @@ pub(crate) struct Invoice {
 }
 
 pub(crate) fn decode(encoded: &str) -> Option<Invoice> {
+    let checked = parse(encoded)?;
+    let (payload, signature) = checked.words.split_at(checked.signature_start);
+    let payee = recover_payee(&checked.hrp, payload, signature)?.to_encoded_point(true);
+    if checked
+        .tagged_payee
+        .is_some_and(|tag| tag != payee.as_bytes())
+    {
+        return None;
+    }
+    Some(Invoice {
+        fields: checked.fields,
+        payee_pubkey: lower_hex(payee.as_bytes()),
+    })
+}
+
+// PRV-51/STO-61: value entries the provider already reports as paid. Legacy
+// signatures may be unusable for key verification. This type carries no key.
+pub(super) fn paid_invoice_fields(encoded: &str) -> Option<InvoiceFields> {
+    Some(parse(encoded)?.fields)
+}
+
+struct CheckedInvoice {
+    fields: InvoiceFields,
+    hrp: String,
+    words: Vec<Fe32>,
+    signature_start: usize,
+    tagged_payee: Option<Vec<u8>>,
+}
+
+fn parse(encoded: &str) -> Option<CheckedInvoice> {
     let invoice = CheckedHrpstring::new::<Bolt11Checksum>(encoded).ok()?;
     let hrp = invoice.hrp().as_str().to_ascii_lowercase();
     let (network, amount) = [
@@ -78,14 +114,8 @@ pub(crate) fn decode(encoded: &str) -> Option<Invoice> {
     if !secret || !description {
         return None;
     }
-    let payee = recover_payee(&hrp, &words[..signature], &words[signature..])?;
-    let payee = payee.to_encoded_point(true);
-    if tagged_payee.is_some_and(|tag| tag != payee.as_bytes()) {
-        return None;
-    }
-    Some(Invoice {
+    let fields = InvoiceFields {
         payment_hash: hash?,
-        payee_pubkey: lower_hex(payee.as_bytes()),
         amount_msat,
         currency: "BTC",
         network,
@@ -94,6 +124,13 @@ pub(crate) fn decode(encoded: &str) -> Option<Invoice> {
             i64::try_from(timestamp.checked_add(expiry.unwrap_or(3600))?).ok()?,
             0,
         )?,
+    };
+    Some(CheckedInvoice {
+        fields,
+        hrp,
+        words,
+        signature_start: signature,
+        tagged_payee,
     })
 }
 

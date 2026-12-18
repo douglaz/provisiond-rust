@@ -419,13 +419,15 @@ fn cnf379_invoice_ceiling_uses_the_claimed_price_and_the_least_cap() {
     };
     let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
     let invoice = |amount_msat, network| invoice::Invoice {
-        payment_hash: TRIAL_HASH.into(),
         payee_pubkey: String::new(),
-        amount_msat,
-        currency: "BTC",
-        network,
-        timestamp: now,
-        expires_at: now + TimeDelta::hours(1),
+        fields: invoice::InvoiceFields {
+            payment_hash: TRIAL_HASH.into(),
+            amount_msat,
+            currency: "BTC",
+            network,
+            timestamp: now,
+            expires_at: now + TimeDelta::hours(1),
+        },
     };
     let refusal = |terms: &Terms, amount, network| {
         invoice_refusal(
@@ -778,13 +780,15 @@ fn invoice_time_policy_checks_the_second_at_each_boundary() {
     ] {
         let timestamp = now + TimeDelta::seconds(offset);
         let invoice = invoice::Invoice {
-            payment_hash: TRIAL_HASH.into(),
             payee_pubkey: String::new(),
-            amount_msat: Some(10_643_000),
-            currency: "BTC",
-            network: "regtest",
-            timestamp,
-            expires_at: timestamp + TimeDelta::seconds(lifetime),
+            fields: invoice::InvoiceFields {
+                payment_hash: TRIAL_HASH.into(),
+                amount_msat: Some(10_643_000),
+                currency: "BTC",
+                network: "regtest",
+                timestamp,
+                expires_at: timestamp + TimeDelta::seconds(lifetime),
+            },
         };
         assert_eq!(
             invoice_refusal(
