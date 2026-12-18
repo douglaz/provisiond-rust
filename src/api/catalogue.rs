@@ -45,7 +45,11 @@ impl State {
             r"SELECT COALESCE(jsonb_agg(jsonb_build_object(
                     'account', a.provider_account, 'offers', COALESCE(l.offers, '[]'::jsonb),
                     'read_at', provisiond.wire_time(l.read_at), 'rate', r.value,
-                    'rate_available', r.available
+                    'rate_available', r.available,
+                    'effective_visibility', ceil(COALESCE((
+                        SELECT max(extract(epoch FROM o.observed_at-o.dispatched_at))
+                        FROM provisiond.provider_observations o WHERE o.provider_account=a.provider_account
+                    ), 0))
                 ) ORDER BY a.provider_account), '[]'::jsonb)::text
                 FROM provisiond.tenant_provider_accounts a
                 JOIN provisiond.provider_account_status s USING (provider_account)
@@ -85,7 +89,12 @@ impl State {
                 }
                 continue;
             }
-            offers.extend(offer_rows(account, descriptor, row, now)?);
+            // PRV-36/STO-53: use the same effective wind-down window as admission.
+            let descriptor = pricing::with_visibility(
+                descriptor,
+                row["effective_visibility"].as_i64().unwrap_or(0),
+            );
+            offers.extend(offer_rows(account, &descriptor, row, now)?);
         }
         Ok(if named.is_some() {
             json!({"offers":offers})

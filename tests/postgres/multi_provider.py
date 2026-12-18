@@ -353,10 +353,22 @@ class SelectionCases:
         w.h.sql(f"DELETE FROM provisiond.channel_closures WHERE provider_account='{A}'")
         self.admit('closed-channel', A, reserve=43)
         w.h.sql(f"""INSERT INTO provisiond.provider_observations VALUES
-            ('{A}',gen_random_uuid(),transaction_timestamp()-interval '2 seconds',transaction_timestamp())""")
-        self.refusal('effective-runway-floor', 400, 'invalid_request',
-                     dict(field='/runway_seconds', min_runway_seconds=8), False,
-                     dict(self.body, runway_seconds=7))
+            ('{A}',gen_random_uuid(),transaction_timestamp()-interval '1.5 seconds',transaction_timestamp())""")
+        error = self.refusal('effective-runway-floor', 400, 'invalid_request',
+                             dict(field='/runway_seconds', min_runway_seconds=8), False,
+                             dict(self.body, runway_seconds=7))
+        # WIR-29/30, PRV-36: both catalogue routes use the same account-local
+        # observed visibility as WIR-17 admission.
+        quotes = {quote['provider_account']: quote for quote in w.request('GET', PROVIDERS, tenant=t)['offers']}
+        (quote,) = w.request('GET', f'{PROVIDERS}/{A}/offers', tenant=t)['offers']
+        assert quotes[A] == quote
+        floor = quote['min_runway_seconds']
+        assert floor == error['details']['min_runway_seconds'], (quote, error)
+        assert quotes[B]['min_runway_seconds'] == 7
+        assert (quote['setup_fee_sats'], quote['first_unit_sats'], quote['recurring_price']['amount_sats']) == (20, 11, 11)
+        # The runway plus wind-down rounds to one additional satoshi at this rate.
+        self.admit('catalogue-effective-runway', A, body=dict(self.body, provider_account=A, runway_seconds=floor),
+                   reserve=quote['setup_fee_sats'] + quote['first_unit_sats'] + 1)
 
     def bound(self, operation, requests, acceptances, status):
         w = self.w

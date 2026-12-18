@@ -7370,12 +7370,15 @@ The request fingerprint is taken before the selected account is filled into the
 stored worker request. The operation, summary and views use the same account.
 
 The WIR-29 catalogue uses WIR-30 row rendering for each assigned healthy account.
+Both customer routes use the account's PRV-36 effective visibility from
+STO-53 observations, as create admission does. The journey checks the widened
+runway floor and admits a purchase at that floor using the quoted prices.
 An account without a listing, listing capability or usable quote contributes no
 offer rows. The per-account route retains its capability and rate responses.
 The operator listener returns configured accounts with status.
 
-With Rust 1.97.1 and PostgreSQL 18.6, the focused command
+With Rust 1.97.1 and PostgreSQL 18.7, the focused command
 `python3 tests/postgres/harness.py --phase journey --case journey_multi_provider --jobs 1 --seed 20261124`
-exited 0 with 49 recorded checks and six completed steps on the tested working
+exited 0 with 50 recorded checks and six completed steps on the tested working
 tree. The [sanitized run summary](../evidence/m12b/selection.json) records the
 source digest, timings, catalogue and provider-effect counts.

@@ -1,15 +1,15 @@
 {
   "specification_commit": "8b8102bdaa696acc9d99ff9525f64cad3b9efa18",
-  "implementation_base": "7606bf398f2993895316673c1ebedf4756f44047",
-  "tested_source_sha256": "eabcfe5af16689531a40804e3208e9ac1b140606a430086450023d044f3bb7d0",
+  "implementation_base": "2eb227b250c9b16c4554b9c922f3da3c18c0e0dd",
+  "tested_source_sha256": "ef5fb305a43417d4af589bb23398fe587dea572a78cdbee36abef655d4ae9a9f",
   "checkout": "working tree",
   "rust": "1.97.1",
-  "postgresql": "18.6",
+  "postgresql": "18.7",
   "result": "pass",
   "exit_status": 0,
   "seed": 20261124,
-  "wall_seconds": 23.592,
-  "check_count": 49,
+  "wall_seconds": 12.757,
+  "check_count": 50,
   "checks": [
     {
       "check": "merged_catalogue",
@@ -27,6 +27,21 @@
       "result": "pass",
       "with_cap": true,
       "without_cap": true
+    },
+    {
+      "check": "effective-runway-floor",
+      "result": "pass",
+      "details": {
+        "field": "/runway_seconds",
+        "min_runway_seconds": 8
+      },
+      "unchanged": true
+    },
+    {
+      "check": "catalogue-effective-runway",
+      "result": "pass",
+      "account": "sim-a",
+      "reserved_sats": 32
     },
     {
       "check": "bound_needs_reconciliation",
