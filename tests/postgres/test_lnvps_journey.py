@@ -1,13 +1,16 @@
 """Offline checks for the stop lever and the LNVPS journey."""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
@@ -20,6 +23,7 @@ from journey import LNVPS_INVOICE_QUERY, Journey, LnvpsJourney, LnvpsWorkflow, a
 from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
 from w5 import snapshot
 from w6 import deletion, operation_state, operator
+from w7 import bootstrap, establish, promote, wait_for_recovery_checkout
 from workflow import Workflow
 
 
@@ -176,17 +180,70 @@ class SimulatedPayer:
         return 'paid'
 
 
-def simulated_invoice(now, amount_msat=10_000_000):
-    # BOLT11-shaped regtest data for the loopback provider. The dummy signature
-    # makes it suitable only for this fixture, which simulates payment.
+# Public fixture scalars for the loopback signer. Payment stays in SimulatedPayer.
+SECP_FIELD = 2**256 - 2**32 - 977
+SECP_ORDER = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141
+SECP_GENERATOR = (0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798,
+                  0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8)
+
+
+def point_add(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    x, y = a
+    u, v = b
+    if x == u and (y + v) % SECP_FIELD == 0:
+        return None
+    num, den = (3 * x * x, 2 * y) if a == b else (v - y, u - x)
+    slope = num * pow(den, -1, SECP_FIELD) % SECP_FIELD
+    new_x = (slope**2 - x - u) % SECP_FIELD
+    return new_x, (slope * (x - new_x) - y) % SECP_FIELD
+
+
+def fixture_signature(message, key):
+    digest = sha256(message).digest()
+    nonce = int.from_bytes(sha256(key.to_bytes(32, 'big') + digest).digest(), 'big') % SECP_ORDER
+    point, current, bits = None, SECP_GENERATOR, nonce
+    while bits:
+        if bits & 1:
+            point = point_add(point, current)
+        current = point_add(current, current)
+        bits >>= 1
+    x, y = point
+    r = x % SECP_ORDER
+    s = (int.from_bytes(digest, 'big') + r * key) * pow(nonce, -1, SECP_ORDER) % SECP_ORDER
+    recovery = (2 if x >= SECP_ORDER else 0) | (y & 1)
+    if s > SECP_ORDER // 2:
+        s = SECP_ORDER - s
+        recovery ^= 1
+    return r.to_bytes(32, 'big') + s.to_bytes(32, 'big') + bytes([recovery])
+
+
+def simulated_invoice(now, amount_msat=10_000_000, *, expiry=3600, signing_key=1,
+                      payment_hash='11' * 32, corrupt_signature=False):
     alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
     hrp = f'lnbcrt{amount_msat * 10}p'
-    payment_hash = '11' * 32
-    words = [(int(now.timestamp()) >> shift) & 31 for shift in range(30, -1, -5)]
-    digest = int(payment_hash, 16) << 4
-    words += [alphabet.index('p'), 1, 20] + [(digest >> shift) & 31 for shift in range(255, -1, -5)]
+
+    def digits(value, width):
+        return [(value >> shift) & 31 for shift in range((width - 1) * 5, -1, -5)]
+
+    words = digits(int(now.timestamp()), 7)
+    words += [alphabet.index('p'), 1, 20] + digits(int(payment_hash, 16) << 4, 52)
     words += [alphabet.index('s'), 1, 20] + [0] * 52
-    words += [alphabet.index('d'), 0, 2, 12, 4] + [0] * 104
+    words += [alphabet.index('d'), 0, 2, 12, 4]
+    lifetime = digits(expiry, max(1, (expiry.bit_length() + 4) // 5))
+    words += [alphabet.index('x'), 0, len(lifetime)] + lifetime
+    payload = 0
+    for word in words:
+        payload = (payload << 5) | word
+    bits = len(words) * 5
+    payload = (payload << (-bits % 8)).to_bytes((bits + 7) // 8, 'big')
+    signature = fixture_signature(hrp.encode() + payload, signing_key)
+    if corrupt_signature:
+        signature = signature[:-1] + bytes([4])
+    words += digits(int.from_bytes(signature, 'big'), 104)
     checksum = 1
     expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
     for word in expanded + words + [0] * 6:
@@ -203,17 +260,18 @@ def simulated_invoice(now, amount_msat=10_000_000):
 def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available=True,
                    pilot_cap=None, invoice_msat=10_000_000, late_delivery=False, reject_delete=False,
                    evidence='pilot', rate_age=timedelta(0), lose_invoice_reply=False,
-                   standard_throttle_gb=None, price_msat=10_000_000):
+                   standard_throttle_gb=None, price_msat=10_000_000,
+                   daily_ceiling=100_000, monthly_ceiling=200_000):
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
     invoice = simulated_invoice(now, invoice_msat)
-    payment_hash, encoded, _ = invoice
     # CNF-379/380 fixture: 42,283 EUR/BTC is 1,000,000/42,283 sats per cent.
     upstream = SimpleNamespace(stage='incomplete' if paid else 'absent', keys={}, deleted_keys=[],
                                vm_delete_started=False, paid=paid, renewal=True, requests=Counter(),
                                expires=expires, invoice=invoice, eur_rate=42_283,
+                               payment_expires=None, balances=[],
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
-                               before_payment_read=lambda: None)
+                               before_invoice_read=lambda: None, before_payment_read=lambda: None)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
@@ -245,7 +303,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         # OVR-20 / D-110: the pilot admission record approves the basis. PRV-13b evidence for
         # the throttle sits in that record or in the account's provider-notes evidence.
         account_overrides['internal_pilot'] = dict(
-            max_invoice_sats=pilot_cap, dedicated_payer=True, operator_only=True,
+            max_invoice_sats=pilot_cap, max_daily_invoice_sats=daily_ceiling,
+            max_monthly_invoice_sats=monthly_ceiling, dedicated_payer=True, operator_only=True,
             eur_rate=dict(source='lnvps_exchange_rate', max_age_seconds=900,
                           offers=['custom:monthly-fixture'], approval='fixture admission record'))
         terms = [dict(offer='custom:monthly-fixture', throttled_no_overage_gb=500, billed_overage=False,
@@ -283,17 +342,20 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             self.wfile.write(encoded)
 
         def do_GET(self):
+            payment_hash, encoded, _ = upstream.invoice
             stage = upstream.stage
             if self.path == '/api/v1/subscriptions/1/payments':
                 upstream.before_payment_read()
-                payment = dict(id=payment_hash, subscription_id=1, expires=expires,
+                payment = dict(id=payment_hash, subscription_id=1, expires=upstream.payment_expires or expires,
                                is_paid=upstream.paid, data=dict(lightning=encoded))
                 total = 1 if upstream.payment_page_complete else 2
                 self.reply(200, dict(data=[payment], total=total, limit=50, offset=0))
                 return
-            if self.path == '/api/v1/vm/1/renew' and lose_invoice_reply:
-                self.reply(503, None)
-                return
+            if self.path == '/api/v1/vm/1/renew':
+                upstream.before_invoice_read()
+                if lose_invoice_reply:
+                    self.reply(503, None)
+                    return
             if stage == 'unpaid':
                 machine = unpaid_vm
             else:
@@ -304,7 +366,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                 '/api/v1/ssh-key': keys,
                 '/api/v1/vm': [machine] if stage == 'delivered' else [],
                 '/api/v1/vm/templates': catalogue,
-                '/api/v1/account/credit': dict(balances=[], auto_apply=False),
+                '/api/v1/account/credit': dict(balances=upstream.balances, auto_apply=False),
                 '/api/v1/payment-methods': list(saved_methods),
                 '/api/v1/exchange-rate': dict(base='BTC', rates=dict(EUR=upstream.eur_rate),
                                               updated=upstream.rate_updated),
@@ -409,12 +471,17 @@ def listed_offers(h):
         "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
 
 
-def payable_order(journey, key):
+def submit_order(journey, key):
     w, tenant = journey.workflow, journey.tenant
     (offer,) = listed_offers(w.h)
     body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
                 max_commitment_sats=15_000)
     op = str(UUID(w.request('POST', '/v1/machines', body, tenant, key, status=202)['id']))
+    return op
+
+
+def payable_order(journey, key):
+    op = submit_order(journey, key)
     eventually(lambda: journey.payable_invoice(op))
     return op
 
@@ -477,6 +544,312 @@ def account_passes(w, count=2):
     """Wait for whole reconciliation passes that started after this call."""
     seen = len(w.events('engine', 'account_pass_complete'))
     eventually(lambda: len(w.events('engine', 'account_pass_complete')) >= seen + count)
+
+
+class SpendFixture:
+    """Use the deployed decision function with a clock installed only in this database."""
+
+    def __init__(self, journey, *, instant='2027-01-01T00:00:00Z'):
+        self.journey = journey
+        self.h = journey.h
+        self.h.sql(f"""CREATE TABLE fixture.decision_clock (
+                operation_id uuid PRIMARY KEY, instant timestamptz NOT NULL, anchor timestamptz);
+            CREATE FUNCTION fixture.decision_instant(transaction_time timestamptz, op uuid)
+                RETURNS timestamptz LANGUAGE sql STABLE AS $$
+                SELECT COALESCE((SELECT CASE WHEN anchor IS NULL THEN instant
+                    ELSE instant + (transaction_time-anchor) END FROM fixture.decision_clock
+                    WHERE operation_id=op), '{instant}'::timestamptz) $$;
+            GRANT SELECT ON fixture.decision_clock TO app;
+            DO $clock$
+            DECLARE
+                definition text := pg_get_functiondef('provisiond.record_pay_first_decision(uuid)'::regprocedure);
+            BEGIN
+                ASSERT position(':= now();' IN definition)>0, 'decision clock must be transaction-start time';
+                EXECUTE replace(definition, ':= now();', ':= fixture.decision_instant(now(), op);');
+            END $clock$;""")
+
+    def account(self, label, day, month):
+        self.h.sql(f"""INSERT INTO provisiond.provider_accounts(account,assignable,descriptor)
+            SELECT '{label}',false,jsonb_build_object('internal_pilot',jsonb_build_object(
+                'max_invoice_sats',12000,'max_daily_invoice_sats',{day},'max_monthly_invoice_sats',{month},
+                'dedicated_payer',true,'operator_only',true))""")
+        return label
+
+    def stage(self, account, instant, *, crossing=False, amount=10_643_000):
+        op = uuid4()
+        anchor = "now()+interval '2 seconds'" if crossing else 'NULL'
+        # Start at the database entry after decoding. Driver tests exercise signed replies.
+        expires = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        key = f'02{SECP_GENERATOR[0]:064x}'
+        payload = json.dumps(dict(status='recorded', decoded=dict(
+            payee_pubkey=key, payment_hash='12' * 32, amount_msat=amount, expires_at=expires)))
+        self.h.sql(f"""BEGIN;
+            INSERT INTO provisiond.pay_first_orders(operation_id,tenant_id,provider_account,native_currency)
+                VALUES('{op}','{self.journey.tenant['tenant_id']}','{account}','BTC');
+            INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome) VALUES
+                ('{op}','invoice_requested','{{"basis":{{"admission_cap_msat":12000000}}}}'),
+                ('{op}','invoice',$invoice${payload}$invoice$);
+            INSERT INTO fixture.decision_clock VALUES('{op}','{instant}',{anchor});
+            COMMIT;""")
+        return op
+
+    def decide(self, op):
+        return self.h.sql(f"""SELECT provisiond.record_pay_first_decision('{op}');""", role='app') == 't'
+
+    def evidence(self, op):
+        return json.loads(self.h.sql(f"""SELECT json_build_array(provider_account,
+            to_char(decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+            decoded_amount_msat,status,reason) FROM provisiond.pay_first_decisions
+            WHERE operation_id='{op}'""") or 'null')
+
+    @contextmanager
+    def lock(self, account):
+        h = self.h
+        command = ['psql', '-XAt', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-p',
+                   str(h.ports[0]), '-U', 'administrator', 'postgres']
+        with subprocess.Popen(command, env=h.env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as client:
+            client.stdin.write(f"BEGIN;\nSELECT account FROM provisiond.provider_accounts "
+                               f"WHERE account='{account}' FOR UPDATE;\n")
+            client.stdin.flush()
+            assert [client.stdout.readline().strip() for _ in range(2)] == ['BEGIN', account]
+            try:
+                yield
+            finally:
+                client.stdin.write('COMMIT;\n\\q\n')
+                client.stdin.flush()
+                assert client.wait(timeout=5) == 0
+
+    def wait_for_decisions(self, count):
+        eventually(lambda: self.h.sql("""SELECT count(*) FROM pg_stat_activity
+            WHERE usename='app' AND wait_event_type='Lock'
+            AND query LIKE 'SELECT provisiond.record_pay_first_decision%'""") == str(count))
+
+
+class PilotSpendTests(unittest.TestCase):
+    @iteration_only
+    def test_cnf381_startup_validates_both_ceilings(self):
+        # This standard BTC account starts with no opt-in and no pilot settings.
+        with lnvps_database() as (journey, _):
+            h, w = journey.h, journey.workflow
+            w.stop_engine()
+            valid = dict(max_invoice_sats=12_000, max_daily_invoice_sats=21_285,
+                         max_monthly_invoice_sats=31_929, dedicated_payer=True, operator_only=True)
+            for name in ('max_daily_invoice_sats', 'max_monthly_invoice_sats'):
+                for value in (None, 0, -1, 1.5):
+                    with self.subTest(ceiling=name, value=value):
+                        pilot = dict(valid, **{name: value})
+                        if value is None:
+                            pilot.pop(name)
+                        h.sql(f"""UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(
+                            descriptor,'{{internal_pilot}}','{json.dumps(pilot)}') WHERE account='lab'""")
+                        child = w.start('engine', dict(PROVISIOND_PROVIDER_SIMULATOR='',
+                                                        CREDENTIALS_DIRECTORY=str(w.credentials)))
+                        self.assertEqual(child.wait(timeout=10), 1)
+                        self.assertIn('invalid LNVPS internal_pilot', child.error.read_text())
+
+    @iteration_only
+    def test_cnf381_day_boundary_and_concurrent_decisions(self):
+        with lnvps_database() as (journey, _):
+            spend = SpendFixture(journey)
+            last = '2027-01-08T23:59:59Z'
+            midnight = '2027-01-09T00:00:00Z'
+            for label, cap, expected in [('day-low', 21_285, False), ('day-exact', 21_286, True)]:
+                with self.subTest(day=cap):
+                    account = spend.account(label, cap, 31_929)
+                    self.assertTrue(spend.decide(spend.stage(account, last)))
+                    if expected:
+                        over = spend.stage(account, last, amount=10_643_001)
+                        self.assertFalse(spend.decide(over))
+                        self.assertEqual(spend.evidence(over)[-1], 'daily_ceiling')
+                    op = spend.stage(account, last)
+                    self.assertEqual(spend.decide(op), expected)
+                    if not expected:
+                        self.assertEqual(spend.evidence(op)[-2:], ['refused', 'daily_ceiling'])
+                    op = spend.stage(account, midnight)
+                    self.assertTrue(spend.decide(op))
+                    self.assertEqual(spend.evidence(op)[:4], [account, midnight, 10_643_000, 'payable'])
+            independent = spend.account('day-independent', 21_285, 31_929)
+            self.assertTrue(spend.decide(spend.stage(independent, last)))
+            race = spend.account('day-race', 21_285, 31_929)
+            left, right = (spend.stage(race, last) for _ in range(2))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                with spend.lock(race):
+                    pending = [pool.submit(spend.decide, op) for op in (left, right)]
+                    spend.wait_for_decisions(2)
+                self.assertEqual(sorted(result.result() for result in pending), [False, True])
+
+    @iteration_only
+    def test_cnf381_gross_survives_unpaid_expiry_and_absent(self):
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000,
+                            daily_ceiling=21_285, monthly_ceiling=31_929) as (journey, upstream):
+            spend = SpendFixture(journey)
+            h, w = journey.h, journey.workflow
+            timestamp = datetime.now(timezone.utc).replace(microsecond=0)
+            upstream.invoice = simulated_invoice(timestamp, 10_643_000, expiry=8)
+            upstream.payment_expires = (timestamp + timedelta(seconds=8)).isoformat()
+            first = payable_order(journey, 'unpaid-spend')
+            w.wait_status(first, 'needs_reconciliation')
+            self.assertIsNone(journey.payable_invoice(first))
+            day = '2027-01-01T15:00:00Z'
+            self.assertFalse(spend.decide(spend.stage('lab', day)))
+            upstream.stage = 'absent'
+            path = f'/v1/operations/{first}/actions/resolve'
+            body = dict(resolution='absent', operator_ref='fixture-unpaid-expiry')
+            eventually(lambda: journey.steps_for(first).get('resolution_read', {}).get('all_unpaid_expired'))
+            operator(w, path, body, 'unpaid-absent')
+            self.assertEqual(h.sql(f"SELECT resolution FROM provisiond.operations WHERE id='{first}'"), 'absent')
+            retire(w, first)
+            w.stop_engine()
+            w.start_engine()
+            op = spend.stage('lab', day)
+            self.assertFalse(spend.decide(op))
+            self.assertEqual(spend.evidence(op)[-2:], ['refused', 'daily_ceiling'])
+            self.assertEqual(spend.evidence(first)[2:4], [10_643_000, 'payable'])
+
+    @iteration_only
+    def test_cnf381_gross_survives_payment_debit_refund_and_delete_credit(self):
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000,
+                            daily_ceiling=21_285, monthly_ceiling=31_929) as (journey, upstream):
+            spend = SpendFixture(journey)
+            h, w = journey.h, journey.workflow
+            day = '2027-01-01T15:00:00Z'
+            first = payable_order(journey, 'paid-spend')
+            payer = SimulatedPayer(11_000, journey.payable_invoice)
+            self.assertEqual(payer.pay(first, (first, upstream.invoice[0]), upstream.invoice), 'paid')
+            upstream.paid, upstream.stage = True, 'delivered'
+            w.wait_status(first, 'succeeded')
+            (machine,) = snapshot(w, first)['machines']
+            self.assertIsNotNone(machine['first_unit_debit_id'])
+            self.assertFalse(spend.decide(spend.stage('lab', day)))
+
+            # Refund outside the simulated dedicated payer and its gross payment record.
+            self.assertGreater(payer.payments[upstream.invoice[0]], 0)
+            upstream.paid = False
+            self.assertFalse(spend.decide(spend.stage('lab', day)))
+
+            deleted = deletion(w, journey.tenant, machine['id'], 'spend-delete')
+            eventually(lambda: upstream.vm_delete_started)
+            upstream.balances = [dict(currency='BTC', balance=1000)]
+            upstream.stage = 'gone'
+            w.wait_status(deleted, 'succeeded')
+            credit = journey.steps_for(deleted)['provider_credit']
+            self.assertEqual((credit['balances'], credit['refund']), (upstream.balances, False))
+            self.assertFalse(spend.decide(spend.stage('lab', day)))
+            self.assertEqual(spend.evidence(first)[2:4], [10_643_000, 'payable'])
+
+            eventually(lambda: not upstream.keys)
+            upstream.stage, upstream.renewal = 'absent', True
+            upstream.invoice = simulated_invoice(datetime.now(timezone.utc), 10_643_000,
+                                                 payment_hash='22' * 32)
+            next_op = submit_order(journey, 'held-by-gross')
+            w.wait_status(next_op, 'needs_reconciliation')
+            self.assertEqual(spend.evidence(next_op)[-2:], ['refused', 'daily_ceiling'])
+            self.assertIsNone(journey.payable_invoice(next_op))
+            account_passes(w)
+            self.assertEqual(upstream.requests['GET', '/api/v1/vm/1/renew', 200], 2)
+
+    @iteration_only
+    def test_cnf382_month_boundary_retention_and_restart(self):
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000,
+                            daily_ceiling=12_000, monthly_ceiling=31_928) as (journey, upstream):
+            h, w = journey.h, journey.workflow
+            spend = SpendFixture(journey)
+            first = payable_order(journey, 'month-first')
+            payer = SimulatedPayer(11_000, journey.payable_invoice)
+            self.assertEqual(payer.pay(first, (first, upstream.invoice[0]), upstream.invoice), 'paid')
+            upstream.paid, upstream.stage = True, 'delivered'
+            w.wait_status(first, 'succeeded')
+            self.assertEqual(spend.evidence(first), ['lab', '2027-01-01T00:00:00Z', 10_643_000, 'payable', None])
+
+            self.assertTrue(spend.decide(spend.stage('lab', '2027-01-02T00:00:00Z')))
+            third = spend.stage('lab', '2027-01-03T00:00:00Z')
+            self.assertFalse(spend.decide(third))
+            self.assertEqual(spend.evidence(third)[-1], 'monthly_ceiling')
+
+            # Retire the first operation while a decision from the old month waits on its account.
+            boundary = '2027-02-01T00:00:00Z'
+            held = spend.stage('lab', boundary, crossing=True)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with spend.lock('lab'):
+                    decision = pool.submit(spend.decide, held)
+                    spend.wait_for_decisions(1)
+                    self.assertEqual(h.sql(f"SELECT (clock_timestamp()<anchor)::text "
+                                           f"FROM fixture.decision_clock WHERE operation_id='{held}'"), 'true')
+                    eventually(lambda: h.sql(f"SELECT clock_timestamp()>=anchor FROM fixture.decision_clock "
+                                              f"WHERE operation_id='{held}'") == 't')
+                    retire(w, first)
+                    self.assertEqual(spend.evidence(first), ['lab', '2027-01-01T00:00:00Z',
+                                                            10_643_000, 'payable', None])
+                self.assertFalse(decision.result())
+            evidence = spend.evidence(held)
+            self.assertTrue(evidence[1].startswith('2027-01-31T23:59:'))
+            self.assertEqual(evidence[-1], 'monthly_ceiling')
+
+            w.stop_engine()
+            w.start_engine()
+            self.assertFalse(spend.decide(spend.stage('lab', '2027-01-04T00:00:00Z')))
+            fresh = spend.stage('lab', boundary)
+            self.assertTrue(spend.decide(fresh))
+            self.assertEqual(spend.evidence(fresh)[:4], ['lab', boundary, 10_643_000, 'payable'])
+
+    @iteration_only
+    def test_cnf382_lossless_promotion_refuses_while_incident_open(self):
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000,
+                            daily_ceiling=12_000, monthly_ceiling=31_929) as (journey, _):
+            h, w = journey.h, journey.workflow
+            spend = SpendFixture(journey)
+            first = payable_order(journey, 'promotion-first')
+            retained = spend.evidence(first)
+            self.assertEqual(retained[2:4], [10_643_000, 'payable'])
+            second = spend.stage('lab', '2027-01-02T00:00:00Z')
+            h.wait_for_standby_flush()
+            promote(w)
+            self.assertEqual(spend.evidence(first), retained)
+            bootstrap(w)
+            wait_for_recovery_checkout(h)
+            incident, _ = establish(w)
+            self.assertEqual(h.sql("SELECT id FROM provisiond.recovery_incidents WHERE closed_at IS NULL"), incident)
+            self.assertFalse(spend.decide(second))
+            self.assertEqual(spend.evidence(second)[-2:], ['refused', 'recovery_incident'])
+
+    @iteration_only
+    def test_cnf382_disabling_after_claim_records_refused(self):
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000) as (journey, upstream):
+            h = journey.h
+
+            def disable():
+                h.sql("""UPDATE provisiond.provider_accounts
+                    SET descriptor=jsonb_set(descriptor,'{internal_pilot}','false') WHERE account='lab'""")
+
+            upstream.before_invoice_read = disable
+            op = submit_order(journey, 'disabled-after-claim')
+            self.assert_refused(journey, upstream, op, 'pilot_disabled_or_invalid')
+
+    def assert_refused(self, journey, upstream, op, reason):
+        decision = eventually(lambda: journey.h.sql(f"SELECT status||':'||COALESCE(reason,'') "
+            f"FROM provisiond.pay_first_decisions WHERE operation_id='{op}'"))
+        self.assertEqual(decision, f'refused:{reason}')
+        journey.workflow.wait_status(op, 'needs_reconciliation')
+        self.assertIsNone(journey.payable_invoice(op))
+        self.assertEqual(upstream.requests['GET', '/api/v1/vm/1/renew', 200], 1)
+
+    @iteration_only
+    def test_bolt11_refusals_never_reach_the_payer(self):
+        cases = [
+            ('payee', dict(signing_key=2), 0),
+            ('excessive_expiry', dict(expiry=86_401), 0),
+            ('future_timestamp', {}, 3600),
+            ('undecodable', dict(corrupt_signature=True), 0),
+        ]
+        for reason, options, offset in cases:
+            with self.subTest(reason=reason), lnvps_database() as (journey, upstream):
+                journey.h.sql("INSERT INTO provisiond.pay_first_payees VALUES "
+                              f"('lab','02{SECP_GENERATOR[0]:064x}')")
+                upstream.invoice = simulated_invoice(datetime.now(timezone.utc) + timedelta(seconds=offset),
+                                                     **options)
+                op = submit_order(journey, f'refuse-{reason}')
+                self.assert_refused(journey, upstream, op, reason)
 
 
 class LnvpsJourneyTests(unittest.TestCase):
@@ -1387,10 +1760,15 @@ class LnvpsJourneyTests(unittest.TestCase):
                 'unknown pilot key': dict(pilot, extra=None),
             }
             invalid_pilots.update({case: dict(pilot, eur_rate=value) for case, value in invalid_rates.items()})
+            for field in ('max_daily_invoice_sats', 'max_monthly_invoice_sats'):
+                invalid_pilots[f'{field} missing'] = {k: v for k, v in pilot.items() if k != field}
+                for bad in (0, -1, 1.5, 1.0, '1', (2**63 - 1) // 1000 + 1):
+                    invalid_pilots[f'{field} {bad!r}'] = dict(pilot, **{field: bad})
             for case, value in invalid_pilots.items():
                 with self.subTest(pilot=case):
                     set_pilot(value)
                     self.assertFalse(visible('observer'))
+                    self.assertFalse(visible('app'))
 
             for value in (dict(pilot, eur_rate=None),
                           dict(pilot, max_invoice_sats=max_cap, eur_rate=dict(rate, max_age_seconds=max_age))):
@@ -1415,7 +1793,8 @@ class LnvpsJourneyTests(unittest.TestCase):
                 queued = w.request('POST', '/v1/machines', body, tenant, 'btc-pilot-dispatch', status=202)
                 op = str(UUID(queued['id']))
                 w.wait_status(op, 'queued')
-                pilot = dict(max_invoice_sats=dispatch_cap, dedicated_payer=True, operator_only=True)
+                pilot = dict(max_invoice_sats=dispatch_cap, max_daily_invoice_sats=100_000,
+                             max_monthly_invoice_sats=200_000, dedicated_payer=True, operator_only=True)
                 if dispatch_cap is not None:
                     set_pilot(pilot)
                 w.start_engine()
@@ -1426,10 +1805,16 @@ class LnvpsJourneyTests(unittest.TestCase):
                 expected_cap_msat = None if dispatch_cap is None else dispatch_cap * 1000
                 self.assertEqual(basis['dispatch_cap_msat'], expected_cap_msat)
 
-                for state, value in [('lowered', dict(pilot, max_invoice_sats=9_999)), ('disabled', False)]:
+                valid = dict(pilot, max_invoice_sats=9_999)
+                invalid = {key: value for key, value in valid.items() if key != 'max_daily_invoice_sats'}
+                for state, value, visible in [
+                    ('lowered', valid, dispatch_cap is None),
+                    ('invalid', invalid, False),
+                    ('disabled', False, dispatch_cap is None),
+                ]:
                     with self.subTest(pilot=state):
                         set_pilot(value)
-                        self.assertEqual(journey.payable_invoice(op) is not None, dispatch_cap is None)
+                        self.assertEqual(journey.payable_invoice(op) is not None, visible)
 
     def test_payer_reserves_the_cap_including_fees(self):
         record = dict(encoded_invoice='fixture', decoded=dict(payment_hash='first', amount_msat=1000, network='regtest'))

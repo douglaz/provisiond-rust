@@ -11,6 +11,8 @@ const DEFAULT_DELETE_SECONDS: u64 = 30;
 #[serde(deny_unknown_fields)]
 struct Pilot {
     max_invoice_sats: u64,
+    max_daily_invoice_sats: u64,
+    max_monthly_invoice_sats: u64,
     dedicated_payer: bool,
     operator_only: bool,
     #[serde(default)]
@@ -40,8 +42,8 @@ impl EurBasis {
 }
 
 fn pilot(config: &Value) -> anyhow::Result<Option<Pilot>> {
-    // OVR-19: an omitted or false `internal_pilot` is off and states no cap. The opt-in is
-    // the record that carries its required `max_invoice_sats`.
+    // OVR-19/21: an omitted or false `internal_pilot` is off. An opt-in must
+    // state a per-invoice cap and both UTC spend ceilings.
     let record = match config.get("internal_pilot") {
         None | Some(Value::Bool(false)) => return Ok(None),
         Some(record) => record,
@@ -53,6 +55,9 @@ fn pilot(config: &Value) -> anyhow::Result<Option<Pilot>> {
             p.max_invoice_sats
                 .checked_mul(1000)
                 .is_some_and(|msat| msat > 0)
+                && [p.max_daily_invoice_sats, p.max_monthly_invoice_sats]
+                    .into_iter()
+                    .all(|sats| (1..=i64::MAX as u64 / 1000).contains(&sats))
                 && p.dedicated_payer
                 && p.operator_only
                 && p.eur_rate.as_ref().is_none_or(|basis| {

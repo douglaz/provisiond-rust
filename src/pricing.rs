@@ -697,6 +697,23 @@ pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // PayFirstPilot.payableLimitMsat: exact BTC minor units and the least live cap.
+    #[test]
+    fn pay_first_pilot_mirror_uses_the_least_limit_at_one_msat() {
+        let rate = json!({"currency":"BTC","minor_scale":11,"rate_num":1,"rate_den":1000});
+        let offer = json!({"currency":"BTC","recurring_price":"0.00010643001","setup_fee":"0"});
+        for (caps, limit) in [
+            ([None, None], 10_643_001),
+            ([Some(10_643_000), Some(10_643_001)], 10_643_000),
+            ([Some(10_643_001), Some(10_643_000)], 10_643_000),
+        ] {
+            assert_eq!(
+                invoice_basis(&offer, &rate, caps).unwrap()["limit_msat"],
+                limit
+            );
+        }
+    }
+
     use super::*;
     #[test]
     fn native_exact() {
@@ -823,7 +840,9 @@ mod tests {
             .unwrap()
             .remove("traffic_evidence");
         assert!(!sellable(&offer, &descriptor));
-        descriptor["internal_pilot"] = json!({"traffic_evidence":[evidence("s1", 500)]});
+        descriptor["internal_pilot"] = json!({"max_invoice_sats":12_000,
+            "max_daily_invoice_sats":21_285,"max_monthly_invoice_sats":31_929,
+            "dedicated_payer":true,"operator_only":true,"traffic_evidence":[evidence("s1", 500)]});
         assert!(
             sellable(&offer, &descriptor),
             "pilot admission record evidence"

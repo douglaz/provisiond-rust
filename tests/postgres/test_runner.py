@@ -2,12 +2,43 @@
 import json
 import fcntl
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from runner import children,worker_slot,port_pool
+from runner import children, journey_target, worker_slot, port_pool
+
+
+class JourneyBuildIdentity(unittest.TestCase):
+    def test_shared_cache_keeps_checkout_and_source_artifacts_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / 'cache'
+            targets = []
+            for name in ('first', 'second'):
+                checkout = root / name
+                subprocess.run(['git', 'init', '-q', checkout], check=True)
+                source = checkout / 'source.rs'
+                source.write_text('first revision')
+                original = Path.cwd()
+                try:
+                    os.chdir(checkout)
+                    target = journey_target(cache)
+                    targets.append(target)
+                    artifact = target / 'debug' / 'engine'
+                    self.assertFalse(artifact.exists(), 'shared cache reused a foreign executable')
+                    artifact.parent.mkdir(parents=True)
+                    artifact.write_text(name)
+                    self.assertEqual(journey_target(cache), target)
+                    if name == 'second':
+                        source.write_text('next revision')
+                        self.assertFalse((journey_target(cache) / 'debug' / 'engine').exists(),
+                                         'shared cache reused an executable after a source edit')
+                finally:
+                    os.chdir(original)
+            self.assertNotEqual(*targets)
 
 
 class ForegroundWorkers(unittest.TestCase):

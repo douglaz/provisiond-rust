@@ -4,7 +4,7 @@ use super::{CommitOutcome, Store};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 
-const MIGRATIONS: [(&str, i64, bool); 9] = [
+const MIGRATIONS: [(&str, i64, bool); 10] = [
     (include_str!("../../migrations/0001-core.sql"), 1, true),
     (
         include_str!("../../migrations/0002-local-service.sql"),
@@ -39,6 +39,11 @@ const MIGRATIONS: [(&str, i64, bool); 9] = [
     ),
     (
         include_str!("../../migrations/0009-pay-first-evidence.sql"),
+        5,
+        true,
+    ),
+    (
+        include_str!("../../migrations/0010-pilot-spend-ceilings.sql"),
         5,
         true,
     ),
@@ -202,7 +207,7 @@ impl Store {
     pub async fn compatible_schema_for(&self, binary: &str) -> Result<()> {
         let session = self.read_session().await?;
         let supported = format!(
-            "{binary} supports schema range {MIN_SCHEMA_VERSION}..={SCHEMA_VERSION}, shared-row semantics {SEMANTIC_VERSION}, contract steps 1..=5 and 9, and rollback floor 5"
+            "{binary} supports schema range {MIN_SCHEMA_VERSION}..={SCHEMA_VERSION}, shared-row semantics {SEMANTIC_VERSION}, contract steps 1..=5 and 9..=10, and rollback floor 5"
         );
         ensure!(
             session

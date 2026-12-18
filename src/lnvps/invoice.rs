@@ -1,7 +1,9 @@
 //! PRV-51: read the BOLT11 fields used by the invoice gate.
 use bech32::{Bech32, Checksum, Fe32, Fe32IterExt, primitives::decode::CheckedHrpstring};
 use chrono::{DateTime, Utc};
+use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 pub(super) const NETWORKS: &[&str] = &["bitcoin", "regtest", "testnet", "signet", "simnet"];
 
@@ -18,6 +20,7 @@ impl Checksum for Bolt11Checksum {
 #[derive(Serialize)]
 pub(crate) struct Invoice {
     pub payment_hash: String,
+    pub payee_pubkey: String,
     pub amount_msat: Option<u64>,
     pub currency: &'static str,
     pub network: &'static str,
@@ -51,6 +54,7 @@ pub(crate) fn decode(encoded: &str) -> Option<Invoice> {
     let mut secret = false;
     let mut description = false;
     let mut expiry = None;
+    let mut tagged_payee = None;
     while !fields.is_empty() {
         let [tag, high, low, rest @ ..] = fields else {
             return None;
@@ -62,9 +66,11 @@ pub(crate) fn decode(encoded: &str) -> Option<Invoice> {
             's' if !secret && hash_shape(value) => secret = true,
             'd' if !description && valid_description(value) => description = true,
             'h' if !description && hash_shape(value) => description = true,
-            'n' if value.len() != 53 => return None,
+            'n' if tagged_payee.is_none() && value.len() == 53 && value[52].to_u8() & 1 == 0 => {
+                tagged_payee = Some(value.iter().copied().fes_to_bytes().collect::<Vec<_>>());
+            }
             'x' if expiry.is_none() => expiry = Some(integer(value)?),
-            'p' | 's' | 'd' | 'h' | 'x' => return None,
+            'p' | 's' | 'd' | 'h' | 'n' | 'x' => return None,
             _ => {}
         }
         fields = remaining;
@@ -72,8 +78,14 @@ pub(crate) fn decode(encoded: &str) -> Option<Invoice> {
     if !secret || !description {
         return None;
     }
+    let payee = recover_payee(&hrp, &words[..signature], &words[signature..])?;
+    let payee = payee.to_encoded_point(true);
+    if tagged_payee.is_some_and(|tag| tag != payee.as_bytes()) {
+        return None;
+    }
     Some(Invoice {
         payment_hash: hash?,
+        payee_pubkey: lower_hex(payee.as_bytes()),
         amount_msat,
         currency: "BTC",
         network,
@@ -83,6 +95,29 @@ pub(crate) fn decode(encoded: &str) -> Option<Invoice> {
             0,
         )?,
     })
+}
+
+fn signature_digest(hrp: &str, words: &[Fe32]) -> [u8; 32] {
+    let padded: Vec<_> = words
+        .iter()
+        .copied()
+        .chain([Fe32::Q; 2])
+        .fes_to_bytes()
+        .take((words.len() * 5).div_ceil(8))
+        .collect();
+    let mut digest = Sha256::new();
+    digest.update(hrp);
+    digest.update(padded);
+    digest.finalize().into()
+}
+
+fn recover_payee(hrp: &str, fields: &[Fe32], signature: &[Fe32]) -> Option<VerifyingKey> {
+    let bytes: Vec<_> = signature.iter().copied().fes_to_bytes().collect();
+    let (&last, compact) = bytes.split_last()?;
+    let recovery = RecoveryId::try_from(last).ok()?;
+    let signature = Signature::from_slice(compact).ok()?;
+    // k256 verifies with the recovered key and refuses noncanonical high-S signatures.
+    VerifyingKey::recover_from_prehash(&signature_digest(hrp, fields), &signature, recovery).ok()
 }
 
 fn integer(words: &[Fe32]) -> Option<u64> {
@@ -95,23 +130,21 @@ fn integer(words: &[Fe32]) -> Option<u64> {
 }
 
 fn payment_hash(words: &[Fe32]) -> Option<String> {
-    use std::fmt::Write as _;
-
     if !hash_shape(words) {
         return None;
     }
-    let mut hash = String::with_capacity(64);
-    let mut bits = 0;
-    let mut buffer = 0_u16;
-    for word in words {
-        buffer = (buffer << 5) | u16::from(word.to_u8());
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            write!(&mut hash, "{:02x}", (buffer >> bits) as u8).ok()?;
-        }
+    let bytes: Vec<_> = words.iter().copied().fes_to_bytes().collect();
+    Some(lower_hex(&bytes))
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut hex, "{byte:02x}").expect("write to String");
     }
-    Some(hash)
+    hex
 }
 
 fn hash_shape(words: &[Fe32]) -> bool {
@@ -128,22 +161,21 @@ fn valid_description(words: &[Fe32]) -> bool {
 }
 
 fn parse_amount(amount: &str) -> Option<u64> {
+    // BOLT11 denotes amounts in pico-BTC. Check that representation before
+    // converting to whole millisatoshis, as the independent invoice reader does.
     let (digits, multiplier) = match amount.as_bytes().last()? {
-        b'm' => (amount.get(..amount.len() - 1)?, 100_000_000),
-        b'u' => (amount.get(..amount.len() - 1)?, 100_000),
-        b'n' => (amount.get(..amount.len() - 1)?, 100),
-        b'p' => (amount.get(..amount.len() - 1)?, 0),
-        b'0'..=b'9' => (amount, 100_000_000_000),
+        b'm' => (amount.get(..amount.len() - 1)?, 1_000_000_000),
+        b'u' => (amount.get(..amount.len() - 1)?, 1_000_000),
+        b'n' => (amount.get(..amount.len() - 1)?, 1_000),
+        b'p' => (amount.get(..amount.len() - 1)?, 1),
+        b'0'..=b'9' => (amount, 1_000_000_000_000),
         _ => return None,
     };
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let number = digits.parse::<u64>().ok().filter(|n| *n > 0)?;
-    if multiplier == 0 {
-        return (number % 10 == 0).then_some(number / 10);
-    }
-    number.checked_mul(multiplier)
+    let pico = digits.parse::<u64>().ok()?.checked_mul(multiplier)?;
+    (pico > 0 && pico % 10 == 0).then_some(pico / 10)
 }
 
 #[cfg(test)]
