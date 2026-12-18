@@ -12,7 +12,7 @@ from threading import Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, mock_open, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import harness
 from harness import Harness, eventually
@@ -53,6 +53,8 @@ def paid_reserve_after_worker(journey, upstream):
           claim_number=1, about_to_order_at='{marked}', mutation_wait_ended_at='{marked}' WHERE id='{op}';
         INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome,recorded_at)
           SELECT '{op}', key, value, '{marked}' FROM jsonb_each('{json.dumps(history)}'::jsonb);
+        INSERT INTO provisiond.pay_first_orders(operation_id,tenant_id,provider_account,native_currency)
+          SELECT id, tenant_id, provider_account, 'BTC' FROM provisiond.operations WHERE id='{op}';
         COMMIT;""")
     w.start_engine()
 
@@ -201,7 +203,7 @@ def simulated_invoice(now, amount_msat=10_000_000):
 def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available=True,
                    pilot_cap=None, invoice_msat=10_000_000, late_delivery=False, reject_delete=False,
                    evidence='pilot', rate_age=timedelta(0), lose_invoice_reply=False,
-                   standard_throttle_gb=None):
+                   standard_throttle_gb=None, price_msat=10_000_000):
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
     invoice = simulated_invoice(now, invoice_msat)
@@ -212,7 +214,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                expires=expires, invoice=invoice, eur_rate=42_283,
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
-                    cost_plan=dict(currency='BTC', amount=10_000_000, interval_amount=1, interval_type='month'))
+                    cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
     account_overrides = {}
     if standard_throttle_gb is not None:
@@ -384,7 +386,13 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                             journey.top_up()
                     else:
                         journey.offer, = listed_offers(h)
-                        journey.customer()
+                        if price_msat == 10_000_000:
+                            journey.customer()
+                        else:
+                            # customer() expects the whole-satoshi quote. Fund this tenant the same way.
+                            journey.enrol()
+                            journey.fund()
+                            journey.top_up()
                     yield journey, upstream
                 finally:
                     server.shutdown()
@@ -399,16 +407,74 @@ def listed_offers(h):
         "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
 
 
-def pay_eur_pilot(journey, upstream, key):
+def payable_order(journey, key):
     w, tenant = journey.workflow, journey.tenant
     (offer,) = listed_offers(w.h)
     body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
                 max_commitment_sats=15_000)
     op = str(UUID(w.request('POST', '/v1/machines', body, tenant, key, status=202)['id']))
     eventually(lambda: journey.payable_invoice(op))
+    return op
+
+
+def pay_eur_pilot(journey, upstream, key):
+    op = payable_order(journey, key)
     payer = SimulatedPayer(10_919, journey.payable_invoice)
     assert payer.pay(op, (op, upstream.invoice[0]), upstream.invoice) == 'paid'
     return op
+
+
+def retire(w, op):
+    """STO-33: age only this operation's receipts and wait for retention to prune its row."""
+    w.h.sql(f"""UPDATE provisiond.idempotency_records SET expires_at=clock_timestamp()-interval '1 second'
+               WHERE resource_kind='operation' AND resource_id='{op}'""")
+    eventually(lambda: w.h.sql(f"""SELECT (SELECT count(*) FROM provisiond.operations WHERE id='{op}')
+        ||':'||(SELECT count(*) FROM provisiond.retired_operations WHERE id='{op}')""") == '0:1')
+
+
+def order_coverage(h):
+    """STO-61/LDG-75: the retained attribution, each order's matched cost and uncovered accrual."""
+    coverage = json.loads(h.sql("""SELECT jsonb_build_object(
+        'orders',(SELECT COALESCE(jsonb_object_agg(operation_id,to_jsonb(a)),'{}')
+                  FROM provisiond.pay_first_attribution a),
+        'costs',(SELECT COALESCE(jsonb_agg(jsonb_build_array(
+                    operation_id,record,cause,currency,native_minor,month,discharged)),'[]')
+                 FROM provisiond.pay_first_order_costs),
+        'uncovered',(SELECT COALESCE(jsonb_agg(jsonb_build_array(provider_account,currency,month,native_minor)),'[]')
+                     FROM provisiond.pay_first_uncovered_cost))::text"""))
+    coverage['costs'].sort()
+    return coverage
+
+
+def unpaid_order(h, paid, native_minor):
+    """LDG-75 fixture: another order of the same tenant whose invoice stays unpaid. Its cost is
+    an estimate of the kind recorded before only confirmed payments opened deficiencies."""
+    op, payment_hash = str(uuid4()), '22' * 32
+    order = order_coverage(h)['orders'][paid]
+    basis = order['basis']
+    steps = dict(order=dict(vm_id='2', subscription_id='2'), invoice_requested=dict(basis=basis),
+                 invoice=dict(provider_payment_id=payment_hash,
+                              decoded=dict(order['invoice'], payment_hash=payment_hash)),
+                 payable=dict(status='payable'))
+    h.sql(f"""BEGIN;
+        INSERT INTO provisiond.pay_first_orders(operation_id,tenant_id,provider_account,native_currency)
+          VALUES('{op}','{order['tenant_id']}','lab','{basis['currency']}');
+        INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
+          SELECT '{op}', key, value FROM jsonb_each('{json.dumps(steps)}'::jsonb);
+        INSERT INTO provisiond.operator_deficiencies(provider_account,subject_kind,subject_id,operation_id,
+            cause,absorbed_seconds,native_minor,currency,rate_num,rate_den,idempotency_key)
+          VALUES('lab','operation','{op}','{op}','unrecoverable_first_unit',0,{native_minor},
+            '{basis['currency']}',{basis['rate_num']},{basis['rate_den']},
+            'unrecoverable_first_unit:lab:{payment_hash}');
+        COMMIT;""")
+    return op, h.sql(f"""SELECT to_char(opened_at AT TIME ZONE 'UTC','YYYY-MM')
+        FROM provisiond.operator_deficiencies WHERE operation_id='{op}'""")
+
+
+def account_passes(w, count=2):
+    """Wait for whole reconciliation passes that started after this call."""
+    seen = len(w.events('engine', 'account_pass_complete'))
+    eventually(lambda: len(w.events('engine', 'account_pass_complete')) >= seen + count)
 
 
 class LnvpsJourneyTests(unittest.TestCase):
@@ -891,6 +957,135 @@ class LnvpsJourneyTests(unittest.TestCase):
                     insufficient_funds_sats=9_999, provider_orders=orders, provider_invoices=invoices,
                     recorded_only=True, new_create_refused=True, provider_gone_http_status=404,
                     operation_keys_deleted=len(upstream.deleted_keys))
+
+    @iteration_only
+    def test_msat_btc_order_keeps_its_own_cost_and_key_through_retention(self):
+        # LDG-4 (pvr-c8g1), STO-61 / LDG-75 (pvr-17vs), PRV-9 (pvr-tb4o).
+        with lnvps_database(price_msat=10_000_001, invoice_msat=10_000_001) as (journey, upstream):
+            h, w, tenant = journey.h, journey.workflow, journey.tenant
+            payment_hash = upstream.invoice[0]
+            self.assertEqual((journey.offer['recurring_price'], journey.offer['sellable']),
+                             ('0.00010000001', True))
+            (quote,) = w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers']
+            self.assertEqual(quote['first_unit_sats'], 10_001)
+            before = journey.money_rows()
+            op = payable_order(journey, 'msat-order')
+            accepted = snapshot(w, op)['operation']['request_summary']
+            rate = accepted['offer']['accepted_terms']['rate']
+            self.assertEqual((rate['minor_scale'], rate['rate_num'], rate['rate_den'], rate['source']),
+                             (11, 1, 1000, 'btc_unit_identity'))
+            self.assertEqual((accepted['first_unit']['native_minor'], accepted['first_unit']['sats']),
+                             (10_000_001, 10_001))
+            history = journey.steps_for(op)
+            basis = history['invoice_requested']['basis']
+            self.assertEqual(
+                [basis[key] for key in ('currency', 'minor_scale', 'period_minor', 'setup_minor', 'rate_num',
+                                        'rate_den', 'ceiling_msat', 'limit_msat', 'rounding_rule_version')],
+                ['BTC', 11, 10_000_001, 0, 1, 1000, 10_000_001, 10_000_001, 'exact-msat'])
+            self.assertEqual(history['invoice']['decoded']['amount_msat'], 10_000_001)
+            payer = SimulatedPayer(10_002, journey.payable_invoice)
+            self.assertEqual(payer.pay(op, (op, payment_hash), upstream.invoice), 'paid')
+            # PRV-9: only the registration the create recorded is attributable to it.
+            upstream.keys.update({2: op, 3: 'operator-fixture'})
+            upstream.stage, upstream.paid = 'delivered', True
+            w.wait_status(op, 'succeeded')
+            (machine,) = snapshot(w, op)['machines']
+            (debit,) = appended_ledger(before, journey.money_rows())
+            self.assertEqual(
+                [debit[key] for key in ('kind', 'amount_sats', 'native_minor', 'native_currency',
+                                        'rate_num', 'rate_den', 'rate_source')],
+                ['first_unit_debit', -10_001, 10_000_001, 'BTC', 1, 1000, 'btc_unit_identity'])
+            self.assertEqual(journey.steps_for(op)['payment']['amount_msat'], 10_000_001)
+
+            # LDG-75: the payment discharges this order only. The unpaid order of the same
+            # tenant, account and currency stays accrued.
+            other, month = unpaid_order(h, op, 10_000_001)
+            paid_cost = [op, 'ledger_entry', 'first_unit_debit', 'BTC', 10_000_001, debit['created_at'][:7], True]
+            unpaid_cost = [other, 'deficiency', 'unrecoverable_first_unit', 'BTC', 10_000_001, month, False]
+            coverage = order_coverage(h)
+            self.assertEqual(coverage['costs'], sorted([paid_cost, unpaid_cost]))
+            self.assertEqual(coverage['uncovered'], [['lab', 'BTC', month, 10_000_001]])
+            order = coverage['orders'][op]
+            self.assertEqual(
+                [order[key] for key in ('provider_account', 'native_currency', 'provider_vm',
+                                        'provider_subscription', 'paid_msat', 'discharged')],
+                ['lab', 'BTC', '1', '1', 10_000_001, True])
+            self.assertEqual((order['basis'], order['invoice']['payment_hash'], order['invoice']['amount_msat']),
+                             (basis, payment_hash, 10_000_001))
+            self.assertEqual((coverage['orders'][other]['paid_msat'], coverage['orders'][other]['discharged']),
+                             (None, False))
+
+            # STO-61: pruning the operation row changes none of it, across a restart.
+            retire(w, op)
+            w.stop_engine()
+            w.start_engine()
+            account_passes(w)
+            self.assertEqual(order_coverage(h), coverage)
+            self.assertEqual(upstream.deleted_keys, [], 'PRV-9 retains a key the provider VM still uses')
+
+            deleted = deletion(w, tenant, machine['id'], 'msat-delete')
+            eventually(lambda: upstream.vm_delete_started)
+            upstream.stage = 'gone'
+            w.wait_status(deleted, 'succeeded')
+            eventually(lambda: upstream.deleted_keys == [1])
+            account_passes(w)
+            self.assertEqual(upstream.deleted_keys, [1], 'the retired create still owns its unbound key')
+            self.assertEqual(upstream.keys, {2: op, 3: 'operator-fixture'},
+                             'PRV-9 retains registrations without ownership evidence')
+            # LDG-4: the BTC leg read no exchange rate and opened no outage.
+            self.assertEqual(h.sql("SELECT count(*) FROM provisiond.rates WHERE currency='BTC'"), '0')
+            self.assertEqual(h.sql("SELECT string_agg(cause,',') FROM provisiond.operator_deficiencies"),
+                             'unrecoverable_first_unit')
+            self.assertEqual(order_coverage(h), coverage)
+
+    @iteration_only
+    def test_btc_create_admitted_in_micro_btc_settles_at_its_identity(self):
+        # LDG-4 / D-111 (pvr-c8g1): a create admitted before the millisatoshi unit keeps its rate.
+        with lnvps_database() as (journey, upstream):
+            h, w, tenant = journey.h, journey.workflow, journey.tenant
+            body = dict(w.create_body(tenant), offer=journey.offer['id'], region=journey.offer['regions'][0],
+                        max_commitment_sats=15_000)
+            w.stop_engine()
+            before = journey.money_rows()
+            op = str(UUID(w.request('POST', '/v1/machines', body, tenant, 'micro-btc-order', status=202)['id']))
+            summary = snapshot(w, op)['operation']['request_summary']
+            rate = summary['offer']['accepted_terms']['rate']
+            self.assertEqual((rate['minor_scale'], rate['rate_num'], rate['rate_den']), (11, 1, 1000))
+            rate.update(minor_scale=6, rate_num=100, rate_den=1)
+            for charge in (summary['first_unit'], summary['setup_fee']):
+                if 'rate_num' in charge:
+                    charge.update(native_minor=charge['native_minor'] // 100_000, rate_num=100, rate_den=1)
+            self.assertEqual(summary['first_unit']['native_minor'], 100)
+            h.sql(f"UPDATE provisiond.operations SET request_summary=$fixture${json.dumps(summary)}$fixture$ "
+                  f"WHERE id='{op}'")
+            w.start_engine()
+            payable = eventually(lambda: journey.payable_invoice(op))
+            self.assertEqual(payable['decoded']['amount_msat'], 10_000_000)
+            basis = journey.steps_for(op)['invoice_requested']['basis']
+            self.assertEqual(
+                [basis[key] for key in ('minor_scale', 'period_minor', 'rate_num', 'rate_den', 'ceiling_msat')],
+                [6, 100, 100, 1, 10_000_000])
+
+            # Recovery: a restart between the recorded invoice and its payment.
+            w.stop_engine()
+            w.start_engine()
+            w.wait_status(op, 'needs_reconciliation')
+            payer = SimulatedPayer(10_001, journey.payable_invoice)
+            self.assertEqual(payer.pay(op, (op, upstream.invoice[0]), upstream.invoice), 'paid')
+            upstream.stage, upstream.paid = 'delivered', True
+            eventually(lambda: journey.steps_for(op).get('resolution_read', {}).get('machine'))
+            operator(w, f'/v1/operations/{op}/actions/resolve',
+                     dict(resolution='observed', external_id='1', operator_ref='micro-btc'), 'micro-btc-observed')
+            (debit,) = appended_ledger(before, journey.money_rows())
+            self.assertEqual(
+                [debit[key] for key in ('kind', 'amount_sats', 'native_minor', 'rate_num', 'rate_den')],
+                ['first_unit_debit', -10_000, 100, 100, 1])
+            # The micro-BTC row reads as the same 10,000,000 msat cost, discharged by its payment.
+            coverage = order_coverage(h)
+            self.assertEqual(coverage['costs'], [[op, 'ledger_entry', 'first_unit_debit', 'BTC', 10_000_000,
+                                                  debit['created_at'][:7], True]])
+            self.assertEqual(coverage['uncovered'], [])
+            self.assertEqual(h.sql('SELECT count(*) FROM provisiond.operator_deficiencies'), '0')
 
     def test_payer_reserves_the_cap_including_fees(self):
         record = dict(encoded_invoice='fixture', decoded=dict(payment_hash='first', amount_msat=1000, network='regtest'))

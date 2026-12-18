@@ -208,6 +208,17 @@ impl Transaction {
         if running.is_empty() {
             return Ok(false);
         }
+        // STO-61/STO-37: the order's attribution outlives its operation row.
+        self.rows(
+            "INSERT INTO provisiond.pay_first_orders(operation_id,tenant_id,provider_account,native_currency)
+             SELECT id,tenant_id,provider_account,
+                    request_summary->'offer'->'accepted_terms'->'offer'->>'currency'
+             FROM provisiond.operations
+             WHERE id=$1::text::uuid AND kind='create' AND provider_account IS NOT NULL
+             ON CONFLICT DO NOTHING RETURNING operation_id",
+            &[&id],
+        )
+        .await?;
         let content = outcome.to_string();
         self.rows(
             "INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
@@ -318,7 +329,8 @@ impl Transaction {
         Ok(())
     }
 
-    /// PRV-9: match the registered key ID and account against durable ownership.
+    /// PRV-9/STO-61: match the registered key ID and account against the order's retained
+    /// ownership, which outlives the operation row. An unsettled operation licenses nothing.
     /// The result carries the ordered VM ID when an order reply was retained.
     pub(crate) async fn pay_first_ssh_cleanup(
         &mut self,
@@ -329,13 +341,14 @@ impl Transaction {
         let rows = self
             .rows(
                 "SELECT COALESCE(vm.outcome->>'vm_id','')
-                 FROM provisiond.pay_first_steps k
-                 LEFT JOIN provisiond.operations o ON o.id=k.operation_id
+                 FROM provisiond.pay_first_orders p
+                 JOIN provisiond.pay_first_steps k
+                     ON k.operation_id=p.operation_id AND k.step='ssh_key' AND k.outcome->>'id'=$3
                  LEFT JOIN provisiond.pay_first_steps vm
-                     ON vm.operation_id=k.operation_id AND vm.step='order'
-                 WHERE k.operation_id=$1::text::uuid AND k.step='ssh_key' AND k.outcome->>'id'=$3
-                   AND ((o.provider_account=$2 AND o.kind='create' AND o.status IN ('succeeded','failed'))
-                        OR (o.id IS NULL AND k.outcome->>'provider_account'=$2))",
+                     ON vm.operation_id=p.operation_id AND vm.step='order'
+                 WHERE p.operation_id=$1::text::uuid AND p.provider_account=$2
+                   AND NOT EXISTS (SELECT 1 FROM provisiond.operations o
+                       WHERE o.id=p.operation_id AND o.status NOT IN ('succeeded','failed'))",
                 &[&operation, &account, &key_id],
             )
             .await?;
@@ -360,8 +373,8 @@ impl Transaction {
             // A create recorded before the STO-61 basis keeps the BTC unit identity.
             let currency = self
                 .rows(
-                    "SELECT request_summary->'offer'->'accepted_terms'->'rate'->>'currency'
-                     FROM provisiond.operations WHERE id=$1::text::uuid",
+                    "SELECT native_currency FROM provisiond.pay_first_orders
+                     WHERE operation_id=$1::text::uuid",
                     &[&id],
                 )
                 .await?

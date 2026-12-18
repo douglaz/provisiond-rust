@@ -12,8 +12,8 @@ from scenarios import prepare, Probe
 from harness import eventually
 
 
-# STO-12/13: expected history for the offline schema-7 release.
-RELEASE_HISTORY = [[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 5], [7, 5]]
+# STO-12/13: expected history for the offline schema-8 release.
+RELEASE_HISTORY = [[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 5], [7, 5], [8, 5]]
 RELEASE_VERSION, RELEASE_SEMANTICS = RELEASE_HISTORY[-1]
 
 
