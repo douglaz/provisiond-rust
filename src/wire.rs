@@ -222,6 +222,10 @@ pub fn unknown(v: &Value, allowed: &[&str]) -> Vec<String> {
 
 /// API-13/15, PRV-8/10: one validator for admission and OPS-23 repetition.
 pub fn validate_create(v: &Value, min_runway: i64) -> Result<(), Error> {
+    validate_create_fields(v, Some(min_runway))
+}
+
+pub(crate) fn validate_create_fields(v: &Value, min_runway: Option<i64>) -> Result<(), Error> {
     let mut bad = unknown(
         v,
         &[
@@ -239,7 +243,11 @@ pub fn validate_create(v: &Value, min_runway: i64) -> Result<(), Error> {
             "provider_options",
         ],
     );
+    // WIR-17: an absent account delegates selection. A present value still must be a string.
     for (k, max) in [("provider_account", 256), ("offer", 256), ("hostname", 253)] {
+        if k == "provider_account" && v.get(k).is_none() {
+            continue;
+        }
         if !v[k]
             .as_str()
             .is_some_and(|s| !s.is_empty() && s.chars().count() <= max && !s.contains(['\r', '\n']))
@@ -252,7 +260,7 @@ pub fn validate_create(v: &Value, min_runway: i64) -> Result<(), Error> {
     }
     if !v["runway_seconds"]
         .as_i64()
-        .is_some_and(|n| n >= min_runway)
+        .is_some_and(|n| min_runway.is_none_or(|min| n >= min))
     {
         bad.push(pointer("runway_seconds"));
     }
@@ -305,10 +313,11 @@ pub fn validate_create(v: &Value, min_runway: i64) -> Result<(), Error> {
     if !v["provider_options"].is_object() {
         bad.push(pointer("provider_options"));
     }
-    let runway_bad = bad.contains(&pointer("runway_seconds"));
     least(bad).map_err(|mut e| {
-        if runway_bad && e.0["details"]["field"] == "/runway_seconds" {
-            e.0["details"]["min_runway_seconds"] = json!(min_runway);
+        if let Some(min) = min_runway {
+            if e.0["details"]["field"] == "/runway_seconds" {
+                e.0["details"]["min_runway_seconds"] = json!(min);
+            }
         }
         e
     })

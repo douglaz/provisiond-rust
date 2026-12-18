@@ -23,7 +23,7 @@ STALE_BUILD = 'blocking check needs current build output. Run bash tools/warm.sh
 BLOCKING_CLEANUP_SECONDS = 20
 
 PHASES=['w1','checks','commits','regressions','corrections','core','workflow',
-        'default-workflow','w5','w6','w7','controls']
+        'w5','w6','w7','controls','journey']
 DEFAULT_JOBS=6
 
 

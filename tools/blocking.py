@@ -123,13 +123,14 @@ def blocking(target, prepared, gate_target, end):
         return 124
 
 
-def run_in_dev_shell(end):
+def run_checks(end):
     if end - time.monotonic() <= REPORT_SECONDS:
         return 124
     # Keep the development shell and smoke in a group whose lifetime the
     # caller controls. Smoke gets time to finish its own teardown first.
-    command = ['nix', 'develop', '--offline', '--command', 'python3', 'tools/blocking.py', 'blocking',
-               str(end - REPORT_SECONDS)]
+    command = ['python3', 'tools/blocking.py', 'blocking', str(end - REPORT_SECONDS)]
+    if os.environ.get('PROVISIOND_BLOCKING_USE_PATH') != '1':
+        command = ['nix', 'develop', '--offline', '--command', *command]
     with subprocess.Popen(command, start_new_session=True) as child:
         try:
             status = child.wait(timeout=max(0, end - REPORT_SECONDS - time.monotonic()))
@@ -164,7 +165,7 @@ def outer(shell_started):
     request = float(os.environ.get('PROVISIOND_BLOCKING_REQUESTED', shell_started))
     started = time.monotonic() - max(0, time.time() - min(shell_started, request))
     end = started + LIMIT
-    status = run_in_dev_shell(end)
+    status = run_checks(end)
     report = f'blocking.sh: checks_exit={status} wall_seconds={time.monotonic()-started:.3f}\n'
     # Leave time for the deadline diagnostic and for the process to exit.
     reported = write_report(sys.stdout.fileno(), report, end - 2 * EXIT_SECONDS)

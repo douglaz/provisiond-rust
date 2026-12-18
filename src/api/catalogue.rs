@@ -1,0 +1,136 @@
+use super::{State, gate, pricing};
+use crate::wire::Error;
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+impl State {
+    // WIR-29: the operator inventory includes the status of every configured account.
+    pub(super) async fn operator_providers(&self) -> Result<Value> {
+        let mut result = self
+            .store
+            .value(
+                r"SELECT jsonb_build_object('providers',COALESCE(jsonb_agg(jsonb_build_object(
+                'account', provider_account, 'status', status
+            ) ORDER BY provider_account), '[]'::jsonb))::text
+            FROM provisiond.provider_account_status",
+                &[],
+            )
+            .await?;
+        for provider in result["providers"]
+            .as_array_mut()
+            .context("provider list")?
+        {
+            let account = provider["account"].as_str().context("provider account")?;
+            let descriptor = self.catalog.get(account).context("configured descriptor")?;
+            provider["kind"] = descriptor["kind"].clone();
+            provider["capabilities"] = descriptor["capabilities"].clone();
+        }
+        Ok(result)
+    }
+
+    // WIR-29/30: both customer routes use assigned healthy accounts and
+    // build rows from the same stored listing and customer price shape.
+    pub(super) async fn provider_catalogue(
+        &self,
+        tenant: &str,
+        named: Option<&str>,
+    ) -> Result<Value> {
+        let currencies: BTreeMap<_, _> = self
+            .catalog
+            .iter()
+            .map(|(account, descriptor)| (account, descriptor["currency"].as_str()))
+            .collect();
+        let rows = self.store.value(
+            r"SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                    'account', a.provider_account, 'offers', COALESCE(l.offers, '[]'::jsonb),
+                    'read_at', provisiond.wire_time(l.read_at), 'rate', r.value,
+                    'rate_available', r.available,
+                    'effective_visibility', ceil(COALESCE((
+                        SELECT max(extract(epoch FROM o.observed_at-o.dispatched_at))
+                        FROM provisiond.provider_observations o WHERE o.provider_account=a.provider_account
+                    ), 0))
+                ) ORDER BY a.provider_account), '[]'::jsonb)::text
+                FROM provisiond.tenant_provider_accounts a
+                JOIN provisiond.provider_account_status s USING (provider_account)
+                LEFT JOIN provisiond.offer_listings l USING (provider_account)
+                LEFT JOIN provisiond.current_rates r ON r.currency=($3::text::jsonb->>a.provider_account)
+                WHERE a.tenant_id=$1 AND s.status='healthy'
+                  AND ($2::text IS NULL OR a.provider_account=$2)",
+            &[&tenant, &named, &json!(currencies).to_string()],
+        ).await?;
+        let rows = rows.as_array().context("provider list")?;
+        if named.is_some() && rows.is_empty() {
+            return Err(Error::missing().into());
+        }
+        let now = chrono::Utc::now();
+        let mut providers = Vec::new();
+        let mut offers = Vec::new();
+        for row in rows {
+            let account = row["account"].as_str().context("provider account")?;
+            let descriptor = self.catalog.get(account).context("configured descriptor")?;
+            providers.push(json!({"account":account,"kind":descriptor["kind"],"capabilities":descriptor["capabilities"]}));
+            let pay_first = pricing::pay_first(descriptor);
+            if !pricing::has(descriptor, "list_offers") {
+                if named.is_some() {
+                    return Err(Error::new(
+                        "unsupported",
+                        "listing unavailable",
+                        false,
+                        json!({"provider_account":account,"capability":"list_offers"}),
+                    )
+                    .into());
+                }
+                continue;
+            }
+            if row["rate_available"] != true && !pay_first {
+                if named.is_some() {
+                    return Err(gate("rate_unavailable").into());
+                }
+                continue;
+            }
+            // PRV-36/STO-53: use the same effective wind-down window as admission.
+            let descriptor = pricing::with_visibility(
+                descriptor,
+                row["effective_visibility"].as_i64().unwrap_or(0),
+            );
+            offers.extend(offer_rows(account, &descriptor, row, now)?);
+        }
+        Ok(if named.is_some() {
+            json!({"offers":offers})
+        } else {
+            json!({"providers":providers,"offers":offers})
+        })
+    }
+}
+
+fn offer_rows(
+    account: &str,
+    d: &Value,
+    v: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<Value>> {
+    let pay_first = pricing::pay_first(d);
+    let mut out = Vec::new();
+    for o in v["offers"].as_array().context("listing")? {
+        if !pricing::sellable_at(o, d, now.date_naive()) {
+            continue;
+        }
+        let min = pricing::wind_seconds(d)?;
+        let rate = if pay_first {
+            // OVR-20: withhold a converted quote without a fresh approved rate.
+            let Some(rate) = pricing::fresh_pay_first_rate(o, d, now) else {
+                continue;
+            };
+            rate
+        } else {
+            v["rate"].clone()
+        };
+        let Ok(price) = pricing::customer_quote(o, d, &rate, min) else {
+            continue;
+        };
+        let (traffic, disclosure) = pricing::traffic_disclosure(o, d);
+        out.push(json!({"provider_account":account,"id":o["id"],"name":o["name"],"kind":o["kind"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":o["billing_unit"]["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":d["max_rate_outage_seconds"],"traffic_bound":traffic,"traffic_disclosure":disclosure,"install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
+    }
+    Ok(out)
+}

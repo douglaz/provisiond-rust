@@ -1,0 +1,120 @@
+{
+  "specification_commit": "8b8102bdaa696acc9d99ff9525f64cad3b9efa18",
+  "implementation_base": "2eb227b250c9b16c4554b9c922f3da3c18c0e0dd",
+  "tested_source_sha256": "ef5fb305a43417d4af589bb23398fe587dea572a78cdbee36abef655d4ae9a9f",
+  "checkout": "working tree",
+  "rust": "1.97.1",
+  "postgresql": "18.7",
+  "result": "pass",
+  "exit_status": 0,
+  "seed": 20261124,
+  "wall_seconds": 12.757,
+  "check_count": 50,
+  "checks": [
+    {
+      "check": "merged_catalogue",
+      "result": "pass",
+      "accounts": {
+        "lnvps-fixture": "lnvps",
+        "sim-a": "local_simulator",
+        "sim-b": "local_simulator"
+      },
+      "offers": 3,
+      "lnvps_reads": 1
+    },
+    {
+      "check": "rate_ranking",
+      "result": "pass",
+      "with_cap": true,
+      "without_cap": true
+    },
+    {
+      "check": "effective-runway-floor",
+      "result": "pass",
+      "details": {
+        "field": "/runway_seconds",
+        "min_runway_seconds": 8
+      },
+      "unchanged": true
+    },
+    {
+      "check": "catalogue-effective-runway",
+      "result": "pass",
+      "account": "sim-a",
+      "reserved_sats": 32
+    },
+    {
+      "check": "bound_needs_reconciliation",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 1,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_succeeded",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 1,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_needs_reconciliation",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 1,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_succeeded",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 1,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_failed",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 0,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_failed",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 0,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_failed",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 0,
+      "acceptances": 0,
+      "other_account_effects": 0
+    },
+    {
+      "check": "cleanup",
+      "result": "pass",
+      "authentication_material_removed": true
+    },
+    {
+      "check": "invocation_cleanup",
+      "result": "pass"
+    }
+  ],
+  "steps": [
+    "boot_multi_provider",
+    "enrol",
+    "fund",
+    "selection_admission",
+    "selection_binding",
+    "cleanup"
+  ]
+}

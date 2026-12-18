@@ -22,7 +22,7 @@ import tomllib
 
 from runner import BLOCKING_CLEANUP_SECONDS, source_digest
 
-SPEC = '369bdd13b869a51c243e6484405923493a43d9e8'
+SPEC = '8b8102bdaa696acc9d99ff9525f64cad3b9efa18'
 # The caller's capped unit and its private, owned run directory (outside git and /tmp).
 ROOT = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
 UNIT = os.environ['PROVISIOND_HARNESS_UNIT']
@@ -620,7 +620,9 @@ def main():
     if args.phase == 'journey' or journey_controls:
         from journey import run
         return run(args)
-    with invocation(ROOT,args.jobs,candidates=args.phase in ('all','iteration','controls')):
+    if args.phase in ('all','iteration'):
+        return dispatch(args)
+    with invocation(ROOT,args.jobs,candidates=args.phase=='controls'):
         return dispatch(args)
 
 
@@ -631,24 +633,42 @@ def dispatch(args):
     if args.phase in ('all','iteration'):
         from runner import PHASES,children
         cap_check()
-        phases=PHASES if args.phase=='all' else ['w7','controls']
+        from runner import invocation
+        phases=PHASES if args.phase=='all' else ['w7','controls','journey']
+        # Keep the original default-build workflow check with the workflow phase.
+        suite_phases = [phase for phase in phases if phase != 'journey']
+        if 'workflow' in suite_phases:
+            suite_phases.insert(suite_phases.index('workflow') + 1, 'default-workflow')
+        ROOT.mkdir(parents=True, exist_ok=True)
         root=Path(tempfile.mkdtemp(prefix=args.phase+'-',dir=ROOT))
-        jobs=[]
-        for phase in phases:
+        def job(phase, *options):
             path=args.evidence.with_name(args.evidence.stem+'-'+phase+'.json') if args.evidence else root/(phase+'.json')
-            command=['python3','tests/postgres/harness.py','--phase',phase,'--seed',str(args.seed),'--evidence',str(path)]
-            jobs.append((command,path,dict(os.environ)))
+            command=['python3','tests/postgres/harness.py','--phase',phase,*options,
+                     '--seed',str(args.seed),'--evidence',str(path)]
+            return command,path,dict(os.environ)
+
+        with invocation(ROOT,args.jobs,candidates=True):
+            results = dict(zip(suite_phases, children([job(phase) for phase in suite_phases]), strict=True))
+        # The journey owns its port pool and frozen build so that it can verify
+        # both build provenance and cleanup after the invocation exits.
+        (results['journey'],) = children([job('journey', '--case', 'journey_multi_provider', '--jobs', '1')], workers=1)
         records=[]
-        for phase,record in zip(phases,children(jobs),strict=True):
+        for phase in phases:
+            record = results[phase]
             record.update(phase=phase,result='pass' if record['exit_status']==0 else 'fail')
             if phase in ('w5','w6','w7') and record['exit_status']==0:
                 child=json.loads(Path(record['path']).read_text())
                 if not __import__(phase).inventory_complete(child):
                     record.update(result='fail',reason=f'missing or incomplete {phase} phase inventory')
+            if phase == 'workflow':
+                default = results['default-workflow']
+                record['default_workflow'] = default
+                if default['exit_status'] != 0:
+                    record['result'] = 'fail'
             records.append(record)
         status=0 if len(records)==len(phases) and all(r['exit_status']==0 and r['result']=='pass' for r in records) else 1
         manifest=dict(result='pass' if status==0 else 'fail',phases=records,
-                      jobs=int(os.environ['PROVISIOND_HARNESS_JOBS']))
+                      jobs=args.jobs)
         if args.evidence:args.evidence.write_text(json.dumps(manifest,indent=2)+'\n')
         print(json.dumps(manifest),flush=True)
         return status

@@ -1,8 +1,10 @@
 //! API-7/33/43/57, WIR-4/4a: local customer service; no provider dependency.
 mod audit;
+mod catalogue;
 mod correlation;
 mod funding;
 mod operator;
+mod selection;
 use crate::{
     auth::{self, Admission},
     engine::{Enqueue, Queue},
@@ -639,16 +641,18 @@ impl State {
             }
             wire::least(bad)?;
         } else if path == "/v1/machines" {
-            if let Some(account) = v["provider_account"].as_str() {
+            if let Some(account) = v["provider_account"]
+                .as_str()
+                .filter(|account| !account.is_empty())
+            {
                 self.authorize_account(id, account, false).await?;
             }
             let min = self
                 .catalog
                 .get(v["provider_account"].as_str().unwrap_or(""))
                 .map(pricing::wind_seconds)
-                .transpose()?
-                .unwrap_or(1);
-            wire::validate_create(&v, min)?;
+                .transpose()?;
+            wire::validate_create_fields(&v, min)?;
         } else if path == "/v1/deposits" {
             let mut bad = wire::unknown(&v, &["amount_sats"]);
             if !v["amount_sats"].as_i64().is_some_and(|v| v > 0) {
@@ -865,54 +869,27 @@ impl State {
         .await?;
         self.ceiling(tx, tenant, "spend", 0, self.p.n("spend_limit"), false)
             .await?;
-        let account = v["provider_account"].as_str().context("account")?;
+        let selected = self.create_offer(tx, tenant, v).await?;
+        let account = selected.account.as_str();
+        let descriptor = &selected.descriptor;
+        let snapshot = &selected.snapshot;
         let offer_id = v["offer"].as_str().context("offer")?;
-        let descriptor = self
-            .catalog
-            .get(account)
-            .context("missing configured descriptor")?;
-        let mut snapshot:Value=serde_json::from_str(&tx.rows("SELECT jsonb_build_object('status',s.status,'offers',COALESCE(l.offers,'[]'::jsonb),'stale',l.read_at IS NULL OR l.read_at<transaction_timestamp()-$2::bigint*interval '1 second','solvency',(SELECT solvency_halt FROM provisiond.funding_health WHERE singleton),'rate',r.value,'rate_available',COALESCE(r.available,false),'closed_ms',COALESCE((SELECT greatest(0,ceil(extract(epoch FROM closed_until-transaction_timestamp())*1000))::bigint FROM provisiond.channel_closures WHERE provider_account=$1 AND channel=$3),0),'ledger_valid',(SELECT ledger_valid FROM provisiond.spending_health WHERE singleton),'effective_visibility',ceil(COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0)))::text FROM provisiond.provider_account_status s LEFT JOIN provisiond.offer_listings l USING(provider_account) LEFT JOIN provisiond.current_rates r ON r.currency=$4 WHERE s.provider_account=$1",&[&account,&self.p.n("listing_age_seconds"),&descriptor["channel"].as_str(),&descriptor["currency"].as_str()]).await?[0].get::<_,String>(0))?;
+        let offer = selected.offer();
         let pay_first = pricing::pay_first(descriptor);
-        if pay_first && pricing::lnvps_currency(descriptor) == Some("BTC") {
-            snapshot["rate"] = pricing::btc_rate();
-            snapshot["rate_available"] = json!(true);
-        }
-        let effective = pricing::with_visibility(
-            descriptor,
-            snapshot["effective_visibility"].as_i64().unwrap_or(0),
-        );
-        let descriptor = &effective;
-        if v["runway_seconds"]
-            .as_i64()
-            .is_some_and(|n| n < pricing::wind_seconds(descriptor).unwrap_or(i64::MAX))
-        {
+        let runway = v["runway_seconds"].as_i64().context("runway")?;
+        let min_runway = pricing::wind_seconds(descriptor)?;
+        // WIR-17: an unnamed create can validate its wind-down floor only after selection.
+        if runway < min_runway {
             return Err(Error::new(
                 "invalid_request",
                 "runway below effective wind-down bound",
                 false,
-                json!({"field":"/runway_seconds"}),
+                json!({"field":"/runway_seconds","min_runway_seconds":min_runway}),
             )
             .into());
         }
-        let offer = snapshot["offers"]
-            .as_array()
-            .and_then(|a| a.iter().find(|o| o["id"] == offer_id));
-        let pilot_eur = pay_first
-            && pricing::lnvps_currency(descriptor) == Some("EUR")
-            && crate::lnvps::pilot_limit_msat(descriptor)?.is_some();
-        let offer_rate = pilot_eur
-            .then(|| {
-                offer.and_then(|o| pricing::fresh_pay_first_rate(o, descriptor, chrono::Utc::now()))
-            })
-            .flatten();
-        let (accepted_rate, rate) = if pilot_eur {
-            (
-                offer_rate.as_ref().unwrap_or(&Value::Null),
-                offer_rate.is_some(),
-            )
-        } else {
-            (&snapshot["rate"], snapshot["rate_available"] == true)
-        };
+        let accepted_rate = &selected.rate;
+        let rate = !accepted_rate.is_null();
         if let Some(o) = offer {
             let cap = pricing::capability(o["kind"].as_str().unwrap_or(""));
             if !pricing::has(descriptor, cap) {
@@ -927,16 +904,10 @@ impl State {
         }
         let mut refusals = Vec::new();
         let healthy = snapshot["status"] == "healthy";
-        let mut sellable = offer.is_some_and(|o| pricing::sellable(o, descriptor));
+        let mut sellable = selected.sellable;
         // API-7: collect a quote failure as a sale refusal once a rate is available.
         let priced = if healthy && sellable && rate {
-            let quote = pricing::customer_quote(
-                offer.context("offer")?,
-                descriptor,
-                accepted_rate,
-                v["runway_seconds"].as_i64().context("runway")?,
-            )
-            .ok();
+            let quote = selected.price(runway);
             sellable = quote.is_some();
             quote
         } else {
@@ -994,7 +965,7 @@ impl State {
                     refusals.push(Error::new("invalid_request","commitment exceeds supplied cap",false,json!({"field":"/max_commitment_sats","max_commitment_sats":cap,"required_sats":price.reserve})));
                 }
             }
-            let (_, available) = crate::ledger::balance(tx, tenant).await?;
+            let available = selected.available()?;
             if available < price.reserve {
                 refusals.push(Error::new(
                     "insufficient_balance",
@@ -1065,7 +1036,11 @@ impl State {
                 e
             }
         })?;
-        tx.rows("UPDATE provisiond.operations SET request=$2::text::jsonb,correlation_id=$3,admitted_sats=$4 WHERE id=$1::text::uuid RETURNING id",&[&id,&v.to_string(),&correlation,&price.reserve]).await?;
+        // API-69, OPS-43: bind the stored worker request to the same account.
+        // WIR-3 fingerprints the original body before this field is filled.
+        let mut request = v.clone();
+        request["provider_account"] = json!(account);
+        tx.rows("UPDATE provisiond.operations SET request=$2::text::jsonb,correlation_id=$3,admitted_sats=$4 WHERE id=$1::text::uuid RETURNING id",&[&id,&request.to_string(),&correlation,&price.reserve]).await?;
         self.ceiling(
             tx,
             tenant,
@@ -1123,61 +1098,13 @@ impl State {
             return Ok(v);
         }
         if path == "/v1/providers" {
-            let mut result = self.store.value("SELECT jsonb_build_object('providers',COALESCE(jsonb_agg(jsonb_build_object('account',a.provider_account,'kind',p.descriptor->'kind','capabilities',p.descriptor->'capabilities') ORDER BY a.provider_account),'[]'::jsonb))::text FROM provisiond.tenant_provider_accounts a JOIN provisiond.provider_account_status s USING(provider_account) JOIN provisiond.provider_accounts p ON p.account=a.provider_account WHERE a.tenant_id=$1 AND s.status='healthy'",&[&tenant]).await?;
-            for provider in result["providers"]
-                .as_array_mut()
-                .context("provider list")?
-            {
-                if provider["kind"] == "lnvps" {
-                    let account = provider["account"].as_str().context("provider account")?;
-                    provider["capabilities"] =
-                        self.catalog.get(account).context("descriptor")?["capabilities"].clone();
-                }
-            }
-            return Ok(result);
+            return self.provider_catalogue(tenant, None).await;
         }
         if let Some(account) = path
             .strip_prefix("/v1/providers/")
             .and_then(|s| s.strip_suffix("/offers"))
         {
-            self.authorize_account(tenant, account, true).await?;
-            let d = self.catalog.get(account).context("descriptor")?;
-            if !pricing::has(d, "list_offers") {
-                return Err(Error::new(
-                    "unsupported",
-                    "listing unavailable",
-                    false,
-                    json!({"provider_account":account,"capability":"list_offers"}),
-                )
-                .into());
-            }
-            let v=self.store.value("SELECT jsonb_build_object('offers',COALESCE(l.offers,'[]'::jsonb),'read_at',provisiond.wire_time(l.read_at),'rate',r.value,'rate_available',r.available)::text FROM provisiond.provider_accounts a LEFT JOIN provisiond.offer_listings l ON l.provider_account=a.account LEFT JOIN provisiond.current_rates r ON r.currency=$2 WHERE a.account=$1",&[&account,&d["currency"].as_str()]).await?;
-            let pay_first = pricing::pay_first(d);
-            if v["rate_available"] != true && !pay_first {
-                return Err(gate("rate_unavailable").into());
-            }
-            let mut out = Vec::new();
-            for o in v["offers"].as_array().context("listing")? {
-                if !pricing::sellable(o, d) {
-                    continue;
-                }
-                let min = pricing::wind_seconds(d)?;
-                let rate = if pay_first {
-                    // OVR-20: withhold a converted quote without a fresh approved rate.
-                    let Some(rate) = pricing::fresh_pay_first_rate(o, d, chrono::Utc::now()) else {
-                        continue;
-                    };
-                    rate
-                } else {
-                    v["rate"].clone()
-                };
-                let Ok(price) = pricing::customer_quote(o, d, &rate, min) else {
-                    continue;
-                };
-                let (traffic, disclosure) = pricing::traffic_disclosure(o, d);
-                out.push(json!({"id":o["id"],"name":o["name"],"kind":o["kind"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":o["billing_unit"]["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":d["max_rate_outage_seconds"],"traffic_bound":traffic,"traffic_disclosure":disclosure,"install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
-            }
-            return Ok(json!({"offers":out}));
+            return self.provider_catalogue(tenant, Some(account)).await;
         }
         if path == "/v1/balance" {
             let page = if query(&r.target, "commitments").as_deref() == Some("true") {
