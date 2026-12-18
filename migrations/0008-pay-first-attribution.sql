@@ -31,7 +31,8 @@ CREATE INDEX operator_deficiencies_operation ON provisiond.operator_deficiencies
 
 -- STO-61: one row per order with the evidence LDG-39 and LDG-75 read after retention.
 -- A payment is confirmed by the worker's matching paid record or a provider read that
--- states the paid amount. A confirmed full payment discharges the order's invoice.
+-- states the paid amount. The order's invoice is discharged by a confirmed payment of at
+-- least its amount, or by a provider read that lists that invoice itself as paid.
 CREATE VIEW provisiond.pay_first_attribution AS
 SELECT p.operation_id,p.tenant_id,p.provider_account,p.native_currency,
        ordered.outcome->>'vm_id' AS provider_vm,
@@ -39,19 +40,22 @@ SELECT p.operation_id,p.tenant_id,p.provider_account,p.native_currency,
        requested.outcome->'basis' AS basis,
        invoice.outcome->'decoded' AS invoice,
        paid.msat AS paid_msat,
-       COALESCE(paid.msat>=COALESCE((invoice.outcome->'decoded'->>'amount_msat')::bigint,1),false) AS discharged
+       COALESCE(paid.matched
+           OR paid.msat>=COALESCE((invoice.outcome->'decoded'->>'amount_msat')::bigint,1),false) AS discharged
 FROM provisiond.pay_first_orders p
 LEFT JOIN provisiond.pay_first_steps ordered ON ordered.operation_id=p.operation_id AND ordered.step='order'
 LEFT JOIN provisiond.pay_first_steps requested
     ON requested.operation_id=p.operation_id AND requested.step='invoice_requested'
 LEFT JOIN provisiond.pay_first_steps invoice ON invoice.operation_id=p.operation_id AND invoice.step='invoice'
 LEFT JOIN LATERAL (
-    SELECT max((s.outcome->>CASE s.step WHEN 'payment' THEN 'amount_msat' ELSE 'paid_msat' END)::bigint) AS msat
+    SELECT max(CASE WHEN s.step='payment' AND jsonb_typeof(s.outcome->'amount_msat')='number'
+                    THEN (s.outcome->>'amount_msat')::bigint
+                    WHEN s.step='resolution_read' AND jsonb_typeof(s.outcome->'paid_msat')='number'
+                    THEN (s.outcome->>'paid_msat')::bigint END) AS msat,
+           bool_or(s.step='resolution_read' AND s.outcome->>'recorded_invoice_paid'='true') AS matched
     FROM provisiond.pay_first_steps s
     WHERE s.operation_id=p.operation_id
-      AND ((s.step='payment' AND s.outcome->>'status'='paid'
-            AND jsonb_typeof(s.outcome->'amount_msat')='number')
-        OR (s.step='resolution_read' AND jsonb_typeof(s.outcome->'paid_msat')='number'))
+      AND ((s.step='payment' AND s.outcome->>'status'='paid') OR s.step='resolution_read')
 ) paid ON true;
 
 -- LDG-75: the first-unit and setup cost records matched to each order, derived at read
@@ -104,9 +108,10 @@ GRANT SELECT ON provisiond.pay_first_attribution, provisiond.pay_first_order_cos
     provisiond.pay_first_uncovered_cost, provisiond.pay_first_open_exposures TO app;
 
 -- PRV-51/OVR-20: the payer handoff, the one read the operator's payer needs. An invoice
--- admitted under the internal pilot is payable only while that account's pilot is on, so
--- disabling it withholds every unsubmitted payment at once. No role is granted this
--- view here; the deployment grants it to the payer's read-only role.
+-- admitted under the internal pilot is payable only while that account's pilot is on and
+-- its current per-invoice cap admits the amount, so disabling it withholds every
+-- unsubmitted payment at once. No role is granted this view here; the deployment grants
+-- it to the payer's read-only role.
 CREATE VIEW provisiond.pay_first_payable AS
 SELECT i.operation_id,i.outcome AS invoice
 FROM provisiond.pay_first_steps i
@@ -122,4 +127,6 @@ WHERE i.step='invoice'
   AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s
                   WHERE s.operation_id=i.operation_id AND s.step='payment')
   AND (jsonb_typeof(r.outcome->'basis'->'admission_cap_msat') IS DISTINCT FROM 'number'
-       OR jsonb_typeof(a.descriptor->'internal_pilot')='object');
+       OR (jsonb_typeof(a.descriptor->'internal_pilot'->'max_invoice_sats')='number'
+           AND (i.outcome->'decoded'->>'amount_msat')::numeric
+               <=(a.descriptor->'internal_pilot'->>'max_invoice_sats')::numeric*1000));

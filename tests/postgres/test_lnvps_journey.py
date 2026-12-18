@@ -1072,8 +1072,12 @@ class LnvpsJourneyTests(unittest.TestCase):
             w.wait_status(op, 'needs_reconciliation')
             payer = SimulatedPayer(10_001, journey.payable_invoice)
             self.assertEqual(payer.pay(op, (op, upstream.invoice[0]), upstream.invoice), 'paid')
+            # The provider lists the matching invoice as paid on an incomplete page.
+            upstream.payment_page_complete = False
             upstream.stage, upstream.paid = 'delivered', True
-            eventually(lambda: journey.steps_for(op).get('resolution_read', {}).get('machine'))
+            read = eventually(lambda: journey.steps_for(op).get('resolution_read', {}).get('machine')
+                              and journey.steps_for(op)['resolution_read'])
+            self.assertEqual((read['paid_msat'], read['recorded_invoice_paid']), (None, True))
             operator(w, f'/v1/operations/{op}/actions/resolve',
                      dict(resolution='observed', external_id='1', operator_ref='micro-btc'), 'micro-btc-observed')
             (debit,) = appended_ledger(before, journey.money_rows())
@@ -1082,6 +1086,7 @@ class LnvpsJourneyTests(unittest.TestCase):
                 ['first_unit_debit', -10_000, 100, 100, 1])
             # The micro-BTC row reads as the same 10,000,000 msat cost, discharged by its payment.
             coverage = order_coverage(h)
+            self.assertIsNone(coverage['orders'][op]['paid_msat'])
             self.assertEqual(coverage['costs'], [[op, 'ledger_entry', 'first_unit_debit', 'BTC', 10_000_000,
                                                   debit['created_at'][:7], True]])
             self.assertEqual(coverage['uncovered'], [])
@@ -1223,6 +1228,11 @@ class LnvpsJourneyTests(unittest.TestCase):
                 Workflow.launch_api(w)
                 w.start_engine()
 
+            # A cap lowered below the recorded invoice withholds it, and the approved cap returns it.
+            for cap, payable in [(10_642, False), (10_643, True)]:
+                h.sql(f"""UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(
+                    descriptor, '{{internal_pilot,max_invoice_sats}}', '{cap}') WHERE account='lab'""")
+                self.assertEqual(journey.payable_invoice(op) is not None, payable)
             # The stored flag withholds the handoff at once, before any restart.
             h.sql("""UPDATE provisiond.provider_accounts
                 SET descriptor=jsonb_set(descriptor, '{internal_pilot}', 'false') WHERE account='lab'""")
