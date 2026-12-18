@@ -651,9 +651,8 @@ impl State {
                 .catalog
                 .get(v["provider_account"].as_str().unwrap_or(""))
                 .map(pricing::wind_seconds)
-                .transpose()?
-                .unwrap_or(1);
-            wire::validate_create(&v, min)?;
+                .transpose()?;
+            wire::validate_create_fields(&v, min)?;
         } else if path == "/v1/deposits" {
             let mut bad = wire::unknown(&v, &["amount_sats"]);
             if !v["amount_sats"].as_i64().is_some_and(|v| v > 0) {

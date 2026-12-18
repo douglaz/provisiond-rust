@@ -225,6 +225,71 @@ class Journey:
         self.deposit, _, _ = self.workflow.fund(self.tenant, 'journey-fund')
         return True
 
+    def top_up(self):
+        from harness import eventually
+        w = self.workflow
+        # Supplement the shared enrolment credit through its simulated rail.
+        amount = 50_000
+        deposit = w.request('POST','/v1/deposits',{'amount_sats':amount}, self.tenant,'lnvps-topup')
+        payment_hash = self.h.sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{deposit['id']}'")
+        payment = dict(rail='lightning', destination=deposit['lightning']['invoice'], payment_hash=payment_hash,
+                       amount_sats=amount, settled=True, preimage_known=True,
+                       settled_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+        assert deposit['lightning']['invoice'].startswith('TEST/SIMULATOR/NONPAYABLE/')
+        w.settlement(payment)
+        w.processed(payment, True)
+        eventually(lambda: w.request('GET','/v1/deposits/'+deposit['id'], tenant=self.tenant)['credited_sats'] == amount)
+        return deposit, amount
+
+    def boot_multi_provider(self):
+        from multi_provider import MultiProviderWorkflow
+        self.boot_workflow = lambda _hooked: MultiProviderWorkflow(self.h)
+        return self.boot()
+
+    def selection_admission(self):
+        from harness import eventually
+        from multi_provider import A, B, LNVPS, SelectionCases
+        w = self.workflow
+        self.top_up()
+        w.assign(self.tenant, A)
+        w.assign(self.tenant, B)
+        w.assign(self.tenant, LNVPS)
+        eventually(lambda: self.h.sql(
+            f"SELECT jsonb_array_length(offers) FROM provisiond.offer_listings WHERE provider_account='{LNVPS}'"
+        ) == '1')
+        w.stop_engine()
+        cases = SelectionCases(self)
+        cases.catalogue()
+        cases.collisions_and_replay()
+        cases.eligibility()
+        cases.tail()
+        assert all(method == 'GET' for method, _ in w.lnvps_requests)
+        return True
+
+    def selection_binding(self):
+        from multi_provider import A, B, LNVPS, SelectionCases
+        w = self.workflow
+        # Retain the admission witnesses while preventing their queued operations
+        # from entering a provider. Run the fault histories as a fresh tenant.
+        self.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{self.tenant['tenant_id']}'")
+        self.enrol()
+        w.fund(self.tenant, 'selection-binding-fund')
+        self.top_up()
+        w.assign(self.tenant, A)
+        w.assign(self.tenant, B)
+        w.assign(self.tenant, LNVPS, False)
+        cases = SelectionCases(self)
+        w.descriptor_field(A, 'temporary_keys', True)
+        w.descriptor_field(B, 'temporary_keys', True)
+        for health in ('healthy', 'account_unreachable'):
+            cases.lost(health)
+        for target in (B, A):
+            cases.reject_and_retry(target)
+        cases.terminate()
+        assert not w.external()['resources']
+        assert all(method == 'GET' for method, _ in w.lnvps_requests)
+        return True
+
     def one_order(self, w, operation, *, journal=None):
         # OPS-12. Count both requests and acceptances, including any order under
         # a different operation ID in this isolated, single-order fixture.
@@ -458,6 +523,8 @@ class Journey:
 
 COMMON = (Journey.boot, Journey.enrol, Journey.fund)
 CASES = {
+    'journey_multi_provider': (Journey.boot_multi_provider, Journey.enrol, Journey.fund,
+                               Journey.selection_admission, Journey.selection_binding),
     'journey_smoke': (*COMMON, Journey.order_claim_settlement, Journey.delete),
     'journey_full': (*COMMON, Journey.lost_order_reply, Journey.engine_restart_reconciliation,
                      Journey.api_restart, Journey.delete),
@@ -607,22 +674,6 @@ class LnvpsJourney(Journey):
         self.offer, self.baseline = offer, after
         return self.save('step-2', dict(build=self.build, first_request=request, before=before, after=after,
                                         offer=offer, descriptor=descriptor))
-
-    def top_up(self):
-        from harness import eventually
-        w = self.workflow
-        # Supplement the shared enrolment credit through its simulated rail.
-        amount = 50_000
-        deposit = w.request('POST','/v1/deposits',{'amount_sats':amount}, self.tenant,'lnvps-topup')
-        payment_hash = self.h.sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{deposit['id']}'")
-        payment = dict(rail='lightning', destination=deposit['lightning']['invoice'], payment_hash=payment_hash,
-                       amount_sats=amount, settled=True, preimage_known=True,
-                       settled_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
-        assert deposit['lightning']['invoice'].startswith('TEST/SIMULATOR/NONPAYABLE/')
-        w.settlement(payment)
-        w.processed(payment, True)
-        eventually(lambda: w.request('GET','/v1/deposits/'+deposit['id'], tenant=self.tenant)['credited_sats'] == amount)
-        return deposit, amount
 
     def customer(self):
         self.enrol()

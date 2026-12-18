@@ -28,7 +28,7 @@ class IterationSelector(unittest.TestCase):
                 invocations.append((path,jobs,candidates))
                 yield
             scheduled=[]
-            def children(jobs):
+            def children(jobs, workers=None):
                 scheduled.extend(jobs)
                 records=[]
                 for command,path,env in jobs:
@@ -48,8 +48,11 @@ class IterationSelector(unittest.TestCase):
             self.assertEqual(status,expected_status,'selector must return the aggregate phase verdict')
             self.assertTrue(evidence.is_file(),'selector must write one parent manifest')
             manifest=json.loads(evidence.read_text())
-            phases=runner.PHASES if selector=='all' else ['w7','controls']
-            self.assertEqual([command[command.index('--phase')+1] for command,_,_ in scheduled],phases)
+            phases=runner.PHASES if selector=='all' else ['w7','controls','journey']
+            expected = list(phases)
+            if selector == 'all':
+                expected.insert(expected.index('workflow') + 1, 'default-workflow')
+            self.assertEqual([command[command.index('--phase')+1] for command,_,_ in scheduled],expected)
             self.assertEqual(invocations,[(root,3,True)])
             self.assertEqual(manifest['jobs'],3)
             self.assertEqual(manifest['result'],'pass' if expected_status==0 else 'fail')
@@ -60,11 +63,11 @@ class IterationSelector(unittest.TestCase):
                 self.assertEqual(env['PROVISIOND_HARNESS_JOBS'],'3')
             return manifest
 
-    def test_iteration_schedules_exactly_w7_and_controls(self):
+    def test_iteration_schedules_w7_controls_and_the_multi_provider_journey(self):
         self.run_selector('iteration',{})
 
-    def test_iteration_fails_if_either_phase_fails(self):
-        for exits in ({'w7':7},{'controls':9},{'w7':7,'controls':9}):
+    def test_iteration_fails_if_a_phase_fails(self):
+        for exits in ({'w7':7},{'controls':9},{'journey':1},{'w7':7,'controls':9}):
             with self.subTest(exits=exits):self.run_selector('iteration',exits)
 
     def test_iteration_rejects_incomplete_w7_inventory_despite_zero_exit(self):
@@ -74,6 +77,7 @@ class IterationSelector(unittest.TestCase):
     def test_all_retains_all_twelve_phases(self):
         self.assertEqual(len(runner.PHASES),12)
         self.run_selector('all',{})
+        self.run_selector('all',{'default-workflow':1})
 
 
 class IterationScript(unittest.TestCase):

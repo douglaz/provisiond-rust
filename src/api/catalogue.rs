@@ -5,6 +5,30 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 impl State {
+    // WIR-29: the operator inventory includes the status of every configured account.
+    pub(super) async fn operator_providers(&self) -> Result<Value> {
+        let mut result = self
+            .store
+            .value(
+                r"SELECT jsonb_build_object('providers',COALESCE(jsonb_agg(jsonb_build_object(
+                'account', provider_account, 'status', status
+            ) ORDER BY provider_account), '[]'::jsonb))::text
+            FROM provisiond.provider_account_status",
+                &[],
+            )
+            .await?;
+        for provider in result["providers"]
+            .as_array_mut()
+            .context("provider list")?
+        {
+            let account = provider["account"].as_str().context("provider account")?;
+            let descriptor = self.catalog.get(account).context("configured descriptor")?;
+            provider["kind"] = descriptor["kind"].clone();
+            provider["capabilities"] = descriptor["capabilities"].clone();
+        }
+        Ok(result)
+    }
+
     // WIR-29/30: both customer routes use assigned healthy accounts and
     // build rows from the same stored listing and customer price shape.
     pub(super) async fn provider_catalogue(

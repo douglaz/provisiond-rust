@@ -338,6 +338,7 @@ impl State {
         let parts: Vec<_> = path.split('/').collect();
         if r.method == "GET" {
             return match parts.as_slice() {
+                ["", "v1", "providers"] => Ok((200, self.operator_providers().await?)),
                 ["", "v1", "operations"] => {
                     let scope = json!(["operator", principal, tenant_override]).to_string();
                     let page = self

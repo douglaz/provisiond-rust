@@ -1,0 +1,105 @@
+{
+  "specification_commit": "8b8102bdaa696acc9d99ff9525f64cad3b9efa18",
+  "implementation_base": "7606bf398f2993895316673c1ebedf4756f44047",
+  "tested_source_sha256": "eabcfe5af16689531a40804e3208e9ac1b140606a430086450023d044f3bb7d0",
+  "checkout": "working tree",
+  "rust": "1.97.1",
+  "postgresql": "18.6",
+  "result": "pass",
+  "exit_status": 0,
+  "seed": 20261124,
+  "wall_seconds": 23.592,
+  "check_count": 49,
+  "checks": [
+    {
+      "check": "merged_catalogue",
+      "result": "pass",
+      "accounts": {
+        "lnvps-fixture": "lnvps",
+        "sim-a": "local_simulator",
+        "sim-b": "local_simulator"
+      },
+      "offers": 3,
+      "lnvps_reads": 1
+    },
+    {
+      "check": "rate_ranking",
+      "result": "pass",
+      "with_cap": true,
+      "without_cap": true
+    },
+    {
+      "check": "bound_needs_reconciliation",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 1,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_succeeded",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 1,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_needs_reconciliation",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 1,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_succeeded",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 1,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_failed",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 0,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_failed",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 1,
+      "acceptances": 0,
+      "other_account_effects": 0
+    },
+    {
+      "check": "bound_failed",
+      "result": "pass",
+      "account": "sim-a",
+      "order_requests": 0,
+      "acceptances": 0,
+      "other_account_effects": 0
+    },
+    {
+      "check": "cleanup",
+      "result": "pass",
+      "authentication_material_removed": true
+    },
+    {
+      "check": "invocation_cleanup",
+      "result": "pass"
+    }
+  ],
+  "steps": [
+    "boot_multi_provider",
+    "enrol",
+    "fund",
+    "selection_admission",
+    "selection_binding",
+    "cleanup"
+  ]
+}

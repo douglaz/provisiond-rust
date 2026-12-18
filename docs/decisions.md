@@ -7353,3 +7353,29 @@ The three targeted PostgreSQL tests in `tests/postgres/test_lnvps_journey.py` fa
 and passed with schema 11. The tests cover recovery after an unpaid invoice with an unexpected
 key, payee rotation while an invoice is awaiting payment, and reconciliation of a legacy paid
 invoice.
+
+### D-113. Multi-provider catalogue and create admission
+
+ADR-0055 and API-69 use the existing LDG-35 tenant advisory lock. After replay,
+suspension and the initial ceiling checks, a single PostgreSQL statement under
+READ COMMITTED reads the candidate facts and purchase-tail inputs. The API uses
+the configured descriptors for capabilities, driver kind and pricing. The
+chosen account's conditional admission guards remain in force after collection.
+
+Ranking uses the purchase-tail pricing formula with each candidate's effective
+wind-down cost. The chosen account supplies the WIR-17 runway floor. A candidate
+whose pricing calculation cannot produce a commitment sorts after priceable
+accounts. When chosen, it receives that account's ordinary tail verdict.
+The request fingerprint is taken before the selected account is filled into the
+stored worker request. The operation, summary and views use the same account.
+
+The WIR-29 catalogue uses WIR-30 row rendering for each assigned healthy account.
+An account without a listing, listing capability or usable quote contributes no
+offer rows. The per-account route retains its capability and rate responses.
+The operator listener returns configured accounts with status.
+
+With Rust 1.97.1 and PostgreSQL 18.6, the focused command
+`python3 tests/postgres/harness.py --phase journey --case journey_multi_provider --jobs 1 --seed 20261124`
+exited 0 with 49 recorded checks and six completed steps on the tested working
+tree. The [sanitized run summary](../evidence/m12b/selection.json) records the
+source digest, timings, catalogue and provider-effect counts.
