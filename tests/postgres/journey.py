@@ -556,17 +556,9 @@ class LnvpsWorkflow(Workflow):
                                          CREDENTIALS_DIRECTORY=str(self.credentials)))
 
 
+# PRV-51/OVR-20: the payer's one read. The view holds the recorded-invoice gate and the pilot flag.
 LNVPS_INVOICE_QUERY = """
-    SELECT i.outcome::text FROM provisiond.pay_first_steps i
-    JOIN provisiond.pay_first_steps p USING (operation_id)
-    JOIN provisiond.operations o ON o.id=i.operation_id
-    WHERE i.operation_id='{operation}'::uuid AND i.step='invoice' AND p.step='payable'
-      AND o.status IN ('running','needs_reconciliation') AND o.resolution IS NULL
-      AND p.outcome->>'status'='payable'
-      AND p.outcome->>'payment_hash'=i.outcome->'decoded'->>'payment_hash'
-      AND (i.outcome->'decoded'->>'expires_at')::timestamptz>clock_timestamp()
-      AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s
-                      WHERE s.operation_id=i.operation_id AND s.step='payment')
+    SELECT invoice::text FROM provisiond.pay_first_payable WHERE operation_id='{operation}'::uuid
 """
 
 

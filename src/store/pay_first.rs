@@ -46,21 +46,12 @@ pub(super) fn check_resolution<'a>(
             Ok(Released(paid_msat.ok_or_else(refuse)?, evidence))
         }
         "abandoned" if delivery.is_none() => {
-            let loss = if paid {
-                paid_msat.ok_or_else(refuse)?
-            } else if unpaid_expired {
-                return Ok(Released(0, expiry));
-            } else if history["payable"]["status"] != "payable" {
-                0
-            } else {
-                // OPS-31/LDG-39: abandonment accepts the exposure on a payable
-                // invoice whose settlement could not be established.
-                history["invoice"]["decoded"]["amount_msat"]
-                    .as_i64()
-                    .filter(|&amount| amount > 0)
-                    .ok_or_else(refuse)?
-            };
-            Ok(Released(loss, evidence))
+            if paid {
+                return Ok(Released(paid_msat.ok_or_else(refuse)?, evidence));
+            }
+            // LDG-39/67: only a confirmed payment is an operator cost. An invoice whose
+            // settlement is unknown stays an exposure until later evidence values it.
+            Ok(Released(0, if unpaid_expired { expiry } else { evidence }))
         }
         _ => Err(refuse().into()),
     }
@@ -208,6 +199,17 @@ impl Transaction {
         if running.is_empty() {
             return Ok(false);
         }
+        // STO-61/STO-37: the order's attribution outlives its operation row.
+        self.rows(
+            "INSERT INTO provisiond.pay_first_orders(operation_id,tenant_id,provider_account,native_currency)
+             SELECT id,tenant_id,provider_account,
+                    request_summary->'offer'->'accepted_terms'->'offer'->>'currency'
+             FROM provisiond.operations
+             WHERE id=$1::text::uuid AND kind='create' AND provider_account IS NOT NULL
+             ON CONFLICT DO NOTHING RETURNING operation_id",
+            &[&id],
+        )
+        .await?;
         let content = outcome.to_string();
         self.rows(
             "INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
@@ -295,7 +297,20 @@ impl Transaction {
                 &[&id],
             )
             .await?;
-        if !pending.is_empty() {
+        // LDG-39: a settled or retired order keeps taking payment evidence while exposed.
+        let exposed = if pending.is_empty() {
+            self.rows(
+                "SELECT provider_account FROM provisiond.pay_first_open_exposures
+                 WHERE operation_id=$1::text::uuid",
+                &[&id],
+            )
+            .await?
+            .first()
+            .map(|row| row.get::<_, String>(0))
+        } else {
+            None
+        };
+        if !pending.is_empty() || exposed.is_some() {
             let mut outcome = outcome.clone();
             // PRV-51: persist the transition when an otherwise identical list is first
             // read after a previously known expiry, even if the displayed expiry shrank.
@@ -315,10 +330,71 @@ impl Transaction {
             )
             .await?;
         }
+        if let Some(account) = exposed {
+            self.settle_pay_first_exposure(id, &account).await?;
+        }
         Ok(())
     }
 
-    /// PRV-9: match the registered key ID and account against durable ownership.
+    /// LDG-39: close the exposures retained evidence already settles. List the rest
+    /// with whether their account can be read.
+    pub(crate) async fn pay_first_exposures(&mut self) -> Result<Vec<(String, String, bool)>> {
+        let rows = self
+            .rows(
+                "SELECT e.operation_id::text,e.provider_account,COALESCE(s.status='healthy',false)
+                 FROM provisiond.pay_first_open_exposures e
+                 LEFT JOIN provisiond.provider_account_status s ON s.provider_account=e.provider_account
+                 ORDER BY e.operation_id",
+                &[],
+            )
+            .await?;
+        let mut open = Vec::new();
+        for row in rows {
+            let (id, account): (String, String) = (row.get(0), row.get(1));
+            if !self.settle_pay_first_exposure(&id, &account).await? {
+                open.push((id, account, row.get(2)));
+            }
+        }
+        Ok(open)
+    }
+
+    /// LDG-39/75: payment evidence after resolution records this order's cost once.
+    /// Unpaid expiry ends the exposure with none.
+    async fn settle_pay_first_exposure(&mut self, id: &str, account: &str) -> Result<bool> {
+        ensure!(
+            self.engine_fenced,
+            "pay-first exposure requires generation fence"
+        );
+        let history = self.pay_first_history(id).await?;
+        let reason = if let Some(msat) = paid_msat(&history) {
+            let costed = self
+                .rows(
+                    "SELECT 1 FROM provisiond.pay_first_order_costs
+                     WHERE operation_id=$1::text::uuid LIMIT 1",
+                    &[&id],
+                )
+                .await?;
+            if costed.is_empty() {
+                self.pay_first_deficiency(id, account, msat, None).await?;
+            }
+            "paid"
+        } else if !self.pay_first_expiry_proof(id).await?.is_null() {
+            "unpaid_expired"
+        } else {
+            return Ok(false);
+        };
+        self.rows(
+            "INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
+             VALUES($1::text::uuid,'exposure_closed',jsonb_build_object('reason',$2::text))
+             ON CONFLICT DO NOTHING RETURNING sequence",
+            &[&id, &reason],
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// PRV-9/STO-61: match the registered key ID and account against the order's retained
+    /// ownership, which outlives the operation row. An unsettled operation licenses nothing.
     /// The result carries the ordered VM ID when an order reply was retained.
     pub(crate) async fn pay_first_ssh_cleanup(
         &mut self,
@@ -329,13 +405,14 @@ impl Transaction {
         let rows = self
             .rows(
                 "SELECT COALESCE(vm.outcome->>'vm_id','')
-                 FROM provisiond.pay_first_steps k
-                 LEFT JOIN provisiond.operations o ON o.id=k.operation_id
+                 FROM provisiond.pay_first_orders p
+                 JOIN provisiond.pay_first_steps k
+                     ON k.operation_id=p.operation_id AND k.step='ssh_key' AND k.outcome->>'id'=$3
                  LEFT JOIN provisiond.pay_first_steps vm
-                     ON vm.operation_id=k.operation_id AND vm.step='order'
-                 WHERE k.operation_id=$1::text::uuid AND k.step='ssh_key' AND k.outcome->>'id'=$3
-                   AND ((o.provider_account=$2 AND o.kind='create' AND o.status IN ('succeeded','failed'))
-                        OR (o.id IS NULL AND k.outcome->>'provider_account'=$2))",
+                     ON vm.operation_id=p.operation_id AND vm.step='order'
+                 WHERE p.operation_id=$1::text::uuid AND p.provider_account=$2
+                   AND NOT EXISTS (SELECT 1 FROM provisiond.operations o
+                       WHERE o.id=p.operation_id AND o.status NOT IN ('succeeded','failed'))",
                 &[&operation, &account, &key_id],
             )
             .await?;
@@ -360,8 +437,8 @@ impl Transaction {
             // A create recorded before the STO-61 basis keeps the BTC unit identity.
             let currency = self
                 .rows(
-                    "SELECT request_summary->'offer'->'accepted_terms'->'rate'->>'currency'
-                     FROM provisiond.operations WHERE id=$1::text::uuid",
+                    "SELECT native_currency FROM provisiond.pay_first_orders
+                     WHERE operation_id=$1::text::uuid",
                     &[&id],
                 )
                 .await?
@@ -380,6 +457,23 @@ impl Transaction {
         let Some(components) = crate::pricing::pay_first_loss(msat, &basis) else {
             return Ok(());
         };
+        // LDG-39: the first positive split for this account and invoice stands through
+        // every later replay, whatever that evidence would now apportion.
+        let key = |cause: &str| format!("{cause}:{account}:{hash}");
+        let recorded = self
+            .rows(
+                "SELECT 1 FROM provisiond.operator_deficiencies
+                 WHERE provider_account=$1 AND idempotency_key IN ($2,$3) LIMIT 1",
+                &[
+                    &account,
+                    &key("unrecoverable_setup_fee"),
+                    &key("unrecoverable_first_unit"),
+                ],
+            )
+            .await?;
+        if !recorded.is_empty() {
+            return Ok(());
+        }
         let (rate_num, rate_den) = if basis["currency"] == "BTC" {
             (1, 1000)
         } else {
@@ -402,7 +496,7 @@ impl Transaction {
                      ON CONFLICT(idempotency_key) DO NOTHING RETURNING id",
                     &[&account, &machine, &id, &cause, &native,
                       &basis["currency"].as_str(), &rate_num, &rate_den,
-                      &format!("{cause}:{account}:{hash}")],
+                      &key(cause)],
                 )
                 .await?;
             }
@@ -429,9 +523,9 @@ mod tests {
         assert!(
             matches!(
                 check_resolution(&history, "abandoned", &Value::Null),
-                Ok(PayFirstResolution::Released(99123, _))
+                Ok(PayFirstResolution::Released(0, read)) if read == &history["resolution_read"]
             ),
-            "an unavailable payable invoice can be abandoned at its recorded exposure"
+            "LDG-39/67: an unpaid abandonment is no operator cost, even while still payable"
         );
         history["unpaid_expiry_read"] = json!({"all_unpaid_expired":true});
         for verb in ["absent", "abandoned"] {

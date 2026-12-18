@@ -40,8 +40,11 @@ impl EurBasis {
 }
 
 fn pilot(config: &Value) -> anyhow::Result<Option<Pilot>> {
-    let Some(record) = config.get("internal_pilot") else {
-        return Ok(None);
+    // OVR-19: an omitted or false `internal_pilot` is off and states no cap. The opt-in is
+    // the record that carries its required `max_invoice_sats`.
+    let record = match config.get("internal_pilot") {
+        None | Some(Value::Bool(false)) => return Ok(None),
+        Some(record) => record,
     };
     ensure!(record.is_object(), "invalid LNVPS internal_pilot");
     serde_json::from_value::<Pilot>(record.clone())
@@ -158,7 +161,7 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
 
 pub(crate) fn engine_offer(offer: Offer, descriptor: &Value) -> Value {
     let scale = match offer.currency.as_str() {
-        "BTC" => Some(6),
+        "BTC" => Some(crate::pricing::BTC_SCALE),
         "EUR" => Some(2),
         _ => None,
     };

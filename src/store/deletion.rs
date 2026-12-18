@@ -115,8 +115,9 @@ impl Transaction {
         let account: String = row.get(1);
         let descriptor = self.effective_descriptor(&account).await?;
         let currency = &terms["offer"]["currency"];
-        // PRV-51 / D-109: retain the accepted EUR conversion for the paid period.
-        if pricing::pay_first(&descriptor) && currency == "EUR" {
+        // PRV-51 / D-109, LDG-4: retain the accepted conversion for the paid period. A BTC
+        // leg never reads an exchange-rate observation.
+        if pricing::pay_first(&descriptor) {
             return Ok(None);
         }
         let rates = self
@@ -328,9 +329,21 @@ impl Transaction {
                 .and_hms_opt(0, 0, 0)
                 .context("month start")?
                 .and_utc();
-            let history=self.rows("SELECT value::text,available FROM provisiond.fixture_rate_at($1,$2::text::timestamptz)",&[&currency,&start.to_rfc3339()]).await?;
-            let next=self.rows("SELECT min(t)::text FROM provisiond.fixture_rate_boundaries($1) WHERE t>$2::text::timestamptz",&[&currency,&start.to_rfc3339()]).await?[0].get::<_,Option<String>>(0).map(|s|parse_pg_time(&s)).transpose()?;
-            let available = history.first().is_some_and(|r| r.get::<_, bool>(1));
+            // LDG-4: a BTC leg prices at its accepted unit identity. It reads no
+            // exchange-rate observation and opens no rate outage.
+            let (rate, next) = if currency == "BTC" && pricing::btc_identity(&terms["rate"]) {
+                (Some(terms["rate"].clone()), None)
+            } else {
+                let history=self.rows("SELECT value::text,available FROM provisiond.fixture_rate_at($1,$2::text::timestamptz)",&[&currency,&start.to_rfc3339()]).await?;
+                let next=self.rows("SELECT min(t)::text FROM provisiond.fixture_rate_boundaries($1) WHERE t>$2::text::timestamptz",&[&currency,&start.to_rfc3339()]).await?[0].get::<_,Option<String>>(0).map(|s|parse_pg_time(&s)).transpose()?;
+                let rate = history.first().filter(|r| r.get::<_, bool>(1));
+                (
+                    rate.map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
+                        .transpose()?,
+                    next,
+                )
+            };
+            let available = rate.is_some();
             if !available && outage_window.is_none() {
                 let returned=self.rows("SELECT min(t)::text FROM provisiond.fixture_rate_boundaries($1) b WHERE t>$2::text::timestamptz AND EXISTS(SELECT 1 FROM provisiond.fixture_rate_at($1,b.t) r WHERE r.available)",&[&currency,&start.to_rfc3339()]).await?[0].get::<_,Option<String>>(0).map(|v|parse_pg_time(&v)).transpose()?;
                 outage_window = Some((start, (*stop).min(returned.unwrap_or(*stop))));
@@ -353,8 +366,7 @@ impl Transaction {
                     - 1)
                     / (i128::from(offer["period_seconds"].as_i64().context("period")?) * 1_000_000),
             )?;
-            if let Some(rate) = history.first().filter(|r| r.get::<_, bool>(1)) {
-                let rate: Value = serde_json::from_str(&rate.get::<_, String>(0))?;
+            if let Some(rate) = rate {
                 let price = pricing::calculate(
                     offer,
                     &descriptor,

@@ -645,8 +645,10 @@ fn validate_admission_fields(
                         accepted,
                         &snapshot["accepted_terms"]["pricing_descriptor"],
                     )
-                    .as_ref()
-                        == Some(rate)
+                    .is_some_and(|current| {
+                        current == *rate
+                            || (current["currency"] == "BTC" && pricing::btc_identity(rate))
+                    })
             } else {
                 snapshot["recurring_period"] == "hour" && accepted["period_seconds"] == 3600
             },

@@ -581,12 +581,11 @@ impl Transaction {
                 } else {
                     "clamp_overflow"
                 };
-                // LDG-39/66: BTC pay-first losses use the provider's millisatoshi unit.
+                // LDG-4/39/66: BTC pay-first losses use the provider's millisatoshi unit.
                 let deficit = native - customer_native;
                 let (deficit, rate_num, rate_den) = if pay_first && charge["currency"] == "BTC" {
                     (
-                        deficit
-                            .checked_mul(100_000)
+                        crate::pricing::btc_msat(deficit, charge)
                             .context("BTC deficiency amount")?,
                         Some(1_i64),
                         Some(1_000_i64),

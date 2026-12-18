@@ -38,7 +38,10 @@ impl Q {
     }
 }
 pub fn minor(s: &str, scale: u32) -> Result<i64> {
-    ensure!(scale <= 6 && !s.is_empty(), "unsupported native precision");
+    ensure!(
+        scale <= BTC_SCALE && !s.is_empty(),
+        "unsupported native precision"
+    );
     let (a, b) = s.split_once('.').unwrap_or((s, ""));
     ensure!(
         !a.is_empty()
@@ -168,7 +171,7 @@ pub(crate) fn lnvps_sale_terms(offer: &Value, descriptor: &Value) -> bool {
 fn approved_pair(offer: &Value, descriptor: &Value) -> Option<u32> {
     let pilot = crate::lnvps::pilot_limit_msat(descriptor).ok()?;
     match (lnvps_currency(descriptor)?, offer["currency"].as_str()?) {
-        ("BTC", "BTC") => Some(6),
+        ("BTC", "BTC") => Some(BTC_SCALE),
         ("EUR", "EUR") if pilot.is_some() => {
             crate::lnvps::eur_basis(descriptor, offer["id"].as_str()?).map(|_| 2)
         }
@@ -287,7 +290,7 @@ pub(crate) fn traffic_disclosure(offer: &Value, descriptor: &Value) -> (Value, V
 /// LDG-4/28 and D-109: select the conversion carried by the offer for this profile.
 pub(crate) fn pay_first_rate(offer: &Value, descriptor: &Value) -> Option<Value> {
     match approved_pair(offer, descriptor)? {
-        6 => Some(btc_rate()),
+        BTC_SCALE => Some(btc_rate()),
         _ => {
             let rate = &offer["metadata"]["quote_rate"];
             (rate["currency"] == "EUR"
@@ -427,10 +430,29 @@ pub(crate) fn indicative_eur_rate(
     )
 }
 
-/// PRV-13c/D-104: a micro-BTC is exactly 100 satoshis.
+/// LDG-4: BTC amounts are recorded in millisatoshis, 100,000,000,000 to the BTC.
+pub(crate) const BTC_SCALE: u32 = 11;
+
+/// LDG-4: a millisatoshi is exactly 1/1000 satoshi, with no feed and no haircut.
 pub(crate) fn btc_rate() -> Value {
-    json!({"currency":"BTC","minor_scale":6,"rate_num":100,"rate_den":1,"haircut_bps":0,
+    json!({"currency":"BTC","minor_scale":BTC_SCALE,"rate_num":1,"rate_den":1000,"haircut_bps":0,
            "source":"btc_unit_identity","observed_at":"1970-01-01T00:00:00Z"})
+}
+
+/// D-111: creates admitted before the millisatoshi unit keep their micro-BTC identity.
+pub(crate) fn btc_identity(rate: &Value) -> bool {
+    let mut micro = btc_rate();
+    micro["minor_scale"] = json!(6);
+    micro["rate_num"] = json!(100);
+    micro["rate_den"] = json!(1);
+    *rate == btc_rate() || *rate == micro
+}
+
+/// LDG-4: a BTC native amount in millisatoshis under the unit identity that recorded it.
+pub(crate) fn btc_msat(native: i64, rate: &Value) -> Option<i64> {
+    let num = i128::from(rate["rate_num"].as_i64()?);
+    let den = i128::from(rate["rate_den"].as_i64().filter(|&den| den > 0)?);
+    i64::try_from(i128::from(native) * num * 1000 / den).ok()
 }
 
 pub fn capability(kind: &str) -> &'static str {
@@ -839,6 +861,75 @@ mod tests {
         let btc = json!({"currency":"BTC","period_minor":106,"setup_minor":0,
             "rate_num":100,"rate_den":1,"ceiling_msat":10_600_000});
         assert_eq!(pay_first_loss(10_600_001, &btc), Some([0, 10_600_001]));
+    }
+
+    #[test]
+    fn ldg4_btc_amounts_are_exact_millisatoshis_under_either_identity() {
+        let month = crate::lnvps::MONTH_BOUND;
+        let offer = |price: &str| {
+            json!({"currency":"BTC","recurring_price":price,"setup_fee":"0",
+                "billing_unit":{"seconds":month},"period_seconds":month})
+        };
+        let descriptor = json!({"margin_bps":0,"meter_seconds":1,"call_seconds":1,
+            "visibility_seconds":1,"resolution_seconds":1,"read_seconds":1,"hold_seconds":1,"margin_seconds":1});
+        // 0.00010000001 BTC is 10,000,001 msat, which micro-BTC precision cannot hold.
+        assert_eq!(minor("0.00010000001", BTC_SCALE).unwrap(), 10_000_001);
+        assert!(minor("0.00010000001", 6).is_err());
+        assert!(minor("0.000000000001", BTC_SCALE).is_err());
+        let rate = btc_rate();
+        assert_eq!(
+            (&rate["minor_scale"], &rate["rate_num"], &rate["rate_den"]),
+            (&json!(11), &json!(1), &json!(1000))
+        );
+        let basis = invoice_basis(&offer("0.00010000001"), &rate, [None; 2]).unwrap();
+        for key in ["period_minor", "ceiling_msat", "limit_msat"] {
+            assert_eq!(basis[key], 10_000_001, "{key}");
+        }
+        assert_eq!(basis["rounding_rule_version"], "exact-msat");
+        assert_eq!(pay_first_loss(10_000_001, &basis), Some([0, 10_000_001]));
+        let unit = calculate(&offer("0.00010000001"), &descriptor, &rate, 7)
+            .unwrap()
+            .unit
+            .unwrap();
+        assert_eq!(unit["native_minor"], 10_000_001);
+        assert_eq!(unit["sats"], 10_001, "LDG-28 rounds the debit up once");
+        assert_eq!(unit["rate_source"], "btc_unit_identity");
+
+        // A create admitted in micro-BTC keeps its identity and the same amounts.
+        let mut micro = rate.clone();
+        micro["minor_scale"] = json!(6);
+        micro["rate_num"] = json!(100);
+        micro["rate_den"] = json!(1);
+        assert!(btc_identity(&micro) && btc_identity(&rate));
+        let admitted = invoice_basis(&offer("0.0001"), &micro, [None; 2]).unwrap();
+        let current = invoice_basis(&offer("0.0001"), &rate, [None; 2]).unwrap();
+        assert_eq!(
+            (&admitted["period_minor"], &current["period_minor"]),
+            (&json!(100), &json!(10_000_000))
+        );
+        assert_eq!(admitted["ceiling_msat"], current["ceiling_msat"]);
+        assert_eq!(
+            pay_first_loss(10_000_000, &admitted),
+            pay_first_loss(10_000_000, &current)
+        );
+        let sats = |rate| {
+            calculate(&offer("0.0001"), &descriptor, rate, 7)
+                .unwrap()
+                .reserve
+        };
+        assert_eq!(sats(&micro), sats(&rate));
+        assert_eq!(btc_msat(100, &micro), Some(10_000_000));
+        assert_eq!(btc_msat(10_000_001, &rate), Some(10_000_001));
+        // Only the two fixed definitions are identities; an observed BTC rate is not.
+        for (key, value) in [
+            ("source", json!("feed")),
+            ("rate_den", json!(999)),
+            ("haircut_bps", json!(1)),
+        ] {
+            let mut other = rate.clone();
+            other[key] = value;
+            assert!(!btc_identity(&other), "{key}");
+        }
     }
 
     #[test]
