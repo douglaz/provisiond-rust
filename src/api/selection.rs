@@ -28,10 +28,10 @@ LEFT JOIN provisiond.offer_listings l ON l.provider_account=c.account
 LEFT JOIN provisiond.current_rates r ON r.currency=c.currency
 LEFT JOIN provisiond.channel_closures ch ON ch.provider_account=c.account AND ch.channel=c.channel
 LEFT JOIN LATERAL (
-    SELECT o AS offer FROM jsonb_array_elements(l.offers) o WHERE o->>'id'=$2 LIMIT 1
+    SELECT o AS offer FROM jsonb_array_elements(l.offers) o WHERE o->'id'=to_jsonb($2::text) LIMIT 1
 ) matched ON true
 CROSS JOIN ({balance}) AS funds(balance, reserved)
-WHERE $5 OR EXISTS (
+WHERE EXISTS (
     SELECT 1 FROM provisiond.tenant_provider_accounts a
     WHERE a.tenant_id=$1 AND a.provider_account=c.account
 )";
@@ -130,15 +130,17 @@ impl State {
             }
         }
         let sql = SNAPSHOTS.replace("{balance}", ledger::BALANCE_QUERY);
+        // API-7, WIR-17: identifiers that cannot occur in a stored offer are absent.
+        let offer = request["offer"].as_str().context("offer")?;
+        let stored_id = (!offer.contains('\0')).then_some(offer);
         let rows = tx
             .rows(
                 &sql,
                 &[
                     &tenant,
-                    &request["offer"].as_str().context("offer")?,
+                    &stored_id,
                     &self.p.n("listing_age_seconds"),
                     &json!(accounts).to_string(),
-                    &named.is_some(),
                 ],
             )
             .await?;
@@ -159,7 +161,9 @@ impl State {
                 eligible.push(candidate);
             }
         }
-        ensure!(named.is_none(), "missing configured provider account");
+        if named.is_some() {
+            return Err(Error::missing().into());
+        }
         select(
             eligible,
             request["runway_seconds"].as_i64().context("runway")?,

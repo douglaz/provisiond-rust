@@ -28,7 +28,7 @@ class Ports(unittest.TestCase):
         # STO-7 fixture allocations include every block the runner may assign.
         from runner import invocation,port_pool
         base=int(os.environ['PROVISIOND_HARNESS_PORT_BASE'])
-        with patch.object(Path,'read_text',return_value=f'{base+499} {base+600}\n'),patch.object(
+        with patch.object(Path,'read_text',return_value='25999 26099\n'),patch.object(
                 Path,'mkdir',side_effect=ValueError('directory reached before ephemeral guard')),patch(
                 'runner.subprocess.run') as run,patch('runner.socket.socket',
                 side_effect=ValueError('socket reached before ephemeral guard')) as sockets:

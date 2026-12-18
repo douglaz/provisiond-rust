@@ -7376,6 +7376,10 @@ runway floor and admits a purchase at that floor using the quoted prices.
 An account without a listing, listing capability or usable quote contributes no
 offer rows. The per-account route retains its capability and rate responses.
 The operator listener returns configured accounts with status.
+The API uses its startup descriptors as the inventory for WIR-29 and WIR-30.
+Named create authorization requires a loaded descriptor and a tenant assignment.
+The admission snapshot checks the assignment again and compares the offer ID as a
+JSON string. An ID that cannot occur in a stored listing follows API-7's absent-offer path.
 
 With Rust 1.97.1 and PostgreSQL 18.7, the focused command
 `python3 tests/postgres/harness.py --phase journey --case journey_multi_provider --jobs 1 --seed 20261124`

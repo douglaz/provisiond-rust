@@ -7,14 +7,16 @@ use std::collections::BTreeMap;
 impl State {
     // WIR-29: the operator inventory includes the status of every configured account.
     pub(super) async fn operator_providers(&self) -> Result<Value> {
+        let accounts: Vec<_> = self.catalog.keys().collect();
         let mut result = self
             .store
             .value(
                 r"SELECT jsonb_build_object('providers',COALESCE(jsonb_agg(jsonb_build_object(
                 'account', provider_account, 'status', status
             ) ORDER BY provider_account), '[]'::jsonb))::text
-            FROM provisiond.provider_account_status",
-                &[],
+            FROM provisiond.provider_account_status
+            WHERE $1::text::jsonb ? provider_account",
+                &[&json!(accounts).to_string()],
             )
             .await?;
         for provider in result["providers"]
@@ -56,6 +58,7 @@ impl State {
                 LEFT JOIN provisiond.offer_listings l USING (provider_account)
                 LEFT JOIN provisiond.current_rates r ON r.currency=($3::text::jsonb->>a.provider_account)
                 WHERE a.tenant_id=$1 AND s.status='healthy'
+                  AND $3::text::jsonb ? a.provider_account
                   AND ($2::text IS NULL OR a.provider_account=$2)",
             &[&tenant, &named, &json!(currencies).to_string()],
         ).await?;

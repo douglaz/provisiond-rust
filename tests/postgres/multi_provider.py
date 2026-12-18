@@ -10,7 +10,7 @@ from threading import Event, Thread
 from harness import eventually
 from w5 import snapshot
 from w6 import deletion, operator, pending, proof, purchase_counts
-from workflow import Workflow
+from workflow import Workflow, http
 
 A, B, LNVPS = 'sim-a', 'sim-b', 'lnvps-fixture'
 MACHINES = '/v1/machines'
@@ -266,6 +266,40 @@ class SelectionCases:
         for value, key in [(None, 'null-account'), ('', 'empty-account')]:
             self.refusal(key, 400, 'invalid_request', dict(field='/provider_account'), False,
                          dict(body, provider_account=value))
+
+    def lookup_boundaries(self):
+        w, t = self.w, self.tenant
+        next_account = 'sim-next'
+        w.add_account(dict(w.descriptor, account=next_account, assignable=False))
+        w.assign(t, next_account)
+        # WIR-17, API-7: matching uses the string identifier in the stored offer.
+        w.listing(A, [dict(w.offer, id=1)])
+        before = self.snapshot()
+        # WIR-29/30: a pending configuration row is absent from the running catalogue.
+        catalogue, _, _ = http(w.h.ports[4], 'GET', PROVIDERS, token=t['spending_token'])
+        named, _, _ = http(w.h.ports[4], 'GET', f'{PROVIDERS}/{next_account}/offers', token=t['spending_token'])
+        inventory, _, _ = http(w.h.ports[7], 'GET', PROVIDERS, token=w.operator_tokens[0])
+        outcomes = []
+        for key, body, expected in [
+            ('unknown-account', dict(self.body, provider_account='missing'), (404, 'not_found')),
+            ('unassigned-account', dict(self.body, provider_account=LNVPS), (404, 'not_found')),
+            ('unloaded-account', dict(self.body, provider_account=next_account), (404, 'not_found')),
+            ('numeric-offer', dict(self.body, provider_account=A), (400, 'invalid_request')),
+            ('absent-text-offer', dict(self.body, provider_account=A, offer='\0'), (400, 'invalid_request')),
+        ]:
+            code, value, _ = http(w.h.ports[4], 'POST', MACHINES, body, t['spending_token'], 'selection-' + key)
+            error = value.get('error') or {}
+            outcomes.append((key, (code, error.get('kind')), expected))
+            if code == 400:
+                assert error['details']['reason'] == 'offer_not_sellable'
+        self.journey.check('lookup-boundaries', (catalogue, named, inventory) == (200, 404, 200)
+                           and all(actual == expected for _, actual, expected in outcomes),
+                           f'catalogue: {catalogue}, named offers: {named}, inventory: {inventory}, create: {outcomes}')
+        assert self.snapshot() == before
+        w.listing(A, [w.offer])
+        w.assign(t, next_account, False)
+        w.h.sql(f"DELETE FROM provisiond.provider_account_status WHERE provider_account='{next_account}'")
+        w.h.sql(f"DELETE FROM provisiond.provider_accounts WHERE account='{next_account}'")
 
     def eligibility(self):
         w, t = self.w, self.tenant
