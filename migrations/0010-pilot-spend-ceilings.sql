@@ -199,5 +199,10 @@ WHERE i.step='invoice'
       SELECT 1 FROM provisiond.pay_first_steps s
       WHERE s.operation_id=i.operation_id
         AND (s.step='payment' OR (s.step='resolution_read' AND s.outcome->>'paid_seen'='true')))
-  AND ((NOT d.pilot AND COALESCE(a.descriptor->'internal_pilot'='false'::jsonb,true))
-       OR d.decoded_amount_msat<=provisiond.valid_pilot_cap_msat(a.descriptor->'internal_pilot'));
+  -- A valid opt-in keeps the price basis of an invoice decided outside the pilot.
+  AND CASE
+      WHEN d.pilot THEN
+          d.decoded_amount_msat<=provisiond.valid_pilot_cap_msat(a.descriptor->'internal_pilot')
+      WHEN COALESCE(a.descriptor->'internal_pilot'='false'::jsonb,true) THEN true
+      ELSE provisiond.valid_pilot_cap_msat(a.descriptor->'internal_pilot') IS NOT NULL
+  END;

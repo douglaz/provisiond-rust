@@ -7301,7 +7301,9 @@ Daily and monthly ceilings stop at the largest whole-satoshi amount representabl
 Schema 10 is an offline contract step at semantics 5. It imports prior gross payable records
 using their retained step recording instants. Earlier schemas did not preserve the transaction
 start instant or a verified payee, so their invoices remain in the restricted history and
-their handoffs are withheld. Existing payer grants survive the view replacement.
+their handoffs are withheld. Existing payer grants survive the view replacement. Handing off a retained non-pilot
+verdict during a later opt-in requires that opt-in to validate. Its invoice keeps the price
+basis of the original verdict.
 
 The first otherwise payable signed invoice establishes the account's durable payee pin.
 The deployment verifies canonical ECDSA signatures and compares recovered compressed keys with

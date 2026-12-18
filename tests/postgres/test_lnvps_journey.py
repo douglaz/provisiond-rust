@@ -1805,10 +1805,16 @@ class LnvpsJourneyTests(unittest.TestCase):
                 expected_cap_msat = None if dispatch_cap is None else dispatch_cap * 1000
                 self.assertEqual(basis['dispatch_cap_msat'], expected_cap_msat)
 
-                for state, value in [('lowered', dict(pilot, max_invoice_sats=9_999)), ('disabled', False)]:
+                valid = dict(pilot, max_invoice_sats=9_999)
+                invalid = {key: value for key, value in valid.items() if key != 'max_daily_invoice_sats'}
+                for state, value, visible in [
+                    ('lowered', valid, dispatch_cap is None),
+                    ('invalid', invalid, False),
+                    ('disabled', False, dispatch_cap is None),
+                ]:
                     with self.subTest(pilot=state):
                         set_pilot(value)
-                        self.assertEqual(journey.payable_invoice(op) is not None, dispatch_cap is None)
+                        self.assertEqual(journey.payable_invoice(op) is not None, visible)
 
     def test_payer_reserves_the_cap_including_fees(self):
         record = dict(encoded_invoice='fixture', decoded=dict(payment_hash='first', amount_msat=1000, network='regtest'))
