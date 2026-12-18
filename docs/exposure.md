@@ -6,7 +6,7 @@ Every price and money figure is synthetic. Gross cost includes ordinary running 
 never labelled loss. Actual provider invoices and the specified ledger own the accounting
 (PRV-44, LDG-38/39/75).
 
-[ADR-0048, Availability and customer-visible costs](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/docs/adr/0048-one-designated-standby-offline-releases-and-recovery-on-every-promotion.md):
+[ADR-0048, Availability and customer-visible costs](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/docs/adr/0048-one-designated-standby-offline-releases-and-recovery-on-every-promotion.md):
 
 > This decision accepts greater downtime and operator work in exchange for removing the
 > separate durable reservation ledger.

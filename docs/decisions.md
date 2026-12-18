@@ -1,7 +1,7 @@
 # Implementation decisions
 
 This file records implementation and operating choices the pinned specification
-(`douglaz/provisiond@aa3e976729b8d3744d2e253be969dadd8520fbc8`) leaves open. A decision here never
+(`douglaz/provisiond@97849f73e51bd8c57ac9d10e8563c10891d8100a`) leaves open. A decision here never
 creates or changes a provisiond requirement. If a choice turns out to need a requirement change, stop
 the affected path and raise it against the specification instead.
 
