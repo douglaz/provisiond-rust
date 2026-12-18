@@ -8,20 +8,24 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 with patch.dict(os.environ, PROVISIOND_HARNESS_ROOT=str(Path.cwd() / 'target' / 'iteration-test'),
                 PROVISIOND_HARNESS_UNIT='iteration-test.service'):
     import harness
 import runner
+from multi_provider import MultiProviderWorkflow, Workflow
 
 
 class IterationSelector(unittest.TestCase):
-    def run_selector(self, selector, exits, complete=True):
+    def run_selector(self, selector, exits, complete=True, missing_root=False):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             evidence=root/'parent.json'
+            if missing_root:
+                root=root/'missing'/'harness'
             invocations=[]
             @contextmanager
             def invocation(path,jobs,candidates=False):
@@ -78,6 +82,41 @@ class IterationSelector(unittest.TestCase):
         self.assertEqual(len(runner.PHASES),12)
         self.run_selector('all',{})
         self.run_selector('all',{'default-workflow':1})
+
+    def test_selectors_create_missing_harness_root(self):
+        for phase in ('all', 'iteration'):
+            with self.subTest(phase=phase):
+                self.run_selector(phase, {}, missing_root=True)
+
+
+class MultiProviderCleanup(unittest.TestCase):
+    def test_constructor_failure_releases_fixture_resources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            h = SimpleNamespace(root=Path(directory), ports={8: 0}, release_port=Mock())
+            server = Mock(server_address=('', 0), server_port=0)
+            thread = Mock()
+
+            def initialize(workflow, harness, **_):
+                workflow.h = harness
+                workflow.descriptor = {}
+
+            with patch.object(Workflow, '__init__', initialize), patch.object(
+                    Workflow, 'close', autospec=True) as close, patch.object(
+                    MultiProviderWorkflow, 'stop_api'), patch(
+                    'multi_provider.ThreadingHTTPServer', return_value=server), patch(
+                    'multi_provider.Thread', return_value=thread), patch.object(
+                    MultiProviderWorkflow, 'add_account', side_effect=KeyboardInterrupt):
+                workflow = MultiProviderWorkflow.__new__(MultiProviderWorkflow)
+                with self.assertRaises(KeyboardInterrupt):
+                    workflow.__init__(h)
+                thread.start.assert_called_once_with()
+                close.assert_called_once_with(workflow)
+                self.assertEqual(list(h.root.iterdir()), [])
+                workflow.close()
+                close.assert_called_once_with(workflow)
+                server.shutdown.assert_called_once_with()
+                thread.join.assert_called_once_with()
+                server.server_close.assert_called_once_with()
 
 
 class IterationScript(unittest.TestCase):

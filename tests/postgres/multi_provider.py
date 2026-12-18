@@ -21,24 +21,33 @@ class MultiProviderWorkflow(Workflow):
     def __init__(self, h):
         super().__init__(h, default_build=True, operator=True, drain_provider=True)
         self.lnvps_requests = []
-        self.credentials = h.root / 'lnvps-fixture-key'
-        self.credentials.mkdir(mode=0o700)
-        with os.fdopen(os.open(self.credentials / 'fixture', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
-                       'w') as key:
-            key.write(secrets.token_hex(32))
-        self.stop_api()
-        self.lnvps = self.start_lnvps()
-        descriptor = dict(self.descriptor, kind='lnvps', account=LNVPS, currency='BTC',
-                          base_url=f'http://{self.lnvps.server_address[0]}:{self.lnvps.server_port}',
-                          network='regtest', credential_name='fixture', image_id=1,
-                          delivery_seconds=10, delete_seconds=5)
-        self.add_account(descriptor)
-        self.offer = dict(self.offer, id='1')
-        self.offers = {A: self.offer, B: dict(self.offer, recurring_price='0.02')}
-        self.provider_control(offers={account: [offer] for account, offer in self.offers.items()})
-        for account, offer in self.offers.items():
-            self.listing(account, [offer])
-        self.launch_api()
+        self.lnvps = None
+        self.lnvps_thread = None
+        self.credentials = None
+        self._closed = False
+        try:
+            credentials = h.root / 'lnvps-fixture-key'
+            credentials.mkdir(mode=0o700)
+            self.credentials = credentials
+            with os.fdopen(os.open(credentials / 'fixture', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                           'w') as key:
+                key.write(secrets.token_hex(32))
+            self.stop_api()
+            self.lnvps = self.start_lnvps()
+            descriptor = dict(self.descriptor, kind='lnvps', account=LNVPS, currency='BTC',
+                              base_url=f'http://{self.lnvps.server_address[0]}:{self.lnvps.server_port}',
+                              network='regtest', credential_name='fixture', image_id=1,
+                              delivery_seconds=10, delete_seconds=5)
+            self.add_account(descriptor)
+            self.offer = dict(self.offer, id='1')
+            self.offers = {A: self.offer, B: dict(self.offer, recurring_price='0.02')}
+            self.provider_control(offers={account: [offer] for account, offer in self.offers.items()})
+            for account, offer in self.offers.items():
+                self.listing(account, [offer])
+            self.launch_api()
+        except BaseException:
+            self.close()
+            raise
 
     def start_lnvps(self):
         requests = self.lnvps_requests
@@ -72,19 +81,33 @@ class MultiProviderWorkflow(Workflow):
         self.h.release_port(port)
         address = socket.inet_ntoa(socket.INADDR_LOOPBACK.to_bytes(4, 'big'))
         server = ThreadingHTTPServer((address, port), Provider)
-        self.lnvps_thread = Thread(target=server.serve_forever)
-        self.lnvps_thread.start()
+        try:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+        except BaseException:
+            server.server_close()
+            raise
+        self.lnvps_thread = thread
         return server
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         try:
             super().close()
         finally:
-            self.lnvps.shutdown()
-            self.lnvps_thread.join()
-            self.lnvps.server_close()
-            (self.credentials / 'fixture').unlink()
-            self.credentials.rmdir()
+            try:
+                if self.lnvps is not None:
+                    try:
+                        self.lnvps.shutdown()
+                        self.lnvps_thread.join()
+                    finally:
+                        self.lnvps.server_close()
+            finally:
+                if self.credentials is not None:
+                    (self.credentials / 'fixture').unlink(missing_ok=True)
+                    self.credentials.rmdir()
 
     def start_engine(self, extra=None):
         return super().start_engine(dict(CREDENTIALS_DIRECTORY=str(self.credentials), **(extra or {})))

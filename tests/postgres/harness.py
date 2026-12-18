@@ -639,6 +639,7 @@ def dispatch(args):
         suite_phases = [phase for phase in phases if phase != 'journey']
         if 'workflow' in suite_phases:
             suite_phases.insert(suite_phases.index('workflow') + 1, 'default-workflow')
+        ROOT.mkdir(parents=True, exist_ok=True)
         root=Path(tempfile.mkdtemp(prefix=args.phase+'-',dir=ROOT))
         def job(phase, *options):
             path=args.evidence.with_name(args.evidence.stem+'-'+phase+'.json') if args.evidence else root/(phase+'.json')
