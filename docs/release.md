@@ -312,16 +312,17 @@ Before this procedure, or any start of a component, uses a database that a build
    key after an uncertain reply; after 503 overloaded they obey retry_after_ms and Retry-After
    with bounded attempts. No receipt is created by a checkout refusal.
 
-7. **Apply the rollback rule.** The runtime binaries accept schema range 6..=6, shared-row
+7. **Apply the rollback rule.** The runtime binaries accept schema range 9..=9, shared-row
    semantics 5, the declared contract steps and rollback floor 5; migrate additionally accepts
    historical input prefixes. Versions 1 through 5 are conservatively marked contract with floor
    equal to their semantics. The initial about_to_order_at release prohibits earlier
    claimers; legacy running backfills mean potentially dispatched, never proof of no dispatch.
    Schema 5 tightens attachment ownership and disallows schema-4 binaries. Schema 6 adds the
    deposit expiry index and the pending settlement table offline. The migration records
-   semantics 5 and rollback floor 5. Schema-5 binaries refuse schema 6 under their declared range. Rollback means an
-   older binary against the current schema only when it declares support and preserves every
-   guard; never run a down migration. Past a contract step use STO-54 restore/incident recovery.
+   semantics 5 and rollback floor 5. Schema 9 tightens the pay-first payer handoff and is a
+   contract step. Schema-8 binaries refuse schema 9. Rollback uses an older binary against the
+   current schema only when it declares support and preserves every guard. Past a contract step
+   use STO-54 restore/incident recovery.
    A binary from before pvr-w6nq reads the database address only from the environment and
    ignores the credential, so under the current units it fails to start with `missing
    PROVISIOND_DATABASE_URL`. Rolling back to one also means its own units and the address back in

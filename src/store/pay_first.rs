@@ -57,14 +57,22 @@ pub(super) fn check_resolution<'a>(
     }
 }
 
-/// PRV-51: the confirmed paid amount, from the latest resolution read or the worker.
+/// PRV-51/LDG-39: the confirmed paid amount. A partial page can prove payment of
+/// the recorded invoice by its hash even when it cannot establish the page total.
 pub(super) fn paid_msat(history: &Value) -> Option<i64> {
     let evidence = &history["resolution_read"];
-    evidence["paid_msat"].as_i64().or_else(|| {
-        (history["payment"]["status"] == "paid" && evidence["paid_amount_unconfirmed"] != true)
-            .then(|| history["payment"]["amount_msat"].as_i64())
-            .flatten()
-    })
+    evidence["paid_msat"]
+        .as_i64()
+        .or_else(|| {
+            (history["payment"]["status"] == "paid")
+                .then(|| history["payment"]["amount_msat"].as_i64())
+                .flatten()
+        })
+        .or_else(|| {
+            (evidence["recorded_invoice_paid"] == true || evidence["recorded_payment_seen"] == true)
+                .then(|| history["invoice"]["decoded"]["amount_msat"].as_i64())
+                .flatten()
+        })
 }
 
 fn instant(value: &Value) -> Option<DateTime<Utc>> {
@@ -367,15 +375,14 @@ impl Transaction {
         );
         let history = self.pay_first_history(id).await?;
         let reason = if let Some(msat) = paid_msat(&history) {
-            let costed = self
-                .rows(
-                    "SELECT 1 FROM provisiond.pay_first_order_costs
-                     WHERE operation_id=$1::text::uuid LIMIT 1",
-                    &[&id],
-                )
-                .await?;
-            if costed.is_empty() {
+            let booked = "SELECT 1 FROM provisiond.pay_first_order_costs
+                          WHERE operation_id=$1::text::uuid LIMIT 1";
+            if self.rows(booked, &[&id]).await?.is_empty() {
                 self.pay_first_deficiency(id, account, msat, None).await?;
+                // LDG-39: a missing native valuation leaves the paid exposure open.
+                if self.rows(booked, &[&id]).await?.is_empty() {
+                    return Ok(false);
+                }
             }
             "paid"
         } else if !self.pay_first_expiry_proof(id).await?.is_null() {
