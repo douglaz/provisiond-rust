@@ -1,6 +1,6 @@
 //! PRV-51: operation step evidence and the write-once invoice request licence.
 use super::Transaction;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -25,11 +25,7 @@ pub(super) fn check_resolution<'a>(
     let evidence = &history["resolution_read"];
     let refuse = || crate::wire::Error::conflict("state");
     let paid = evidence["paid_seen"] == true || history["payment"]["status"] == "paid";
-    let paid_msat = evidence["paid_msat"].as_i64().or_else(|| {
-        (history["payment"]["status"] == "paid" && evidence["paid_amount_unconfirmed"] != true)
-            .then(|| history["payment"]["amount_msat"].as_i64())
-            .flatten()
-    });
+    let paid_msat = paid_msat(history);
     let delivery = paid_delivery(history);
     let expiry = &history["unpaid_expiry_read"];
     let unpaid_expired = expiry["all_unpaid_expired"] == true;
@@ -68,6 +64,16 @@ pub(super) fn check_resolution<'a>(
         }
         _ => Err(refuse().into()),
     }
+}
+
+/// PRV-51: the confirmed paid amount, from the latest resolution read or the worker.
+pub(super) fn paid_msat(history: &Value) -> Option<i64> {
+    let evidence = &history["resolution_read"];
+    evidence["paid_msat"].as_i64().or_else(|| {
+        (history["payment"]["status"] == "paid" && evidence["paid_amount_unconfirmed"] != true)
+            .then(|| history["payment"]["amount_msat"].as_i64())
+            .flatten()
+    })
 }
 
 fn instant(value: &Value) -> Option<DateTime<Utc>> {
@@ -336,23 +342,70 @@ impl Transaction {
         Ok(rows.first().map(|row| row.get(0)))
     }
 
-    /// LDG-39/66: a pay-first loss carries the exact invoice amount in millisatoshis.
-    /// The opening conversion is the unit identity (one sat per 1,000 msat).
+    /// LDG-39/66: record a pay-first loss in the offer's native unit from the STO-61
+    /// basis, each component once per provider account and invoice hash.
     pub(crate) async fn pay_first_deficiency(
         &mut self,
         id: &str,
         account: &str,
         msat: i64,
+        machine: Option<&str>,
     ) -> Result<()> {
-        if msat > 0 {
-            self.rows(
-                "INSERT INTO provisiond.operator_deficiencies
-                    (provider_account,machine_id,subject_kind,subject_id,operation_id,cause,
-                     absorbed_seconds,native_minor,currency,rate_num,rate_den,idempotency_key)
-                 VALUES($1,NULL,'operation',$2::text::uuid,$2::text::uuid,'unrecoverable_first_unit',
-                        0,$3,'BTC',1,1000,'unrecoverable_first_unit:'||$2)
-                 ON CONFLICT(idempotency_key) DO NOTHING RETURNING id", &[&account,&id,&msat],
-            ).await?;
+        if msat <= 0 {
+            return Ok(());
+        }
+        let history = self.pay_first_history(id).await?;
+        let mut basis = history["invoice_requested"]["basis"].clone();
+        if basis.is_null() {
+            // A create recorded before the STO-61 basis keeps the BTC unit identity.
+            let currency = self
+                .rows(
+                    "SELECT request_summary->'offer'->'accepted_terms'->'rate'->>'currency'
+                     FROM provisiond.operations WHERE id=$1::text::uuid",
+                    &[&id],
+                )
+                .await?
+                .first()
+                .and_then(|row| row.get::<_, Option<String>>(0));
+            if currency.as_deref() == Some("BTC") {
+                basis = json!({"currency":"BTC","period_minor":0,"setup_minor":0,
+                    "rate_num":100,"rate_den":1});
+            }
+        }
+        // A lost invoice reply leaves no recorded hash; the operation then names the loss.
+        let hash = history["invoice"]["decoded"]["payment_hash"]
+            .as_str()
+            .unwrap_or(id);
+        // Without the accepted rational the resolution evidence keeps the payment.
+        let Some(components) = crate::pricing::pay_first_loss(msat, &basis) else {
+            return Ok(());
+        };
+        let (rate_num, rate_den) = if basis["currency"] == "BTC" {
+            (1, 1000)
+        } else {
+            (
+                basis["rate_num"].as_i64().context("rate")?,
+                basis["rate_den"].as_i64().context("rate")?,
+            )
+        };
+        for (cause, native) in [
+            ("unrecoverable_setup_fee", components[0]),
+            ("unrecoverable_first_unit", components[1]),
+        ] {
+            if native > 0 {
+                self.rows(
+                    "INSERT INTO provisiond.operator_deficiencies
+                        (provider_account,machine_id,subject_kind,subject_id,operation_id,cause,
+                         absorbed_seconds,native_minor,currency,rate_num,rate_den,idempotency_key)
+                     VALUES($1,$2::text::uuid,CASE WHEN $2 IS NULL THEN 'operation' ELSE 'machine' END,
+                            COALESCE($2,$3)::uuid,$3::text::uuid,$4,0,$5,$6,$7,$8,$9)
+                     ON CONFLICT(idempotency_key) DO NOTHING RETURNING id",
+                    &[&account, &machine, &id, &cause, &native,
+                      &basis["currency"].as_str(), &rate_num, &rate_den,
+                      &format!("{cause}:{account}:{hash}")],
+                )
+                .await?;
+            }
         }
         Ok(())
     }

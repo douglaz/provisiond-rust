@@ -6,21 +6,74 @@ use serde_json::Map;
 pub(crate) const MONTH_BOUND: u64 = 31 * 24 * 3600;
 const DEFAULT_DELETE_SECONDS: u64 = 30;
 
+/// OVR-20, D-109/110: the pilot admission record carried on the account.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pilot {
+    max_invoice_sats: u64,
+    dedicated_payer: bool,
+    operator_only: bool,
+    #[serde(default)]
+    eur_rate: Option<EurBasis>,
+    // PRV-13b evidence; `pricing::traffic_sellable` reads and validates it.
+    #[serde(default, rename = "traffic_evidence")]
+    _traffic_evidence: Option<serde::de::IgnoredAny>,
+}
+
+/// OVR-20: the approved single-source EUR basis and its freshness bound.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EurBasis {
+    pub source: String,
+    max_age_seconds: u64,
+    pub offers: Vec<String>,
+    pub approval: String,
+}
+
+impl EurBasis {
+    pub(crate) fn max_age(&self) -> Option<chrono::TimeDelta> {
+        i64::try_from(self.max_age_seconds)
+            .ok()
+            .filter(|&seconds| seconds > 0)
+            .and_then(chrono::TimeDelta::try_seconds)
+    }
+}
+
+fn pilot(config: &Value) -> anyhow::Result<Option<Pilot>> {
+    let Some(record) = config.get("internal_pilot") else {
+        return Ok(None);
+    };
+    ensure!(record.is_object(), "invalid LNVPS internal_pilot");
+    serde_json::from_value::<Pilot>(record.clone())
+        .ok()
+        .filter(|p| {
+            p.max_invoice_sats
+                .checked_mul(1000)
+                .is_some_and(|msat| msat > 0)
+                && p.dedicated_payer
+                && p.operator_only
+                && p.eur_rate.as_ref().is_none_or(|basis| {
+                    basis.source == "lnvps_exchange_rate"
+                        && basis.max_age().is_some()
+                        && !basis.offers.is_empty()
+                        && !basis.approval.trim().is_empty()
+                })
+        })
+        .map(Some)
+        .context("invalid LNVPS internal_pilot")
+}
+
 /// D-109: validate the optional operator ceiling without exposing configuration values.
 pub(crate) fn pilot_limit_msat(config: &Value) -> anyhow::Result<Option<u64>> {
-    config
-        .get("internal_pilot")
-        .map(|pilot| {
-            pilot
-                .as_object()
-                .filter(|fields| fields.len() == 1)
-                .and_then(|fields| fields.get("max_invoice_sats"))
-                .and_then(Value::as_u64)
-                .filter(|&sats| sats > 0)
-                .and_then(|sats| sats.checked_mul(1000))
-                .context("invalid LNVPS internal_pilot")
-        })
-        .transpose()
+    Ok(pilot(config)?.map(|p| p.max_invoice_sats * 1000))
+}
+
+/// OVR-20: the EUR basis approved for this offer by a valid pilot record.
+pub(crate) fn eur_basis(config: &Value, offer: &str) -> Option<EurBasis> {
+    pilot(config)
+        .ok()??
+        .eur_rate
+        .filter(|basis| basis.offers.iter().any(|id| id == offer))
 }
 
 pub(crate) enum OrderTemplate<'a> {

@@ -317,6 +317,12 @@ impl Engine {
         let current = current.context("current offer")?;
         self.order_step(c, component, e, 6).await?;
         let terms = &summary["offer"]["accepted_terms"];
+        // OPS-43 / WIR-30: preserve the traffic bound disclosed at acceptance.
+        if pricing::declared_traffic(current, descriptor)
+            != pricing::declared_traffic(accepted, &terms["pricing_descriptor"])
+        {
+            return Err(Error::conflict("state").into());
+        }
         let pay_first = pricing::pay_first(descriptor);
         if pay_first
             && current["id"]
@@ -340,7 +346,7 @@ impl Engine {
         let driver = d.driver(account)?;
         driver.validate(r, descriptor, current, &c.id)?;
         let template = if pay_first {
-            Some(super::pay_first::Terms::new(r, terms, descriptor)?)
+            Some(super::pay_first::Terms::new(r, terms, current, descriptor)?)
         } else {
             None
         };

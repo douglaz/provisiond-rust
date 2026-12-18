@@ -716,20 +716,43 @@ fn d109_pilot_descriptor_requires_a_bounded_positive_integer() {
             .is_none()
     );
     let largest = u64::MAX / 1000;
-    config["internal_pilot"] = json!({"max_invoice_sats":largest});
+    let valid = json!({"max_invoice_sats":largest,"dedicated_payer":true,"operator_only":true,
+        "eur_rate":{"source":"lnvps_exchange_rate","max_age_seconds":900,
+            "offers":["custom:fixture"],"approval":"admission record"}});
+    config["internal_pilot"] = valid.clone();
     let descriptor = engine_descriptor("lab", &config).unwrap();
     assert_eq!(pilot_limit_msat(&descriptor).unwrap(), Some(largest * 1000));
-    for invalid in [
-        Value::Null,
-        json!([]),
-        json!({}),
-        json!({"max_invoice_sats":0}),
-        json!({"max_invoice_sats":-1}),
-        json!({"max_invoice_sats":1.5}),
-        json!({"max_invoice_sats":"1"}),
-        json!({"max_invoice_sats":largest+1}),
-        json!({"max_invoice_sats":1,"extra":true}),
+    assert!(eur_basis(&descriptor, "custom:fixture").is_some());
+    assert!(eur_basis(&descriptor, "custom:other").is_none());
+    let mut invalid_records = vec![Value::Null, json!([]), json!({})];
+    // CNF-380: the cap, dedicated payer, operator-only isolation and an approved basis.
+    for (pointer, value) in [
+        ("/max_invoice_sats", json!(0)),
+        ("/max_invoice_sats", json!(-1)),
+        ("/max_invoice_sats", json!(1.5)),
+        ("/max_invoice_sats", json!("1")),
+        ("/max_invoice_sats", json!(largest + 1)),
+        ("/max_invoice_sats", Value::Null),
+        ("/dedicated_payer", json!(false)),
+        ("/operator_only", json!(false)),
+        ("/operator_only", Value::Null),
+        ("/extra", json!(true)),
+        ("/eur_rate/source", json!("median")),
+        ("/eur_rate/max_age_seconds", json!(0)),
+        ("/eur_rate/offers", json!([])),
+        ("/eur_rate/approval", json!(" ")),
     ] {
+        let mut record = valid.clone();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        let fields = record.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+        if value.is_null() {
+            fields.remove(key);
+        } else {
+            fields.insert(key.into(), value);
+        }
+        invalid_records.push(record);
+    }
+    for invalid in invalid_records {
         config["internal_pilot"] = invalid;
         assert_eq!(
             engine_descriptor("lab", &config).unwrap_err().to_string(),
@@ -739,13 +762,40 @@ fn d109_pilot_descriptor_requires_a_bounded_positive_integer() {
 }
 
 #[test]
+fn cnf380_pilot_rejects_positional_records() {
+    let config = json!({"internal_pilot":[12_000, true, true, null, [{
+        "offer":"1","throttled_no_overage_gb":500,"billed_overage":true,
+        "post_pay_traffic":false,"observed_on":"2026-12-17","reference":"fixture terms"
+    }]]});
+    assert_eq!(
+        pilot_limit_msat(&config).unwrap_err().to_string(),
+        "invalid LNVPS internal_pilot"
+    );
+}
+
+#[test]
+fn cnf380_pilot_requires_representable_rate_age() {
+    let mut config = json!({"internal_pilot":{"max_invoice_sats":12_000,
+        "dedicated_payer":true,"operator_only":true,"eur_rate":{"source":"lnvps_exchange_rate",
+        "max_age_seconds":900,"offers":["1"],"approval":"fixture admission record"}}});
+    assert_eq!(pilot_limit_msat(&config).unwrap(), Some(12_000_000));
+    assert!(eur_basis(&config, "1").is_some());
+    for seconds in [i64::MAX as u64 + 1, i64::MAX as u64] {
+        config["internal_pilot"]["eur_rate"]["max_age_seconds"] = json!(seconds);
+        assert!(pilot_limit_msat(&config).is_err(), "{seconds}");
+        assert!(eur_basis(&config, "1").is_none());
+    }
+}
+
+#[test]
 fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
-    use crate::pricing::{indicative_eur_rate, invoice_limit_msat, sellable};
+    use crate::pricing::{fresh_pay_first_rate, indicative_eur_rate, pay_first_rate, sellable};
     let mut descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":true,
         "capabilities":["delete_machine"],"currency":"EUR","margin_bps":0,
         "meter_seconds":1,"call_seconds":1,"visibility_seconds":1,"resolution_seconds":1,
         "read_seconds":1,"hold_seconds":1,"margin_seconds":1});
-    let quote = indicative_eur_rate("41218.25", Utc::now()).unwrap();
+    let observed = Utc::now();
+    let quote = indicative_eur_rate("41218.25", observed).unwrap();
     let mut offer = json!({"id":"custom:fixture","kind":"virtual","currency":"EUR","recurring_price":"4.5",
         "setup_fee":"0","recurring_period":"month","period_seconds":MONTH_BOUND,
         "billing_unit":{"seconds":MONTH_BOUND},"cancellation_bound":Utc::now().date_naive().to_string(),
@@ -753,30 +803,59 @@ fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
         "metadata":{"quote_rate":quote}});
     assert!(!sellable(&offer, &descriptor));
     assert!(order_template("custom:fixture", &descriptor).is_err());
-    descriptor["internal_pilot"] = json!({"max_invoice_sats":10_000});
+    descriptor["internal_pilot"] = json!({"max_invoice_sats":10_000,"dedicated_payer":true,
+        "operator_only":true});
+    assert!(
+        !sellable(&offer, &descriptor),
+        "OVR-20: EUR needs an approved basis"
+    );
+    descriptor["internal_pilot"]["eur_rate"] = json!({"source":"lnvps_exchange_rate",
+        "max_age_seconds":900,"offers":["custom:fixture"],"approval":"admission record"});
+    assert!(
+        !sellable(&offer, &descriptor),
+        "PRV-13b: a throttle needs dated evidence"
+    );
+    descriptor["internal_pilot"]["traffic_evidence"] = json!([{"offer":"custom:fixture",
+        "throttled_no_overage_gb":500,"billed_overage":false,"post_pay_traffic":false,
+        "observed_on":"2026-12-17","reference":"admission record"}]);
     assert!(sellable(&offer, &descriptor));
-    assert_eq!(invoice_limit_msat(&offer, &quote).unwrap(), 10_918_000);
-    for traffic in [
-        json!({"metered_overage_gb":500}),
-        json!({"throttled_no_overage_gb":0}),
-        Value::Null,
-    ] {
-        offer["traffic_bound"] = traffic;
-        assert!(!sellable(&offer, &descriptor));
-    }
     offer["id"] = json!("1");
     offer["traffic_bound"] = json!("unlimited");
-    assert!(sellable(&offer, &descriptor));
+    assert!(
+        !sellable(&offer, &descriptor),
+        "the basis is approved per offer"
+    );
     offer["id"] = json!("custom:fixture");
+    offer["traffic_bound"] = json!({"throttled_no_overage_gb":500});
+    // OVR-20: acceptance needs a fresh observation; the claim reuses the accepted rate.
+    let boundary = observed + chrono::TimeDelta::seconds(900);
+    let tick = chrono::TimeDelta::milliseconds(1);
+    assert_eq!(
+        fresh_pay_first_rate(&offer, &descriptor, boundary),
+        Some(quote.clone())
+    );
+    assert_eq!(
+        fresh_pay_first_rate(&offer, &descriptor, observed - tick),
+        None
+    );
+    assert_eq!(
+        fresh_pay_first_rate(&offer, &descriptor, boundary + tick),
+        None
+    );
+    assert_eq!(pay_first_rate(&offer, &descriptor), Some(quote));
     for numerator in [json!(0), json!("NaN"), json!(f64::INFINITY)] {
         offer["metadata"]["quote_rate"]["rate_num"] = numerator;
-        assert!(!sellable(&offer, &descriptor));
+        assert_eq!(pay_first_rate(&offer, &descriptor), None);
     }
     offer["metadata"]
         .as_object_mut()
         .unwrap()
         .remove("quote_rate");
-    assert!(!sellable(&offer, &descriptor));
+    assert_eq!(fresh_pay_first_rate(&offer, &descriptor, observed), None);
+    assert!(
+        sellable(&offer, &descriptor),
+        "a missing current rate leaves the sale terms"
+    );
 }
 
 #[test]

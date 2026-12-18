@@ -121,9 +121,10 @@ pub fn sellable(o: &Value, d: &Value) -> bool {
             && o["cancellation_bound"] == today.to_string()
             && lnvps_sale_terms(o, d)
     } else {
-        o["period_seconds"] == 3600 && o["traffic_bound"] == "unlimited"
+        o["period_seconds"] == 3600
     };
     product
+        && traffic_sellable(o, d)
         && d["stop_cost"] == true
         && has(d, "delete_machine")
         && o["attachments"].as_array().is_some_and(|a| a.is_empty())
@@ -152,38 +153,142 @@ pub(crate) fn lnvps_currency(descriptor: &Value) -> Option<&str> {
 
 /// PRV-13b/44/51, D-109: keep the strict BTC profile as the default.
 pub(crate) fn lnvps_sale_terms(offer: &Value, descriptor: &Value) -> bool {
-    let pilot = crate::lnvps::pilot_limit_msat(descriptor).is_ok_and(|limit| limit.is_some());
-    let traffic = &offer["traffic_bound"];
     offer["id"]
         .as_str()
         .is_some_and(|id| crate::lnvps::order_template(id, descriptor).is_ok())
-        && (traffic == "unlimited"
-            || pilot
-                && traffic.as_object().is_some_and(|fields| {
-                    fields.len() == 1
-                        && traffic["throttled_no_overage_gb"]
-                            .as_u64()
-                            .is_some_and(|n| n > 0 && u32::try_from(n).is_ok())
-                }))
-        && pay_first_rate(offer, descriptor).is_some_and(|rate| {
-            let scale = if rate["currency"] == "BTC" { 6 } else { 2 };
+        && approved_pair(offer, descriptor).is_some_and(|scale| {
             offer["recurring_price"]
                 .as_str()
                 .is_some_and(|price| minor(price, scale).is_ok_and(|n| n > 0))
-                && (scale == 6
-                    || wind_seconds(descriptor)
-                        .and_then(|runway| calculate(offer, descriptor, &rate, runway))
-                        .is_ok()
-                        && invoice_limit_msat(offer, &rate).is_ok_and(|n| n > 0))
         })
+}
+
+/// PRV-51 step 3, OVR-20: BTC pays BTC; EUR needs the pilot's basis for this offer.
+/// The claim re-check uses the accepted rate, so sale does not need a current one.
+fn approved_pair(offer: &Value, descriptor: &Value) -> Option<u32> {
+    let pilot = crate::lnvps::pilot_limit_msat(descriptor).ok()?;
+    match (lnvps_currency(descriptor)?, offer["currency"].as_str()?) {
+        ("BTC", "BTC") => Some(6),
+        ("EUR", "EUR") if pilot.is_some() => {
+            crate::lnvps::eur_basis(descriptor, offer["id"].as_str()?).map(|_| 2)
+        }
+        _ => None,
+    }
+}
+
+/// PRV-44: the typed traffic bound of one offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Traffic {
+    Unlimited,
+    Throttled(u64),
+    Allowance,
+}
+
+fn traffic(value: &Value) -> Option<Traffic> {
+    let fields = match value {
+        Value::String(s) if s == "unlimited" => return Some(Traffic::Unlimited),
+        Value::Object(fields) => fields,
+        _ => return None,
+    };
+    if let Some(gb) = fields.get("throttled_no_overage_gb") {
+        // Zero, negative, fractional and oversized thresholds declare nothing.
+        let gb = gb.as_u64().filter(|&n| n > 0 && u32::try_from(n).is_ok());
+        return gb.filter(|_| fields.len() == 1).map(Traffic::Throttled);
+    }
+    let bytes = |key| fields.get(key).and_then(Value::as_u64);
+    let (allowance, headroom) = (bytes("allowance_bytes")?, bytes("headroom_bytes")?);
+    (fields.len() == 2 && 0 < headroom && headroom <= allowance).then_some(Traffic::Allowance)
+}
+
+/// PRV-13b/44: a non-null descriptor entry declares the bound. An explicit null
+/// entry, or no entry, defers to the offer. Two differing values stay undeclared (pv-2s6).
+pub(crate) fn declared_traffic(offer: &Value, descriptor: &Value) -> Option<Traffic> {
+    let entry = offer["id"]
+        .as_str()
+        .map_or(&Value::Null, |id| &descriptor["traffic_bound"][id]);
+    let offered = &offer["traffic_bound"];
+    if entry.is_null() {
+        traffic(offered)
+    } else if offered.is_null() || offered == entry {
+        traffic(entry)
+    } else {
+        None
+    }
+}
+
+/// PRV-13b: dated terms that throttle a stated threshold without billed overage.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrafficEvidence {
+    offer: String,
+    throttled_no_overage_gb: u64,
+    billed_overage: bool,
+    post_pay_traffic: bool,
+    observed_on: chrono::NaiveDate,
+    reference: String,
+}
+
+/// Provider-notes evidence lives on the account; admission evidence in its pilot record.
+fn traffic_evidence(descriptor: &Value) -> Result<Vec<TrafficEvidence>> {
+    let mut all = Vec::new();
+    for list in [
+        &descriptor["traffic_evidence"],
+        &descriptor["internal_pilot"]["traffic_evidence"],
+    ] {
+        if !list.is_null() {
+            let entries: Vec<TrafficEvidence> =
+                serde_json::from_value(list.clone()).context("invalid traffic evidence")?;
+            ensure!(
+                entries.iter().all(|e| !e.reference.trim().is_empty()),
+                "invalid traffic evidence"
+            );
+            all.extend(entries);
+        }
+    }
+    Ok(all)
+}
+
+/// PRV-13b, ADR-0039/0053: unlimited sells; a throttle sells only with matching
+/// evidence; allowance and headroom wait for the live counter gate (CNF-341).
+pub(crate) fn traffic_sellable(offer: &Value, descriptor: &Value) -> bool {
+    match declared_traffic(offer, descriptor) {
+        Some(Traffic::Unlimited) => true,
+        Some(Traffic::Throttled(gb)) => {
+            let today = chrono::Utc::now().date_naive();
+            traffic_evidence(descriptor).is_ok_and(|all| {
+                let applicable = all
+                    .iter()
+                    .filter(|e| offer["id"] == e.offer.as_str() && e.observed_on <= today);
+                let Some(latest) = applicable.clone().map(|e| e.observed_on).max() else {
+                    return false;
+                };
+                applicable.filter(|e| e.observed_on == latest).all(|e| {
+                    e.throttled_no_overage_gb == gb && !e.billed_overage && !e.post_pay_traffic
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+/// WIR-30: the listed bound and its before-purchase disclosure for a sellable offer.
+pub(crate) fn traffic_disclosure(offer: &Value, descriptor: &Value) -> (Value, Value) {
+    match declared_traffic(offer, descriptor) {
+        Some(Traffic::Throttled(gb)) => (
+            json!({"throttled_no_overage_gb": gb}),
+            json!(format!(
+                "Traffic above {gb} GB is throttled. Exceeding it adds no traffic overage charge."
+            )),
+        ),
+        _ => (json!("unlimited"), Value::Null),
+    }
 }
 
 /// LDG-4/28 and D-109: select the conversion carried by the offer for this profile.
 pub(crate) fn pay_first_rate(offer: &Value, descriptor: &Value) -> Option<Value> {
-    let pilot = crate::lnvps::pilot_limit_msat(descriptor).ok()?;
-    match (lnvps_currency(descriptor)?, offer["currency"].as_str()?) {
-        ("BTC", "BTC") => Some(btc_rate()),
-        ("EUR", "EUR") if pilot.is_some() => {
+    match approved_pair(offer, descriptor)? {
+        6 => Some(btc_rate()),
+        _ => {
             let rate = &offer["metadata"]["quote_rate"];
             (rate["currency"] == "EUR"
                 && rate["minor_scale"] == 2
@@ -196,28 +301,98 @@ pub(crate) fn pay_first_rate(offer: &Value, descriptor: &Value) -> Option<Value>
                     .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()))
             .then(|| rate.clone())
         }
-        _ => None,
     }
 }
 
-/// PRV-51 step 3, D-109: bound the invoice by the accepted native price before margin.
-pub(crate) fn invoice_limit_msat(offer: &Value, rate: &Value) -> Result<u64> {
+/// OVR-20: quotes and acceptance need a positive observation within the approved age.
+pub(crate) fn fresh_pay_first_rate(
+    offer: &Value,
+    descriptor: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Value> {
+    let rate = pay_first_rate(offer, descriptor)?;
+    if rate["currency"] == "BTC" {
+        return Some(rate);
+    }
+    let basis = crate::lnvps::eur_basis(descriptor, offer["id"].as_str()?)?;
+    let observed = chrono::DateTime::parse_from_rfc3339(rate["observed_at"].as_str()?).ok()?;
+    let age = now.signed_duration_since(observed);
+    let bound = basis.max_age()?;
+    (chrono::TimeDelta::zero()..=bound)
+        .contains(&age)
+        .then_some(rate)
+}
+
+/// PRV-51 step 3, STO-61: the claim-rechecked native price, converted at the accepted
+/// rate, bounds the invoice before margin, runway or wind-down. A matching BTC pair
+/// compares exact millisatoshis; a fiat price needs both operator caps and rounds the
+/// period plus setup up once to a whole satoshi (`ceil-v1`). The least limit governs.
+pub(crate) fn invoice_basis(offer: &Value, rate: &Value, caps: [Option<u64>; 2]) -> Result<Value> {
+    ensure!(
+        offer["currency"] == rate["currency"],
+        "unapproved currency pair"
+    );
     let scale = u32::try_from(rate["minor_scale"].as_u64().context("native precision")?)?;
-    let amount = |key: &str| -> Result<i128> {
-        Ok(minor(offer[key].as_str().context("accepted price")?, scale)?.into())
-    };
+    let amount = |key: &str| minor(offer[key].as_str().context("claimed price")?, scale);
+    let (period, setup) = (amount("recurring_price")?, amount("setup_fee")?);
     let num = i128::from(rate["rate_num"].as_i64().context("rate numerator")?);
     let den = i128::from(rate["rate_den"].as_i64().context("rate denominator")?);
     ensure!(num > 0, "invalid invoice rate");
-    let sats = Q::new(amount("recurring_price")? + amount("setup_fee")?, 1)?.mul(num, den)?;
-    if rate["currency"] == "EUR" {
-        // Match the quoted whole-sat rounding before applying either operator cap.
-        return u64::try_from(sats.ceil()?)?
-            .checked_mul(1000)
-            .context("invoice limit overflow");
-    }
-    let msat = sats.mul(1000, 1)?;
-    Ok(u64::try_from(msat.n / msat.d)?)
+    let sats = Q::new(i128::from(period) + i128::from(setup), 1)?.mul(num, den)?;
+    let (ceiling, rounding) = if rate["currency"] == "BTC" {
+        let msat = sats.mul(1000, 1)?;
+        (u64::try_from(msat.n / msat.d)?, "exact-msat")
+    } else {
+        ensure!(caps.iter().all(Option::is_some), "missing operator cap");
+        let whole = u64::try_from(sats.ceil()?)?;
+        (
+            whole.checked_mul(1000).context("invoice limit overflow")?,
+            "ceil-v1",
+        )
+    };
+    let limit = caps.into_iter().flatten().fold(ceiling, u64::min);
+    Ok(
+        json!({"currency":offer["currency"],"minor_scale":scale,"period_minor":period,
+        "setup_minor":setup,"rate_num":num,"rate_den":den,"rate_source":rate["source"],
+        "rate_observed_at":rate["observed_at"],"rounding_rule_version":rounding,
+        "ceiling_msat":ceiling,"admission_cap_msat":caps[0],"dispatch_cap_msat":caps[1],
+        "limit_msat":limit}),
+    )
+}
+
+/// LDG-39: value a confirmed pay-first payment in the offer's native unit as
+/// `[setup, first unit]`. BTC uses the paid millisatoshis (LDG-4). A fiat price divides
+/// the paid satoshis by the accepted rational and rounds up once, capped at the claimed
+/// period plus setup for a payment within the ceiling. `None` keeps the payment for
+/// native-cost reconciliation instead of copying satoshis as native units.
+pub(crate) fn pay_first_loss(paid_msat: i64, basis: &Value) -> Option<[i64; 2]> {
+    let num = i128::from(basis["rate_num"].as_i64().filter(|&n| n > 0)?);
+    let den = i128::from(basis["rate_den"].as_i64().filter(|&n| n > 0)?);
+    let (period, setup) = (
+        basis["period_minor"].as_i64()?,
+        basis["setup_minor"].as_i64()?,
+    );
+    let (total, setup) = if basis["currency"] == "BTC" {
+        let setup = Q::new(setup.into(), 1).ok()?.mul(num * 1000, den).ok()?;
+        (paid_msat, setup.ceil().ok()?)
+    } else {
+        let native = Q::new(paid_msat.into(), 1)
+            .ok()?
+            .mul(den, num * 1000)
+            .ok()?;
+        let within = u64::try_from(paid_msat).ok()? <= basis["ceiling_msat"].as_u64()?;
+        let native = native.ceil().ok()?;
+        (
+            if within {
+                native.min(period + setup)
+            } else {
+                native
+            },
+            setup,
+        )
+    };
+    let setup = setup.min(total);
+    Some([setup, total - setup])
 }
 
 /// LDG-4/28/58: exact cents-to-satoshi basis for an indicative single-source quote.
@@ -270,6 +445,21 @@ pub fn has(d: &Value, cap: &str) -> bool {
         .as_array()
         .is_some_and(|a| a.iter().any(|v| v == cap))
 }
+/// WIR-30, API-7 and PRV-51: price customer quotes and verify pay-first conversion.
+pub(crate) fn customer_quote(
+    offer: &Value,
+    descriptor: &Value,
+    rate: &Value,
+    runway: i64,
+) -> Result<Price> {
+    let price = calculate(offer, descriptor, rate, runway)?;
+    if pay_first(descriptor) {
+        let cap = crate::lnvps::pilot_limit_msat(descriptor)?;
+        invoice_basis(offer, rate, [cap; 2])?;
+    }
+    Ok(price)
+}
+
 pub fn calculate(o: &Value, d: &Value, r: &Value, runway: i64) -> Result<Price> {
     ensure!(o["currency"] == r["currency"], "currency mismatch");
     let scale = r["minor_scale"]
@@ -471,6 +661,14 @@ pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
             && d["max_rate_outage_seconds"].as_i64().is_some_and(|n| n > 0),
         "invalid margin/outage configuration"
     );
+    ensure!(
+        d.get("traffic_bound").is_none_or(|map| map.is_null()
+            || map.as_object().is_some_and(|entries| entries
+                .values()
+                .all(|v| v.is_null() || traffic(v).is_some()))),
+        "invalid traffic bound declaration"
+    );
+    traffic_evidence(d)?;
     wind_seconds(d)?;
     Ok(())
 }
@@ -522,6 +720,125 @@ mod tests {
         assert!(!sellable(&offer, &descriptor));
         offer["currency"] = json!("EUR");
         assert!(!sellable(&offer, &descriptor));
+    }
+
+    #[test]
+    fn cnf377_cnf378_throttle_is_typed_disclosed_and_evidence_gated() {
+        let today = chrono::Utc::now().date_naive();
+        let evidence = |offer: &str, gb: u64| {
+            json!({"offer":offer,"throttled_no_overage_gb":gb,"billed_overage":false,
+                "post_pay_traffic":false,"observed_on":today.to_string(),"reference":"notes"})
+        };
+        let throttle = json!({"throttled_no_overage_gb":500});
+        let mut offer = json!({"id":"s1","period_seconds":3600,"traffic_bound":throttle,
+            "attachments":[],"sellable":true,"cancellation_bound":today.to_string()});
+        let mut descriptor = json!({"stop_cost":true,"capabilities":["delete_machine"],
+            "traffic_bound":{"s1":null},"traffic_evidence":[evidence("s1", 500)]});
+        let disclosed = |o: &Value, d: &Value| {
+            let (bound, text) = traffic_disclosure(o, d);
+            assert!(text.as_str().unwrap().contains("above 500 GB is throttled"));
+            assert!(text.as_str().unwrap().contains("no traffic overage charge"));
+            bound
+        };
+        // An offer-reported value under a null descriptor entry, then the descriptor entry.
+        assert!(sellable(&offer, &descriptor));
+        assert_eq!(disclosed(&offer, &descriptor), throttle);
+        offer["traffic_bound"] = Value::Null;
+        descriptor["traffic_bound"]["s1"] = throttle.clone();
+        assert!(sellable(&offer, &descriptor));
+        assert_eq!(disclosed(&offer, &descriptor), throttle);
+        offer["traffic_bound"] = json!({"throttled_no_overage_gb":400});
+        assert_eq!(
+            declared_traffic(&offer, &descriptor),
+            None,
+            "pv-2s6 conflict"
+        );
+        descriptor["traffic_bound"]["s1"] = Value::Null;
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("500"),
+            json!(1_u64 << 32),
+        ] {
+            offer["traffic_bound"] = json!({"throttled_no_overage_gb":invalid});
+            assert_eq!(declared_traffic(&offer, &descriptor), None, "{invalid}");
+            assert!(!sellable(&offer, &descriptor));
+        }
+        offer["traffic_bound"] = json!({"throttled_no_overage_gb":500,"extra":1});
+        assert_eq!(declared_traffic(&offer, &descriptor), None);
+        offer["traffic_bound"] = json!("unlimited");
+        descriptor["traffic_evidence"] = json!([]);
+        assert!(sellable(&offer, &descriptor));
+        assert_eq!(
+            traffic_disclosure(&offer, &descriptor),
+            (json!("unlimited"), Value::Null)
+        );
+        // CNF-341 stays closed: allowance and headroom need the live counter gate.
+        offer["traffic_bound"] = json!({"allowance_bytes":10,"headroom_bytes":1});
+        assert_eq!(
+            declared_traffic(&offer, &descriptor),
+            Some(Traffic::Allowance)
+        );
+        assert!(!sellable(&offer, &descriptor));
+
+        offer["traffic_bound"] = throttle;
+        let tomorrow = (today + chrono::Days::new(1)).to_string();
+        for (key, value) in [
+            ("offer", json!("s2")),
+            ("throttled_no_overage_gb", json!(400)),
+            ("billed_overage", json!(true)),
+            ("post_pay_traffic", json!(true)),
+            ("observed_on", json!(tomorrow)),
+        ] {
+            let mut changed = evidence("s1", 500);
+            changed[key] = value;
+            descriptor["traffic_evidence"] = json!([changed]);
+            assert!(!sellable(&offer, &descriptor), "{key}");
+        }
+        descriptor
+            .as_object_mut()
+            .unwrap()
+            .remove("traffic_evidence");
+        assert!(!sellable(&offer, &descriptor));
+        descriptor["internal_pilot"] = json!({"traffic_evidence":[evidence("s1", 500)]});
+        assert!(
+            sellable(&offer, &descriptor),
+            "pilot admission record evidence"
+        );
+        let mut billed = evidence("s1", 500);
+        billed["billed_overage"] = json!(true);
+        descriptor["internal_pilot"]["traffic_evidence"][0]["observed_on"] =
+            json!((today - chrono::Days::new(1)).to_string());
+        descriptor["traffic_evidence"] = json!([billed]);
+        assert!(!sellable(&offer, &descriptor), "newer billed traffic terms");
+        let mut blank = evidence("s1", 500);
+        blank["reference"] = json!(" ");
+        for malformed in [json!({"offer":"s1"}), json!([blank])] {
+            descriptor["traffic_evidence"] = malformed;
+            assert!(traffic_evidence(&descriptor).is_err());
+        }
+    }
+
+    #[test]
+    fn cnf380_ldg39_values_a_btc_payment_in_native_minor_units() {
+        let basis = |period: i64, setup: i64| {
+            json!({"currency":"EUR","period_minor":period,"setup_minor":setup,
+                "rate_num":1_000_000,"rate_den":42_283,"ceiling_msat":10_643_000})
+        };
+        // 10,643 sats at 1,000,000/42,283 sats per cent is 450.02 cents, capped at 450.
+        assert_eq!(pay_first_loss(10_643_000, &basis(450, 0)), Some([0, 450]));
+        assert_eq!(pay_first_loss(10_643_000, &basis(400, 50)), Some([50, 400]));
+        // A lower cap paid less: 422.83 cents rounds up once. Above the ceiling, no cap.
+        assert_eq!(pay_first_loss(10_000_000, &basis(450, 0)), Some([0, 423]));
+        assert_eq!(pay_first_loss(10_643_001, &basis(450, 0)), Some([0, 451]));
+        let mut missing = basis(450, 0);
+        missing.as_object_mut().unwrap().remove("rate_num");
+        assert_eq!(pay_first_loss(10_643_000, &missing), None);
+        assert_eq!(pay_first_loss(10_643_000, &Value::Null), None);
+        let btc = json!({"currency":"BTC","period_minor":106,"setup_minor":0,
+            "rate_num":100,"rate_den":1,"ceiling_msat":10_600_000});
+        assert_eq!(pay_first_loss(10_600_001, &btc), Some([0, 10_600_001]));
     }
 
     #[test]

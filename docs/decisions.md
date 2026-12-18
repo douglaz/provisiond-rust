@@ -1,7 +1,7 @@
 # Implementation decisions
 
 This file records implementation and operating choices the pinned specification
-(`douglaz/provisiond@2be7224d83de08cdd40ace298cb7a60d77e960c5`) leaves open. A decision here never
+(`douglaz/provisiond@aa3e976729b8d3744d2e253be969dadd8520fbc8`) leaves open. A decision here never
 creates or changes a provisiond requirement. If a choice turns out to need a requirement change, stop
 the affected path and raise it against the specification instead.
 
@@ -7004,3 +7004,136 @@ exited 0, and both `w7` and `controls` passed with exit 0.
 `tools/postgres.sh --jobs 1 --seed 20261124` exited 0. Each phase passed with
 exit 0 (`w1`, `checks`, `commits`, `regressions`, `corrections`, `core`,
 `workflow`, `default-workflow`, `w5`, `w6`, `w7` and `controls`).
+
+### D-110. Hosted LNVPS invoice and traffic terms
+
+**2026-12-17.** The specification moves from `2be7224` to `aa3e976`. The lock records 21
+checked source blobs, adding [ADR-0053](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/docs/adr/0053-hosted-lnvps-eur-custom-offers-and-throttled-traffic.md).
+Every conformance-map, scope and exposure link was remapped through unchanged text, including the
+visible line labels. Earlier decisions keep the pin they were written against.
+
+**Traffic bound.** A descriptor may carry a `traffic_bound` map from offer ID to a bound. A
+non-null entry declares the bound. A null or missing entry defers to the offer's own value, which
+keeps existing simulator and LNVPS declarations unchanged. Two differing non-null values stay
+undeclared until pv-2s6 settles which source governs. A throttle is an object with one positive
+integer `throttled_no_overage_gb` no larger than `u32`. Zero, negative, fractional and string
+values declare nothing, and an invalid descriptor entry fails configuration. A throttled offer
+sells only when the most recent evidence for that offer, dated no later than today, agrees on
+the threshold, zero billed overage and zero post-pay traffic charges. Each evidence entry needs a
+non-empty `reference`. The account's `traffic_evidence` list stands for the provider notes and
+`internal_pilot.traffic_evidence` for the pilot admission record. Both lists participate in the date
+check, and conflicting entries on the latest date withhold the offer. Allowance and headroom offers
+stay unsold, as CNF-341 requires. The customer listing reports the declared bound and a
+`traffic_disclosure` sentence for a throttle, null for an unlimited offer. The claim re-test reads
+the current descriptor, so changed evidence refuses before key upload.
+[PRV-44](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/02-provider-contract.md#L103), [PRV-13b](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/02-provider-contract.md#L477), [WIR-30](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/13-wire-contract.md#L1126).
+
+**Pilot record and EUR basis.** `internal_pilot` now requires `max_invoice_sats`,
+`dedicated_payer: true` and `operator_only: true`. The deployment cannot verify the payer wallet;
+the operator states it in the record, and operator-only access remains the operator's
+provider-account assignment. An optional `eur_rate` names `source: "lnvps_exchange_rate"`, a
+positive `max_age_seconds`, the approved offer IDs and an approval reference. A converted quote
+and acceptance require an observation no older than that bound and not in the future. Customer
+sale itself no longer needs a current rate: the claim re-check, invoice ceiling and loss valuation
+reuse the accepted rational. Without the pilot and an approval for the offer, an EUR LNVPS
+offer is unsellable, so a lone provider rate never authorizes a customer EUR sale. The provider
+rate stays in offer metadata and never enters `provisiond.rates`.
+[OVR-20](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/00-overview.md#L499), [LDG-58](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/12-billing-and-ledger.md#L1439).
+
+**Invoice ceiling.** The ceiling converts the period and setup that the OPS-43 claim re-check
+accepted, at the accepted rate. The previous code used the admission price (pvr-nwle). A matching
+BTC pair compares exact millisatoshis. An EUR price adds period and setup in cents and rounds up
+once to a whole satoshi (`ceil-v1`), and requires the cap at both admission and dispatch. The
+least of the ceiling and the caps governs. An unapproved pair, absent basis or missing cap is
+known before the order, so the claim refuses with `offer_not_sellable` before key upload rather
+than ordering and refusing the invoice. Network, amountless and amount refusals stay on the
+recorded invoice. The preceding OPS-43 coverage check bounds the claim-rechecked price by the
+existing commitment, which admission already bounded by any supplied `max_commitment_sats`.
+The `invoice_requested` marker retains currency, scale, period and setup minor
+units, the rational, its source and observation time, the approval reference, the rounding rule,
+both caps, the ceiling and the payable limit. The payment step records its currency.
+[PRV-51 step 3](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/02-provider-contract.md#L268), [STO-61](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/05-persistence.md#L641).
+
+**Loss valuation.** When a confirmed payment has no customer debit after absent or abandoned
+resolution, or after release before observed delivery, the loss is valued from the retained basis.
+BTC keeps the paid millisatoshis with the `1/1000` opening rate. EUR divides the paid satoshis by
+the accepted rational, rounds up once to a cent, and caps a payment within the ceiling at the
+claimed period plus setup. The setup portion becomes `unrecoverable_setup_fee` and the remainder
+`unrecoverable_first_unit`, each keyed by cause, provider account and invoice hash, or by the
+operation after a lost invoice reply (pvr-6ngd). An observed delivery whose latest read could not
+confirm the paid amount is valued at the recorded invoice amount (pvr-9l5t). The LNVPS
+payment record carries no native charge, so the BTC fallback always applies. Routing fees stay in
+the external payer's record. A BTC create recorded before the basis existed keeps the unit
+identity. An EUR create without a retained rational records no deficiency, and its resolution
+evidence keeps the paid millisatoshis for native-cost reconciliation.
+Operation retention and order-only payables remain open in pvr-17vs.
+[LDG-39](https://github.com/douglaz/provisiond/blob/aa3e976729b8d3744d2e253be969dadd8520fbc8/12-billing-and-ledger.md#L1297).
+
+**Offline verification.** Rust 1.97.1, Cargo 1.97.0, PostgreSQL 18.6, Python 3.14.7 and
+Nix 2.35.6 ran every command in `nix --offline develop` with `CARGO_NET_OFFLINE=true`.
+`tools/check.sh` exited 0 on the base `e87af43` and on each commit of this change. Each
+targeted unit test failed at its intended assertion with the guard removed in a disposable
+edit, then passed: `cnf377_cnf378_throttle_is_typed_disclosed_and_evidence_gated` without the
+billed-overage condition, `d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms`
+without the age bound, `cnf379_invoice_ceiling_uses_the_claimed_price_and_the_least_cap` with
+the admission price (11,826,000 against 10,643,000 msat, pvr-nwle) and
+`cnf380_ldg39_values_a_btc_payment_in_native_minor_units` without the ceiling cap (451 against
+450 cents). `python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py` ran
+16 tests with exit 0 in 716.136 seconds in a capped unit with a private harness root. That run
+covered the journey assertions above. The loss-key fallback for a lost invoice reply (pvr-6ngd)
+and the invoice-amount fallback for an unconfirmed observed payment (pvr-9l5t) have no journey
+fixture, and their red runs were not performed.
+
+The candidate `e9bccde1fbd51e8b0213323bed6619bef295fe16` then passed the full gates in sequence,
+each in a capped unit. `tools/check.sh` exited 0. `tools/iteration.sh --jobs 3 --seed 20261124`
+exited 0: the quick checks in 13 seconds, the Python units in 95 seconds and W7 with controls in
+397 seconds. `tools/postgres.sh --jobs 1 --seed 20261124` exited 0, with every phase passing
+(`w1`, `checks`, `commits`, `regressions`, `corrections`, `core`, `workflow`,
+`default-workflow`, `w5`, `w6`, `w7` and `controls`). Both suites used a private memory-backed
+harness root, mounted inside the run directory in an unprivileged user and mount namespace. Two
+earlier iteration attempts on a disk-backed root failed W7 timing bounds (pvr-gw11), and a longer
+root path first exceeded the Unix socket path limit in the Python units.
+
+**Maintenance verification.** At the same toolchain versions and in the same offline mode,
+`cargo test --locked --lib evidence_gated` and
+`cargo test --locked --lib d109_custom_and_eur_require` each exited 101 on the build candidate
+with their regression assertions added. An older favorable entry masked newer billed terms
+(pvr-0lxe), and a future observation supplied a rate when the age was truncated to whole seconds
+(pvr-b6c6). Both assertions pass in `bash tools/check.sh` after the fixes, including refusal
+just past the freshness bound. The throttle journey verifies that newer billed terms remove the
+offer from the listing, refuse a remembered ID and stop a queued create before provider mutation.
+
+Two focused PostgreSQL journeys ran with
+`PYTHONPATH=tests/postgres python3 -m unittest -v` and the methods
+`test_lnvps_journey.LnvpsJourneyTests.test_internal_pilot_paid_loss_without_invoice_reply`
+and `test_lnvps_journey.LnvpsJourneyTests.test_internal_pilot_eur_late_delivery_deficiency`.
+The run reverting both fallbacks exited 1: resolution returned 500 when it required the missing
+invoice hash (pvr-6ngd), and the incomplete payment read left zero deficiencies without the
+invoice-amount fallback (pvr-9l5t). With the fallbacks restored, each journey passed and recorded
+one 450-cent deficiency with no customer debit. The harness unit records are `maint-redloss`,
+`maint-green3` (the observed-loss and claim cases) and `maint-green4` (the lost-reply case).
+The lost-reply case shares the stale-rate fixture. W7 passed in the prescribed memory-backed
+profile under D-85 and D-86, so the disk-root timing report was closed as environmental.
+
+**PR #73 review fixes.** API-7 and WIR-30 use the active rate to withhold unpriceable quotes
+and refuse direct creates with `offer_not_sellable`. This leaves the claim sale re-test
+rate-independent. OPS-43 checks the current declared traffic bound against the accepted bound
+for every offer before key upload or order. The OVR-20 pilot record must be an object, and
+its EUR age limit must be a positive duration representable by `chrono::TimeDelta`. The five
+conformance rows that cite only this decision are marked `implemented`.
+
+On the original candidate, `cargo test --locked --lib cnf380_pilot_` exited 101 when the pilot
+parser accepted positional input and an age above `i64::MAX`. The two focused
+`test_lnvps_journey.py` tests for unpriceable EUR and standard-template traffic changes exited 1.
+The €4.51 quote at 42283.123456789013 EUR/BTC returned 500 on both routes, and the 500-to-400 GB
+change reached key upload and order despite changing the accepted bound. The same commands
+exited 0 with the fixes (`units/pr73fix-cached-red` and `units/pr73fix-green`).
+
+The flake shell could not initialize offline: `nix --offline develop` exited 1 because source
+archives for its bootstrap toolchain were not in the local store and local builds were disabled.
+Verification used a cached Nix shell for Python 3.14.7 and the build tools, with an installed
+Rust 1.97.1 toolchain (rustc and Cargo 1.97.1, where the flake shell has Cargo 1.97.0) and the
+PostgreSQL 18.6 package placed first on `PATH`, under Nix 2.35.6.
+The run's `runs/notes.md` records the exact-commit results for `tools/check.sh`,
+`tools/iteration.sh --jobs 3 --seed 20261124` and `tools/postgres.sh --jobs 1 --seed 20261124`
+with their unit records.
