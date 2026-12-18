@@ -5,18 +5,21 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 with patch.dict(os.environ, PROVISIOND_HARNESS_ROOT=str(Path.cwd() / 'target' / 'iteration-test'),
                 PROVISIOND_HARNESS_UNIT='iteration-test.service'):
     import harness
 import runner
-from multi_provider import MultiProviderWorkflow, Workflow
+from multi_provider import MultiProviderWorkflow
+from workflow import Workflow, http
 
 
 class IterationSelector(unittest.TestCase):
@@ -90,33 +93,166 @@ class IterationSelector(unittest.TestCase):
 
 
 class MultiProviderCleanup(unittest.TestCase):
-    def test_constructor_failure_releases_fixture_resources(self):
-        with tempfile.TemporaryDirectory() as directory:
-            h = SimpleNamespace(root=Path(directory), ports={8: 0}, release_port=Mock())
-            server = Mock(server_address=('', 0), server_port=0)
-            thread = Mock()
+    @contextmanager
+    def fixture(self):
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as reservation:
+            address = socket.inet_ntoa(socket.INADDR_LOOPBACK.to_bytes(4, 'big'))
+            reservation.bind((address, 0))
+            api_port = reservation.getsockname()[1]
+            h = harness.Harness.__new__(harness.Harness)
+            h.root = Path(directory)
+            h.ports = [0] * 9
+            h.ports[4] = api_port
+            h.port_reservations = {api_port: reservation}
+            h.events = []
 
-            def initialize(workflow, harness, **_):
-                workflow.h = harness
+            def event(kind, **data):
+                h.events.append(dict(event=kind, **data))
+
+            h.event = event
+            resources = SimpleNamespace(workflow=None, server=None, thread=None)
+            children = []
+
+            def initialize(workflow, fixture, *, default_build, operator, drain_provider):
+                resources.workflow = workflow
+                workflow.h = fixture
                 workflow.descriptor = {}
+                workflow.drain_provider = drain_provider
+                workflow.operator_env = {}
+                workflow.children = children
+                for _ in range(3):
+                    children.append(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']))
+                workflow.provider, _, workflow.api = children
+                fixture.release_port(api_port)
 
-            with patch.object(Workflow, '__init__', initialize), patch.object(
-                    Workflow, 'close', autospec=True) as close, patch.object(
-                    MultiProviderWorkflow, 'stop_api'), patch(
-                    'multi_provider.ThreadingHTTPServer', return_value=server), patch(
-                    'multi_provider.Thread', return_value=thread), patch.object(
-                    MultiProviderWorkflow, 'add_account', side_effect=KeyboardInterrupt):
-                workflow = MultiProviderWorkflow.__new__(MultiProviderWorkflow)
+            try:
+                with patch.object(Workflow, '__init__', initialize):
+                    yield h, resources
+            finally:
+                server = resources.server or getattr(resources.workflow, 'lnvps', None)
+                thread = resources.thread or getattr(resources.workflow, 'lnvps_thread', None)
+                try:
+                    if server is not None:
+                        try:
+                            stop = getattr(resources.workflow, '_lnvps_stop', None)
+                            if stop is not None:
+                                stop.set()
+                            elif thread is not None and thread.is_alive():
+                                server.shutdown()
+                            if thread is not None and thread.is_alive():
+                                thread.join(timeout=5)
+                        finally:
+                            server.server_close()
+                finally:
+                    for child in children:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait(timeout=5)
+                    h.release_port(api_port)
+
+    def assert_cleaned_up(self, h, resources, *, started):
+        self.assertEqual(resources.server.socket.fileno(), -1)
+        self.assertEqual(resources.thread.ident is not None, started)
+        self.assertFalse(resources.thread.is_alive())
+        workflow = resources.workflow
+        self.assertEqual(len(workflow.children), 3)
+        for child in workflow.children:
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(child.pid, os.WNOHANG)
+            self.assertIsNotNone(child.poll())
+        self.assertFalse((h.root / 'lnvps-fixture-key').exists())
+        self.assertEqual([event for event in h.events if event['event'] == 'workflow_children_reaped'],
+                         [dict(event='workflow_children_reaped', count=len(workflow.children))])
+        events = h.events.copy()
+        workflow.close()
+        self.assertEqual(h.events, events)
+
+    def test_startup_handoff_failure_reaps_children_and_real_listener(self):
+        with self.fixture() as (h, resources):
+            real_start = Thread.start
+
+            def interrupted_start(thread):
+                if thread is not resources.workflow.lnvps_thread:
+                    return real_start(thread)
+                resources.thread = thread
+                resources.server = resources.workflow.lnvps
+                real_start(thread)
+                status, _, _ = http(resources.server.server_port, 'GET', '/api/v1/vm')
+                self.assertEqual(status, 200)
+                raise KeyboardInterrupt
+
+            with patch.object(Thread, 'start', interrupted_start):
                 with self.assertRaises(KeyboardInterrupt):
-                    workflow.__init__(h)
-                thread.start.assert_called_once_with()
-                close.assert_called_once_with(workflow)
-                self.assertEqual(list(h.root.iterdir()), [])
-                workflow.close()
-                close.assert_called_once_with(workflow)
-                server.shutdown.assert_called_once_with()
-                thread.join.assert_called_once_with()
-                server.server_close.assert_called_once_with()
+                    MultiProviderWorkflow(h)
+            self.assert_cleaned_up(h, resources, started=True)
+
+    def test_add_account_failure_reaps_children_and_real_listener(self):
+        with self.fixture() as (h, resources):
+            def interrupted_add_account(workflow, descriptor):
+                resources.server = workflow.lnvps
+                resources.thread = workflow.lnvps_thread
+                status, _, _ = http(resources.server.server_port, 'GET', '/api/v1/vm')
+                self.assertEqual(status, 200)
+                raise KeyboardInterrupt
+
+            with patch.object(MultiProviderWorkflow, 'add_account', interrupted_add_account):
+                with self.assertRaises(KeyboardInterrupt):
+                    MultiProviderWorkflow(h)
+            self.assert_cleaned_up(h, resources, started=True)
+
+    def test_thread_start_error_before_spawn_closes_socket_without_deadlock(self):
+        with self.fixture() as (h, resources):
+            def failed_start(thread):
+                resources.thread = thread
+                resources.server = resources.workflow.lnvps
+                raise RuntimeError('cannot start')
+
+            with patch.object(Thread, 'start', failed_start):
+                with self.assertRaisesRegex(RuntimeError, '^cannot start$'):
+                    MultiProviderWorkflow(h)
+            self.assert_cleaned_up(h, resources, started=False)
+
+    def test_interrupted_native_start_exits_without_using_closed_socket(self):
+        with self.fixture() as (h, resources):
+            bootstrapping = Event()
+            resume = Event()
+            errors = []
+            real_start = Thread.start
+
+            def interrupted_start(thread):
+                resources.thread = thread
+                resources.server = resources.workflow.lnvps
+                set_ident = thread._set_ident
+
+                def delayed_ident():
+                    bootstrapping.set()
+                    if not resume.wait(5):
+                        raise TimeoutError('listener bootstrap did not resume')
+                    set_ident()
+
+                def interrupt_wait():
+                    self.assertTrue(bootstrapping.wait(5))
+                    self.assertIsNone(thread.ident)
+                    raise KeyboardInterrupt
+
+                with patch.object(thread, '_set_ident', delayed_ident), patch.object(
+                        thread._started, 'wait', interrupt_wait):
+                    real_start(thread)
+
+            with patch('threading.excepthook', errors.append):
+                try:
+                    with patch.object(Thread, 'start', interrupted_start):
+                        with self.assertRaises(KeyboardInterrupt):
+                            MultiProviderWorkflow(h)
+                    self.assertEqual(resources.server.socket.fileno(), -1)
+                finally:
+                    resume.set()
+                    if bootstrapping.is_set():
+                        self.assertTrue(resources.thread._started.wait(5))
+                        resources.thread.join(timeout=5)
+
+            self.assertEqual(errors, [])
+            self.assert_cleaned_up(h, resources, started=True)
 
 
 class IterationScript(unittest.TestCase):

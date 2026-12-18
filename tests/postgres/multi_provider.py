@@ -1,11 +1,11 @@
 """CNF-383/384 fixtures for the multi-provider journey."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import secrets
 import socket
-from threading import Thread
+from threading import Event, Thread
 
 from harness import eventually
 from w5 import snapshot
@@ -23,6 +23,7 @@ class MultiProviderWorkflow(Workflow):
         self.lnvps_requests = []
         self.lnvps = None
         self.lnvps_thread = None
+        self._lnvps_stop = Event()
         self.credentials = None
         self._closed = False
         try:
@@ -33,7 +34,7 @@ class MultiProviderWorkflow(Workflow):
                            'w') as key:
                 key.write(secrets.token_hex(32))
             self.stop_api()
-            self.lnvps = self.start_lnvps()
+            self.start_lnvps()
             descriptor = dict(self.descriptor, kind='lnvps', account=LNVPS, currency='BTC',
                               base_url=f'http://{self.lnvps.server_address[0]}:{self.lnvps.server_port}',
                               network='regtest', credential_name='fixture', image_id=1,
@@ -80,14 +81,17 @@ class MultiProviderWorkflow(Workflow):
         port = self.h.ports[8]
         self.h.release_port(port)
         address = socket.inet_ntoa(socket.INADDR_LOOPBACK.to_bytes(4, 'big'))
-        server = ThreadingHTTPServer((address, port), Provider)
-        try:
-            thread = Thread(target=server.serve_forever)
-            thread.start()
-        except BaseException:
-            server.server_close()
-            raise
-        self.lnvps_thread = thread
+        self.lnvps = server = ThreadingHTTPServer((address, port), Provider, bind_and_activate=False)
+        server.server_bind()
+        server.server_activate()
+        server.timeout = 0.1
+
+        def serve():
+            while not self._lnvps_stop.is_set():
+                server.handle_request()
+
+        self.lnvps_thread = Thread(target=serve)
+        self.lnvps_thread.start()
         return server
 
     def close(self):
@@ -100,14 +104,16 @@ class MultiProviderWorkflow(Workflow):
             try:
                 if self.lnvps is not None:
                     try:
-                        self.lnvps.shutdown()
-                        self.lnvps_thread.join()
+                        self._lnvps_stop.set()
+                        if self.lnvps_thread is not None and self.lnvps_thread.is_alive():
+                            self.lnvps_thread.join()
                     finally:
                         self.lnvps.server_close()
             finally:
                 if self.credentials is not None:
                     (self.credentials / 'fixture').unlink(missing_ok=True)
-                    self.credentials.rmdir()
+                    with suppress(FileNotFoundError):
+                        self.credentials.rmdir()
 
     def start_engine(self, extra=None):
         return super().start_engine(dict(CREDENTIALS_DIRECTORY=str(self.credentials), **(extra or {})))
