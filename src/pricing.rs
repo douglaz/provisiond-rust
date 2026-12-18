@@ -840,7 +840,9 @@ mod tests {
             .unwrap()
             .remove("traffic_evidence");
         assert!(!sellable(&offer, &descriptor));
-        descriptor["internal_pilot"] = json!({"traffic_evidence":[evidence("s1", 500)]});
+        descriptor["internal_pilot"] = json!({"max_invoice_sats":12_000,
+            "max_daily_invoice_sats":21_285,"max_monthly_invoice_sats":31_929,
+            "dedicated_payer":true,"operator_only":true,"traffic_evidence":[evidence("s1", 500)]});
         assert!(
             sellable(&offer, &descriptor),
             "pilot admission record evidence"
