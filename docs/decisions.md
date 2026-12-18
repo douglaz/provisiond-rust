@@ -7305,9 +7305,9 @@ their handoffs are withheld. Existing payer grants survive the view replacement.
 verdict during a later opt-in requires that opt-in to validate. Its invoice keeps the price
 basis of the original verdict.
 
-The first otherwise payable signed invoice establishes the account's durable payee pin.
 The deployment verifies canonical ECDSA signatures and compares recovered compressed keys with
-that pin. The amount reader checks the pico-BTC representation before exact conversion to
+the active account pin. Schema 11 establishes continuity from payment evidence, as described
+below. The amount reader checks the pico-BTC representation before exact conversion to
 millisatoshis. Both checks match the independent invoice reader at the tested boundaries.
 Initial payer authorization still depends on the operator's independent verification
 under PRV-51. The invoice gate allows at most 300 seconds of future clock skew and a lifetime
@@ -7319,3 +7319,37 @@ The focused tmpfs run used Rust and Cargo 1.97.1, PostgreSQL 18.6 and Python 3.1
 `python3 -m unittest -v test_lnvps_journey.PilotSpendTests test_lnvps_journey.LnvpsJourneyTests.test_invalid_pilot_record_withholds_the_payable_handoff`
 exited 0 for nine tests in 121.127 seconds. The M11b build notes
 (`runs/notes-build.md`) record the negative demonstrations and exact-commit gate receipts.
+
+#### Confirmed payee continuity in schema 11
+
+The offline schema 11 contract step uses shared-row semantics 5. The first confirmed payment
+of a payable invoice seeds its account's pin from the recorded signing key. The append-only
+`pay_first_payee_history` links the pin to the retained worker payment or the provider
+resolution read that confirmed the invoice by hash. Account-row locks serialize initial pins,
+rotations and payable decisions. The payer read uses the active pin even for previously
+recorded verdicts. Before the first pin, independent verification by the external payer
+still governs approval under PRV-51.
+
+The upgrade retains schema 10 candidate keys as history and seeds active pins from the earliest
+retained matching payment evidence for each account. Only a recorded invoice carrying a
+verified key and a payable verdict can seed a pin. A subscription total alone cannot identify
+the paid invoice.
+
+To rotate, the operator suspends affected payer authorizations, accounts for in-flight payments
+and independently verifies the replacement key. Using the schema owner, read the account's
+current `sequence` from `provisiond.pay_first_active_payees` and call
+`provisiond.advance_pay_first_payee(account, expected_sequence, replacement_key, evidence_ref)`.
+The evidence reference identifies the operator's verification record. The function appends the
+replacement and returns its sequence. A stale sequence is refused. After an uncertain commit,
+inspect the active sequence and evidence reference before repeating the command. The payer
+rechecks the authoritative handoff on any fresh authorization.
+
+For reconciliation, provider-reported paid entries can supply legacy BOLT11 fields after
+checksum, field structure and listing hash checks. The legacy path carries no payee key.
+New invoice decisions still require canonical signature recovery. This preserves confirmed
+subscription valuation under LDG-39 when older paid invoices used a legacy signature.
+
+The three targeted PostgreSQL tests in `tests/postgres/test_lnvps_journey.py` failed on schema 10
+and passed with schema 11. The tests cover recovery after an unpaid invoice with an unexpected
+key, payee rotation while an invoice is awaiting payment, and reconciliation of a legacy paid
+invoice.

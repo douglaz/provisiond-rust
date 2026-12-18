@@ -355,7 +355,7 @@ async fn after_order(
             "decoded":decoded, "encoded_invoice":encoded,
         }))
         .await?;
-    let decoded = decoded.context("decoded pay-first invoice")?;
+    let decoded = decoded.context("decoded pay-first invoice")?.fields;
 
     let mut listed_expiries =
         BTreeMap::from([(decoded.payment_hash.clone(), Some(decoded.expires_at))]);
@@ -506,6 +506,7 @@ fn invoice_refusal(
     let Some(invoice) = invoice else {
         return Some("undecodable");
     };
+    let invoice = &invoice.fields;
     if invoice.network != network {
         Some("network")
     } else if *provider_id != invoice.payment_hash {

@@ -9,7 +9,7 @@ pub(crate) const TRIAL_HASH: &str =
     "b6c8320c9eef01e54270f791b0ee668d48ca2c82ec8189b479fbada2d4b1c580";
 
 #[test]
-fn prv51_decodes_bolt11_vectors_and_the_expired_regtest_trial() {
+fn prv51_decodes_bolt11_vectors_and_the_regtest_trial() {
     let hash = "0001020304050607080900010203040506070809000102030405060708090102";
     for (encoded, network, payment_hash, amount, timestamp, expiry) in [
         (DONATION, "bitcoin", hash, None, 1496314658, 3600),
@@ -31,14 +31,13 @@ fn prv51_decodes_bolt11_vectors_and_the_expired_regtest_trial() {
         ),
     ] {
         let invoice = decode(encoded).unwrap();
-        assert_eq!(invoice.network, network);
-        assert_eq!(invoice.currency, "BTC");
-        assert_eq!(invoice.payment_hash, payment_hash);
-        assert_eq!(invoice.amount_msat, amount);
-        assert_eq!(invoice.timestamp.timestamp(), timestamp);
-        assert_eq!(invoice.expires_at.timestamp(), timestamp + expiry);
+        assert_eq!(invoice.fields.network, network);
+        assert_eq!(invoice.fields.currency, "BTC");
+        assert_eq!(invoice.fields.payment_hash, payment_hash);
+        assert_eq!(invoice.fields.amount_msat, amount);
+        assert_eq!(invoice.fields.timestamp.timestamp(), timestamp);
+        assert_eq!(invoice.fields.expires_at.timestamp(), timestamp + expiry);
     }
-    assert!(decode(TRIAL).unwrap().expires_at < Utc::now());
     let corrupt = TRIAL.strip_suffix('p').unwrap().to_owned() + "q";
     assert!(decode(&corrupt).is_none());
 }
@@ -142,15 +141,18 @@ fn assert_reference(invoice: &str) {
         Currency::Simnet => "simnet",
         Currency::Signet => "signet",
     };
-    assert_eq!(native.network, network);
-    assert_eq!(native.amount_msat, reference.amount_milli_satoshis());
-    assert_eq!(native.payment_hash, reference.payment_hash().to_string());
+    assert_eq!(native.fields.network, network);
+    assert_eq!(native.fields.amount_msat, reference.amount_milli_satoshis());
     assert_eq!(
-        native.timestamp.timestamp() as u64,
+        native.fields.payment_hash,
+        reference.payment_hash().to_string()
+    );
+    assert_eq!(
+        native.fields.timestamp.timestamp() as u64,
         reference.duration_since_epoch().as_secs()
     );
     assert_eq!(
-        native.expires_at.timestamp() as u64,
+        native.fields.expires_at.timestamp() as u64,
         reference.expires_at().unwrap().as_secs()
     );
     assert_eq!(
