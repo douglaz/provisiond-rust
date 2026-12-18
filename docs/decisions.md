@@ -7276,4 +7276,6 @@ On the commit `456df80`, before the last view change, `tools/iteration.sh --jobs
 exited 0: the quick checks in 15 seconds, the Python units (88 tests) in 215 seconds and the
 harness iteration phase in 466 seconds. The run's `runs/notes.md` records the exact-commit
 results for `tools/check.sh`, that suite and `tools/postgres.sh --jobs 1 --seed 20261124` with
-their unit records.
+their unit records. One all-phases run on `2462053` exited 1 in the `workflow` phase and kept no
+reason; the phase then passed alone four times and in a second all-phases run on that commit.
+The cause is not established (pvr-f9tq).
