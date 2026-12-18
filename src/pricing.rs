@@ -113,7 +113,10 @@ pub(crate) fn with_visibility(d: &Value, seconds: i64) -> Value {
     effective
 }
 pub fn sellable(o: &Value, d: &Value) -> bool {
-    let today = chrono::Utc::now().date_naive();
+    sellable_at(o, d, chrono::Utc::now().date_naive())
+}
+
+pub(crate) fn sellable_at(o: &Value, d: &Value, today: chrono::NaiveDate) -> bool {
     // PRV-13b/31/51: both products need a provider cost stop and delete path.
     let product = if pay_first(d) {
         o["kind"] == "virtual"
@@ -474,7 +477,22 @@ pub(crate) fn customer_quote(
     rate: &Value,
     runway: i64,
 ) -> Result<Price> {
-    let price = calculate(offer, descriptor, rate, runway)?;
+    ensure!(
+        runway >= wind_seconds(descriptor)?,
+        "runway below wind-down floor"
+    );
+    customer_quote_at_runway(offer, descriptor, rate, runway)
+}
+
+/// API-69: rank using the requested runway and the account's winding costs.
+/// WIR-17 validates the runway floor on the chosen account.
+pub(crate) fn customer_quote_at_runway(
+    offer: &Value,
+    descriptor: &Value,
+    rate: &Value,
+    runway: i64,
+) -> Result<Price> {
+    let price = calculate_at_runway(offer, descriptor, rate, runway, wind_seconds(descriptor)?)?;
     if pay_first(descriptor) {
         let cap = crate::lnvps::pilot_limit_msat(descriptor)?;
         invoice_basis(offer, rate, [cap; 2])?;
@@ -483,6 +501,12 @@ pub(crate) fn customer_quote(
 }
 
 pub fn calculate(o: &Value, d: &Value, r: &Value, runway: i64) -> Result<Price> {
+    let wind = wind_seconds(d)?;
+    ensure!(runway >= wind, "runway below wind-down floor");
+    calculate_at_runway(o, d, r, runway, wind)
+}
+
+fn calculate_at_runway(o: &Value, d: &Value, r: &Value, runway: i64, wind: i64) -> Result<Price> {
     ensure!(o["currency"] == r["currency"], "currency mismatch");
     let scale = r["minor_scale"]
         .as_u64()
@@ -538,8 +562,6 @@ pub fn calculate(o: &Value, d: &Value, r: &Value, runway: i64) -> Result<Price> 
         Q::new(floor.into(), 1)?
     };
     let unit = unit_native.mul((10000 + margin).into(), 10000)?;
-    let wind = wind_seconds(d)?;
-    ensure!(runway >= wind, "runway below wind-down floor");
     let convert = |q: Q| {
         q.mul(num.into(), den.into())?
             .mul((10000 + haircut).into(), 10000)?

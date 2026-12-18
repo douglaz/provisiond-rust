@@ -239,7 +239,11 @@ pub fn validate_create(v: &Value, min_runway: i64) -> Result<(), Error> {
             "provider_options",
         ],
     );
+    // WIR-17: an absent account delegates selection. A present value still must be a string.
     for (k, max) in [("provider_account", 256), ("offer", 256), ("hostname", 253)] {
+        if k == "provider_account" && v.get(k).is_none() {
+            continue;
+        }
         if !v[k]
             .as_str()
             .is_some_and(|s| !s.is_empty() && s.chars().count() <= max && !s.contains(['\r', '\n']))
