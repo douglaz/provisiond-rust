@@ -41,6 +41,18 @@ impl Steps for Fixture {
         Ok(reply)
     }
 
+    async fn decide_invoice(&self, value: Value) -> Result<()> {
+        let payable = value["status"] == "recorded";
+        let hash = value["decoded"]["payment_hash"].clone();
+        self.record("invoice", value).await?;
+        if payable {
+            self.record("payable", json!({"status":"payable","payment_hash":hash}))
+                .await
+        } else {
+            Err(failure("provider", "LNVPS invoice refused").into())
+        }
+    }
+
     async fn record(&self, step: &str, value: Value) -> Result<()> {
         let mut history = self.steps.lock().unwrap();
         if !matches!(
@@ -367,7 +379,7 @@ async fn run_fixture(fault: Fault) -> (Outcome, Vec<(String, Value)>) {
 }
 
 fn pilot(max_invoice_sats: u64) -> Value {
-    json!({"internal_pilot":{"max_invoice_sats":max_invoice_sats,"dedicated_payer":true,
+    json!({"internal_pilot":{"max_invoice_sats":max_invoice_sats,"max_daily_invoice_sats":50_000,"max_monthly_invoice_sats":100_000,"dedicated_payer":true,
         "operator_only":true}})
 }
 
@@ -408,6 +420,7 @@ fn cnf379_invoice_ceiling_uses_the_claimed_price_and_the_least_cap() {
     let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
     let invoice = |amount_msat, network| invoice::Invoice {
         payment_hash: TRIAL_HASH.into(),
+        payee_pubkey: String::new(),
         amount_msat,
         currency: "BTC",
         network,
@@ -750,4 +763,38 @@ async fn ops27_delete_replays_a_durable_404_before_the_gone_step() {
         ("delete_gone".to_owned(), history["resolution_read"].clone())
     );
     assert_eq!(saved.last().unwrap().0, "provider_credit");
+}
+
+// PRV-51: compare adjacent instants at the invoice time-policy boundaries.
+#[test]
+fn invoice_time_policy_checks_the_second_at_each_boundary() {
+    let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    for (offset, lifetime, expected) in [
+        (300, 86_400, None),
+        (301, 86_400, Some("future_timestamp")),
+        (300, 86_401, Some("excessive_expiry")),
+        (-600, 600, Some("expired")),
+        (-599, 600, None),
+    ] {
+        let timestamp = now + TimeDelta::seconds(offset);
+        let invoice = invoice::Invoice {
+            payment_hash: TRIAL_HASH.into(),
+            payee_pubkey: String::new(),
+            amount_msat: Some(10_643_000),
+            currency: "BTC",
+            network: "regtest",
+            timestamp,
+            expires_at: timestamp + TimeDelta::seconds(lifetime),
+        };
+        assert_eq!(
+            invoice_refusal(
+                Some(&invoice),
+                &json!(TRIAL_HASH),
+                10_643_000,
+                "regtest",
+                now
+            ),
+            expected
+        );
+    }
 }

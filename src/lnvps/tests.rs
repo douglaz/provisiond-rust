@@ -728,7 +728,7 @@ fn d109_pilot_descriptor_requires_a_bounded_positive_integer() {
     assert!(eur_basis(&disabled, "custom:fixture").is_none());
     assert!(order_template("custom:fixture", &disabled).is_err());
     let largest = u64::MAX / 1000;
-    let valid = json!({"max_invoice_sats":largest,"dedicated_payer":true,"operator_only":true,
+    let valid = json!({"max_invoice_sats":largest,"max_daily_invoice_sats":50_000,"max_monthly_invoice_sats":100_000,"dedicated_payer":true,"operator_only":true,
         "eur_rate":{"source":"lnvps_exchange_rate","max_age_seconds":900,
             "offers":["custom:fixture"],"approval":"admission record"}});
     config["internal_pilot"] = valid.clone();
@@ -775,6 +775,42 @@ fn d109_pilot_descriptor_requires_a_bounded_positive_integer() {
 }
 
 #[test]
+fn cnf381_pilot_requires_both_whole_sat_ceilings() {
+    let max = i64::MAX as u64 / 1_000;
+    let valid = json!({"max_invoice_sats":12000,"max_daily_invoice_sats":max,
+        "max_monthly_invoice_sats":max,"dedicated_payer":true,"operator_only":true});
+    for field in ["max_daily_invoice_sats", "max_monthly_invoice_sats"] {
+        let mut pilot = valid.clone();
+        pilot.as_object_mut().unwrap().remove(field);
+        assert!(
+            pilot_limit_msat(&json!({"internal_pilot":pilot})).is_err(),
+            "missing {field}"
+        );
+        for value in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(1.0),
+            json!("1"),
+            json!(max + 1),
+        ] {
+            let mut pilot = valid.clone();
+            pilot[field] = value;
+            assert!(
+                pilot_limit_msat(&json!({"internal_pilot":pilot})).is_err(),
+                "{field}"
+            );
+        }
+        let mut pilot = valid.clone();
+        pilot[field] = json!(1);
+        assert_eq!(
+            pilot_limit_msat(&json!({"internal_pilot":pilot})).unwrap(),
+            Some(12_000_000)
+        );
+    }
+}
+
+#[test]
 fn cnf380_pilot_rejects_positional_records() {
     let config = json!({"internal_pilot":[12_000, true, true, null, [{
         "offer":"1","throttled_no_overage_gb":500,"billed_overage":true,
@@ -788,7 +824,7 @@ fn cnf380_pilot_rejects_positional_records() {
 
 #[test]
 fn cnf380_pilot_requires_representable_rate_age() {
-    let mut config = json!({"internal_pilot":{"max_invoice_sats":12_000,
+    let mut config = json!({"internal_pilot":{"max_invoice_sats":12_000,"max_daily_invoice_sats":50_000,"max_monthly_invoice_sats":100_000,
         "dedicated_payer":true,"operator_only":true,"eur_rate":{"source":"lnvps_exchange_rate",
         "max_age_seconds":900,"offers":["1"],"approval":"fixture admission record"}}});
     assert_eq!(pilot_limit_msat(&config).unwrap(), Some(12_000_000));
@@ -816,7 +852,7 @@ fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
         "metadata":{"quote_rate":quote}});
     assert!(!sellable(&offer, &descriptor));
     assert!(order_template("custom:fixture", &descriptor).is_err());
-    descriptor["internal_pilot"] = json!({"max_invoice_sats":10_000,"dedicated_payer":true,
+    descriptor["internal_pilot"] = json!({"max_invoice_sats":10_000,"max_daily_invoice_sats":50_000,"max_monthly_invoice_sats":100_000,"dedicated_payer":true,
         "operator_only":true});
     assert!(
         !sellable(&offer, &descriptor),

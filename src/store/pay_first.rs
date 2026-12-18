@@ -222,11 +222,7 @@ impl Transaction {
         self.rows(
             "INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
              SELECT $1::text::uuid,$2,$3::text::jsonb
-             WHERE ($2<>'payable' OR $3::text::jsonb->>'status'<>'payable'
-                OR EXISTS (SELECT 1 FROM provisiond.pay_first_steps
-                           WHERE operation_id=$1::text::uuid AND step='invoice'
-                             AND (outcome->'decoded'->>'expires_at')::timestamptz>clock_timestamp()))
-                AND ($2 NOT IN ('payment_listing','delivery_in_progress','resolution_read') OR $3::text::jsonb IS DISTINCT FROM
+             WHERE ($2 NOT IN ('payment_listing','delivery_in_progress','resolution_read') OR $3::text::jsonb IS DISTINCT FROM
                     (SELECT outcome FROM provisiond.pay_first_steps WHERE operation_id=$1::text::uuid
                      AND step=$2 ORDER BY sequence DESC LIMIT 1))
              ON CONFLICT DO NOTHING RETURNING sequence",
@@ -235,7 +231,7 @@ impl Transaction {
         .await?;
         // OPS-49 transaction repeats retain the same content, including the unique
         // invocation ID on the request mark. A second invocation cannot reuse it.
-        Ok(self
+        let recorded = self
             .rows(
                 "SELECT outcome=$3::text::jsonb FROM provisiond.pay_first_steps
              WHERE operation_id=$1::text::uuid AND step=$2 ORDER BY sequence DESC LIMIT 1",
@@ -243,7 +239,19 @@ impl Transaction {
             )
             .await?
             .first()
-            .is_some_and(|row| row.get(0)))
+            .is_some_and(|row| row.get(0));
+        if recorded && step == "invoice" && outcome["status"] != "unavailable" {
+            // PRV-51/OVR-21: commit the decoded invoice and its serialized
+            // payable verdict together, including a durable refusal.
+            let rows = self
+                .rows(
+                    "SELECT provisiond.record_pay_first_decision($1::text::uuid)",
+                    &[&id],
+                )
+                .await?;
+            return Ok(rows[0].get(0));
+        }
+        Ok(recorded)
     }
 
     pub(crate) async fn pay_first_history(&mut self, id: &str) -> Result<Value> {
@@ -516,6 +524,26 @@ impl Transaction {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // PayFirst.unsettleable: a read at the expiry is still too early.
+    #[test]
+    fn pay_first_mirror_requires_a_read_strictly_after_expiry() {
+        for (read_at, admitted) in [
+            ("2027-01-01T00:00:00Z", false),
+            ("2027-01-01T00:00:01Z", true),
+        ] {
+            let reads = [
+                json!({"all_unpaid_expired":true,"read_at":read_at,"payment_hashes":["a"],
+                "invoice_expiries":{"a":"2027-01-01T00:00:00Z"}}),
+            ];
+            let proof = unpaid_expiry_proof(&reads).cloned();
+            let history = json!({"unpaid_expiry_read":proof});
+            assert_eq!(
+                check_resolution(&history, "absent", &Value::Null).is_ok(),
+                admitted
+            );
+        }
+    }
 
     #[test]
     fn prv51_resolution_requires_the_paid_record_or_post_expiry_absence() {

@@ -1,6 +1,6 @@
 # Scope
 
-Specification pin: `douglaz/provisiond@97849f73e51bd8c57ac9d10e8563c10891d8100a` (see
+Specification pin: `douglaz/provisiond@369bdd13b869a51c243e6484405923493a43d9e8` (see
 `spec-lock.json`). The pinned requirement bodies own every behavioural rule. This file records what
 this repository does and does not claim; it adds no requirement of its own.
 
@@ -8,20 +8,28 @@ this repository does and does not claim; it adds no requirement of its own.
 exposed as a public provisiond service, pointed at real provider accounts, or given real funds.
 
 The pinned specification allows one constrained pilot under
-[OVR-20](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/00-overview.md#L368).
-The [dedicated wallet option](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/00-overview.md#L440) and [small-cap profile](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/00-overview.md#L486) require hosted evidence,
+[OVR-20](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/00-overview.md#L368).
+The [dedicated wallet option](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/00-overview.md#L440) and [small-cap profile](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/00-overview.md#L486) require hosted evidence,
 separate approve-and-pay authority, a rehearsed stop and independent reconciliation and cleanup.
-The repository has no admission record or complete [CNF-374](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/10-conformance-checklist.md#L4893) evidence. Real provider access
+The repository has no admission record or complete [CNF-374](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/10-conformance-checklist.md#L4893) evidence. Real provider access
 requires the owner's recorded go-ahead after admission and review.
 
-The API and engine apply [DOM-16](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/01-domain-model.md#L611) to the effective descriptor at startup. With
+The API and engine apply [DOM-16](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/01-domain-model.md#L611) to the effective descriptor at startup. With
 `allow_orders: false`, a new create for a listed offer is refused and a previously queued,
-unclaimed create stops at [OPS-43 step 3](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/03-operation-lifecycle.md#L814) as exercised for [CNF-55](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/10-conformance-checklist.md#L379).
+unclaimed create stops at [OPS-43 step 3](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/03-operation-lifecycle.md#L814) as exercised for [CNF-55](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/10-conformance-checklist.md#L379).
 Read, refresh and delete capabilities remain available for existing machines. Under OVR-20,
 a previously claimed create still counts against the pilot until its outcome is resolved.
 
-The local LNVPS journeys cover selected [CNF-375](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/10-conformance-checklist.md#L4980) pay-first and lifecycle cases.
-The standalone probe and named journey exercise the first-contact request for [CNF-376](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/10-conformance-checklist.md#L5034).
+An opted-in account requires positive whole-satoshi ceilings for each invoice, UTC day and
+UTC month. Each payable verdict adds the decoded millisatoshis to gross spend at the PostgreSQL
+transaction's start instant. The record survives retention and restart. An open recovery incident
+withholds payer handoff. LNVPS invoices carry a recovered signing key, with the first payable
+invoice pinning the key for its account. Invoice lifetime is limited to 24 hours with up to
+five minutes of future clock skew. See [OVR-21](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/00-overview.md#L613)
+and [D-112](decisions.md#d-112-utc-pilot-spend-and-invoice-guards).
+
+The local LNVPS journeys cover selected [CNF-375](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/10-conformance-checklist.md#L4980) pay-first and lifecycle cases.
+The standalone probe and named journey exercise the first-contact request for [CNF-376](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/10-conformance-checklist.md#L5034).
 Full checklist evidence for both items remains open.
 
 The M4 loopback rehearsal exercised a fixed simulated wallet cap outside the engine, refused
@@ -147,7 +155,7 @@ worker write checkouts before backoff. Blocked settlement runs an actual success
 the same operation, complete durable snapshot and single provider order. D-36 is settled by that
 evidence.
 
-Under [OPS-49](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/03-operation-lifecycle.md#L1996) and [STO-7](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/05-persistence.md#L180), sampled synchronous standby wait is excluded from retry
+Under [OPS-49](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/03-operation-lifecycle.md#L1996) and [STO-7](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/05-persistence.md#L180), sampled synchronous standby wait is excluded from retry
 accounting and unsampled wait may count. After a retryable failure this can cause one ordinary
 alarmed retry-budget exit, with a single purchase and at-most-once money posting through restart.
 A live transport that answers keepalives but withholds the COMMIT reply indefinitely triggers no
@@ -788,7 +796,7 @@ decision and the runs. What a reader of the service's output can rely on:
 - **Where the record goes.** One JSON line on the API process's standard output, which the shipped
   unit appends to its events file (`deploy/systemd/provisiond-api@.service`). It is outside the
   database, so a compromise of the database alone does not erase it, which is what
-  [SEC-33](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/07-security-requirements.md#L296)
+  [SEC-33](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/07-security-requirements.md#L296)
   asks. It is not further protected: the file is on the same host and owned by the service's own
   account, so a compromise of that account or of the host can rewrite it, and how long it is kept is
   the deployment's choice. Nothing in this prototype ships it elsewhere.

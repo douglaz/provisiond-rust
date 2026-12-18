@@ -1,7 +1,7 @@
 # Implementation decisions
 
 This file records implementation and operating choices the pinned specification
-(`douglaz/provisiond@97849f73e51bd8c57ac9d10e8563c10891d8100a`) leaves open. A decision here never
+(`douglaz/provisiond@369bdd13b869a51c243e6484405923493a43d9e8`) leaves open. A decision here never
 creates or changes a provisiond requirement. If a choice turns out to need a requirement change, stop
 the affected path and raise it against the specification instead.
 
@@ -7287,3 +7287,31 @@ results for `tools/check.sh`, that suite and `tools/postgres.sh --jobs 1 --seed 
 their unit records. One all-phases run on `2462053` exited 1 in the `workflow` phase and kept no
 reason; the phase then passed alone four times and in a second all-phases run on that commit.
 The cause is not established (pvr-f9tq).
+
+### D-112. UTC pilot spend and invoice guards
+
+[OVR-21](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/00-overview.md#L613)
+and [STO-61](https://github.com/douglaz/provisiond/blob/369bdd13b869a51c243e6484405923493a43d9e8/05-persistence.md#L641)
+use an append-only decision table with a partial index for payable amounts. The account row
+serializes decisions. The following reads at READ COMMITTED see the preceding committed
+decision and use the current transaction's PostgreSQL start instant for UTC window membership.
+Daily and monthly ceilings stop at the largest whole-satoshi amount representable as signed
+64-bit millisatoshis. PostgreSQL sums use `numeric` to preserve exact amounts and carry.
+
+Schema 10 is an offline contract step at semantics 5. It imports prior gross payable records
+using their retained step recording instants. Earlier schemas did not preserve the transaction
+start instant or a verified payee, so their invoices remain in the restricted history and
+their handoffs are withheld. Existing payer grants survive the view replacement.
+
+The first otherwise payable signed invoice establishes the account's durable payee pin.
+The deployment verifies subsequent signatures and compares recovered compressed keys with that
+pin. Initial payer authorization still depends on the operator's independent verification
+under PRV-51. The invoice gate allows at most 300 seconds of future clock skew and a lifetime
+of at most 86,400 seconds. These bounds are fixed implementation choices. They add no
+deployment parameters.
+
+The focused tmpfs run used Rust and Cargo 1.97.1, PostgreSQL 18.6 and Python 3.14.10.
+`bash tools/check.sh` exited 0. With `PYTHONPATH=tests/postgres`,
+`python3 -m unittest -v test_lnvps_journey.PilotSpendTests test_lnvps_journey.LnvpsJourneyTests.test_invalid_pilot_record_withholds_the_payable_handoff`
+exited 0 for nine tests in 121.127 seconds. The M11b build notes
+(`runs/notes-build.md`) record the negative demonstrations and exact-commit gate receipts.

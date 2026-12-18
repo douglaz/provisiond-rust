@@ -46,7 +46,11 @@ def checkout_identity():
 
 
 def journey_target(cache):
-    return (Path(cache)/'provisiond-journey').resolve()
+    # Cargo artifacts and warm receipts belong to this checkout and source.
+    checkout = os.fsencode(Path.cwd().resolve())
+    digest = source_digest()[0].encode()
+    key = hashlib.sha256(checkout + b'\0' + digest).hexdigest()
+    return (Path(cache) / 'provisiond-journey' / key).resolve()
 
 
 @contextmanager

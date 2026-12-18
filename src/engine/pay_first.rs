@@ -71,6 +71,7 @@ trait Steps: Sync {
         deadline: Option<tokio::time::Instant>,
     ) -> impl Future<Output = Result<Value>> + Send;
     fn record(&self, step: &str, outcome: Value) -> impl Future<Output = Result<()>> + Send;
+    fn decide_invoice(&self, outcome: Value) -> impl Future<Output = Result<()>> + Send;
     fn now(&self) -> DateTime<Utc> {
         Utc::now()
     }
@@ -137,9 +138,14 @@ impl Steps for OperationSteps<'_> {
         }
     }
 
+    async fn decide_invoice(&self, outcome: Value) -> Result<()> {
+        self.record("invoice", outcome).await
+    }
+
     async fn record(&self, step: &str, outcome: Value) -> Result<()> {
         let id = self.id.to_owned();
         let claim_number = self.worker.map(|(claim, _)| claim.number);
+        let invoice_decision = step == "invoice" && outcome["status"] != "unavailable";
         let step = step.to_owned();
         let recorded = self
             .engine
@@ -156,7 +162,12 @@ impl Steps for OperationSteps<'_> {
             )
             .await?;
         if !recorded {
-            return Err(Error::conflict("state").into());
+            return Err(if invoice_decision {
+                failure("provider", "LNVPS invoice refused")
+            } else {
+                Error::conflict("state")
+            }
+            .into());
         }
         Ok(())
     }
@@ -338,35 +349,13 @@ async fn after_order(
         steps.now(),
     );
     steps
-        .record(
-            "invoice",
-            json!({
-                "status": if refusal.is_some() {"refused"} else {"recorded"},
-                "reason":refusal, "provider_payment_id":reply["payment_id"],
-                "decoded":decoded, "encoded_invoice":encoded,
-            }),
-        )
+        .decide_invoice(json!({
+            "status": if refusal.is_some() {"refused"} else {"recorded"},
+            "reason":refusal, "provider_payment_id":reply["payment_id"],
+            "decoded":decoded, "encoded_invoice":encoded,
+        }))
         .await?;
-    if refusal.is_some() {
-        return Err(failure("provider", "LNVPS invoice refused").into());
-    }
     let decoded = decoded.context("decoded pay-first invoice")?;
-    if decoded.expires_at <= steps.now() {
-        // The request and decoded reply survive even when the store outwaits expiry.
-        steps
-            .record(
-                "payable",
-                json!({"status":"expired","payment_hash":decoded.payment_hash}),
-            )
-            .await?;
-        return Err(failure("provider", "LNVPS invoice expired before becoming payable").into());
-    }
-    steps
-        .record(
-            "payable",
-            json!({"status":"payable","payment_hash":decoded.payment_hash}),
-        )
-        .await?;
 
     let mut listed_expiries =
         BTreeMap::from([(decoded.payment_hash.clone(), Some(decoded.expires_at))]);
@@ -523,6 +512,10 @@ fn invoice_refusal(
         Some("hash")
     } else if invoice.amount_msat.is_none_or(|amount| amount > limit_msat) {
         Some("amount")
+    } else if invoice.timestamp - now > chrono::TimeDelta::seconds(300) {
+        Some("future_timestamp")
+    } else if invoice.expires_at - invoice.timestamp > chrono::TimeDelta::hours(24) {
+        Some("excessive_expiry")
     } else if invoice.expires_at <= now {
         Some("expired")
     } else {
