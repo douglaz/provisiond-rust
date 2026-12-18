@@ -1087,6 +1087,121 @@ class LnvpsJourneyTests(unittest.TestCase):
             self.assertEqual(coverage['uncovered'], [])
             self.assertEqual(h.sql('SELECT count(*) FROM provisiond.operator_deficiencies'), '0')
 
+    @iteration_only
+    def test_late_payment_after_uncertain_abandonment_is_one_order_cost(self):
+        # CNF-375 / LDG-39 / LDG-75 / STO-61 (pvr-17vs).
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000) as (journey, upstream):
+            h, w = journey.h, journey.workflow
+            payment_hash = upstream.invoice[0]
+            op = payable_order(journey, 'eur-late-payment')
+            # A restart between the recorded invoice and its payment leaves the create unresolved.
+            w.stop_engine()
+            w.start_engine()
+            w.wait_status(op, 'needs_reconciliation')
+            eventually(lambda: 'resolution_read' in journey.steps_for(op))
+            before = journey.money_rows()
+            operator(w, f'/v1/operations/{op}/actions/resolve',
+                     dict(resolution='abandoned', operator_ref='payer-record-uncertain'), 'uncertain-abandon')
+            abandoned = operation_state(w, op)
+            self.assertEqual((abandoned['operation']['status'], abandoned['operation']['resolution'],
+                              abandoned['operation']['resolution_evidence']['operator_deficiency_msat']),
+                             ('failed', 'abandoned', 0))
+            self.assertEqual([c['state'] for c in abandoned['commitments']], ['closed'])
+            # LDG-39/67: the invoice is still payable, and an unpaid abandonment is no cost.
+            self.assertEqual(journey.money_rows(), before)
+            other, month = unpaid_order(h, op, 450)
+            unpaid_cost = [other, 'deficiency', 'unrecoverable_first_unit', 'EUR', 450, month, False]
+            self.assertEqual(order_coverage(h)['costs'], [unpaid_cost])
+
+            # STO-61: the payment arrives after retention pruned the operation row.
+            retire(w, op)
+            payments = ('GET', '/api/v1/subscriptions/1/payments', 200)
+            reads = upstream.requests[payments]
+            eventually(lambda: upstream.requests[payments] > reads)
+            self.assertNotIn('exposure_closed', journey.steps_for(op))
+            upstream.stage, upstream.paid = 'gone', True
+            eventually(lambda: 'exposure_closed' in journey.steps_for(op))
+            self.assertEqual(journey.steps_for(op)['exposure_closed']['reason'], 'paid')
+
+            def losses():
+                return json.loads(h.sql(f"""SELECT COALESCE(jsonb_agg(to_jsonb(d)),'[]')
+                    FROM provisiond.operator_deficiencies d WHERE operation_id='{op}'"""))
+            # 10,643 paid sats at the accepted rational is one 450-cent native loss.
+            (loss,) = losses()
+            self.assertEqual(
+                [loss[key] for key in ('provider_account', 'subject_kind', 'machine_id', 'cause', 'currency',
+                                       'native_minor', 'rate_num', 'rate_den', 'idempotency_key')],
+                ['lab', 'operation', None, 'unrecoverable_first_unit', 'EUR', 450, 1_000_000, 42_283,
+                 f'unrecoverable_first_unit:lab:{payment_hash}'])
+            paid_cost = [op, 'deficiency', 'unrecoverable_first_unit', 'EUR', 450, loss['opened_at'][:7], True]
+
+            # Exactly one cost through restart and replay, with no customer debit.
+            w.stop_engine()
+            w.start_engine()
+            reads = upstream.requests[payments]
+            account_passes(w)
+            self.assertEqual(upstream.requests[payments], reads, 'a closed exposure is not read again')
+            self.assertEqual(losses(), [loss])
+            self.assertEqual(journey.money_rows()['ledger'], before['ledger'])
+            coverage = order_coverage(h)
+            self.assertEqual(coverage['costs'], sorted([paid_cost, unpaid_cost]))
+            self.assertEqual((coverage['orders'][op]['paid_msat'], coverage['orders'][op]['discharged'],
+                              coverage['orders'][other]['discharged']), (10_643_000, True, False))
+            # LDG-75: the late payment covers its own order and nothing else in the month.
+            self.assertEqual(coverage['uncovered'], [['lab', 'EUR', month, 450]])
+
+    @contextmanager
+    def late_btc_delivery(self, first_split):
+        with lnvps_database(price_msat=10_000_001, invoice_msat=10_000_001,
+                            late_delivery=True) as (journey, upstream):
+            h, w, tenant = journey.h, journey.workflow, journey.tenant
+            payment_hash = upstream.invoice[0]
+            op = payable_order(journey, 'btc-late-delivery')
+            payer = SimulatedPayer(10_002, journey.payable_invoice)
+            self.assertEqual(payer.pay(op, (op, payment_hash), upstream.invoice), 'paid')
+            upstream.stage, upstream.paid = 'gone', True
+            w.wait_status(op, 'needs_reconciliation')
+            eventually(lambda: snapshot(w, op)['commitment']['state'] == 'closed')
+            if first_split:
+                # An earlier valuation of the same invoice recorded one millisatoshi as setup.
+                h.sql(f"""INSERT INTO provisiond.operator_deficiencies(provider_account,subject_kind,subject_id,
+                    operation_id,cause,absorbed_seconds,native_minor,currency,rate_num,rate_den,idempotency_key)
+                    VALUES('lab','operation','{op}','{op}','unrecoverable_setup_fee',0,1,'BTC',1,1000,
+                           'unrecoverable_setup_fee:lab:{payment_hash}')""")
+            upstream.stage = 'delivered'
+            eventually(lambda: journey.steps_for(op).get('resolution_read', {}).get('machine'))
+            operator(w, f'/v1/operations/{op}/actions/resolve',
+                     dict(resolution='observed', external_id='1', operator_ref='late-delivery'), 'btc-observed')
+            settled = operation_state(w, op)
+            self.assertEqual((settled['operation']['resolution'], settled['ledger']), ('observed', []))
+            recorded = sorted((loss['cause'], loss['currency'], loss['native_minor'], loss['rate_num'],
+                               loss['rate_den'], loss['idempotency_key']) for loss in settled['deficiencies'])
+            if first_split:
+                self.assertEqual(recorded, [('unrecoverable_setup_fee', 'BTC', 1, 1, 1000,
+                                             f'unrecoverable_setup_fee:lab:{payment_hash}')])
+            else:
+                self.assertEqual(recorded, [('unrecoverable_first_unit', 'BTC', 10_000_001, 1, 1000,
+                                             f'unrecoverable_first_unit:lab:{payment_hash}')])
+            yield h, w, tenant, upstream, settled
+
+    @iteration_only
+    def test_btc_late_delivery_loss_is_exact_and_opens_no_rate_outage(self):
+        # LDG-4 / LDG-39 / LDG-40 (pvr-c8g1): the BTC leg needs no exchange rate, including at exit.
+        with self.late_btc_delivery(first_split=False) as (h, w, tenant, upstream, settled):
+            deleted = deletion(w, tenant, settled['machine']['id'], 'late-delete')
+            eventually(lambda: upstream.vm_delete_started)
+            upstream.stage = 'gone'
+            w.wait_status(deleted, 'succeeded')
+            self.assertEqual(
+                h.sql("SELECT count(*) FROM provisiond.operator_deficiencies WHERE cause='rate_outage'"), '0')
+            self.assertEqual(h.sql("SELECT count(*) FROM provisiond.rates WHERE currency='BTC'"), '0')
+
+    @iteration_only
+    def test_first_recorded_split_stands_through_a_later_valuation(self):
+        # LDG-39 (pvr-17vs): one split per provider account and invoice hash, whatever replays later.
+        with self.late_btc_delivery(first_split=True):
+            pass
+
     def test_payer_reserves_the_cap_including_fees(self):
         record = dict(encoded_invoice='fixture', decoded=dict(payment_hash='first', amount_msat=1000, network='regtest'))
         payer = SimulatedPayer(3, lambda _: record)

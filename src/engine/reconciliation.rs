@@ -362,6 +362,24 @@ impl Engine {
                     .await?;
             }
         }
+        // LDG-39: an order resolved or retired with its invoice still payable is read
+        // until payment evidence or unpaid expiry closes the exposure.
+        let exposures = self
+            .transaction(&component, |tx| {
+                Box::pin(async move { tx.pay_first_exposures().await })
+            })
+            .await?;
+        for (id, account, healthy) in exposures {
+            self.database.ensure_new_work()?;
+            if healthy
+                && d.catalog
+                    .get(&account)
+                    .is_some_and(crate::pricing::pay_first)
+            {
+                self.read_pay_first_resolution(&component, d, &account, &id)
+                    .await?;
+            }
+        }
         // OPS-33 is local money bookkeeping, independent of PRV-36 read
         // eligibility and credential health. Run after eligible evidence reads
         // so a newly observed in-progress match is retained before this check.
