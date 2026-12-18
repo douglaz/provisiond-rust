@@ -158,7 +158,7 @@ pub(crate) fn engine_descriptor(account: &str, config: &Value) -> anyhow::Result
 
 pub(crate) fn engine_offer(offer: Offer, descriptor: &Value) -> Value {
     let scale = match offer.currency.as_str() {
-        "BTC" => Some(6),
+        "BTC" => Some(crate::pricing::BTC_SCALE),
         "EUR" => Some(2),
         _ => None,
     };

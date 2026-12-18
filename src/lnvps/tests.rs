@@ -645,6 +645,12 @@ fn dom9_and_prv12_trial_shapes() {
     let sub_sat = offer(sub_sat).unwrap().unwrap();
     assert_eq!(sub_sat.recurring_price, "0.00000000001");
     assert!(sub_sat.first_unit_sats.is_none() && !sub_sat.sellable);
+    // LDG-4 (pvr-c8g1): a price one millisatoshi above a whole satoshi still sells.
+    let mut msat = template.clone();
+    msat["cost_plan"]["amount"] = json!(10_000_001);
+    let msat = engine_offer(offer(msat).unwrap().unwrap(), &json!({}));
+    assert_eq!(msat["recurring_price"], "0.00010000001");
+    assert_eq!(msat["sellable"], true);
 
     let mut vm = json!({"id":1,"created":"2026-12-13T17:04:22Z","expires":null,
         "mac_address":"ff:ff:ff:ff:ff:ff","image":{"id":1},"template":template,
