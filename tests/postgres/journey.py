@@ -261,6 +261,7 @@ class Journey:
         cases = SelectionCases(self)
         cases.catalogue()
         cases.collisions_and_replay()
+        cases.lookup_boundaries()
         cases.eligibility()
         cases.tail()
         assert all(method == 'GET' for method, _ in w.lnvps_requests)

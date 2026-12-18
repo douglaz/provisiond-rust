@@ -645,7 +645,7 @@ impl State {
                 .as_str()
                 .filter(|account| !account.is_empty())
             {
-                self.authorize_account(id, account, false).await?;
+                self.authorize_account(id, account).await?;
             }
             let min = self
                 .catalog
@@ -758,8 +758,12 @@ impl State {
         }
         Ok(response)
     }
-    async fn authorize_account(&self, tenant: &str, account: &str, healthy: bool) -> Result<()> {
-        let v=self.store.value("SELECT to_json(EXISTS(SELECT 1 FROM provisiond.tenant_provider_accounts a JOIN provisiond.provider_account_status s USING(provider_account) WHERE tenant_id=$1 AND provider_account=$2 AND (NOT $3 OR s.status='healthy')))::text",&[&tenant,&account,&healthy]).await?;
+    async fn authorize_account(&self, tenant: &str, account: &str) -> Result<()> {
+        // API-7 step 4: a named account needs a running descriptor and an assignment.
+        if !self.catalog.contains_key(account) {
+            return Err(Error::missing().into());
+        }
+        let v=self.store.value("SELECT to_json(EXISTS(SELECT 1 FROM provisiond.tenant_provider_accounts a JOIN provisiond.provider_account_status s USING(provider_account) WHERE tenant_id=$1 AND provider_account=$2))::text",&[&tenant,&account]).await?;
         if v != true {
             return Err(Error::missing().into());
         }
