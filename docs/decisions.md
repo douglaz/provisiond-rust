@@ -7304,8 +7304,10 @@ start instant or a verified payee, so their invoices remain in the restricted hi
 their handoffs are withheld. Existing payer grants survive the view replacement.
 
 The first otherwise payable signed invoice establishes the account's durable payee pin.
-The deployment verifies subsequent signatures and compares recovered compressed keys with that
-pin. Initial payer authorization still depends on the operator's independent verification
+The deployment verifies canonical ECDSA signatures and compares recovered compressed keys with
+that pin. The amount reader checks the pico-BTC representation before exact conversion to
+millisatoshis. Both checks match the independent invoice reader at the tested boundaries.
+Initial payer authorization still depends on the operator's independent verification
 under PRV-51. The invoice gate allows at most 300 seconds of future clock skew and a lifetime
 of at most 86,400 seconds. These bounds are fixed implementation choices. They add no
 deployment parameters.

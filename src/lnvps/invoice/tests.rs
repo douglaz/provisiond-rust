@@ -165,7 +165,7 @@ fn prv51_bolt11_matches_reference_on_signed_invoices() {
         assert_reference(invoice);
     }
     for prefix in ["lnbc", "lntb", "lnbcrt", "lnsb", "lntbs"] {
-        for amount in ["", "1", "1m", "1u", "1n", "10p", "10000010p"] {
+        for amount in ["", "1", "1m", "1u", "1n", "10p", "10000010p", "18446744"] {
             assert_reference(&at(&format!("{prefix}{amount}"), 1_800_000_000));
         }
     }
@@ -200,7 +200,13 @@ fn prv51_bolt11_matches_reference_on_signed_invoices() {
 
 #[test]
 fn prv51_bolt11_refuses_malformed_or_ambiguous_fields() {
-    for amount in ["1a", "11p", "18446744073709551616p", "18446744073709551615"] {
+    for amount in [
+        "1a",
+        "11p",
+        "18446745",
+        "18446744073709551616p",
+        "18446744073709551615",
+    ] {
         let invoice = at(&format!("lnbcrt{amount}"), 1_800_000_000);
         assert!(decode(&invoice).is_none(), "{amount}");
         assert!(invoice.parse::<Bolt11Invoice>().is_err(), "{amount}");
@@ -256,4 +262,36 @@ fn prv51_bolt11_refuses_malformed_or_ambiguous_fields() {
         assert!(decode(&invalid).is_none());
         assert!(invalid.parse::<Bolt11Invoice>().is_err());
     }
+}
+
+#[test]
+fn prv51_bolt11_refuses_a_noncanonical_signature_like_the_reference() {
+    let trial = CheckedHrpstring::new::<Bolt11Checksum>(TRIAL).unwrap();
+    let mut words: Vec<_> = trial.fe32_iter::<std::iter::Empty<u8>>().collect();
+    let signature: Vec<_> = words
+        .split_off(words.len() - 104)
+        .into_iter()
+        .fes_to_bytes()
+        .collect();
+    let compact = Signature::from_slice(&signature[..64]).unwrap();
+    let high_s =
+        Signature::from_scalars(compact.r().to_bytes(), (-*compact.s()).to_bytes()).unwrap();
+    assert!(high_s.normalize_s().is_some());
+    let variant: String = words
+        .into_iter()
+        .chain(
+            high_s
+                .to_bytes()
+                .into_iter()
+                .chain([signature[64] ^ 1])
+                .bytes_to_fes(),
+        )
+        .with_checksum::<Bolt11Checksum>(&trial.hrp())
+        .chars()
+        .collect();
+    assert!(variant.parse::<Bolt11Invoice>().is_err());
+    assert!(
+        decode(&variant).is_none(),
+        "a high-S signature must be refused"
+    );
 }

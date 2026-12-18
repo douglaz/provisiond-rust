@@ -114,12 +114,9 @@ fn signature_digest(hrp: &str, words: &[Fe32]) -> [u8; 32] {
 fn recover_payee(hrp: &str, fields: &[Fe32], signature: &[Fe32]) -> Option<VerifyingKey> {
     let bytes: Vec<_> = signature.iter().copied().fes_to_bytes().collect();
     let (&last, compact) = bytes.split_last()?;
-    let mut recovery = RecoveryId::try_from(last).ok()?;
-    let mut signature = Signature::from_slice(compact).ok()?;
-    if let Some(normalized) = signature.normalize_s() {
-        signature = normalized;
-        recovery = RecoveryId::new(!recovery.is_y_odd(), recovery.is_x_reduced());
-    }
+    let recovery = RecoveryId::try_from(last).ok()?;
+    let signature = Signature::from_slice(compact).ok()?;
+    // k256 verifies with the recovered key and refuses noncanonical high-S signatures.
     VerifyingKey::recover_from_prehash(&signature_digest(hrp, fields), &signature, recovery).ok()
 }
 
@@ -164,22 +161,21 @@ fn valid_description(words: &[Fe32]) -> bool {
 }
 
 fn parse_amount(amount: &str) -> Option<u64> {
+    // BOLT11 denotes amounts in pico-BTC. Check that representation before
+    // converting to whole millisatoshis, as the independent invoice reader does.
     let (digits, multiplier) = match amount.as_bytes().last()? {
-        b'm' => (amount.get(..amount.len() - 1)?, 100_000_000),
-        b'u' => (amount.get(..amount.len() - 1)?, 100_000),
-        b'n' => (amount.get(..amount.len() - 1)?, 100),
-        b'p' => (amount.get(..amount.len() - 1)?, 0),
-        b'0'..=b'9' => (amount, 100_000_000_000),
+        b'm' => (amount.get(..amount.len() - 1)?, 1_000_000_000),
+        b'u' => (amount.get(..amount.len() - 1)?, 1_000_000),
+        b'n' => (amount.get(..amount.len() - 1)?, 1_000),
+        b'p' => (amount.get(..amount.len() - 1)?, 1),
+        b'0'..=b'9' => (amount, 1_000_000_000_000),
         _ => return None,
     };
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let number = digits.parse::<u64>().ok().filter(|n| *n > 0)?;
-    if multiplier == 0 {
-        return (number % 10 == 0).then_some(number / 10);
-    }
-    number.checked_mul(multiplier)
+    let pico = digits.parse::<u64>().ok()?.checked_mul(multiplier)?;
+    (pico > 0 && pico % 10 == 0).then_some(pico / 10)
 }
 
 #[cfg(test)]
