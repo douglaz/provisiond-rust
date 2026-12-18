@@ -362,8 +362,19 @@ impl Engine {
                     .await?;
             }
         }
-        // LDG-39: an order resolved or retired with its invoice still payable is read
-        // until payment evidence or unpaid expiry closes the exposure.
+        // OPS-33 is local money bookkeeping, independent of PRV-36 read
+        // eligibility and credential health. Run after the pending-operation reads
+        // so a newly observed in-progress match is retained before this check.
+        self.transaction(&component,|tx|Box::pin(async move {
+            let expired=tx.rows("SELECT o.id::text,o.tenant_id FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.kind='create' AND o.status='needs_reconciliation' AND o.resolution IS NULL AND COALESCE(o.error->'details'->'reconciliation'->>'in_progress','false')<>'true' AND COALESCE(o.error->'details'->'reconciliation'->>'single_match','false')<>'true' AND NOT (COALESCE(o.error->'details'->'reconciliation'->>'authoritative','false')='true' AND COALESCE(o.error->'details'->'reconciliation'->>'matches','0')='1') AND clock_timestamp()>=COALESCE(o.mutation_wait_ended_at,o.updated_at)+(a.descriptor->>'negative_seconds')::bigint*interval '1 second' AND EXISTS(SELECT 1 FROM provisiond.commitments c WHERE c.id=o.commitment_id AND c.state='open') ORDER BY o.tenant_id,o.id",&[]).await?;
+            for row in expired {
+                let id:String=row.get(0);let tenant:String=row.get(1);
+                tx.release_negative(&id,&tenant).await?;
+            }
+            Ok(())
+        })).await?;
+        // LDG-39: reads for resolved or retired orders track payer exposure after
+        // OPS-33 has released eligible customer commitments.
         let exposures = self
             .transaction(&component, |tx| {
                 Box::pin(async move { tx.pay_first_exposures().await })
@@ -380,17 +391,6 @@ impl Engine {
                     .await?;
             }
         }
-        // OPS-33 is local money bookkeeping, independent of PRV-36 read
-        // eligibility and credential health. Run after eligible evidence reads
-        // so a newly observed in-progress match is retained before this check.
-        self.transaction(&component,|tx|Box::pin(async move {
-            let expired=tx.rows("SELECT o.id::text,o.tenant_id FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.kind='create' AND o.status='needs_reconciliation' AND o.resolution IS NULL AND COALESCE(o.error->'details'->'reconciliation'->>'in_progress','false')<>'true' AND COALESCE(o.error->'details'->'reconciliation'->>'single_match','false')<>'true' AND NOT (COALESCE(o.error->'details'->'reconciliation'->>'authoritative','false')='true' AND COALESCE(o.error->'details'->'reconciliation'->>'matches','0')='1') AND clock_timestamp()>=COALESCE(o.mutation_wait_ended_at,o.updated_at)+(a.descriptor->>'negative_seconds')::bigint*interval '1 second' AND EXISTS(SELECT 1 FROM provisiond.commitments c WHERE c.id=o.commitment_id AND c.state='open') ORDER BY o.tenant_id,o.id",&[]).await?;
-            for row in expired {
-                let id:String=row.get(0);let tenant:String=row.get(1);
-                tx.release_negative(&id,&tenant).await?;
-            }
-            Ok(())
-        })).await?;
         Ok(())
     }
 

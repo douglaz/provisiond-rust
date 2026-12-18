@@ -1,4 +1,4 @@
-//! STO-12/13: forward-only offline migration entry point, input schemas 0..=8, output schema/semantics 8/5.
+//! STO-12/13: forward-only offline migration entry point, input schemas 0..=9, output schema/semantics 9/5.
 use provisiond::{
     entry,
     store::{Process, Trace},

@@ -6577,8 +6577,10 @@ The decoder requires one description or description hash and a payment secret of
 provider's payment listing supplies settlement evidence. The payer verifies the invoice separately. The delivery
 deadline bounds the provider read itself. Durable store checks and recording use their normal transaction bounds.
 
-The operator reads the current payable invoice on the authoritative primary using a read-only session and a
-bound operation UUID. Approval and Lightning credentials belong to the external payer.
+For the current payer read, use [D-111](#d-111-retained-pay-first-attribution-millisatoshi-btc-and-the-pilot-flag)
+and query `provisiond.pay_first_payable` on the authoritative primary with a bound operation UUID.
+The historical query below has been superseded. The view enforces the current pilot flag and cap.
+Approval and Lightning credentials belong to the external payer.
 
 ```sql
 SELECT i.outcome
@@ -7189,12 +7191,16 @@ and the balance `B` are not implemented; these views are the pay-first term of t
 invoice's amount as the operator's exposure. A pay-first operator cost now comes only from a
 confirmed payment. An abandonment whose invoice settlement is unknown releases the commitment
 and records no deficiency. Any resolved or retired order with a requested invoice, no customer
-debit and no closing step is an open exposure (`pay_first_open_exposures`). Each reconciliation
-pass first closes the exposures that retained evidence already settles, then reads the
-provider's payment listing for the rest on healthy accounts. Confirmed payment records the loss
-once from the retained basis, with the operation as its subject, and appends an
-`exposure_closed` step with reason `paid`. A retained unpaid-expiry proof closes it with reason
-`unpaid_expired` and no cost. A closed exposure is not read again. No path debits the customer.
+debit or effective closure is an open exposure (`pay_first_open_exposures`). The reconciliation
+pass processes pending-operation evidence and releases eligible commitments under OPS-33 before
+settling exposures from retained evidence or reading the provider's payment listing for the
+remainder on healthy accounts. A matching hash on an incomplete page confirms the recorded
+invoice's amount while the aggregate paid amount remains unknown. Value the loss once from the
+retained basis with the operation as its subject. A paid exposure closes only when its order
+cost exists in `pay_first_order_costs`. Migration `0009-pay-first-evidence.sql` keeps orders with
+an earlier paid marker and no booked cost visible for reconciliation. A retained unpaid-expiry
+proof closes the exposure with reason `unpaid_expired` and no cost. A closed exposure is not read
+again. No path debits the customer.
 The first recorded split for a provider account and invoice hash stands: a later valuation of
 the same invoice adds no component. An order that already has a matched cost record is closed
 on payment without a second one.
@@ -7217,10 +7223,11 @@ or dispatch is returned only while that account's stored `internal_pilot` passes
 opt-in validation and its current `max_invoice_sats` admits the amount. An invalid record, a disabled
 flag or a cap below a recorded invoice withholds the invoice at the next read, before any restart.
 With the flag off, a new pilot order is refused as `offer_not_sellable`. Restoring a valid record
-with a sufficient cap returns an unexpired invoice. The payer still needs fresh approval from
-the operator. The migration grants this view
-to no role. The deployment grants it to the payer's read-only role, which then needs no access
-to the step table or to operations.
+with a sufficient cap returns an unexpired and still-payable invoice. Provider payment evidence
+recorded during reconciliation also withholds the invoice, including on a matching incomplete
+page. The payer still needs fresh approval from the operator. The deployment grants the view to
+the payer's read-only role. Migration `0009-pay-first-evidence.sql` preserves that grant as an
+offline schema-9 contract step at semantics 5.
 
 **Limits.** An exposure whose listing can be neither confirmed paid nor proven expired is read
 on every reconciliation pass, with no backoff (pvr-i57p). A deficiency recorded as an estimate

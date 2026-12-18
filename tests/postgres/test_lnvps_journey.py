@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, mock_open, patch
@@ -212,7 +212,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
     upstream = SimpleNamespace(stage='incomplete' if paid else 'absent', keys={}, deleted_keys=[],
                                vm_delete_started=False, paid=paid, renewal=True, requests=Counter(),
                                expires=expires, invoice=invoice, eur_rate=42_283,
-                               rate_updated=(now - rate_age).isoformat(), payment_page_complete=True)
+                               rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
+                               before_payment_read=lambda: None)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
@@ -284,6 +285,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         def do_GET(self):
             stage = upstream.stage
             if self.path == '/api/v1/subscriptions/1/payments':
+                upstream.before_payment_read()
                 payment = dict(id=payment_hash, subscription_id=1, expires=expires,
                                is_paid=upstream.paid, data=dict(lightning=encoded))
                 total = 1 if upstream.payment_page_complete else 2
@@ -1078,6 +1080,7 @@ class LnvpsJourneyTests(unittest.TestCase):
             read = eventually(lambda: journey.steps_for(op).get('resolution_read', {}).get('machine')
                               and journey.steps_for(op)['resolution_read'])
             self.assertEqual((read['paid_msat'], read['recorded_invoice_paid']), (None, True))
+            self.assertIsNone(journey.payable_invoice(op), 'PRV-51 withholds a recorded paid invoice')
             operator(w, f'/v1/operations/{op}/actions/resolve',
                      dict(resolution='observed', external_id='1', operator_ref='micro-btc'), 'micro-btc-observed')
             (debit,) = appended_ledger(before, journey.money_rows())
@@ -1091,6 +1094,74 @@ class LnvpsJourneyTests(unittest.TestCase):
                                                   debit['created_at'][:7], True]])
             self.assertEqual(coverage['uncovered'], [])
             self.assertEqual(h.sql('SELECT count(*) FROM provisiond.operator_deficiencies'), '0')
+
+    @iteration_only
+    def test_unvalued_confirmed_payment_keeps_exposure_open(self):
+        # LDG-39: keep confirmed BTC payment evidence if the accepted EUR rational is missing.
+        with lnvps_database() as (journey, _):
+            h, w = journey.h, journey.workflow
+            op, already_marked = str(uuid4()), str(uuid4())
+            tenant = journey.tenant['tenant_id']
+            h.sql(f"""BEGIN;
+                INSERT INTO provisiond.pay_first_orders(operation_id,tenant_id,provider_account,native_currency)
+                  VALUES('{op}','{tenant}','lab','EUR'), ('{already_marked}','{tenant}','lab','EUR');
+                INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
+                  SELECT operation_id, step, outcome
+                  FROM provisiond.pay_first_orders
+                  CROSS JOIN (VALUES
+                    ('invoice_requested','{{"basis":{{"currency":"EUR"}}}}'::jsonb),
+                    ('resolution_read','{{"paid_seen":true,"paid_msat":10643000}}'::jsonb)
+                  ) evidence(step,outcome) WHERE operation_id IN ('{op}','{already_marked}');
+                INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome) VALUES
+                  ('{already_marked}','exposure_closed','{{"reason":"paid"}}');
+                COMMIT;""")
+            account_passes(w)
+            self.assertEqual(order_coverage(h)['costs'], [])
+            with self.subTest('new closure'):
+                self.assertNotIn('exposure_closed', journey.steps_for(op),
+                                 'LDG-39 requires a booked cost before closing a paid exposure')
+            with self.subTest('retained exposure'):
+                self.assertEqual(h.sql(f"SELECT count(*) FROM provisiond.pay_first_open_exposures "
+                                       f"WHERE operation_id IN ('{op}','{already_marked}')"), '2',
+                                 'LDG-39 keeps previously misclosed orders visible for valuation')
+
+    @iteration_only
+    def test_expired_reserve_released_before_blocking_exposure_read(self):
+        # OPS-33: a payment read on a settled order must not hold another order's funds.
+        with lnvps_database() as (journey, upstream):
+            h, w, tenant = journey.h, journey.workflow, journey.tenant
+            op = payable_order(journey, 'blocking-exposure')
+            w.stop_engine()
+            w.start_engine()
+            w.wait_status(op, 'needs_reconciliation')
+            w.stop_engine()
+            operator(w, f'/v1/operations/{op}/actions/resolve',
+                     dict(resolution='abandoned', operator_ref='payer-record-uncertain'), 'block-read')
+
+            body = dict(w.create_body(tenant), offer=journey.offer['id'], region=journey.offer['regions'][0],
+                        max_commitment_sats=15_000)
+            pending = str(UUID(w.request('POST', '/v1/machines', body, tenant, 'expired-reserve', status=202)['id']))
+            h.sql(f"""UPDATE provisiond.operations SET status='needs_reconciliation', request=NULL,
+                claim_number=1, about_to_order_at=clock_timestamp()-interval '1 day',
+                mutation_wait_ended_at=clock_timestamp()-interval '1 day' WHERE id='{pending}'""")
+            self.assertEqual(snapshot(w, pending)['commitment']['state'], 'open')
+
+            entered, release = Event(), Event()
+
+            def block_payment_read():
+                entered.set()
+                release.wait(15)
+
+            upstream.before_payment_read = block_payment_read
+            try:
+                w.start_engine()
+                self.assertTrue(entered.wait(10), 'the exposure payment read must reach the provider')
+                state = snapshot(w, pending)
+                self.assertEqual((state['commitment']['state'], state['commitment']['reserved_sats']),
+                                 ('closed', 0), 'OPS-33 must release before the exposure read returns')
+                self.assertEqual(state['operation']['status'], 'needs_reconciliation')
+            finally:
+                release.set()
 
     @iteration_only
     def test_late_payment_after_uncertain_abandonment_is_one_order_cost(self):
@@ -1124,9 +1195,14 @@ class LnvpsJourneyTests(unittest.TestCase):
             reads = upstream.requests[payments]
             eventually(lambda: upstream.requests[payments] > reads)
             self.assertNotIn('exposure_closed', journey.steps_for(op))
+            upstream.payment_page_complete = False
             upstream.stage, upstream.paid = 'gone', True
-            eventually(lambda: 'exposure_closed' in journey.steps_for(op))
-            self.assertEqual(journey.steps_for(op)['exposure_closed']['reason'], 'paid')
+            eventually(lambda: journey.steps_for(op).get('resolution_read', {}).get('recorded_invoice_paid'))
+            account_passes(w)
+            history = journey.steps_for(op)
+            self.assertIsNone(history['resolution_read']['paid_msat'], 'the partial page has no aggregate total')
+            self.assertEqual(history.get('exposure_closed', {}).get('reason'), 'paid',
+                             'LDG-39 values a matching paid invoice even from an incomplete page')
 
             def losses():
                 return json.loads(h.sql(f"""SELECT COALESCE(jsonb_agg(to_jsonb(d)),'[]')
@@ -1151,7 +1227,7 @@ class LnvpsJourneyTests(unittest.TestCase):
             coverage = order_coverage(h)
             self.assertEqual(coverage['costs'], sorted([paid_cost, unpaid_cost]))
             self.assertEqual((coverage['orders'][op]['paid_msat'], coverage['orders'][op]['discharged'],
-                              coverage['orders'][other]['discharged']), (10_643_000, True, False))
+                              coverage['orders'][other]['discharged']), (None, True, False))
             # LDG-75: the late payment covers its own order and nothing else in the month.
             self.assertEqual(coverage['uncovered'], [['lab', 'EUR', month, 450]])
 
