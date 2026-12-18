@@ -107,6 +107,54 @@ WHERE EXISTS (SELECT 1 FROM provisiond.pay_first_steps s
 GRANT SELECT ON provisiond.pay_first_attribution, provisiond.pay_first_order_costs,
     provisiond.pay_first_uncovered_cost, provisiond.pay_first_open_exposures TO app;
 
+-- OVR-19/20: match Pilot and EurBasis in the LNVPS adapter. Only a valid opt-in states a cap.
+CREATE FUNCTION provisiond.valid_pilot_cap_msat(pilot jsonb) RETURNS numeric
+LANGUAGE plpgsql IMMUTABLE STRICT SET search_path=pg_catalog AS $$
+DECLARE
+    cap_sats numeric;
+    rate jsonb := pilot->'eur_rate';
+    age_seconds numeric;
+BEGIN
+    IF jsonb_typeof(pilot)<>'object'
+       OR pilot->'dedicated_payer' IS DISTINCT FROM 'true'::jsonb
+       OR pilot->'operator_only' IS DISTINCT FROM 'true'::jsonb
+       OR jsonb_typeof(pilot->'max_invoice_sats') IS DISTINCT FROM 'number' THEN
+        RETURN NULL;
+    END IF;
+    IF pilot - ARRAY['max_invoice_sats','dedicated_payer','operator_only','eur_rate','traffic_evidence'] <> '{}' THEN
+        RETURN NULL;
+    END IF;
+    cap_sats := (pilot->'max_invoice_sats')::numeric;
+    -- Rust requires a whole number in integer form and a cap at most u64::MAX / 1000.
+    IF scale(cap_sats)<>0 OR cap_sats NOT BETWEEN 1 AND 18446744073709551 THEN
+        RETURN NULL;
+    END IF;
+    IF rate IS NOT NULL AND rate<>'null'::jsonb THEN
+        IF jsonb_typeof(rate)<>'object'
+           OR rate->'source' IS DISTINCT FROM '"lnvps_exchange_rate"'::jsonb
+           OR jsonb_typeof(rate->'max_age_seconds') IS DISTINCT FROM 'number'
+           OR jsonb_typeof(rate->'offers') IS DISTINCT FROM 'array'
+           OR jsonb_typeof(rate->'approval') IS DISTINCT FROM 'string' THEN
+            RETURN NULL;
+        END IF;
+        age_seconds := (rate->'max_age_seconds')::numeric;
+        -- Chrono's TimeDelta::try_seconds accepts whole seconds up to i64::MAX / 1000.
+        -- Trim the Unicode whitespace recognized by Rust's str::trim.
+        IF rate - ARRAY['source','max_age_seconds','offers','approval'] <> '{}'
+           OR scale(age_seconds)<>0 OR age_seconds NOT BETWEEN 1 AND 9223372036854775
+           OR jsonb_array_length(rate->'offers')=0
+           OR EXISTS (SELECT 1 FROM jsonb_array_elements(rate->'offers') AS offer
+                      WHERE jsonb_typeof(offer)<>'string')
+           OR length(btrim(rate->>'approval', U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680'
+               '\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))=0 THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+    RETURN cap_sats*1000;
+END $$;
+-- This function validates only its argument. The deployment controls access to the view.
+GRANT EXECUTE ON FUNCTION provisiond.valid_pilot_cap_msat(jsonb) TO PUBLIC;
+
 -- PRV-51/OVR-20: the payer handoff, the one read the operator's payer needs. An invoice
 -- capped at admission or dispatch is payable only while that account's pilot is on and
 -- its current per-invoice cap admits the amount, so disabling it withholds every
@@ -128,6 +176,5 @@ WHERE i.step='invoice'
                   WHERE s.operation_id=i.operation_id AND s.step='payment')
   AND ((jsonb_typeof(r.outcome->'basis'->'admission_cap_msat') IS DISTINCT FROM 'number'
         AND jsonb_typeof(r.outcome->'basis'->'dispatch_cap_msat') IS DISTINCT FROM 'number')
-       OR (jsonb_typeof(a.descriptor->'internal_pilot'->'max_invoice_sats')='number'
-           AND (i.outcome->'decoded'->>'amount_msat')::numeric
-               <=(a.descriptor->'internal_pilot'->>'max_invoice_sats')::numeric*1000));
+       OR (i.outcome->'decoded'->>'amount_msat')::numeric
+          <=provisiond.valid_pilot_cap_msat(a.descriptor->'internal_pilot'));

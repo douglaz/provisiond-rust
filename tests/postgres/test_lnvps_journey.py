@@ -1260,6 +1260,68 @@ class LnvpsJourneyTests(unittest.TestCase):
             self.assertEqual(payer.payments, {approval[1]: 10_644})
 
     @iteration_only
+    def test_invalid_pilot_record_withholds_the_payable_handoff(self):
+        # OVR-19 / OVR-20: the payer reads the current opt-in record before any restart.
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000) as (journey, _):
+            h = journey.h
+            op = payable_order(journey, 'pilot-invalid')
+            h.sql("""GRANT USAGE ON SCHEMA provisiond TO observer;
+                GRANT SELECT ON provisiond.pay_first_payable TO app, observer;""")
+            query = LNVPS_INVOICE_QUERY.format(operation=UUID(op))
+            pilot = json.loads(h.sql(
+                "SELECT descriptor->'internal_pilot' FROM provisiond.provider_accounts WHERE account='lab'"))
+            rate = pilot['eur_rate']
+
+            def set_pilot(value):
+                h.sql(f"""UPDATE provisiond.provider_accounts
+                    SET descriptor=jsonb_set(descriptor, '{{internal_pilot}}', $fixture${json.dumps(value)}$fixture$)
+                    WHERE account='lab'""")
+
+            def visible(role):
+                begin, *rows, end = h.sql(f'BEGIN READ ONLY;\n{query};\nCOMMIT;', role=role).splitlines()
+                self.assertEqual((begin, end), ('BEGIN', 'COMMIT'))
+                return len(rows) == 1
+
+            self.assertTrue(visible('observer'))
+            self.assertTrue(visible('app'))
+            max_age = (2**63 - 1) // 1000
+            max_cap = (2**64 - 1) // 1000
+            invalid_rates = {
+                'wrong source': dict(rate, source='other'),
+                'blank approval': dict(rate, approval=' \t\n\u00a0\u2003'),
+                'empty offers': dict(rate, offers=[]),
+                'nonstring offer': dict(rate, offers=['custom:monthly-fixture', 1]),
+                'wrong offers type': dict(rate, offers='custom:monthly-fixture'),
+                'zero age': dict(rate, max_age_seconds=0),
+                'negative age': dict(rate, max_age_seconds=-1),
+                'fractional age': dict(rate, max_age_seconds=1.5),
+                'overflow age': dict(rate, max_age_seconds=max_age + 1),
+                'unknown EUR key': dict(rate, extra=None),
+                'wrong EUR type': [],
+            }
+            invalid_pilots = {
+                'dedicated payer off': dict(pilot, dedicated_payer=False),
+                'operator only off': dict(pilot, operator_only=False),
+                'missing operator only': {k: v for k, v in pilot.items() if k != 'operator_only'},
+                'wrong payer type': dict(pilot, dedicated_payer='true'),
+                'fractional cap': dict(pilot, max_invoice_sats=12_000.5),
+                'decimal cap': dict(pilot, max_invoice_sats=12_000.0),
+                'zero cap': dict(pilot, max_invoice_sats=0),
+                'overflow cap': dict(pilot, max_invoice_sats=max_cap + 1),
+                'unknown pilot key': dict(pilot, extra=None),
+            }
+            invalid_pilots.update({case: dict(pilot, eur_rate=value) for case, value in invalid_rates.items()})
+            for case, value in invalid_pilots.items():
+                with self.subTest(pilot=case):
+                    set_pilot(value)
+                    self.assertFalse(visible('observer'))
+
+            for value in (dict(pilot, eur_rate=None),
+                          dict(pilot, max_invoice_sats=max_cap, eur_rate=dict(rate, max_age_seconds=max_age))):
+                set_pilot(value)
+                self.assertTrue(visible('observer'))
+
+    @iteration_only
     def test_dispatch_pilot_cap_gates_btc_payer_handoff(self):
         # PRV-51 / OVR-20: a cap first applied at dispatch still gates the payable read.
         for dispatch_cap in (None, 12_000):
