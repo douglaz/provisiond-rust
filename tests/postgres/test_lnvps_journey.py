@@ -1259,6 +1259,40 @@ class LnvpsJourneyTests(unittest.TestCase):
             self.assertEqual(payer.pay(op, (op, upstream.invoice[0]), upstream.invoice), 'paid')
             self.assertEqual(payer.payments, {approval[1]: 10_644})
 
+    @iteration_only
+    def test_dispatch_pilot_cap_gates_btc_payer_handoff(self):
+        # PRV-51 / OVR-20: a cap first applied at dispatch still gates the payable read.
+        for dispatch_cap in (None, 12_000):
+            with self.subTest(dispatch_cap=dispatch_cap), lnvps_database() as (journey, _):
+                h, w, tenant = journey.h, journey.workflow, journey.tenant
+
+                def set_pilot(value):
+                    h.sql(f"""UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(
+                        descriptor, '{{internal_pilot}}', '{json.dumps(value)}') WHERE account='lab'""")
+
+                w.stop_engine()
+                offer = journey.offer
+                body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0],
+                            max_commitment_sats=15_000)
+                queued = w.request('POST', '/v1/machines', body, tenant, 'btc-pilot-dispatch', status=202)
+                op = str(UUID(queued['id']))
+                w.wait_status(op, 'queued')
+                pilot = dict(max_invoice_sats=dispatch_cap, dedicated_payer=True, operator_only=True)
+                if dispatch_cap is not None:
+                    set_pilot(pilot)
+                w.start_engine()
+                invoice = eventually(lambda: journey.payable_invoice(op))
+                self.assertEqual(invoice['decoded']['amount_msat'], 10_000_000)
+                basis = journey.steps_for(op)['invoice_requested']['basis']
+                self.assertIsNone(basis['admission_cap_msat'])
+                expected_cap_msat = None if dispatch_cap is None else dispatch_cap * 1000
+                self.assertEqual(basis['dispatch_cap_msat'], expected_cap_msat)
+
+                for state, value in [('lowered', dict(pilot, max_invoice_sats=9_999)), ('disabled', False)]:
+                    with self.subTest(pilot=state):
+                        set_pilot(value)
+                        self.assertEqual(journey.payable_invoice(op) is not None, dispatch_cap is None)
+
     def test_payer_reserves_the_cap_including_fees(self):
         record = dict(encoded_invoice='fixture', decoded=dict(payment_hash='first', amount_msat=1000, network='regtest'))
         payer = SimulatedPayer(3, lambda _: record)

@@ -7212,8 +7212,8 @@ references, so pvr-tb4o stays open.
 its required `max_invoice_sats`. An omitted flag and a stated `false` are both off and state no
 cap; startup refused the stated `false` before this change. A bare `true` is refused because it
 states no cap. The payer's read is now the view `pay_first_payable`, which holds the earlier
-recorded-invoice conditions and one more: an invoice whose basis records the pilot caps is
-returned only while that account's stored `internal_pilot` is a record whose current
+recorded-invoice conditions and one more: an invoice whose basis records a pilot cap at admission
+or dispatch is returned only while that account's stored `internal_pilot` is a record whose current
 `max_invoice_sats` admits the amount. Turning the flag off, or lowering the cap below a recorded
 invoice, withholds every such unsubmitted payment at the next read, before any restart, and a
 new pilot order is refused as `offer_not_sellable`. Turning it on again returns an unexpired invoice; the payer

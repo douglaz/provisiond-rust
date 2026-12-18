@@ -108,7 +108,7 @@ GRANT SELECT ON provisiond.pay_first_attribution, provisiond.pay_first_order_cos
     provisiond.pay_first_uncovered_cost, provisiond.pay_first_open_exposures TO app;
 
 -- PRV-51/OVR-20: the payer handoff, the one read the operator's payer needs. An invoice
--- admitted under the internal pilot is payable only while that account's pilot is on and
+-- capped at admission or dispatch is payable only while that account's pilot is on and
 -- its current per-invoice cap admits the amount, so disabling it withholds every
 -- unsubmitted payment at once. No role is granted this view here; the deployment grants
 -- it to the payer's read-only role.
@@ -126,7 +126,8 @@ WHERE i.step='invoice'
   AND (i.outcome->'decoded'->>'expires_at')::timestamptz>clock_timestamp()
   AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s
                   WHERE s.operation_id=i.operation_id AND s.step='payment')
-  AND (jsonb_typeof(r.outcome->'basis'->'admission_cap_msat') IS DISTINCT FROM 'number'
+  AND ((jsonb_typeof(r.outcome->'basis'->'admission_cap_msat') IS DISTINCT FROM 'number'
+        AND jsonb_typeof(r.outcome->'basis'->'dispatch_cap_msat') IS DISTINCT FROM 'number')
        OR (jsonb_typeof(a.descriptor->'internal_pilot'->'max_invoice_sats')='number'
            AND (i.outcome->'decoded'->>'amount_msat')::numeric
                <=(a.descriptor->'internal_pilot'->>'max_invoice_sats')::numeric*1000));
