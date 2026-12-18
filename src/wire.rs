@@ -314,10 +314,10 @@ pub(crate) fn validate_create_fields(v: &Value, min_runway: Option<i64>) -> Resu
         bad.push(pointer("provider_options"));
     }
     least(bad).map_err(|mut e| {
-        if let Some(min) = min_runway
-            && e.0["details"]["field"] == "/runway_seconds"
-        {
-            e.0["details"]["min_runway_seconds"] = json!(min);
+        if let Some(min) = min_runway {
+            if e.0["details"]["field"] == "/runway_seconds" {
+                e.0["details"]["min_runway_seconds"] = json!(min);
+            }
         }
         e
     })
