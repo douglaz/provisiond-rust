@@ -52,6 +52,16 @@ the owner's explicit approval and pilot admission.
 [D-109](decisions.md#d-109-capped-internal-pilot-custom-orders),
 [D-110](decisions.md#d-110-hosted-lnvps-invoice-and-traffic-terms).
 
+LNVPS BTC amounts are recorded in millisatoshis under the `1/1000` identity, with
+no exchange-rate dependency; creates admitted in micro-BTC keep their identity.
+A pay-first order's account, order, invoice, payment and conversion evidence
+stays resolvable after its operation row is pruned. A confirmed payment
+discharges only its own order's cost, derived at read time, and a payment that
+arrives after resolution is valued once without a customer debit. The monthly
+provider invoice stream and the payables balance are not implemented. The
+payer reads one view that withholds a pilot invoice while the pilot is off.
+[D-111](decisions.md#d-111-retained-pay-first-attribution-millisatoshi-btc-and-the-pilot-flag).
+
 ## What exists
 
 | Category | Contents | Status |

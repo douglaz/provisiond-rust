@@ -7137,3 +7137,143 @@ PostgreSQL 18.6 package placed first on `PATH`, under Nix 2.35.6.
 The run's `runs/notes.md` records the exact-commit results for `tools/check.sh`,
 `tools/iteration.sh --jobs 3 --seed 20261124` and `tools/postgres.sh --jobs 1 --seed 20261124`
 with their unit records.
+
+### D-111. Retained pay-first attribution, millisatoshi BTC and the pilot flag
+
+**2026-12-18.** The specification moves from `aa3e976` to `97849f7`. The lock still records 21
+checked source blobs; `00-overview.md` and `05-persistence.md` changed. Every conformance-map,
+scope and exposure link was remapped through unchanged text, including the visible line labels:
+615 links, 86 of them shifted. The new pin names the fields of
+[STO-61](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/05-persistence.md#L641)
+that survive operation retention, registers `internal_pilot` and `max_invoice_sats` in
+[OVR-19](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/00-overview.md#L700)
+and states what disabling the pilot suspends in
+[OVR-20](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/00-overview.md#L512).
+
+**Millisatoshi unit (pvr-c8g1).** LNVPS BTC prices, reserves, invoice bases, ledger entries and
+deficiencies use scale 11 with the identity rate `1/1000`, source `btc_unit_identity` and the
+epoch observation time. A price of `0.00010000001` BTC is 10,000,001 msat: the offer sells, the
+first unit debits 10,001 sats under the one `ceil-v1` rounding, and the invoice basis, payment
+and loss carry the exact millisatoshis. A create admitted under the earlier micro-BTC identity
+(scale 6, `100/1`) keeps its recorded rate through claim, invoice comparison, restart and
+settlement; `pricing::btc_identity` accepts exactly these two definitions and nothing observed.
+Stored micro-BTC rows are not rewritten. The cost views below read either unit as millisatoshis.
+A BTC leg takes its accepted identity at exit metering, so it reads no exchange-rate
+observation and opens no `rate_outage`.
+[LDG-4](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/12-billing-and-ledger.md#L46),
+[LDG-40](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/12-billing-and-ledger.md#L1365).
+
+**Retained attribution (pvr-17vs).** Migration `0008-pay-first-attribution.sql` is additive at
+semantics 5. `pay_first_orders` keeps each pay-first create's operation identifier, tenant,
+provider account and native currency, written with the create's first step and never updated or
+removed. The provider order, the request basis (claim-rechecked period and setup amounts, both
+caps, the accepted rational with its source, observation time, approval and rounding rule), the
+decoded invoice and the payment evidence were already retained in `pay_first_steps`. The view
+`pay_first_attribution` joins them into one row per order. Ledger entries and deficiencies keep
+their operation identifier without a foreign key, so the cost links also outlive the operation
+row. The migration backfills existing creates from their operation rows, and creates already
+retired from the provider account their key step recorded; a retired create whose steps name no
+currency has a null currency.
+
+**Order coverage.** `pay_first_order_costs` derives, at read time, each order's matched
+first-unit and setup records: its ledger debits and its `unrecoverable_first_unit`,
+`unrecoverable_setup_fee` and settlement clamp deficiencies, each with its UTC month. An order
+is discharged when a confirmed payment covers its decoded invoice amount, when a provider read
+lists that invoice itself as paid, or on any confirmed payment when the invoice reply was lost. `pay_first_uncovered_cost` sums the costs of orders
+that are not discharged. A payment therefore removes only its own order's cost and covers no
+other charge in the month. Nothing is stored for accrual. The monthly provider invoice stream
+and the balance `B` are not implemented; these views are the pay-first term of that derivation.
+[LDG-75](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/12-billing-and-ledger.md#L2169).
+
+**Payment after resolution (pvr-t029).** This replaces the D-104 choice that `abandoned` accepts a payable
+invoice's amount as the operator's exposure. A pay-first operator cost now comes only from a
+confirmed payment. An abandonment whose invoice settlement is unknown releases the commitment
+and records no deficiency. Any resolved or retired order with a requested invoice, no customer
+debit and no closing step is an open exposure (`pay_first_open_exposures`). Each reconciliation
+pass first closes the exposures that retained evidence already settles, then reads the
+provider's payment listing for the rest on healthy accounts. Confirmed payment records the loss
+once from the retained basis, with the operation as its subject, and appends an
+`exposure_closed` step with reason `paid`. A retained unpaid-expiry proof closes it with reason
+`unpaid_expired` and no cost. A closed exposure is not read again. No path debits the customer.
+The first recorded split for a provider account and invoice hash stands: a later valuation of
+the same invoice adds no component. An order that already has a matched cost record is closed
+on payment without a second one.
+[LDG-39](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/12-billing-and-ledger.md#L1297),
+[LDG-67](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/12-billing-and-ledger.md#L1879).
+
+**Key ownership (pvr-tb4o).** The account sweep binds a registration to its create through
+`pay_first_orders`, the key ID in the create's key step and the VM in its order step, and
+refuses while the operation is unsettled. This no longer depends on the operation row or on the
+account echoed in the step. The provider still declines to delete a key that an active VM
+references, so pvr-tb4o stays open.
+[PRV-9](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/02-provider-contract.md#L158).
+
+**Pilot flag (pvr-k9ip, pvr-dt92).** The deployment encodes an enabled `internal_pilot` as the record that carries
+its required `max_invoice_sats`. An omitted flag and a stated `false` are both off and state no
+cap; startup refused the stated `false` before this change. A bare `true` is refused because it
+states no cap. The payer's read is now the view `pay_first_payable`, which holds the earlier
+recorded-invoice conditions and one more: an invoice whose basis records the pilot caps is
+returned only while that account's stored `internal_pilot` is a record whose current
+`max_invoice_sats` admits the amount. Turning the flag off, or lowering the cap below a recorded
+invoice, withholds every such unsubmitted payment at the next read, before any restart, and a
+new pilot order is refused as `offer_not_sellable`. Turning it on again returns an unexpired invoice; the payer
+still needs a fresh approval, which remains the operator's act. The migration grants this view
+to no role. The deployment grants it to the payer's read-only role, which then needs no access
+to the step table or to operations.
+
+**Limits.** An exposure whose listing can be neither confirmed paid nor proven expired is read
+on every reconciliation pass, with no backoff (pvr-i57p). A deficiency recorded as an estimate
+by an earlier release stays in uncovered accrual after its invoice expires unpaid (pvr-yy0w). A
+late-delivered pay-first machine has no first-unit debit, so its exit metering records a small
+`clamp_overflow` beside the paid-period loss (pvr-v6do). The disable rule is enforced at the
+handoff read; suspending approvals already given to the payer is outside the deployment.
+
+**Offline verification.** Rust 1.97.1 (rustc and Cargo), PostgreSQL 18.6 and Python 3.14.10 ran
+every command with `CARGO_NET_OFFLINE=true`, each in a capped unit. The flake shell could not
+initialize offline, as in D-110, so the installed toolchain and the PostgreSQL package were
+placed first on `PATH`. PostgreSQL journeys used a private memory-backed harness root under
+D-85 and D-86. `tools/check.sh` exited 0 on the base `064634a` and on each code commit of this
+change; the repin commit was checked together with the first of them.
+
+Each regression failed at its intended assertion on a disposable edit that removed one change,
+then passed with it:
+
+| Removed in the disposable edit | Command or journey | Red result | Run |
+|---|---|---|---|
+| Scale 11 in the adapter | `cargo test --locked --lib dom9_and_prv12_trial_shapes` | exit 101, the 10,000,001 msat offer not sellable | `red-adapter` |
+| Scale 11 in the adapter | `test_msat_btc_order_keeps_its_own_cost_and_key_through_retention` | exit 1, listed offer not sellable | `redb` |
+| Micro-BTC identity at claim | `test_btc_create_admitted_in_micro_btc_settles_at_its_identity` | exit 1, no payable invoice within 20 s | `redb` |
+| BTC identity at exit metering | `test_btc_late_delivery_loss_is_exact_and_opens_no_rate_outage` | exit 1, one `rate_outage` row | `redc` |
+| No cost on unpaid abandonment | `cargo test --locked --lib prv51_resolution_requires` | exit 101 | `red-v1u` |
+| No cost on unpaid abandonment | `test_late_payment_after_uncertain_abandonment_is_one_order_cost` | exit 1, 10,643,000 msat recorded at abandonment | `redv1` |
+| Exposure reads | same journey | exit 1, no payment read after retention | `redb` |
+| First-split guard | `test_first_recorded_split_stands_through_a_later_valuation` | exit 1, a second component of 10,000,001 msat | `redc` |
+| Stated `false` accepted | `cargo test --locked --lib d109_pilot_descriptor_requires` | exit 101, `invalid LNVPS internal_pilot` | `red-d1` |
+| Pilot condition in the handoff view | `test_disabling_the_pilot_withholds_the_payable_handoff` | exit 1, invoice returned with the pilot off | `redp` |
+| Current-cap condition in the handoff view | same journey | exit 1, invoice returned under a cap of 10,642 sats | `redm` |
+| Listed-invoice discharge | `test_btc_create_admitted_in_micro_btc_settles_at_its_identity` | exit 1, the paid order's cost not discharged | `redm` |
+
+The journeys ran as
+`python3 -m unittest discover -v -s tests/postgres -p test_lnvps_journey.py -k <name>`. The
+key-ownership journey has no red run: the same journey also passes with the earlier ownership
+query (`redk`, exit 0), because the worker echoes the account in the key step. The order
+coverage views are new derivations with no earlier behaviour to fail. The whole file ran 23
+tests with exit 0 in 197.709 seconds after the late-payment change (`jc2`), and the pilot and
+view journeys passed afterwards (`jd2`, `jm`).
+
+The journeys observe: a 10,000,001 msat order from listing to a 10,001-sat debit and exact
+basis, invoice and payment; a paid order and an unpaid order of the same tenant, account,
+currency and UTC month, where only the paid order is discharged and uncovered accrual equals
+the unpaid order's cost; the same attribution, costs and accrual after the operation row is
+pruned and the engine restarts; the pruned create's key deleted once after the VM returns 404,
+with the key kept while the VM used it and two registrations without ownership evidence kept;
+no BTC rate row and no `rate_outage`; a micro-BTC create settled at 100 micro-BTC and read as
+10,000,000 msat; an unpaid abandonment with no deficiency, then, after pruning, a provider
+payment valued once at 450 cents with no ledger change, unchanged through an engine restart,
+with the second order of that month still accrued.
+
+On the commit `456df80`, before the last view change, `tools/iteration.sh --jobs 3 --seed 20261124`
+exited 0: the quick checks in 15 seconds, the Python units (88 tests) in 215 seconds and the
+harness iteration phase in 466 seconds. The run's `runs/notes.md` records the exact-commit
+results for `tools/check.sh`, that suite and `tools/postgres.sh --jobs 1 --seed 20261124` with
+their unit records.
