@@ -7349,6 +7349,7 @@ checksum, field structure and listing hash checks. The legacy path carries no pa
 New invoice decisions still require canonical signature recovery. This preserves confirmed
 subscription valuation under LDG-39 when older paid invoices used a legacy signature.
 
-The maintenance run used PostgreSQL 18.6, Rust and Cargo 1.97.1, and Python 3.14.10.
-The three focused journeys in `runs/focused.sh` exited 1 on schema 10 and 0 with schema 11.
-`runs/notes-maint.md` records the assertion results, populated upgrade and gate receipts.
+The three targeted PostgreSQL tests in `tests/postgres/test_lnvps_journey.py` failed on schema 10
+and passed with schema 11. The tests cover recovery after an unpaid invoice with an unexpected
+key, payee rotation while an invoice is awaiting payment, and reconciliation of a legacy paid
+invoice.
