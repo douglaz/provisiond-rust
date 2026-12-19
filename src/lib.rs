@@ -40,6 +40,7 @@ mod tests {
     }
 }
 
+mod payables;
 pub mod pricing;
 pub mod recovery;
 

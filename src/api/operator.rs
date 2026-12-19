@@ -211,7 +211,7 @@ fn unnamed_token_credentials(directory: &Path, named: impl Fn(&str) -> bool) -> 
     Ok(())
 }
 
-fn opaque(s: &str) -> bool {
+pub(super) fn opaque(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
@@ -271,10 +271,22 @@ impl State {
                     verb @ ("keep" | "retry"),
                 ],
             ) => Some(("episode", *id, *verb)),
+            (
+                "POST",
+                [
+                    "",
+                    "v1",
+                    "provider-accounts",
+                    account,
+                    "actions",
+                    "record-billing",
+                ],
+            ) => Some(("provider_account", *account, "record-billing")),
             _ => None,
         };
         let mut early_audit = supported.map(|(entity, id, verb)| {
-            let target = uuid::Uuid::parse_str(id).ok().map(|_| id);
+            let target = (entity == "provider_account" || uuid::Uuid::parse_str(id).is_ok())
+                .then_some(id);
             let tenant_override = if admin {
                 r.headers.get("x-provisiond-tenant").filter(|value| uuid::Uuid::parse_str(value).is_ok())
             } else { None };
@@ -353,6 +365,9 @@ impl State {
                     Ok((200, self.episode_page(r, principal, tenant_override).await?))
                 }
                 ["", "v1", "episodes", id] => Ok((200, self.episode(id, tenant_override).await?)),
+                ["", "v1", "provider-accounts", account, "billing"] => {
+                    Ok((200, self.billing_read(r, principal, account).await?))
+                }
                 ["", "v1", "operations", id] => {
                     // WIR-27/51: the same receipt horizon and retained identities
                     // as customer detail, with operator effective-tenant authority.
@@ -371,6 +386,21 @@ impl State {
                 }
                 _ => Err(unsupported().into()),
             };
+        }
+        if let [
+            "",
+            "v1",
+            "provider-accounts",
+            account,
+            "actions",
+            "record-billing",
+        ] = parts.as_slice()
+        {
+            // API-66: the verb audits each outcome itself from here on.
+            *decision_started = true;
+            return self
+                .record_billing(r, correlation, principal, account)
+                .await;
         }
         let (entity, id, verb) = match (r.method.as_str(), parts.as_slice()) {
             ("POST", ["", "v1", "operations", id, "actions", "resolve"]) => {

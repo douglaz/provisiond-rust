@@ -434,6 +434,35 @@ pub(crate) fn indicative_eur_rate(
     )
 }
 
+/// LDG-38/64: native provider cost of the elapsed span at the accepted terms, rounded up to
+/// whole native minor units.
+pub(crate) fn native_elapsed(
+    terms: &Value,
+    from: chrono::DateTime<chrono::Utc>,
+    until: chrono::DateTime<chrono::Utc>,
+) -> Result<i64> {
+    let native = minor(
+        terms["offer"]["recurring_price"]
+            .as_str()
+            .context("native price")?,
+        terms["rate"]["minor_scale"]
+            .as_u64()
+            .context("native precision")? as u32,
+    )?;
+    let micros = (until - from)
+        .num_microseconds()
+        .context("native elapsed range")?
+        .max(0);
+    let denominator = i128::from(
+        terms["offer"]["period_seconds"]
+            .as_i64()
+            .context("native period")?,
+    ) * 1_000_000;
+    Ok(i64::try_from(
+        (i128::from(native) * i128::from(micros) + denominator - 1) / denominator,
+    )?)
+}
+
 /// LDG-4: BTC amounts are recorded in millisatoshis, 100,000,000,000 to the BTC.
 pub(crate) const BTC_SCALE: u32 = 11;
 

@@ -1,0 +1,239 @@
+-- STO-12/13: additive schema at shared-row semantics 5.
+-- STO-57/LDG-75: append-only provider invoices, payments and voids. Accrual has no row,
+-- counter or separate writer; it is derived from the views below at read time.
+CREATE TABLE provisiond.provider_billing (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    provider_account text NOT NULL REFERENCES provisiond.provider_accounts,
+    currency text NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    kind text NOT NULL CHECK (kind IN ('invoice','payment','void')),
+    amount_minor bigint,
+    provider_ref text CHECK (provider_ref <> ''),
+    billing_period text CHECK (billing_period ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),
+    occurred_at timestamptz NOT NULL,
+    voids_row_id uuid UNIQUE REFERENCES provisiond.provider_billing,
+    operator_ref text NOT NULL CHECK (operator_ref <> ''),
+    created_at timestamptz NOT NULL DEFAULT transaction_timestamp(),
+    CHECK ((kind='invoice' AND amount_minor IS NOT NULL AND provider_ref IS NOT NULL
+            AND billing_period IS NOT NULL AND voids_row_id IS NULL)
+        OR (kind='payment' AND amount_minor>0 AND provider_ref IS NOT NULL
+            AND billing_period IS NULL AND voids_row_id IS NULL)
+        OR (kind='void' AND amount_minor IS NULL AND provider_ref IS NULL
+            AND billing_period IS NULL AND voids_row_id IS NOT NULL))
+);
+-- STO-57: references stay reserved permanently, even after a void.
+CREATE UNIQUE INDEX provider_billing_reference ON provisiond.provider_billing (provider_account, kind, provider_ref)
+    WHERE provider_ref IS NOT NULL;
+CREATE INDEX provider_billing_coverage ON provisiond.provider_billing (provider_account, currency, billing_period);
+CREATE INDEX provider_billing_reads ON provisiond.provider_billing (provider_account, created_at, id);
+-- STO-57: a void names an invoice or payment of the same account and currency.
+CREATE FUNCTION provisiond.check_billing_void() RETURNS trigger LANGUAGE plpgsql
+SET search_path=pg_catalog AS $$
+BEGIN
+    IF NEW.kind='void' AND NOT EXISTS (
+        SELECT 1 FROM provisiond.provider_billing t WHERE t.id=NEW.voids_row_id AND t.kind<>'void'
+          AND t.provider_account=NEW.provider_account AND t.currency=NEW.currency) THEN
+        RAISE EXCEPTION 'a void must name an invoice or payment of the same account and currency'
+            USING ERRCODE='check_violation';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER provider_billing_void_target BEFORE INSERT ON provisiond.provider_billing
+    FOR EACH ROW EXECUTE FUNCTION provisiond.check_billing_void();
+CREATE TRIGGER provider_billing_retained BEFORE UPDATE OR DELETE OR TRUNCATE ON provisiond.provider_billing
+    FOR EACH STATEMENT EXECUTE FUNCTION provisiond.forbid_removal();
+GRANT SELECT, INSERT ON provisiond.provider_billing TO app;
+-- WIR-53/54: the stored row in STO-57's shape, shared by the record result and the read.
+CREATE FUNCTION provisiond.provider_billing_row(b provisiond.provider_billing) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+SELECT jsonb_build_object('id',b.id,'provider_account',b.provider_account,'currency',b.currency,
+    'kind',b.kind,'amount_minor',b.amount_minor,'provider_ref',b.provider_ref,
+    'billing_period',b.billing_period,'occurred_at',provisiond.wire_time(b.occurred_at),
+    'voids_row_id',b.voids_row_id,'operator_ref',b.operator_ref,
+    'created_at',provisiond.wire_time(b.created_at)) $$;
+GRANT EXECUTE ON FUNCTION provisiond.provider_billing_row(provisiond.provider_billing) TO app;
+
+-- Provider data can carry malformed instants; a read never fails on them.
+CREATE FUNCTION provisiond.try_timestamptz(value text) RETURNS timestamptz LANGUAGE plpgsql
+IMMUTABLE STRICT SET search_path=pg_catalog AS $$
+BEGIN
+    RETURN value::timestamptz;
+EXCEPTION WHEN OTHERS THEN
+    RETURN NULL;
+END $$;
+GRANT EXECUTE ON FUNCTION provisiond.try_timestamptz(text) TO PUBLIC;
+
+-- LDG-75: every recorded provider cost with its account, currency and month. BTC amounts are
+-- millisatoshis under the identity that recorded them (LDG-4). A closed rate outage carries
+-- its absorbed window and the machine's native terms for monthly apportionment; an open one
+-- has no finalized cost (LDG-40). Excluded causes (exception_branch, account_loss,
+-- late_attach_cleanup) never appear. `discharged` marks a pay-first order's first-unit and
+-- setup records whose invoice a confirmed payment discharged; they leave accrual.
+CREATE VIEW provisiond.provider_cost_records AS
+SELECT 'ledger_entry'::text AS record,l.id AS record_id,l.kind AS cause,
+       COALESCE(m.provider_account,p.provider_account) AS provider_account,
+       l.native_currency AS currency,
+       CASE WHEN l.native_currency='BTC' AND l.rate_den>0
+            THEN (l.native_minor::numeric*l.rate_num*1000/l.rate_den)::bigint
+            ELSE l.native_minor END AS native_minor,
+       COALESCE(l.billing_period,to_char(l.created_at AT TIME ZONE 'UTC','YYYY-MM')) AS month,
+       NULL::timestamptz AS absorbed_from,NULL::timestamptz AS absorbed_until,NULL::jsonb AS native_terms,
+       EXISTS (SELECT 1 FROM provisiond.pay_first_order_costs c
+               WHERE c.discharged AND c.record='ledger_entry' AND c.record_id=l.id) AS discharged
+FROM provisiond.ledger_entries l
+LEFT JOIN provisiond.machines m ON m.id=l.machine_id
+LEFT JOIN provisiond.pay_first_orders p ON p.operation_id=l.operation_id
+WHERE l.kind IN ('usage_debit','setup_fee_debit','operation_fee_debit','first_unit_debit','correction')
+  AND l.native_minor IS NOT NULL AND l.native_currency IS NOT NULL
+UNION ALL
+SELECT 'deficiency',d.id,d.cause,d.provider_account,d.currency,
+       CASE WHEN d.currency='BTC' AND d.rate_den>0
+            THEN (d.native_minor::numeric*d.rate_num*1000/d.rate_den)::bigint
+            ELSE d.native_minor END,
+       to_char(d.opened_at AT TIME ZONE 'UTC','YYYY-MM'),
+       CASE WHEN d.cause='rate_outage' THEN COALESCE(d.absorbed_from,d.opened_at) END,
+       CASE WHEN d.cause='rate_outage' THEN d.absorbed_until END,
+       CASE WHEN d.cause='rate_outage' THEN m.native_terms END,
+       EXISTS (SELECT 1 FROM provisiond.pay_first_order_costs c
+               WHERE c.discharged AND c.record='deficiency' AND c.record_id=d.id)
+FROM provisiond.operator_deficiencies d
+LEFT JOIN provisiond.machines m ON m.id=d.machine_id
+WHERE d.cause IN ('clamp_overflow','rate_outage','unrecoverable_setup_fee','unrecoverable_first_unit');
+GRANT SELECT ON provisiond.provider_cost_records TO app;
+
+-- WIR-54/STO-61: one retained attribution element per pay-first create, readable after the
+-- operation row is pruned. The encoded invoice is never selected.
+CREATE VIEW provisiond.pay_first_billing_orders AS
+SELECT p.operation_id,p.provider_account,
+       jsonb_build_object(
+         'operation_id',p.operation_id,
+         'provider_order',ordered.outcome->>'vm_id',
+         'payment_hash',invoice.outcome->'decoded'->>'payment_hash',
+         'decoded_invoice_msat',CASE WHEN invoice.outcome->'decoded'->>'amount_msat' ~ '^(0|[1-9][0-9]*)$'
+                                     THEN invoice.outcome->'decoded'->>'amount_msat' END,
+         'native_currency',native.currency,
+         'native_amount_minor',native.amount,
+         'conversion',CASE WHEN native.currency IS NULL OR native.currency='BTC'
+                             OR basis->>'rate_num' IS NULL OR basis->>'rate_den' IS NULL THEN NULL
+                           ELSE jsonb_build_object('rate_num',basis->>'rate_num','rate_den',basis->>'rate_den',
+                             'source',basis->>'rate_source',
+                             'observed_at',provisiond.wire_time(provisiond.try_timestamptz(basis->>'rate_observed_at')),
+                             'rounding_version',basis->>'rounding_rule_version') END,
+         'payment',payment.body,
+         'first_unit',costs.first_unit,
+         'setup_fee',costs.setup_fee) AS body
+FROM provisiond.pay_first_orders p
+LEFT JOIN provisiond.pay_first_steps ordered ON ordered.operation_id=p.operation_id AND ordered.step='order'
+LEFT JOIN provisiond.pay_first_steps requested
+    ON requested.operation_id=p.operation_id AND requested.step='invoice_requested'
+LEFT JOIN provisiond.pay_first_steps invoice ON invoice.operation_id=p.operation_id AND invoice.step='invoice'
+CROSS JOIN LATERAL (SELECT requested.outcome->'basis' AS basis) b
+-- STO-61: the claim-rechecked period and setup amounts; BTC in millisatoshis (LDG-4).
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN amount ~ '^(0|[1-9][0-9]*)$' THEN basis->>'currency' END AS currency,
+           CASE WHEN amount ~ '^(0|[1-9][0-9]*)$' THEN amount END AS amount
+    FROM (SELECT CASE WHEN jsonb_typeof(basis->'period_minor')<>'number'
+                        OR jsonb_typeof(basis->'setup_minor')<>'number'
+                        OR jsonb_typeof(basis->'currency')<>'string' THEN NULL
+                      WHEN basis->>'currency'<>'BTC'
+                      THEN ((basis->>'period_minor')::numeric+(basis->>'setup_minor')::numeric)::text
+                      WHEN jsonb_typeof(basis->'rate_num')='number' AND jsonb_typeof(basis->'rate_den')='number'
+                           AND (basis->>'rate_den')::numeric>0
+                      THEN trunc(((basis->>'period_minor')::numeric+(basis->>'setup_minor')::numeric)
+                                 *(basis->>'rate_num')::numeric*1000/(basis->>'rate_den')::numeric)::text
+                 END AS amount) t
+) native
+-- WIR-54: the first confirmed payment in append order.
+LEFT JOIN LATERAL (
+    SELECT jsonb_build_object(
+             'amount_msat',CASE WHEN s.step='payment' THEN s.outcome->>'amount_msat'
+                                WHEN jsonb_typeof(s.outcome->'paid_msat')='number' THEN s.outcome->>'paid_msat'
+                                ELSE invoice.outcome->'decoded'->>'amount_msat' END,
+             'confirmed_at',provisiond.wire_time(COALESCE(provisiond.try_timestamptz(s.outcome->>'read_at'),s.recorded_at))) AS body
+    FROM provisiond.pay_first_steps s
+    WHERE s.operation_id=p.operation_id
+      AND ((s.step='payment' AND s.outcome->>'status'='paid')
+           OR (s.step='resolution_read' AND (jsonb_typeof(s.outcome->'paid_msat')='number'
+                                             OR s.outcome->>'recorded_invoice_paid'='true')))
+    ORDER BY s.sequence LIMIT 1
+) payment ON true
+-- LDG-75/STO-61: the record that carries each cost; a customer debit before a deficiency.
+CROSS JOIN LATERAL (
+    SELECT (SELECT jsonb_build_object('kind',r.kind,'id',r.id) FROM (
+                SELECT 'ledger_entry' AS kind,l.id,0 AS rank FROM provisiond.ledger_entries l
+                WHERE l.tenant_id=p.tenant_id AND l.idempotency_key='first_unit_debit:'||p.operation_id
+                UNION ALL
+                SELECT 'deficiency',d.id,1 FROM provisiond.operator_deficiencies d
+                WHERE d.operation_id=p.operation_id AND d.provider_account=p.provider_account
+                  AND (d.cause='unrecoverable_first_unit' OR d.idempotency_key='first_unit_debit:'||p.operation_id)
+            ) r ORDER BY r.rank,r.id LIMIT 1) AS first_unit,
+           (SELECT jsonb_build_object('kind',r.kind,'id',r.id) FROM (
+                SELECT 'ledger_entry' AS kind,l.id,0 AS rank FROM provisiond.ledger_entries l
+                WHERE l.tenant_id=p.tenant_id AND l.idempotency_key='setup_fee_debit:'||p.operation_id
+                UNION ALL
+                SELECT 'deficiency',d.id,1 FROM provisiond.operator_deficiencies d
+                WHERE d.operation_id=p.operation_id AND d.provider_account=p.provider_account
+                  AND (d.cause='unrecoverable_setup_fee' OR d.idempotency_key='setup_fee_debit:'||p.operation_id)
+            ) r ORDER BY r.rank,r.id LIMIT 1) AS setup_fee
+) costs;
+GRANT SELECT ON provisiond.pay_first_billing_orders TO app;
+
+-- One alarm per condition episode. A row exists while its condition holds; the engine's
+-- monitor deletes it when the condition clears, so a recurrence alarms again.
+CREATE TABLE provisiond.alarm_episodes (
+    name text NOT NULL,
+    subject text NOT NULL,
+    raised_at timestamptz NOT NULL DEFAULT transaction_timestamp(),
+    PRIMARY KEY (name, subject)
+);
+GRANT SELECT, INSERT, DELETE ON provisiond.alarm_episodes TO app;
+
+-- Reconciliation conditions the books and the provider's record can disagree on. Headroom
+-- is computed by the engine from the same derivation as the billing read.
+CREATE VIEW provisiond.reconciliation_conditions AS
+-- Provider payment evidence that matches no payable verdict for this order's invoice.
+SELECT 'provider_payment_unrecorded'::text AS name,p.operation_id::text AS subject,
+       jsonb_build_object('provider_account',p.provider_account,'operation_id',p.operation_id) AS details
+FROM provisiond.pay_first_orders p
+WHERE EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
+                AND s.step='resolution_read' AND s.outcome->>'paid_seen'='true'
+                AND s.outcome->>'recorded_payment_seen' IS DISTINCT FROM 'true')
+   OR (EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
+                 AND ((s.step='payment' AND s.outcome->>'status'='paid')
+                      OR (s.step='resolution_read' AND s.outcome->>'paid_seen'='true')))
+       AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_decisions d
+                       WHERE d.operation_id=p.operation_id AND d.status='payable')
+       AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
+                       AND s.step='payable' AND s.outcome->>'status'='payable'))
+UNION ALL
+-- PRV-51: a saved payment method, or provider credit set to apply, was observed.
+SELECT 'provider_credit_or_saved_method',s.operation_id::text||':'||s.step,
+       jsonb_build_object('provider_account',p.provider_account,'operation_id',s.operation_id,'step',s.step)
+FROM provisiond.pay_first_steps s JOIN provisiond.pay_first_orders p ON p.operation_id=s.operation_id
+WHERE (s.step='saved_payment_methods' AND s.outcome->>'empty'='false')
+   OR (s.step IN ('credit_setting','provider_credit') AND s.outcome->>'auto_apply'='true')
+UNION ALL
+-- PRV-51 step 7: confirmed payment, no customer first-unit debit, and the paid expiry the
+-- provider recorded for the machine has passed.
+SELECT 'paid_undelivered_past_expiry',a.operation_id::text,
+       jsonb_build_object('provider_account',a.provider_account,'operation_id',a.operation_id,
+                          'paid_expiry',provisiond.wire_time(e.expires))
+FROM provisiond.pay_first_attribution a
+CROSS JOIN LATERAL (
+    SELECT max(provisiond.try_timestamptz(s.outcome->'machine'->>'expires')) AS expires
+    FROM provisiond.pay_first_steps s
+    WHERE s.operation_id=a.operation_id AND jsonb_typeof(s.outcome->'machine'->'expires')='string'
+) e
+WHERE (a.paid_msat IS NOT NULL OR a.discharged) AND e.expires<=clock_timestamp()
+  AND NOT EXISTS (SELECT 1 FROM provisiond.ledger_entries l WHERE l.tenant_id=a.tenant_id
+                  AND l.idempotency_key='first_unit_debit:'||a.operation_id)
+UNION ALL
+-- LDG-70: the audit path's latched mismatch; the audit is not repeated here.
+SELECT 'ledger_audit_mismatch','deployment','{}'::jsonb
+FROM provisiond.spending_health WHERE singleton AND NOT ledger_valid
+UNION ALL
+-- OVR-21: an invoice refused at a UTC day or month spend ceiling.
+SELECT 'spend_window_ceiling',d.operation_id::text,
+       jsonb_build_object('provider_account',d.provider_account,'operation_id',d.operation_id,'reason',d.reason)
+FROM provisiond.pay_first_decisions d
+WHERE d.status='refused' AND d.reason IN ('daily_ceiling','monthly_ceiling');
+GRANT SELECT ON provisiond.reconciliation_conditions TO app;
