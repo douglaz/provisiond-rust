@@ -711,10 +711,12 @@ impl State {
         principal: &str,
         tenant: Option<&str>,
     ) -> Result<Value> {
-        let query: BTreeMap<_, _> = ["state", "limit", "cursor"]
-            .into_iter()
-            .filter_map(|key| super::query(&r.target, key).map(|v| (key, v)))
-            .collect();
+        let mut query = BTreeMap::new();
+        for key in ["state", "limit", "cursor"] {
+            if let Some(value) = super::query(&r.target, key)? {
+                query.insert(key, value);
+            }
+        }
         let states = query
             .get("state")
             .map(|s| s.split(',').collect::<Vec<_>>())
