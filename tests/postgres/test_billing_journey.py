@@ -143,7 +143,7 @@ class BillingJourneyTests(unittest.TestCase):
                 stored, before_refusal = count('provider_billing'), billing(w)
                 refused = record(w, 'bill-huge', status=400, amount_minor=9007199254740991,
                                  provider_ref='inv-huge', billing_period='2026-01')
-                self.assertEqual(refused['details'], dict(field='/amount_minor'))
+                self.assertEqual(refused['error']['details'], dict(field='/amount_minor'))
                 self.assertEqual((count('provider_billing'), billing(w)), (stored, before_refusal))
             with self.subTest('only POST records: other methods store no row and no receipt'):
                 stored, receipts = count('provider_billing'), count('idempotency_records', "scope_kind='operator'")
@@ -153,7 +153,7 @@ class BillingJourneyTests(unittest.TestCase):
                                 operator_ref='fixture-operator')
                     code, value, _ = http(h.ports[7], method, '/v1/provider-accounts/lab/actions/record-billing',
                                           body, w.operator_tokens[0], f'billing-{method.lower()}')
-                    self.assertEqual((code, value['kind']), (501, 'unsupported'), method)
+                    self.assertEqual((code, value.get('error', {}).get('kind')), (501, 'unsupported'), method)
                 self.assertEqual((count('provider_billing'), count('idempotency_records', "scope_kind='operator'")),
                                  (stored, receipts))
 
