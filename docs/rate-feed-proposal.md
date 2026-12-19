@@ -48,8 +48,8 @@ source (LDG-58):
 | Bitpanda | BTC/EUR | Qualified: its former exchange is now run under another name, and its current trading product may route orders to other venues. Counted only if it is shown to have its own book that no other source shares; otherwise replaced |
 
 Five gives an odd count, and the quorum still holds with two sources out. If fewer than five
-candidates are confirmed, the fixed set must still be odd: five with a confirmed replacement, or
-three with a quorum of three, which tolerates no source out. Aggregators and price
+candidates are confirmed, this proposal is amended before sign-off, with a confirmed replacement
+or a smaller set whose quorum and tolerance are restated. Aggregators and price
 indexes (for example, index APIs that average venues) are excluded: they share upstream feeds
 with the venues above, so counting one as a separate source would break independence. A
 cross-rate (BTC/USD times a USD/EUR reference) is also excluded. It would add a second rate and
