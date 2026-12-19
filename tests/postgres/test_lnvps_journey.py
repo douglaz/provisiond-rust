@@ -272,7 +272,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
     upstream = SimpleNamespace(stage='incomplete' if paid else 'absent', keys={}, deleted_keys=[],
                                vm_delete_started=False, paid=paid, renewal=True, requests=Counter(),
                                expires=expires, invoice=invoice, eur_rate=42_283,
-                               payment_expires=None, balances=[],
+                               payment_expires=None, machine_expires=None, balances=[],
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
                                historical_payments=[],
                                before_invoice_read=lambda: None, before_payment_read=lambda: None)
@@ -364,7 +364,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             if stage == 'unpaid':
                 machine = unpaid_vm
             else:
-                machine = dict(vm, expires=expires if stage == 'delivered' else None)
+                machine = dict(vm, expires=(upstream.machine_expires or expires) if stage == 'delivered' else None)
             keys = [dict(id=key, name=name, vms=[1] if key == 1 and stage in ('unpaid', 'delivered') else [])
                     for key, name in upstream.keys.items()]
             data = {
