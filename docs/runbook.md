@@ -64,7 +64,13 @@ released. Existing machines keep running, are still read, and can still be delet
    systemctl --user stop "$ENGINE_UNIT" "$API_UNIT"
    ```
 
-2. As the schema owner, set the flag on the account. Replace `lab` with the account name.
+   For the pay-first pilot, also stop the external payer now, before anything restarts. It
+   reads only the payable view, so with orders stopped it receives no new invoice, but an
+   invoice it already holds is still payable until it expires.
+
+2. As the schema owner, set the flag on every account that should stop buying, in one
+   statement, before anything restarts; when unsure, include every account that buys. Replace
+   `'lab'` with the account names.
    Connect through a libpq service so that no password is in the command or the environment:
    define `[provisiond-owner]` (host, port, dbname, user) in `~/.pg_service.conf`, and keep its
    password in `~/.pgpass` with mode `0600`, or use peer authentication on the local socket.
@@ -72,18 +78,16 @@ released. Existing machines keep running, are still read, and can still be delet
 
    ```sh
    psql service=provisiond-owner -c "UPDATE provisiond.provider_accounts
-     SET descriptor = jsonb_set(descriptor, '{allow_orders}', 'false') WHERE account = 'lab'"
+     SET descriptor = jsonb_set(descriptor, '{allow_orders}', 'false') WHERE account IN ('lab')"
    ```
 
-3. Start the API, then the engine. Both read the descriptor at startup.
-4. Check: `auth | curl -s -H @- "$OP/v1/providers" | jq` shows the account, and a test create
-   for it is refused with `kind: "unsupported"` and `capability: "provision_virtual"`.
+3. Only after every such account is set, start the API, then the engine. Both read the
+   descriptor at startup. Leave the external payer stopped.
+4. Check: `auth | curl -s -H @- "$OP/v1/providers" | jq` shows each account, and a test create
+   for each is refused with `kind: "unsupported"` and `capability: "provision_virtual"`.
 
-For the pay-first pilot, also stop the external payer. It reads only the payable view, so with
-orders stopped it receives no new invoice, but an invoice it already holds is still payable until
-it expires.
-
-To lift the lever, repeat with `'true'` once the cause is understood and written down.
+To lift the lever, once the cause is understood and written down, repeat steps 1 to 3 with
+`'true'`, then start the external payer again.
 
 ## Resolve an operation
 
