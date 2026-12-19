@@ -89,13 +89,14 @@ class BillingJourneyTests(unittest.TestCase):
             self.assertEqual(read['currencies'], [dict(
                 currency='BTC', balance_minor=10000001, accrual_minor=10000001,
                 accrued_months=[dict(billing_period=month, amount_minor=10000001)])])
-            # The float plus 10,000,001 msat payable rounded up to 10,001 sats.
+            # The float plus 10,000,001 msat payable rounded up to 10,001 sats. LDG-20's stress
+            # leg is not computed, so the check is never complete.
             float_sats = int(h.sql("""SELECT COALESCE(sum(balance_after),0) FROM (SELECT DISTINCT ON (tenant_id)
                 balance_after FROM provisiond.ledger_entries ORDER BY tenant_id, seq DESC) b"""))
             required = float_sats + 10_001
             self.assertEqual(read['coverage'], dict(
                 held_sats=1_000_000, required_sats=required, headroom_sats=1_000_000 - required,
-                complete=True, omitted_currencies=[], halt_in_force=False, scope='deployment'))
+                complete=False, omitted_currencies=[], halt_in_force=False, scope='deployment'))
             # WIR-54: each retained order, decimal strings, sorted by operation id.
             orders = {o['operation_id']: o for o in read['pay_first_orders']}
             self.assertEqual([o['operation_id'] for o in read['pay_first_orders']], sorted([op, other]))
@@ -260,6 +261,60 @@ class BillingJourneyTests(unittest.TestCase):
             self.assertFalse(journey.steps_for(op)['resolution_read']['recorded_invoice_paid'])
             self.assertNotIn('payable', journey.steps_for(op))
             self.assertEqual(journey.money_rows()['ledger'], before['ledger'])
+            # PRV-51, the second trigger: paid evidence with no payable verdict alarms, and later
+            # complete pages that list no other paid hash do not clear it.
+            eventually(lambda: alarms_named(w, 'provider_payment_unrecorded', op), 30)
+            account_passes(w, 3)
+            self.assertEqual(len(alarms_named(w, 'provider_payment_unrecorded', op)), 1)
+            self.assertEqual(h.sql(f"""SELECT count(*) FROM provisiond.alarm_episodes
+                WHERE name='provider_payment_unrecorded' AND subject='{op}'"""), '1')
+
+    def test_refused_amountless_invoice_keeps_its_first_confirmation(self):
+        # STO-61 / WIR-54 / LDG-75: a refused invoice with a known hash and no decoded amount still
+        # has its confirmed payment; a later read that supplies the amount fills it in and keeps the
+        # first confirmation instant; without a known invoice amount nothing is discharged.
+        with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=None) as (journey, upstream):
+            h, w = journey.h, journey.workflow
+            (offer,) = listed_offers(h)
+            body = dict(w.create_body(journey.tenant), offer=offer['id'], region=offer['regions'][0],
+                        max_commitment_sats=15_000)
+            op = str(UUID(w.request('POST', '/v1/machines', body, journey.tenant, 'amountless-paid',
+                                    status=202)['id']))
+            self.assertEqual(eventually(lambda: journey.steps_for(op).get('invoice'))['reason'], 'amount')
+            w.wait_status(op, 'needs_reconciliation')
+            upstream.paid = True
+            order = lambda: next(o for o in billing(w)['pay_first_orders'] if o['operation_id'] == op)
+            first = eventually(lambda: order()['payment'], 60)
+            self.assertEqual((order()['decoded_invoice_msat'], first['amount_msat']), (None, None))
+            upstream.payment_lightning = simulated_invoice(datetime.now(timezone.utc), 10_643_000)[1]
+            eventually(lambda: order()['payment']['amount_msat'], 60)
+            self.assertEqual(order()['payment'], dict(amount_msat='10643000', confirmed_at=first['confirmed_at']))
+            self.assertEqual(h.sql(f"""SELECT discharged FROM provisiond.pay_first_attribution
+                WHERE operation_id='{op}'"""), 'f')
+
+    def test_refused_paid_invoice_delivered_in_time_raises_no_expiry_alarm(self):
+        # PRV-51 step 7: a delivery observed before the paid expiry qualifies for the alarm whatever
+        # the payable verdict; the refusal still keeps the machine out of customer settlement.
+        with lnvps_database(custom=True, pilot_cap=10_642, invoice_msat=10_643_000) as (journey, upstream):
+            h, w = journey.h, journey.workflow
+            (offer,) = listed_offers(h)
+            body = dict(w.create_body(journey.tenant), offer=offer['id'], region=offer['regions'][0],
+                        max_commitment_sats=15_000)
+            op = str(UUID(w.request('POST', '/v1/machines', body, journey.tenant, 'refused-delivered',
+                                    status=202)['id']))
+            self.assertEqual(eventually(lambda: journey.steps_for(op).get('invoice'))['reason'], 'amount')
+            w.wait_status(op, 'needs_reconciliation')
+            expires = (datetime.now(timezone.utc) + timedelta(seconds=30)).replace(microsecond=0)
+            upstream.machine_expires = expires.isoformat()
+            upstream.stage, upstream.paid = 'delivered', True
+            eventually(lambda: h.sql(f"""SELECT count(*) FROM provisiond.pay_first_steps
+                WHERE operation_id='{op}' AND step='resolution_read' AND outcome ? 'paid_expiry'
+                  AND (outcome->>'observed_at')::timestamptz<'{expires.isoformat()}'""") != '0', 25)
+            eventually(lambda: datetime.now(timezone.utc) > expires + timedelta(seconds=2), 40)
+            account_passes(w, 3)
+            self.assertTrue(next(o for o in billing(w)['pay_first_orders'] if o['operation_id'] == op)['payment'])
+            self.assertEqual(alarms_named(w, 'paid_undelivered_past_expiry', op), [])
+            self.assertNotIn('machine', journey.steps_for(op)['resolution_read'])
 
     def test_provider_payment_alarm_follows_current_evidence(self):
         # PRV-51: a paid hash other than the invoice's is positive evidence and raises the alarm;
@@ -292,6 +347,43 @@ class BillingJourneyTests(unittest.TestCase):
             upstream.historical_payments = []
             account_passes(w, 3)
             self.assertEqual(episode(), '1')
+
+    def test_unlinked_payment_seen_by_the_worker_alarms(self):
+        # PRV-51: a paid hash other than the invoice's on the worker's own poll is positive
+        # evidence of an unlinked payment even when the order then succeeds without any
+        # reconciliation read.
+        with lnvps_database(price_msat=10_000_001, invoice_msat=10_000_001) as (journey, upstream):
+            w = journey.workflow
+            other, encoded, _ = simulated_invoice(datetime.now(timezone.utc), 10_000_001, payment_hash='77' * 32)
+            upstream.historical_payments = [dict(id=other, subscription_id=1, expires=upstream.expires,
+                                                 is_paid=True, data=dict(lightning=encoded))]
+            op = paid_order(journey, upstream, 'worker-unlinked')
+            upstream.stage, upstream.paid = 'delivered', True
+            w.wait_status(op, 'succeeded')
+            self.assertNotIn('resolution_read', journey.steps_for(op))
+            eventually(lambda: alarms_named(w, 'provider_payment_unrecorded', op), 30)
+
+    def test_paid_undelivered_alarm_ignores_an_expiry_that_is_not_rfc3339(self):
+        # PRV-51 step 7: an expiry the delivery check cannot parse does not take part in ordering,
+        # so it cannot replace a passed expiry and clear the alarm.
+        with lnvps_database(price_msat=10_000_001, invoice_msat=10_000_001, late_delivery=True) as (
+                journey, upstream):
+            h, w = journey.h, journey.workflow
+            op = paid_order(journey, upstream, 'infinite-expiry')
+            upstream.machine_expires = (datetime.now(timezone.utc) - timedelta(days=1)).replace(
+                microsecond=0).isoformat()
+            upstream.machine_overrides = dict(ip_assignments=[])
+            upstream.stage, upstream.paid = 'delivered', True
+            w.wait_status(op, 'needs_reconciliation')
+            eventually(lambda: alarms_named(w, 'paid_undelivered_past_expiry', op), 60)
+            upstream.machine_expires = 'infinity'
+            machine_read = ('GET', '/api/v1/vm/1', 200)
+            seen = upstream.requests[machine_read]
+            eventually(lambda: upstream.requests[machine_read] >= seen + 3, 30)
+            account_passes(w, 3)
+            self.assertEqual(h.sql(f"""SELECT count(*) FROM provisiond.alarm_episodes
+                WHERE name='paid_undelivered_past_expiry' AND subject='{op}'"""), '1')
+            self.assertEqual(len(alarms_named(w, 'paid_undelivered_past_expiry', op)), 1)
 
     def test_paid_expiry_observed_before_an_interruption_alarms(self):
         # PRV-51 step 7: the worker retains the paid expiry when it observes it, so a stop before
@@ -350,12 +442,40 @@ class BillingJourneyTests(unittest.TestCase):
                 code, value, _ = http(h.ports[7], 'GET', '/v1/provider-accounts/lab/billing?limit=%ZZ', None,
                                       w.operator_tokens[0])
                 self.assertEqual((code, value.get('error', {}).get('details')), (400, dict(field='/limit')))
+            with self.subTest('WIR-32: a cursor or filter that does not decode is invalid, not absent'):
+                for port, path, token, field in (
+                        (7, '/v1/provider-accounts/lab/billing?cursor=%ZZ', w.operator_tokens[0], '/cursor'),
+                        (7, '/v1/episodes?limit=%ZZ', w.operator_tokens[0], '/limit'),
+                        (7, '/v1/episodes?cursor=%ZZ', w.operator_tokens[0], '/cursor'),
+                        (4, '/v1/machines?cursor=%ZZ', journey.tenant['spending_token'], '/cursor'),
+                        (4, '/v1/machines?state=%ZZ', journey.tenant['spending_token'], '/state')):
+                    code, value, _ = http(h.ports[port], 'GET', path, None, token)
+                    self.assertEqual((code, value.get('error', {}).get('details')), (400, dict(field=field)), path)
+            with self.subTest('WIR-1a: a void is checked against the row it names, in any letter case'):
+                record(w, 'chf-at-bound', currency='CHF', amount_minor=safe, provider_ref='chf-1',
+                       billing_period='2026-01')
+                paid = record(w, 'chf-payment', kind='payment', currency='CHF', amount_minor=1,
+                              provider_ref='chf-pay-1')
+                record(w, 'chf-back-at-bound', currency='CHF', amount_minor=1, provider_ref='chf-2',
+                       billing_period='2026-02')
+                stored, kept = count('provider_billing'), receipts()
+                for key, target in (('chf-void-upper', paid['row']['id'].upper()),
+                                    ('chf-void-lower', paid['row']['id'])):
+                    refused = record(w, key, status=400, kind='void', currency='CHF', voids_row_id=target)
+                    self.assertEqual(refused['error']['details'], dict(field='/voids_row_id'), key)
+                self.assertEqual((count('provider_billing'), receipts()), (stored, kept))
+                self.assertEqual(next(c for c in billing(w)['currencies'] if c['currency'] == 'CHF')['balance_minor'],
+                                 safe)
             with self.subTest('WIR-1a: an unrelated overflow admits no new or worse one'):
                 # A recorded cost beyond the wire range already fails the account's read.
                 h.sql(f"""INSERT INTO provisiond.operator_deficiencies(provider_account,subject_kind,subject_id,
                     operation_id,cause,absorbed_seconds,native_minor,currency,rate_num,rate_den,idempotency_key)
                     SELECT 'lab','operation',u,u,'unrecoverable_setup_fee',0,{safe + 1},'USD',NULL,NULL,
                       'unrecoverable_setup_fee:lab:overflow' FROM gen_random_uuid() u""")
+                # A value another writer pushed out of range fails the read; it never reports a number.
+                failed = billing(w, status=500)
+                self.assertEqual(failed['error']['kind'], 'internal')
+                self.assertFalse({'currencies', 'coverage', 'rows'} & set(failed), failed)
                 record(w, 'gbp-at-bound', currency='GBP', amount_minor=safe, provider_ref='gbp-1',
                        billing_period='2026-01')
                 stored, kept = count('provider_billing'), receipts()
@@ -408,14 +528,21 @@ class BillingJourneyTests(unittest.TestCase):
             count = len(reconciliation_alarms(w))
             w.stop_engine()
             # An episode a stopped pass committed, whose condition cleared before its line was written.
-            cleared, pending = str(uuid4()), str(uuid4())
+            cleared, pending = plant_order(h, tenant, dict(order=dict(vm_id='11'))), str(uuid4())
             h.sql(f"""INSERT INTO provisiond.alarm_episodes(id,name,subject,details) VALUES('{pending}',
                 'spend_window_ceiling','{cleared}','{json.dumps(dict(operation_id=cleared))}')""")
             w.start_engine()
+            eventually(lambda: alarms_named(w, 'spend_window_ceiling', cleared), 30)
+            # The condition recurs right after the drained line, before the next one-second pass:
+            # that is a new episode, alarmed under a new id.
+            h.sql(f"""INSERT INTO provisiond.pay_first_decisions(operation_id,provider_account,decided_at,status,
+                reason,pilot) VALUES('{cleared}','lab',clock_timestamp(),'refused','daily_ceiling',true)""")
             account_passes(w, 3)
-            self.assertEqual([e['episode_id'] for e in alarms_named(w, 'spend_window_ceiling', cleared)], [pending])
-            self.assertEqual(len(reconciliation_alarms(w)), count + 1)
-            self.assertEqual(h.sql('SELECT count(*) FROM provisiond.alarm_episodes'), str(len(expected)))
+            ids = [e['episode_id'] for e in alarms_named(w, 'spend_window_ceiling', cleared)]
+            self.assertEqual((len(ids), ids[0]), (2, pending), ids)
+            self.assertNotEqual(ids[1], pending)
+            self.assertEqual(len(reconciliation_alarms(w)), count + 2)
+            self.assertEqual(h.sql('SELECT count(*) FROM provisiond.alarm_episodes'), str(len(expected) + 1))
 
 if __name__ == '__main__':
     unittest.main()

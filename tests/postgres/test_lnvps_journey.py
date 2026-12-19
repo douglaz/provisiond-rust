@@ -227,7 +227,8 @@ def fixture_signature(message, key):
 def simulated_invoice(now, amount_msat=10_000_000, *, expiry=3600, signing_key=1,
                       payment_hash='11' * 32, corrupt_signature=False):
     alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
-    hrp = f'lnbcrt{amount_msat * 10}p'
+    # An amountless invoice carries no amount in its human-readable part.
+    hrp = 'lnbcrt' if amount_msat is None else f'lnbcrt{amount_msat * 10}p'
 
     def digits(value, width):
         return [(value >> shift) & 31 for shift in range((width - 1) * 5, -1, -5)]
@@ -274,7 +275,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                expires=expires, invoice=invoice, eur_rate=42_283,
                                payment_expires=None, machine_expires=None, balances=[],
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
-                               historical_payments=[], machine_overrides={},
+                               historical_payments=[], machine_overrides={}, payment_lightning=None,
                                before_invoice_read=lambda: None, before_payment_read=lambda: None)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
@@ -351,7 +352,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             if self.path == '/api/v1/subscriptions/1/payments':
                 upstream.before_payment_read()
                 payment = dict(id=payment_hash, subscription_id=1, expires=upstream.payment_expires or expires,
-                               is_paid=upstream.paid, data=dict(lightning=encoded))
+                               is_paid=upstream.paid, data=dict(lightning=upstream.payment_lightning or encoded))
                 payments = [payment, *upstream.historical_payments]
                 total = len(payments) + (not upstream.payment_page_complete)
                 self.reply(200, dict(data=payments, total=total, limit=50, offset=0))
