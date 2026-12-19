@@ -271,12 +271,16 @@ impl State {
         .await?;
         let kind = body["kind"].as_str().context("validated kind")?;
         let currency = body["currency"].as_str().context("validated currency")?;
+        // The target's canonical lowercase id, as the facts carry it: a request may spell the
+        // UUID in either case, and the simulation and the insert must name the same row.
+        let mut target = None;
         if kind == "void" {
-            let target = body["voids_row_id"].as_str().context("validated target")?;
-            let found=tx.rows("SELECT kind,provider_account=$2 AND currency=$3,EXISTS(SELECT 1 FROM provisiond.provider_billing v WHERE v.voids_row_id=t.id) FROM provisiond.provider_billing t WHERE id=$1::text::uuid",&[&target,&account,&currency]).await?;
+            let requested = body["voids_row_id"].as_str().context("validated target")?;
+            let found=tx.rows("SELECT kind,provider_account=$2 AND currency=$3,EXISTS(SELECT 1 FROM provisiond.provider_billing v WHERE v.voids_row_id=t.id),t.id::text FROM provisiond.provider_billing t WHERE id=$1::text::uuid",&[&requested,&account,&currency]).await?;
             let Some(found) = found.first() else {
                 return Err(Error::field("/voids_row_id").into());
             };
+            target = Some(found.get::<_, String>(3));
             // STO-57: a void of a void or of another account/currency is invalid; a second void
             // of one target is a state conflict with no second removal.
             if found.get::<_, String>(0) == "void" || !found.get::<_, bool>(1) {
@@ -329,12 +333,12 @@ impl State {
             kind: kind.to_owned(),
             amount: body["amount_minor"].as_i64(),
             period: body["billing_period"].as_str().map(str::to_owned),
-            voids: body["voids_row_id"].as_str().map(str::to_owned),
+            voids: target.clone(),
         });
         if payables::leaves_wire_range(account, &before, &payables::derive(&rows, &costs), &pool) {
             return Err(refused().into());
         }
-        let row = tx.rows("INSERT INTO provisiond.provider_billing AS b(provider_account,currency,kind,amount_minor,provider_ref,billing_period,occurred_at,voids_row_id,operator_ref) VALUES($1,$2,$3,$4,$5,$6,$7::text::timestamptz,$8::text::uuid,$9) RETURNING b.id::text,provisiond.provider_billing_row(b)::text",&[&account,&currency,&kind,&body["amount_minor"].as_i64(),&body["provider_ref"].as_str(),&body["billing_period"].as_str(),&body["occurred_at"].as_str(),&body["voids_row_id"].as_str(),&body["operator_ref"].as_str()]).await?;
+        let row = tx.rows("INSERT INTO provisiond.provider_billing AS b(provider_account,currency,kind,amount_minor,provider_ref,billing_period,occurred_at,voids_row_id,operator_ref) VALUES($1,$2,$3,$4,$5,$6,$7::text::timestamptz,$8::text::uuid,$9) RETURNING b.id::text,provisiond.provider_billing_row(b)::text",&[&account,&currency,&kind,&body["amount_minor"].as_i64(),&body["provider_ref"].as_str(),&body["billing_period"].as_str(),&body["occurred_at"].as_str(),&target,&body["operator_ref"].as_str()]).await?;
         let id: String = row[0].get(0);
         let response = json!({"row":serde_json::from_str::<Value>(&row[0].get::<_, String>(1))?,
             "true_up_minor":true_up});
