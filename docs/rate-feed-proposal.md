@@ -64,12 +64,12 @@ deviation band below.
 | Setting | Proposal | Reason |
 |---|---|---|
 | Poll interval | 60 s per source, all sources in the same pass | Matches the engine's periodic passes; well inside public rate limits |
-| Staleness bound per source | 120 s from the venue's own trade or ticker timestamp | Two missed polls exclude a source; a venue that stops trading drops out |
+| Staleness bound per source | 120 s from the venue's own trade or ticker timestamp | A source is excluded once the venue timestamp is older than 120 s; a venue that stops trading drops out |
 | Quorum per pass | 3 of 5 live, in-band sources | LDG-58's minimum; tolerates two outages |
 | Deviation band | 2% from the pass median | Wider than normal cross-venue spread, narrow enough to drop a broken or manipulated book |
-| Window length | 15 min | Lower median of about 15 accepted passes; one bad pass cannot move the rate |
-| Outage start | continuously, the instant the window holds no accepted observation (at startup too), or its newest observation is older than the staleness bound stamped on its own row (120 s here), or the latest accepting pass stamped a null (thin) verdict | LDG-59; measured by the stamped age and verdict, never by counting missed polls. How long an outage may last stays each account's `max_rate_outage_seconds` (LDG-64), unchanged |
-| Outage end | the first accepting pass whose stamped verdict is non-null, so its window holds at least three observations, and whose own observation is fresh; it takes effect at that pass's `accepted_at` | LDG-58's effective-time rule and LDG-64's qualifying rate return; an older observation still inside the window never ends an outage on its own |
+| Window length | 15 min | A full window holds about 15 passes at the proposed cadence, so one bad pass cannot determine the median on its own |
+| Outage start | no applicable accepted observation exists, including at startup; or the newest applicable observation by `observed_at` is older than its own stamped staleness bound (120 s here); or the latest applicable pass by `acceptance_order` stamped a null (thin) verdict | LDG-58 and LDG-59. Freshness is tested continuously; a null verdict takes effect at its row's `accepted_at`. How long an outage may last stays each account's `max_rate_outage_seconds` (LDG-64), unchanged |
+| Outage end | at the first accepting pass's `accepted_at` when its stamped verdict is non-null and the newest applicable observation by `observed_at` is within that observation's own stamped bound | LDG-58 and LDG-59. At time `t`, only rows with `accepted_at ≤ t` apply; acceptance does not change an observation's age |
 
 All of these are deployment configuration, read at startup and never changed at runtime
 (LDG-61, OVR-19).
@@ -79,28 +79,29 @@ All of these are deployment configuration, read at startup and never changed at 
 - **One or two sources stale, failing or out of band:** each is excluded with a recorded reason.
   An exclusion repeated over five passes in a row is raised to the operator (LDG-60). LDG-58
   needs an odd count, so each pass narrows its sources by one fixed rule:
-  1. Drop stale and failing sources. If fewer than three remain, the pass accepts nothing and
-     stops here.
-  2. If an even number remain, leave out the one latest in the deployment's fixed source order.
-  3. Take the median of the sources left after step 2 as the reference. Exclude any source more
-     than the deviation band from it, including a source left out in step 2.
-  4. If fewer than three remain, the pass accepts nothing. If an even number remain, leave out
-     the one latest in the fixed order again.
-  5. Accept the median of what remains: an odd count of at least three.
+  1. Exclude stale and failing sources and record why. If fewer than three eligible sources
+     remain, the pass accepts nothing.
+  2. Form an odd-sized candidate set from the eligible sources: if their count is even,
+     temporarily leave out the one latest in the deployment's fixed source order.
+  3. Take the candidate set's median. Test every eligible source against it, including one left
+     out in step 2. Exclude every source more than the deviation band from that median, record
+     each as a band exclusion, and if any was excluded, return to step 1 with the sources that
+     remain.
+  4. Once no eligible source is outside the band, accept the candidate set's median: an odd
+     count of at least three, every eligible source within the band of the accepted median.
 
-  A source left out only to make the count odd, and inside the band, is recorded as such. It is
-  not an exclusion under LDG-60 and does not count towards repeated-exclusion alerts. A source
-  outside the band is always recorded as an exclusion, even when step 2 also left it out.
+  Each return to step 1 removes at least one source, so a pass always ends. A source left out
+  only to make the count odd is recorded as a parity adjustment. A parity adjustment alone is
+  not an exclusion under LDG-60 and does not count towards repeated-exclusion alerts; a band
+  exclusion always does.
 - **Fewer than three remain:** the pass accepts nothing. The rate in force holds only while the
   window still yields one: the newest accepted observation must still be inside its stamped
   120 s bound. Nothing halts yet.
-- **The window yields no rate:** EUR enters a rate outage under LDG-64. That happens as soon as
-  the newest accepted observation passes its stamped bound, even with older accepted
-  observations still inside the 15-minute window and before any pass runs, or when an accepting
-  pass stamps a thin window. New EUR sales are refused, existing machines keep running, and
-  their native cost is an operator deficiency. The outage closes only at an accepting pass with a
-  fresh observation and a non-null verdict, as in the limits above. Nothing falls back to an
-  older rate.
+- **The window yields no rate:** EUR enters a rate outage under LDG-64 at the start boundary in
+  the table above. Older accepted observations still inside the 15-minute window do not delay
+  it, and no pass needs to run for it to start. It ends only at the end boundary in the same
+  table. New EUR sales are refused, existing machines keep running, and their native cost is an
+  operator deficiency. Nothing falls back to an older rate.
 - **All sources agree on a wrong price** (a common upstream error): this is outside what a median
   can catch. The pilot's per-invoice and window ceilings stay as the backstop, and the operator
   can pull the stop lever.
