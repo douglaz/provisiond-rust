@@ -73,8 +73,11 @@ payer reads one view that withholds a pilot invoice while the pilot is off.
 The operator listener records provider invoices, payments and voids and reads each
 account's billing: derived balance, accrual by UTC month, deployment headroom against
 an optional stated `held_sats`, and every retained pay-first order's attribution. The
-LDG-20 stress leg is not implemented, and a payables shortfall alarms but does not halt: no
-solvency check sets or lifts the solvency halt (pvr-icn9). The engine raises six named
+LDG-20 stress leg is not implemented, so the read always reports the check incomplete
+(`complete: false`), and a payables shortfall alarms but does not halt: no solvency check sets
+or lifts the solvency halt (pvr-icn9). The record verb's wire-range refusal holds against the
+snapshot it reads; a later funding credit or engine cost can still push a value out of range,
+and the read then fails closed. The engine raises six named
 reconciliation alarms from current evidence, each once per episode; an episode whose line a
 stopped engine did not write is written after restart under the same episode id, even if its
 condition has cleared. The [runbook](runbook.md) covers the loopback stack; the

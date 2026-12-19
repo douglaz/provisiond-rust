@@ -184,6 +184,13 @@ Mistakes are corrected with a void, never by editing:
   `required_sats` outside that range, or further outside it, is refused with `400` at
   `/amount_minor` (at `/voids_row_id` for a void) and nothing is stored. Check the amount and
   its minor unit. A row that brings an out-of-range amount back towards the range is accepted.
+  A void's target may be written in upper or lower case; either names the same row and is
+  checked the same way.
+- That check runs against one database snapshot when the row is recorded. Funding credits, the
+  engine's costs and pay-first discharges keep changing the same totals afterwards and are
+  never refused for it, so a later change can still push an amount out of range. The read then
+  fails with `500` `internal` instead of returning a wrong number; find the out-of-range
+  account or cost and correct it with a void or credit note.
 
 Do not record a pay-first order's invoice or its payment here. The retained order already
 accounts for both: its confirmed payment discharges its own first-unit and setup cost, and the
@@ -199,25 +206,31 @@ curl -s -H "$(auth)" "$OP/v1/provider-accounts/lab/billing?limit=50" | jq
 The read (API-67, WIR-54) uses one snapshot and calls no provider:
 
 - `rows`: recorded rows, newest first. Follow `next_cursor` for more; it is `null` on the last
-  page.
+  page. A `limit` or `cursor` whose percent-encoding does not decode is `400` at that field.
 - `currencies`: per currency, `balance_minor` is what you owe the provider (invoices less
   payments, plus recorded cost no invoice covers yet), `accrual_minor` is that uncovered cost,
   and `accrued_months` lists it by UTC month. These cover all rows, not just the page.
 - `coverage`: whether the held satoshis cover customer balances plus what is owed. `held_sats`
   is the `held_sats` value stated in the local profile (0 when absent). `required_sats` is the
-  right-hand side; `headroom_sats` is the surplus, never negative. `complete: false` lists
-  `omitted_currencies` that could not be valued (no rate, or an open rate outage). Headroom is
-  deployment-wide: never add it up across accounts. `halt_in_force` only reports the solvency
+  right-hand side over the terms it could value; `headroom_sats` is the surplus, never
+  negative. `complete` is always `false` in this prototype: the LDG-20 stress leg is part of the
+  check and is not computed, so the real right-hand side is higher. `omitted_currencies` lists
+  the currencies whose payables could not be valued (no rate, or an open rate outage). Headroom
+  is deployment-wide: never add it up across accounts, and never read it as assurance.
+  A `required_sats` above `held_sats` is still a real shortfall. `halt_in_force` only reports the solvency
   halt; a shortfall here raises an alarm but does not set it.
 - `pay_first_orders`: every pay-first order of the account, even after its operation row was
   pruned, with the provider order, payment hash, decoded invoice amount, native amount, accepted
   conversion (`null` for BTC), the first confirmed payment of its own invoice, and the ledger
   entry or deficiency that carries its first-unit and setup costs. Large amounts here are
-  decimal strings.
+  decimal strings. A payment's `confirmed_at` is its first confirmation; its `amount_msat` is
+  `null` until a provider read supplies the amount, and is filled in then without changing
+  `confirmed_at`.
 
 A pay-first order's cost is discharged only by a confirmed full payment of its own invoice: the
 worker's paid record for that invoice's payment hash, or a provider read that lists that invoice
-as paid. That includes an invoice the worker refused and someone paid outside the deployment: it
+as paid, with the invoice's decoded amount known and the payment's amount at least that. An
+invoice without a decoded amount is never discharged, whatever was paid. That includes an invoice the worker refused and someone paid outside the deployment: it
 shows as the order's payment, but it never settles the customer's create, and it raises
 `provider_payment_unrecorded`. Other payments on the same provider subscription do not discharge
 it and are not shown as its payment; they raise `provider_payment_unrecorded`. An unpaid order in the same month stays
@@ -239,13 +252,14 @@ the condition holds and alarms again only if it clears and comes back. The open 
 `provisiond.alarm_episodes`. The engine commits an episode before writing its line and marks it
 written afterwards, so an engine stopped between the two writes the line again after restart
 with the same `episode_id`, even if the condition cleared in the meantime. Treat two lines with
-one `episode_id` as one alarm.
+one `episode_id` as one alarm. A condition that comes back right after such a line, even before
+the next pass, is a new episode with a new `episode_id`.
 
 | `name` | Meaning | First action |
 |---|---|---|
-| `provider_payment_unrecorded` | The provider's latest read that decides lists a paid payment on this order's subscription other than the order's own invoice, or the order has paid evidence and no payable decision. A complete read without such a payment clears it; an incomplete read leaves it as it was. | Pull the lever. Read the order in the billing read and the payer's own record. If our payer paid it, find why the record is missing; if not, treat it as a payment from outside and escalate. |
+| `provider_payment_unrecorded` | Either of two triggers. (1) The latest provider page that decides, from the worker's own polls or a reconciliation read, lists a paid payment on this order's subscription other than the order's own invoice; a complete page without one clears this trigger, an incomplete one leaves it as it was. (2) The order has paid evidence and no payable decision, for example a refused invoice someone paid; that evidence is history, so no later page clears it. | Pull the lever. Read the order in the billing read and the payer's own record. If our payer paid it, find why the record is missing; if not, treat it as a payment from outside and escalate. |
 | `provider_credit_or_saved_method` | The provider account has a saved payment method, or provider credit set to apply automatically. The worker refused to invoice. | Remove the saved method or turn off automatic credit at the provider. Then resolve the order (usually `absent` or `abandoned`). |
-| `paid_undelivered_past_expiry` | The order's invoice is confirmed paid, the latest paid expiry the provider recorded for its machine (`details.paid_expiry`, even if shorter than an earlier one) has passed, and no delivery was observed while its paid period ran. | Resolve the create from the provider's record. Reconcile the payment and cost against the retained pay-first order. Record any separate provider credit note under its own reference. |
+| `paid_undelivered_past_expiry` | The order's invoice is confirmed paid, the latest paid expiry the provider recorded for its machine (`details.paid_expiry`, even if shorter than an earlier one) has passed, and no delivery was observed while its paid period ran. A delivery counts whether or not the invoice was payable. An expiry that is not an RFC 3339 instant (`infinity`, a bare date) is ignored. | Resolve the create from the provider's record. Reconcile the payment and cost against the retained pay-first order. Record any separate provider credit note under its own reference. |
 | `payables_headroom_shortfall` | Held satoshis are below customer balances plus what is owed to providers. `details` has both numbers and any omitted currencies. The alarm halts nothing: this prototype has no solvency halt, so top-ups and orders continue. | Pull the lever on accounts that buy. Check the billing read for unrecorded invoices or payments, then add funds or correct `held_sats`. |
 | `ledger_audit_mismatch` | The ledger audit found a mismatch and latched spending off (LDG-70). Spending stays stopped. | Do not restart to clear it: the latch persists. Keep the database, collect the audit output, and escalate. Repair is an offline operator task. |
 | `spend_window_ceiling` | A pay-first invoice was refused because it would cross the UTC day or month ceiling (`details.reason`). | Nothing was paid. Decide whether the order should proceed in the next window or be resolved `abandoned`. Change a ceiling only by a reviewed configuration change. |
