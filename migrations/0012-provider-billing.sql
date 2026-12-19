@@ -62,6 +62,59 @@ EXCEPTION WHEN OTHERS THEN
 END $$;
 GRANT EXECUTE ON FUNCTION provisiond.try_timestamptz(text) TO PUBLIC;
 
+-- LDG-75/WIR-54/STO-61: the first confirmed payment of the order's recorded invoice, in append
+-- order: the worker's paid record for that invoice's payment hash, or a provider read that lists
+-- that invoice itself as paid. Other payments on the same subscription are not this invoice's
+-- payment; the reconciliation conditions below keep them visible.
+CREATE VIEW provisiond.pay_first_invoice_payments AS
+SELECT p.operation_id,first.amount_msat,first.confirmed_at,
+       first.amount_msat::numeric>=(invoice.outcome->'decoded'->>'amount_msat')::numeric AS discharges
+FROM provisiond.pay_first_orders p
+JOIN provisiond.pay_first_steps invoice ON invoice.operation_id=p.operation_id AND invoice.step='invoice'
+    AND invoice.outcome->'decoded'->>'amount_msat' ~ '^(0|[1-9][0-9]*)$'
+    AND jsonb_typeof(invoice.outcome->'decoded'->'payment_hash')='string'
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN s.step='payment' THEN s.outcome->>'amount_msat'
+                ELSE invoice.outcome->'decoded'->>'amount_msat' END AS amount_msat,
+           COALESCE(provisiond.try_timestamptz(s.outcome->>'read_at'),s.recorded_at) AS confirmed_at
+    FROM provisiond.pay_first_steps s
+    WHERE s.operation_id=p.operation_id
+      AND ((s.step='payment' AND s.outcome->>'status'='paid'
+            AND s.outcome->>'amount_msat' ~ '^(0|[1-9][0-9]*)$'
+            AND COALESCE(s.outcome->>'payment_hash',invoice.outcome->'decoded'->>'payment_hash')
+                =invoice.outcome->'decoded'->>'payment_hash')
+           OR (s.step='resolution_read' AND s.outcome->>'recorded_invoice_paid'='true'))
+    ORDER BY s.sequence LIMIT 1
+) first;
+GRANT SELECT ON provisiond.pay_first_invoice_payments TO app;
+
+-- STO-12/13: offline view replacement preserves grants and shared-row semantics 5.
+-- LDG-75: the order's invoice is discharged only by its own confirmed full payment above, never
+-- by the total paid across the order's subscription.
+CREATE OR REPLACE VIEW provisiond.pay_first_attribution AS
+SELECT p.operation_id,p.tenant_id,p.provider_account,p.native_currency,
+       ordered.outcome->>'vm_id' AS provider_vm,
+       ordered.outcome->>'subscription_id' AS provider_subscription,
+       requested.outcome->'basis' AS basis,
+       invoice.outcome->'decoded' AS invoice,
+       paid.msat AS paid_msat,
+       COALESCE(pay.discharges,false) AS discharged
+FROM provisiond.pay_first_orders p
+LEFT JOIN provisiond.pay_first_steps ordered ON ordered.operation_id=p.operation_id AND ordered.step='order'
+LEFT JOIN provisiond.pay_first_steps requested
+    ON requested.operation_id=p.operation_id AND requested.step='invoice_requested'
+LEFT JOIN provisiond.pay_first_steps invoice ON invoice.operation_id=p.operation_id AND invoice.step='invoice'
+LEFT JOIN LATERAL (
+    SELECT max(CASE WHEN s.step='payment' AND jsonb_typeof(s.outcome->'amount_msat')='number'
+                    THEN (s.outcome->>'amount_msat')::bigint
+                    WHEN s.step='resolution_read' AND jsonb_typeof(s.outcome->'paid_msat')='number'
+                    THEN (s.outcome->>'paid_msat')::bigint END) AS msat
+    FROM provisiond.pay_first_steps s
+    WHERE s.operation_id=p.operation_id
+      AND ((s.step='payment' AND s.outcome->>'status'='paid') OR s.step='resolution_read')
+) paid ON true
+LEFT JOIN provisiond.pay_first_invoice_payments pay ON pay.operation_id=p.operation_id;
+
 -- LDG-75: every recorded provider cost with its account, currency and month. BTC amounts are
 -- millisatoshis under the identity that recorded them (LDG-4). A closed rate outage carries
 -- its absorbed window and the machine's native terms for monthly apportionment; an open one
@@ -142,19 +195,11 @@ CROSS JOIN LATERAL (
                                  *(basis->>'rate_num')::numeric*1000/(basis->>'rate_den')::numeric)::text
                  END AS amount) t
 ) native
--- WIR-54: the first confirmed payment in append order.
+-- WIR-54: the invoice's first confirmed payment in append order.
 LEFT JOIN LATERAL (
-    SELECT jsonb_build_object(
-             'amount_msat',CASE WHEN s.step='payment' THEN s.outcome->>'amount_msat'
-                                WHEN jsonb_typeof(s.outcome->'paid_msat')='number' THEN s.outcome->>'paid_msat'
-                                ELSE invoice.outcome->'decoded'->>'amount_msat' END,
-             'confirmed_at',provisiond.wire_time(COALESCE(provisiond.try_timestamptz(s.outcome->>'read_at'),s.recorded_at))) AS body
-    FROM provisiond.pay_first_steps s
-    WHERE s.operation_id=p.operation_id
-      AND ((s.step='payment' AND s.outcome->>'status'='paid')
-           OR (s.step='resolution_read' AND (jsonb_typeof(s.outcome->'paid_msat')='number'
-                                             OR s.outcome->>'recorded_invoice_paid'='true')))
-    ORDER BY s.sequence LIMIT 1
+    SELECT jsonb_build_object('amount_msat',f.amount_msat,
+                              'confirmed_at',provisiond.wire_time(f.confirmed_at)) AS body
+    FROM provisiond.pay_first_invoice_payments f WHERE f.operation_id=p.operation_id
 ) payment ON true
 -- LDG-75/STO-61: the record that carries each cost; a customer debit before a deficiency.
 CROSS JOIN LATERAL (
