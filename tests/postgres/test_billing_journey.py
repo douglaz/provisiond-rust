@@ -363,6 +363,35 @@ class BillingJourneyTests(unittest.TestCase):
             self.assertNotIn('resolution_read', journey.steps_for(op))
             eventually(lambda: alarms_named(w, 'provider_payment_unrecorded', op), 30)
 
+    def test_worker_clears_the_unlinked_payment_after_an_incomplete_page(self):
+        # PRV-51: an incomplete worker page decides nothing about unlinked payments, so the next
+        # complete page without one clears the alarm even when it adds no new invoice expiry.
+        with lnvps_database(price_msat=10_000_001, invoice_msat=10_000_001) as (journey, upstream):
+            h = journey.h
+            now = datetime.now(timezone.utc)
+            other, encoded, _ = simulated_invoice(now, 10_000_001, payment_hash='77' * 32)
+            newer, newer_encoded, _ = simulated_invoice(now, 10_000_001, payment_hash='88' * 32)
+            op = payable_order(journey, 'worker-incomplete-page')
+
+            def episode():
+                return h.sql(f"""SELECT count(*) FROM provisiond.alarm_episodes
+                    WHERE name='provider_payment_unrecorded' AND subject='{op}'""")
+
+            upstream.historical_payments = [dict(id=other, subscription_id=1, expires=upstream.expires,
+                                                 is_paid=True, data=dict(lightning=encoded))]
+            eventually(lambda: episode() == '1', 60)
+            # The page turns incomplete, omits the paid hash and lists a new unpaid invoice.
+            upstream.payment_page_complete = False
+            upstream.historical_payments = [dict(id=newer, subscription_id=1, expires=upstream.expires,
+                                                 is_paid=False, data=dict(lightning=newer_encoded))]
+            eventually(lambda: newer in journey.steps_for(op)['payment_listing']['invoice_expiries'], 30)
+            self.assertIs(journey.steps_for(op)['payment_listing']['provider_complete'], False)
+            account_passes(w=journey.workflow, count=2)
+            self.assertEqual(episode(), '1', 'an incomplete page decides nothing')
+            upstream.payment_page_complete = True
+            eventually(lambda: episode() == '0', 60)
+            self.assertNotIn('payment', journey.steps_for(op), "the order's own invoice is still unpaid")
+
     def test_paid_undelivered_alarm_ignores_an_expiry_that_is_not_rfc3339(self):
         # PRV-51 step 7: an expiry the delivery check cannot parse does not take part in ordering,
         # so it cannot replace a passed expiry and clear the alarm.

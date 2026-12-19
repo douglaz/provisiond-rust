@@ -431,11 +431,15 @@ async fn after_order(
             }
         }
         // PRV-51: a decisive change in unlinked paid hashes is retained as it is seen: a new
-        // one on any page, or none left on a complete page.
+        // one on any page, or none left on a complete page. Only a decisive page moves the
+        // comparison, since an incomplete page without one decides nothing.
         let unlinked = &evidence["unlinked_paid"];
         let decisive = evidence["provider_complete"] == true || unlinked != &json!([]);
-        if added_expiry || (decisive && *unlinked != listed_unlinked) {
+        let unlinked_changed = decisive && *unlinked != listed_unlinked;
+        if unlinked_changed {
             listed_unlinked = unlinked.clone();
+        }
+        if added_expiry || unlinked_changed {
             steps.record("payment_listing", evidence).await?;
         }
         steps.pause(tokio::time::Instant::now() + interval).await?;
