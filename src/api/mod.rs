@@ -1,5 +1,6 @@
 //! API-7/33/43/57, WIR-4/4a: local customer service; no provider dependency.
 mod audit;
+mod billing;
 mod catalogue;
 mod correlation;
 mod funding;
@@ -1111,7 +1112,7 @@ impl State {
             return self.provider_catalogue(tenant, Some(account)).await;
         }
         if path == "/v1/balance" {
-            let page = if query(&r.target, "commitments").as_deref() == Some("true") {
+            let page = if query(&r.target, "commitments")?.as_deref() == Some("true") {
                 self.page(r, tenant, "commitments").await.map(Some)
             } else {
                 Ok(None)
@@ -1162,35 +1163,22 @@ impl State {
         scope: &str,
         collection: &str,
     ) -> Result<Value> {
-        let limit = query(&r.target, "limit")
-            .map(|s| s.parse::<i64>().map_err(|_| Error::field("/limit")))
-            .transpose()?
-            .unwrap_or(50)
-            .clamp(1, 200);
-        let filter = query(
-            &r.target,
-            if collection == "machines" {
-                "state"
-            } else {
-                "status"
-            },
-        )
-        .unwrap_or_default();
-        let filter = if collection == "commitments" {
-            String::new()
-        } else {
-            filter
+        let limit = wire::page_limit(query(&r.target, "limit")?.as_deref())?;
+        let filter = match collection {
+            "commitments" => String::new(),
+            "machines" => query(&r.target, "state")?.unwrap_or_default(),
+            _ => query(&r.target, "status")?.unwrap_or_default(),
         };
-        let operation_query = |key| {
-            if collection == "operations" {
-                query(&r.target, key).unwrap_or_default()
+        let operation_query = |key| -> Result<String, Error> {
+            Ok(if collection == "operations" {
+                query(&r.target, key)?.unwrap_or_default()
             } else {
                 String::new()
-            }
+            })
         };
-        let requested = operation_query("requested_by");
-        let reason = operation_query("system_reason");
-        let terminal = operation_query("terminal");
+        let requested = operation_query("requested_by")?;
+        let reason = operation_query("system_reason")?;
+        let terminal = operation_query("terminal")?;
         for (value, allowed, field) in [
             (
                 &filter,
@@ -1244,7 +1232,7 @@ impl State {
         }
         let mut cursor_time = String::new();
         let mut cursor_id = String::new();
-        if let Some(cursor) = query(&r.target, "cursor") {
+        if let Some(cursor) = query(&r.target, "cursor")? {
             let data = self
                 .admission
                 .open(&cursor)
@@ -1334,13 +1322,23 @@ impl State {
         Ok(page)
     }
 }
-fn query(target: &str, key: &str) -> Option<String> {
-    target.split_once('?')?.1.split('&').find_map(|p| {
-        let (k, v) = p.split_once('=').unwrap_or((p, ""));
-        (decode_query(k).as_deref() == Some(key))
-            .then(|| decode_query(v))
-            .flatten()
-    })
+/// WIR-32: a query value; any occurrence that does not decode is refused at `/{key}`
+/// rather than read as absent, so a malformed limit, cursor or filter never becomes the
+/// default page, page one or an unfiltered listing. When every occurrence decodes, the
+/// first is used.
+fn query(target: &str, key: &str) -> Result<Option<String>, Error> {
+    let Some((_, pairs)) = target.split_once('?') else {
+        return Ok(None);
+    };
+    let mut first = None;
+    for pair in pairs.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode_query(k).as_deref() == Some(key) {
+            let value = decode_query(v).ok_or_else(|| Error::field(&format!("/{key}")))?;
+            first.get_or_insert(value);
+        }
+    }
+    Ok(first)
 }
 // WIR-2/3/5a: decode query semantics without changing the fingerprint's raw target.
 fn decode_query(s: &str) -> Option<String> {
@@ -1769,5 +1767,29 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
             component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
             "housekeeping unacknowledged"
         );
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::query;
+
+    /// WIR-32: a malformed occurrence is refused even after a valid one.
+    #[test]
+    fn wir32_every_occurrence_of_a_recognized_key_must_decode() {
+        assert_eq!(
+            query("/v1/machines?state=", "state").unwrap().as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            query("/v1/machines?state=a&state=b", "state")
+                .unwrap()
+                .as_deref(),
+            Some("a")
+        );
+        assert_eq!(query("/v1/machines?other=%", "state").unwrap(), None);
+        for target in ["/v1/machines?state=%", "/v1/machines?state=&state=%"] {
+            assert!(query(target, "state").is_err(), "{target}");
+        }
     }
 }

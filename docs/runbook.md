@@ -1,0 +1,298 @@
+# Operator runbook
+
+This page is for the person on duty for a local deployment: one engine, one API, one primary
+and its designated synchronous standby, with the provider and payment rail simulated on
+loopback ([scope](scope.md)). It covers the stop lever, operation resolution, delete episodes,
+provider billing, and what to do when each reconciliation alarm fires. A second person should
+be able to stop orders, resolve an operation and record provider billing from this page alone.
+
+Nothing here calls a real provider or moves real funds. On the loopback stack the provider is a
+simulator and every payment is a test payment.
+
+## Before you start
+
+You need:
+
+- a running stack, deployed as in [release](release.md), with the operator listener on: its
+  `host:port` is the API unit's `PROVISIOND_OPERATOR_LISTEN` value;
+- an operator token named in the `PROVISIOND_OPERATOR_AUTHORITY` file (API-4). Admin
+  principals may act on any tenant; others act only within their scope;
+- `curl` and `jq`;
+- the engine's standard error, where alarms appear. Under the release's systemd units that is
+  the engine unit's journal; the per-instance event file holds traces, not alarms.
+
+Set these in your shell. Read the token from its file without printing it, and never paste a
+token into a ticket or chat:
+
+```sh
+OPERATOR_LISTEN=host:port                   # placeholder: the API unit's PROVISIOND_OPERATOR_LISTEN
+OP="http://$OPERATOR_LISTEN"
+TOKEN=$(cat /path/to/operator-token-file)   # placeholder: use your token file
+auth() { printf 'Authorization: Bearer %s\n' "$TOKEN"; }
+```
+
+Every call below pipes that header into curl, which reads it from standard input (`-H @-`,
+curl 7.55 or later). `printf` is a shell builtin, so the token never enters any process's
+argument list. Never pass it as `-H "Authorization: ..."` or `-H "$(auth)"`: while the command
+runs, its arguments are visible to every local user.
+
+Every mutating operator call needs an `Idempotency-Key` header: 8 to 200 characters of letters,
+digits, `.`, `_`, `:` or `-`. Repeating a call with the same key and the same body returns the
+stored result and changes nothing. The same key with a different body is refused with `409`
+and `details.reason: "idempotency_mismatch"`. Use a fresh key for each new decision, and reuse
+the old key only to retry a call whose answer you did not see.
+
+Free-text references (`operator_ref`, `external_id`, `provider_ref`) are opaque tokens: 1 to 128
+characters of letters, digits, `.`, `_`, `:` or `-`. Put a ticket number there, not a name, an
+e-mail address or prose.
+
+The customer listener never serves these routes. A customer token gets `404` there, and a
+browser preflight gets no CORS headers (WIR-34).
+
+## Stop new orders (the stop lever)
+
+Use this first whenever money or provider state looks wrong and you are not sure why.
+
+The lever is the provider account's `allow_orders` flag (DOM-16, OPS-43, CNF-55). With it
+false, new creates for that account are refused as `unsupported`, and any create already
+queued is refused at its next claim, before any provider request, with its reservation
+released. Existing machines keep running, are still read, and can still be deleted.
+
+1. For the pay-first pilot, stop the external payer first. It reads only the payable view, so
+   with orders stopped it receives no new invoice, but an invoice it already holds is still
+   payable until it expires. Treat a payment it had already sent as in flight, and reconcile it
+   before the payer runs again. Then stop the engine, then the API:
+
+   ```sh
+   systemctl --user stop "$ENGINE_UNIT" "$API_UNIT"
+   ```
+
+2. As the schema owner, list the accounts that should stop buying. When unsure, include every
+   account that buys. Before first disabling each account, record whether its `allow_orders`
+   flag was true. Preserve that original record across retries. With the services stopped,
+   set the flag on all intended accounts in one statement, replacing `('lab')` with the full
+   list, for example `('lab', 'lab-2')`.
+   Connect through a libpq service so that no password is in the command or the environment:
+   define `[provisiond-owner]` (host, port, dbname, user) in `~/.pg_service.conf`, and keep its
+   password in `~/.pgpass` with mode `0600`, or use peer authentication on the local socket.
+   Never put a password-bearing connection URL on the command line.
+
+   ```sh
+   psql -v ON_ERROR_STOP=1 service=provisiond-owner -c "UPDATE provisiond.provider_accounts
+     SET descriptor = jsonb_set(descriptor, '{allow_orders}', 'false')
+     WHERE account IN ('lab')
+     RETURNING account, descriptor->'allow_orders' AS allow_orders"
+   ```
+
+3. Keep everything stopped until the statement succeeds and its returned rows name every
+   account on the list with `allow_orders` false; a misspelled or missing name returns no row.
+   Then start the API, then the engine. Both read the descriptor at startup. Leave the external
+   payer stopped.
+4. Check: `auth | curl -s -H @- "$OP/v1/providers" | jq` shows each account, and a test create
+   pinned to each one with `provider_account` is refused with `kind: "unsupported"` and
+   `capability: "provision_virtual"`.
+
+To lift the lever, first document the cause. Stop the services as in step 1 and keep the external
+payer stopped. Use the `UPDATE` from step 2 with `'true'` and list only the accounts recorded as
+originally enabled that are approved to buy again. Keep the services stopped until the statement
+succeeds and returns every account on the restore list with `allow_orders` true. Then start the
+API, followed by the engine.
+
+For the pay-first pilot, reconcile every payment submitted before the stop and discard any held
+invoice that has settled or is absent from the current payable view. Start the external payer
+last, once both services are running and every invoice the payer may still act on remains payable.
+
+## Resolve an operation
+
+An operation in `needs_reconciliation` waits for an operator decision (API-64, OPS-23). Read it
+first:
+
+```sh
+auth | curl -s -H @- "$OP/v1/operations" | jq '.operations[] | select(.status == "needs_reconciliation")'
+auth | curl -s -H @- "$OP/v1/operations/$ID" | jq
+```
+
+Decide from the provider's own record, not from the operation's last guess. For the simulator
+the provider record is its state; for a real provider it is the provider's console or API read by
+you, outside provisiond.
+
+| Kind | Resolution | When | Body fields |
+|---|---|---|---|
+| create | `observed` | the provider has the machine | `external_id` (the provider's id), optional `kept_duplicate`, `operator_ref` |
+| create | `absent` | the provider has no such machine | `operator_ref` |
+| create | `abandoned` | you cannot tell, and stop trying | `operator_ref` |
+| delete | `applied` | the machine is gone at the provider | `operator_ref` |
+| delete | `not_applied` | the machine is still there | `operator_ref` |
+| delete | `abandoned` | you cannot tell, and stop trying | `operator_ref` |
+
+```sh
+auth | curl -s -X POST -H @- -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: resolve-ticket-123' \
+  -d '{"resolution":"absent","operator_ref":"ticket-123"}' \
+  "$OP/v1/operations/$ID/actions/resolve" | jq
+```
+
+A pay-first create abandoned while its invoice is unpaid is no cost. If the provider later shows
+that invoice paid, the engine values it at the rational accepted with the order and opens one
+operator deficiency for it, even after the operation row has been pruned (LDG-39, STO-61). You do
+not need to act again; the billing read below shows the link.
+
+## Keep or retry a delete episode
+
+A delete that stalls opens an episode (OPS-45/48, API-68). List and read them:
+
+```sh
+auth | curl -s -H @- "$OP/v1/episodes" | jq
+auth | curl -s -H @- "$OP/v1/episodes/$EPISODE" | jq
+```
+
+- **Keep** the machine, only for a `stalled` episode: the episode closes as `kept`, the machine
+  stays, and its runway is derived again from the tenant's balance. Nothing is sent to the
+  provider. Body `{"operator_ref":"ticket-124"}` to `POST $OP/v1/episodes/$EPISODE/actions/keep`.
+  Any other episode state is refused with `409`, `reason: "state"`.
+- **Retry** the delete: body `{"reason":"provider recovered after incident 7"}` to
+  `POST $OP/v1/episodes/$EPISODE/actions/retry`. The reason is 1 to 1,024 characters; only its
+  digest is logged.
+
+Both need an `Idempotency-Key`.
+
+## Deposit attribution and tenant suspend or resume
+
+These operator verbs are reserved on the operator listener but **not implemented** in this
+prototype: `POST /v1/deposits/{id}/actions/attribute`, `POST /v1/tenants/{id}/actions/suspend`
+and `.../resume` answer `unsupported` (see [scope](scope.md)). There is no supported way to
+attribute an unmatched deposit or to suspend a tenant here. Record the case with its deposit or
+tenant id and stop orders with the lever if a tenant must not buy. Do not edit tenant or deposit
+rows by hand.
+
+## Record provider billing
+
+The provider's invoices, payments and voids are recorded facts (API-66, WIR-53, STO-57). Record
+each document once, in the currency the provider bills, in minor units (cents for EUR,
+millisatoshis for BTC). Recording calls no provider, pays nothing and moves no tenant balance.
+It is accepted during a solvency halt and without a rate.
+
+Every field is sent, `null` where it does not apply:
+
+| Field | invoice | payment | void |
+|---|---|---|---|
+| `kind` | `"invoice"` | `"payment"` | `"void"` |
+| `currency` | three capital letters | same | the voided row's currency |
+| `amount_minor` | signed integer; negative is a credit note | positive integer | `null` |
+| `provider_ref` | the provider's document number | the provider's payment number | `null` |
+| `billing_period` | the UTC month it covers, `YYYY-MM` | `null` | `null` |
+| `occurred_at` | UTC, `YYYY-MM-DDTHH:MM:SSZ` | same | same |
+| `voids_row_id` | `null` | `null` | the row id to void |
+| `operator_ref` | your ticket | same | same |
+
+```sh
+auth | curl -s -X POST -H @- -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: bill-lab-inv-2027-01' \
+  -d '{"kind":"invoice","currency":"EUR","amount_minor":450,"provider_ref":"INV-1001",
+       "billing_period":"2027-01","occurred_at":"2027-02-01T09:00:00Z","voids_row_id":null,
+       "operator_ref":"ticket-125"}' \
+  "$OP/v1/provider-accounts/lab/actions/record-billing" | jq
+```
+
+The answer has the stored `row` and, for an invoice, `true_up_minor`: the invoice less the cost
+it newly covers. `null` means a rate outage still touches that month, so the cost is not final.
+
+Mistakes are corrected with a void, never by editing:
+
+- To correct a row, void it, then record the corrected document under its **new** provider
+  reference. A reference stays reserved after a void; recording it again under a fresh key is
+  refused with `409`, `reason: "state"`.
+- A row can be voided once. A second void of it is refused with `409`, `reason: "state"`.
+- A void of a void, or of a row of another account or currency, is refused with `400` and the
+  pointer `/voids_row_id`.
+- Every amount the API returns is an integer within ±(2⁵³−1) (WIR-1a). A row that would put
+  its true-up, the account's balance, accrual or a month's amount, or the deployment's
+  `required_sats` outside that range, or further outside it, is refused with `400` at
+  `/amount_minor` (at `/voids_row_id` for a void) and nothing is stored. Check the amount and
+  its minor unit. A row that brings an out-of-range amount back towards the range is accepted.
+  A void's target may be written in upper or lower case; either names the same row and is
+  checked the same way.
+- That check runs against one database snapshot when the row is recorded. Funding credits, the
+  engine's costs and pay-first discharges keep changing the same totals afterwards and are
+  never refused for it, so a later change can still push an amount out of range. The read then
+  fails with `500` `internal` instead of returning a wrong number; find the out-of-range
+  account or cost and correct it with a void or credit note.
+
+Do not record a pay-first order's invoice or its payment here. The retained order already
+accounts for both: its confirmed payment discharges its own first-unit and setup cost, and the
+pair must not be re-entered as a monthly invoice and payment (LDG-75). Record a separate
+provider credit note under its own reference.
+
+## Read provider billing
+
+```sh
+auth | curl -s -H @- "$OP/v1/provider-accounts/lab/billing?limit=50" | jq
+```
+
+The read (API-67, WIR-54) uses one snapshot and calls no provider:
+
+- `rows`: recorded rows, newest first. Follow `next_cursor` for more; it is `null` on the last
+  page. A `limit` or `cursor` whose percent-encoding does not decode is `400` at that field.
+- `currencies`: per currency, `balance_minor` is what you owe the provider (invoices less
+  payments, plus recorded cost no invoice covers yet), `accrual_minor` is that uncovered cost,
+  and `accrued_months` lists it by UTC month. These cover all rows, not just the page.
+- `coverage`: whether the held satoshis cover customer balances plus what is owed. `held_sats`
+  is the `held_sats` value stated in the local profile (0 when absent). `required_sats` is the
+  right-hand side over the terms it could value; `headroom_sats` is the surplus, never
+  negative. `complete` is always `false` in this prototype: the LDG-20 stress leg is part of the
+  check and is not computed, so the real right-hand side is higher. `omitted_currencies` lists
+  the currencies whose payables could not be valued (no rate, or an open rate outage). Headroom
+  is deployment-wide: never add it up across accounts, and never read it as assurance.
+  A `required_sats` above `held_sats` is still a real shortfall. `halt_in_force` only reports the solvency
+  halt; a shortfall here raises an alarm but does not set it.
+- `pay_first_orders`: every pay-first order of the account, even after its operation row was
+  pruned, with the provider order, payment hash, decoded invoice amount, native amount, accepted
+  conversion (`null` for BTC), the first confirmed payment of its own invoice, and the ledger
+  entry or deficiency that carries its first-unit and setup costs. Large amounts here are
+  decimal strings. A payment's `confirmed_at` is its first confirmation; its `amount_msat` is
+  `null` until a provider read supplies the amount, and is filled in then without changing
+  `confirmed_at`.
+
+A pay-first order's cost is discharged only by a confirmed full payment of its own invoice: the
+worker's paid record for that invoice's payment hash, or a provider read that lists that invoice
+as paid, with the invoice's decoded amount known and the payment's amount at least that. An
+invoice without a decoded amount is never discharged, whatever was paid. That includes an invoice the worker refused and someone paid outside the deployment: it
+shows as the order's payment, but it never settles the customer's create, and it raises
+`provider_payment_unrecorded`. Other payments on the same provider subscription do not discharge
+it and are not shown as its payment; they raise `provider_payment_unrecorded`. An unpaid order in the same month stays
+in `accrued_months` until a provider invoice covers that month.
+
+## Alarms
+
+Each reconciliation alarm is one JSON line on the engine's standard error:
+
+```json
+{"event":"alarm","component":"engine","name":"spend_window_ceiling","episode_id":"...","message":"...",
+ "threshold_ms":0,"operator_action_required":true,
+ "details":{"provider_account":"lab","operation_id":"...","reason":"daily_ceiling"}}
+```
+
+The engine checks after each resolve pass, from the current evidence: a later provider read that
+settles a condition clears it. Each condition alarms once per episode: it does not repeat while
+the condition holds and alarms again only if it clears and comes back. The open episodes are in
+`provisiond.alarm_episodes`. The engine commits an episode before writing its line and marks it
+written afterwards, so an engine stopped between the two writes the line again after restart
+with the same `episode_id`, even if the condition cleared in the meantime. Treat two lines with
+one `episode_id` as one alarm. A condition that comes back right after such a line, even before
+the next pass, is a new episode with a new `episode_id`.
+
+| `name` | Meaning | First action |
+|---|---|---|
+| `provider_payment_unrecorded` | Either of two triggers. (1) The latest provider page that decides, from the worker's own polls or a reconciliation read, lists a paid payment on this order's subscription other than the order's own invoice; a complete page without one clears this trigger, an incomplete one leaves it as it was. (2) The order has paid evidence and no payable decision, for example a refused invoice someone paid; that evidence is history, so no later page clears it. | Pull the lever. Read the order in the billing read and the payer's own record. If our payer paid it, find why the record is missing; if not, treat it as a payment from outside and escalate. |
+| `provider_credit_or_saved_method` | The provider account has a saved payment method, or provider credit set to apply automatically. The worker refused to invoice. | Remove the saved method or turn off automatic credit at the provider. Then resolve the order (usually `absent` or `abandoned`). |
+| `paid_undelivered_past_expiry` | The order's invoice is confirmed paid, the latest paid expiry the provider recorded for its machine (`details.paid_expiry`, even if shorter than an earlier one) has passed, and no delivery was observed while its paid period ran. A delivery counts whether or not the invoice was payable. An expiry that is not an RFC 3339 instant (`infinity`, a bare date) is ignored. | Resolve the create from the provider's record. Reconcile the payment and cost against the retained pay-first order. Record any separate provider credit note under its own reference. |
+| `payables_headroom_shortfall` | Held satoshis are below customer balances plus what is owed to providers. `details` has both numbers and any omitted currencies. The alarm halts nothing: this prototype has no solvency halt, so top-ups and orders continue. | Pull the lever on accounts that buy. Check the billing read for unrecorded invoices or payments, then add funds or correct `held_sats`. |
+| `ledger_audit_mismatch` | The ledger audit found a mismatch and latched new admission off (LDG-70). The latch blocks new admission only: a create admitted before the mismatch can still reach the provider's order call. | Pull the lever on every account that buys before collecting evidence, so a create already queued is refused at its next claim. Do not restart to clear the latch: it persists. Keep the database, collect the audit output, and escalate. Repair is an offline operator task. |
+| `spend_window_ceiling` | A pay-first invoice was refused because it would cross the UTC day or month ceiling (`details.reason`). | Nothing was paid. Decide whether the order should proceed in the next window or be resolved `abandoned`. Change a ceiling only by a reviewed configuration change. |
+
+## Profile parameters used here
+
+`held_sats` in the local parameters file is the satoshis held for customer balances and provider
+payables. It is optional; when absent, the billing read reports `held_sats: 0` and the engine
+does not check headroom. Both the API and the engine read it at startup, so restart both after
+changing it.

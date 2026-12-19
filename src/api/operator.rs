@@ -211,7 +211,7 @@ fn unnamed_token_credentials(directory: &Path, named: impl Fn(&str) -> bool) -> 
     Ok(())
 }
 
-fn opaque(s: &str) -> bool {
+pub(super) fn opaque(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
@@ -271,10 +271,22 @@ impl State {
                     verb @ ("keep" | "retry"),
                 ],
             ) => Some(("episode", *id, *verb)),
+            (
+                "POST",
+                [
+                    "",
+                    "v1",
+                    "provider-accounts",
+                    account,
+                    "actions",
+                    "record-billing",
+                ],
+            ) => Some(("provider_account", *account, "record-billing")),
             _ => None,
         };
         let mut early_audit = supported.map(|(entity, id, verb)| {
-            let target = uuid::Uuid::parse_str(id).ok().map(|_| id);
+            let target = (entity == "provider_account" || uuid::Uuid::parse_str(id).is_ok())
+                .then_some(id);
             let tenant_override = if admin {
                 r.headers.get("x-provisiond-tenant").filter(|value| uuid::Uuid::parse_str(value).is_ok())
             } else { None };
@@ -353,6 +365,9 @@ impl State {
                     Ok((200, self.episode_page(r, principal, tenant_override).await?))
                 }
                 ["", "v1", "episodes", id] => Ok((200, self.episode(id, tenant_override).await?)),
+                ["", "v1", "provider-accounts", account, "billing"] => {
+                    Ok((200, self.billing_read(r, principal, account).await?))
+                }
                 ["", "v1", "operations", id] => {
                     // WIR-27/51: the same receipt horizon and retained identities
                     // as customer detail, with operator effective-tenant authority.
@@ -371,6 +386,24 @@ impl State {
                 }
                 _ => Err(unsupported().into()),
             };
+        }
+        if let (
+            "POST",
+            [
+                "",
+                "v1",
+                "provider-accounts",
+                account,
+                "actions",
+                "record-billing",
+            ],
+        ) = (r.method.as_str(), parts.as_slice())
+        {
+            // API-66: only POST records; the verb audits each outcome itself from here on.
+            *decision_started = true;
+            return self
+                .record_billing(r, correlation, principal, account)
+                .await;
         }
         let (entity, id, verb) = match (r.method.as_str(), parts.as_slice()) {
             ("POST", ["", "v1", "operations", id, "actions", "resolve"]) => {
@@ -678,10 +711,12 @@ impl State {
         principal: &str,
         tenant: Option<&str>,
     ) -> Result<Value> {
-        let query: BTreeMap<_, _> = ["state", "limit", "cursor"]
-            .into_iter()
-            .filter_map(|key| super::query(&r.target, key).map(|v| (key, v)))
-            .collect();
+        let mut query = BTreeMap::new();
+        for key in ["state", "limit", "cursor"] {
+            if let Some(value) = super::query(&r.target, key)? {
+                query.insert(key, value);
+            }
+        }
         let states = query
             .get("state")
             .map(|s| s.split(',').collect::<Vec<_>>())
@@ -694,13 +729,8 @@ impl State {
         }) {
             return Err(invalid("/state").into());
         }
-        let limit = query
-            .get("limit")
-            .map(|s| s.parse::<i64>())
-            .transpose()
-            .map_err(|_| invalid("/limit"))?
-            .unwrap_or(50)
-            .clamp(1, 200);
+        let limit = crate::wire::page_limit(query.get("limit").map(String::as_str))
+            .map_err(|_| invalid("/limit"))?;
         let scope = json!([principal, tenant, states]).to_string();
         let cursor = match query.get("cursor") {
             Some(token) => Some(

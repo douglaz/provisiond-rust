@@ -7386,3 +7386,162 @@ With Rust 1.97.1 and PostgreSQL 18.7, the focused command
 exited 0 with 50 recorded checks and six completed steps on the tested working
 tree. The [sanitized run summary](../evidence/m12b/selection.json) records the
 source digest, timings, catalogue and provider-effect counts.
+
+### D-114. Operator billing, payables and reconciliation alarms
+
+API-66/67, WIR-53/54, STO-57, STO-61, LDG-75 and CNF-385 at the pin. Migration 0012 (schema 12,
+semantics 5) adds the append-only `provider_billing` rows, the `pay_first_invoice_payments`,
+`provider_cost_records` and `pay_first_billing_orders` read views, `alarm_episodes` and the
+`reconciliation_conditions` view, and replaces the `pay_first_attribution` view's discharge
+column (same columns, grants kept). Nothing in it backfills: each view reads only evidence the
+earlier migrations retain.
+
+**Derivation in one place.** `src/payables.rs` derives `B`, accrual, accrued months, the invoice
+true-up and the coverage check from one statement's facts (`payables::FACTS`). The billing read,
+the record verb's true-up and the headroom alarm all use it, so they cannot disagree. A paid
+pay-first order's first-unit and setup cost are excluded from accrual through
+`pay_first_order_costs.discharged` (order-scoped, CNF-385), which now follows
+`pay_first_invoice_payments`: only a confirmed full payment of the order's own invoice
+discharges it, never the total a provider read lists across the order's subscription. That
+payment counts whatever the invoice's payable verdict, so a refused invoice paid outside the
+deployment is discharged when its decoded amount is known and paid in full; customer settlement
+still requires a payable invoice. A closed
+rate outage is split by UTC month with `pricing::outage_month_shares`, each share rounded up,
+and both close writers store the sum of those shares (`pricing::outage_close_minor`), so the
+read's apportionment adds back up to the stored `native_minor` (STO-37). A currency without a
+current rate, or with an open outage, is omitted from coverage whatever the sign of its balance
+(LDG-40); an invoice for a month an open outage touches returns `true_up_minor: null`. BTC costs
+are millisatoshis under LDG-4.
+
+**Choices the specification leaves open:**
+
+- `held_sats` is an optional local-profile parameter read at startup by both services. Absent,
+  the read reports `held_sats: 0` and the engine skips the headroom alarm. There is no other
+  source of held satoshis in this prototype.
+- The LDG-20 stress leg is not implemented; it contributes 0 to `required_sats`, and the read
+  reports `complete: false` whatever else it could value. LDG-75's right-hand side includes
+  `stress_sats`, LDG-40 says the check evaluates "`LDG-20`'s stress" over the legs it can value,
+  and WIR-54 makes `required_sats` "the check's right-hand side over valued terms, not assurance
+  about omitted legs"; a check with the stress term missing is therefore incomplete, and
+  reporting it complete would present headroom as assurance, which LDG-75 forbids. Computing
+  the valued stress terms instead needs LDG-20's stress model (adverse rate, inaccessible venue,
+  every balance consumed at maximum provider cost), which this change does not build
+  (pvr-6x0m). `omitted_currencies` still lists only the currencies whose payables were not
+  valued. Valuation saturates instead of wrapping, so a leg too large to encode fails the read
+  and still exceeds any held amount for the alarm.
+- No solvency check sets or lifts `funding_health.solvency_halt`. A payables shortfall raises
+  `payables_headroom_shortfall` but does not halt top-ups or bill-increasing operations, which
+  LDG-40 and LDG-20 require (CNF-311's halt arm). The halt's gates and the read's
+  `halt_in_force` read the existing latch only. No solvency check existed before this change
+  (scope: "solvency remain unimplemented"), and a lawful lift needs the stress leg; tracked as
+  pvr-icn9 with pvr-6x0m.
+- The float is the sum of each tenant's latest ledger `balance_after`.
+- One advisory lock per provider account (class 1347572821) serializes recording for every
+  currency of the account, which is stricter than WIR-53's per account and currency. Writers on
+  two accounts do not share it; in the supported profile they still never overlap, because the
+  one API instance has one write request connection (`entry::API_WRITE_REQUESTS`), so each
+  record is validated against the deployment check including every earlier record.
+- The record verb's wire-range refusal (next item) is relative to the one snapshot its
+  transaction reads. The float, ledger costs, outage costs and pay-first discharge, which feed
+  the same totals, have other writers (funding credits, the engine) that do not take the
+  billing lock and are not refused on its account: LDG-20 and LDG-47/51 require crediting every
+  payment that arrives, and API-66 asks serialization only of the reported true-up. Taking a
+  lock shared with those writers would therefore still not bound their totals, so no
+  coordination is attempted; a later commit can push a value out of range, and every read then
+  fails closed (`500` `internal`, no number) until a void, credit or correction brings it back.
+  The guarantee is therefore relative to the recording snapshot, chosen over coordinating those
+  writers with the record verb, which could not bound their totals for the reason above. The
+  runbook and scope state it.
+- An account that is not configured is `400` `invalid_request` at `/provider_account`, for both
+  routes; the route is operator-only, so naming the field leaks nothing to a customer.
+- WIR-1a bounds every number the two routes return. The record verb refuses, with `400`
+  `invalid_request` at `/amount_minor` (`/voids_row_id` for a void) and nothing stored, a row
+  whose true-up would leave that range, or that moves any of the account's balances, accruals
+  and accrued months or the deployment's `required_sats` and `headroom_sats` out of it or
+  further out. Each value is compared before and after the row: one already out of range,
+  which only cost records could cause, may stay or shrink, so a correcting row is admitted
+  beside an unrelated overflow. A void is simulated with its target's canonical lowercase id,
+  as read from PostgreSQL, and stored with that same id, so an upper-case target cannot pass the
+  check as a no-op and then void the real row. A read whose aggregate is still out of range
+  fails as an internal error rather than return a clamped or rounded amount.
+- Only `POST` reaches record-billing; another method on its path is `501` `unsupported`.
+- `provider_order` is the order step's `vm_id`. WIR-54's `payment` is the first confirmation of
+  the order's recorded invoice in append order: the worker's paid `payment` step for that
+  invoice's payment hash (its recorded amount and the instant after the paid page arrived), or a
+  provider read that lists that invoice's own hash as paid, whether or not the invoice was
+  payable. Such a read retains `invoice_payment` with the hash, the listed amount (the decoded
+  invoice amount when the row carries none, null when neither has one) and `confirmed_at`, the
+  instant the provider's reply arrived; later reads carry the first one forward and fill in an
+  amount it lacked, keeping its `confirmed_at`. The view takes the confirmation instant from the
+  first confirmation and the amount from the first that supplies one, so a confirmation with no
+  amount is still reported (`amount_msat: null`, which WIR-54 otherwise uses for a
+  non-Lightning payment; there is no other way to show a confirmed payment of unknown amount).
+  Only a known positive invoice amount paid in full discharges. A read retained before reads
+  kept `invoice_payment` counts only if it matched a payable invoice, confirmed at its
+  `observed_at`. A read's paid total covers every payment on the subscription and is neither
+  the order's payment nor its discharge.
+- `conversion.observed_at` is the accepted observation instant at WIR-1's second precision.
+- The six alarms share the `entry::alarm` line shape (`event: "alarm"`, `component`,
+  `threshold_ms: 0`) plus a `name`, an `episode_id` and `details`. `alarm_episodes` keeps one
+  row per condition and subject while it holds, with its payload; a pass deletes written rows
+  whose condition cleared, so a recurrence alarms again. An unwritten row the pass saw clear is
+  deleted, not marked, once its line is written, so a condition that returns before the next
+  pass is a new episode rather than suppressed by the drained one. A pass commits its episodes, writes the
+  line of each stored episode not yet written, by its stored id and whether or not its
+  condition still holds, then marks it written: a stop between the two repeats the line after
+  restart with the same `episode_id` (at least once, never lost), and a written episode is not
+  repeated. The ledger audit alarm reads the `spending_health.ledger_valid` latch
+  and never runs the audit.
+- `provider_payment_unrecorded` has two triggers. (1) The order's latest decisive provider page
+  lists a paid hash other than the order's invoice (`unlinked_paid`, positive evidence of an
+  unlinked payment). Both paths retain it: a reconciliation read, and the worker's own polls,
+  which keep `unlinked_paid` and `provider_complete` on the paid `payment` step and record a
+  `payment_listing` whenever the set changes decisively, so an extra paid hash the worker saw
+  before succeeding is not lost. A complete page without such a hash clears this trigger; an
+  incomplete page without one decides nothing. The historical paid total does not decide it. A
+  read retained before reads kept `unlinked_paid` decides by whether it matched the recorded
+  invoice. (2) Any retained paid evidence (a read's `paid_seen`, or a paid `payment` step) on an
+  order with no payable verdict, such as a refused invoice paid outside the deployment. That
+  evidence is historical and the verdict is final, so a clean page never clears it; the
+  operator resolves it from the runbook.
+- Paid-undelivered needs the invoice's confirmed payment, the latest valid paid expiry retained
+  for the order's machine, in append order, at or before now (a later shorter expiry replaces a
+  longer one), and no qualifying delivery: a delivery observed before the expiry retained with
+  that same evidence. The worker records each newly observed expiry at once with its machine
+  (a `delivery_in_progress` step, with `paid_expiry`), so a stop before its final outcome loses
+  none; each paid provider read retains its own as `paid_expiry` whether or not delivery
+  qualified; a retained delivered machine's `expires` counts too. Only an instant the delivery
+  check's RFC 3339 parser accepts is an expiry: both paths store it normalized, and the view
+  orders and compares through `rfc3339_instant`, so a provider value such as `infinity` never
+  replaces a passed expiry. A provider read that observes the machine delivered before its
+  expiry retains `timely_delivery` (instant and expiry) whatever the payable verdict, while the
+  `machine` that customer settlement uses is still kept only for a payable invoice's payment.
+- A page `limit` that is a base-10 integer too large for 64 bits clamps like any other
+  out-of-range integer, here and on the customer and operator collection routes. Any query
+  value whose percent-encoding does not decode (`limit`, `cursor`, a state or status filter,
+  the operation filters, `commitments`) is `invalid_request` at that field on those routes and
+  the episode list, never the default page, page one or an unfiltered list.
+- The WIR-30 customer catalogue carries no rate fields. The exact rational, source, observation
+  and `ceil-v1` appear in the quote evidence, the accepted terms and the invoice basis.
+
+**Evidence.** Rust 1.97.1 and PostgreSQL 18.6 or 18.7, offline, simulators on loopback only. Exact-commit
+gate results for this change are reported with its pull request; this record names what each gate
+runs and claims no other run.
+
+- `bash tools/check.sh` runs the unit tests named here, including
+  `prv51_eur_invoice_ceiling_mirrors_the_lean_model_over_1000_pairs` (1,054 price and rate pairs
+  against `PayFirstPilot.priceCeilingMsat` and `ceilDiv`), the payables, outage-share, wire-range
+  and validation tests in `src/payables.rs` and `src/api/billing.rs`.
+- `bash tools/iteration.sh` runs `tests/postgres/test_billing_journey.py` (the clean BTC journey,
+  invoice-only discharge, a refused invoice paid outside the deployment and its standing
+  unrecorded-payment alarm, a refused amountless invoice whose amount arrives later, a refused
+  paid invoice delivered before its expiry, the unlinked-payment alarm's recovery and
+  recurrence through the provider workflow and its worker-path trigger, the paid expiry kept
+  across a worker stop, replaced by a later shorter one and not replaced by `infinity`, the
+  malformed limit, cursor and filter refusals, the void-case and wire-range refusals and the
+  fail-closed read, and the planted alarm journey with a pending episode written after restart
+  and its condition recurring right after) and the
+  late-payment case in `tests/postgres/test_lnvps_journey.py`. `tools/postgres.sh` does not run that suite.
+- CNF-385 is covered in part: the clean journey's paid and unpaid BTC orders and the retired EUR
+  order's read after retention. Its two-EUR-order fixture with both cost references, the
+  before-and-after-retention snapshot comparison and `limit=1` paging are not yet tested.

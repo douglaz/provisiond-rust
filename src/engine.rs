@@ -1,5 +1,6 @@
 //! OPS-15/16/21/47/49/50: prototype startup, claims and bounded shielded records.
 //! Independent create/delete dispatch and non-mutating evidence reconciliation.
+mod alarms;
 mod deletion;
 mod dispatch;
 mod listing;

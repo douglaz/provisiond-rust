@@ -17,7 +17,7 @@ async fn main() {
         let wait = startup_milliseconds(&std::env::var("PROVISIOND_STARTUP_WAIT_MS")?)?;
         // OVR-19, OPS-51 (D-94): the profile's offer-listing refresh interval is validated with
         // the rest of the profile before the startup lock, the generation advance or any claim.
-        let (refresh, sweep_interval) = entry::local_engine_intervals()?;
+        let (refresh, sweep_interval, held_sats) = entry::local_engine_intervals()?;
         entry::continue_pre_lock(&store, trace).await?;
         let engine = Engine::start(
             store,
@@ -32,7 +32,12 @@ async fn main() {
         // claim COMMIT. Keep both futures alive until whole-process exit: neither
         // a pending claim receipt nor its sent transaction is a shutdown lever.
         let dispatch = dispatch(engine.clone(), dispatcher.clone());
-        let reconciliation = reconcile(engine.clone(), dispatcher.clone(), sweep_interval);
+        let reconciliation = reconcile(
+            engine.clone(),
+            dispatcher.clone(),
+            sweep_interval,
+            held_sats,
+        );
         let listings = refresh_listings(engine.clone(), dispatcher, refresh);
         let observation = observe(engine.clone());
         let controls = test_stops(engine);
@@ -77,6 +82,7 @@ async fn reconcile(
     engine: Arc<Engine>,
     dispatcher: Arc<provisiond::engine::Dispatcher>,
     sweep_interval: Duration,
+    held_sats: Option<i64>,
 ) -> anyhow::Result<()> {
     use tokio::time::{Instant, sleep_until};
 
@@ -94,6 +100,8 @@ async fn reconcile(
         let result = async {
             if resolve {
                 engine.reconcile_operations(&dispatcher).await?;
+                // After this pass's evidence is retained, alarm each new disagreement once.
+                engine.reconciliation_alarms(held_sats).await?;
             }
             if sweep {
                 engine.sweep_accounts(&dispatcher).await?;

@@ -38,8 +38,10 @@ impl Engine {
                 ReadTiming::default(),
             )
             .await?;
+        // STO-61: a payment the page confirms is confirmed when the provider's reply arrives.
+        let replied = Utc::now();
         let page = read.unwrap_or(Value::Null);
-        let mut evidence = payment_evidence(&history, &page, started);
+        let mut evidence = payment_evidence(&history, &page, started, replied);
         let worker_progress = &history["delivery_in_progress"];
         let mut matched_in_progress = history["resolution_read"]["matched_in_progress"]
             .as_bool()
@@ -59,6 +61,12 @@ impl Engine {
             let observed_at = Utc::now();
             if let Ok(machine) = read {
                 let same_machine = matches_machine(&machine, vm, subscription);
+                // PRV-51 step 7: the provider's paid expiry, retained whether or not delivery
+                // qualified, so a paid create left undelivered past it can be detected. Only an
+                // instant the delivery check itself parses is an expiry.
+                if let Some(expiry) = instant(&machine["expires"]).filter(|_| same_machine) {
+                    evidence["paid_expiry"] = json!(expiry);
+                }
                 match provisioning_match(&machine, vm, subscription) {
                     Some(false) => matched_in_progress = false,
                     Some(true) if evidence["recorded_payment_seen"] == true => {
@@ -81,10 +89,15 @@ impl Engine {
                                 |t| started.signed_duration_since(t).num_seconds() >= bound
                             )
                 );
-                if evidence["recorded_payment_seen"] == true
-                    && delivered(&machine, vm, subscription, observed_at)
-                {
-                    evidence["machine"] = machine;
+                if delivered(&machine, vm, subscription, observed_at) {
+                    // PRV-51 step 7: a delivery observed before the paid expiry, whatever the
+                    // payable verdict, for the paid-undelivered alarm.
+                    evidence["timely_delivery"] = json!({"observed_at":observed_at,
+                        "expires":instant(&machine["expires"])});
+                    // Customer settlement uses the machine only for a payable invoice's payment.
+                    if evidence["recorded_payment_seen"] == true {
+                        evidence["machine"] = machine;
+                    }
                 }
             }
             evidence["observed_at"] = json!(observed_at);
@@ -101,12 +114,17 @@ impl Engine {
     }
 }
 
-fn payment_evidence(history: &Value, page: &Value, read_started: DateTime<Utc>) -> Value {
+fn payment_evidence(
+    history: &Value,
+    page: &Value,
+    read_started: DateTime<Utc>,
+    replied: DateTime<Utc>,
+) -> Value {
     let prior = &history["resolution_read"];
     let invoice = &history["invoice"];
-    let known_hash = invoice["decoded"]["payment_hash"]
-        .as_str()
-        .filter(|_| history["payable"]["status"] == "payable");
+    let invoice_hash = invoice["decoded"]["payment_hash"].as_str();
+    // PRV-51: only a payable invoice's payment supports customer settlement.
+    let known_hash = invoice_hash.filter(|_| history["payable"]["status"] == "payable");
     let payments = page["payments"]
         .as_array()
         .map(Vec::as_slice)
@@ -157,6 +175,37 @@ fn payment_evidence(history: &Value, page: &Value, read_started: DateTime<Utc>) 
     evidence["paid_since"] = json!(paid_since);
     evidence["paid_amount_unconfirmed"] = json!(amount_unconfirmed);
     evidence["recorded_invoice_paid"] = json!(matched);
+    // STO-61/WIR-54: the invoice's own hash shown paid is its confirmed payment whatever the
+    // payable verdict. Confirmation and amount are kept apart: the first confirmation instant
+    // stays, and an amount unknown so far is taken from the first read that supplies one.
+    let own = paid
+        .iter()
+        .find(|row| invoice_hash.is_some_and(|hash| row["id"] == hash));
+    let own_amount = own.and_then(|row| {
+        row["decoded"]["amount_msat"]
+            .as_i64()
+            .or_else(|| invoice["decoded"]["amount_msat"].as_i64())
+    });
+    evidence["invoice_payment"] = if prior["invoice_payment"].is_object() {
+        let mut first = prior["invoice_payment"].clone();
+        if first["amount_msat"].is_null() {
+            first["amount_msat"] = json!(own_amount);
+        }
+        first
+    } else {
+        own.map_or(Value::Null, |_| {
+            json!({"payment_hash":invoice_hash,"amount_msat":own_amount,"confirmed_at":replied})
+        })
+    };
+    // PRV-51: paid hashes other than the invoice's are positive evidence of an unlinked payment,
+    // kept apart from the historical total above; `provider_complete` says whether a page
+    // without one is affirmative.
+    evidence["unlinked_paid"] = json!(
+        paid.iter()
+            .filter(|row| invoice_hash.is_none_or(|hash| row["id"] != hash))
+            .map(|row| row["id"].clone())
+            .collect::<Vec<_>>()
+    );
     evidence["recorded_payment_seen"] = json!(
         matched
             || prior["recorded_invoice_paid"] == true

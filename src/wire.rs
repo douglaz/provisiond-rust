@@ -209,6 +209,22 @@ pub fn least(mut fields: Vec<String>) -> Result<(), Error> {
         Ok(())
     }
 }
+/// WIR-32: a page `limit`, 50 by default. Any base-10 integer is clamped to 1-200, including
+/// one too large for a machine integer; anything else is refused.
+pub fn page_limit(value: Option<&str>) -> Result<i64, Error> {
+    let Some(value) = value else {
+        return Ok(50);
+    };
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::field("/limit"));
+    }
+    Ok(match value.parse::<i64>() {
+        Ok(limit) => limit.clamp(1, 200),
+        Err(_) if value.starts_with('-') => 1,
+        Err(_) => 200,
+    })
+}
 pub fn unknown(v: &Value, allowed: &[&str]) -> Vec<String> {
     match v.as_object() {
         Some(m) => m

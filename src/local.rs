@@ -100,7 +100,20 @@ impl Parameters {
                 "invalid operator_resolution_limit"
             );
         }
+        // LDG-75/LDG-53: the operator's statement of held satoshis for the payables check.
+        // Absent, no headroom check runs and the billing read reports zero held.
+        if let Some(held) = p.value.get("held_sats") {
+            ensure!(
+                held.as_i64()
+                    .is_some_and(|n| (0..=crate::wire::SAFE_INTEGER).contains(&n)),
+                "invalid held_sats"
+            );
+        }
         Ok(p)
+    }
+    /// LDG-75: the stated held satoshis, if the profile states them.
+    pub fn held_sats(&self) -> Option<i64> {
+        self.value.get("held_sats").and_then(Value::as_i64)
     }
     pub fn n(&self, k: &str) -> i64 {
         self.value[k].as_i64().unwrap_or(0)

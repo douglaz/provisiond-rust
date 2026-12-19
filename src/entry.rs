@@ -90,8 +90,9 @@ pub fn local_api_store(process: Arc<Process>, trace: Trace) -> Result<Store> {
     let (read, write) = pool_sizes(API_READ_REQUESTS, API_WRITE_REQUESTS, API_PERIODIC);
     local_store_sized(process, trace, read, write)
 }
-/// OVR-19, OPS-32/51 and LDG-74: load both periodic settings before taking the startup lock.
-pub fn local_engine_intervals() -> Result<(crate::engine::ListingRefresh, Duration)> {
+/// OVR-19, OPS-32/51 and LDG-74: load both periodic settings before taking the startup lock,
+/// with the stated held satoshis the payables alarm compares against (LDG-75).
+pub fn local_engine_intervals() -> Result<(crate::engine::ListingRefresh, Duration, Option<i64>)> {
     let parameters = crate::local::Parameters::load()?;
     let sweep_seconds = parameters.n("account_sweep_seconds");
     ensure!(
@@ -108,6 +109,7 @@ pub fn local_engine_intervals() -> Result<(crate::engine::ListingRefresh, Durati
     Ok((
         crate::engine::ListingRefresh::from_parameters(&parameters)?,
         sweep_interval,
+        parameters.held_sats(),
     ))
 }
 /// The engine: its stated workers plus its periodic components.
@@ -343,6 +345,24 @@ pub fn alarm(component: &str, message: &str, threshold_ms: u64) {
         "{}",
         serde_json::json!({"event":"alarm","component":component,
         "message":message,"threshold_ms":threshold_ms,"operator_action_required":true})
+    );
+}
+
+/// The same alarm line for a reconciliation condition, with one event name per condition, the
+/// episode's stable id and the identifiers the runbook's first action needs. A line repeated
+/// after a restart carries the same `episode_id`. `docs/runbook.md` lists the names.
+pub(crate) fn named_alarm(
+    component: &str,
+    name: &str,
+    episode: &str,
+    message: &str,
+    details: &serde_json::Value,
+) {
+    eprintln!(
+        "{}",
+        serde_json::json!({"event":"alarm","component":component,"name":name,
+        "episode_id":episode,"message":message,"threshold_ms":0,
+        "operator_action_required":true,"details":details})
     );
 }
 
