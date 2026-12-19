@@ -15,10 +15,15 @@ rate that meets LDG-58 to LDG-61. This page proposes its sources and limits.
 
 - **LDG-58:** each pass takes the median of an odd number of at least three independent sources.
   Sources may not share a venue, an operator or an upstream feed. The rate in force is the lower
-  median of the accepted pass observations inside the window.
-- **LDG-59:** every source has a staleness bound. A stale source is excluded. A pass below the
-  quorum accepts nothing, and the rate never falls back to a last known value. When the window
-  yields no rate, that currency is in a rate outage.
+  median of the accepted pass observations inside the window. Each accepting pass stamps its
+  window verdict on its observation row: a rate, or null when the window is thin.
+- **LDG-59:** every source has a staleness bound, one duration for the deployment. A stale source
+  is excluded. A pass below the quorum accepts nothing, and the rate never falls back to a last
+  known value. The same bound applies to the window's newest observation, using the bound stamped
+  on that observation's own row, and is tested continuously: the instant that observation is older
+  than its bound there is no rate, whether or not a pass has run. Fewer than three observations in
+  the window, tested at the pass that computes the rate, is also no rate. When the window yields
+  no rate, that currency is in a rate outage.
 - **LDG-60:** a source outside the deviation band around the median is excluded and counts
   against the quorum. Repeated exclusion is shown to the operator.
 - **LDG-61:** the source set is fixed at deployment. No API, tenant input or database write can
@@ -28,18 +33,23 @@ rate that meets LDG-58 to LDG-61. This page proposes its sources and limits.
 
 ## Candidate sources
 
-Five spot BTC/EUR order books, each run by a different operator with its own matching engine,
-read through each venue's public, unauthenticated ticker endpoint:
+The target is five independent sources: spot BTC/EUR order books, each with its own operator and
+matching engine, read through the venue's public, unauthenticated ticker endpoint. The venues
+below are candidates, not a confirmed set. At sign-off, each must be confirmed to run its own
+order book under its own operator, sharing no venue, operator or upstream feed with another
+source (LDG-58):
 
-| Source | Instrument | Why it qualifies |
+| Candidate | Instrument | To confirm at sign-off |
 |---|---|---|
-| Kraken | XBT/EUR | Deep EUR book, regulated in the EU |
-| Bitstamp | BTC/EUR | Long-running EU venue, separate operator |
-| Coinbase Exchange | BTC-EUR | Separate operator and book |
-| Bitvavo | BTC-EUR | Large EUR-only venue |
-| Bitpanda Exchange | BTC/EUR | Separate EU operator and book |
+| Kraken | XBT/EUR | Own order book and operator |
+| Bitstamp | BTC/EUR | Own order book and operator |
+| Coinbase Exchange | BTC-EUR | Own order book and operator |
+| Bitvavo | BTC-EUR | Own order book and operator |
+| Bitpanda | BTC/EUR | Qualified: its former exchange is now run under another name, and its current trading product may route orders to other venues. Counted only if it is shown to have its own book that no other source shares; otherwise replaced |
 
-Five gives an odd count, and the quorum still holds with two sources out. Aggregators and price
+Five gives an odd count, and the quorum still holds with two sources out. If fewer than five
+candidates are confirmed, the fixed set must still be odd: five with a confirmed replacement, or
+three with a quorum of three, which tolerates no source out. Aggregators and price
 indexes (for example, index APIs that average venues) are excluded: they share upstream feeds
 with the venues above, so counting one as a separate source would break independence. A
 cross-rate (BTC/USD times a USD/EUR reference) is also excluded. It would add a second rate and
@@ -58,7 +68,8 @@ deviation band below.
 | Quorum per pass | 3 of 5 live, in-band sources | LDG-58's minimum; tolerates two outages |
 | Deviation band | 2% from the pass median | Wider than normal cross-venue spread, narrow enough to drop a broken or manipulated book |
 | Window length | 15 min | Lower median of about 15 accepted passes; one bad pass cannot move the rate |
-| Outage start | when the window holds no accepted pass | LDG-59; how long an outage may last stays each account's `max_rate_outage_seconds` (LDG-64), unchanged |
+| Outage start | continuously, the instant the window's newest observation is older than the staleness bound stamped on its own row (120 s here), or when the latest accepting pass stamped a null (thin) verdict | LDG-59; with 60 s passes, two passes in a row that accept nothing start an outage. How long an outage may last stays each account's `max_rate_outage_seconds` (LDG-64), unchanged |
+| Outage end | the first accepting pass whose stamped verdict is non-null, so its window holds at least three observations, and whose own observation is fresh; it takes effect at that pass's `accepted_at` | LDG-58's effective-time rule and LDG-64's qualifying rate return; an older observation still inside the window never ends an outage on its own |
 
 All of these are deployment configuration, read at startup and never changed at runtime
 (LDG-61, OVR-19).
@@ -66,13 +77,27 @@ All of these are deployment configuration, read at startup and never changed at 
 ## Failure behaviour
 
 - **One or two sources stale, failing or out of band:** each is excluded with a recorded reason.
-  The pass still accepts if three remain. An exclusion repeated over five passes in a row is
-  raised to the operator (LDG-60).
-- **Fewer than three remain:** the pass accepts nothing, and the rate in force holds while the
-  window still yields one. Nothing halts yet.
-- **The window yields no rate:** EUR enters a rate outage under LDG-64. New EUR sales are
-  refused, existing machines keep running, and their native cost is an operator deficiency. The
-  outage closes on the next accepting pass. Nothing falls back to an older rate.
+  An exclusion repeated over five passes in a row is raised to the operator (LDG-60). LDG-58
+  needs an odd count, so each pass narrows its sources by one fixed rule:
+  1. Drop stale and failing sources.
+  2. If an even number remain, leave out the one latest in the deployment's fixed source order.
+  3. Exclude any source more than the deviation band from the median of the sources left after
+     step 2.
+  4. If an even number remain, leave out the one latest in the fixed order again.
+  5. Accept the median of what remains if at least three remain.
+
+  A source left out only to make the count odd is recorded as such. It is not an exclusion
+  under LDG-60 and does not count towards repeated-exclusion alerts.
+- **Fewer than three remain:** the pass accepts nothing. The rate in force holds only while the
+  window still yields one: the newest accepted observation must still be inside its stamped
+  120 s bound. Nothing halts yet.
+- **The window yields no rate:** EUR enters a rate outage under LDG-64. That happens as soon as
+  the newest accepted observation passes its stamped bound, even with older accepted
+  observations still inside the 15-minute window and before any pass runs, or when an accepting
+  pass stamps a thin window. New EUR sales are refused, existing machines keep running, and
+  their native cost is an operator deficiency. The outage closes only at an accepting pass with a
+  fresh observation and a non-null verdict, as in the limits above. Nothing falls back to an
+  older rate.
 - **All sources agree on a wrong price** (a common upstream error): this is outside what a median
   can catch. The pilot's per-invoice and window ceilings stay as the backstop, and the operator
   can pull the stop lever.
@@ -81,8 +106,8 @@ All of these are deployment configuration, read at startup and never changed at 
 
 ## Running cost
 
-- **Fees:** none expected. All five tickers are public and free at this poll rate. Confirm
-  this against each venue's current terms at sign-off.
+- **Fees:** none expected, on the assumption that each confirmed source's ticker is public and
+  free at this poll rate. Confirm this against each venue's current terms at sign-off.
 - **Traffic:** five HTTPS requests a minute, about 7,200 a day, a few kilobytes each: under
   100 MB a month.
 - **Compute and storage:** one pass a minute in the existing engine. One STO-49 observation row
