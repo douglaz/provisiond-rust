@@ -222,10 +222,11 @@ CROSS JOIN LATERAL (
 ) costs;
 GRANT SELECT ON provisiond.pay_first_billing_orders TO app;
 
--- One alarm per condition episode. A row exists while its condition holds; the engine's
--- monitor deletes it when the condition clears, so a recurrence alarms again. The row keeps
--- the alarm's payload under a stable id until its line is written, so an episode committed by
--- a pass that stopped before writing it is alarmed by the next pass, after a restart too.
+-- One alarm per condition episode. A row exists while its condition holds or its line is
+-- unwritten; the engine's monitor deletes a written row when the condition clears, so a
+-- recurrence alarms again. The row keeps the alarm's payload under a stable id until its line
+-- is written, so an episode committed by a pass that stopped before writing it is alarmed by
+-- the next pass under that id, after a restart too, even if its condition has cleared.
 CREATE TABLE provisiond.alarm_episodes (
     id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
     name text NOT NULL,

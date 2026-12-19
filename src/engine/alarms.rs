@@ -28,10 +28,11 @@ fn message(name: &str) -> &'static str {
 
 impl Engine {
     /// Evaluate every condition in one transaction and keep one `alarm_episodes` row per
-    /// condition that holds, with its payload. A condition that clears loses its row, so a
-    /// recurrence alarms again. After that commit, write each episode whose line is not yet
-    /// written and then mark it written, so a stop between the two repeats the line with the
-    /// same episode id rather than losing it. The ledger audit is not repeated: its latched
+    /// condition that holds, with its payload. A condition that clears loses its row once its
+    /// line is written, so a recurrence alarms again. After that commit, write each episode whose
+    /// line is not yet written, whether or not its condition still holds, and then mark it
+    /// written, so a stop between the two repeats the line with the same episode id rather than
+    /// losing it. The ledger audit is not repeated: its latched
     /// `spending_health.ledger_valid` is the condition. Headroom uses the billing read's
     /// derivation and runs only when the profile states held satoshis.
     pub async fn reconciliation_alarms(&self, held_sats: Option<i64>) -> Result<()> {
@@ -70,17 +71,23 @@ impl Engine {
                                 "omitted_currencies":check.omitted}}));
                         }
                     }
-                    // Pending rows: this pass's new episodes and any whose line is unwritten.
+                    // Pending rows: this pass's new episodes and every stored episode whose line
+                    // is unwritten, by its persisted id, even if its condition has since cleared.
+                    // Only an episode whose line is written ends when its condition clears.
                     let pending = tx
                         .rows(
                             "WITH current AS (SELECT DISTINCT ON (name,subject) name,subject,details
                                 FROM jsonb_to_recordset($1::text::jsonb) AS c(name text,subject text,details jsonb)),
-                             cleared AS (DELETE FROM provisiond.alarm_episodes e WHERE NOT EXISTS (
-                                SELECT 1 FROM current c WHERE c.name=e.name AND c.subject=e.subject)),
-                             pending AS (INSERT INTO provisiond.alarm_episodes AS e(name,subject,details)
+                             cleared AS (DELETE FROM provisiond.alarm_episodes e WHERE e.alerted_at IS NOT NULL
+                                AND NOT EXISTS (SELECT 1 FROM current c WHERE c.name=e.name AND c.subject=e.subject)),
+                             raised AS (INSERT INTO provisiond.alarm_episodes AS e(name,subject,details)
                                 SELECT name,subject,details FROM current
                                 ON CONFLICT (name,subject) DO UPDATE SET details=EXCLUDED.details
-                                WHERE e.alerted_at IS NULL RETURNING e.id,e.name,e.subject,e.details)
+                                WHERE e.alerted_at IS NULL RETURNING e.id,e.name,e.subject,e.details),
+                             pending AS (SELECT id,name,subject,details FROM raised UNION ALL
+                                SELECT id,name,subject,details FROM provisiond.alarm_episodes e
+                                WHERE e.alerted_at IS NULL AND NOT EXISTS (
+                                    SELECT 1 FROM current c WHERE c.name=e.name AND c.subject=e.subject))
                              SELECT COALESCE(jsonb_agg(jsonb_build_object('id',id,'name',name,'details',details)
                                 ORDER BY name,subject),'[]')::text FROM pending",
                             &[&Value::Array(current).to_string()],
