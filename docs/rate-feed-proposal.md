@@ -68,7 +68,7 @@ deviation band below.
 | Quorum per pass | 3 of 5 live, in-band sources | LDG-58's minimum; tolerates two outages |
 | Deviation band | 2% from the pass median | Wider than normal cross-venue spread, narrow enough to drop a broken or manipulated book |
 | Window length | 15 min | Lower median of about 15 accepted passes; one bad pass cannot move the rate |
-| Outage start | continuously, the instant the window's newest observation is older than the staleness bound stamped on its own row (120 s here), or when the latest accepting pass stamped a null (thin) verdict | LDG-59; with 60 s passes, two passes in a row that accept nothing start an outage. How long an outage may last stays each account's `max_rate_outage_seconds` (LDG-64), unchanged |
+| Outage start | continuously, the instant the window holds no accepted observation (at startup too), or its newest observation is older than the staleness bound stamped on its own row (120 s here), or the latest accepting pass stamped a null (thin) verdict | LDG-59; measured by the stamped age and verdict, never by counting missed polls. How long an outage may last stays each account's `max_rate_outage_seconds` (LDG-64), unchanged |
 | Outage end | the first accepting pass whose stamped verdict is non-null, so its window holds at least three observations, and whose own observation is fresh; it takes effect at that pass's `accepted_at` | LDG-58's effective-time rule and LDG-64's qualifying rate return; an older observation still inside the window never ends an outage on its own |
 
 All of these are deployment configuration, read at startup and never changed at runtime
@@ -79,15 +79,18 @@ All of these are deployment configuration, read at startup and never changed at 
 - **One or two sources stale, failing or out of band:** each is excluded with a recorded reason.
   An exclusion repeated over five passes in a row is raised to the operator (LDG-60). LDG-58
   needs an odd count, so each pass narrows its sources by one fixed rule:
-  1. Drop stale and failing sources.
+  1. Drop stale and failing sources. If fewer than three remain, the pass accepts nothing and
+     stops here.
   2. If an even number remain, leave out the one latest in the deployment's fixed source order.
-  3. Exclude any source more than the deviation band from the median of the sources left after
-     step 2.
-  4. If an even number remain, leave out the one latest in the fixed order again.
-  5. Accept the median of what remains if at least three remain.
+  3. Take the median of the sources left after step 2 as the reference. Exclude any source more
+     than the deviation band from it, including a source left out in step 2.
+  4. If fewer than three remain, the pass accepts nothing. If an even number remain, leave out
+     the one latest in the fixed order again.
+  5. Accept the median of what remains: an odd count of at least three.
 
-  A source left out only to make the count odd is recorded as such. It is not an exclusion
-  under LDG-60 and does not count towards repeated-exclusion alerts.
+  A source left out only to make the count odd, and inside the band, is recorded as such. It is
+  not an exclusion under LDG-60 and does not count towards repeated-exclusion alerts. A source
+  outside the band is always recorded as an exclusion, even when step 2 also left it out.
 - **Fewer than three remain:** the pass accepts nothing. The rate in force holds only while the
   window still yields one: the newest accepted observation must still be inside its stamped
   120 s bound. Nothing halts yet.
