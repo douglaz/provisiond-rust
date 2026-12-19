@@ -7449,8 +7449,9 @@ are millisatoshis under LDG-4.
   lock shared with those writers would therefore still not bound their totals, so no
   coordination is attempted; a later commit can push a value out of range, and every read then
   fails closed (`500` `internal`, no number) until a void, credit or correction brings it back.
-  This is the resolution the spec text supports between the two offered; the runbook and scope
-  say so.
+  The guarantee is therefore relative to the recording snapshot, chosen over coordinating those
+  writers with the record verb, which could not bound their totals for the reason above. The
+  runbook and scope state it.
 - An account that is not configured is `400` `invalid_request` at `/provider_account`, for both
   routes; the route is operator-only, so naming the field leaks nothing to a customer.
 - WIR-1a bounds every number the two routes return. The record verb refuses, with `400`
