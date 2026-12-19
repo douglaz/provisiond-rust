@@ -32,9 +32,11 @@ impl Engine {
     /// line is written, so a recurrence alarms again. After that commit, write each episode whose
     /// line is not yet written, whether or not its condition still holds, and then mark it
     /// written, so a stop between the two repeats the line with the same episode id rather than
-    /// losing it. The ledger audit is not repeated: its latched
-    /// `spending_health.ledger_valid` is the condition. Headroom uses the billing read's
-    /// derivation and runs only when the profile states held satoshis.
+    /// losing it. An episode this pass saw clear is retired instead of marked once its line is
+    /// written, so its condition recurring before the next pass is a new episode. The ledger
+    /// audit is not repeated: its latched `spending_health.ledger_valid` is the condition.
+    /// Headroom uses the billing read's derivation and runs only when the profile states held
+    /// satoshis.
     pub async fn reconciliation_alarms(&self, held_sats: Option<i64>) -> Result<()> {
         self.database.ensure_new_work()?;
         let component = self.database.periodic_component();
@@ -84,12 +86,12 @@ impl Engine {
                                 SELECT name,subject,details FROM current
                                 ON CONFLICT (name,subject) DO UPDATE SET details=EXCLUDED.details
                                 WHERE e.alerted_at IS NULL RETURNING e.id,e.name,e.subject,e.details),
-                             pending AS (SELECT id,name,subject,details FROM raised UNION ALL
-                                SELECT id,name,subject,details FROM provisiond.alarm_episodes e
+                             pending AS (SELECT id,name,subject,details,false AS clear FROM raised UNION ALL
+                                SELECT id,name,subject,details,true FROM provisiond.alarm_episodes e
                                 WHERE e.alerted_at IS NULL AND NOT EXISTS (
                                     SELECT 1 FROM current c WHERE c.name=e.name AND c.subject=e.subject))
-                             SELECT COALESCE(jsonb_agg(jsonb_build_object('id',id,'name',name,'details',details)
-                                ORDER BY name,subject),'[]')::text FROM pending",
+                             SELECT COALESCE(jsonb_agg(jsonb_build_object('id',id,'name',name,'details',details,
+                                'clear',clear) ORDER BY name,subject),'[]')::text FROM pending",
                             &[&Value::Array(current).to_string()],
                         )
                         .await?;
@@ -97,23 +99,29 @@ impl Engine {
                 })
             })
             .await?;
-        let mut written = Vec::new();
+        let (mut written, mut retired) = (Vec::new(), Vec::new());
         for alarm in raised.as_array().context("raised alarms")? {
             let name = alarm["name"].as_str().context("alarm name")?;
             let id = alarm["id"].as_str().context("episode id")?;
             crate::entry::named_alarm("engine", name, id, message(name), &alarm["details"]);
-            written.push(id.to_owned());
+            if alarm["clear"] == true {
+                retired.push(id.to_owned());
+            } else {
+                written.push(id.to_owned());
+            }
         }
-        if written.is_empty() {
+        if written.is_empty() && retired.is_empty() {
             return Ok(());
         }
         self.transaction(&component, move |tx| {
-            let written = written.clone();
+            let (written, retired) = (written.clone(), retired.clone());
             Box::pin(async move {
                 tx.rows(
-                    "UPDATE provisiond.alarm_episodes SET alerted_at=transaction_timestamp()
+                    "WITH retired AS (DELETE FROM provisiond.alarm_episodes
+                        WHERE id::text=ANY($2) AND alerted_at IS NULL RETURNING id)
+                     UPDATE provisiond.alarm_episodes SET alerted_at=transaction_timestamp()
                      WHERE id::text=ANY($1) AND alerted_at IS NULL",
-                    &[&written],
+                    &[&written, &retired],
                 )
                 .await?;
                 Ok(())
