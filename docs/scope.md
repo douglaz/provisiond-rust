@@ -73,8 +73,9 @@ payer reads one view that withholds a pilot invoice while the pilot is off.
 The operator listener records provider invoices, payments and voids and reads each
 account's billing: derived balance, accrual by UTC month, deployment headroom against
 an optional stated `held_sats`, and every retained pay-first order's attribution. The
-LDG-20 stress leg is not implemented. The engine raises six named reconciliation alarms,
-each once per episode. The [runbook](runbook.md) covers the loopback stack; the
+LDG-20 stress leg is not implemented. The engine raises six named reconciliation alarms
+from current evidence, each once per episode; an episode whose line a stopped engine did not
+write is written after restart under the same episode id. The [runbook](runbook.md) covers the loopback stack; the
 [rate-feed proposal](rate-feed-proposal.md) is unbuilt.
 [D-114](decisions.md#d-114-operator-billing-payables-and-reconciliation-alarms).
 

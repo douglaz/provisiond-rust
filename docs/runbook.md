@@ -13,8 +13,8 @@ simulator and every payment is a test payment.
 
 You need:
 
-- a running stack, deployed as in [release](release.md), with the operator listener on
-  (`PROVISIOND_OPERATOR_LISTEN`, for example `127.0.0.1:8081`);
+- a running stack, deployed as in [release](release.md), with the operator listener on: its
+  `host:port` is the API unit's `PROVISIOND_OPERATOR_LISTEN` value;
 - an operator token named in the `PROVISIOND_OPERATOR_AUTHORITY` file (API-4). Admin
   principals may act on any tenant; others act only within their scope;
 - `curl` and `jq`;
@@ -25,7 +25,8 @@ Set these in your shell. Read the token from its file without printing it, and n
 token into a ticket or chat:
 
 ```sh
-OP=http://127.0.0.1:8081
+OPERATOR_LISTEN=host:port                   # placeholder: the API unit's PROVISIOND_OPERATOR_LISTEN
+OP="http://$OPERATOR_LISTEN"
 TOKEN=$(cat /path/to/operator-token-file)   # placeholder: use your token file
 auth() { printf 'Authorization: Bearer %s' "$TOKEN"; }
 ```
@@ -178,6 +179,15 @@ Mistakes are corrected with a void, never by editing:
 - A row can be voided once. A second void of it is refused with `409`, `reason: "state"`.
 - A void of a void, or of a row of another account or currency, is refused with `400` and the
   pointer `/voids_row_id`.
+- Every amount the API returns is an integer within ±(2⁵³−1) (WIR-1a). A row that would put
+  its true-up, the account's balance, accrual or a month's amount, or the deployment's
+  `required_sats` outside that range is refused with `400` at `/amount_minor` (at
+  `/voids_row_id` for a void) and nothing is stored. Check the amount and its minor unit.
+
+Do not record a pay-first order's invoice or its payment here. The retained order already
+accounts for both: its confirmed payment discharges its own first-unit and setup cost, and the
+pair must not be re-entered as a monthly invoice and payment (LDG-75). Record a separate
+provider credit note under its own reference.
 
 ## Read provider billing
 
@@ -199,30 +209,38 @@ The read (API-67, WIR-54) uses one snapshot and calls no provider:
   deployment-wide: never add it up across accounts.
 - `pay_first_orders`: every pay-first order of the account, even after its operation row was
   pruned, with the provider order, payment hash, decoded invoice amount, native amount, accepted
-  conversion (`null` for BTC), first confirmed payment, and the ledger entry or deficiency that
-  carries its first-unit and setup costs. Large amounts here are decimal strings.
+  conversion (`null` for BTC), the first confirmed payment of its own invoice, and the ledger
+  entry or deficiency that carries its first-unit and setup costs. Large amounts here are
+  decimal strings.
 
-A paid pay-first order discharges its own cost only. An unpaid order in the same month stays in
-`accrued_months` until a provider invoice covers that month.
+A pay-first order's cost is discharged only by a confirmed full payment of its own invoice: the
+worker's paid record for that invoice's payment hash, or a provider read that lists that invoice
+as paid. Other payments on the same provider subscription do not discharge it and are not shown
+as its payment; they raise `provider_payment_unrecorded`. An unpaid order in the same month stays
+in `accrued_months` until a provider invoice covers that month.
 
 ## Alarms
 
 Each reconciliation alarm is one JSON line on the engine's standard error:
 
 ```json
-{"event":"alarm","component":"engine","name":"spend_window_ceiling","message":"...","threshold_ms":0,
- "operator_action_required":true,"details":{"provider_account":"lab","operation_id":"...","reason":"daily_ceiling"}}
+{"event":"alarm","component":"engine","name":"spend_window_ceiling","episode_id":"...","message":"...",
+ "threshold_ms":0,"operator_action_required":true,
+ "details":{"provider_account":"lab","operation_id":"...","reason":"daily_ceiling"}}
 ```
 
-The engine checks after each resolve pass. Each condition alarms once per episode: it does not
-repeat while the condition holds, including across restarts, and alarms again only if it clears
-and comes back. The open episodes are in `provisiond.alarm_episodes`.
+The engine checks after each resolve pass, from the current evidence: a later provider read that
+settles a condition clears it. Each condition alarms once per episode: it does not repeat while
+the condition holds and alarms again only if it clears and comes back. The open episodes are in
+`provisiond.alarm_episodes`. The engine commits an episode before writing its line and marks it
+written afterwards, so an engine stopped between the two writes the line again after restart
+with the same `episode_id`. Treat two lines with one `episode_id` as one alarm.
 
 | `name` | Meaning | First action |
 |---|---|---|
-| `provider_payment_unrecorded` | The provider shows a payment on this order that no payable decision or recorded payment of ours matches. | Pull the lever. Read the order in the billing read and the payer's own record. If our payer paid it, find why the record is missing; if not, treat it as a payment from outside and escalate. |
+| `provider_payment_unrecorded` | The provider's latest read shows a payment on this order's subscription that no payable decision or recorded payment of ours matches, or a paid total above the order's invoice. | Pull the lever. Read the order in the billing read and the payer's own record. If our payer paid it, find why the record is missing; if not, treat it as a payment from outside and escalate. |
 | `provider_credit_or_saved_method` | The provider account has a saved payment method, or provider credit set to apply automatically. The worker refused to invoice. | Remove the saved method or turn off automatic credit at the provider. Then resolve the order (usually `absent` or `abandoned`). |
-| `paid_undelivered_past_expiry` | A confirmed payment, no machine delivered to the customer, and the paid period has ended. | Resolve the create from the provider's record. Record the provider's invoice and any refund as billing rows. The cost appears as an operator deficiency. |
+| `paid_undelivered_past_expiry` | The order's invoice is confirmed paid, the paid expiry the provider records for its machine (`details.paid_expiry`) has passed, and no delivery was observed before it. | Resolve the create from the provider's record. Reconcile the payment and cost against the retained pay-first order. Record any separate provider credit note under its own reference. |
 | `payables_headroom_shortfall` | Held satoshis are below customer balances plus what is owed to providers. `details` has both numbers and any omitted currencies. | Pull the lever on accounts that buy. Check the billing read for unrecorded invoices or payments, then add funds or correct `held_sats`. |
 | `ledger_audit_mismatch` | The ledger audit found a mismatch and latched spending off (LDG-70). Spending stays stopped. | Do not restart to clear it: the latch persists. Keep the database, collect the audit output, and escalate. Repair is an offline operator task. |
 | `spend_window_ceiling` | A pay-first invoice was refused because it would cross the UTC day or month ceiling (`details.reason`). | Nothing was paid. Decide whether the order should proceed in the next window or be resolved `abandoned`. Change a ceiling only by a reviewed configuration change. |
