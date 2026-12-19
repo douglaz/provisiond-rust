@@ -348,13 +348,21 @@ pub fn alarm(component: &str, message: &str, threshold_ms: u64) {
     );
 }
 
-/// The same alarm line for a reconciliation condition, with one event name per condition and
-/// the identifiers the runbook's first action needs. `docs/runbook.md` lists the names.
-pub(crate) fn named_alarm(component: &str, name: &str, message: &str, details: &serde_json::Value) {
+/// The same alarm line for a reconciliation condition, with one event name per condition, the
+/// episode's stable id and the identifiers the runbook's first action needs. A line repeated
+/// after a restart carries the same `episode_id`. `docs/runbook.md` lists the names.
+pub(crate) fn named_alarm(
+    component: &str,
+    name: &str,
+    episode: &str,
+    message: &str,
+    details: &serde_json::Value,
+) {
     eprintln!(
         "{}",
         serde_json::json!({"event":"alarm","component":component,"name":name,
-        "message":message,"threshold_ms":0,"operator_action_required":true,"details":details})
+        "episode_id":episode,"message":message,"threshold_ms":0,
+        "operator_action_required":true,"details":details})
     );
 }
 

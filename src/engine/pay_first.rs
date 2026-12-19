@@ -436,6 +436,7 @@ async fn after_order(
     // PRV-51 step 7: bound provider I/O without cancelling a store transaction.
     let deadline = tokio::time::Instant::now() + delivery;
     let mut matched_in_progress = false;
+    let mut paid_expiry = Value::Null;
     let delivery_error = loop {
         match steps
             .call("/get", json!({"external_id":vm}), Some(deadline))
@@ -443,6 +444,9 @@ async fn after_order(
         {
             Ok(machine) => {
                 let observed_at = steps.now();
+                if matches_machine(&machine, vm, subscription) && machine["expires"].is_string() {
+                    paid_expiry = machine["expires"].clone();
+                }
                 if tokio::time::Instant::now() < deadline
                     && delivered(&machine, vm, subscription, observed_at)
                 {
@@ -487,12 +491,12 @@ async fn after_order(
             break failure("timeout", "LNVPS delivery bound elapsed");
         }
     };
-    steps
-        .record(
-            "delivery",
-            json!({"status":"unconfirmed","error":delivery_error.0}),
-        )
-        .await?;
+    // PRV-51 step 7: keep the provider's paid expiry with the undelivered outcome.
+    let mut unconfirmed = json!({"status":"unconfirmed","error":delivery_error.0});
+    if paid_expiry.is_string() {
+        unconfirmed["paid_expiry"] = paid_expiry;
+    }
+    steps.record("delivery", unconfirmed).await?;
     Err(delivery_error.into())
 }
 

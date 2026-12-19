@@ -27,11 +27,13 @@ fn message(name: &str) -> &'static str {
 }
 
 impl Engine {
-    /// Evaluate every condition in one transaction, keep one `alarm_episodes` row per
-    /// condition that holds, and alarm only for rows this pass inserted. A condition that
-    /// clears loses its row, so a recurrence alarms again. The ledger audit is not repeated:
-    /// its latched `spending_health.ledger_valid` is the condition. Headroom uses the billing
-    /// read's derivation and runs only when the profile states held satoshis.
+    /// Evaluate every condition in one transaction and keep one `alarm_episodes` row per
+    /// condition that holds, with its payload. A condition that clears loses its row, so a
+    /// recurrence alarms again. After that commit, write each episode whose line is not yet
+    /// written and then mark it written, so a stop between the two repeats the line with the
+    /// same episode id rather than losing it. The ledger audit is not repeated: its latched
+    /// `spending_health.ledger_valid` is the condition. Headroom uses the billing read's
+    /// derivation and runs only when the profile states held satoshis.
     pub async fn reconciliation_alarms(&self, held_sats: Option<i64>) -> Result<()> {
         self.database.ensure_new_work()?;
         let component = self.database.periodic_component();
@@ -68,28 +70,48 @@ impl Engine {
                                 "omitted_currencies":check.omitted}}));
                         }
                     }
-                    let raised = tx
+                    // Pending rows: this pass's new episodes and any whose line is unwritten.
+                    let pending = tx
                         .rows(
                             "WITH current AS (SELECT DISTINCT ON (name,subject) name,subject,details
                                 FROM jsonb_to_recordset($1::text::jsonb) AS c(name text,subject text,details jsonb)),
                              cleared AS (DELETE FROM provisiond.alarm_episodes e WHERE NOT EXISTS (
                                 SELECT 1 FROM current c WHERE c.name=e.name AND c.subject=e.subject)),
-                             raised AS (INSERT INTO provisiond.alarm_episodes(name,subject)
-                                SELECT name,subject FROM current ON CONFLICT DO NOTHING RETURNING name,subject)
-                             SELECT COALESCE(jsonb_agg(jsonb_build_object('name',c.name,'details',c.details)
-                                ORDER BY c.name,c.subject),'[]')::text
-                             FROM raised r JOIN current c USING (name,subject)",
+                             pending AS (INSERT INTO provisiond.alarm_episodes AS e(name,subject,details)
+                                SELECT name,subject,details FROM current
+                                ON CONFLICT (name,subject) DO UPDATE SET details=EXCLUDED.details
+                                WHERE e.alerted_at IS NULL RETURNING e.id,e.name,e.subject,e.details)
+                             SELECT COALESCE(jsonb_agg(jsonb_build_object('id',id,'name',name,'details',details)
+                                ORDER BY name,subject),'[]')::text FROM pending",
                             &[&Value::Array(current).to_string()],
                         )
                         .await?;
-                    Ok(serde_json::from_str::<Value>(&raised[0].get::<_, String>(0))?)
+                    Ok(serde_json::from_str::<Value>(&pending[0].get::<_, String>(0))?)
                 })
             })
             .await?;
+        let mut written = Vec::new();
         for alarm in raised.as_array().context("raised alarms")? {
             let name = alarm["name"].as_str().context("alarm name")?;
-            crate::entry::named_alarm("engine", name, message(name), &alarm["details"]);
+            let id = alarm["id"].as_str().context("episode id")?;
+            crate::entry::named_alarm("engine", name, id, message(name), &alarm["details"]);
+            written.push(id.to_owned());
         }
-        Ok(())
+        if written.is_empty() {
+            return Ok(());
+        }
+        self.transaction(&component, move |tx| {
+            let written = written.clone();
+            Box::pin(async move {
+                tx.rows(
+                    "UPDATE provisiond.alarm_episodes SET alerted_at=transaction_timestamp()
+                     WHERE id::text=ANY($1) AND alerted_at IS NULL",
+                    &[&written],
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
     }
 }

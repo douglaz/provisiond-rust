@@ -223,28 +223,43 @@ CROSS JOIN LATERAL (
 GRANT SELECT ON provisiond.pay_first_billing_orders TO app;
 
 -- One alarm per condition episode. A row exists while its condition holds; the engine's
--- monitor deletes it when the condition clears, so a recurrence alarms again.
+-- monitor deletes it when the condition clears, so a recurrence alarms again. The row keeps
+-- the alarm's payload under a stable id until its line is written, so an episode committed by
+-- a pass that stopped before writing it is alarmed by the next pass, after a restart too.
 CREATE TABLE provisiond.alarm_episodes (
+    id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
     name text NOT NULL,
     subject text NOT NULL,
+    details jsonb NOT NULL DEFAULT '{}',
     raised_at timestamptz NOT NULL DEFAULT transaction_timestamp(),
+    alerted_at timestamptz,
     PRIMARY KEY (name, subject)
 );
 GRANT SELECT, INSERT, DELETE ON provisiond.alarm_episodes TO app;
+GRANT UPDATE (details, alerted_at) ON provisiond.alarm_episodes TO app;
 
 -- Reconciliation conditions the books and the provider's record can disagree on. Headroom
 -- is computed by the engine from the same derivation as the billing read.
 CREATE VIEW provisiond.reconciliation_conditions AS
--- Provider payment evidence that matches no payable verdict for this order's invoice.
+-- Provider payment evidence that matches no payable verdict for this order's invoice, judged
+-- on the latest provider read: a payment the read does not match to the recorded invoice, or a
+-- paid total above that invoice's amount.
 SELECT 'provider_payment_unrecorded'::text AS name,p.operation_id::text AS subject,
        jsonb_build_object('provider_account',p.provider_account,'operation_id',p.operation_id) AS details
 FROM provisiond.pay_first_orders p
-WHERE EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
-                AND s.step='resolution_read' AND s.outcome->>'paid_seen'='true'
-                AND s.outcome->>'recorded_payment_seen' IS DISTINCT FROM 'true')
-   OR (EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
-                 AND ((s.step='payment' AND s.outcome->>'status'='paid')
-                      OR (s.step='resolution_read' AND s.outcome->>'paid_seen'='true')))
+LEFT JOIN LATERAL (
+    SELECT s.outcome FROM provisiond.pay_first_steps s
+    WHERE s.operation_id=p.operation_id AND s.step='resolution_read' ORDER BY s.sequence DESC LIMIT 1
+) r ON true
+LEFT JOIN provisiond.pay_first_steps invoice ON invoice.operation_id=p.operation_id AND invoice.step='invoice'
+WHERE (r.outcome->>'paid_seen'='true'
+       AND (r.outcome->>'recorded_payment_seen' IS DISTINCT FROM 'true'
+            OR (jsonb_typeof(r.outcome->'paid_msat')='number'
+                AND jsonb_typeof(invoice.outcome->'decoded'->'amount_msat')='number'
+                AND (r.outcome->>'paid_msat')::numeric>(invoice.outcome->'decoded'->>'amount_msat')::numeric)))
+   OR ((r.outcome->>'paid_seen'='true'
+        OR EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
+                     AND s.step='payment' AND s.outcome->>'status'='paid'))
        AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_decisions d
                        WHERE d.operation_id=p.operation_id AND d.status='payable')
        AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
@@ -257,20 +272,29 @@ FROM provisiond.pay_first_steps s JOIN provisiond.pay_first_orders p ON p.operat
 WHERE (s.step='saved_payment_methods' AND s.outcome->>'empty'='false')
    OR (s.step IN ('credit_setting','provider_credit') AND s.outcome->>'auto_apply'='true')
 UNION ALL
--- PRV-51 step 7: confirmed payment, no customer first-unit debit, and the paid expiry the
--- provider recorded for the machine has passed.
-SELECT 'paid_undelivered_past_expiry',a.operation_id::text,
-       jsonb_build_object('provider_account',a.provider_account,'operation_id',a.operation_id,
+-- PRV-51 step 7: a confirmed payment of the order's invoice, the latest paid expiry the provider
+-- recorded for its machine has passed, and no retained delivery evidence was observed before it.
+-- The worker and the provider reads retain that expiry whether or not delivery qualified.
+SELECT 'paid_undelivered_past_expiry',p.operation_id::text,
+       jsonb_build_object('provider_account',p.provider_account,'operation_id',p.operation_id,
                           'paid_expiry',provisiond.wire_time(e.expires))
-FROM provisiond.pay_first_attribution a
+FROM provisiond.pay_first_orders p
+JOIN provisiond.pay_first_invoice_payments pay ON pay.operation_id=p.operation_id
 CROSS JOIN LATERAL (
-    SELECT max(provisiond.try_timestamptz(s.outcome->'machine'->>'expires')) AS expires
+    SELECT max(provisiond.try_timestamptz(CASE WHEN jsonb_typeof(s.outcome->'paid_expiry')='string'
+                                               THEN s.outcome->>'paid_expiry'
+                                               ELSE s.outcome->'machine'->>'expires' END)) AS expires
     FROM provisiond.pay_first_steps s
-    WHERE s.operation_id=a.operation_id AND jsonb_typeof(s.outcome->'machine'->'expires')='string'
+    WHERE s.operation_id=p.operation_id
+      AND (jsonb_typeof(s.outcome->'paid_expiry')='string'
+           OR jsonb_typeof(s.outcome->'machine'->'expires')='string')
 ) e
-WHERE (a.paid_msat IS NOT NULL OR a.discharged) AND e.expires<=clock_timestamp()
-  AND NOT EXISTS (SELECT 1 FROM provisiond.ledger_entries l WHERE l.tenant_id=a.tenant_id
-                  AND l.idempotency_key='first_unit_debit:'||a.operation_id)
+WHERE e.expires<=clock_timestamp()
+  AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
+                  AND ((s.step='delivery' AND s.outcome->>'status'='delivered'
+                        AND provisiond.try_timestamptz(s.outcome->>'read_at')<e.expires)
+                       OR (s.step='resolution_read' AND jsonb_typeof(s.outcome->'machine')='object'
+                           AND provisiond.try_timestamptz(s.outcome->>'observed_at')<e.expires)))
 UNION ALL
 -- LDG-70: the audit path's latched mismatch; the audit is not repeated here.
 SELECT 'ledger_audit_mismatch','deployment','{}'::jsonb

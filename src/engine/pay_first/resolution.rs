@@ -59,6 +59,11 @@ impl Engine {
             let observed_at = Utc::now();
             if let Ok(machine) = read {
                 let same_machine = matches_machine(&machine, vm, subscription);
+                // PRV-51 step 7: the provider's paid expiry, retained whether or not delivery
+                // qualified, so a paid create left undelivered past it can be detected.
+                if same_machine && machine["expires"].is_string() {
+                    evidence["paid_expiry"] = machine["expires"].clone();
+                }
                 match provisioning_match(&machine, vm, subscription) {
                     Some(false) => matched_in_progress = false,
                     Some(true) if evidence["recorded_payment_seen"] == true => {
