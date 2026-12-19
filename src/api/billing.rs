@@ -321,10 +321,7 @@ impl State {
             None
         };
         let pool = payables::pool(&facts, self.p.held_sats().unwrap_or(0))?;
-        let readable = |rows: &[payables::Row]| {
-            payables::read(account, &payables::derive(rows, &costs), &pool).is_ok()
-        };
-        let before = readable(&rows);
+        let before = payables::derive(&rows, &costs);
         rows.push(payables::Row {
             id: String::new(),
             account: account.to_owned(),
@@ -334,7 +331,7 @@ impl State {
             period: body["billing_period"].as_str().map(str::to_owned),
             voids: body["voids_row_id"].as_str().map(str::to_owned),
         });
-        if before && !readable(&rows) {
+        if payables::leaves_wire_range(account, &before, &payables::derive(&rows, &costs), &pool) {
             return Err(refused().into());
         }
         let row = tx.rows("INSERT INTO provisiond.provider_billing AS b(provider_account,currency,kind,amount_minor,provider_ref,billing_period,occurred_at,voids_row_id,operator_ref) VALUES($1,$2,$3,$4,$5,$6,$7::text::timestamptz,$8::text::uuid,$9) RETURNING b.id::text,provisiond.provider_billing_row(b)::text",&[&account,&currency,&kind,&body["amount_minor"].as_i64(),&body["provider_ref"].as_str(),&body["billing_period"].as_str(),&body["occurred_at"].as_str(),&body["voids_row_id"].as_str(),&body["operator_ref"].as_str()]).await?;

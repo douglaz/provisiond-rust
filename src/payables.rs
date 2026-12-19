@@ -271,6 +271,46 @@ fn wire(n: i128) -> Result<i64> {
     Ok(n)
 }
 
+/// `WIR-1a`: every value an account's billing read encodes, keyed, with the deployment check.
+fn read_values(account: &str, legs: &BTreeMap<Key, Leg>, pool: &Pool) -> BTreeMap<String, i128> {
+    let mut values = BTreeMap::new();
+    for ((_, currency), leg) in legs.iter().filter(|((a, _), _)| a == account) {
+        values.insert(format!("{currency}/balance"), leg.balance);
+        values.insert(format!("{currency}/accrual"), leg.accrual);
+        for (period, amount) in &leg.accrued {
+            values.insert(format!("{currency}/{period}"), *amount);
+        }
+    }
+    let required = coverage(legs, pool).required_sats;
+    values.insert("required_sats".into(), required);
+    values.insert(
+        "headroom_sats".into(),
+        (i128::from(pool.held_sats) - required).max(0),
+    );
+    values
+}
+
+/// `WIR-1a`: whether a recorded row moves any value the account's read encodes out of the wire
+/// range, or further out. A value already outside it may stay or shrink, so a correcting row is
+/// admitted beside an unrelated overflow while a new or worsening one is not.
+pub(crate) fn leaves_wire_range(
+    account: &str,
+    before: &BTreeMap<Key, Leg>,
+    after: &BTreeMap<Key, Leg>,
+    pool: &Pool,
+) -> bool {
+    let outside = |value: i128| value.abs() > i128::from(crate::wire::SAFE_INTEGER);
+    let before = read_values(account, before, pool);
+    read_values(account, after, pool)
+        .into_iter()
+        .any(|(key, value)| {
+            outside(value)
+                && before
+                    .get(&key)
+                    .is_none_or(|old| !outside(*old) || value.abs() > old.abs())
+        })
+}
+
 /// `WIR-54`'s `currencies` for one account and its deployment-wide `coverage`.
 pub(crate) fn read(
     account: &str,
@@ -696,6 +736,38 @@ mod tests {
             true_up(&[], &costs, &key(), "2026-01", safe - 10, now()).unwrap(),
             Some(safe)
         );
+    }
+
+    /// WIR-1a: beside an unrelated overflow, a row that newly leaves the range or worsens an
+    /// overflow is refused and a correcting row is admitted; the deployment check counts too.
+    #[test]
+    fn wir1a_record_refuses_only_new_or_worse_overflows() {
+        let safe = crate::wire::SAFE_INTEGER;
+        let pool = |rates: &[(&str, (i128, i128))]| Pool {
+            held_sats: 0,
+            float_sats: 0,
+            rates: rates.iter().map(|(c, r)| ((*c).to_owned(), *r)).collect(),
+            halt: false,
+        };
+        let costs = [Cost {
+            currency: "USD".into(),
+            ..cost("2026-01", safe + 1)
+        }];
+        let refused = |before: &[Row], row: Row, pool: &Pool| {
+            let after = [before, &[row]].concat();
+            leaves_wire_range("a", &derive(before, &costs), &derive(&after, &costs), pool)
+        };
+        let bound = row("e1", "invoice", Some(safe), Some("2026-01"));
+        assert!(!refused(&[], bound.clone(), &pool(&[])));
+        let past = row("e2", "invoice", Some(1), Some("2026-02"));
+        assert!(refused(std::slice::from_ref(&bound), past, &pool(&[])));
+        let credit = Row {
+            currency: "USD".into(),
+            ..row("u1", "invoice", Some(-2), Some("2026-03"))
+        };
+        assert!(!refused(std::slice::from_ref(&bound), credit, &pool(&[])));
+        // Valued at 1,000 sats per minor unit, the in-range EUR balance overflows the check.
+        assert!(refused(&[], bound, &pool(&[("EUR", (1000, 1))])));
     }
 
     /// STO-37/LDG-75: the close writers store the sum of the monthly shares the read derives,
