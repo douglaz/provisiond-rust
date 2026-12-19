@@ -15,7 +15,7 @@ CREATE TABLE provisiond.provider_billing (
     created_at timestamptz NOT NULL DEFAULT transaction_timestamp(),
     CHECK ((kind='invoice' AND amount_minor IS NOT NULL AND provider_ref IS NOT NULL
             AND billing_period IS NOT NULL AND voids_row_id IS NULL)
-        OR (kind='payment' AND amount_minor>0 AND provider_ref IS NOT NULL
+        OR (kind='payment' AND amount_minor IS NOT NULL AND amount_minor>0 AND provider_ref IS NOT NULL
             AND billing_period IS NULL AND voids_row_id IS NULL)
         OR (kind='void' AND amount_minor IS NULL AND provider_ref IS NULL
             AND billing_period IS NULL AND voids_row_id IS NOT NULL))
