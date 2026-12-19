@@ -1,0 +1,97 @@
+# Rate-feed proposal (for sign-off; nothing is built)
+
+**Status:** proposal only. No code, configuration or dependency in this repository implements it.
+The owner signs off, amends or rejects it before any ingestion work starts.
+
+## Problem
+
+Customer prices are in satoshis. Providers bill in their own currency, here EUR. The customer
+rate window (LDG-58) holds no EUR observation today, so EUR offers are sold only through the
+capped internal pilot. That pilot uses the provider's own exchange rate, recorded with the
+order and never entering the customer window (OVR-20). A customer EUR sale path needs a BTC/EUR
+rate that meets LDG-58 to LDG-61. This page proposes its sources and limits.
+
+## What the specification already fixes
+
+- **LDG-58:** each pass takes the median of an odd number of at least three independent sources.
+  Sources may not share a venue, an operator or an upstream feed. The rate in force is the lower
+  median of the accepted pass observations inside the window.
+- **LDG-59:** every source has a staleness bound. A stale source is excluded. A pass below the
+  quorum accepts nothing, and the rate never falls back to a last known value. When the window
+  yields no rate, that currency is in a rate outage.
+- **LDG-60:** a source outside the deviation band around the median is excluded and counts
+  against the quorum. Repeated exclusion is shown to the operator.
+- **LDG-61:** the source set is fixed at deployment. No API, tenant input or database write can
+  change it.
+- **LDG-64:** during an outage, machines keep running, usage is metered in the native currency
+  and absorbed by the operator, and nothing is billed later at a different rate.
+
+## Candidate sources
+
+Five spot BTC/EUR order books, each run by a different operator with its own matching engine,
+read through each venue's public, unauthenticated ticker endpoint:
+
+| Source | Instrument | Why it qualifies |
+|---|---|---|
+| Kraken | XBT/EUR | Deep EUR book, regulated in the EU |
+| Bitstamp | BTC/EUR | Long-running EU venue, separate operator |
+| Coinbase Exchange | BTC-EUR | Separate operator and book |
+| Bitvavo | BTC-EUR | Large EUR-only venue |
+| Bitpanda Exchange | BTC/EUR | Separate EU operator and book |
+
+Five gives an odd count, and the quorum still holds with two sources out. Aggregators and price
+indexes (for example, index APIs that average venues) are excluded: they share upstream feeds
+with the venues above, so counting one as a separate source would break independence. A
+cross-rate (BTC/USD times a USD/EUR reference) is also excluded. It would add a second rate and
+its own staleness to every observation.
+
+Before sign-off, the owner should confirm each venue's terms allow automated reads of the
+public ticker at the proposed rate. Each venue's book depth should also be checked against the
+deviation band below.
+
+## Proposed limits
+
+| Setting | Proposal | Reason |
+|---|---|---|
+| Poll interval | 60 s per source, all sources in the same pass | Matches the engine's periodic passes; well inside public rate limits |
+| Staleness bound per source | 120 s from the venue's own trade or ticker timestamp | Two missed polls exclude a source; a venue that stops trading drops out |
+| Quorum per pass | 3 of 5 live, in-band sources | LDG-58's minimum; tolerates two outages |
+| Deviation band | 2% from the pass median | Wider than normal cross-venue spread, narrow enough to drop a broken or manipulated book |
+| Window length | 15 min | Lower median of about 15 accepted passes; one bad pass cannot move the rate |
+| Outage start | when the window holds no accepted pass | LDG-59; how long an outage may last stays each account's `max_rate_outage_seconds` (LDG-64), unchanged |
+
+All of these are deployment configuration, read at startup and never changed at runtime
+(LDG-61, OVR-19).
+
+## Failure behaviour
+
+- **One or two sources stale, failing or out of band:** each is excluded with a recorded reason.
+  The pass still accepts if three remain. An exclusion repeated over five passes in a row is
+  raised to the operator (LDG-60).
+- **Fewer than three remain:** the pass accepts nothing, and the rate in force holds while the
+  window still yields one. Nothing halts yet.
+- **The window yields no rate:** EUR enters a rate outage under LDG-64. New EUR sales are
+  refused, existing machines keep running, and their native cost is an operator deficiency. The
+  outage closes on the next accepting pass. Nothing falls back to an older rate.
+- **All sources agree on a wrong price** (a common upstream error): this is outside what a median
+  can catch. The pilot's per-invoice and window ceilings stay as the backstop, and the operator
+  can pull the stop lever.
+- **Source set changes** (a venue closes or fails independence): a new release with a new fixed
+  set, never a runtime edit.
+
+## Running cost
+
+- **Fees:** none expected. All five tickers are public and free at this poll rate. Confirm
+  this against each venue's current terms at sign-off.
+- **Traffic:** five HTTPS requests a minute, about 7,200 a day, a few kilobytes each: under
+  100 MB a month.
+- **Compute and storage:** one pass a minute in the existing engine. One STO-49 observation row
+  per accepted pass is about 525,600 rows a year, plus per-source exclusion records.
+- **Operator time:** reviewing repeated-exclusion alerts, and a release when a venue changes its
+  endpoint or closes. Estimate a few hours a quarter.
+
+## Out of scope here
+
+The build itself: fetching, parsing, recording, exclusion alerts, the customer EUR sale path,
+and the tests that would prove LDG-58 to LDG-61 and LDG-64. Each needs its own milestone after
+sign-off.

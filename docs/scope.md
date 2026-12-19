@@ -66,10 +66,17 @@ no exchange-rate dependency; creates admitted in micro-BTC keep their identity.
 A pay-first order's account, order, invoice, payment and conversion evidence
 stays resolvable after its operation row is pruned. A confirmed payment
 discharges only its own order's cost, derived at read time, and a payment that
-arrives after resolution is valued once without a customer debit. The monthly
-provider invoice stream and the payables balance are not implemented. The
+arrives after resolution is valued once without a customer debit. The
 payer reads one view that withholds a pilot invoice while the pilot is off.
 [D-111](decisions.md#d-111-retained-pay-first-attribution-millisatoshi-btc-and-the-pilot-flag).
+
+The operator listener records provider invoices, payments and voids and reads each
+account's billing: derived balance, accrual by UTC month, deployment headroom against
+an optional stated `held_sats`, and every retained pay-first order's attribution. The
+LDG-20 stress leg is not implemented. The engine raises six named reconciliation alarms,
+each once per episode. The [runbook](runbook.md) covers the loopback stack; the
+[rate-feed proposal](rate-feed-proposal.md) is unbuilt.
+[D-114](decisions.md#d-114-operator-billing-payables-and-reconciliation-alarms).
 
 ## What exists
 
@@ -79,7 +86,7 @@ payer reads one view that withholds a pilot invoice while the pilot is off.
 | Local service behaviour | Loopback customer HTTP funding/create subset, common simulated rail ingestion and automatic healthy assignment, ordered local create dispatch and verified atomic settlement. The supported path and its limits are described below. | demonstrated subset; [W4 evidence](../evidence/w4/report.md) |
 | Simulator-only behaviour | Deterministic acceptance/reply pause hooks and Rust simulator entries; verified-create outcomes drive the atomic settlement primitive, without real provider/rail drivers. Simulator evidence is never substituted for provider evidence. | simulator paths implemented |
 | Unsupported behaviour | Everything in "Not supported in this profile" below, and every v1 requirement not marked implemented or demonstrated in `docs/conformance-map.md`. | by design |
-| Production work not yet attempted | Real-provider drivers, rescue installation, every operation kind beyond the first slice, a customer UI, security review, key custody, billing operations, separate-host deployment rehearsal, production operator runbooks. | not attempted |
+| Production work not yet attempted | Real-provider drivers, rescue installation, every operation kind beyond the first slice, a customer UI, security review, key custody, billing operations beyond recording and reading provider billing, separate-host deployment rehearsal, production operator runbooks (the [runbook](runbook.md) covers only the loopback prototype). | not attempted |
 
 ## Operating assumptions
 

@@ -7386,3 +7386,57 @@ With Rust 1.97.1 and PostgreSQL 18.7, the focused command
 exited 0 with 50 recorded checks and six completed steps on the tested working
 tree. The [sanitized run summary](../evidence/m12b/selection.json) records the
 source digest, timings, catalogue and provider-effect counts.
+
+### D-114. Operator billing, payables and reconciliation alarms
+
+API-66/67, WIR-53/54, STO-57, STO-61, LDG-75 and CNF-385 at the pin. Migration 0012 (schema 12,
+semantics 5) adds the append-only `provider_billing` rows, the `provider_cost_records` and
+`pay_first_billing_orders` read views, `alarm_episodes` and the `reconciliation_conditions`
+view. Nothing in it backfills: each view reads only evidence the earlier migrations retain.
+
+**Derivation in one place.** `src/payables.rs` derives `B`, accrual, accrued months, the invoice
+true-up and the coverage check from one statement's facts (`payables::FACTS`). The billing read,
+the record verb's true-up and the headroom alarm all use it, so they cannot disagree. A paid
+pay-first order's first-unit and setup cost are excluded from accrual through
+`pay_first_order_costs.discharged` (order-scoped, CNF-385). A closed rate outage is split by UTC
+month with `pricing::native_elapsed` (moved from deletion, unchanged) and each month's share
+rounds up. An open outage leaves its currency omitted from coverage and an invoice for a month
+it touches returns `true_up_minor: null`. BTC costs are millisatoshis under LDG-4.
+
+**Choices the specification leaves open:**
+
+- `held_sats` is an optional local-profile parameter read at startup by both services. Absent,
+  the read reports `held_sats: 0` and the engine skips the headroom alarm. There is no other
+  source of held satoshis in this prototype.
+- The LDG-20 stress leg is not implemented; it contributes 0 to `required_sats`.
+- The float is the sum of each tenant's latest ledger `balance_after`.
+- One advisory lock per provider account (class 1347572821) serializes recording for every
+  currency of the account, which is stricter than WIR-53's per account and currency.
+- An account that is not configured is `400` `invalid_request` at `/provider_account`, for both
+  routes; the route is operator-only, so naming the field leaks nothing to a customer.
+- `provider_order` is the order step's `vm_id`. Confirmed payments are the worker's paid
+  `payment` step and provider reads that state a paid amount or list the recorded invoice as paid,
+  the same evidence `pay_first_attribution` accepts. A read that lists the invoice as paid with no
+  total reports the decoded invoice amount. `confirmed_at` is the read instant when recorded,
+  otherwise the step's recording instant.
+- `conversion.observed_at` is the accepted observation instant at WIR-1's second precision.
+- The six alarms share the `entry::alarm` line shape (`event: "alarm"`, `component`,
+  `threshold_ms: 0`) plus a `name` and `details`. `alarm_episodes` keeps one row per condition
+  and subject while it holds; a pass deletes rows whose condition cleared, so a recurrence alarms
+  again, and a restart alarms nothing new. The ledger audit alarm reads the
+  `spending_health.ledger_valid` latch and never runs the audit. Paid-undelivered uses the
+  latest provider expiry retained in the order's steps.
+- The WIR-30 customer catalogue carries no rate fields. The exact rational, source, observation
+  and `ceil-v1` appear in the quote evidence, the accepted terms and the invoice basis.
+
+**Evidence.** Rust 1.97.1 and PostgreSQL 18.6, offline, simulators on loopback only:
+
+- `bash tools/check.sh` exited 0 on each commit of this change.
+- `python3 -m unittest discover -s tests/postgres -p 'test_billing_journey.py'` exited 0
+  (2 tests): the clean BTC journey and the planted alarm journey.
+- `python3 -m unittest discover -s tests/postgres -p 'test_lnvps_journey.py' -k
+  test_late_payment_after_uncertain` exited 0 (1 test): the retired EUR order's link, accepted
+  rational and late payment in the billing read.
+- `prv51_eur_invoice_ceiling_mirrors_the_lean_model_over_1000_pairs` checks 1,054 price and rate
+  pairs against `PayFirstPilot.priceCeilingMsat` and `ceilDiv`. With the ceiling replaced by
+  truncation it failed on the first rounded pair.
