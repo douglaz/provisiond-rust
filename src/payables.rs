@@ -230,7 +230,8 @@ fn ceil_div(n: i128, d: i128) -> i128 {
 /// at zero before valuation; BTC uses the millisatoshi identity. A currency with no current
 /// rate, or with an open outage row on any account, is omitted whatever its balance (`LDG-40`),
 /// never valued at a last rate. The additional `LDG-20` stress leg is not implemented here and
-/// contributes nothing.
+/// contributes nothing. Valuation saturates rather than wraps, so a sum too large to encode
+/// still exceeds every held amount and fails the read (`WIR-1a`).
 pub(crate) fn coverage(legs: &BTreeMap<Key, Leg>, pool: &Pool) -> Coverage {
     let outage: BTreeSet<&str> = legs
         .iter()
@@ -253,7 +254,7 @@ pub(crate) fn coverage(legs: &BTreeMap<Key, Leg>, pool: &Pool) -> Coverage {
             continue;
         };
         if leg.balance > 0 {
-            required += ceil_div(leg.balance * num, den);
+            required = required.saturating_add(ceil_div(leg.balance.saturating_mul(num), den));
         }
     }
     Coverage {
@@ -336,8 +337,11 @@ pub(crate) fn read(
     }
     let check = coverage(legs, pool);
     let held = i128::from(pool.held_sats);
+    // LDG-40/LDG-75: `LDG-20`'s stress leg is part of the right-hand side and is never computed
+    // here, so the check is never complete; omitted currencies are reported beside it.
     let body = json!({"held_sats":pool.held_sats,"required_sats":wire(check.required_sats)?,
-        "headroom_sats":wire((held - check.required_sats).max(0))?,"complete":check.omitted.is_empty(),
+        "headroom_sats":wire((held - check.required_sats).max(0))?,
+        "complete":false,
         "omitted_currencies":check.omitted,"halt_in_force":pool.halt,"scope":"deployment"});
     Ok((json!(currencies), body, check))
 }
@@ -723,6 +727,44 @@ mod tests {
         );
         let (_, body, _) = read("a", &derive(&rows, &[]), &pool).unwrap();
         assert_eq!(body["complete"], false);
+    }
+
+    /// LDG-40/LDG-75/WIR-54: the check's right-hand side carries LDG-20's stress leg, which is
+    /// not computed here, so the read is never complete, even with every currency valued.
+    #[test]
+    fn ldg40_read_is_incomplete_while_the_stress_leg_is_omitted() {
+        let rows = [row("e", "invoice", Some(10), Some("2026-01"))];
+        let pool = Pool {
+            held_sats: 100,
+            float_sats: 3,
+            rates: BTreeMap::from([("EUR".to_owned(), (1, 1))]),
+            halt: false,
+        };
+        let (_, body, check) = read("a", &derive(&rows, &[]), &pool).unwrap();
+        assert!(check.omitted.is_empty());
+        assert_eq!(
+            (body["complete"].clone(), body["required_sats"].clone()),
+            (json!(false), json!(13))
+        );
+    }
+
+    /// WIR-1a: valuation never wraps; a leg too large to value fails the read and still exceeds
+    /// any held amount, so the alarm comparison stays right.
+    #[test]
+    fn wir1a_valuation_saturates_and_fails_the_read() {
+        let huge = Leg {
+            balance: i128::MAX / 2,
+            ..Leg::default()
+        };
+        let legs = BTreeMap::from([(key(), huge)]);
+        let pool = Pool {
+            held_sats: i64::MAX,
+            float_sats: 0,
+            rates: BTreeMap::from([("EUR".to_owned(), (4, 1))]),
+            halt: false,
+        };
+        assert!(coverage(&legs, &pool).required_sats > i128::from(i64::MAX));
+        assert!(read("b", &legs, &pool).is_err());
     }
 
     /// WIR-1a: a true-up outside the wire's integer range is refused before it is stored.
