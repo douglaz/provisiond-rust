@@ -44,7 +44,9 @@ impl Engine {
                                 "SELECT jsonb_build_object('conditions',(SELECT COALESCE(jsonb_agg(
                                     jsonb_build_object('name',name,'subject',subject,'details',details)),'[]')
                                     FROM provisiond.reconciliation_conditions),'facts',{})::text",
-                                payables::FACTS
+                                // The payables facts scan every cost record and tenant balance:
+                                // read them only when there is a stated holding to compare.
+                                if held_sats.is_some() { payables::FACTS } else { "null" }
                             ),
                             &[],
                         )
