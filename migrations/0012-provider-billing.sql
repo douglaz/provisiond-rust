@@ -64,8 +64,11 @@ GRANT EXECUTE ON FUNCTION provisiond.try_timestamptz(text) TO PUBLIC;
 
 -- LDG-75/WIR-54/STO-61: the first confirmed payment of the order's recorded invoice, in append
 -- order: the worker's paid record for that invoice's payment hash, or a provider read that lists
--- that invoice itself as paid. Other payments on the same subscription are not this invoice's
--- payment; the reconciliation conditions below keep them visible.
+-- that invoice itself as paid, whatever its payable verdict, with the amount and the instant the
+-- provider's reply arrived. A read retained before reads kept that evidence counts only when it
+-- matched a payable invoice, confirmed at its observation. Other payments on the same
+-- subscription are not this invoice's payment; the reconciliation conditions below keep them
+-- visible.
 CREATE VIEW provisiond.pay_first_invoice_payments AS
 SELECT p.operation_id,first.amount_msat,first.confirmed_at,
        first.amount_msat::numeric>=(invoice.outcome->'decoded'->>'amount_msat')::numeric AS discharges
@@ -75,15 +78,27 @@ JOIN provisiond.pay_first_steps invoice ON invoice.operation_id=p.operation_id A
     AND jsonb_typeof(invoice.outcome->'decoded'->'payment_hash')='string'
 CROSS JOIN LATERAL (
     SELECT CASE WHEN s.step='payment' THEN s.outcome->>'amount_msat'
+                WHEN own.payment IS NOT NULL THEN own.payment->>'amount_msat'
                 ELSE invoice.outcome->'decoded'->>'amount_msat' END AS amount_msat,
-           COALESCE(provisiond.try_timestamptz(s.outcome->>'read_at'),s.recorded_at) AS confirmed_at
+           COALESCE(provisiond.try_timestamptz(CASE WHEN s.step='payment' THEN s.outcome->>'read_at'
+                                                    WHEN own.payment IS NOT NULL THEN own.payment->>'confirmed_at'
+                                                    ELSE s.outcome->>'observed_at' END),
+                    s.recorded_at) AS confirmed_at
     FROM provisiond.pay_first_steps s
+    CROSS JOIN LATERAL (SELECT CASE WHEN s.step='resolution_read'
+                                     AND jsonb_typeof(s.outcome->'invoice_payment')='object'
+                                     AND s.outcome->'invoice_payment'->>'payment_hash'
+                                         =invoice.outcome->'decoded'->>'payment_hash'
+                                     AND s.outcome->'invoice_payment'->>'amount_msat' ~ '^(0|[1-9][0-9]*)$'
+                                THEN s.outcome->'invoice_payment' END AS payment) own
     WHERE s.operation_id=p.operation_id
       AND ((s.step='payment' AND s.outcome->>'status'='paid'
             AND s.outcome->>'amount_msat' ~ '^(0|[1-9][0-9]*)$'
             AND COALESCE(s.outcome->>'payment_hash',invoice.outcome->'decoded'->>'payment_hash')
                 =invoice.outcome->'decoded'->>'payment_hash')
-           OR (s.step='resolution_read' AND s.outcome->>'recorded_invoice_paid'='true'))
+           OR own.payment IS NOT NULL
+           OR (s.step='resolution_read' AND s.outcome->>'recorded_invoice_paid'='true'
+               AND NOT s.outcome ? 'invoice_payment'))
     ORDER BY s.sequence LIMIT 1
 ) first;
 GRANT SELECT ON provisiond.pay_first_invoice_payments TO app;
@@ -242,22 +257,25 @@ GRANT UPDATE (details, alerted_at) ON provisiond.alarm_episodes TO app;
 -- Reconciliation conditions the books and the provider's record can disagree on. Headroom
 -- is computed by the engine from the same derivation as the billing read.
 CREATE VIEW provisiond.reconciliation_conditions AS
--- Provider payment evidence that matches no payable verdict for this order's invoice, judged
--- on the latest provider read: a payment the read does not match to the recorded invoice, or a
--- paid total above that invoice's amount.
+-- Provider payment evidence that matches no payable verdict for this order's invoice. The
+-- latest decisive provider read judges it: a read listing a paid hash other than the invoice's
+-- is positive evidence of an unlinked payment; a complete read without one clears it; an
+-- incomplete read without one decides nothing. A read retained before reads kept those paid
+-- identities decides by whether it matched the recorded invoice.
 SELECT 'provider_payment_unrecorded'::text AS name,p.operation_id::text AS subject,
        jsonb_build_object('provider_account',p.provider_account,'operation_id',p.operation_id) AS details
 FROM provisiond.pay_first_orders p
 LEFT JOIN LATERAL (
     SELECT s.outcome FROM provisiond.pay_first_steps s
-    WHERE s.operation_id=p.operation_id AND s.step='resolution_read' ORDER BY s.sequence DESC LIMIT 1
+    WHERE s.operation_id=p.operation_id AND s.step='resolution_read'
+      AND (jsonb_typeof(s.outcome->'unlinked_paid') IS DISTINCT FROM 'array'
+           OR jsonb_array_length(s.outcome->'unlinked_paid')>0
+           OR s.outcome->>'provider_complete'='true')
+    ORDER BY s.sequence DESC LIMIT 1
 ) r ON true
-LEFT JOIN provisiond.pay_first_steps invoice ON invoice.operation_id=p.operation_id AND invoice.step='invoice'
-WHERE (r.outcome->>'paid_seen'='true'
-       AND (r.outcome->>'recorded_payment_seen' IS DISTINCT FROM 'true'
-            OR (jsonb_typeof(r.outcome->'paid_msat')='number'
-                AND jsonb_typeof(invoice.outcome->'decoded'->'amount_msat')='number'
-                AND (r.outcome->>'paid_msat')::numeric>(invoice.outcome->'decoded'->>'amount_msat')::numeric)))
+WHERE CASE WHEN jsonb_typeof(r.outcome->'unlinked_paid')='array'
+           THEN jsonb_array_length(r.outcome->'unlinked_paid')>0
+           ELSE r.outcome->>'paid_seen'='true' AND r.outcome->>'recorded_payment_seen' IS DISTINCT FROM 'true' END
    OR ((r.outcome->>'paid_seen'='true'
         OR EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
                      AND s.step='payment' AND s.outcome->>'status'='paid'))
