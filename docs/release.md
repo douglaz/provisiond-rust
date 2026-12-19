@@ -22,15 +22,21 @@ Before this procedure, or any start of a component, uses a database that a build
    # For multiple logins, for example: export PROVISIOND_APPLICATION_ROLES=app,worker
    # Set NEW_RELEASE to the installed release directory containing bin/.
    # Set APP_ENV and MIGRATOR_ENV to private shell-compatible KEY=value files.
-   # Set OPERATOR_DATABASE_URL to the bootstrap administrator connection.
+   # Set OPERATOR_SERVICE to the libpq service name of the bootstrap administrator connection,
+   # and STANDBY_OPERATOR_SERVICE to the standby administrator connection's service name.
    # Set PRIMARY_DATA, STANDBY_DATA, PRIMARY_LOG, STANDBY_LOG to owned paths.
    : "${NEW_RELEASE:?}" "${APP_ENV:?}" "${MIGRATOR_ENV:?}"
-   : "${OPERATOR_DATABASE_URL:?}" "${PRIMARY_DATA:?}" "${STANDBY_DATA:?}"
+   : "${OPERATOR_SERVICE:?}" "${PRIMARY_DATA:?}" "${STANDBY_DATA:?}"
    : "${PRIMARY_LOG:?}" "${STANDBY_LOG:?}"
    # Preserve the exact original postmaster options from the owned inventory.
    # Define empty strings only when every setting is already in postgresql.conf.
    : "${PRIMARY_SERVER_OPTIONS?}" "${STANDBY_SERVER_OPTIONS?}"
    ```
+
+   Define each service (host, port, dbname, user) in `~/.pg_service.conf` and keep its password
+   in `~/.pgpass` with mode `0600`, or use peer authentication on the local socket. The service
+   name carries no secret. Never pass a password-bearing connection URL to `psql` as an
+   argument: while it runs, its arguments are visible to every local user.
 
    OVR-18/19 and STO-55: high-volume events go to per-instance append files to avoid
    journald's per-user rate limit suppressing alarms and fatal/refusal diagnostics on stderr.
@@ -163,7 +169,7 @@ Before this procedure, or any start of a component, uses a database that a build
 3. **Disable application login and drain old sessions.** As the bootstrap administrator:
 
    ```sh
-   psql "$OPERATOR_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v app_role="$APP_ROLE" <<'SQL'
+   psql "service=$OPERATOR_SERVICE" -X -v ON_ERROR_STOP=1 -v app_role="$APP_ROLE" <<'SQL'
    SET synchronous_commit=on;
    ALTER ROLE :"app_role" NOLOGIN;
    SELECT rolname,rolcanlogin FROM pg_roles WHERE rolname=:'app_role';
@@ -179,7 +185,7 @@ Before this procedure, or any start of a component, uses a database that a build
    # Only if stopped:
    pg_ctl -D "$STANDBY_DATA" -l "$STANDBY_LOG" -o "$STANDBY_SERVER_OPTIONS" start -w -t 60
    # Only if replay was explicitly paused (as administrator on that standby):
-   # psql "$STANDBY_OPERATOR_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT pg_wal_replay_resume()'
+   # psql "service=$STANDBY_OPERATOR_SERVICE" -X -v ON_ERROR_STOP=1 -c 'SELECT pg_wal_replay_resume()'
    ```
 
    For pg_ctl status, exit 0 means running and exit 3 means stopped; other statuses require
@@ -203,7 +209,7 @@ Before this procedure, or any start of a component, uses a database that a build
    for every configured login if the inventory differs. Require exit 0:
 
    ```sh
-   psql "$OPERATOR_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v app_role="$APP_ROLE" <<'SQL'
+   psql "service=$OPERATOR_SERVICE" -X -v ON_ERROR_STOP=1 -v app_role="$APP_ROLE" <<'SQL'
    SELECT COALESCE((SELECT NOT rolcanlogin FROM pg_roles WHERE rolname=:'app_role'),false)
      AND NOT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename=:'app_role') AS offline_ready \gset
    \if :offline_ready
@@ -255,8 +261,8 @@ Before this procedure, or any start of a component, uses a database that a build
 6. **Verify the completed release, re-enable login, then start engine and API in order.**
 
    ```sh
-   psql "$OPERATOR_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT version,semantics,stop_order,contract_step,rollback_floor FROM provisiond.schema_migrations ORDER BY version'
-   psql "$OPERATOR_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v app_role="$APP_ROLE" <<'SQL'
+   psql "service=$OPERATOR_SERVICE" -X -v ON_ERROR_STOP=1 -c 'SELECT version,semantics,stop_order,contract_step,rollback_floor FROM provisiond.schema_migrations ORDER BY version'
+   psql "service=$OPERATOR_SERVICE" -X -v ON_ERROR_STOP=1 -v app_role="$APP_ROLE" <<'SQL'
    SET synchronous_commit=on;
    ALTER ROLE :"app_role" LOGIN;
    SQL

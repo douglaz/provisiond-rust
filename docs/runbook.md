@@ -28,6 +28,8 @@ token into a ticket or chat:
 OPERATOR_LISTEN=host:port                   # placeholder: the API unit's PROVISIOND_OPERATOR_LISTEN
 OP="http://$OPERATOR_LISTEN"
 TOKEN=$(cat /path/to/operator-token-file)   # placeholder: use your token file
+ENGINE_UNIT=provisiond-engine@local.service # the units named in the release
+API_UNIT=provisiond-api@local.service
 auth() { printf 'Authorization: Bearer %s\n' "$TOKEN"; }
 ```
 
@@ -61,11 +63,20 @@ released. Existing machines keep running, are still read, and can still be delet
 1. For the pay-first pilot, stop the external payer first. It reads only the payable view, so
    with orders stopped it receives no new invoice, but an invoice it already holds is still
    payable until it expires. Treat a payment it had already sent as in flight, and reconcile it
-   before the payer runs again. Then stop the engine, then the API:
+   before the payer runs again. Then stop the engine, then the API. The units declare no
+   ordering between them, so one `systemctl stop` naming both gives no ordering guarantee. Stop them
+   one at a time: `systemctl stop` waits for the stop to finish, and the engine must be
+   inactive before the API stops:
 
    ```sh
-   systemctl --user stop "$ENGINE_UNIT" "$API_UNIT"
+   systemctl --user stop "$ENGINE_UNIT" &&
+     test "$(systemctl --user show --property=ActiveState --value "$ENGINE_UNIT")" = inactive &&
+     systemctl --user stop "$API_UNIT" &&
+     test "$(systemctl --user show --property=ActiveState --value "$API_UNIT")" = inactive &&
+     echo stopped
    ```
+
+   Go on only when it prints `stopped`.
 
 2. As the schema owner, list the accounts that should stop buying. When unsure, include every
    account that buys. Before first disabling each account, record whether its `allow_orders`
@@ -88,9 +99,15 @@ released. Existing machines keep running, are still read, and can still be delet
    account on the list with `allow_orders` false; a misspelled or missing name returns no row.
    Then start the API, then the engine. Both read the descriptor at startup. Leave the external
    payer stopped.
-4. Check: `auth | curl -s -H @- "$OP/v1/providers" | jq` shows each account, and a test create
-   pinned to each one with `provider_account` is refused with `kind: "unsupported"` and
-   `capability: "provision_virtual"`.
+4. Check: `auth | curl -s -H @- "$OP/v1/providers" | jq` shows each account. For each account on
+   the list, set `ACCOUNT` to its name and list its own offer ids with
+   `(set -o pipefail; auth | curl -fsS -H @- "$OP/v1/providers/$ACCOUNT/offers" | jq -e '[.offers[].id]')`,
+   and use its output only when it exits 0. Send a test create with one of those ids as `offer` and `provider_account` set to `$ACCOUNT`. It must
+   be refused with `kind: "unsupported"` and `capability: "provision_virtual"`. An
+   `offer_not_sellable` refusal does not prove the stop: an offer that is not in the named
+   account's listing is refused before the capability check runs, so repeat with an id from that
+   listing. Only when the listing command exits 0 and prints `[]` is the listing empty; then
+   record that the stop could not be checked this way.
 
 To lift the lever, first document the cause. Stop the services as in step 1 and keep the external
 payer stopped. Use the `UPDATE` from step 2 with `'true'` and list only the accounts recorded as

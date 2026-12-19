@@ -63,7 +63,7 @@ class ReleaseRunbook(unittest.TestCase):
                 env['PROVISIOND_APPLICATION_ROLES'] = inventory
             if prepare:
                 env.update({name: str(root / name.lower()) for name in (
-                    'APP_ENV', 'OPERATOR_DATABASE_URL', 'PRIMARY_DATA',
+                    'APP_ENV', 'OPERATOR_SERVICE', 'PRIMARY_DATA',
                     'STANDBY_DATA', 'PRIMARY_LOG', 'STANDBY_LOG')})
                 env.update(PRIMARY_SERVER_OPTIONS='', STANDBY_SERVER_OPTIONS='')
             script = (shell_block(1, 'sh') if prepare else '') + shell_block(5, 'bash')

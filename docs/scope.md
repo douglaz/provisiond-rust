@@ -80,7 +80,10 @@ snapshot it reads; a later funding credit or engine cost can still push a value 
 and the read then fails closed. The engine raises six named
 reconciliation alarms from current evidence, each once per episode; an episode whose line a
 stopped engine did not write is written after restart under the same episode id, even if its
-condition has cleared. The [runbook](runbook.md) covers the loopback stack; the
+condition has cleared. The operator verbs that attribute a deposit
+(`POST /v1/deposits/{id}/actions/attribute`) and suspend or resume a tenant
+(`POST /v1/tenants/{id}/actions/suspend` and `.../resume`) are hidden from customers and
+answer `unsupported` on the operator listener: they are not implemented. The [runbook](runbook.md) covers the loopback stack; the
 [rate-feed proposal](rate-feed-proposal.md) is unbuilt.
 [D-114](decisions.md#d-114-operator-billing-payables-and-reconciliation-alarms).
 

@@ -283,7 +283,7 @@ rate limit suppressing alarms and fatal/refusal diagnostics, which remain on std
    Preserve the original postmaster command-line options (including ports and configuration paths)
    in the two SERVER_OPTIONS variables as release.md describes; start does not reload postmaster.opts.
    If SQL replay alone was explicitly paused, resume it using the separate standby administrator
-   connection: `psql "$STANDBY_OPERATOR_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT pg_wal_replay_resume()'`.
+   connection: `psql "service=$STANDBY_OPERATOR_SERVICE" -X -v ON_ERROR_STOP=1 -c 'SELECT pg_wal_replay_resume()'`.
    This is not a new primary observer connection. Wait for existing replication waits and
    disconnected clients to finish where possible. Never change designated identity, disable
    synchronous replication or manufacture a rollback from a failed checkout/check.
@@ -308,7 +308,7 @@ rate limit suppressing alarms and fatal/refusal diagnostics, which remain on std
    retained inventory. With connection growth stopped, the administrator can inspect recovery:
 
    ```sh
-   psql "$OPERATOR_DATABASE_URL" -X -v ON_ERROR_STOP=1 <<'SQL'
+   psql "service=$OPERATOR_SERVICE" -X -v ON_ERROR_STOP=1 <<'SQL'
    SELECT pg_is_in_recovery(),system_identifier FROM pg_control_system();
    SHOW synchronous_commit;
    SHOW synchronous_standby_names;

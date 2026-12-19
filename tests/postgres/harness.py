@@ -652,6 +652,16 @@ def dispatch(args):
         # The journey owns its port pool and frozen build so that it can verify
         # both build provenance and cleanup after the invocation exits.
         (results['journey'],) = children([job('journey', '--case', 'journey_multi_provider', '--jobs', '1')], workers=1)
+        # A failed child's reason must survive with the manifest, not only in its own streams.
+        for record in results.values():
+            if record['exit_status'] != 0:
+                try:
+                    scenarios = json.loads(Path(record['path']).read_text())['scenarios']
+                    if not isinstance(scenarios, list):
+                        raise TypeError('scenarios is not a list')
+                    record['failed_scenarios'] = [s for s in scenarios if s.get('result') != 'pass']
+                except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+                    record['failed_scenarios'] = f'child evidence unreadable: {type(e).__name__}'
         records=[]
         for phase in phases:
             record = results[phase]
