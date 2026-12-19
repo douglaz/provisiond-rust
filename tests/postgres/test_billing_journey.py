@@ -553,6 +553,10 @@ class BillingJourneyTests(unittest.TestCase):
                 self.assertEqual((alarm['component'], alarm['threshold_ms'], alarm['operator_action_required']),
                                  ('engine', 0, True))
                 self.assertTrue(alarm['episode_id'])
+            # LDG-70 blocks new admission only: the line must not claim spending has stopped.
+            (audit,) = [a for a in raised if a['name'] == 'ledger_audit_mismatch']
+            self.assertIn('stop the engine', audit['message'])
+            self.assertNotIn('spending is stopped', audit['message'])
             # Episodes are retained: a restart and further passes alarm nothing new.
             count = len(reconciliation_alarms(w))
             w.stop_engine()

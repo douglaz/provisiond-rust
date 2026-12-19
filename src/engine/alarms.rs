@@ -20,7 +20,10 @@ fn message(name: &str) -> &'static str {
         "payables_headroom_shortfall" => {
             "held satoshis are below the payables check's right-hand side"
         }
-        "ledger_audit_mismatch" => "the ledger audit latched a mismatch; spending is stopped",
+        "ledger_audit_mismatch" => {
+            "the ledger audit latched a mismatch; new spending admission is blocked, but a create \
+             admitted earlier can still reach the provider: stop the engine and follow the runbook"
+        }
         "spend_window_ceiling" => "a pay-first invoice was refused at a UTC spend ceiling",
         _ => "reconciliation condition",
     }
