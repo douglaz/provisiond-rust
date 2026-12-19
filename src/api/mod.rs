@@ -1322,22 +1322,23 @@ impl State {
         Ok(page)
     }
 }
-/// WIR-32: a query value; one that is present but does not decode is refused at `/{key}`
+/// WIR-32: a query value; any occurrence that does not decode is refused at `/{key}`
 /// rather than read as absent, so a malformed limit, cursor or filter never becomes the
-/// default page, page one or an unfiltered listing.
+/// default page, page one or an unfiltered listing. When every occurrence decodes, the
+/// first is used.
 fn query(target: &str, key: &str) -> Result<Option<String>, Error> {
     let Some((_, pairs)) = target.split_once('?') else {
         return Ok(None);
     };
+    let mut first = None;
     for pair in pairs.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         if decode_query(k).as_deref() == Some(key) {
-            return decode_query(v)
-                .map(Some)
-                .ok_or_else(|| Error::field(&format!("/{key}")));
+            let value = decode_query(v).ok_or_else(|| Error::field(&format!("/{key}")))?;
+            first.get_or_insert(value);
         }
     }
-    Ok(None)
+    Ok(first)
 }
 // WIR-2/3/5a: decode query semantics without changing the fingerprint's raw target.
 fn decode_query(s: &str) -> Option<String> {
@@ -1766,5 +1767,29 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
             component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
             "housekeeping unacknowledged"
         );
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::query;
+
+    /// WIR-32: a malformed occurrence is refused even after a valid one.
+    #[test]
+    fn wir32_every_occurrence_of_a_recognized_key_must_decode() {
+        assert_eq!(
+            query("/v1/machines?state=", "state").unwrap().as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            query("/v1/machines?state=a&state=b", "state")
+                .unwrap()
+                .as_deref(),
+            Some("a")
+        );
+        assert_eq!(query("/v1/machines?other=%", "state").unwrap(), None);
+        for target in ["/v1/machines?state=%", "/v1/machines?state=&state=%"] {
+            assert!(query(target, "state").is_err(), "{target}");
+        }
     }
 }
