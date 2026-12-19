@@ -28,8 +28,8 @@ token into a ticket or chat:
 OPERATOR_LISTEN=host:port                   # placeholder: the API unit's PROVISIOND_OPERATOR_LISTEN
 OP="http://$OPERATOR_LISTEN"
 TOKEN=$(cat /path/to/operator-token-file)   # placeholder: use your token file
-ENGINE_UNIT=provisiond-engine@local.service # the units named in the release
-API_UNIT=provisiond-api@local.service
+: "${ENGINE_UNIT:?Set ENGINE_UNIT to the deployed engine unit from the release inventory}"
+: "${API_UNIT:?Set API_UNIT to the deployed API unit from the release inventory}"
 auth() { printf 'Authorization: Bearer %s\n' "$TOKEN"; }
 ```
 
@@ -95,19 +95,32 @@ released. Existing machines keep running, are still read, and can still be delet
      RETURNING account, descriptor->'allow_orders' AS allow_orders"
    ```
 
-3. Keep everything stopped until the statement succeeds and its returned rows name every
-   account on the list with `allow_orders` false; a misspelled or missing name returns no row.
-   Then start the API, then the engine. Both read the descriptor at startup. Leave the external
-   payer stopped.
-4. Check: `auth | curl -s -H @- "$OP/v1/providers" | jq` shows each account. For each account on
-   the list, set `ACCOUNT` to its name and list its own offer ids with
-   `(set -o pipefail; auth | curl -fsS -H @- "$OP/v1/providers/$ACCOUNT/offers" | jq -e '[.offers[].id]')`,
-   and use its output only when it exits 0. Send a test create with one of those ids as `offer` and `provider_account` set to `$ACCOUNT`. It must
-   be refused with `kind: "unsupported"` and `capability: "provision_virtual"`. An
-   `offer_not_sellable` refusal does not prove the stop: an offer that is not in the named
-   account's listing is refused before the capability check runs, so repeat with an id from that
-   listing. Only when the listing command exits 0 and prints `[]` is the listing empty; then
-   record that the stop could not be checked this way.
+3. Keep the API, engine and external payer stopped until the update succeeds and returns every
+   intended account with `allow_orders` set to `false`. Start only `"$API_UNIT"` and confirm
+   `"$ENGINE_UNIT"` is still inactive. Keep the external payer stopped throughout this procedure.
+4. Use `GET /v1/providers` on the operator listener to confirm that every intended account is
+   present. For each account, use the customer listener (`PROVISIOND_API_LISTEN`) and the
+   spending token of an active test tenant authorized for that account. Read the token from its
+   file without printing it and pipe the Authorization header into curl with `-H @-`.
+
+   Fetch `GET /v1/providers/$ACCOUNT/offers` and select a listed virtual offer. Send
+   `POST /v1/machines` to the same customer listener with a fresh `Idempotency-Key` and a valid
+   JSON create body. Set `provider_account` to `$ACCOUNT`, `offer` to the listed ID,
+   `runway_seconds` to the offer's `min_runway_seconds`, and `acknowledge_purchase` to `true`.
+   Include a test hostname, a test SSH public key in `ssh_public_keys`, and a `provider_options`
+   object valid for the account.
+
+   The account passes only on HTTP `501` with `kind` equal to `unsupported`,
+   `details.capability` equal to `provision_virtual`, and `details.provider_account` equal to
+   `$ACCOUNT`. Record a successful empty listing as unverified. Keep the engine stopped if any
+   account is unverified. If a response is lost, retry the same body with the same key to
+   resolve the outcome.
+
+   If the API returns `202`, record the operation ID, stop the API, confirm it is inactive, and
+   repeat steps 2–4. The accepted create is queued while the engine is stopped. With ordering
+   disabled, the claim cannot proceed to a provider request. Start the engine only after every
+   intended account passes. Before lifting the stop, confirm any accepted test operation has
+   reached a terminal failure and its reservation has been released.
 
 To lift the lever, first document the cause. Stop the services as in step 1 and keep the external
 payer stopped. Use the `UPDATE` from step 2 with `'true'` and list only the accounts recorded as

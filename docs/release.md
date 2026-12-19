@@ -35,7 +35,11 @@ Before this procedure, or any start of a component, uses a database that a build
 
    Define each service (host, port, dbname, user) in `~/.pg_service.conf` and keep its password
    in `~/.pgpass` with mode `0600`, or use peer authentication on the local socket. The service
-   name carries no secret. Never pass a password-bearing connection URL to `psql` as an
+   name carries no secret. Use only ASCII letters, digits, `-` and `_` in service names used by
+   the release and recovery commands. If an existing name uses other characters, add a service
+   entry with the same connection settings under a conforming name and use that name in the
+   inventory. Keep the shell quotes around `"service=$OPERATOR_SERVICE"` and
+   `"service=$STANDBY_OPERATOR_SERVICE"`. Never pass a password-bearing connection URL to `psql` as an
    argument: while it runs, its arguments are visible to every local user.
 
    OVR-18/19 and STO-55: high-volume events go to per-instance append files to avoid
