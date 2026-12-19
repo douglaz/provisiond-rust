@@ -34,9 +34,10 @@ const FIELDS: [&str; 8] = [
 ];
 
 /// `WIR-53`/`STO-57`: every field explicit, nullable ones as `null`, and each kind's shape.
+/// Unknown and invalid known members are one rejected set (`WIR-2`, `WIR-9a`).
 fn validate(body: &Value) -> Result<(), Error> {
     let mut bad = wire::unknown(body, &FIELDS);
-    if !bad.is_empty() || !body.is_object() {
+    if !body.is_object() {
         return wire::least(bad);
     }
     for field in FIELDS {
@@ -122,12 +123,7 @@ impl State {
         account: &str,
     ) -> Result<Value> {
         self.billing_account(account).await?;
-        let limit = super::query(&r.target, "limit")
-            .map(|s| s.parse::<i64>())
-            .transpose()
-            .map_err(|_| Error::field("/limit"))?
-            .unwrap_or(50)
-            .clamp(1, 200);
+        let limit = wire::page_limit(super::query(&r.target, "limit").as_deref())?;
         let scope = json!(["billing", principal, account]).to_string();
         let cursor = match super::query(&r.target, "cursor") {
             Some(token) => Some(
@@ -293,12 +289,21 @@ impl State {
             // STO-57: references are reserved permanently, even after a void.
             return Err(Error::conflict("state").into());
         }
+        let facts = tx
+            .rows(&format!("SELECT {}::text", payables::FACTS), &[])
+            .await?;
+        let facts: Value = serde_json::from_str(&facts[0].get::<_, String>(0))?;
+        let (mut rows, costs) = payables::facts(&facts)?;
+        // WIR-1a: a row whose true-up, or whose effect on this account's derived amounts or the
+        // deployment check, leaves the wire's integer range is refused, never stored.
+        let refused = || {
+            Error::field(if kind == "void" {
+                "/voids_row_id"
+            } else {
+                "/amount_minor"
+            })
+        };
         let true_up = if kind == "invoice" {
-            let rows = tx
-                .rows(&format!("SELECT {}::text", payables::FACTS), &[])
-                .await?;
-            let facts: Value = serde_json::from_str(&rows[0].get::<_, String>(0))?;
-            let (rows, costs) = payables::facts(&facts)?;
             let now = chrono::DateTime::parse_from_rfc3339(facts["now"].as_str().context("now")?)?
                 .with_timezone(&chrono::Utc);
             payables::true_up(
@@ -310,10 +315,28 @@ impl State {
                     .context("validated period")?,
                 body["amount_minor"].as_i64().context("validated amount")?,
                 now,
-            )?
+            )
+            .map_err(|_| refused())?
         } else {
             None
         };
+        let pool = payables::pool(&facts, self.p.held_sats().unwrap_or(0))?;
+        let readable = |rows: &[payables::Row]| {
+            payables::read(account, &payables::derive(rows, &costs), &pool).is_ok()
+        };
+        let before = readable(&rows);
+        rows.push(payables::Row {
+            id: String::new(),
+            account: account.to_owned(),
+            currency: currency.to_owned(),
+            kind: kind.to_owned(),
+            amount: body["amount_minor"].as_i64(),
+            period: body["billing_period"].as_str().map(str::to_owned),
+            voids: body["voids_row_id"].as_str().map(str::to_owned),
+        });
+        if before && !readable(&rows) {
+            return Err(refused().into());
+        }
         let row = tx.rows("INSERT INTO provisiond.provider_billing AS b(provider_account,currency,kind,amount_minor,provider_ref,billing_period,occurred_at,voids_row_id,operator_ref) VALUES($1,$2,$3,$4,$5,$6,$7::text::timestamptz,$8::text::uuid,$9) RETURNING b.id::text,provisiond.provider_billing_row(b)::text",&[&account,&currency,&kind,&body["amount_minor"].as_i64(),&body["provider_ref"].as_str(),&body["billing_period"].as_str(),&body["occurred_at"].as_str(),&body["voids_row_id"].as_str(),&body["operator_ref"].as_str()]).await?;
         let id: String = row[0].get(0);
         let response = json!({"row":serde_json::from_str::<Value>(&row[0].get::<_, String>(1))?,
@@ -406,5 +429,38 @@ mod tests {
         let mut unknown = invoice();
         unknown["note"] = json!("x");
         assert_eq!(refused(unknown), "/note");
+    }
+
+    /// WIR-2/WIR-9a: unknown and invalid known members form one rejected set; the least
+    /// pointer names it, whichever kind of rejection it is.
+    #[test]
+    fn wir2_wir9a_least_pointer_spans_unknown_and_invalid_fields() {
+        let mut body = invoice();
+        body["amount_minor"] = json!("4200");
+        body["note"] = json!("x");
+        assert_eq!(refused(body.clone()), "/amount_minor");
+        body["a"] = json!(1);
+        assert_eq!(refused(body), "/a");
+        let mut missing = invoice();
+        missing.as_object_mut().unwrap().remove("currency");
+        missing["zone"] = json!("x");
+        assert_eq!(refused(missing), "/currency");
+    }
+
+    /// WIR-32: any base-10 integer limit is clamped to 1-200, however large; anything else is
+    /// refused at `/limit`.
+    #[test]
+    fn wir32_limit_clamps_every_base10_integer() {
+        let limit =
+            |v: &str| wire::page_limit(Some(v)).map_err(|e| e.0["details"]["field"].clone());
+        assert_eq!(wire::page_limit(None).unwrap(), 50);
+        assert_eq!(limit("0"), Ok(1));
+        assert_eq!(limit("201"), Ok(200));
+        assert_eq!(limit("99999999999999999999999"), Ok(200));
+        assert_eq!(limit("-99999999999999999999999"), Ok(1));
+        assert_eq!(limit("+7"), Ok(7));
+        for bad in ["", "-", "1.5", "1e3", "abc", " 5", "0x10"] {
+            assert_eq!(limit(bad), Err(json!("/limit")), "{bad:?}");
+        }
     }
 }

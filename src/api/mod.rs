@@ -1163,11 +1163,7 @@ impl State {
         scope: &str,
         collection: &str,
     ) -> Result<Value> {
-        let limit = query(&r.target, "limit")
-            .map(|s| s.parse::<i64>().map_err(|_| Error::field("/limit")))
-            .transpose()?
-            .unwrap_or(50)
-            .clamp(1, 200);
+        let limit = wire::page_limit(query(&r.target, "limit").as_deref())?;
         let filter = query(
             &r.target,
             if collection == "machines" {

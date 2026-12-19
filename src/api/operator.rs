@@ -387,16 +387,19 @@ impl State {
                 _ => Err(unsupported().into()),
             };
         }
-        if let [
-            "",
-            "v1",
-            "provider-accounts",
-            account,
-            "actions",
-            "record-billing",
-        ] = parts.as_slice()
+        if let (
+            "POST",
+            [
+                "",
+                "v1",
+                "provider-accounts",
+                account,
+                "actions",
+                "record-billing",
+            ],
+        ) = (r.method.as_str(), parts.as_slice())
         {
-            // API-66: the verb audits each outcome itself from here on.
+            // API-66: only POST records; the verb audits each outcome itself from here on.
             *decision_started = true;
             return self
                 .record_billing(r, correlation, principal, account)
@@ -724,13 +727,8 @@ impl State {
         }) {
             return Err(invalid("/state").into());
         }
-        let limit = query
-            .get("limit")
-            .map(|s| s.parse::<i64>())
-            .transpose()
-            .map_err(|_| invalid("/limit"))?
-            .unwrap_or(50)
-            .clamp(1, 200);
+        let limit = crate::wire::page_limit(query.get("limit").map(String::as_str))
+            .map_err(|_| invalid("/limit"))?;
         let scope = json!([principal, tenant, states]).to_string();
         let cursor = match query.get("cursor") {
             Some(token) => Some(
