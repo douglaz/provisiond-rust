@@ -401,7 +401,8 @@ pub(crate) fn pay_first_loss(paid_msat: i64, basis: &Value) -> Option<[i64; 2]> 
     Some([setup, total - setup])
 }
 
-/// LDG-4/28/58: exact cents-to-satoshi basis for an indicative single-source quote.
+/// LDG-4/28/58: exact cents-to-satoshi basis for an indicative single-source quote. The basis
+/// names its rounding rule so every quote and acceptance that carries it is self-explanatory.
 pub(crate) fn indicative_eur_rate(
     decimal: &str,
     observed_at: chrono::DateTime<chrono::Utc>,
@@ -429,7 +430,7 @@ pub(crate) fn indicative_eur_rate(
     Ok(
         json!({"currency":"EUR","minor_scale":2,"rate_num":i64::try_from(rate.n)?,
         "rate_den":i64::try_from(rate.d)?,"observed_at":observed_at,
-        "source":"lnvps_exchange_rate","haircut_bps":0}),
+        "source":"lnvps_exchange_rate","haircut_bps":0,"rounding_rule_version":"ceil-v1"}),
     )
 }
 
@@ -995,5 +996,132 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    /// `Provisiond.PayFirstPilot.ceilDiv` at the pinned specification: `(a + d - 1) / d`, and
+    /// zero for a zero divisor.
+    fn lean_ceil_div(a: u128, d: u128) -> u128 {
+        (a + d).saturating_sub(1).checked_div(d).unwrap_or(0)
+    }
+
+    /// `Provisiond.PayFirstPilot.priceCeilingMsat current`: a BTC pair adds exact millisatoshis;
+    /// a fiat pair converts period plus setup at `sats / minor`, rounds up once and scales by 1000.
+    fn lean_price_ceiling_msat(basis: Option<(u128, u128)>, period: u128, setup: u128) -> u128 {
+        match basis {
+            None => period + setup,
+            Some((sats, minor)) => lean_ceil_div((period + setup) * sats, minor) * 1000,
+        }
+    }
+
+    fn cents(minor: u128) -> String {
+        format!("{}.{:02}", minor / 100, minor % 100)
+    }
+
+    /// PRV-51 step 3, LDG-4, LDG-28, STO-61: mirror of `PayFirstPilot.priceCeilingMsat` and
+    /// `ceilDiv`. Over at least 1,000 enumerated (price, rate) pairs the invoice ceiling equals the
+    /// model, is never below the exact product, rounds up once and only once, and the quote and
+    /// the accepted basis both carry the exact rational, its source, observation time and
+    /// `ceil-v1`. Boundary cases include exact products, one-cent prices, zero setup and
+    /// rates whose reduced denominator is large.
+    #[test]
+    fn prv51_eur_invoice_ceiling_mirrors_the_lean_model_over_1000_pairs() {
+        let observed_at: chrono::DateTime<chrono::Utc> = "2026-12-19T00:00:00Z".parse().unwrap();
+        let rates = "1 2 3 7 10 64 100 125 999.99 1000 4096 10000 12345.6789 25000 33333.33 40000 \
+            41218.25 4.121825e4 42283 42283.123456 50000 62500 65536 77777.77 80000 99999.99 1e5 \
+            123456.789 250000 1000000";
+        // Native minor units of the period price plus the setup fee.
+        let prices: Vec<(u128, u128)> =
+            "1+0 1+1 2+0 3+0 7+0 10+0 25+0 99+1 100+0 101+0 128+0 333+0 400+100 449+1 450+0 451+0 \
+            499+1 500+0 512+0 999+0 1000+0 1024+0 1250+250 2000+0 4096+0 5000+1000 9999+0 \
+            10000+0 12345+678 25000+0 50000+0 65536+0 99999+1 100000+0"
+                .split_whitespace()
+                .map(|pair| {
+                    let (period, setup) = pair.split_once('+').unwrap();
+                    (period.parse().unwrap(), setup.parse().unwrap())
+                })
+                .collect();
+        let (mut pairs, mut exact, mut rounded) = (0, 0, 0);
+        for decimal in rates.split_whitespace() {
+            let rate = indicative_eur_rate(decimal, observed_at).unwrap();
+            assert_eq!(rate["rounding_rule_version"], "ceil-v1", "{decimal}");
+            assert_eq!(rate["source"], "lnvps_exchange_rate");
+            assert_eq!(rate["observed_at"], json!(observed_at));
+            let (num, den) = (
+                u128::try_from(rate["rate_num"].as_i64().unwrap()).unwrap(),
+                u128::try_from(rate["rate_den"].as_i64().unwrap()).unwrap(),
+            );
+            for &(period, setup) in &prices {
+                let offer = json!({"currency":"EUR","recurring_price":cents(period),
+                    "setup_fee":cents(setup),"billing_unit":{"seconds":30},"period_seconds":30});
+                let basis = invoice_basis(&offer, &rate, [Some(u64::MAX); 2]).unwrap();
+                let ceiling = u128::from(basis["ceiling_msat"].as_u64().unwrap());
+                assert_eq!(
+                    ceiling,
+                    lean_price_ceiling_msat(Some((num, den)), period, setup),
+                    "{decimal} {period}+{setup}"
+                );
+                // Never below the exact product, and less than one satoshi above it.
+                let product = (period + setup) * num * 1000;
+                assert!(ceiling * den >= product, "{decimal} {period}+{setup}");
+                assert!((ceiling - 1000) * den < product || period + setup == 0);
+                if ceiling * den == product {
+                    exact += 1;
+                } else {
+                    rounded += 1;
+                }
+                assert_eq!(basis["limit_msat"].as_u64().map(u128::from), Some(ceiling));
+                assert_eq!(
+                    (
+                        &basis["rate_num"],
+                        &basis["rate_den"],
+                        &basis["rate_source"],
+                        &basis["rate_observed_at"],
+                        &basis["rounding_rule_version"],
+                    ),
+                    (
+                        &rate["rate_num"],
+                        &rate["rate_den"],
+                        &rate["source"],
+                        &rate["observed_at"],
+                        &json!("ceil-v1"),
+                    )
+                );
+                // The customer's first-unit and setup quotes round each leg up once at the same
+                // rational, with no margin or haircut here, and carry the same basis.
+                let descriptor = json!({"margin_bps":0});
+                let price = calculate_at_runway(&offer, &descriptor, &rate, 0, 0).unwrap();
+                let unit = price.unit.unwrap();
+                assert_eq!(
+                    u128::try_from(unit["sats"].as_i64().unwrap()).unwrap() * 1000,
+                    lean_price_ceiling_msat(Some((num, den)), period, 0)
+                );
+                assert_eq!(
+                    u128::try_from(price.setup["sats"].as_i64().unwrap()).unwrap() * 1000,
+                    lean_price_ceiling_msat(Some((num, den)), setup, 0)
+                );
+                for evidence in [&unit, &price.setup] {
+                    assert_eq!(evidence["rate_source"], "lnvps_exchange_rate");
+                    assert_eq!(evidence["rate_observed_at"], json!(observed_at));
+                    assert_eq!(evidence["rounding_rule_version"], "ceil-v1");
+                }
+                pairs += 1;
+            }
+        }
+        // The same model with a BTC pair compares exact millisatoshis without rounding.
+        for &(period, setup) in &prices {
+            let msat = |minor: u128| format!("0.{minor:011}");
+            let offer =
+                json!({"currency":"BTC","recurring_price":msat(period),"setup_fee":msat(setup)});
+            let basis = invoice_basis(&offer, &btc_rate(), [None, None]).unwrap();
+            assert_eq!(
+                u128::from(basis["ceiling_msat"].as_u64().unwrap()),
+                lean_price_ceiling_msat(None, period, setup)
+            );
+            assert_eq!(basis["rounding_rule_version"], "exact-msat");
+            pairs += 1;
+        }
+        assert!(pairs >= 1000, "{pairs} pairs");
+        assert!(exact > 0 && rounded > 0, "{exact} exact, {rounded} rounded");
+        assert_eq!(lean_ceil_div(5, 0), 0);
     }
 }
