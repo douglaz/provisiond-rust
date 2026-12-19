@@ -292,28 +292,32 @@ WHERE (s.step='saved_payment_methods' AND s.outcome->>'empty'='false')
    OR (s.step IN ('credit_setting','provider_credit') AND s.outcome->>'auto_apply'='true')
 UNION ALL
 -- PRV-51 step 7: a confirmed payment of the order's invoice, the latest paid expiry the provider
--- recorded for its machine has passed, and no retained delivery evidence was observed before it.
--- The worker and the provider reads retain that expiry whether or not delivery qualified.
+-- recorded for its machine (by append order, so a later shorter expiry replaces a longer one)
+-- has passed, and no retained delivery qualified, that is, was observed before the expiry the
+-- same evidence carried. The worker retains each expiry as it observes it and the provider reads
+-- retain theirs, whether or not delivery qualified.
 SELECT 'paid_undelivered_past_expiry',p.operation_id::text,
        jsonb_build_object('provider_account',p.provider_account,'operation_id',p.operation_id,
                           'paid_expiry',provisiond.wire_time(e.expires))
 FROM provisiond.pay_first_orders p
 JOIN provisiond.pay_first_invoice_payments pay ON pay.operation_id=p.operation_id
 CROSS JOIN LATERAL (
-    SELECT max(provisiond.try_timestamptz(CASE WHEN jsonb_typeof(s.outcome->'paid_expiry')='string'
+    SELECT o.expires FROM provisiond.pay_first_steps s
+    CROSS JOIN LATERAL (
+        SELECT provisiond.try_timestamptz(CASE WHEN jsonb_typeof(s.outcome->'paid_expiry')='string'
                                                THEN s.outcome->>'paid_expiry'
-                                               ELSE s.outcome->'machine'->>'expires' END)) AS expires
-    FROM provisiond.pay_first_steps s
-    WHERE s.operation_id=p.operation_id
-      AND (jsonb_typeof(s.outcome->'paid_expiry')='string'
-           OR jsonb_typeof(s.outcome->'machine'->'expires')='string')
+                                               ELSE s.outcome->'machine'->>'expires' END) AS expires) o
+    WHERE s.operation_id=p.operation_id AND o.expires IS NOT NULL
+    ORDER BY s.sequence DESC LIMIT 1
 ) e
 WHERE e.expires<=clock_timestamp()
   AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
-                  AND ((s.step='delivery' AND s.outcome->>'status'='delivered'
-                        AND provisiond.try_timestamptz(s.outcome->>'read_at')<e.expires)
-                       OR (s.step='resolution_read' AND jsonb_typeof(s.outcome->'machine')='object'
-                           AND provisiond.try_timestamptz(s.outcome->>'observed_at')<e.expires)))
+                  AND provisiond.try_timestamptz(CASE WHEN s.step='delivery' AND s.outcome->>'status'='delivered'
+                                                      THEN s.outcome->>'read_at'
+                                                      WHEN s.step='resolution_read'
+                                                       AND jsonb_typeof(s.outcome->'machine')='object'
+                                                      THEN s.outcome->>'observed_at' END)
+                      <provisiond.try_timestamptz(s.outcome->'machine'->>'expires'))
 UNION ALL
 -- LDG-70: the audit path's latched mismatch; the audit is not repeated here.
 SELECT 'ledger_audit_mismatch','deployment','{}'::jsonb

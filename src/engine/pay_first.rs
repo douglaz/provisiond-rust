@@ -444,7 +444,12 @@ async fn after_order(
         {
             Ok(machine) => {
                 let observed_at = steps.now();
-                if matches_machine(&machine, vm, subscription) && machine["expires"].is_string() {
+                // PRV-51 step 7: retain each new paid expiry as it is observed, so a stop
+                // before the final outcome cannot lose it.
+                let new_expiry = matches_machine(&machine, vm, subscription)
+                    && machine["expires"].is_string()
+                    && machine["expires"] != paid_expiry;
+                if new_expiry {
                     paid_expiry = machine["expires"].clone();
                 }
                 if tokio::time::Instant::now() < deadline
@@ -463,7 +468,7 @@ async fn after_order(
                 }
                 let in_progress =
                     provisioning_match(&machine, vm, subscription).unwrap_or(matched_in_progress);
-                if in_progress != matched_in_progress {
+                if in_progress != matched_in_progress || new_expiry {
                     steps
                         .record(
                             "delivery_in_progress",
@@ -491,12 +496,12 @@ async fn after_order(
             break failure("timeout", "LNVPS delivery bound elapsed");
         }
     };
-    // PRV-51 step 7: keep the provider's paid expiry with the undelivered outcome.
-    let mut unconfirmed = json!({"status":"unconfirmed","error":delivery_error.0});
-    if paid_expiry.is_string() {
-        unconfirmed["paid_expiry"] = paid_expiry;
-    }
-    steps.record("delivery", unconfirmed).await?;
+    steps
+        .record(
+            "delivery",
+            json!({"status":"unconfirmed","error":delivery_error.0}),
+        )
+        .await?;
     Err(delivery_error.into())
 }
 
