@@ -598,7 +598,7 @@ class LnvpsWorkflow(Workflow):
         with (self.credentials/self.account['credential_name']).open('xb') as target:
             with args.key_file.open('rb') as source:
                 shutil.copyfileobj(source, target)
-        super().__init__(h, default_build=True, operator=True)
+        super().__init__(h, default_build=True, operator=True, parameters=getattr(args, 'parameters', None))
 
     def simulator(self, kind, offset):
         if kind == 'rail':

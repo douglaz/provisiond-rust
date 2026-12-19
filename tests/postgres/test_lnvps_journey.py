@@ -24,7 +24,7 @@ from runner import WARM_BUILD, checkout_identity, invocation, journey_target, wo
 from w5 import snapshot
 from w6 import deletion, operation_state, operator
 from w7 import bootstrap, establish, promote, wait_for_recovery_checkout
-from workflow import Workflow
+from workflow import PARAMETERS, Workflow
 
 
 def paid_reserve_after_worker(journey, upstream):
@@ -264,7 +264,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                    pilot_cap=None, invoice_msat=10_000_000, late_delivery=False, reject_delete=False,
                    evidence='pilot', rate_age=timedelta(0), lose_invoice_reply=False,
                    standard_throttle_gb=None, price_msat=10_000_000,
-                   daily_ceiling=100_000, monthly_ceiling=200_000):
+                   daily_ceiling=100_000, monthly_ceiling=200_000, held_sats=None):
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
     invoice = simulated_invoice(now, invoice_msat)
@@ -438,7 +438,10 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         path = h.root / 'fixture-signer'
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
             out.write(secrets.token_hex(32))
-        args = SimpleNamespace(smoke=False, key_file=path, run_dir=h.root, account_overrides=account_overrides)
+        # LDG-75: the stated held satoshis the payables read and alarm compare against.
+        parameters = None if held_sats is None else dict(PARAMETERS, held_sats=held_sats)
+        args = SimpleNamespace(smoke=False, key_file=path, run_dir=h.root, account_overrides=account_overrides,
+                               parameters=parameters)
         journey = LnvpsJourney(h, args)
         try:
             h.release_port(h.ports[5])
@@ -1705,6 +1708,26 @@ class LnvpsJourneyTests(unittest.TestCase):
                               coverage['orders'][other]['discharged']), (None, True, False))
             # LDG-75: the late payment covers its own order and nothing else in the month.
             self.assertEqual(coverage['uncovered'], [['lab', 'EUR', month, 450]])
+            # CNF-385 / WIR-54: the operator read keeps the retired order's link and its rational.
+            read = operator(w, '/v1/provider-accounts/lab/billing', method='GET')
+            orders = {o['operation_id']: o for o in read['pay_first_orders']}
+            self.assertEqual(sorted(orders), sorted([op, other]))
+            accepted = coverage['orders'][op]['basis']
+            self.assertEqual(
+                {key: orders[op][key] for key in ('provider_order', 'payment_hash', 'decoded_invoice_msat',
+                                                  'native_currency', 'native_amount_minor', 'conversion',
+                                                  'first_unit', 'setup_fee')} | dict(
+                    payment=orders[op]['payment']['amount_msat']),
+                dict(provider_order='1', payment_hash=payment_hash, decoded_invoice_msat='10643000',
+                     native_currency='EUR', native_amount_minor='450',
+                     conversion=dict(rate_num='1000000', rate_den='42283', source='lnvps_exchange_rate',
+                                     observed_at=accepted['rate_observed_at'][:19] + 'Z', rounding_version='ceil-v1'),
+                     first_unit=dict(kind='deficiency', id=str(loss['id'])), setup_fee=None,
+                     # The provider listed the recorded invoice itself as paid: its decoded amount.
+                     payment='10643000'))
+            self.assertEqual(read['currencies'], [dict(
+                currency='EUR', balance_minor=450, accrual_minor=450,
+                accrued_months=[dict(billing_period=month, amount_minor=450)])])
 
     @contextmanager
     def late_btc_delivery(self, first_split):
