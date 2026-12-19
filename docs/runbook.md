@@ -28,8 +28,13 @@ token into a ticket or chat:
 OPERATOR_LISTEN=host:port                   # placeholder: the API unit's PROVISIOND_OPERATOR_LISTEN
 OP="http://$OPERATOR_LISTEN"
 TOKEN=$(cat /path/to/operator-token-file)   # placeholder: use your token file
-auth() { printf 'Authorization: Bearer %s' "$TOKEN"; }
+auth() { printf 'Authorization: Bearer %s\n' "$TOKEN"; }
 ```
+
+Every call below pipes that header into curl, which reads it from standard input (`-H @-`,
+curl 7.55 or later). `printf` is a shell builtin, so the token never enters any process's
+argument list. Never pass it as `-H "Authorization: ..."` or `-H "$(auth)"`: while the command
+runs, its arguments are visible to every local user.
 
 Every mutating operator call needs an `Idempotency-Key` header: 8 to 200 characters of letters,
 digits, `.`, `_`, `:` or `-`. Repeating a call with the same key and the same body returns the
@@ -59,15 +64,19 @@ released. Existing machines keep running, are still read, and can still be delet
    systemctl --user stop "$ENGINE_UNIT" "$API_UNIT"
    ```
 
-2. As the schema owner, set the flag on the account. Replace `lab` with the account name:
+2. As the schema owner, set the flag on the account. Replace `lab` with the account name.
+   Connect through a libpq service so that no password is in the command or the environment:
+   define `[provisiond-owner]` (host, port, dbname, user) in `~/.pg_service.conf`, and keep its
+   password in `~/.pgpass` with mode `0600`, or use peer authentication on the local socket.
+   Never put a password-bearing connection URL on the command line.
 
    ```sh
-   psql "$OPERATOR_DATABASE_URL" -c "UPDATE provisiond.provider_accounts
+   psql service=provisiond-owner -c "UPDATE provisiond.provider_accounts
      SET descriptor = jsonb_set(descriptor, '{allow_orders}', 'false') WHERE account = 'lab'"
    ```
 
 3. Start the API, then the engine. Both read the descriptor at startup.
-4. Check: `curl -s -H "$(auth)" "$OP/v1/providers" | jq` shows the account, and a test create
+4. Check: `auth | curl -s -H @- "$OP/v1/providers" | jq` shows the account, and a test create
    for it is refused with `kind: "unsupported"` and `capability: "provision_virtual"`.
 
 For the pay-first pilot, also stop the external payer. It reads only the payable view, so with
@@ -82,8 +91,8 @@ An operation in `needs_reconciliation` waits for an operator decision (API-64, O
 first:
 
 ```sh
-curl -s -H "$(auth)" "$OP/v1/operations" | jq '.operations[] | select(.status == "needs_reconciliation")'
-curl -s -H "$(auth)" "$OP/v1/operations/$ID" | jq
+auth | curl -s -H @- "$OP/v1/operations" | jq '.operations[] | select(.status == "needs_reconciliation")'
+auth | curl -s -H @- "$OP/v1/operations/$ID" | jq
 ```
 
 Decide from the provider's own record, not from the operation's last guess. For the simulator
@@ -100,7 +109,7 @@ you, outside provisiond.
 | delete | `abandoned` | you cannot tell, and stop trying | `operator_ref` |
 
 ```sh
-curl -s -X POST -H "$(auth)" -H 'Content-Type: application/json' \
+auth | curl -s -X POST -H @- -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: resolve-ticket-123' \
   -d '{"resolution":"absent","operator_ref":"ticket-123"}' \
   "$OP/v1/operations/$ID/actions/resolve" | jq
@@ -116,8 +125,8 @@ not need to act again; the billing read below shows the link.
 A delete that stalls opens an episode (OPS-45/48, API-68). List and read them:
 
 ```sh
-curl -s -H "$(auth)" "$OP/v1/episodes" | jq
-curl -s -H "$(auth)" "$OP/v1/episodes/$EPISODE" | jq
+auth | curl -s -H @- "$OP/v1/episodes" | jq
+auth | curl -s -H @- "$OP/v1/episodes/$EPISODE" | jq
 ```
 
 - **Keep** the machine, only for a `stalled` episode: the episode closes as `kept`, the machine
@@ -160,7 +169,7 @@ Every field is sent, `null` where it does not apply:
 | `operator_ref` | your ticket | same | same |
 
 ```sh
-curl -s -X POST -H "$(auth)" -H 'Content-Type: application/json' \
+auth | curl -s -X POST -H @- -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: bill-lab-inv-2027-01' \
   -d '{"kind":"invoice","currency":"EUR","amount_minor":450,"provider_ref":"INV-1001",
        "billing_period":"2027-01","occurred_at":"2027-02-01T09:00:00Z","voids_row_id":null,
@@ -200,7 +209,7 @@ provider credit note under its own reference.
 ## Read provider billing
 
 ```sh
-curl -s -H "$(auth)" "$OP/v1/provider-accounts/lab/billing?limit=50" | jq
+auth | curl -s -H @- "$OP/v1/provider-accounts/lab/billing?limit=50" | jq
 ```
 
 The read (API-67, WIR-54) uses one snapshot and calls no provider:
