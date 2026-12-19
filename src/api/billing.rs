@@ -14,6 +14,10 @@ fn wire_instant(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
 /// `LDG-68`: a UTC calendar month, `YYYY-MM`.
 fn billing_period(value: &str) -> bool {
     value.len() == 7
+        && value.bytes().enumerate().all(|(i, b)| match i {
+            4 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
         && chrono::NaiveDate::parse_from_str(&format!("{value}-01"), "%Y-%m-%d").is_ok()
 }
 
@@ -397,9 +401,13 @@ mod tests {
             bad["amount_minor"] = json!(amount);
             assert_eq!(refused(bad), "/amount_minor");
         }
-        let cases: [(&str, Value, &str); 9] = [
+        let cases: [(&str, Value, &str); 13] = [
             ("billing_period", Value::Null, "/billing_period"),
             ("billing_period", json!("2026-13"), "/billing_period"),
+            ("billing_period", json!("2026- 1"), "/billing_period"),
+            ("billing_period", json!(" 2026-1"), "/billing_period"),
+            ("billing_period", json!("+2026-1"), "/billing_period"),
+            ("billing_period", json!("-2026-1"), "/billing_period"),
             (
                 "voids_row_id",
                 json!("0198c1c2-6b7a-7d3e-9f10-2a4c6e8b0d11"),
