@@ -160,7 +160,7 @@ impl State {
         let (rows, costs) = payables::facts(&facts)?;
         let pool = payables::pool(&facts, self.p.held_sats().unwrap_or(0))?;
         let legs = payables::derive(&rows, &costs);
-        let (currencies, coverage, _) = payables::read(account, &legs, &pool)?;
+        let (currencies, coverage) = payables::read(account, &legs, &pool)?;
         let mut page = facts["page"].as_array().context("billing page")?.clone();
         let more = page.len() > limit as usize;
         page.truncate(limit as usize);

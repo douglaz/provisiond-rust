@@ -317,7 +317,7 @@ pub(crate) fn read(
     account: &str,
     legs: &BTreeMap<Key, Leg>,
     pool: &Pool,
-) -> Result<(Value, Value, Coverage)> {
+) -> Result<(Value, Value)> {
     let mut currencies = Vec::new();
     for ((leg_account, currency), leg) in legs {
         if leg_account != account {
@@ -343,7 +343,7 @@ pub(crate) fn read(
         "headroom_sats":wire((held - check.required_sats).max(0))?,
         "complete":false,
         "omitted_currencies":check.omitted,"halt_in_force":pool.halt,"scope":"deployment"});
-    Ok((json!(currencies), body, check))
+    Ok((json!(currencies), body))
 }
 
 /// Parse the facts statement's `billing` and `costs` arrays.
@@ -391,7 +391,7 @@ pub(crate) fn facts(value: &Value) -> Result<(Vec<Row>, Vec<Cost>)> {
             Ok(Cost {
                 account: text(&c["account"]).context("cost account")?,
                 currency: text(&c["currency"]).context("cost currency")?,
-                minor: c["minor"].as_i64().unwrap_or(0),
+                minor: c["minor"].as_i64().context("cost amount")?,
                 month: text(&c["month"]).context("cost month")?,
                 outage,
                 discharged: c["discharged"] == true,
@@ -677,15 +677,14 @@ mod tests {
         let check = coverage(&legs, &pool);
         assert_eq!(check.required_sats, 160);
         assert_eq!(check.omitted, BTreeSet::from(["USD".to_owned()]));
-        let (currencies, body, _) = read("a", &legs, &pool).unwrap();
+        let (currencies, body) = read("a", &legs, &pool).unwrap();
         assert_eq!(currencies[0]["balance_minor"], 60);
         assert_eq!(body["headroom_sats"], 40);
-        assert_eq!(body["complete"], false);
         pool.held_sats = 140;
-        let (_, body, check) = read("a", &legs, &pool).unwrap();
+        let (_, body) = read("a", &legs, &pool).unwrap();
         assert_eq!(
-            (body["headroom_sats"].clone(), check.required_sats),
-            (json!(0), 160)
+            (body["headroom_sats"].clone(), body["required_sats"].clone()),
+            (json!(0), json!(160))
         );
         // BTC legs are millisatoshis valued without a rate.
         let btc = derive(
@@ -725,8 +724,6 @@ mod tests {
             check.omitted,
             BTreeSet::from(["GBP".to_owned(), "USD".to_owned()])
         );
-        let (_, body, _) = read("a", &derive(&rows, &[]), &pool).unwrap();
-        assert_eq!(body["complete"], false);
     }
 
     /// LDG-40/LDG-75/WIR-54: the check's right-hand side carries LDG-20's stress leg, which is
@@ -740,8 +737,8 @@ mod tests {
             rates: BTreeMap::from([("EUR".to_owned(), (1, 1))]),
             halt: false,
         };
-        let (_, body, check) = read("a", &derive(&rows, &[]), &pool).unwrap();
-        assert!(check.omitted.is_empty());
+        let (_, body) = read("a", &derive(&rows, &[]), &pool).unwrap();
+        assert_eq!(body["omitted_currencies"], json!([]));
         assert_eq!(
             (body["complete"].clone(), body["required_sats"].clone()),
             (json!(false), json!(13))
@@ -833,5 +830,20 @@ mod tests {
             BTreeMap::from([("2026-01".to_owned(), 51), ("2026-02".to_owned(), 1)])
         );
         assert_eq!(i128::from(stored), read.accrual);
+    }
+
+    /// LDG-75: a cost record without a native amount refuses the read instead of counting as
+    /// zero.
+    #[test]
+    fn ldg75_cost_without_a_native_amount_refuses_the_read() {
+        let facts = |minor: Value| {
+            facts(
+                &json!({"billing":[],"costs":[{"account":"a","currency":"EUR","minor":minor,
+                "month":"2026-01","cause":"usage_debit","discharged":false}]}),
+            )
+        };
+        let (_, costs) = facts(json!(7)).unwrap();
+        assert_eq!(costs[0].minor, 7);
+        assert!(facts(Value::Null).is_err());
     }
 }
