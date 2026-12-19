@@ -61,46 +61,61 @@ EXCEPTION WHEN OTHERS THEN
     RETURN NULL;
 END $$;
 GRANT EXECUTE ON FUNCTION provisiond.try_timestamptz(text) TO PUBLIC;
+-- An RFC 3339 instant, as the engine's delivery check parses one; anything else (`infinity`, a
+-- bare date, an out-of-range field) is no instant at all and takes no part in ordering.
+CREATE FUNCTION provisiond.rfc3339_instant(value text) RETURNS timestamptz LANGUAGE sql
+IMMUTABLE STRICT SET search_path=pg_catalog AS $$
+SELECT CASE WHEN value ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt ]([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$'
+            THEN provisiond.try_timestamptz(value) END $$;
+GRANT EXECUTE ON FUNCTION provisiond.rfc3339_instant(text) TO PUBLIC;
 
--- LDG-75/WIR-54/STO-61: the first confirmed payment of the order's recorded invoice, in append
--- order: the worker's paid record for that invoice's payment hash, or a provider read that lists
--- that invoice itself as paid, whatever its payable verdict, with the amount and the instant the
--- provider's reply arrived. A read retained before reads kept that evidence counts only when it
--- matched a payable invoice, confirmed at its observation. Other payments on the same
+-- LDG-75/WIR-54/STO-61: the confirmed payment of the order's recorded invoice: the worker's paid
+-- record for that invoice's payment hash, or a provider read that lists that invoice itself as
+-- paid, whatever its payable verdict. Confirmation and amount are separate evidence: the
+-- confirmation instant is the first in append order (the instant the provider's reply arrived),
+-- and the amount is the first any confirmation supplies, null while none has. A read retained
+-- before reads kept that evidence counts only when it matched a payable invoice, confirmed at its
+-- observation. Only a known invoice amount paid in full discharges. Other payments on the same
 -- subscription are not this invoice's payment; the reconciliation conditions below keep them
 -- visible.
 CREATE VIEW provisiond.pay_first_invoice_payments AS
-SELECT p.operation_id,first.amount_msat,first.confirmed_at,
-       first.amount_msat::numeric>=(invoice.outcome->'decoded'->>'amount_msat')::numeric AS discharges
+SELECT p.operation_id,c.amount_msat,c.confirmed_at,
+       COALESCE(i.amount_msat::numeric>0 AND c.amount_msat::numeric>=i.amount_msat::numeric,false) AS discharges
 FROM provisiond.pay_first_orders p
 JOIN provisiond.pay_first_steps invoice ON invoice.operation_id=p.operation_id AND invoice.step='invoice'
-    AND invoice.outcome->'decoded'->>'amount_msat' ~ '^(0|[1-9][0-9]*)$'
     AND jsonb_typeof(invoice.outcome->'decoded'->'payment_hash')='string'
 CROSS JOIN LATERAL (
-    SELECT CASE WHEN s.step='payment' THEN s.outcome->>'amount_msat'
-                WHEN own.payment IS NOT NULL THEN own.payment->>'amount_msat'
-                ELSE invoice.outcome->'decoded'->>'amount_msat' END AS amount_msat,
-           COALESCE(provisiond.try_timestamptz(CASE WHEN s.step='payment' THEN s.outcome->>'read_at'
-                                                    WHEN own.payment IS NOT NULL THEN own.payment->>'confirmed_at'
-                                                    ELSE s.outcome->>'observed_at' END),
-                    s.recorded_at) AS confirmed_at
+    SELECT invoice.outcome->'decoded'->>'payment_hash' AS hash,
+           CASE WHEN invoice.outcome->'decoded'->>'amount_msat' ~ '^(0|[1-9][0-9]*)$'
+                THEN invoice.outcome->'decoded'->>'amount_msat' END AS amount_msat
+) i
+CROSS JOIN LATERAL (
+    SELECT (array_agg(e.confirmed_at ORDER BY e.sequence))[1] AS confirmed_at,
+           (array_agg(e.amount_msat ORDER BY e.sequence) FILTER (WHERE e.amount_msat IS NOT NULL))[1] AS amount_msat
     FROM provisiond.pay_first_steps s
     CROSS JOIN LATERAL (SELECT CASE WHEN s.step='resolution_read'
                                      AND jsonb_typeof(s.outcome->'invoice_payment')='object'
-                                     AND s.outcome->'invoice_payment'->>'payment_hash'
-                                         =invoice.outcome->'decoded'->>'payment_hash'
-                                     AND s.outcome->'invoice_payment'->>'amount_msat' ~ '^(0|[1-9][0-9]*)$'
+                                     AND s.outcome->'invoice_payment'->>'payment_hash'=i.hash
                                 THEN s.outcome->'invoice_payment' END AS payment) own
+    CROSS JOIN LATERAL (
+        SELECT s.sequence,
+               CASE WHEN a.text ~ '^(0|[1-9][0-9]*)$' THEN a.text END AS amount_msat,
+               COALESCE(provisiond.try_timestamptz(CASE WHEN s.step='payment' THEN s.outcome->>'read_at'
+                                                        WHEN own.payment IS NOT NULL THEN own.payment->>'confirmed_at'
+                                                        ELSE s.outcome->>'observed_at' END),
+                        s.recorded_at) AS confirmed_at
+        FROM (SELECT CASE WHEN s.step='payment' THEN s.outcome->>'amount_msat'
+                          WHEN own.payment IS NOT NULL THEN own.payment->>'amount_msat'
+                          ELSE i.amount_msat END AS text) a
+    ) e
     WHERE s.operation_id=p.operation_id
       AND ((s.step='payment' AND s.outcome->>'status'='paid'
-            AND s.outcome->>'amount_msat' ~ '^(0|[1-9][0-9]*)$'
-            AND COALESCE(s.outcome->>'payment_hash',invoice.outcome->'decoded'->>'payment_hash')
-                =invoice.outcome->'decoded'->>'payment_hash')
+            AND COALESCE(s.outcome->>'payment_hash',i.hash)=i.hash)
            OR own.payment IS NOT NULL
            OR (s.step='resolution_read' AND s.outcome->>'recorded_invoice_paid'='true'
                AND NOT s.outcome ? 'invoice_payment'))
-    ORDER BY s.sequence LIMIT 1
-) first;
+    HAVING count(*)>0
+) c;
 GRANT SELECT ON provisiond.pay_first_invoice_payments TO app;
 
 -- STO-12/13: offline view replacement preserves grants and shared-row semantics 5.
@@ -257,28 +272,38 @@ GRANT UPDATE (details, alerted_at) ON provisiond.alarm_episodes TO app;
 -- Reconciliation conditions the books and the provider's record can disagree on. Headroom
 -- is computed by the engine from the same derivation as the billing read.
 CREATE VIEW provisiond.reconciliation_conditions AS
--- Provider payment evidence that matches no payable verdict for this order's invoice. The
--- latest decisive provider read judges it: a read listing a paid hash other than the invoice's
--- is positive evidence of an unlinked payment; a complete read without one clears it; an
--- incomplete read without one decides nothing. A read retained before reads kept those paid
--- identities decides by whether it matched the recorded invoice.
+-- Provider payment evidence that matches no payable verdict for this order's invoice. Two
+-- triggers, either of which raises it:
+-- 1. Unlinked payment. The latest decisive provider page, from the worker's own polls or from a
+--    reconciliation read, judges it: a page listing a paid hash other than the invoice's is
+--    positive evidence; a complete page without one clears it; an incomplete page without one
+--    decides nothing. A reconciliation read retained before reads kept those paid identities
+--    decides by whether it matched the recorded invoice.
+-- 2. Paid evidence without a payable verdict. Any page that showed a payment, or a paid record,
+--    on an order with no payable verdict. That evidence is historical, so a later clean page does
+--    not clear it; only a payable verdict could, and a decided invoice is never re-decided.
 SELECT 'provider_payment_unrecorded'::text AS name,p.operation_id::text AS subject,
        jsonb_build_object('provider_account',p.provider_account,'operation_id',p.operation_id) AS details
 FROM provisiond.pay_first_orders p
 LEFT JOIN LATERAL (
     SELECT s.outcome FROM provisiond.pay_first_steps s
-    WHERE s.operation_id=p.operation_id AND s.step='resolution_read'
-      AND (jsonb_typeof(s.outcome->'unlinked_paid') IS DISTINCT FROM 'array'
-           OR jsonb_array_length(s.outcome->'unlinked_paid')>0
-           OR s.outcome->>'provider_complete'='true')
+    WHERE s.operation_id=p.operation_id
+      AND ((s.step='resolution_read'
+            AND (jsonb_typeof(s.outcome->'unlinked_paid') IS DISTINCT FROM 'array'
+                 OR jsonb_array_length(s.outcome->'unlinked_paid')>0
+                 OR s.outcome->>'provider_complete'='true'))
+           OR (s.step IN ('payment','payment_listing')
+               AND jsonb_typeof(s.outcome->'unlinked_paid')='array'
+               AND (jsonb_array_length(s.outcome->'unlinked_paid')>0
+                    OR s.outcome->>'provider_complete'='true')))
     ORDER BY s.sequence DESC LIMIT 1
 ) r ON true
 WHERE CASE WHEN jsonb_typeof(r.outcome->'unlinked_paid')='array'
            THEN jsonb_array_length(r.outcome->'unlinked_paid')>0
            ELSE r.outcome->>'paid_seen'='true' AND r.outcome->>'recorded_payment_seen' IS DISTINCT FROM 'true' END
-   OR ((r.outcome->>'paid_seen'='true'
-        OR EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
-                     AND s.step='payment' AND s.outcome->>'status'='paid'))
+   OR (EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
+                 AND ((s.step='resolution_read' AND s.outcome->>'paid_seen'='true')
+                      OR (s.step='payment' AND s.outcome->>'status'='paid')))
        AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_decisions d
                        WHERE d.operation_id=p.operation_id AND d.status='payable')
        AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
@@ -294,8 +319,10 @@ UNION ALL
 -- PRV-51 step 7: a confirmed payment of the order's invoice, the latest paid expiry the provider
 -- recorded for its machine (by append order, so a later shorter expiry replaces a longer one)
 -- has passed, and no retained delivery qualified, that is, was observed before the expiry the
--- same evidence carried. The worker retains each expiry as it observes it and the provider reads
--- retain theirs, whether or not delivery qualified.
+-- same evidence carried. Only an RFC 3339 instant, as the delivery check parses it, is an
+-- expiry. The worker retains each expiry as it observes it and the provider reads retain theirs,
+-- whether or not delivery qualified; a provider read retains a timely delivery whatever the
+-- payable verdict, apart from the machine that customer settlement uses.
 SELECT 'paid_undelivered_past_expiry',p.operation_id::text,
        jsonb_build_object('provider_account',p.provider_account,'operation_id',p.operation_id,
                           'paid_expiry',provisiond.wire_time(e.expires))
@@ -304,7 +331,7 @@ JOIN provisiond.pay_first_invoice_payments pay ON pay.operation_id=p.operation_i
 CROSS JOIN LATERAL (
     SELECT o.expires FROM provisiond.pay_first_steps s
     CROSS JOIN LATERAL (
-        SELECT provisiond.try_timestamptz(CASE WHEN jsonb_typeof(s.outcome->'paid_expiry')='string'
+        SELECT provisiond.rfc3339_instant(CASE WHEN jsonb_typeof(s.outcome->'paid_expiry')='string'
                                                THEN s.outcome->>'paid_expiry'
                                                ELSE s.outcome->'machine'->>'expires' END) AS expires) o
     WHERE s.operation_id=p.operation_id AND o.expires IS NOT NULL
@@ -312,12 +339,15 @@ CROSS JOIN LATERAL (
 ) e
 WHERE e.expires<=clock_timestamp()
   AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=p.operation_id
-                  AND provisiond.try_timestamptz(CASE WHEN s.step='delivery' AND s.outcome->>'status'='delivered'
-                                                      THEN s.outcome->>'read_at'
-                                                      WHEN s.step='resolution_read'
-                                                       AND jsonb_typeof(s.outcome->'machine')='object'
-                                                      THEN s.outcome->>'observed_at' END)
-                      <provisiond.try_timestamptz(s.outcome->'machine'->>'expires'))
+                  AND ((provisiond.try_timestamptz(CASE WHEN s.step='delivery' AND s.outcome->>'status'='delivered'
+                                                        THEN s.outcome->>'read_at'
+                                                        WHEN s.step='resolution_read'
+                                                         AND jsonb_typeof(s.outcome->'machine')='object'
+                                                        THEN s.outcome->>'observed_at' END)
+                        <provisiond.rfc3339_instant(s.outcome->'machine'->>'expires'))
+                       OR (s.step='resolution_read'
+                           AND provisiond.try_timestamptz(s.outcome->'timely_delivery'->>'observed_at')
+                               <provisiond.rfc3339_instant(s.outcome->'timely_delivery'->>'expires'))))
 UNION ALL
 -- LDG-70: the audit path's latched mismatch; the audit is not repeated here.
 SELECT 'ledger_audit_mismatch','deployment','{}'::jsonb

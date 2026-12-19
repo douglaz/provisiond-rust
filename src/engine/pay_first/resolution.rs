@@ -62,9 +62,10 @@ impl Engine {
             if let Ok(machine) = read {
                 let same_machine = matches_machine(&machine, vm, subscription);
                 // PRV-51 step 7: the provider's paid expiry, retained whether or not delivery
-                // qualified, so a paid create left undelivered past it can be detected.
-                if same_machine && machine["expires"].is_string() {
-                    evidence["paid_expiry"] = machine["expires"].clone();
+                // qualified, so a paid create left undelivered past it can be detected. Only an
+                // instant the delivery check itself parses is an expiry.
+                if let Some(expiry) = instant(&machine["expires"]).filter(|_| same_machine) {
+                    evidence["paid_expiry"] = json!(expiry);
                 }
                 match provisioning_match(&machine, vm, subscription) {
                     Some(false) => matched_in_progress = false,
@@ -88,10 +89,15 @@ impl Engine {
                                 |t| started.signed_duration_since(t).num_seconds() >= bound
                             )
                 );
-                if evidence["recorded_payment_seen"] == true
-                    && delivered(&machine, vm, subscription, observed_at)
-                {
-                    evidence["machine"] = machine;
+                if delivered(&machine, vm, subscription, observed_at) {
+                    // PRV-51 step 7: a delivery observed before the paid expiry, whatever the
+                    // payable verdict, for the paid-undelivered alarm.
+                    evidence["timely_delivery"] = json!({"observed_at":observed_at,
+                        "expires":instant(&machine["expires"])});
+                    // Customer settlement uses the machine only for a payable invoice's payment.
+                    if evidence["recorded_payment_seen"] == true {
+                        evidence["machine"] = machine;
+                    }
                 }
             }
             evidence["observed_at"] = json!(observed_at);
@@ -170,18 +176,25 @@ fn payment_evidence(
     evidence["paid_amount_unconfirmed"] = json!(amount_unconfirmed);
     evidence["recorded_invoice_paid"] = json!(matched);
     // STO-61/WIR-54: the invoice's own hash shown paid is its confirmed payment whatever the
-    // payable verdict; keep the first such confirmation with its amount and reply instant.
+    // payable verdict. Confirmation and amount are kept apart: the first confirmation instant
+    // stays, and an amount unknown so far is taken from the first read that supplies one.
     let own = paid
         .iter()
         .find(|row| invoice_hash.is_some_and(|hash| row["id"] == hash));
+    let own_amount = own.and_then(|row| {
+        row["decoded"]["amount_msat"]
+            .as_i64()
+            .or_else(|| invoice["decoded"]["amount_msat"].as_i64())
+    });
     evidence["invoice_payment"] = if prior["invoice_payment"].is_object() {
-        prior["invoice_payment"].clone()
+        let mut first = prior["invoice_payment"].clone();
+        if first["amount_msat"].is_null() {
+            first["amount_msat"] = json!(own_amount);
+        }
+        first
     } else {
-        own.map_or(Value::Null, |row| {
-            json!({"payment_hash":invoice_hash,
-                "amount_msat":row["decoded"]["amount_msat"].as_i64()
-                    .or_else(|| invoice["decoded"]["amount_msat"].as_i64()),
-                "confirmed_at":replied})
+        own.map_or(Value::Null, |_| {
+            json!({"payment_hash":invoice_hash,"amount_msat":own_amount,"confirmed_at":replied})
         })
     };
     // PRV-51: paid hashes other than the invoice's are positive evidence of an unlinked payment,

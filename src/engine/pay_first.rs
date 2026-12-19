@@ -359,6 +359,7 @@ async fn after_order(
 
     let mut listed_expiries =
         BTreeMap::from([(decoded.payment_hash.clone(), Some(decoded.expires_at))]);
+    let mut listed_unlinked = json!([]);
     loop {
         let read_started = steps.now();
         let page = match steps.call("/payments", sub.clone(), None).await {
@@ -381,23 +382,25 @@ async fn after_order(
         let payment = page["payments"]
             .as_array()
             .and_then(|list| list.iter().find(|p| p["id"] == decoded.payment_hash));
-        if payment.is_some_and(|p| p["paid"] == true) {
-            steps
-                .record(
-                    "payment",
-                    json!({"status":"paid","payment_hash":decoded.payment_hash,
-                "amount_msat":decoded.amount_msat,"currency":decoded.currency,
-                "read_at":steps.now()}),
-                )
-                .await?;
-            break;
-        }
         let mut evidence = unpaid_expiry_evidence(
             &page,
             Some(&decoded.payment_hash),
             Some(decoded.expires_at),
             read_started,
         );
+        if payment.is_some_and(|p| p["paid"] == true) {
+            // PRV-51: other paid hashes on this page stay as evidence of an unlinked payment.
+            steps
+                .record(
+                    "payment",
+                    json!({"status":"paid","payment_hash":decoded.payment_hash,
+                "amount_msat":decoded.amount_msat,"currency":decoded.currency,
+                "read_at":steps.now(),"unlinked_paid":evidence["unlinked_paid"],
+                "provider_complete":evidence["provider_complete"]}),
+                )
+                .await?;
+            break;
+        }
         if read_started > decoded.expires_at {
             let status = if payment.is_some_and(|p| p["paid"] == false) {
                 "unpaid_expired"
@@ -427,7 +430,12 @@ async fn after_order(
                 added_expiry = true;
             }
         }
-        if added_expiry {
+        // PRV-51: a decisive change in unlinked paid hashes is retained as it is seen: a new
+        // one on any page, or none left on a complete page.
+        let unlinked = &evidence["unlinked_paid"];
+        let decisive = evidence["provider_complete"] == true || unlinked != &json!([]);
+        if added_expiry || (decisive && *unlinked != listed_unlinked) {
+            listed_unlinked = unlinked.clone();
             steps.record("payment_listing", evidence).await?;
         }
         steps.pause(tokio::time::Instant::now() + interval).await?;
@@ -445,12 +453,14 @@ async fn after_order(
             Ok(machine) => {
                 let observed_at = steps.now();
                 // PRV-51 step 7: retain each new paid expiry as it is observed, so a stop
-                // before the final outcome cannot lose it.
-                let new_expiry = matches_machine(&machine, vm, subscription)
-                    && machine["expires"].is_string()
-                    && machine["expires"] != paid_expiry;
-                if new_expiry {
-                    paid_expiry = machine["expires"].clone();
+                // before the final outcome cannot lose it. Only an instant the delivery check
+                // parses is an expiry.
+                let expiry = instant(&machine["expires"])
+                    .filter(|_| matches_machine(&machine, vm, subscription))
+                    .map(|expiry| json!(expiry));
+                let new_expiry = expiry.as_ref().is_some_and(|expiry| *expiry != paid_expiry);
+                if let Some(expiry) = expiry.filter(|_| new_expiry) {
+                    paid_expiry = expiry;
                 }
                 if tokio::time::Instant::now() < deadline
                     && delivered(&machine, vm, subscription, observed_at)
@@ -473,7 +483,7 @@ async fn after_order(
                         .record(
                             "delivery_in_progress",
                             json!({"matched_in_progress":in_progress,
-                                "machine":machine,"read_at":observed_at}),
+                                "machine":machine,"paid_expiry":paid_expiry,"read_at":observed_at}),
                         )
                         .await?;
                     matched_in_progress = in_progress;
@@ -567,9 +577,19 @@ fn unpaid_expiry_evidence(
     if let Some(bound) = invoice_id.and_then(|hash| expiries.get_mut(hash)) {
         *bound = (*bound).max(invoice_expiry);
     }
+    // PRV-51: paid hashes other than the invoice's are positive evidence of an unlinked payment.
+    let unlinked: Vec<_> = page["payments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|payment| {
+            payment["paid"] == true && invoice_id.is_none_or(|id| payment["id"] != id)
+        })
+        .map(|payment| payment["id"].clone())
+        .collect();
     json!({"provider_complete":page["complete"] == true,
         "payment_hashes":expiries.keys().collect::<Vec<_>>(), "invoice_expiries":expiries,
-        "all_unpaid_expired":all_unpaid_expired, "read_at":started})
+        "all_unpaid_expired":all_unpaid_expired, "unlinked_paid":unlinked, "read_at":started})
 }
 
 fn matches_machine(machine: &Value, vm: &str, subscription: &str) -> bool {
