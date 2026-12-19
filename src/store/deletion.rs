@@ -304,7 +304,7 @@ impl Transaction {
                     .context("quarantined outage currency")?;
                 let returned=self.rows("SELECT min(t)::text FROM provisiond.fixture_rate_boundaries($1) b WHERE t>$2::text::timestamptz AND EXISTS(SELECT 1 FROM provisiond.fixture_rate_at($1,b.t) r WHERE r.available)",&[&currency,&from.to_rfc3339()]).await?[0].get::<_,Option<String>>(0).map(|v|parse_pg_time(&v)).transpose()?;
                 let end = (*stop).min(returned.unwrap_or(*stop));
-                let native = pricing::native_elapsed(&terms, from, end)?;
+                let native = pricing::outage_close_minor(&terms, from, end)?;
                 self.rows("UPDATE provisiond.operator_deficiencies SET absorbed_until=$2::text::timestamptz,absorbed_seconds=ceil(extract(epoch FROM $2::text::timestamptz-absorbed_from))::bigint,native_minor=$3 WHERE id=$1::text::uuid AND absorbed_until IS NULL RETURNING id",&[&outage.get::<_,String>(0),&end.to_rfc3339(),&native]).await?;
             }
             return Ok(());
@@ -434,7 +434,7 @@ impl Transaction {
                 self.exit_deficiency(
                     machine,
                     "rate_outage",
-                    (pricing::native_elapsed(&terms, window.0, window.1)?, 0),
+                    (pricing::outage_close_minor(&terms, window.0, window.1)?, 0),
                     &key,
                     Some(window),
                 )

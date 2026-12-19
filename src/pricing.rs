@@ -434,6 +434,47 @@ pub(crate) fn indicative_eur_rate(
     )
 }
 
+/// LDG-75: a closed rate outage's native cost in each UTC month its absorbed window touches,
+/// each share rounded up to whole native minor units.
+pub(crate) fn outage_month_shares(
+    terms: &Value,
+    from: chrono::DateTime<chrono::Utc>,
+    until: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<(String, i64)>> {
+    use chrono::Datelike;
+    let mut shares = Vec::new();
+    let mut start = from;
+    while start < until {
+        let (year, month) = if start.month() == 12 {
+            (start.year() + 1, 1)
+        } else {
+            (start.year(), start.month() + 1)
+        };
+        let end = chrono::NaiveDate::from_ymd_opt(year, month, 1)
+            .and_then(|day| day.and_hms_opt(0, 0, 0))
+            .context("month boundary")?
+            .and_utc()
+            .min(until);
+        let share = native_elapsed(terms, start, end)?;
+        shares.push((format!("{:04}-{:02}", start.year(), start.month()), share));
+        start = end;
+    }
+    Ok(shares)
+}
+
+/// STO-37/LDG-75: the native cost a closed rate outage stores as `native_minor`: the sum of its
+/// rounded monthly shares, so the read's apportionment adds back up to the stored amount.
+pub(crate) fn outage_close_minor(
+    terms: &Value,
+    from: chrono::DateTime<chrono::Utc>,
+    until: chrono::DateTime<chrono::Utc>,
+) -> Result<i64> {
+    outage_month_shares(terms, from, until)?
+        .iter()
+        .try_fold(0_i64, |sum, (_, share)| sum.checked_add(*share))
+        .context("outage cost range")
+}
+
 /// LDG-38/64: native provider cost of the elapsed span at the accepted terms, rounded up to
 /// whole native minor units.
 pub(crate) fn native_elapsed(

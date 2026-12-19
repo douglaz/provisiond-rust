@@ -78,31 +78,18 @@ fn next_month(t: DateTime<Utc>) -> Option<DateTime<Utc>> {
     Some(Utc.from_utc_datetime(&NaiveDate::from_ymd_opt(year, month, 1)?.and_hms_opt(0, 0, 0)?))
 }
 
-/// `LDG-75`: a closed outage's cost per UTC month, each share rounded up to native minor units
-/// at the machine's native pricing. Without retained terms the recorded total stays in the
-/// month the window opened.
+/// `LDG-75`: a closed outage's cost per UTC month, the same shares whose sum the close writer
+/// stored. Without retained terms the recorded total stays in the month the window opened.
 fn outage_shares(
     from: DateTime<Utc>,
     until: DateTime<Utc>,
     terms: &Value,
     total: i64,
 ) -> Vec<(String, i64)> {
-    let mut shares = Vec::new();
-    let mut start = from;
-    while start < until {
-        let Some(end) = next_month(start).map(|end| end.min(until)) else {
-            break;
-        };
-        match crate::pricing::native_elapsed(terms, start, end) {
-            Ok(share) => shares.push((month_of(start), share)),
-            Err(_) => return vec![(month_of(from), total)],
-        }
-        start = end;
+    match crate::pricing::outage_month_shares(terms, from, until) {
+        Ok(shares) if !shares.is_empty() => shares,
+        _ => vec![(month_of(from), total)],
     }
-    if shares.is_empty() {
-        shares.push((month_of(from), total));
-    }
-    shares
 }
 
 /// Rows no void names.
@@ -216,7 +203,7 @@ pub(crate) fn true_up(
     } else {
         0
     };
-    Ok(Some(i64::try_from(i128::from(amount) - accrual)?))
+    Ok(Some(wire(i128::from(amount) - accrual)?))
 }
 
 /// Deployment inputs to `LDG-75`'s check.
@@ -241,8 +228,9 @@ fn ceil_div(n: i128, d: i128) -> i128 {
 
 /// `LDG-75`: `held ≥ float + Σ ceil(max(0, B) at current rate) + stress`. Each leg is floored
 /// at zero before valuation; BTC uses the millisatoshi identity. A currency with no current
-/// rate, or with an open outage row on any account, is omitted, never valued at a last rate.
-/// The additional `LDG-20` stress leg is not implemented here and contributes nothing.
+/// rate, or with an open outage row on any account, is omitted whatever its balance (`LDG-40`),
+/// never valued at a last rate. The additional `LDG-20` stress leg is not implemented here and
+/// contributes nothing.
 pub(crate) fn coverage(legs: &BTreeMap<Key, Leg>, pool: &Pool) -> Coverage {
     let outage: BTreeSet<&str> = legs
         .iter()
@@ -252,15 +240,20 @@ pub(crate) fn coverage(legs: &BTreeMap<Key, Leg>, pool: &Pool) -> Coverage {
     let mut required = i128::from(pool.float_sats);
     let mut omitted: BTreeSet<String> = outage.iter().map(|c| (*c).to_owned()).collect();
     for ((_, currency), leg) in legs {
-        if leg.balance <= 0 || outage.contains(currency.as_str()) {
+        if outage.contains(currency.as_str()) {
             continue;
         }
-        if currency == "BTC" {
-            required += ceil_div(leg.balance, 1000);
-        } else if let Some((num, den)) = pool.rates.get(currency) {
-            required += ceil_div(leg.balance * num, *den);
+        let rate = if currency == "BTC" {
+            Some((1, 1000))
         } else {
+            pool.rates.get(currency).copied()
+        };
+        let Some((num, den)) = rate else {
             omitted.insert(currency.clone());
+            continue;
+        };
+        if leg.balance > 0 {
+            required += ceil_div(leg.balance * num, den);
         }
     }
     Coverage {
@@ -659,5 +652,72 @@ mod tests {
             &[],
         );
         assert_eq!(coverage(&btc, &pool).required_sats, 111);
+    }
+
+    /// LDG-40: an unrated currency is omitted whatever the sign of its balance, so a credit or
+    /// zero leg cannot report the check complete.
+    #[test]
+    fn ldg40_unrated_credit_and_zero_legs_are_omitted() {
+        let rows = [
+            Row {
+                currency: "USD".into(),
+                ..row("u", "invoice", Some(-5), Some("2026-01"))
+            },
+            Row {
+                currency: "GBP".into(),
+                ..row("g", "invoice", Some(0), Some("2026-01"))
+            },
+            row("e", "invoice", Some(-7), Some("2026-01")),
+        ];
+        let pool = Pool {
+            held_sats: 10,
+            float_sats: 3,
+            rates: BTreeMap::from([("EUR".to_owned(), (1, 1))]),
+            halt: false,
+        };
+        let check = coverage(&derive(&rows, &[]), &pool);
+        assert_eq!(check.required_sats, 3);
+        assert_eq!(
+            check.omitted,
+            BTreeSet::from(["GBP".to_owned(), "USD".to_owned()])
+        );
+        let (_, body, _) = read("a", &derive(&rows, &[]), &pool).unwrap();
+        assert_eq!(body["complete"], false);
+    }
+
+    /// WIR-1a: a true-up outside the wire's integer range is refused before it is stored.
+    #[test]
+    fn wir1a_true_up_outside_the_wire_range_is_refused() {
+        let safe = crate::wire::SAFE_INTEGER;
+        // A negative correction leaves the month's accrual below zero.
+        let costs = [cost("2026-01", -10)];
+        assert!(true_up(&[], &costs, &key(), "2026-01", safe, now()).is_err());
+        assert_eq!(
+            true_up(&[], &costs, &key(), "2026-01", safe - 10, now()).unwrap(),
+            Some(safe)
+        );
+    }
+
+    /// STO-37/LDG-75: the close writers store the sum of the monthly shares the read derives,
+    /// so a straddling outage reads back exactly what was stored.
+    #[test]
+    fn sto37_outage_close_total_is_the_sum_of_monthly_shares() {
+        let terms = json!({"offer":{"recurring_price":"31.00","period_seconds":31*86400},
+            "rate":{"minor_scale":2}});
+        let (from, until) = (
+            "2026-01-31T11:59:59Z".parse().unwrap(),
+            "2026-02-01T00:00:01Z".parse().unwrap(),
+        );
+        let stored = crate::pricing::outage_close_minor(&terms, from, until).unwrap();
+        let closed = Cost {
+            outage: Outage::Closed { from, until, terms },
+            ..cost("2026-01", stored)
+        };
+        let read = leg(&[], &[closed]);
+        assert_eq!(
+            read.accrued,
+            BTreeMap::from([("2026-01".to_owned(), 51), ("2026-02".to_owned(), 1)])
+        );
+        assert_eq!(i128::from(stored), read.accrual);
     }
 }
