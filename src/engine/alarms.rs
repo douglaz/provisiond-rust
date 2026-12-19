@@ -1,0 +1,93 @@
+//! Reconciliation alarms: one alarm line per condition episode, when the books and the
+//! provider's record disagree. `docs/runbook.md` gives each name's meaning and first action.
+use super::Engine;
+use crate::payables;
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+
+/// The operator-facing message for each condition name.
+fn message(name: &str) -> &'static str {
+    match name {
+        "provider_payment_unrecorded" => {
+            "provider payment evidence matches no payable record for this order"
+        }
+        "provider_credit_or_saved_method" => {
+            "a saved payment method or provider credit set to apply was observed"
+        }
+        "paid_undelivered_past_expiry" => {
+            "a confirmed payment has no delivered machine and its paid expiry has passed"
+        }
+        "payables_headroom_shortfall" => {
+            "held satoshis are below the payables check's right-hand side"
+        }
+        "ledger_audit_mismatch" => "the ledger audit latched a mismatch; spending is stopped",
+        "spend_window_ceiling" => "a pay-first invoice was refused at a UTC spend ceiling",
+        _ => "reconciliation condition",
+    }
+}
+
+impl Engine {
+    /// Evaluate every condition in one transaction, keep one `alarm_episodes` row per
+    /// condition that holds, and alarm only for rows this pass inserted. A condition that
+    /// clears loses its row, so a recurrence alarms again. The ledger audit is not repeated:
+    /// its latched `spending_health.ledger_valid` is the condition. Headroom uses the billing
+    /// read's derivation and runs only when the profile states held satoshis.
+    pub async fn reconciliation_alarms(&self, held_sats: Option<i64>) -> Result<()> {
+        self.database.ensure_new_work()?;
+        let component = self.database.periodic_component();
+        let raised = self
+            .transaction(&component, move |tx| {
+                Box::pin(async move {
+                    let rows = tx
+                        .rows(
+                            &format!(
+                                "SELECT jsonb_build_object('conditions',(SELECT COALESCE(jsonb_agg(
+                                    jsonb_build_object('name',name,'subject',subject,'details',details)),'[]')
+                                    FROM provisiond.reconciliation_conditions),'facts',{})::text",
+                                payables::FACTS
+                            ),
+                            &[],
+                        )
+                        .await?;
+                    let value: Value = serde_json::from_str(&rows[0].get::<_, String>(0))?;
+                    let mut current = value["conditions"]
+                        .as_array()
+                        .context("conditions")?
+                        .clone();
+                    if let Some(held) = held_sats {
+                        let facts = &value["facts"];
+                        let (rows, costs) = payables::facts(facts)?;
+                        let pool = payables::pool(facts, held)?;
+                        let check = payables::coverage(&payables::derive(&rows, &costs), &pool);
+                        if i128::from(held) < check.required_sats {
+                            current.push(json!({"name":"payables_headroom_shortfall",
+                                "subject":"deployment","details":{"held_sats":held,
+                                "required_sats":check.required_sats.to_string(),
+                                "omitted_currencies":check.omitted}}));
+                        }
+                    }
+                    let raised = tx
+                        .rows(
+                            "WITH current AS (SELECT DISTINCT ON (name,subject) name,subject,details
+                                FROM jsonb_to_recordset($1::text::jsonb) AS c(name text,subject text,details jsonb)),
+                             cleared AS (DELETE FROM provisiond.alarm_episodes e WHERE NOT EXISTS (
+                                SELECT 1 FROM current c WHERE c.name=e.name AND c.subject=e.subject)),
+                             raised AS (INSERT INTO provisiond.alarm_episodes(name,subject)
+                                SELECT name,subject FROM current ON CONFLICT DO NOTHING RETURNING name,subject)
+                             SELECT COALESCE(jsonb_agg(jsonb_build_object('name',c.name,'details',c.details)
+                                ORDER BY c.name,c.subject),'[]')::text
+                             FROM raised r JOIN current c USING (name,subject)",
+                            &[&Value::Array(current).to_string()],
+                        )
+                        .await?;
+                    Ok(serde_json::from_str::<Value>(&raised[0].get::<_, String>(0))?)
+                })
+            })
+            .await?;
+        for alarm in raised.as_array().context("raised alarms")? {
+            let name = alarm["name"].as_str().context("alarm name")?;
+            crate::entry::named_alarm("engine", name, message(name), &alarm["details"]);
+        }
+        Ok(())
+    }
+}
