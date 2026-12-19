@@ -274,7 +274,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                expires=expires, invoice=invoice, eur_rate=42_283,
                                payment_expires=None, machine_expires=None, balances=[],
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
-                               historical_payments=[],
+                               historical_payments=[], machine_overrides={},
                                before_invoice_read=lambda: None, before_payment_read=lambda: None)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
@@ -364,7 +364,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             if stage == 'unpaid':
                 machine = unpaid_vm
             else:
-                machine = dict(vm, expires=(upstream.machine_expires or expires) if stage == 'delivered' else None)
+                machine = dict(vm, expires=(upstream.machine_expires or expires) if stage == 'delivered' else None,
+                               **(upstream.machine_overrides if stage == 'delivered' else {}))
             keys = [dict(id=key, name=name, vms=[1] if key == 1 and stage in ('unpaid', 'delivered') else [])
                     for key, name in upstream.keys.items()]
             data = {
