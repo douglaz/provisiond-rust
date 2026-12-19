@@ -64,12 +64,12 @@ deviation band below.
 | Setting | Proposal | Reason |
 |---|---|---|
 | Poll interval | 60 s per source, all sources in the same pass | Matches the engine's periodic passes; well inside public rate limits |
-| Staleness bound per source | 120 s from the venue's own trade or ticker timestamp | A source is excluded once the venue timestamp is older than 120 s; a venue that stops trading drops out |
+| Staleness bound per source | 120 s from the venue's own trade or ticker timestamp | A source is excluded once the venue timestamp is older than 120 s, so a venue whose timestamps stop advancing drops out |
 | Quorum per pass | 3 of 5 live, in-band sources | LDG-58's minimum; tolerates two outages |
 | Deviation band | 2% from the pass median | Wider than normal cross-venue spread, narrow enough to drop a broken or manipulated book |
-| Window length | 15 min | A full window holds about 15 passes at the proposed cadence, so one bad pass cannot determine the median on its own |
-| Outage start | no applicable accepted observation exists, including at startup; or the newest applicable observation by `observed_at` is older than its own stamped staleness bound (120 s here); or the latest applicable pass by `acceptance_order` stamped a null (thin) verdict | LDG-58 and LDG-59. Freshness is tested continuously; a null verdict takes effect at its row's `accepted_at`. How long an outage may last stays each account's `max_rate_outage_seconds` (LDG-64), unchanged |
-| Outage end | at the first accepting pass's `accepted_at` when its stamped verdict is non-null and the newest applicable observation by `observed_at` is within that observation's own stamped bound | LDG-58 and LDG-59. At time `t`, only rows with `accepted_at ≤ t` apply; acceptance does not change an observation's age |
+| Window length | 15 min | At the proposed cadence a full window spans about 15 passes; while most accepted observations are sound, the lower median stays within their range |
+| Outage start | At time `t`, consider only rows with `accepted_at ≤ t`. An outage starts when no applicable row exists (including at startup), the newest applicable observation by `observed_at` is older than its own stamped bound (120 s here), or the applicable row with the greatest `acceptance_order` has a null (thin) verdict | LDG-58 and LDG-59. Freshness is tested continuously. How long an outage may last stays each account's `max_rate_outage_seconds` (LDG-64), unchanged |
+| Outage end | At the first `accepted_at` during the outage when the applicable row with the greatest `acceptance_order` has a non-null verdict and the newest applicable observation by `observed_at` is within its own stamped bound. The same `accepted_at ≤ t` rule applies, including all rows with that timestamp | LDG-58 and LDG-59. Acceptance leaves an observation's age unchanged |
 
 All of these are deployment configuration, read at startup and never changed at runtime
 (LDG-61, OVR-19).
