@@ -67,10 +67,11 @@ released. Existing machines keep running, are still read, and can still be delet
    systemctl --user stop "$ENGINE_UNIT" "$API_UNIT"
    ```
 
-2. As the schema owner, list the accounts that should stop buying; when unsure, take every
-   account that buys. Write down which of them have `allow_orders` true now, so lifting the
-   lever restores only those. Set the flag on all of them in one statement, before anything
-   restarts, replacing `('lab')` with the full list, for example `('lab', 'lab-2')`.
+2. As the schema owner, list the accounts that should stop buying. When unsure, include every
+   account that buys. Before first disabling each account, record whether its `allow_orders`
+   flag was true. Preserve that original record across retries. With the services stopped,
+   set the flag on all intended accounts in one statement, replacing `('lab')` with the full
+   list, for example `('lab', 'lab-2')`.
    Connect through a libpq service so that no password is in the command or the environment:
    define `[provisiond-owner]` (host, port, dbname, user) in `~/.pg_service.conf`, and keep its
    password in `~/.pgpass` with mode `0600`, or use peer authentication on the local socket.
@@ -91,11 +92,15 @@ released. Existing machines keep running, are still read, and can still be delet
    pinned to each one with `provider_account` is refused with `kind: "unsupported"` and
    `capability: "provision_virtual"`.
 
-To lift the lever, once the cause is understood and written down, repeat steps 1 to 3 with
-`'true'` for only the accounts written down in step 2 that are approved to buy again. For the
-pay-first pilot, start the external payer last, after both services are running and any payment
-in flight is reconciled and the payable view confirms any invoice it held before the stop is
-still meant to be paid.
+To lift the lever, first document the cause. Stop the services as in step 1 and keep the external
+payer stopped. Use the `UPDATE` from step 2 with `'true'` and list only the accounts recorded as
+originally enabled that are approved to buy again. Keep the services stopped until the statement
+succeeds and returns every account on the restore list with `allow_orders` true. Then start the
+API, followed by the engine.
+
+For the pay-first pilot, reconcile every payment submitted before the stop and discard any held
+invoice that has settled or is absent from the current payable view. Start the external payer
+last, once both services are running and every invoice the payer may still act on remains payable.
 
 ## Resolve an operation
 
