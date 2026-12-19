@@ -1163,7 +1163,7 @@ impl State {
         scope: &str,
         collection: &str,
     ) -> Result<Value> {
-        let limit = wire::page_limit(query(&r.target, "limit").as_deref())?;
+        let limit = wire::page_limit(query_value(&r.target, "limit")?.as_deref())?;
         let filter = query(
             &r.target,
             if collection == "machines" {
@@ -1338,6 +1338,22 @@ fn query(target: &str, key: &str) -> Option<String> {
             .then(|| decode_query(v))
             .flatten()
     })
+}
+/// WIR-32: like `query`, but a present value that does not decode is refused at `/{key}`
+/// rather than read as absent, so a malformed `limit` never becomes the default.
+fn query_value(target: &str, key: &str) -> Result<Option<String>, Error> {
+    let Some((_, pairs)) = target.split_once('?') else {
+        return Ok(None);
+    };
+    for pair in pairs.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode_query(k).as_deref() == Some(key) {
+            return decode_query(v)
+                .map(Some)
+                .ok_or_else(|| Error::field(&format!("/{key}")));
+        }
+    }
+    Ok(None)
 }
 // WIR-2/3/5a: decode query semantics without changing the fingerprint's raw target.
 fn decode_query(s: &str) -> Option<String> {

@@ -123,7 +123,7 @@ impl State {
         account: &str,
     ) -> Result<Value> {
         self.billing_account(account).await?;
-        let limit = wire::page_limit(super::query(&r.target, "limit").as_deref())?;
+        let limit = wire::page_limit(super::query_value(&r.target, "limit")?.as_deref())?;
         let scope = json!(["billing", principal, account]).to_string();
         let cursor = match super::query(&r.target, "cursor") {
             Some(token) => Some(
