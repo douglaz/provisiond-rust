@@ -58,36 +58,44 @@ false, new creates for that account are refused as `unsupported`, and any create
 queued is refused at its next claim, before any provider request, with its reservation
 released. Existing machines keep running, are still read, and can still be deleted.
 
-1. Stop the engine, then the API:
+1. For the pay-first pilot, stop the external payer first. It reads only the payable view, so
+   with orders stopped it receives no new invoice, but an invoice it already holds is still
+   payable until it expires. Treat a payment it had already sent as in flight, and reconcile it
+   before the payer runs again. Then stop the engine, then the API:
 
    ```sh
    systemctl --user stop "$ENGINE_UNIT" "$API_UNIT"
    ```
 
-   For the pay-first pilot, also stop the external payer now, before anything restarts. It
-   reads only the payable view, so with orders stopped it receives no new invoice, but an
-   invoice it already holds is still payable until it expires.
-
-2. As the schema owner, set the flag on every account that should stop buying, in one
-   statement, before anything restarts; when unsure, include every account that buys. Replace
-   `'lab'` with the account names.
+2. As the schema owner, list the accounts that should stop buying; when unsure, take every
+   account that buys. Write down which of them have `allow_orders` true now, so lifting the
+   lever restores only those. Set the flag on all of them in one statement, before anything
+   restarts, replacing `('lab')` with the full list, for example `('lab', 'lab-2')`.
    Connect through a libpq service so that no password is in the command or the environment:
    define `[provisiond-owner]` (host, port, dbname, user) in `~/.pg_service.conf`, and keep its
    password in `~/.pgpass` with mode `0600`, or use peer authentication on the local socket.
    Never put a password-bearing connection URL on the command line.
 
    ```sh
-   psql service=provisiond-owner -c "UPDATE provisiond.provider_accounts
-     SET descriptor = jsonb_set(descriptor, '{allow_orders}', 'false') WHERE account IN ('lab')"
+   psql -v ON_ERROR_STOP=1 service=provisiond-owner -c "UPDATE provisiond.provider_accounts
+     SET descriptor = jsonb_set(descriptor, '{allow_orders}', 'false')
+     WHERE account IN ('lab')
+     RETURNING account, descriptor->'allow_orders' AS allow_orders"
    ```
 
-3. Only after every such account is set, start the API, then the engine. Both read the
-   descriptor at startup. Leave the external payer stopped.
+3. Keep everything stopped until the statement succeeds and its returned rows name every
+   account on the list with `allow_orders` false; a misspelled or missing name returns no row.
+   Then start the API, then the engine. Both read the descriptor at startup. Leave the external
+   payer stopped.
 4. Check: `auth | curl -s -H @- "$OP/v1/providers" | jq` shows each account, and a test create
-   for each is refused with `kind: "unsupported"` and `capability: "provision_virtual"`.
+   pinned to each one with `provider_account` is refused with `kind: "unsupported"` and
+   `capability: "provision_virtual"`.
 
 To lift the lever, once the cause is understood and written down, repeat steps 1 to 3 with
-`'true'`, then start the external payer again.
+`'true'` for only the accounts written down in step 2 that are approved to buy again. For the
+pay-first pilot, start the external payer last, after both services are running and any payment
+in flight is reconciled and the payable view confirms any invoice it held before the stop is
+still meant to be paid.
 
 ## Resolve an operation
 
