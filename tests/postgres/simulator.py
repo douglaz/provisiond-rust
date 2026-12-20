@@ -336,7 +336,7 @@ def main():
                     return
                 if fault == 'provider':
                     self.reply({'error':{'kind':'provider','message':'controlled key list failure',
-                                        'retryable':True}})
+                                        'retryable':True,'details':{}}})
                     return
                 if fault == 'malformed':
                     self.reply(dict(keys={}, complete=True))
