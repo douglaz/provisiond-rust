@@ -399,11 +399,41 @@ impl Engine {
         let command = json!({"account":account,"operation":c.id,"correlator":c.id,"channel":channel,"request":forwarded});
         // PRV-9 temporary-key mode is a real branch; it is separately exercised.
         let owned_key = if descriptor["temporary_keys"] == true {
-            self.credential_mutation(c, component, d, "/keys", &command, e)
-                .await?["owned"]
-                == true
+            let key = self
+                .credential_mutation(c, component, d, "/keys", &command, e)
+                .await?;
+            // PRV-9 (ADR-0056): bind the registration to this operation by the identifier the
+            // provider gave it, before any order. A reply without one binds nothing, so the
+            // sweep keeps and reports that key; the driver still owns it before acceptance.
+            let registration = crate::store::registration_id(&key["id"]);
+            if let Some(registration) = &registration {
+                let (claim, registration) = (c.clone(), registration.clone());
+                let recorded = self
+                    .transaction_stoppable(
+                        component,
+                        &mut move |tx| {
+                            let (claim, registration) = (claim.clone(), registration.clone());
+                            Box::pin(async move {
+                                tx.record_temporary_key(&claim.id, claim.number, &registration)
+                                    .await
+                            })
+                        },
+                        Some(&e.stopped),
+                        None,
+                    )
+                    .await?;
+                if !recorded {
+                    return Err(Error::conflict("state").into());
+                }
+            }
+            (key["owned"] == true).then(|| {
+                let mut delete = command.clone();
+                delete["key_id"] =
+                    json!(registration.or_else(|| key["fingerprint"].as_str().map(str::to_owned)));
+                delete
+            })
         } else {
-            false
+            None
         };
         let reply = match self
             .credential_mutation(c, component, d, "/order", &command, e)
@@ -421,7 +451,7 @@ impl Engine {
                     let _permit = component.external(crate::store::ExternalKind::Provider)?;
                     let _ = driver.call_entered(descriptor, "/order", &command).await;
                 }
-                if owned_key
+                if let Some(delete) = &owned_key
                     && error.downcast_ref::<Error>().is_some_and(|error| {
                         error.0["details"]["accepted"] == false
                             && !matches!(
@@ -431,7 +461,7 @@ impl Engine {
                     })
                 {
                     let _ = self
-                        .credential_mutation(c, component, d, "/keys/delete", &command, e)
+                        .credential_mutation(c, component, d, "/keys/delete", delete, e)
                         .await;
                 }
                 return Err(error);

@@ -467,6 +467,25 @@ impl Engine {
                 }
             }
         }
+        // OPS-32/PRV-9 (ADR-0056): list the account's temporary keys with its machines, before any
+        // direct read can yield to a throttle, so what a pass saw before it yielded decides nothing.
+        let keys = if descriptor["temporary_keys"] == true && complete {
+            match self
+                .reconciliation_call(
+                    component,
+                    d,
+                    descriptor,
+                    "/keys/list",
+                    &json!({"account":account,"resolution":true}),
+                )
+                .await?
+            {
+                Ok(Value::Array(keys)) => Some(keys),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let observed_at = chrono::Utc::now();
         self.reconciliation_read_boundary(component, account)
             .await?;
@@ -533,7 +552,8 @@ impl Engine {
                     {
                         Some((false, v, chrono::Utc::now(), "direct_read"))
                     }
-                    Err(error) if pay_first && error.0["kind"] == "rate_limited" => {
+                    // OPS-32: yield to the throttle; this pass is incomplete from here on.
+                    Err(error) if error.0["kind"] == "rate_limited" => {
                         throttled = true;
                         None
                     }
@@ -574,66 +594,110 @@ impl Engine {
                 Ok(())
             })}).await?;
         }
-        // OPS-32/PRV-9: key cleanup is independent of create resolution. A pending
-        // operation or provisioning machine never licenses deletion of its key.
-        if descriptor["temporary_keys"] != true || throttled || (pay_first && !complete) {
+        // OPS-32 (ADR-0056): "Only a complete account pass deletes a key." A pass that yielded to
+        // `rate_limited`, or whose listing was incomplete, reports and deletes nothing and leaves
+        // every key to the next complete pass.
+        if !complete || throttled {
             return Ok(());
         }
-        let Ok(keys) = self
-            .reconciliation_call(
-                component,
-                d,
-                descriptor,
-                "/keys/list",
-                &json!({"account":account,"resolution":true}),
-            )
-            .await?
-        else {
-            return Ok(());
+        let (reports, deletions) = self
+            .cleanup_verdicts(component, account, &resources, &known, keys.as_deref())
+            .await?;
+        let kinds: &[&str] = if keys.is_some() {
+            &["machine", "key"]
+        } else {
+            &["machine"]
         };
-        for key in keys.as_array().context("temporary keys")? {
-            let Some(operation) = key["operation"]
-                .as_str()
-                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
-            else {
-                continue;
-            };
-            let id = operation.to_owned();
-            let mut command = json!({"account":account,"operation":operation});
-            let eligible = if pay_first {
-                let Some(key_id) = key["id"].as_u64() else {
-                    continue;
-                };
-                let account = account.to_owned();
-                let key_text = key_id.to_string();
-                let vm = self
-                    .transaction(component, move |tx| {
-                        let (id, account, key_text) =
-                            (id.clone(), account.clone(), key_text.clone());
-                        Box::pin(
-                            async move { tx.pay_first_ssh_cleanup(&id, &account, &key_text).await },
-                        )
-                    })
-                    .await?;
-                command["key_id"] = json!(key_id);
-                vm.is_some_and(|vm| {
-                    !resources
-                        .get(&vm)
-                        .is_some_and(|item| item["state"] == "provisioning")
-                })
-            } else {
-                self.transaction(component,move|tx|{let id=id.clone();Box::pin(async move{Ok(tx.rows("SELECT NOT EXISTS(SELECT 1 FROM provisiond.operations WHERE id::text=$1 AND status NOT IN ('succeeded','failed')) AND NOT EXISTS(SELECT 1 FROM provisiond.machines WHERE correlator_kind='operation_uuid' AND correlator_value=$1 AND state='provisioning')",&[&id]).await?[0].get::<_,bool>(0))})}).await?
-            };
-            if eligible {
-                let reply = self
-                    .reconciliation_call(component, d, descriptor, "/keys/delete", &command)
-                    .await?;
-                if pay_first && reply.is_err_and(|error| error.0["kind"] == "rate_limited") {
-                    break;
-                }
+        let owned = account.to_owned();
+        self.transaction(component, move |tx| {
+            let (account, reports) = (owned.clone(), reports.clone());
+            Box::pin(async move { tx.replace_cleanup_reports(&account, kinds, &reports).await })
+        })
+        .await?;
+        for command in deletions {
+            let reply = self
+                .reconciliation_call(component, d, descriptor, "/keys/delete", &command)
+                .await?;
+            component.trace(json!({"event":"temporary_key_delete","provider_account":account,
+                "operation":command["operation"],"key_id":command["key_id"],
+                "outcome":match &reply {Ok(_) => json!("gone"), Err(error) => error.0["kind"].clone()}}));
+            // OPS-32: a delete into the throttle stops this pass's deletions; the next complete
+            // pass lists and decides again. A delete answered already-gone is a success (OPS-11).
+            if reply.is_err_and(|error| error.0["kind"] == "rate_limited") {
+                break;
             }
         }
         Ok(())
+    }
+
+    /// PRV-9/OPS-32 (ADR-0056): one verdict per listed resource. A key is deleted only where the
+    /// store binds its registration to the operation its tag names, that operation has settled,
+    /// no machine it produced reads `provisioning` and the provider does not report the key in
+    /// use. A bound key kept only because it is live is kept silently. Every other key, whatever
+    /// its name or tag, has no stored owner and is kept and reported, as is a billable resource
+    /// no `machines` row records. A key named only by its fingerprint has no registration
+    /// identifier, so on such a provider (Robot) every key is reported and none deleted.
+    async fn cleanup_verdicts(
+        &self,
+        component: &Component,
+        account: &str,
+        resources: &BTreeMap<String, Value>,
+        known: &std::collections::BTreeSet<String>,
+        keys: Option<&[Value]>,
+    ) -> Result<(Vec<Value>, Vec<Value>)> {
+        let mut reports: Vec<Value> = resources
+            .iter()
+            .filter(|(id, _)| !known.contains(*id))
+            .map(|(id, resource)| {
+                json!({"kind":"machine","resource":id,"details":{"provider_account":account,
+                    "resource_kind":"machine","external_id":id,"channel":resource["channel"]}})
+            })
+            .collect();
+        let mut deletions = Vec::new();
+        let Some(keys) = keys else {
+            return Ok((reports, deletions));
+        };
+        let tag = |key: &Value| {
+            key["operation"]
+                .as_str()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .map(|id| id.to_string())
+        };
+        let input: Vec<Value> = keys
+            .iter()
+            .map(|key| json!({"operation":tag(key),"registration":crate::store::registration_id(&key["id"])}))
+            .collect();
+        let listing: serde_json::Map<String, Value> = resources
+            .iter()
+            .map(|(id, resource)| (id.clone(), resource["state"].clone()))
+            .collect();
+        let owned = account.to_owned();
+        let bindings = self
+            .transaction(component, move |tx| {
+                let (account, input, listing) = (
+                    owned.clone(),
+                    Value::Array(input.clone()),
+                    Value::Object(listing.clone()),
+                );
+                Box::pin(async move { tx.key_bindings(&account, &input, &listing).await })
+            })
+            .await?;
+        for (key, binding) in keys.iter().zip(bindings) {
+            if binding["bound"] != true {
+                let resource = crate::store::registration_id(&key["id"])
+                    .or_else(|| key["fingerprint"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| key["operation"].to_string());
+                reports.push(json!({"kind":"key","resource":resource,"details":{
+                    "provider_account":account,"resource_kind":"key","registration":key["id"],
+                    "tag":key["operation"],"fingerprint":key["fingerprint"]}}));
+            } else if binding["settled"] == true
+                && binding["provisioning"] != true
+                && key["in_use"] != true
+            {
+                deletions.push(json!({"account":account,"operation":tag(key),"key_id":key["id"]}));
+            }
+        }
+        Ok((reports, deletions))
     }
     async fn reconcile_create(
         &self,

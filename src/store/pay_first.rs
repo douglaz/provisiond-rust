@@ -240,6 +240,18 @@ impl Transaction {
             .await?
             .first()
             .is_some_and(|row| row.get(0));
+        // PRV-9 (ADR-0056): the create's row binds its key registration by the provider's
+        // identifier; the step record outlives the row and binds nothing once it is pruned.
+        if recorded
+            && step == "ssh_key"
+            && let (Some(claim), Some(registration)) =
+                (claim_number, super::registration_id(&outcome["id"]))
+        {
+            ensure!(
+                self.record_temporary_key(id, claim, &registration).await?,
+                "pay-first key binding requires the running create claim"
+            );
+        }
         if recorded && step == "invoice" && outcome["status"] != "unavailable" {
             // PRV-51/OVR-21: commit the decoded invoice and its serialized
             // payable verdict together, including a durable refusal.
@@ -406,32 +418,6 @@ impl Transaction {
         )
         .await?;
         Ok(true)
-    }
-
-    /// PRV-9/STO-61: match the registered key ID and account against the order's retained
-    /// ownership, which outlives the operation row. An unsettled operation licenses nothing.
-    /// The result carries the ordered VM ID when an order reply was retained.
-    pub(crate) async fn pay_first_ssh_cleanup(
-        &mut self,
-        operation: &str,
-        account: &str,
-        key_id: &str,
-    ) -> Result<Option<String>> {
-        let rows = self
-            .rows(
-                "SELECT COALESCE(vm.outcome->>'vm_id','')
-                 FROM provisiond.pay_first_orders p
-                 JOIN provisiond.pay_first_steps k
-                     ON k.operation_id=p.operation_id AND k.step='ssh_key' AND k.outcome->>'id'=$3
-                 LEFT JOIN provisiond.pay_first_steps vm
-                     ON vm.operation_id=p.operation_id AND vm.step='order'
-                 WHERE p.operation_id=$1::text::uuid AND p.provider_account=$2
-                   AND NOT EXISTS (SELECT 1 FROM provisiond.operations o
-                       WHERE o.id=p.operation_id AND o.status NOT IN ('succeeded','failed'))",
-                &[&operation, &account, &key_id],
-            )
-            .await?;
-        Ok(rows.first().map(|row| row.get(0)))
     }
 
     /// LDG-39/66: record a pay-first loss in the offer's native unit from the STO-61

@@ -186,12 +186,13 @@ async fn lnvps_call(
         }
         "/keys/list" => Ok(Value::Array(
             client
-                .unused_ssh_keys()
+                .ssh_key_usage()
                 .await?
                 .into_iter()
-                .map(|key| json!({"id":key.id,"operation":key.name}))
+                .map(|(key, in_use)| json!({"id":key.id,"operation":key.name,"in_use":in_use}))
                 .collect(),
         )),
+        // OPS-11: a 404 is the goal state, so the delete succeeds whether or not it was present.
         "/keys/delete" => {
             client
                 .delete_ssh_key(body["key_id"].as_u64().ok_or_else(internal)?)

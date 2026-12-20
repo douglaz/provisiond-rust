@@ -202,16 +202,19 @@ impl Client {
         Ok(self.request("GET", SSH_KEYS_PATH, None).await?.data)
     }
 
-    /// PRV-9: the provider refuses removal while a VM still uses the registration.
-    pub(crate) async fn unused_ssh_keys(&self) -> Result<Vec<SshKey>> {
+    /// PRV-9: every registration, each with whether a VM may still use it. The provider refuses
+    /// removal while a VM uses the registration; a reply without the usage list counts as in use.
+    pub(crate) async fn ssh_key_usage(&self) -> Result<Vec<(SshKey, bool)>> {
         let reply = self
             .request::<Vec<SshKeyUsage>>("GET", SSH_KEYS_PATH, None)
             .await?;
         Ok(reply
             .data
             .into_iter()
-            .filter(|entry| entry.vms.as_ref().is_some_and(Vec::is_empty))
-            .map(|entry| entry.key)
+            .map(|entry| {
+                let in_use = !entry.vms.as_ref().is_some_and(Vec::is_empty);
+                (entry.key, in_use)
+            })
             .collect())
     }
 

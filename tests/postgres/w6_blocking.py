@@ -123,10 +123,10 @@ def credential(w,site):
         assert all(c['state']=='closed' and c['reserved_sats']==0 for c in state['commitments'])
         assert (state['operation']['about_to_order_at'] is None)==(site=='/offers')
         assert not state['machine'] and not snapshot(w,op)['exclusions']
-    if site=='/keys':assert op not in w.external()['keys']
+    if site=='/keys':assert not any(k['operation']==op for k in w.external()['keys'].values())
     if site in ('/order','/keys/delete'):
         assert not any(e['stage']=='key_deleted' for e in external(w,op))
-    if site=='/keys/delete':assert op in w.external()['keys'] and any(e['stage']=='key_registered' for e in external(w,op))
+    if site=='/keys/delete':assert any(k['operation']==op for k in w.external()['keys'].values()) and any(e['stage']=='key_registered' for e in external(w,op))
     # Rejected credentials stay stopped after ordinary successor and fault removal.
     w.stop_engine();w.provider_control(mode='normal',authentication_fault=None)
     code,refusal,_=http(w.h.ports[4],'POST','/v1/machines',w.create_body(queued_t),queued_t['spending_token'],'terminal-subsequent-'+op)

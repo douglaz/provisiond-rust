@@ -448,7 +448,7 @@ def provider_refusal(w):
         assert [e['step'] for e in w.events('engine','dispatch_step') if e.get('operation')==op]==list(range(1,10))
         assert state(w,op)['reserved']==43 and state(w,op)['status']=='running'
         assert w.request('GET','/v1/balance',tenant=t)['available_sats']==72
-        assert op not in w.external()['keys'] and any(e['stage']=='key_deleted' for e in records)
+        assert not any(k['operation']==op for k in w.external()['keys'].values()) and any(e['stage']=='key_deleted' for e in records)
         assert not any(e['stage'] in ('accepted','resource_created') for e in records)
     finally:gate.release()
     eventually(lambda:any(e.get('operation')==op for e in w.events('engine','settlement_finished')))

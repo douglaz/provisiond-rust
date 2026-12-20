@@ -39,7 +39,8 @@ def paid_reserve_after_worker(journey, upstream):
     w.stop_engine()
     queued = w.request('POST', '/v1/machines', body, tenant, 'paid-gap-create', status=202)
     op = str(UUID(queued['id']))
-    # PRV-9: only the first key is attributable to the create.
+    # PRV-9 (ADR-0056): only the first key is bound to the create; its row records that
+    # registration's identifier. Key 2 copies the create's tag and key 3 has none.
     upstream.keys.update({1: op, 2: op, 3: 'operator-fixture'})
     reserve = snapshot(w, op)['commitment']
     assert reserve['state'] == 'open' and reserve['reserved_sats'] >= 10_000
@@ -54,7 +55,8 @@ def paid_reserve_after_worker(journey, upstream):
                    delivery_in_progress=dict(matched_in_progress=True))
     w.h.sql(f"""BEGIN;
         UPDATE provisiond.operations SET status='needs_reconciliation', request=NULL,
-          claim_number=1, about_to_order_at='{marked}', mutation_wait_ended_at='{marked}' WHERE id='{op}';
+          claim_number=1, about_to_order_at='{marked}', mutation_wait_ended_at='{marked}',
+          request_summary=request_summary||'{{"temporary_key_ids":["1"]}}' WHERE id='{op}';
         INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome,recorded_at)
           SELECT '{op}', key, value, '{marked}' FROM jsonb_each('{json.dumps(history)}'::jsonb);
         INSERT INTO provisiond.pay_first_orders(operation_id,tenant_id,provider_account,native_currency)
@@ -115,6 +117,7 @@ def paid_reserve_after_worker(journey, upstream):
     eventually(lambda: len(w.events('engine', 'account_pass_complete')) >= pass_count + 2)
     assert upstream.deleted_keys == [1], "PRV-9 must sweep the settled operation's owned key once unbound"
     assert set(upstream.keys) == {2, 3}, 'PRV-9 must retain keys without registration evidence'
+    assert cleanup_reports(w.h) == {'2', '3'}, 'PRV-9 must report each key with no stored owner'
 
 
 iteration_only = unittest.skipIf(os.environ.get('PROVISIOND_BLOCKING_UNITS') == '1',
@@ -548,6 +551,12 @@ def unpaid_order(h, paid, native_minor):
         COMMIT;""")
     return op, h.sql(f"""SELECT to_char(opened_at AT TIME ZONE 'UTC','YYYY-MM')
         FROM provisiond.operator_deficiencies WHERE operation_id='{op}'""")
+
+
+def cleanup_reports(h):
+    """PRV-9: the key registrations the latest complete account pass kept and reported."""
+    rows = h.sql("SELECT resource_id FROM provisiond.cleanup_reports WHERE resource_kind='key'")
+    return set(rows.splitlines()) if rows else set()
 
 
 def account_passes(w, count=2):
@@ -1509,11 +1518,13 @@ class LnvpsJourneyTests(unittest.TestCase):
             eventually(lambda: upstream.vm_delete_started)
             upstream.stage = 'gone'
             w.wait_status(deleted, 'succeeded')
-            eventually(lambda: upstream.deleted_keys == [1])
+            # PRV-9 (ADR-0056): once retention removes the row, no key that create registered is
+            # bound, so the unused key is kept and reported rather than deleted.
+            eventually(lambda: cleanup_reports(h) == {'1', '2', '3'})
             account_passes(w)
-            self.assertEqual(upstream.deleted_keys, [1], 'the retired create still owns its unbound key')
-            self.assertEqual(upstream.keys, {2: op, 3: 'operator-fixture'},
-                             'PRV-9 retains registrations without ownership evidence')
+            self.assertEqual(upstream.deleted_keys, [], 'a pruned row binds no key')
+            self.assertEqual(upstream.keys, {1: op, 2: op, 3: 'operator-fixture'},
+                             'PRV-9 retains registrations without a stored owner')
             # LDG-4: the BTC leg read no exchange rate and opened no outage.
             self.assertEqual(h.sql("SELECT count(*) FROM provisiond.rates WHERE currency='BTC'"), '0')
             self.assertEqual(h.sql("SELECT string_agg(cause,',') FROM provisiond.operator_deficiencies"),
