@@ -13,11 +13,6 @@ const AFFECTED: &str = "SELECT t.tenant_id FROM (
         WHERE c.state='open' AND o.provider_account=$1) t
     GROUP BY t.tenant_id ORDER BY t.tenant_id COLLATE \"C\"";
 
-// A create that may have reached the provider can attach its machine at any time, under its tenant's
-// lock and whether or not its commitment is still open.
-const ATTACHING: &str = "SELECT DISTINCT tenant_id FROM provisiond.operations
-    WHERE provider_account=$1 AND kind='create' AND status IN ('running','needs_reconciliation')";
-
 impl Transaction {
     /// The account row is locked first, as admission and dispatch lock it, then every affected
     /// tenant in ascending order. `before` is the status this call found.
@@ -65,8 +60,14 @@ impl Transaction {
         // The locked account row admits no further commitment, so this set can only shrink while
         // the tenant locks are taken. A machine being attached is either read below or, once these
         // locks are released, attached to an account that reads `terminated`.
-        let mut locked = self.tenants(AFFECTED, account).await?;
-        locked.extend(self.tenants(ATTACHING, account).await?);
+        // A create that may have reached the provider attaches under its tenant's lock, whether or not
+        // its commitment is open. One statement reads both kinds of owner, so an attachment committed
+        // meanwhile leaves its tenant in one of them.
+        let locking = format!(
+            "SELECT tenant_id FROM ({AFFECTED}) affected UNION SELECT tenant_id FROM provisiond.operations
+             WHERE provider_account=$1 AND kind='create' AND status IN ('running','needs_reconciliation')"
+        );
+        let locked = self.tenants(&locking, account).await?;
         let refs: Vec<&str> = locked.iter().map(String::as_str).collect();
         ledger::serialize(self, &refs).await?;
         let affected = self.tenants(AFFECTED, account).await?;
