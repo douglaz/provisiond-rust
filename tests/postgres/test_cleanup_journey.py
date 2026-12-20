@@ -87,6 +87,12 @@ def passes(w, count=1, *, complete=True):
     eventually(lambda: len(mine()) >= seen + count, seconds=60)
 
 
+def past_window(w, op):
+    """PRV-36: a start begins its first pass at once, so the window must already be behind it."""
+    eventually(lambda: w.h.sql(f"""SELECT clock_timestamp()>COALESCE(mutation_wait_ended_at,updated_at)
+        +interval '2 seconds' FROM provisiond.operations WHERE id='{op}'""") == 't')
+
+
 def deletes(w, key_id):
     """Every delete request the simulator journalled for one registration."""
     return [e for e in w.external()['events']
@@ -128,9 +134,7 @@ class CleanupJourneyTests(unittest.TestCase):
             # The third machine is past PRV-36's window, unlisted, and its direct re-read answers absent.
             w.provider_control(remove_resource=third_external)
             before = machine_row(w, third_machine)
-            # A start begins its first pass at once, so the window must already be behind it.
-            eventually(lambda: h.sql(f"""SELECT clock_timestamp()>COALESCE(mutation_wait_ended_at,updated_at)
-                +interval '2 seconds' FROM provisiond.operations WHERE id='{third}'""") == 't')
+            past_window(w, third)
 
             # OPS-32: the pass yields to rate_limited after listing every key, before the third machine.
             hold_sweep(w, False)
@@ -316,7 +320,7 @@ class CleanupJourneyTests(unittest.TestCase):
     def test_ops32_key_listing_throttle_stops_before_direct_reads(self):
         with cleanup_workflow() as w:
             op, machine, external = settle(w, 'key-list-incomplete')
-            _, other_machine, other_external = settle(w, 'direct-read-interrupted')
+            other, other_machine, other_external = settle(w, 'direct-read-interrupted')
             (key,) = registrations(w, op)
             w.provider_control(remove_resource=external)
             before = machine_row(w, machine)
@@ -338,6 +342,7 @@ class CleanupJourneyTests(unittest.TestCase):
             w.stop_engine()
             w.provider_control(remove_resource=other_external)
             other_before = machine_row(w, other_machine)
+            past_window(w, other)
             w.provider_control(key_list_fault=None, direct_read_fault=1)
             hold_sweep(w, False)
             checkpoint = len(w.external()['events'])
