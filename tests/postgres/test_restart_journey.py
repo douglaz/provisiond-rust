@@ -19,13 +19,15 @@ import time
 import unittest
 
 import harness
+from core import binary
 from harness import eventually
 from journey import LnvpsJourney, LnvpsWorkflow
 from test_billing_journey import billing
 from test_canary_drill import (invoice_requests, kill_before_invoice, kill_engine, money, registration_witness,
                                resolve_absent)
-from test_cleanup_journey import cleanup_workflow, deletes, registrations
-from test_lnvps_journey import SimulatedPayer, iteration_only, lnvps_database, submit_order
+from test_cleanup_journey import cleanup_workflow, deletes, past_window, registrations
+from test_lnvps_journey import (SimulatedPayer, iteration_only, lnvps_database, retire,
+                                submit_order)
 from w4_regressions import funded
 from w5 import events, external, snapshot
 from w6 import deletion, operator
@@ -114,9 +116,15 @@ def second_machine(w, tenant, key):
     return snapshot(w, op)['machines'][0]['id']
 
 
-def mutations(upstream):
-    return sum(c for (method, path, _), c in upstream.requests.items()
-               if method == 'POST' and path in ('/api/v1/ssh-key', '/api/v1/vm'))
+# What the account's passes and resolution reads also send, so a count of it would not tell whose it is.
+SHARED_REQUESTS = {('GET', '/api/v1/vm'), ('GET', '/api/v1/ssh-key'), ('GET', '/api/v1/vm/1'),
+                   ('GET', '/api/v1/subscriptions/1/payments'), ('DELETE', '/api/v1/ssh-key/1')}
+
+
+def create_requests(upstream):
+    """Every request of a kind that only a create sends here: the offer read, the key, the order, the
+    renewal and payment settings, and the invoice."""
+    return {key: count for key, count in upstream.requests.items() if key[:2] not in SHARED_REQUESTS}
 
 
 def probe(test, journey, upstream, machine, name):
@@ -127,7 +135,7 @@ def probe(test, journey, upstream, machine, name):
     other = deletion(w, tenant, machine, f'probe-{name}-behind')
     allow_orders(w, False)
     upstream.enumeration_blocked = True
-    before = mutations(upstream)
+    before = create_requests(upstream)
     started = time.monotonic()
     w.start_engine()
     w.wait_status(other, 'succeeded')
@@ -140,7 +148,7 @@ def probe(test, journey, upstream, machine, name):
     state = snapshot(w, create)
     test.assertEqual((state['operation']['error']['kind'], state['operation']['claim_number']), ('unsupported', 1))
     test.assertEqual((state['commitment']['state'], state['commitment']['reserved_sats']), ('closed', 0))
-    test.assertEqual(mutations(upstream), before, 'the probe sends the provider nothing')
+    test.assertEqual(create_requests(upstream), before, 'the probe sends no request that only a create sends')
     return started
 
 
@@ -281,6 +289,32 @@ def run_path(test, path):
         return btc['balance_minor'], btc['accrual_minor']
 
 
+@iteration_only
+class TerminatedOrderTests(unittest.TestCase):
+    def test_a_paid_order_attached_after_the_termination_ends_stalled(self):
+        with case('late_attach_pay_first'), lnvps_database(journey_type=RestartJourney) as (journey, upstream):
+            w = journey.workflow
+            w.converged('lab')
+            op = submit_order(journey, 'terminated-order')
+            eventually(lambda: journey.payable_invoice(op))
+            invoice = upstream.invoice
+            self.assertEqual(SimulatedPayer(10_001, journey.payable_invoice).pay(op, (op, invoice[0]), invoice), 'paid')
+            upstream.stage, upstream.paid = 'incomplete', True
+            eventually(lambda: journey.steps_for(op).get('payment'))
+            kill_engine(w)
+            w.start_engine()
+            upstream.stage = 'delivered'
+            eventually(lambda: (journey.steps_for(op).get('delivery_read') or journey.steps_for(op)
+                                .get('resolution_read', {})).get('machine'), seconds=60)
+            record_status(w, 'lab', 'terminated', 'order-terminated')
+            self.assertEqual((w.status(op), snapshot(w, op)['commitment']['state']), ('needs_reconciliation', 'open'))
+            sent = sum(upstream.requests.values())
+            operator(w, f'/v1/operations/{op}/actions/resolve',
+                     dict(resolution='observed', external_id='1', operator_ref='order-observed'), 'order-observed')
+            assert_stalled_cleanup(self, w, op)
+            self.assertEqual(sum(upstream.requests.values()), sent, 'a terminated account is sent nothing')
+
+
 def snapshot_resolution(w, op):
     return json.loads(w.h.sql(f"SELECT jsonb_build_array(resolution,resolved_by) FROM provisiond.operations WHERE id='{op}'"))
 
@@ -355,6 +389,20 @@ def restarted_summary(w):
     return {k: v for k, v in summary.items() if k != 'event'}
 
 
+def assert_stalled_cleanup(test, w, create):
+    """API-63, OPS-48: the machine's cleanup fails without a provider request and its episode waits for
+    an operator in OPS-26's listing, with the engine still running."""
+    (machine,) = snapshot(w, create)['machines']
+    (episode,) = eventually(lambda: [e for e in operator(w, '/v1/episodes', method='GET')['episodes']
+                                     if e['machine_id'] == machine['id'] and e['state'] == 'stalled'])
+    test.assertEqual(episode['reasons'], ['late_attach_cleanup'])
+    attempt = episode['current_operation_id']
+    error = json.loads(w.h.sql(f"SELECT error::text FROM provisiond.operations WHERE id='{attempt}'"))
+    test.assertEqual((w.status(attempt), error['kind'], error['details']['reason']),
+                     ('failed', 'conflict', 'account_terminated'))
+    test.assertIsNone(w.engine.poll())
+
+
 @iteration_only
 class StartupTests(unittest.TestCase):
     def assert_waits(self, w, create, tenant):
@@ -413,13 +461,142 @@ class StartupTests(unittest.TestCase):
             eventually(lambda: w.status(behind) not in ('queued', 'running'))
             self.assertGreater(operation(w, behind)[1], 0)
             self.assert_waits(w, create, waiting)
-            # API-63: termination settles a waiting create and releases it, still with no request.
-            record_status(w, 'sim-a', 'terminated', 'wait-terminated')
+            # API-63: termination settles a waiting create and releases it, still with no request. It
+            # counts every commitment it closes, also one whose operation retention has pruned.
+            retire(w, kept)
+            opened = "SELECT count(*) FROM provisiond.commitments WHERE state='open'"
+            before = int(w.h.sql(opened))
+            released = record_status(w, 'sim-a', 'terminated', 'wait-terminated')['commitments_released']
+            self.assertGreater(released, 1)
+            self.assertEqual(released, before - int(w.h.sql(opened)))
             state = snapshot(w, create)
             self.assertEqual((state['operation']['status'], state['operation']['claim_number'],
                               state['commitment']['state'], state['commitment']['reserved_sats']),
                              ('failed', 0, 'closed', 0))
             self.assertEqual(external(w, create), [])
+
+    def test_a_direct_read_without_an_answer_completes_no_pass(self):
+        with case('direct_read'), cleanup_workflow() as w:
+            owner, waiting = tenant_of(w, 'sim-a', 'direct-owner'), tenant_of(w, 'sim-a', 'direct-wait')
+            bought = queue_create(w, owner, 'direct-owned')
+            w.wait_status(bought, 'succeeded')
+            (machine,) = snapshot(w, bought)['machines']
+            kill_engine(w)
+            create = queue_create(w, waiting, 'direct-create')
+            past_window(w, bought)
+            w.provider_control(remove_resource=machine['external_id'])
+            for direct, kind in (('failed', 'network'), ('unclear', 'provider')):
+                with self.subTest(direct=direct):
+                    w.provider_control(evidence=dict(operation=None, direct=direct))
+                    w.start_engine()
+                    (summary,) = eventually(lambda: events(w.engine, 'startup_summary'))
+                    self.assertEqual(summary['accounts_waiting'], [dict(provider_account='sim-a', error_kind=kind)])
+                    incomplete_passes(w, 'sim-a')
+                    self.assert_waits(w, create, waiting)
+                    self.assertIsNone(snapshot(w, bought)['machines'][0]['meter_stopped_at'])
+                    kill_engine(w)
+            w.provider_control(evidence=dict(operation=None))
+            w.start_engine()
+            w.wait_status(create, 'succeeded')
+            self.assertIsNotNone(snapshot(w, bought)['machines'][0]['meter_stopped_at'])
+
+            # STO-54: nor is it the second pass a recovery waits for, which reads directly. A pass with
+            # no key listing is neither its first nor its second.
+            past_window(w, create)
+            w.provider_control(remove_resource=snapshot(w, create)['machines'][0]['external_id'])
+            for name, fault, passed in (
+                    ('direct', dict(evidence=dict(operation=None, direct='failed')), {'sim-a': False, 'sim-b': True}),
+                    ('keys', dict(evidence=dict(operation=None),
+                                  key_list_fault=dict(account='sim-a', fault='provider')), {'sim-b': True})):
+                with self.subTest(recovery=name):
+                    w.provider_control(**fault)
+                    w.h.sql("""UPDATE provisiond.recovery_incidents SET closed_at=clock_timestamp();
+                        INSERT INTO provisiond.recovery_incidents(id,legacy) VALUES(gen_random_uuid(),true)""")
+                    recorded = """SELECT COALESCE(jsonb_object_agg(provider_account,second_completed_at IS NOT NULL),'{}')
+                        FROM provisiond.recovery_account_passes JOIN provisiond.recovery_incidents i ON i.id=incident_id
+                        WHERE i.closed_at IS NULL"""
+                    eventually(lambda: json.loads(w.h.sql(recorded)).get('sim-b'), seconds=30)
+
+                    def ended():
+                        return len([e for e in events(w.engine, 'account_pass_complete')
+                                    if e['provider_account'] == 'sim-a'])
+                    seen = ended()
+                    eventually(lambda: ended() >= seen + 3)
+                    self.assertEqual(json.loads(w.h.sql(recorded)), passed)
+
+    def test_a_slow_account_delays_no_other(self):
+        with case('independent_passes'), cleanup_workflow() as w:
+            lost_owner, other = tenant_of(w, 'sim-a', 'slow-owner'), tenant_of(w, 'sim-b', 'slow-other')
+            w.provider_control(mode='drop_reply')
+            lost = queue_create(w, lost_owner, 'slow-lost')
+            w.provider_control(evidence=dict(operation=lost, search='incomplete'))
+            w.wait_status(lost, 'needs_reconciliation')
+            kill_engine(w)
+            w.provider_control(mode='normal', evidence=dict(operation=None))
+            past_window(w, lost)
+            # No call on the held account times out during the case.
+            w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{"read_seconds":60,"call_seconds":60}'
+                WHERE account='sim-a'""")
+            w.restart_api()
+            create = queue_create(w, other, 'slow-create')
+            hold = w.h.root/'provider/hold-account-sim-a'
+            hold.touch()
+            mark = len(w.external()['events'])
+            w.start_engine()
+            w.wait_status(create, 'succeeded')
+            self.assertTrue(claimed_after_wait(w, create, 'sim-b'))
+            since = [e for e in w.external()['events'][mark:] if e['account'] == 'sim-a'] if hold.exists() else []
+            held = {e['path'] for e in since if e['stage'] == 'request_held'}
+            waiting = {e['path'] for e in events(w.engine, 'provider_request_waiting') if e['provider_account'] == 'sim-a'}
+            self.assertEqual(len(held), 1, 'PRV-41 one request is outstanding on the held account')
+            self.assertLessEqual({'/enumerate', '/search'}, held | waiting)
+            self.assertFalse([e for e in since if e['stage'] == 'request_released'], 'the account is still held')
+            self.assertEqual(events(w.engine, 'startup_summary'), [], 'the summary waits for every first pass')
+            hold.unlink()
+            w.converged('sim-a')
+            eventually(lambda: events(w.engine, 'startup_summary'))
+
+    def test_a_create_attached_after_the_termination_ends_stalled(self):
+        with case('late_attach'), cleanup_workflow() as w:
+            tenant = tenant_of(w, 'sim-a', 'late-attach')
+            w.provider_control(mode='drop_reply')
+            create = queue_create(w, tenant, 'late-attach')
+            w.provider_control(evidence=dict(operation=create, search='incomplete'))
+            w.wait_status(create, 'needs_reconciliation')
+            remote = next(e['resource'] for e in external(w, create) if e['stage'] == 'resource_created')
+            record_status(w, 'sim-a', 'terminated', 'late-terminated')
+            self.assertEqual(snapshot(w, create)['commitment']['state'], 'open',
+                             'a potentially dispatched create keeps its commitment')
+            operator(w, f'/v1/operations/{create}/actions/resolve',
+                     dict(resolution='observed', external_id=remote, operator_ref='late-observed'), 'late-observed')
+            assert_stalled_cleanup(self, w, create)
+
+    def test_an_upgrade_stops_every_account_that_may_share_a_refused_credential(self):
+        with case('upgrade'), cleanup_workflow() as w:
+            h = w.h
+            kill_engine(w)
+            w.stop_api()
+
+            def upgraded(digest):
+                """Migrate a schema-13 store whose first LNVPS account met the refusal, if any."""
+                h.sql("""ALTER TABLE provisiond.provider_account_status
+                        ADD COLUMN rejected_lnvps_credentials text[] NOT NULL DEFAULT '{}';
+                    DELETE FROM provisiond.schema_migrations WHERE version=14""")
+                h.sql(f"""DELETE FROM provisiond.offer_listings;
+                    DELETE FROM provisiond.provider_account_status; DELETE FROM provisiond.provider_accounts;
+                    INSERT INTO provisiond.provider_accounts(account,assignable,descriptor)
+                      SELECT a,false,jsonb_build_object('kind',k) FROM (VALUES('label-a','lnvps'),('label-b','lnvps'),
+                        ('lost','lnvps'),('other','simulator')) v(a,k);
+                    UPDATE provisiond.provider_account_status SET source='provider',
+                      status=CASE provider_account WHEN 'lost' THEN 'terminated' ELSE 'healthy' END,
+                      rejected_lnvps_credentials=CASE provider_account WHEN 'label-a' THEN '{digest}' ELSE '{{}}' END::text[]""")
+                binary(h, 'migrate', role='migrator')
+                return json.loads(h.sql("""SELECT jsonb_object_agg(provider_account,status||' '||source)
+                    FROM provisiond.provider_account_status"""))
+            stopped, kept = 'credentials_rejected driver_observation', 'healthy operator_record'
+            rest = dict(lost='terminated operator_record', other=kept)
+            self.assertEqual(upgraded('{refused}'), dict(rest, **{'label-a': stopped, 'label-b': stopped}))
+            self.assertEqual(upgraded('{}'), dict(rest, **{'label-a': kept, 'label-b': kept}))
 
     def test_summary_names_what_needs_a_person(self):
         with case('startup_summary'), cleanup_workflow() as w:
@@ -452,10 +629,12 @@ class StartupTests(unittest.TestCase):
                         self.assertNotIn(hidden, text)
             w.provider_control(stale_keys=[])
             expected = dict(none, needs_reconciliation=unresolved)
+            # The resolution sweep stamps an unresolved operation each time it reads it.
             store = ("SELECT md5(string_agg(t::text,'|' ORDER BY t::text)) FROM "
                      "(SELECT to_jsonb(d) t FROM provisiond.operator_deficiencies d UNION ALL "
                      "SELECT to_jsonb(c) FROM provisiond.channel_closures c UNION ALL "
-                     "SELECT to_jsonb(l) FROM provisiond.ledger_entries l) rows")
+                     "SELECT to_jsonb(l) FROM provisiond.ledger_entries l UNION ALL "
+                     "SELECT to_jsonb(o)-'resolution_attempted_at' FROM provisiond.operations o) rows")
 
             def second(**fault):
                 w.provider_control(**fault)

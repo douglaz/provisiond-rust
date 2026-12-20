@@ -114,8 +114,11 @@ def credential_stop(w):
     w.provider_control(refused_accounts=list(SHARED))
     mark = len(w.external()['events'])
     engine = w.start_engine()
-    eventually(lambda: events(engine, 'provider_request_waiting'))
-    time.sleep(1)
+
+    def deciding():
+        return {e['path'] for e in requests(w, mark)} | {e['path'] for e in events(engine, 'provider_request_waiting')}
+    eventually(lambda: {'/search', '/enumerate', '/offers'} <= deciding())
+    time.sleep(.5)
     assert len(requests(w, mark)) == 1, 'PRV-41 one request is outstanding until the credential is accepted'
     assert statuses(w) != STOPPED, 'nothing is recorded before the provider answers'
     refusal.unlink()
@@ -154,6 +157,25 @@ def credential_stop(w):
     for account in SHARED:
         w.converged(account)
     w.stop_engine()
+
+    # A status recorded while a request waits behind another account's prevents it at its turn.
+    holds = {account: h.root/f'provider/hold-account-{account}' for account in SHARED}
+    for held in holds.values():
+        held.touch()
+    mark = len(w.external()['events'])
+    engine = w.start_engine()
+    (sent,) = eventually(lambda: requests(w, mark))
+    behind = B if sent['account'] == A else A
+    eventually(lambda: any(e['provider_account'] == behind and e['path'] == '/enumerate'
+                           for e in events(engine, 'provider_request_waiting')))
+    record_status(w, behind, 'credentials_rejected', 'stop-while-waiting')
+    for held in holds.values():
+        held.unlink()
+    w.converged(sent['account'])
+    eventually(lambda: events(engine, 'startup_summary'))
+    assert not requests(w, mark, (behind,)), 'the status is read again when the request may be sent'
+    w.stop_engine()
+    healthy(w, 'stop-while-waiting-cleared')
 
     # A replacement the provider also refuses: one refusal, recorded again.
     w.provider_control(refused_accounts=list(SHARED))
