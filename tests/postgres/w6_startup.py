@@ -116,7 +116,8 @@ def credential_stop(w):
     engine = w.start_engine()
 
     def deciding():
-        return {e['path'] for e in requests(w, mark)} | {e['path'] for e in events(engine, 'provider_request_waiting')}
+        return {e['path'] for e in requests(w, mark)} | {e['path'] for e in events(engine, 'provider_request_waiting')
+                                                        if e['provider_account'] in SHARED}
     eventually(lambda: {'/search', '/enumerate', '/offers'} <= deciding())
     time.sleep(.5)
     assert len(requests(w, mark)) == 1, 'PRV-41 one request is outstanding until the credential is accepted'
