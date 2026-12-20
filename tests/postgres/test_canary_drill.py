@@ -168,7 +168,7 @@ class CanaryDrillTests(unittest.TestCase):
             self.assertEqual(witness, dict(listed=[1], tagged=[True], recorded=['1']))
             (machine,) = snapshot(w, op)['machines']
             # The login check, offline: the delivered machine has an address and the registration
-            # the create made carries the caller's public key. No SSH session is opened.
+            # the create made carries the caller's public key. No SSH connection is opened.
             view = w.request('GET', f"/v1/machines/{machine['id']}", tenant=tenant)
             caller_key = w.create_body(tenant)['ssh_public_keys'][0]
             self.assertTrue(view['public_ips'] and upstream.key_data[1] == caller_key)
