@@ -182,7 +182,9 @@ def main():
                         state['keys'][key['id']]=key
                     if 'stale_keys' in body:state['stale_keys']=body['stale_keys']
                     if 'key_fault' in body:state['key_fault']=body['key_fault']
-                    if 'direct_read_fault' in body:state['direct_read_fault']=body['direct_read_fault']
+                    for setting in ('direct_read_fault', 'key_lists_remaining', 'key_list_fault'):
+                        if setting in body:
+                            state[setting] = body[setting]
                     if 'offers' in body:state['offers']=body['offers']
                     if 'mode' in body:state['mode']=body['mode']
                     if 'authentication_fault' in body:state['authentication_fault']=body['authentication_fault']
@@ -321,7 +323,21 @@ def main():
                 with lock:listed=[dict(v) for v in state['keys'].values() if v['account']==body['account']]
                 listed+=[dict(v) for v in state.get('stale_keys',[]) if v['account']==body['account']]
                 record('keys_listed',keys=[v.get('id',v.get('fingerprint')) for v in listed],**identity)
-                self.reply([{k:v[k] for k in ('id','operation','fingerprint','in_use') if k in v} for v in listed]);return
+                keys = [{k:v[k] for k in ('id','operation','fingerprint','in_use') if k in v} for v in listed]
+                fault = state.get('key_list_fault')
+                if fault == 'rate_limited':
+                    record('key_list_refused', **identity)
+                    self.reply({'error':{'kind':'rate_limited','message':'controlled key list throttle',
+                                        'retryable':True,'details':{'retry_after_ms':1000}}})
+                    return
+                if not body.get('require_complete'):
+                    self.reply(keys)  # Historical fixture clients use the bare list.
+                    return
+                remaining = state.get('key_lists_remaining')
+                if remaining:
+                    state['key_lists_remaining'] -= 1
+                self.reply(dict(keys=keys, complete=fault != 'incomplete' and remaining != 0))
+                return
             mode=state['mode']
             if self.path=='/offers':record('read_only',**identity);self.reply(state['offers'].get(body['account'],[]));return
             if self.path=='/keys':
@@ -331,12 +347,14 @@ def main():
                 fingerprint='SHA256:'+hashlib.sha256(public.encode()).hexdigest()[:16]
                 with lock:
                     key=dict(operation=operation,account=body['account'],fingerprint=fingerprint)
-                    if mode!='fingerprint_keys':key['id']='KEY-'+str(sequence+1)
+                    key['id'] = fingerprint if mode == 'fingerprint_keys' else 'KEY-'+str(sequence+1)
                     registered=record('key_registered',key_id=key.get('id',fingerprint),key=key,**identity)
                     state['keys'][key.get('id',fingerprint)]=key
                 if mode=='drop_key_reply':
                     self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
-                self.reply({k:key[k] for k in ('id','fingerprint') if k in key}|{'owned':True});return
+                self.reply({k:key[k] for k in ('id','fingerprint') if k in key}
+                           | {'owned':mode != 'unowned_key_reply'})
+                return
             if self.path=='/keys/delete':
                 key_id=body.get('key_id');fault=state.get('key_fault')
                 if fault=='delete_rate_limited':
@@ -440,7 +458,10 @@ def main():
                 if mode=='search_wrong_exact' and self.path=='/get':resource=dict(resource,correlator='unrelated')
                 if body.get('resolution') and self.path=='/get' and proof.get('search')=='wrong':
                     resource=dict(resource,correlator='unrelated')
-                if body.get('resolution') and self.path=='/get' and state.get('direct_read_fault')=='rate_limited':
+                direct_fault = state.get('direct_read_fault') if body.get('resolution') and self.path=='/get' else None
+                if isinstance(direct_fault, int) and direct_fault > 0:
+                    state['direct_read_fault'] -= 1
+                if direct_fault in ('rate_limited', 0):
                     record('direct_read_refused',external_id=body.get('external_id'),**identity)
                     self.reply({'error':{'kind':'rate_limited','message':'controlled read throttle','retryable':True,'details':{'accepted':None,'retry_after_ms':1000}}});return
                 if body.get('resolution') and self.path=='/get' and proof.get('direct'):

@@ -15,14 +15,15 @@ ACCOUNT = 'sim-a'
 
 
 @contextmanager
-def cleanup_workflow():
+def cleanup_workflow(key_identity='registration'):
     """One provider account with temporary keys; the other account is not assignable."""
     with journey_database() as h:
         w = Workflow(h, default_build=True, operator=True)
         try:
             for account in ('sim-a', 'sim-b'):
                 h.sql(f"""UPDATE provisiond.provider_accounts
-                    SET descriptor=jsonb_set(descriptor,'{{temporary_keys}}','true') WHERE account='{account}'""")
+                    SET descriptor=descriptor||'{{"temporary_keys":true,"key_identity":"{key_identity}"}}'
+                    WHERE account='{account}'""")
             h.sql(f"UPDATE provisiond.provider_accounts SET assignable=(account='{ACCOUNT}')")
             w.restart_api()
             hold_sweep(w, True)
@@ -76,11 +77,11 @@ def alarms(w, name):
     return [e for e in lines if e.get('event') == 'alarm' and e.get('name') == name]
 
 
-def passes(w, count=2, *, complete=True):
-    """Wait for `count` account passes of ACCOUNT that started after this call."""
+def passes(w, count=1, *, complete=True):
+    """Wait for `count` new pass completion events for this account."""
     def mine():
         return [e for e in w.events('engine', 'account_pass_complete')
-                if e['provider_account'] == ACCOUNT and e['complete'] is complete]
+                if e['provider_account'] == ACCOUNT and (complete is None or e['complete'] is complete)]
     seen = len(mine())
     eventually(lambda: len(mine()) >= seen + count, seconds=60)
 
@@ -116,9 +117,8 @@ class CleanupJourneyTests(unittest.TestCase):
             w.stop_engine()
             # Planted: a never-held operation id, a copied tag of the first create, an unrecorded machine.
             fingerprint = registrations(w)[first_key]['fingerprint']
-            planted = w.provider_control(fixture_key=dict(operation=str(uuid4()), account=ACCOUNT,
-                                                          fingerprint='SHA256:planted'))
-            self.assertEqual(planted, {'ok': True})
+            w.provider_control(fixture_key=dict(operation=str(uuid4()), account=ACCOUNT,
+                                                fingerprint='SHA256:planted'))
             never_held = next(k for k, v in registrations(w).items() if v['fingerprint'] == 'SHA256:planted')
             w.provider_control(fixture_key=dict(operation=first, account=ACCOUNT, fingerprint='SHA256:copied'))
             copied = next(k for k, v in registrations(w).items() if v['fingerprint'] == 'SHA256:copied')
@@ -133,7 +133,7 @@ class CleanupJourneyTests(unittest.TestCase):
             w.provider_control(direct_read_fault='rate_limited')
             w.start_engine()
             eventually(lambda: any(e['stage'] == 'direct_read_refused' for e in w.external()['events']))
-            passes(w, complete=True)
+            passes(w, complete=False)
             w.stop_engine()
             keys = registrations(w)
             self.assertTrue({first_key, second_key, third_key, never_held, copied} <= set(keys),
@@ -146,12 +146,15 @@ class CleanupJourneyTests(unittest.TestCase):
                                 for e in w.external()['events']), 'the yielding pass listed every key')
 
             # The same fixture through one complete pass.
-            w.provider_control(direct_read_fault=None)
+            w.provider_control(direct_read_fault=None, key_lists_remaining=1)
+            checkpoint = len(w.events('engine', 'account_pass_complete'))
             w.start_engine()
-            passes(w)
+            eventually(lambda: any(e['provider_account'] == ACCOUNT and e['complete']
+                                   for e in w.events('engine', 'account_pass_complete')[checkpoint:]))
             eventually(lambda: len(alarms(w, 'unowned_provider_key')) >= 2
                        and alarms(w, 'unrecorded_provider_resource'))
             w.stop_engine()
+            w.provider_control(key_lists_remaining=None)
             keys = registrations(w)
             self.assertNotIn(first_key, keys, "the first create's owned settled key is deleted")
             self.assertEqual([e['stage'] for e in deletes(w, first_key)][:1], ['key_deleted'])
@@ -160,6 +163,7 @@ class CleanupJourneyTests(unittest.TestCase):
             self.assertIsNotNone(machine_row(w, third_machine)['meter_stopped_at'],
                                  'the complete pass records the absence the interrupted pass did not')
             self.assertEqual(reports(w), {f'key {never_held}', f'key {copied}', 'machine CNF387-UNRECORDED'})
+            self.assertIn('CNF387-UNRECORDED', w.external()['resources'])
             self.assertNotIn('CNF387-UNRECORDED', h.sql("SELECT string_agg(external_id,',') FROM provisiond.machines"))
             named = {a['details']['registration']: a['details'] for a in alarms(w, 'unowned_provider_key')}
             self.assertEqual(named[never_held]['provider_account'], ACCOUNT)
@@ -221,11 +225,9 @@ class CleanupJourneyTests(unittest.TestCase):
     def test_cnf303_unbound_registrations_are_kept_and_reported(self):
         with cleanup_workflow() as w:
             h = w.h
-            # Robot names a key only by its fingerprint: nothing binds it, even with the row
-            # retained and the machine running.
-            robot, _, _ = settle(w, 'cnf303-robot', mode='fingerprint_keys')
-            (robot_key,) = registrations(w, robot)
-            self.assertEqual(recorded_keys(w, robot), [])
+            refused, _, _ = settle(w, 'cnf303-unowned-ack', mode='unowned_key_reply')
+            (refused_key,) = registrations(w, refused)
+            self.assertEqual(recorded_keys(w, refused), [], 'a negative acknowledgement binds nothing')
             # A row retention removes binds nothing, whatever its machine reads.
             retained, _, _ = settle(w, 'cnf303-retained')
             (retained_key,) = registrations(w, retained)
@@ -247,12 +249,69 @@ class CleanupJourneyTests(unittest.TestCase):
                      dict(resolution='abandoned', operator_ref='cnf303-lost-reply'), 'cnf303-lost-resolve')
             w.wait_status(lost, 'failed')
             passes(w)
-            eventually(lambda: {f'key {robot_key}', f'key {retained_key}', f'key {lost_key}'} <= reports(w))
+            eventually(lambda: {f'key {refused_key}', f'key {retained_key}', f'key {lost_key}'} <= reports(w))
             w.stop_engine()
-            self.assertTrue({robot_key, retained_key, lost_key} <= set(registrations(w)))
-            for key in (robot_key, retained_key, lost_key):
+            self.assertTrue({refused_key, retained_key, lost_key} <= set(registrations(w)))
+            for key in (refused_key, retained_key, lost_key):
                 self.assertEqual(deletes(w, key), [], key)
-            h.event('cnf303_unbound_keys', robot=robot_key, retained=retained_key, lost_reply=lost_key)
+            h.event('cnf303_unbound_keys', unacknowledged=refused_key, retained=retained_key, lost_reply=lost_key)
+
+    def test_cnf303_fingerprint_provider_never_binds(self):
+        with cleanup_workflow(key_identity='fingerprint') as w:
+            op, _, _ = settle(w, 'cnf303-fingerprint', mode='fingerprint_keys')
+            (fingerprint,) = registrations(w, op)
+            self.assertEqual(recorded_keys(w, op), [])
+            # PRV-9: even a legacy row that records this fingerprint cannot authorize deletion.
+            w.h.sql(f"""UPDATE provisiond.operations SET request_summary=jsonb_set(
+                request_summary,'{{temporary_key_ids}}',jsonb_build_array('{fingerprint}'::text))
+                WHERE id='{op}'""")
+            hold_sweep(w, False)
+            passes(w)
+            self.assertIn(fingerprint, registrations(w))
+            self.assertIn(f'key {fingerprint}', reports(w))
+            self.assertEqual(deletes(w, fingerprint), [])
+
+    def test_ops32_incomplete_key_listing_stops_before_direct_reads(self):
+        with cleanup_workflow() as w:
+            op, machine, external = settle(w, 'key-list-incomplete')
+            (key,) = registrations(w, op)
+            w.provider_control(remove_resource=external)
+            before = machine_row(w, machine)
+            for fault in ('rate_limited', 'incomplete'):
+                with self.subTest(fault=fault):
+                    w.stop_engine()
+                    w.provider_control(key_list_fault=fault)
+                    hold_sweep(w, False)
+                    checkpoint = len(w.external()['events'])
+                    w.start_engine()
+                    passes(w, complete=None)
+                    requests = w.external()['events'][checkpoint:]
+                    self.assertTrue(any(e['stage'] == 'keys_listed' for e in requests))
+                    self.assertFalse(any(e['stage'] == 'read_only' and e.get('path') == '/get'
+                                         for e in requests))
+                    self.assertEqual(machine_row(w, machine), before)
+                    self.assertIn(key, registrations(w))
+            # A later direct-read throttle also discards an absence already confirmed on this pass.
+            hold_sweep(w, True)
+            _, other_machine, other_external = settle(w, 'direct-read-interrupted')
+            w.stop_engine()
+            w.provider_control(remove_resource=other_external)
+            other_before = machine_row(w, other_machine)
+            w.provider_control(key_list_fault=None, direct_read_fault=1)
+            hold_sweep(w, False)
+            checkpoint = len(w.external()['events'])
+            w.start_engine()
+            passes(w, complete=None)
+            direct = [e['stage'] for e in w.external()['events'][checkpoint:]
+                      if e.get('path') == '/get']
+            self.assertEqual(direct[:3], ['read_only', 'read_only', 'direct_read_refused'])
+            self.assertEqual(machine_row(w, machine), before)
+            self.assertEqual(machine_row(w, other_machine), other_before)
+            w.provider_control(direct_read_fault=None)
+            passes(w)
+            self.assertIsNotNone(machine_row(w, machine)['meter_stopped_at'])
+            self.assertIsNotNone(machine_row(w, other_machine)['meter_stopped_at'])
+            self.assertNotIn(key, registrations(w))
 
 
 if __name__ == '__main__':
