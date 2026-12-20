@@ -7,7 +7,8 @@ external payer fixture, with no real provider account, signing key, wallet or sp
     python3 -m unittest discover -s tests/postgres -p test_canary_drill.py
 
 The run writes a report naming, for each path, its outcome, its listings, its billing read and its
-invoice count, to PROVISIOND_DRILL_REPORT or else canary-drill-report.json under the harness root.
+invoice count, to PROVISIOND_DRILL_REPORT or else canary-drill-report.json under the harness root, and
+beside it admission-record-draft.json, a draft with the fields the pilot rule lists (OVR-20, ADR-0049).
 """
 import json
 import os
@@ -27,6 +28,7 @@ from w6 import deletion, operator
 PATHS = ('clean', 'kill_after_order', 'kill_after_invoice_marker', 'orders_disabled_while_queued',
          'duplicate_payer')
 REPORT = {}
+CONFIGURATION = {}
 
 
 class DrillRail:
@@ -130,6 +132,10 @@ class CanaryDrillTests(unittest.TestCase):
         else:
             self.assertEqual((debits, deficiencies), ([], []))
         status = snapshot(w, op)['operation']
+        CONFIGURATION.setdefault('account', {k: v for k, v in w.account.items()
+                                             if k not in ('base_url', 'credential_name')})
+        CONFIGURATION.setdefault('offer', {k: journey.offer.get(k) for k in (
+            'id', 'currency', 'recurring_price', 'recurring_period', 'setup_fee', 'period_seconds')})
         REPORT[path] = dict(
             outcome='pass', operation_status=status['status'], resolution=status.get('resolution'),
             registration=record.get('registration'), sweep_deleted_keys=list(upstream.deleted_keys),
@@ -255,16 +261,54 @@ class CanaryDrillTests(unittest.TestCase):
                         record=dict(costs=[], payments=[]))
 
 
+def admission_record(paths, provenance):
+    """OVR-20/ADR-0049: a draft admission record with the fields the pilot rule lists, filled from
+    this run. It is a draft for the operator to complete and someone else to review; it is not an
+    admission, a go-ahead or a claim of live readiness."""
+    stop = paths['orders_disabled_while_queued']
+    claimed = {p: paths[p].get('operation_status') for p in ('kill_after_order', 'kill_after_invoice_marker')}
+    invoice = next((p['drill_record']['costs_minor'][0] for p in paths.values()
+                    if p.get('drill_record', {}).get('costs_minor')), None)
+    return dict(
+        status='draft: produced by the offline drill; not an admission and not a go-ahead', **provenance,
+        configuration=CONFIGURATION or 'not observed (no path finished)',
+        account=dict(kind=CONFIGURATION.get('account', {}).get('kind'), dedicated='operator to confirm (OVR-20 1)',
+                     linked_accounts='operator to record any SEC-44 link (OVR-20 1)'),
+        waiting_items=[dict(item='CNF-386 live run', reason='needs a real provider account and the owner\'s '
+                            'decision; every offline path is demonstrated in this report')],
+        waiting_items_note='operator to complete from docs/conformance-map.md; nothing that bounds spend, '
+                           'cleanup, the credential or recovery may wait (ADR-0049)',
+        cap_and_evidence=dict(cap='operator states it before the first paid create (OVR-20 3, ADR-0052)',
+                              drill_payer_cap_sats=10_001, drill_rail_submissions={
+                                  p: v.get('rail_submissions', 0) for p, v in paths.items()}),
+        first_order_worst_case=dict(
+            fixture_invoice_msat=invoice, fixture_routing_fee_sats=1,
+            basis='one month all-in price at the 31-day upper bound plus the routing fee (ADR-0052); '
+                  'recompute from the hosted offer at admission'),
+        records_to_read=['before each approval', 'after each paid create once the listing can show it',
+                         'once each cancellation is effective', 'at least once every provider billing period '
+                         'while the account holds anything (OVR-20 5)'],
+        stop_procedure=dict(procedure='approve nothing further and restart with allow_orders false (OVR-20)',
+                            rehearsal=dict(path='orders_disabled_while_queued', outcome=stop.get('outcome'),
+                                           queued_create=stop.get('operation_status'),
+                                           provider_orders=stop.get('provider_orders')),
+                            claimed_creates_resolved=claimed),
+        reviewer='unassigned: someone other than the record\'s author (ADR-0049)')
+
+
 def tearDownModule():
     root = Path(os.environ.get('PROVISIOND_HARNESS_ROOT', '.'))
     target = Path(os.environ.get('PROVISIOND_DRILL_REPORT') or root/'canary-drill-report.json')
     paths = {path: REPORT.get(path, dict(outcome='fail or not run')) for path in PATHS}
     git = lambda *args: subprocess.run(['git', *args], capture_output=True, text=True).stdout.strip()
+    provenance = dict(specification_commit=harness.SPEC, implementation_commit=git('rev-parse', 'HEAD'),
+                      clean_tree=git('status', '--porcelain') == '')
     target.write_text(json.dumps(dict(
-        item='CNF-386', specification_commit=harness.SPEC, implementation_commit=git('rev-parse', 'HEAD'),
-        clean_tree=git('status', '--porcelain') == '', fixture='loopback LNVPS fixture and external payer fixture',
+        item='CNF-386', **provenance, fixture='loopback LNVPS fixture and external payer fixture',
         live=False, result='pass' if all(p['outcome'] == 'pass' for p in paths.values()) else 'fail',
         paths=paths), indent=2, default=str) + '\n')
+    target.with_name('admission-record-draft.json').write_text(
+        json.dumps(admission_record(paths, provenance), indent=2, default=str) + '\n')
 
 
 if __name__ == '__main__':
