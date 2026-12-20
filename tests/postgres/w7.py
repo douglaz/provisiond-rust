@@ -404,6 +404,9 @@ def lossy(w,widen=False,late=False):
     h.event('w7_lossy_history_observed',operation=op,acknowledged_before=acknowledged,
         restored_status=w.status(op),rolled_back_allocations=allocated,provider_survived=provider,
         history_replacement=True,local_machine_removed=True,payments_removed=True)
+    # The barrier holds the reads of an operation or a machine. The accounts' own passes run beside
+    # them, so hold each account's listing too until the checks before the first complete pass end.
+    listings=h.root/'provider/hold-enumerate';listings.touch()
     bootstrap(w)
     id,_=establish(w,predecessor=predecessor['id'] if predecessor else None)
     continue_recovery(w);w.stop_engine()
@@ -439,7 +442,7 @@ def lossy(w,widen=False,late=False):
         reissue(w,behind_tenant,'post-rollback-behind-replacement')
         behind=deletion(w,behind_tenant,behind_machine,'restored-behind')
         w.provider_control(evidence=dict(operation=None,enumeration='rate_limited'))
-    barrier.unlink();w.start_engine()
+    barrier.unlink();listings.unlink();w.start_engine()
     if ordinary_restore:
         w.wait_status(behind,'succeeded')
         eventually(lambda:any(e['provider_account']==account and not e['complete'] for e in events(w.engine,'account_pass_complete')))
