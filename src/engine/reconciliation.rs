@@ -5,6 +5,34 @@ use super::*;
 use crate::provider::was_not_sent;
 use crate::store::Resolution;
 
+/// STO-53, PRV-36: account $1's effective window, under the samples stored now.
+const WINDOW: &str = "greatest(COALESCE((SELECT (descriptor->>'visibility_seconds')::numeric FROM provisiond.provider_accounts WHERE account=$1),1),COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0))*interval '1 second'";
+
+/// STO-54: whether a pass that began at `started` is, for every open recovery, separated from the
+/// account's first complete pass by the effective window.
+async fn past_recovery_window(tx: &mut Transaction, account: &str, started: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT NOT EXISTS(SELECT 1 FROM provisiond.recovery_incidents r WHERE r.closed_at IS NULL AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_account_passes p WHERE p.incident_id=r.id AND p.provider_account=$1 AND p.first_completed_at+{WINDOW}<=$2::text::timestamptz))"
+    );
+    Ok(tx.rows(&sql, &[&account, &started]).await?[0].get(0))
+}
+/// The account's machines, or one of them, each with whether its create's wait had ended the
+/// effective window before the listing at `listed`.
+async fn managed_machines(
+    tx: &mut Transaction,
+    account: &str,
+    listed: &chrono::DateTime<chrono::Utc>,
+    id: Option<&str>,
+) -> Result<Value> {
+    let sql = format!(
+        "SELECT COALESCE(jsonb_agg(to_jsonb(m)||jsonb_build_object('past_window',COALESCE($2::text::timestamptz-(SELECT COALESCE(o.mutation_wait_ended_at,o.updated_at) FROM provisiond.operations o WHERE o.machine_id=m.id AND o.kind='create' ORDER BY o.created_at LIMIT 1)>={WINDOW},true))),'[]')::text FROM provisiond.machines m WHERE provider_account=$1 AND ($3::text IS NULL OR id=$3::text::uuid)"
+    );
+    let rows = tx
+        .rows(&sql, &[&account, &listed.to_rfc3339(), &id])
+        .await?;
+    Ok(serde_json::from_str(&rows[0].get::<_, String>(0))?)
+}
+
 impl Engine {
     /// PRV-41: every reconciliation read and key cleanup uses the same durable
     /// credential stop. A pending snapshot never licenses a later rejected call.
@@ -251,10 +279,18 @@ impl Engine {
         component.trace(json!({"event":"account_pass_begun","provider_account":account}));
         // STO-54/OPS-32: first complete post-event pass cannot record absence;
         // only a later pass separated by the current effective window may do so.
-        let recovery_account = account.to_owned();
-        let recovery_absence=self.transaction(component,move|tx|{let account=recovery_account.clone();Box::pin(async move {
-            Ok(tx.rows("SELECT NOT EXISTS(SELECT 1 FROM provisiond.recovery_incidents r WHERE r.closed_at IS NULL AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_account_passes p WHERE p.incident_id=r.id AND p.provider_account=$1 AND p.first_completed_at+greatest(COALESCE((SELECT (descriptor->>'visibility_seconds')::numeric FROM provisiond.provider_accounts WHERE account=$1),1),COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0))*interval '1 second'<=transaction_timestamp()))", &[&account]).await?[0].get::<_,bool>(0))
-        })}).await?;
+        let owned = account.to_owned();
+        let (started, recovery_absence) = self
+            .transaction(component, move |tx| {
+                let account = owned.clone();
+                Box::pin(async move {
+                    let at = tx.rows("SELECT transaction_timestamp()::text", &[]).await?;
+                    let started: String = at[0].get(0);
+                    let absence = past_recovery_window(tx, &account, &started).await?;
+                    Ok((started, absence))
+                })
+            })
+            .await?;
         let mut resources = BTreeMap::new();
         let mut complete = true;
         // OPS-15: the kind of the first error this pass met. A partial reply is the provider's.
@@ -342,10 +378,12 @@ impl Engine {
         self.reconciliation_read_boundary(component, account)
             .await?;
         let owned = account.to_owned();
-        let managed=self.transaction(component,move|tx|{let account=owned.clone();Box::pin(async move{
-            let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(m)||jsonb_build_object('wait_end',(SELECT COALESCE(o.mutation_wait_ended_at,o.updated_at) FROM provisiond.operations o WHERE o.machine_id=m.id AND o.kind='create' ORDER BY o.created_at LIMIT 1),'visibility',greatest(COALESCE((SELECT (descriptor->>'visibility_seconds')::numeric FROM provisiond.provider_accounts WHERE account=$1),1),COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0)))),'[]')::text FROM provisiond.machines m WHERE provider_account=$1",&[&account]).await?;
-            Ok(serde_json::from_str::<Value>(&rows[0].get::<_,String>(0))?)
-        })}).await?;
+        let managed = self
+            .transaction(component, move |tx| {
+                let account = owned.clone();
+                Box::pin(async move { managed_machines(tx, &account, &observed_at, None).await })
+            })
+            .await?;
         let mut known = std::collections::BTreeSet::new();
         let pay_first = crate::pricing::pay_first(descriptor);
         let mut observations = Vec::new();
@@ -360,17 +398,7 @@ impl Engine {
             let observation = if let Some(resource) = resources.get(external) {
                 Some((false, resource.clone(), observed_at, "account_list"))
             } else if complete && recovery_absence {
-                let eligible = machine["wait_end"]
-                    .as_str()
-                    .map(|s| {
-                        chrono::DateTime::parse_from_rfc3339(s).map(|t| {
-                            (observed_at - t.with_timezone(&chrono::Utc)).num_milliseconds() as f64
-                                >= machine["visibility"].as_f64().unwrap_or(f64::INFINITY) * 1000.0
-                        })
-                    })
-                    .transpose()?
-                    .unwrap_or(true);
-                if !eligible {
+                if machine["past_window"] != true {
                     continue;
                 }
                 let mut get = json!({"account":account,"external_id":external,"resolution":true});
@@ -430,8 +458,14 @@ impl Engine {
                 .as_str()
                 .context("machine tenant")?
                 .to_owned();
-            self.transaction(component,move|tx|{let id=id.clone();let tenant=tenant.clone();let resource=resource.clone();Box::pin(async move{
+            let (account, started) = (account.to_owned(), started.clone());
+            self.transaction(component,move|tx|{let id=id.clone();let tenant=tenant.clone();let resource=resource.clone();let (account,started)=(account.clone(),started.clone());Box::pin(async move{
                     crate::ledger::serialize(tx,&[&tenant]).await?;
+                    // STO-53/54: a sample committed since the pass began can have widened the window.
+                    if gone && !(past_recovery_window(tx,&account,&started).await?
+                        && managed_machines(tx,&account,&observed_at,Some(&id)).await?[0]["past_window"]==true) {
+                        return Ok(());
+                    }
                     if pay_first && (gone || resource["present"]==true) {
                         let evidence = json!({"source":source,"present":!gone,"observed_at":at,
                             "state":resource["state"],"expires":resource["expires"],
@@ -466,7 +500,8 @@ impl Engine {
         let listed = keys.is_some() || descriptor["temporary_keys"] != true;
         if listed {
             let account = account.to_owned();
-            self.transaction(component,move|tx|{let account=account.clone();Box::pin(async move {
+            self.transaction(component,move|tx|{let (account,started)=(account.clone(),started.clone());Box::pin(async move {
+                let recovery_absence=recovery_absence && past_recovery_window(tx,&account,&started).await?;
                 tx.rows("INSERT INTO provisiond.recovery_account_passes(incident_id,provider_account,first_completed_at) SELECT id,$1,transaction_timestamp() FROM provisiond.recovery_incidents WHERE closed_at IS NULL ON CONFLICT(incident_id,provider_account) DO UPDATE SET second_completed_at=CASE WHEN $2 THEN COALESCE(provisiond.recovery_account_passes.second_completed_at,EXCLUDED.first_completed_at) ELSE provisiond.recovery_account_passes.second_completed_at END RETURNING incident_id", &[&account,&recovery_absence]).await?;
                 Ok(())
             })}).await?;
