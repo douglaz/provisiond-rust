@@ -7579,9 +7579,10 @@ starting direct reads. An incomplete machine listing or a throttle during the re
 further direct reads, absence writes and cleanup. The pass can still record machines it observed present. Confirmed
 absences are held until the pass finishes its direct reads without throttling.
 
-If the key listing fails without a throttle, is malformed or is incomplete, the sweep leaves
-keys and their existing reports alone. It continues with machine observations, direct absence
-confirmation, meter stops under LDG-74 and unrecorded-machine reports. With a complete listing
+A throttled key listing stops the pass as above. If the key listing fails in any other way, or its
+reply lacks `complete: true` or an array of key objects, the sweep leaves keys and their existing
+reports alone. With a complete machine listing, it then continues with machine observations, direct
+absence confirmation, meter stops under LDG-74 and unrecorded-machine reports. With a complete listing
 of both resource kinds, the sweep computes its cleanup verdicts using `Cleanup.lean`'s ownership
 and eligibility guards and the LNVPS attachment limit below:
 

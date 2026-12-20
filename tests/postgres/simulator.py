@@ -324,7 +324,11 @@ def main():
                 listed+=[dict(v) for v in state.get('stale_keys',[]) if v['account']==body['account']]
                 record('keys_listed',keys=[v.get('id',v.get('fingerprint')) for v in listed],**identity)
                 keys = [{k:v[k] for k in ('id','operation','fingerprint','in_use') if k in v} for v in listed]
-                fault = state.get('key_list_fault')
+                fault, remaining = state.get('key_list_fault'), state.get('key_lists_remaining')
+                if body.get('require_complete') and remaining is not None:
+                    # Later passes can record present observations, but the throttle blocks absence and cleanup writes.
+                    if remaining == 0:fault = 'rate_limited'
+                    else:state['key_lists_remaining'] -= 1
                 if fault == 'rate_limited':
                     record('key_list_refused', **identity)
                     self.reply({'error':{'kind':'rate_limited','message':'controlled key list throttle',
@@ -343,10 +347,7 @@ def main():
                 if not body.get('require_complete'):
                     self.reply(keys)  # Historical fixture clients use the bare list.
                     return
-                remaining = state.get('key_lists_remaining')
-                if remaining:
-                    state['key_lists_remaining'] -= 1
-                self.reply(dict(keys=keys, complete=fault != 'incomplete' and remaining != 0))
+                self.reply(dict(keys=keys, complete=fault != 'incomplete'))
                 return
             mode=state['mode']
             if self.path=='/offers':record('read_only',**identity);self.reply(state['offers'].get(body['account'],[]));return

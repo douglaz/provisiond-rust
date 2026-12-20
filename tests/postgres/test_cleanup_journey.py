@@ -145,7 +145,8 @@ class CleanupJourneyTests(unittest.TestCase):
             self.assertTrue(any(e['stage'] == 'keys_listed' and {first_key, never_held, copied} <= set(e['keys'])
                                 for e in w.external()['events']), 'the yielding pass listed every key')
 
-            # The same fixture through one complete pass.
+            # The same fixture through one complete pass. Every later pass is throttled at its key
+            # listing, so it can record no absence and write no report.
             w.provider_control(direct_read_fault=None, key_lists_remaining=1)
             checkpoint = len(w.events('engine', 'account_pass_complete'))
             w.start_engine()
@@ -165,7 +166,9 @@ class CleanupJourneyTests(unittest.TestCase):
             self.assertEqual(reports(w), {f'key {never_held}', f'key {copied}', 'machine CNF387-UNRECORDED'})
             self.assertIn('CNF387-UNRECORDED', w.external()['resources'])
             self.assertNotIn('CNF387-UNRECORDED', h.sql("SELECT string_agg(external_id,',') FROM provisiond.machines"))
-            named = {a['details']['registration']: a['details'] for a in alarms(w, 'unowned_provider_key')}
+            unowned = alarms(w, 'unowned_provider_key')
+            self.assertEqual(len(unowned), 2, 'one alarm per unbound key')
+            named = {a['details']['registration']: a['details'] for a in unowned}
             self.assertEqual(named[never_held]['provider_account'], ACCOUNT)
             self.assertEqual(named[copied]['tag'], first)
             (machine_alarm,) = alarms(w, 'unrecorded_provider_resource')
