@@ -192,9 +192,9 @@ same run. The duration table names its input key and rounds to milliseconds.
 | Lossy restore replacement readiness to verified WAL flush and identity | `wal_after_readiness_lossy` | 0.062 | 1 |
 | Lossless replacement verification to scripted incident acknowledgment | `scripted_acknowledgment` | 0.182 | 1 |
 | Lossy engine launch after hold release to observed ambiguity disposition | `provider_ambiguity_observation_interval` | 13.809 | 1 |
-| Engine launch to an account's first complete pass | `startup_to_complete_pass` | 1.026 | 7 |
-| Engine launch after a kill to the interrupted operation resolved | `restart_to_resolved_operation` | 6.111 | 3 |
-| Engine launch after a kill to the leftover key deleted | `restart_to_orphan_key_deleted` | 1.669 | 1 |
+| Engine launch to an account's first complete pass | `startup_to_complete_pass` | 0.831 | 7 |
+| Engine launch after a kill to the interrupted operation resolved | `restart_to_resolved_operation` | 5.663 | 3 |
+| Engine launch after a kill to the leftover key deleted | `restart_to_orphan_key_deleted` | 1.957 | 1 |
 <!-- measurements:end -->
 
 **Restoring safe write service.** W8 step C15 restored the designated standby on unchanged history, passed a fresh
@@ -265,17 +265,17 @@ interval includes steps the test added: the evidence of delivery held back and a
 resolution in two samples, and a second restart in one of them. None of the three says how long a
 hosted provider would take.
 
-- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/0` = `0.428`
-- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/1` = `0.37`
-- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/2` = `0.831`
-- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/3` = `0.424`
-- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/4` = `0.481`
-- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/5` = `0.431`
-- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/6` = `1.026`
-- `evidence/m15b/restart-journey-report.json#/timings/restart_to_resolved_operation/0` = `3.848`
-- `evidence/m15b/restart-journey-report.json#/timings/restart_to_resolved_operation/1` = `3.449`
-- `evidence/m15b/restart-journey-report.json#/timings/restart_to_resolved_operation/2` = `6.111`
-- `evidence/m15b/restart-journey-report.json#/timings/restart_to_orphan_key_deleted/0` = `1.669`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/0` = `0.474`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/1` = `0.83`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/2` = `0.474`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/3` = `0.576`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/4` = `0.528`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/5` = `0.625`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/6` = `0.831`
+- `evidence/m15b/restart-journey-report.json#/timings/restart_to_resolved_operation/0` = `4.203`
+- `evidence/m15b/restart-journey-report.json#/timings/restart_to_resolved_operation/1` = `2.705`
+- `evidence/m15b/restart-journey-report.json#/timings/restart_to_resolved_operation/2` = `5.663`
+- `evidence/m15b/restart-journey-report.json#/timings/restart_to_orphan_key_deleted/0` = `1.957`
 
 **Customer observations informing the synthetic workload.** W7 demonstrated
 credential invalidation and quarantine in one lossless run and two replayed payments
