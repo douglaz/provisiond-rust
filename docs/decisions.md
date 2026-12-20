@@ -7565,7 +7565,8 @@ nothing.
 **Where the binding is stored.** The create records the identifier the provider gave its key
 registration in `operations.request_summary.temporary_key_ids`, an array, under its running claim
 and before any order is sent (`Transaction::record_temporary_key`). The dispatcher records it from
-the `/keys` reply. The LNVPS pay-first worker records it with its `ssh_key` step. A lost claim
+an affirmative ownership acknowledgment on a driver with per-registration identifiers. The LNVPS
+pay-first worker records it with its successful `ssh_key` step. A lost claim
 stops the create with nothing ordered. STO-50 keeps `request_summary` a closed enumeration and
 allows "any provider-side identifiers that were created". Migration 0013 (schema 13, semantics 5)
 therefore re-creates `operations_request_summary_check` with `temporary_key_ids` added. It also adds
@@ -7575,14 +7576,17 @@ is lawful under PRV-9.
 
 **The sweep.** `Engine::account_pass` lists the account's keys with its machines, before any direct
 read can yield. A pass whose listing was incomplete, or in which any direct read answered
-`rate_limited`, returns before cleanup. It writes no report, deletes nothing and records no
-absence. A complete pass computes one verdict per listed resource (`Engine::cleanup_verdicts`,
-`Transaction::key_bindings`), and the verdicts match `Cleanup.lean`:
+`rate_limited`, returns before cleanup. An unsuccessful or incomplete key listing ends the pass
+before direct machine reads. Confirmed absences are held until the pass finishes its direct reads
+without throttling. An interrupted pass can write present observations and writes no cleanup
+reports, key deletes or absences. A complete pass computes one verdict per listed resource
+(`Engine::cleanup_verdicts`, `Transaction::key_bindings`) using `Cleanup.lean`'s ownership and
+eligibility guards and the LNVPS attachment limit below:
 
 - A key is bound only where its tag names an operation row on this account whose
   `temporary_key_ids` holds the listed registration's identifier. A tag alone, a fingerprint, a
   vanished row and a lost registration reply bind nothing.
-- A bound key is deleted when its operation has succeeded or failed and no machine it produced reads
+- A bound key is eligible when its operation has succeeded or failed and no machine it produced reads
   `provisioning`. The machine is found by `machine_id`, or by an `operation_uuid` correlator equal to
   the operation id. Its state is read from the store and from this pass's listing.
 - Otherwise a bound key is kept silently.
@@ -7593,15 +7597,18 @@ Each pass replaces the account's reports. The alarm pass raises `unowned_provide
 existing `alarm_episodes` (D-114). A delete answered as already gone counts as success (OPS-11). A
 delete that meets `rate_limited` ends that pass's deletions.
 
-**Choices the specification leaves open:**
+**Provider behavior and drill settlement**
 
 - **Robot.** This prototype has no Robot driver. The simulator's `fingerprint_keys` mode stands in
-  for a provider that names keys only by fingerprint. Its registrations carry no identifier, so
-  nothing binds and every key is reported.
+  for a provider that names keys only by fingerprint. The simulator account declares
+  `key_identity: fingerprint`. That provider property prevents binding on both the write and
+  sweep paths, including when a reply puts the fingerprint in its `id` field.
 - **LNVPS keys in use.** The pinned LNVPS API declines to delete a key that an active VM references.
   `lnvps::Client::ssh_key_usage` reports that use from the listing's `vms`, and a missing list counts
   as in use. The sweep does not send a delete for a bound key the provider reports in use. It keeps
-  that key silently and deletes it at the first complete pass after the VM is gone.
+  that key silently. The sweep can delete it on a complete pass when the provider's listing
+  explicitly shows an empty `vms` list. The provider still refuses a delete if an attachment
+  appeared after the listing.
 
   This departs from PRV-9's "MUST be deleted" for an eligible key whose machine is running, and
   only on LNVPS:
@@ -7609,17 +7616,17 @@ delete that meets `rate_limited` ends that pass's deletions.
   - *Reproducer:* the paid LNVPS journey keeps the key while the VM runs.
   - *Impact:* a registration lives as long as its VM. Sending the delete would change nothing,
     because the provider refuses it.
-  - *Smallest proposed decision:* a PRV-9 note that a provider which refuses to delete an attached
-    key defers eligibility until the attachment ends.
+  - *Owner question:* Should PRV-9 defer eligibility while an LNVPS key is attached, or should
+    the implementation detach the key so the sweep can delete it?
 
-  pvr-tb4o tracks this.
+  pvr-tb4o tracks the open decision.
 - **Kill paths in the drill.** CNF-386 lets each path "settle under its owning rules". After a kill,
   the create stays `needs_reconciliation`, because PRV-51 never re-sends an order or an invoice. The
-  drill settles it by the operator's `abandoned` resolution (OPS-15) once the fixture reads the
-  machine absent. The create ends `failed` with no debit and no deficiency, and the next complete pass
+  operator settles it with an `abandoned` resolution (OPS-15). The fixture then drops the unpaid
+  order. The create ends `failed` with no debit and no deficiency, and a subsequent complete pass
   deletes the bound key.
 
-**Evidence.** Rust 1.97.1 and PostgreSQL 18.7, all offline, with simulators on loopback only. The recorded
+**Initial evidence.** Rust 1.97.1 and PostgreSQL 18.7, all offline, with simulators on loopback only. The recorded
 runs at `0f0cf41`, on a clean tree:
 
 - `python3 -m unittest discover -v -s tests/postgres -p test_cleanup_journey.py` exited 0 in 40.639
@@ -7640,7 +7647,9 @@ runs at `0f0cf41`, on a clean tree:
   Every path ends with empty fixture machine and key listings. On every path that registered a
   key, the sweep deleted it by the identifier the create recorded.
 - The same run wrote the [admission-record draft](../evidence/m14b/admission-record-draft.json),
-  which leaves the live items waiting. No live canary is authorized.
+  which leaves the live items waiting. The hosted canary requires separate OVR-20 authorization.
+  The current drill checks the delivered fixture's login, keeps a durable pending payment during
+  the duplicate-payer path and records a pass only after fixture cleanup.
 
 **Deferred CNF-303 arms.** pvr-jogr tracks these:
 - rescue keys and begin-rescue error details;
