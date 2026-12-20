@@ -63,6 +63,14 @@ impl Driver {
         Ok((descriptor, driver))
     }
 
+    /// PRV-9: fingerprint-only providers cannot identify an individual registration.
+    pub(crate) fn has_key_registration_ids(&self, descriptor: &Value) -> bool {
+        match self {
+            Self::Lnvps(_) => true,
+            Self::Simulator(_) => descriptor["key_identity"] != "fingerprint",
+        }
+    }
+
     pub(crate) fn credential_id(&self) -> Option<String> {
         match self {
             Self::Lnvps(client) => Some(client.credential_id()),
@@ -184,14 +192,15 @@ async fn lnvps_call(
                 .collect();
             Ok(json!({"resources":resources,"next":null,"complete":true}))
         }
-        "/keys/list" => Ok(Value::Array(
-            client
+        "/keys/list" => {
+            let keys: Vec<_> = client
                 .ssh_key_usage()
                 .await?
                 .into_iter()
                 .map(|(key, in_use)| json!({"id":key.id,"operation":key.name,"in_use":in_use}))
-                .collect(),
-        )),
+                .collect();
+            Ok(json!({"keys":keys,"complete":true}))
+        }
         // OPS-11: a 404 is the goal state, so the delete succeeds whether or not it was present.
         "/keys/delete" => {
             client

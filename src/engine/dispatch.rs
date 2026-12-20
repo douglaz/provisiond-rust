@@ -403,10 +403,15 @@ impl Engine {
                 .credential_mutation(c, component, d, "/keys", &command, e)
                 .await?;
             // PRV-9 (ADR-0056): bind the registration to this operation by the identifier the
-            // provider gave it, before any order. A reply without one binds nothing, so the
-            // sweep keeps and reports that key; the driver still owns it before acceptance.
+            // provider acknowledged as this operation's, before any order. A fingerprint-only
+            // provider may acknowledge ownership for pre-acceptance cleanup but cannot bind.
+            let has_registration_ids = driver.has_key_registration_ids(descriptor);
             let registration = crate::store::registration_id(&key["id"]);
-            if let Some(registration) = &registration {
+            let owned = key["owned"] == true;
+            if owned
+                && has_registration_ids
+                && let Some(registration) = &registration
+            {
                 let (claim, registration) = (c.clone(), registration.clone());
                 let recorded = self
                     .transaction_stoppable(
@@ -426,7 +431,7 @@ impl Engine {
                     return Err(Error::conflict("state").into());
                 }
             }
-            (key["owned"] == true).then(|| {
+            owned.then(|| {
                 let mut delete = command.clone();
                 delete["key_id"] =
                     json!(registration.or_else(|| key["fingerprint"].as_str().map(str::to_owned)));

@@ -745,6 +745,9 @@ pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
     ensure!(
         matches!(d["correlator"].as_str(), Some("operation_id" | "none"))
             && d["temporary_keys"].is_boolean()
+            && d.get("key_identity").is_none_or(|identity| {
+                matches!(identity.as_str(), Some("registration" | "fingerprint"))
+            })
             && d["offer_is_resource"].is_boolean(),
         "unsupported correlator/key declaration"
     );

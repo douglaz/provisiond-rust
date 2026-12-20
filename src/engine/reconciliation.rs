@@ -424,7 +424,7 @@ impl Engine {
         })}).await?;
         let mut resources = BTreeMap::new();
         let mut complete = true;
-        for channel in descriptor["channels"]
+        'channels: for channel in descriptor["channels"]
             .as_array()
             .context("account channels")?
         {
@@ -433,9 +433,15 @@ impl Engine {
             loop {
                 self.database.ensure_new_work()?;
                 let page=self.reconciliation_call(component, d, descriptor,"/enumerate",&json!({"account":account,"channel":channel,"cursor":cursor,"resolution":true})).await?;
-                let Ok(page) = page else {
-                    complete = false;
-                    break;
+                let page = match page {
+                    Ok(page) => page,
+                    Err(error) => {
+                        complete = false;
+                        if error.0["kind"] == "rate_limited" {
+                            break 'channels;
+                        }
+                        break;
+                    }
                 };
                 let Some(list) = page["resources"].as_array() else {
                     complete = false;
@@ -467,20 +473,28 @@ impl Engine {
                 }
             }
         }
-        // OPS-32/PRV-9 (ADR-0056): list the account's temporary keys with its machines, before any
-        // direct read can yield to a throttle, so what a pass saw before it yielded decides nothing.
+        // OPS-32/PRV-9 (ADR-0056): key cleanup needs a complete key listing. LDG-74 still
+        // requires reconciling the completed machine listing if the key inventory is unavailable.
+        // A throttle interrupts both kinds of work, but already-listed machines can be observed.
         let keys = if descriptor["temporary_keys"] == true && complete {
-            match self
+            let listing = self
                 .reconciliation_call(
                     component,
                     d,
                     descriptor,
                     "/keys/list",
-                    &json!({"account":account,"resolution":true}),
+                    &json!({"account":account,"resolution":true,"require_complete":true}),
                 )
-                .await?
-            {
-                Ok(Value::Array(keys)) => Some(keys),
+                .await?;
+            match listing {
+                Ok(mut listing) if listing["complete"] == true => match listing["keys"].take() {
+                    Value::Array(keys) if keys.iter().all(Value::is_object) => Some(keys),
+                    _ => None,
+                },
+                Err(error) if error.0["kind"] == "rate_limited" => {
+                    complete = false;
+                    None
+                }
                 _ => None,
             }
         } else {
@@ -496,7 +510,7 @@ impl Engine {
         })}).await?;
         let mut known = std::collections::BTreeSet::new();
         let pay_first = crate::pricing::pay_first(descriptor);
-        let mut throttled = false;
+        let mut observations = Vec::new();
         for machine in managed.as_array().context("managed account machines")? {
             let external = machine["external_id"]
                 .as_str()
@@ -507,7 +521,7 @@ impl Engine {
             }
             let observation = if let Some(resource) = resources.get(external) {
                 Some((false, resource.clone(), observed_at, "account_list"))
-            } else if complete && recovery_absence && !throttled {
+            } else if complete && recovery_absence {
                 let eligible = machine["wait_end"]
                     .as_str()
                     .map(|s| {
@@ -554,7 +568,7 @@ impl Engine {
                     }
                     // OPS-32: yield to the throttle; this pass is incomplete from here on.
                     Err(error) if error.0["kind"] == "rate_limited" => {
-                        throttled = true;
+                        complete = false;
                         None
                     }
                     _ => None,
@@ -562,13 +576,22 @@ impl Engine {
             } else {
                 None
             };
-            if let Some((gone, resource, at, source)) = observation {
-                let id = machine["id"].as_str().context("machine id")?.to_owned();
-                let tenant = machine["tenant_id"]
-                    .as_str()
-                    .context("machine tenant")?
-                    .to_owned();
-                self.transaction(component,move|tx|{let id=id.clone();let tenant=tenant.clone();let resource=resource.clone();Box::pin(async move{
+            if let Some(observation) = observation {
+                observations.push((machine, observation));
+            }
+        }
+        // OPS-32: a later read can interrupt the pass. Previously observed present states
+        // remain usable, but none of this pass's absences may be recorded on a throttle.
+        for (machine, (gone, resource, at, source)) in observations {
+            if gone && !complete {
+                continue;
+            }
+            let id = machine["id"].as_str().context("machine id")?.to_owned();
+            let tenant = machine["tenant_id"]
+                .as_str()
+                .context("machine tenant")?
+                .to_owned();
+            self.transaction(component,move|tx|{let id=id.clone();let tenant=tenant.clone();let resource=resource.clone();Box::pin(async move{
                     crate::ledger::serialize(tx,&[&tenant]).await?;
                     if pay_first && (gone || resource["present"]==true) {
                         let evidence = json!({"source":source,"present":!gone,"observed_at":at,
@@ -581,27 +604,37 @@ impl Engine {
                     }
                     Ok(())
                 })}).await?;
-            }
         }
         for external in resources.keys().filter(|id| !known.contains(*id)) {
             component.trace(json!({"event":"unrecorded_provider_resource","provider_account":account,"external_id":external,"auto_attached":false}));
         }
-        component.trace(json!({"event":"account_pass_complete","provider_account":account,"complete":complete,"resources":resources.len()}));
-        if complete {
+        if !complete {
+            component.trace(
+                json!({"event":"account_pass_complete","provider_account":account,
+                "complete":false,"resources":resources.len()}),
+            );
+            return Ok(());
+        }
+        {
             let account = account.to_owned();
             self.transaction(component,move|tx|{let account=account.clone();Box::pin(async move {
                 tx.rows("INSERT INTO provisiond.recovery_account_passes(incident_id,provider_account,first_completed_at) SELECT id,$1,transaction_timestamp() FROM provisiond.recovery_incidents WHERE closed_at IS NULL ON CONFLICT(incident_id,provider_account) DO UPDATE SET second_completed_at=CASE WHEN $2 THEN COALESCE(provisiond.recovery_account_passes.second_completed_at,EXCLUDED.first_completed_at) ELSE provisiond.recovery_account_passes.second_completed_at END RETURNING incident_id", &[&account,&recovery_absence]).await?;
                 Ok(())
             })}).await?;
         }
-        // OPS-32 (ADR-0056): "Only a complete account pass deletes a key." A pass that yielded to
-        // `rate_limited`, or whose listing was incomplete, reports and deletes nothing and leaves
-        // every key to the next complete pass.
-        if !complete || throttled {
-            return Ok(());
-        }
+        // OPS-32 (ADR-0056): key verdicts require both complete machine reads and a complete
+        // key listing. Without key evidence only the machine reports can be replaced.
+        let keys = keys.as_deref();
+        let has_registration_ids = d.driver(account)?.has_key_registration_ids(descriptor);
         let (reports, deletions) = self
-            .cleanup_verdicts(component, account, &resources, &known, keys.as_deref())
+            .cleanup_verdicts(
+                component,
+                account,
+                &resources,
+                &known,
+                keys,
+                has_registration_ids,
+            )
             .await?;
         let kinds: &[&str] = if keys.is_some() {
             &["machine", "key"]
@@ -627,6 +660,10 @@ impl Engine {
                 break;
             }
         }
+        component.trace(
+            json!({"event":"account_pass_complete","provider_account":account,
+            "complete":true,"resources":resources.len()}),
+        );
         Ok(())
     }
 
@@ -644,6 +681,7 @@ impl Engine {
         resources: &BTreeMap<String, Value>,
         known: &std::collections::BTreeSet<String>,
         keys: Option<&[Value]>,
+        has_registration_ids: bool,
     ) -> Result<(Vec<Value>, Vec<Value>)> {
         let mut reports: Vec<Value> = resources
             .iter()
@@ -663,9 +701,14 @@ impl Engine {
                 .and_then(|s| uuid::Uuid::parse_str(s).ok())
                 .map(|id| id.to_string())
         };
+        let registration_id = |key: &Value| {
+            has_registration_ids
+                .then(|| crate::store::registration_id(&key["id"]))
+                .flatten()
+        };
         let input: Vec<Value> = keys
             .iter()
-            .map(|key| json!({"operation":tag(key),"registration":crate::store::registration_id(&key["id"])}))
+            .map(|key| json!({"operation":tag(key),"registration":registration_id(key)}))
             .collect();
         let listing: serde_json::Map<String, Value> = resources
             .iter()
@@ -684,7 +727,7 @@ impl Engine {
             .await?;
         for (key, binding) in keys.iter().zip(bindings) {
             if binding["bound"] != true {
-                let resource = crate::store::registration_id(&key["id"])
+                let resource = registration_id(key)
                     .or_else(|| key["fingerprint"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| key["operation"].to_string());
                 reports.push(json!({"kind":"key","resource":resource,"details":{

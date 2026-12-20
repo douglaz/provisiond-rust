@@ -10,10 +10,15 @@ The run writes a report naming, for each path, its outcome, its listings, its bi
 invoice count, to PROVISIOND_DRILL_REPORT or else canary-drill-report.json under the harness root, and
 beside it admission-record-draft.json, a draft with the fields the pilot rule lists (OVR-20, ADR-0049).
 """
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from fcntl import LOCK_EX, flock
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
+from threading import Event
 import unittest
 from urllib.request import urlopen
 
@@ -31,32 +36,70 @@ REPORT = {}
 CONFIGURATION = {}
 
 
-class DrillRail:
-    """The payer fixture's rail, outside the deployment. It records every submission it receives."""
-
-    def __init__(self):
-        self.submissions = []
-
-    def submitted(self, payment_hash):
-        return any(s['payment_hash'] == payment_hash for s in self.submissions)
-
-
 class DrillPayer(SimulatedPayer):
-    """One payer invocation. PRV-51 step 4: "A pending or successful payment prevents another
-    submission", which this payer reads from the rail, not from its own memory."""
+    """PRV-51 step 4: a fixture payer with its own durable pending-payment record."""
 
-    def __init__(self, cap_sats, read_payable, rail):
-        super().__init__(cap_sats, read_payable)
-        self.rail = rail
+    def __init__(self, root, read_payable, submit):
+        super().__init__(10_001, read_payable)
+        self.journal = root / 'drill-payments.sqlite'
+        self.lock = root / 'drill-payer.lock'
+        self.submit = submit
 
-    def pay(self, operation, approval, invoice):
-        if self.rail.submitted(invoice[0]):
-            return 'duplicate'
-        outcome = super().pay(operation, approval, invoice)
-        if outcome == 'paid':
-            self.rail.submissions.append(dict(payment_hash=invoice[0], amount_msat=invoice[2],
-                                              outgoing_sats=self.payments[invoice[0]]))
-        return outcome
+    def pay(self, operation, approval, invoice, *, started=None):
+        payment_hash = invoice[0]
+        with self.lock.open('a') as lock:
+            if started is not None:
+                started.set()
+            flock(lock, LOCK_EX)
+            with closing(sqlite3.connect(self.journal)) as db:
+                db.execute("""CREATE TABLE IF NOT EXISTS payment (
+                    hash TEXT PRIMARY KEY, status TEXT NOT NULL)""")
+                if db.execute("SELECT status FROM payment WHERE hash=?", (payment_hash,)).fetchone():
+                    return 'duplicate'
+                outcome = super().pay(operation, approval, invoice)
+                if outcome != 'paid':
+                    return outcome
+                db.execute("INSERT INTO payment VALUES (?, 'pending')", (payment_hash,))
+                db.commit()
+                if not self.submit(payment_hash):
+                    return 'pending'
+                db.execute("UPDATE payment SET status='paid' WHERE hash=?", (payment_hash,))
+                db.commit()
+                return 'paid'
+
+
+def drill_payment(test, journey, operation, invoice, duplicate):
+    """On the fault path, overlap a second payer with a submitted payment whose reply is lost."""
+    submissions = []
+    submitted, second_started = Event(), Event()
+
+    def submit(payment_hash):
+        # Opening a second connection shows the reservation committed before rail submission.
+        with closing(sqlite3.connect(first.journal)) as db:
+            test.assertEqual(db.execute("SELECT status FROM payment WHERE hash=?",
+                                        (payment_hash,)).fetchone(), ('pending',))
+        submissions.append(payment_hash)
+        submitted.set()
+        if duplicate:
+            test.assertTrue(second_started.wait(10), 'the second payer did not start')
+        return not duplicate
+
+    first = DrillPayer(journey.h.root, journey.payable_invoice, submit)
+    approval = (operation, invoice[0])
+    if duplicate:
+        def invoke_second():
+            second = DrillPayer(journey.h.root, journey.payable_invoice, submit)
+            return second.pay(operation, approval, invoice, started=second_started)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(first.pay, operation, approval, invoice)
+            test.assertTrue(submitted.wait(10), 'the first payer did not submit')
+            two = pool.submit(invoke_second)
+            test.assertEqual((one.result(timeout=10), two.result(timeout=10)), ('pending', 'duplicate'))
+    else:
+        test.assertEqual(first.pay(operation, approval, invoice), 'paid')
+    test.assertEqual(submissions, [invoice[0]], 'exactly one rail submission')
+    return len(submissions)
 
 
 def fixture_get(journey, path):
@@ -76,10 +119,12 @@ def recorded_keys(w, op):
     return snapshot(w, op)['operation']['request_summary'].get('temporary_key_ids', [])
 
 
-def registration_witness(w, upstream, op):
-    """PRV-9: the fixture lists the create's key and the committed row records its identifier."""
-    return dict(listed=sorted(upstream.keys), tagged=[upstream.keys[k] == op for k in sorted(upstream.keys)],
-                recorded=recorded_keys(w, op))
+def registration_witness(journey, op):
+    """PRV-9: compare the provider listing with the committed operation row."""
+    (key,) = fixture_get(journey, '/api/v1/ssh-key')
+    assert key['name'] == op
+    assert recorded_keys(journey.workflow, op) == [str(key['id'])]
+    return key['id']
 
 
 def money(h, op):
@@ -98,15 +143,21 @@ def abandon(w, op, ref):
 
 @iteration_only
 class CanaryDrillTests(unittest.TestCase):
-    def finish(self, path, journey, upstream, op, *, record, registered, paid):
+    @contextmanager
+    def drill(self, path):
+        REPORT[path] = dict(outcome='fail')
+        with lnvps_database() as fixture:
+            yield fixture
+        REPORT[path]['outcome'] = 'pass'
+
+    def finish(self, path, journey, upstream, op, *, record, paid):
         """Each path's final assertions (CNF-386) and its report entry."""
         h, w = journey.h, journey.workflow
         machines, keys = fixture_get(journey, '/api/v1/vm'), fixture_get(journey, '/api/v1/ssh-key')
         self.assertEqual((machines, keys), ([], []), 'the fixture account ends empty')
-        if registered:
-            self.assertEqual(upstream.deleted_keys, [1], 'the sweep deleted the registration it recorded')
-            self.assertEqual(sum(c for (m, p, s), c in upstream.requests.items()
-                                 if (m, p) == ('DELETE', '/api/v1/ssh-key/1') and s == 200), 1)
+        registration = record.get('registration')
+        if registration is not None:
+            self.assertEqual(upstream.deleted_keys, [registration], 'the sweep deleted the recorded registration')
         invoices = sum(c for (m, p, _), c in upstream.requests.items() if (m, p) == ('GET', '/api/v1/vm/1/renew'))
         self.assertLessEqual(invoices, 1, 'at most one invoice request')
         # WIR-54: the account's derived amounts equal the drill's own record of costs and payments.
@@ -137,8 +188,8 @@ class CanaryDrillTests(unittest.TestCase):
         CONFIGURATION.setdefault('offer', {k: journey.offer.get(k) for k in (
             'id', 'currency', 'recurring_price', 'recurring_period', 'setup_fee', 'period_seconds')})
         REPORT[path] = dict(
-            outcome='pass', operation_status=status['status'], resolution=status.get('resolution'),
-            registration=record.get('registration'), sweep_deleted_keys=list(upstream.deleted_keys),
+            outcome='fail', operation_status=status['status'], resolution=status.get('resolution'),
+            registration=None if registration is None else str(registration), sweep_deleted_keys=list(upstream.deleted_keys),
             listings=dict(machines=machines, keys=keys),
             billing=dict(currencies=read['currencies'], coverage_complete=read['coverage']['complete'],
                          order=None if order is None else dict(decoded_invoice_msat=invoice_msat,
@@ -148,61 +199,56 @@ class CanaryDrillTests(unittest.TestCase):
                 c for (m, p, _), c in upstream.requests.items() if (m, p) == ('POST', '/api/v1/vm')),
             rail_submissions=record.get('rail_submissions', 0), debits=debits, deficiencies=deficiencies)
 
-    def paid_path(self, path, *, invocations):
-        with lnvps_database() as (journey, upstream):
-            h, w, tenant = journey.h, journey.workflow, journey.tenant
+    def paid_path(self, path, *, duplicate=False):
+        with self.drill(path) as (journey, upstream):
+            w, tenant = journey.workflow, journey.tenant
             w.stop_engine()
+            # CNF-386: hold account enumeration until the operation's registration is witnessed.
+            upstream.enumeration_blocked = True
             op = submit_order(journey, f'drill-{path}')
             w.start_engine()
             eventually(lambda: journey.payable_invoice(op))
-            payment_hash, _, amount_msat = upstream.invoice
-            rail = DrillRail()
-            outcomes = [DrillPayer(10_001, journey.payable_invoice, rail).pay(op, (op, payment_hash), upstream.invoice)
-                        for _ in range(invocations)]
-            self.assertEqual(outcomes, ['paid'] + ['duplicate'] * (invocations - 1))
-            self.assertEqual(len(rail.submissions), 1, 'exactly one rail submission')
+            registration = registration_witness(journey, op)
+            upstream.enumeration_blocked = False
+            _, _, amount_msat = upstream.invoice
+            submissions = drill_payment(self, journey, op, upstream.invoice, duplicate)
             upstream.stage, upstream.paid = 'delivered', True
             w.wait_status(op, 'succeeded')
-            # Before the sweep can run on it (the delivered VM still uses the key).
-            witness = registration_witness(w, upstream, op)
-            self.assertEqual(witness, dict(listed=[1], tagged=[True], recorded=['1']))
             (machine,) = snapshot(w, op)['machines']
-            # The login check, offline: the delivered machine has an address and the registration
-            # the create made carries the caller's public key. No SSH connection is opened.
             view = w.request('GET', f"/v1/machines/{machine['id']}", tenant=tenant)
             caller_key = w.create_body(tenant)['ssh_public_keys'][0]
-            self.assertTrue(view['public_ips'] and upstream.key_data[1] == caller_key)
+            self.assertTrue(any(upstream.accepts_login(ip, caller_key) for ip in view['public_ips']),
+                            'the delivered VM must accept the caller key')
             deleted = deletion(w, tenant, machine['id'], f'drill-{path}-delete')
             eventually(lambda: upstream.vm_delete_started)
             upstream.stage = 'gone'
             w.wait_status(deleted, 'succeeded')
-            eventually(lambda: upstream.deleted_keys == [1], seconds=60)
-            account_passes(w)
-            self.finish(path, journey, upstream, op, registered=True, paid=True,
-                        record=dict(costs=[amount_msat], payments=[amount_msat], registration='1',
-                                    rail_submissions=len(rail.submissions)))
+            eventually(lambda: upstream.deleted_keys == [registration], seconds=60)
+            self.finish(path, journey, upstream, op, paid=True,
+                        record=dict(costs=[amount_msat], payments=[amount_msat], registration=registration,
+                                    rail_submissions=submissions))
 
     def test_clean_path(self):
-        self.paid_path('clean', invocations=1)
+        self.paid_path('clean')
 
     def test_duplicate_payer_invocation_submits_once(self):
-        self.paid_path('duplicate_payer', invocations=2)
+        self.paid_path('duplicate_payer', duplicate=True)
 
     def test_kill_after_order_acceptance(self):
-        with lnvps_database() as (journey, upstream):
+        with self.drill('kill_after_order') as (journey, upstream):
             w = journey.workflow
             w.stop_engine()
             op = submit_order(journey, 'drill-kill-order')
             seen = {}
 
             def after_order():
-                seen['witness'] = registration_witness(w, upstream, op)
+                seen['witness'] = registration_witness(journey, op)
                 kill_engine(w)
             upstream.after_order = after_order
             w.start_engine()
             eventually(lambda: 'witness' in seen and w.engine is None)
             upstream.after_order = lambda: None
-            self.assertEqual(seen['witness'], dict(listed=[1], tagged=[True], recorded=['1']))
+            registration = seen['witness']
             w.start_engine()
             w.wait_status(op, 'needs_reconciliation')
             account_passes(w)
@@ -211,13 +257,12 @@ class CanaryDrillTests(unittest.TestCase):
             # drops the unpaid order at its own expiry.
             abandon(w, op, 'drill-kill-order')
             upstream.stage = 'absent'
-            eventually(lambda: upstream.deleted_keys == [1], seconds=60)
-            account_passes(w)
-            self.finish('kill_after_order', journey, upstream, op, registered=True, paid=False,
-                        record=dict(costs=[], payments=[], registration='1'))
+            eventually(lambda: upstream.deleted_keys == [registration], seconds=60)
+            self.finish('kill_after_order', journey, upstream, op, paid=False,
+                        record=dict(costs=[], payments=[], registration=registration))
 
     def test_kill_after_invoice_marker(self):
-        with lnvps_database() as (journey, upstream):
+        with self.drill('kill_after_invoice_marker') as (journey, upstream):
             w = journey.workflow
             w.stop_engine()
             op = submit_order(journey, 'drill-kill-invoice')
@@ -226,27 +271,26 @@ class CanaryDrillTests(unittest.TestCase):
             def before_invoice_read():
                 # STO-61: the marker committed before the request; kill before the reply arrives.
                 seen['marker'] = 'invoice_requested' in journey.steps_for(op)
-                seen['witness'] = registration_witness(w, upstream, op)
+                seen['witness'] = registration_witness(journey, op)
                 kill_engine(w)
             upstream.before_invoice_read = before_invoice_read
             w.start_engine()
             eventually(lambda: 'witness' in seen and w.engine is None)
             upstream.before_invoice_read = lambda: None
             self.assertTrue(seen['marker'])
-            self.assertEqual(seen['witness'], dict(listed=[1], tagged=[True], recorded=['1']))
+            registration = seen['witness']
             w.start_engine()
             w.wait_status(op, 'needs_reconciliation')
             eventually(lambda: 'resolution_read' in journey.steps_for(op), seconds=60)
             self.assertIsNone(journey.payable_invoice(op), 'no invoice reply was recorded')
             abandon(w, op, 'drill-kill-invoice')
             upstream.stage = 'absent'
-            eventually(lambda: upstream.deleted_keys == [1], seconds=60)
-            account_passes(w)
-            self.finish('kill_after_invoice_marker', journey, upstream, op, registered=True, paid=False,
-                        record=dict(costs=[], payments=[], registration='1'))
+            eventually(lambda: upstream.deleted_keys == [registration], seconds=60)
+            self.finish('kill_after_invoice_marker', journey, upstream, op, paid=False,
+                        record=dict(costs=[], payments=[], registration=registration))
 
     def test_orders_disabled_while_queued(self):
-        with lnvps_database() as (journey, upstream):
+        with self.drill('orders_disabled_while_queued') as (journey, upstream):
             w = journey.workflow
             w.stop_engine()
             op = submit_order(journey, 'drill-stop')
@@ -255,9 +299,10 @@ class CanaryDrillTests(unittest.TestCase):
             disable_orders(w, 'lab')
             w.wait_status(op, 'failed')
             account_passes(w)
-            self.assertEqual(upstream.keys, {}, 'the refused create registered no key')
-            self.assertFalse(any(p == '/api/v1/vm' and m == 'POST' for (m, p, _) in upstream.requests))
-            self.finish('orders_disabled_while_queued', journey, upstream, op, registered=False, paid=False,
+            mutations = {p for m, p, _ in upstream.requests if m == 'POST'}
+            self.assertFalse(mutations & {'/api/v1/ssh-key', '/api/v1/vm'},
+                             'the refused create sends neither a key registration nor an order')
+            self.finish('orders_disabled_while_queued', journey, upstream, op, paid=False,
                         record=dict(costs=[], payments=[]))
 
 
@@ -274,8 +319,8 @@ def admission_record(paths, provenance):
         configuration=CONFIGURATION or 'not observed (no path finished)',
         account=dict(kind=CONFIGURATION.get('account', {}).get('kind'), dedicated='operator to confirm (OVR-20 1)',
                      linked_accounts='operator to record any SEC-44 link (OVR-20 1)'),
-        waiting_items=[dict(item='CNF-386 live run', reason='needs a real provider account and the owner\'s '
-                            'decision; every offline path is demonstrated in this report')],
+        waiting_items=[dict(item='hosted canary authorization', reason='requires separate owner approval '
+                            'and hosted provider evidence under OVR-20')],
         waiting_items_note='operator to complete from docs/conformance-map.md; nothing that bounds spend, '
                            'cleanup, the credential or recovery may wait (ADR-0049)',
         cap_and_evidence=dict(cap='operator states it before the first paid create (OVR-20 3, ADR-0052)',
@@ -285,10 +330,13 @@ def admission_record(paths, provenance):
             fixture_invoice_msat=invoice, fixture_routing_fee_sats=1,
             basis='one month all-in price at the 31-day upper bound plus the routing fee (ADR-0052); '
                   'recompute from the hosted offer at admission'),
-        records_to_read=['before each approval', 'after each paid create once the listing can show it',
-                         'once each cancellation is effective', 'at least once every provider billing period '
-                         'while the account holds anything (OVR-20 5)'],
-        stop_procedure=dict(procedure='approve nothing further and restart with allow_orders false (OVR-20)',
+        records_to_read=dict(records=['provider account order and machine listings', 'billable attachments',
+                                      'provider invoices and credit', 'independent payer journal'],
+                             when=['before each approval', 'after each paid create once the listing can show it',
+                                   'once each cancellation is effective', 'at least once every provider billing period '
+                                   'while the account holds anything (OVR-20 5)']),
+        stop_procedure=dict(procedure='approve nothing further, suspend unsubmitted payer authorizations, '
+                                      'restart with allow_orders false and reconcile outstanding payments (OVR-20)',
                             rehearsal=dict(path='orders_disabled_while_queued', outcome=stop.get('outcome'),
                                            queued_create=stop.get('operation_status'),
                                            provider_orders=stop.get('provider_orders')),

@@ -280,7 +280,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
                                historical_payments=[], machine_overrides={}, payment_lightning=None,
                                before_invoice_read=lambda: None, before_payment_read=lambda: None,
-                               after_order=lambda: None, key_data={})
+                               after_order=lambda: None, key_data={}, next_key_id=1,
+                               attached_key=1 if paid else None, enumeration_blocked=False)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
@@ -334,6 +335,14 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
     unpaid_vm = dict(vm, expires=None, status=dict(state='unknown'), ip_assignments=[],
                      mac_address='ff:ff:ff:ff:ff:ff')
 
+    def accepts_login(address, public_key):
+        """CNF-386: offline authentication against the key attached to the delivered VM."""
+        return (upstream.stage == 'delivered'
+                and address in [entry['ip'].split('/')[0] for entry in vm['ip_assignments']]
+                and upstream.key_data.get(upstream.attached_key) == public_key)
+
+    upstream.accepts_login = accepts_login
+
     class Provider(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -375,7 +384,12 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             else:
                 machine = dict(vm, expires=(upstream.machine_expires or expires) if stage == 'delivered' else None,
                                **(upstream.machine_overrides if stage == 'delivered' else {}))
-            keys = [dict(id=key, name=name, vms=[1] if key == 1 and stage in ('unpaid', 'delivered') else [])
+            if self.path == '/api/v1/vm' and upstream.enumeration_blocked:
+                self.reply(503, None)
+                return
+            machine = dict(machine, ssh_key=dict(id=upstream.attached_key))
+            keys = [dict(id=key, name=name,
+                         vms=[1] if key == upstream.attached_key and stage in ('unpaid', 'delivered') else [])
                     for key, name in upstream.keys.items()]
             data = {
                 '/api/v1/ssh-key': keys,
@@ -408,19 +422,23 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                 else:
                     self.reply(400, None)
             elif self.path == '/api/v1/ssh-key' and not upstream.keys:
-                upstream.keys[1] = body['name']
-                upstream.key_data[1] = body['key_data']
-                self.reply(200, dict(id=1, name=body['name']))
+                key = upstream.next_key_id
+                upstream.next_key_id += 1
+                upstream.keys[key] = body['name']
+                upstream.key_data[key] = body['key_data']
+                self.reply(200, dict(id=key, name=body['name']))
             elif custom and self.path == '/api/v1/vm/custom-template' and upstream.stage == 'absent' and (
-                    body == dict(spec, ip4_count=1, ip6_count=1, image_id=1, ssh_key_id=1)
+                    body.get('ssh_key_id') in upstream.keys
+                    and body == dict(spec, ip4_count=1, ip6_count=1, image_id=1, ssh_key_id=body['ssh_key_id'])
                     and 'Authorization' in self.headers):
-                upstream.stage = 'unpaid'
-                self.reply(200, unpaid_vm)
-            elif not custom and self.path == '/api/v1/vm' and upstream.stage == 'absent' and body == {
-                    'template_id': 1, 'image_id': 1, 'ssh_key_id': 1}:
-                upstream.stage = 'unpaid'
+                upstream.stage, upstream.attached_key = 'unpaid', body['ssh_key_id']
+                self.reply(200, dict(unpaid_vm, ssh_key=dict(id=upstream.attached_key)))
+            elif (not custom and self.path == '/api/v1/vm' and upstream.stage == 'absent'
+                  and body.get('ssh_key_id') in upstream.keys
+                  and body == {'template_id': 1, 'image_id': 1, 'ssh_key_id': body['ssh_key_id']}):
+                upstream.stage, upstream.attached_key = 'unpaid', body['ssh_key_id']
                 upstream.after_order()
-                self.reply(200, unpaid_vm)
+                self.reply(200, dict(unpaid_vm, ssh_key=dict(id=upstream.attached_key)))
             else:
                 self.reply(409, None)
 
@@ -436,13 +454,17 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             if self.path == '/api/v1/vm/1':
                 upstream.vm_delete_started = True
                 self.reply(409 if reject_delete else 200, None)
-            elif self.path == '/api/v1/ssh-key/1' and upstream.stage == 'delivered':
-                self.reply(409, None)
             elif self.path.startswith('/api/v1/ssh-key/'):
                 key = int(self.path.rsplit('/', 1)[1])
-                upstream.keys.pop(key, None)
-                upstream.deleted_keys.append(key)
-                self.reply(200, None)
+                if key == upstream.attached_key and upstream.stage in ('unpaid', 'delivered'):
+                    self.reply(409, None)
+                elif key not in upstream.keys:
+                    self.reply(404, None)
+                else:
+                    del upstream.keys[key]
+                    upstream.key_data.pop(key, None)
+                    upstream.deleted_keys.append(key)
+                    self.reply(200, None)
             else:
                 self.reply(404, None)
 
@@ -671,8 +693,9 @@ class PilotSpendTests(unittest.TestCase):
             eventually(lambda: journey.steps_for(first).get('resolution_read', {}).get('all_unpaid_expired'))
             operator(w, f'/v1/operations/{first}/actions/resolve',
                      dict(resolution='absent', operator_ref='fixture-unpaid-expiry'), 'unpaid-payee-absent')
-            retire(w, first)
+            # PRV-9: once retention removes the row, nothing binds its key, so let the sweep act first.
             eventually(lambda: not upstream.keys)
+            retire(w, first)
             w.stop_engine()
             w.start_engine()
 
@@ -687,6 +710,8 @@ class PilotSpendTests(unittest.TestCase):
             self.assertEqual(payer.pay(second, (second, upstream.invoice[0]), upstream.invoice), 'paid')
             upstream.paid, upstream.stage = True, 'delivered'
             w.wait_status(second, 'succeeded')
+            self.assertNotIn(upstream.attached_key, upstream.deleted_keys,
+                             'CNF-386: a later registration receives a fresh identifier')
             self.assertEqual(h.sql("SELECT pubkey FROM provisiond.pay_first_active_payees WHERE provider_account='lab'"),
                              expected)
 
