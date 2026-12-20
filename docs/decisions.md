@@ -7764,7 +7764,7 @@ committed, an empty list proves nothing and is refused as before.
 - *Two arms of CNF-284.* A pay-first resolution read that the stop prevents, and two accounts refused on
   distinct credentials, are not run.
 
-**Evidence**, on loopback fixtures at `3b4ee58`, on a clean tree, with Rust 1.97.1 and
+**Evidence**, on loopback fixtures at `4317d70`, on a clean tree, with Rust 1.97.1 and
 PostgreSQL 18.7:
 
 - [restart journeys](../evidence/m15b/restart-journey-report.json): the uninterrupted run, the five
