@@ -7696,10 +7696,12 @@ account passes at once instead of after one interval.
   statement and one value of the window. The gap is still measured to the start of the pass, to its
   listing or to the start of the read. A recheck defers recording when the window it reads makes the
   evidence too early; a sample committed after that read is not seen, as if it arrived after the
-  recording. A create whose machine was found settles whatever the window. A deferred create keeps its
-  search evidence, including whether the provider reported the setup fee and first unit charged,
-  so the negative-window release (OPS-33) still sees its single match and a later absence still
-  records those fees (LDG-39). A deferred delete records its attempt.
+  recording. A create whose machine was found settles whatever the window. A deferral weakens
+  nothing stored: a deferred create keeps the earlier positive match and charge evidence, so a
+  deferred empty search leaves that match in place for the negative-window release check (OPS-33).
+  A charge becomes a deficiency only when a direct read confirms its resource gone (LDG-39, LDG-67):
+  a create settled `absent` on an empty search books none, whatever an earlier search reported.
+  A deferred delete records its attempt.
 - *Keys.* On an account with temporary keys, a throttled key listing leaves the pass incomplete and
   the wait in force. Any other key-listing failure still lets OPS-32 complete the machine half of
   the pass, but does not end the wait and does not count as one of a recovery's passes (STO-54).
@@ -7768,7 +7770,8 @@ PostgreSQL 18.7:
 - [restart journeys](../evidence/m15b/restart-journey-report.json): the uninterrupted run, the five
   kill points, the startup wait and the summary pass, and so do the unanswered direct read, the slow
   account, the upgrade with a refused shared credential, a late attachment on each create channel, a
-  window widened during a pass and during a sweep, and an engine with no account;
+  window widened during a pass and during a sweep, twice in a row for a lost create, and an engine
+  with no account;
 - [startup and credential cases](../evidence/m15b/startup-cases.json): `w6_credential_stop`,
   `w6_startup_summary` and `w7_lossy` pass;
 - [canary drill](../evidence/m15b/canary-drill-report.json) and
