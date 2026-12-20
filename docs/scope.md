@@ -37,6 +37,9 @@ The M4 loopback rehearsal exercised a fixed simulated wallet cap outside the eng
 unrecorded and over-cap payments, and settled a single LNVPS machine. With ordering disabled,
 a new create was refused and the existing machine could refresh and delete. The sweep removed
 its operation-tagged key after confirmed VM absence. [D-107](decisions.md#d-107-internal-pilot-preparation-on-loopback).
+The sweep now binds a key through the identifier the create records in `request_summary`, deletes
+only on a complete pass and reports every key no record owns.
+[D-115](decisions.md#d-115-store-backed-key-cleanup-and-the-offline-canary-drill).
 
 The LNVPS client supports certificate-verified HTTPS, a saved-method invoice guard
 and indicative custom-template quotes with native EUR pricing. The strict v1
