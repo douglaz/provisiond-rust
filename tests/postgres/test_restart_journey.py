@@ -534,10 +534,13 @@ class StartupTests(unittest.TestCase):
             w.provider_control(remove_resource=machine['external_id'], evidence=dict(operation=None))
             w.h.sql(f"""UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '3 hours'
                 WHERE id='{bought}'""")
-            hold = w.h.root/'provider/hold-enumerate'
-            # The first sample leaves the recovery's second pass too early, the next only the machine's read.
-            for first, sample, second in (('30 minutes', '1 hour', False), ('5 hours', '4 hours', True)):
+            # The first sample, committed while the listing waits, leaves the recovery's second pass too
+            # early. The next, committed while the machine's direct read waits, leaves only that read so.
+            for first, sample, second, held, path in (
+                    ('30 minutes', '1 hour', False, 'hold-enumerate', '/enumerate'),
+                    ('5 hours', '4 hours', True, 'hold-reconciliation', '/get')):
                 with self.subTest(first=first, sample=sample):
+                    hold = w.h.root/'provider'/held
                     w.h.sql(f"""UPDATE provisiond.recovery_incidents SET closed_at=clock_timestamp();
                         INSERT INTO provisiond.recovery_incidents(id,restore_instant,history_evidence_ref,history_evidence,
                             rederivation_seconds,derivation_gap,steps_completed,grace_ends_at)
@@ -548,8 +551,8 @@ class StartupTests(unittest.TestCase):
                     mark = len(w.external()['events'])
                     hold.touch()
                     w.start_engine()
-                    eventually(lambda: any(e['stage'] == 'request_held' and e['account'] == 'sim-a'
-                                           for e in w.external()['events'][mark:]))
+                    eventually(lambda: any(e['stage'] in ('request_held', 'resolution_read_held') and e['account'] == 'sim-a'
+                                           and e['path'] == path for e in w.external()['events'][mark:]))
                     w.h.sql(f"""INSERT INTO provisiond.provider_observations
                         VALUES('sim-a',gen_random_uuid(),clock_timestamp()-interval '{sample}',clock_timestamp())""")
                     hold.unlink()

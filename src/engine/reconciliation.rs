@@ -9,27 +9,52 @@ use crate::store::Resolution;
 const WINDOW: &str = "greatest(COALESCE((SELECT (descriptor->>'visibility_seconds')::numeric FROM provisiond.provider_accounts WHERE account=$1),1),COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0))*interval '1 second'";
 
 /// STO-54: whether a pass that began at `started` is, for every open recovery, separated from the
-/// account's first complete pass by the effective window.
+/// first complete pass of account $1 by `window`.
+fn recovery_clear(window: &str, started: &str) -> String {
+    format!(
+        "NOT EXISTS(SELECT 1 FROM provisiond.recovery_incidents r WHERE r.closed_at IS NULL AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_account_passes p WHERE p.incident_id=r.id AND p.provider_account=$1 AND p.first_completed_at+{window}<={started}::text::timestamptz))"
+    )
+}
+/// PRV-36: whether machine `m`'s create had ended its wait `window` before the listing at `listed`.
+fn machine_past(window: &str, listed: &str) -> String {
+    format!(
+        "COALESCE({listed}::text::timestamptz-(SELECT COALESCE(o.mutation_wait_ended_at,o.updated_at) FROM provisiond.operations o WHERE o.machine_id=m.id AND o.kind='create' ORDER BY o.created_at LIMIT 1)>={window},true)"
+    )
+}
 async fn past_recovery_window(tx: &mut Transaction, account: &str, started: &str) -> Result<bool> {
-    let sql = format!(
-        "SELECT NOT EXISTS(SELECT 1 FROM provisiond.recovery_incidents r WHERE r.closed_at IS NULL AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_account_passes p WHERE p.incident_id=r.id AND p.provider_account=$1 AND p.first_completed_at+{WINDOW}<=$2::text::timestamptz))"
-    );
+    let sql = format!("SELECT {}", recovery_clear(WINDOW, "$2"));
     Ok(tx.rows(&sql, &[&account, &started]).await?[0].get(0))
 }
-/// The account's machines, or one of them, each with whether its create's wait had ended the
-/// effective window before the listing at `listed`.
+/// STO-53/54: both of an absence's windows, from one statement and one value of the window.
+async fn absence_past_window(
+    tx: &mut Transaction,
+    account: &str,
+    started: &str,
+    listed: &chrono::DateTime<chrono::Utc>,
+    machine: &str,
+) -> Result<bool> {
+    let sql = format!(
+        "WITH w AS MATERIALIZED (SELECT {WINDOW} AS v) SELECT {} AND {} FROM w, provisiond.machines m WHERE m.id=$4::text::uuid",
+        recovery_clear("w.v", "$2"),
+        machine_past("w.v", "$3")
+    );
+    let rows = tx
+        .rows(&sql, &[&account, &started, &listed.to_rfc3339(), &machine])
+        .await?;
+    Ok(rows.first().is_some_and(|row| row.get(0)))
+}
+/// The account's machines, each with whether its create's wait had ended the effective window
+/// before the listing at `listed`.
 async fn managed_machines(
     tx: &mut Transaction,
     account: &str,
     listed: &chrono::DateTime<chrono::Utc>,
-    id: Option<&str>,
 ) -> Result<Value> {
     let sql = format!(
-        "SELECT COALESCE(jsonb_agg(to_jsonb(m)||jsonb_build_object('past_window',COALESCE($2::text::timestamptz-(SELECT COALESCE(o.mutation_wait_ended_at,o.updated_at) FROM provisiond.operations o WHERE o.machine_id=m.id AND o.kind='create' ORDER BY o.created_at LIMIT 1)>={WINDOW},true))),'[]')::text FROM provisiond.machines m WHERE provider_account=$1 AND ($3::text IS NULL OR id=$3::text::uuid)"
+        "SELECT COALESCE(jsonb_agg(to_jsonb(m)||jsonb_build_object('past_window',{})),'[]')::text FROM provisiond.machines m WHERE provider_account=$1",
+        machine_past(WINDOW, "$2")
     );
-    let rows = tx
-        .rows(&sql, &[&account, &listed.to_rfc3339(), &id])
-        .await?;
+    let rows = tx.rows(&sql, &[&account, &listed.to_rfc3339()]).await?;
     Ok(serde_json::from_str(&rows[0].get::<_, String>(0))?)
 }
 
@@ -404,7 +429,7 @@ impl Engine {
         let managed = self
             .transaction(component, move |tx| {
                 let account = owned.clone();
-                Box::pin(async move { managed_machines(tx, &account, &observed_at, None).await })
+                Box::pin(async move { managed_machines(tx, &account, &observed_at).await })
             })
             .await?;
         let mut known = std::collections::BTreeSet::new();
@@ -485,8 +510,7 @@ impl Engine {
             self.transaction(component,move|tx|{let id=id.clone();let tenant=tenant.clone();let resource=resource.clone();let (account,started)=(account.clone(),started.clone());Box::pin(async move{
                     crate::ledger::serialize(tx,&[&tenant]).await?;
                     // STO-53/54: a sample committed since the pass began can have widened the window.
-                    if gone && !(past_recovery_window(tx,&account,&started).await?
-                        && managed_machines(tx,&account,&observed_at,Some(&id)).await?[0]["past_window"]==true) {
+                    if gone && !absence_past_window(tx,&account,&started,&observed_at,&id).await? {
                         return Ok(());
                     }
                     if pay_first && (gone || resource["present"]==true) {
