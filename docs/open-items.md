@@ -24,11 +24,12 @@ checked how much of the item it covers.
 **Since 2026-12-15.** Against the map at `6957ff0`, no item moved between open and partial.
 5 items that had only a cited requirement's run now have a row and a run of their own:
 CNF-55, CNF-188, CNF-245, CNF-278, CNF-294.
-30 more gained a recorded run and kept their state:
+36 more gained a recorded run and kept their state:
 
-CNF-29, CNF-56, CNF-88, CNF-164, CNF-199, CNF-218, CNF-248, CNF-253, CNF-284, CNF-289, CNF-290,
-CNF-295, CNF-296, CNF-298, CNF-303, CNF-307, CNF-308, CNF-310, CNF-312, CNF-317, CNF-328, CNF-339,
-CNF-343, CNF-352, CNF-358, CNF-359, CNF-360, CNF-361, CNF-362, CNF-374.
+CNF-29, CNF-56, CNF-63, CNF-88, CNF-164, CNF-199, CNF-218, CNF-237, CNF-248, CNF-253, CNF-284,
+CNF-286, CNF-289, CNF-290, CNF-292, CNF-295, CNF-296, CNF-298, CNF-303, CNF-307, CNF-308, CNF-310,
+CNF-312, CNF-317, CNF-324, CNF-328, CNF-329, CNF-339, CNF-343, CNF-352, CNF-358, CNF-359, CNF-360,
+CNF-361, CNF-362, CNF-374.
 
 ### Partial, named by the map
 

@@ -7681,13 +7681,18 @@ account passes at once instead of after one interval.
 - *One loop per account.* The resolution sweep and each account's passes run in loops of their own and
   all begin at once, so a slow provider delays neither the sweep nor another account's first pass.
   Accounts that share a credential still take turns until the provider accepts it (PRV-41). The
-  summary follows the last account's first pass.
+  summary follows the last account's first pass, and an engine with no account logs it at once.
 - *One checkout.* These loops count as one periodic component in STO-55 and D-94. Each waits on its
   own provider calls holding nothing, and their store transactions take turns, so together they hold
   at most one checkout. The pool sizes and the 250 ms checkout bound are unchanged.
 - *Unanswered reads.* A direct read of a machine missing from the listing that fails, or that says
   neither present nor absent, leaves the pass incomplete. The pass then ends no wait, records no
   absence and is no recovery pass. Machines it already observed present keep that observation.
+- *Windows.* Another loop can record a longer visibility sample while a pass or the sweep waits on
+  the provider. The transactions that record a machine's absence, stamp a recovery's second pass or
+  settle an operation on a read therefore evaluate the window again (STO-53, STO-54, PRV-36). The gap
+  is still measured to the start of the pass, to its listing or to the start of the read. A result
+  too early under the widened window is not recorded; a create whose machine was found still settles.
 - *Keys.* On an account with temporary keys, a throttled key listing leaves the pass incomplete and
   the wait in force. Any other key-listing failure still lets OPS-32 complete the machine half of
   the pass, but does not end the wait and does not count as one of a recovery's passes (STO-54).
@@ -7750,15 +7755,16 @@ committed, an empty list proves nothing and is refused as before.
 - *Two arms of CNF-284.* A pay-first resolution read that the stop prevents, and two accounts refused on
   distinct credentials, are not run.
 
-**Evidence**, on loopback fixtures at `12e2dec`, on a clean tree, with Rust 1.97.1 and
+**Evidence**, on loopback fixtures at `1a2b7ad`, on a clean tree, with Rust 1.97.1 and
 PostgreSQL 18.7:
 
 - [restart journeys](../evidence/m15b/restart-journey-report.json): the uninterrupted run, the five
   kill points, the startup wait and the summary pass, and so do the unanswered direct read, the slow
-  account, the upgrade with a refused shared credential, and a late attachment on each create channel;
+  account, the upgrade with a refused shared credential, a late attachment on each create channel, a
+  window widened during a pass and during a sweep, and an engine with no account;
 - [startup and credential cases](../evidence/m15b/startup-cases.json): `w6_credential_stop`,
   `w6_startup_summary` and `w7_lossy` pass;
 - [canary drill](../evidence/m15b/canary-drill-report.json) and
   [cleanup journeys](../evidence/m15b/cleanup-journeys.json), run again with the separate loops;
 - [control](../evidence/m15b/wait-removed-control.json): with the wait removed in a scratch copy,
-  8 of the 13 journey tests fail, an expected negative demonstration. Each first fails on the wait.
+  8 of the 16 journey tests fail, an expected negative demonstration. Each first fails on the wait.
