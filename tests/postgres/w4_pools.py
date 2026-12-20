@@ -8,6 +8,7 @@ statements the proxy saw, the rows they changed and the lines the processes prin
 """
 import concurrent.futures
 import time
+import uuid
 from workflow import http
 from core import core_probe
 from w4_regressions import funded
@@ -38,15 +39,9 @@ def transmitted(w, marker, pattern, exclude=None):
             and pattern in e.get('query', '') and e.get('session') != exclude]
 
 
-def request_begins(w, marker):
-    """The transactions a customer write began after marker. Its first statement takes the tenant lock;
-    housekeeping's and the funding watcher's, which begin at any time, start otherwise."""
-    def firsts():
-        sent = transmitted(w, marker, '')
-        return [next((e['query'] for e in sent[i+1:] if e['session'] == begin['session']), None)
-                for i, begin in enumerate(sent) if begin['query'].startswith('BEGIN')]
-    within(lambda: None not in firsts(), 1)
-    return [q for q in firsts() if q is None or q.endswith('/* LDG-35 */')]
+def business_begins(w, correlation):
+    """The business transactions the API began for one request, under its own correlation."""
+    return [e for e in w.events('api', 'http_business_begin') if e['correlation_id'] == correlation]
 
 
 def hold_commit(w, first, seconds=4):
@@ -198,16 +193,17 @@ def api_write(w):
     target = w.request('POST', '/v1/deposits', {'amount_sats': 50}, t, 'pools-credit-target')
     first = w.h.proxy.arm(DEPOSIT_WRITE, 'send')
     failed = []
-    marker = len(w.h.events)
+    ids = {name: str(uuid.uuid4()) for name in ('held', 'refused')}
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        held = pool.submit(http, w.h.ports[4], 'POST', '/v1/deposits', {'amount_sats': 60}, t['spending_token'], 'pools-held-write')
+        held = pool.submit(http, w.h.ports[4], 'POST', '/v1/deposits', {'amount_sats': 60}, t['spending_token'], 'pools-held-write',
+                           headers={'X-Correlation-Id': ids['held']})
         commit = hold_commit(w, first)
         try:
             assert commit, 'the write request never reached its deposit insert'
-            assert len(request_begins(w, marker)) == 1, 'the held request began one transaction'
-            marker = len(w.h.events)
-            refusal = w.request('POST', '/v1/deposits', {'amount_sats': 62}, t, 'pools-over-write', status=503)
-            begins = request_begins(w, marker)
+            assert len(business_begins(w, ids['held'])) == 1, 'the held request began one transaction'
+            refusal = w.request('POST', '/v1/deposits', {'amount_sats': 62}, t, 'pools-over-write', status=503,
+                                headers={'X-Correlation-Id': ids['refused']})
+            begins = business_begins(w, ids['refused'])
             w.h.event('pool_write_limit', refusal=refusal['error'], new_begins=len(begins))
             assert overloaded(w, refusal) and not begins, \
                 'the write request after the stated number must be refused overloaded before any BEGIN'
