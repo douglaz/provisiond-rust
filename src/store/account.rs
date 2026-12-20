@@ -13,6 +13,11 @@ const AFFECTED: &str = "SELECT t.tenant_id FROM (
         WHERE c.state='open' AND o.provider_account=$1) t
     GROUP BY t.tenant_id ORDER BY t.tenant_id COLLATE \"C\"";
 
+// A create that may have reached the provider can attach its machine at any time, under its tenant's
+// lock and whether or not its commitment is still open.
+const ATTACHING: &str = "SELECT DISTINCT tenant_id FROM provisiond.operations
+    WHERE provider_account=$1 AND kind='create' AND status IN ('running','needs_reconciliation')";
+
 impl Transaction {
     /// The account row is locked first, as admission and dispatch lock it, then every affected
     /// tenant in ascending order. `before` is the status this call found.
@@ -58,13 +63,18 @@ impl Transaction {
             .get(0);
         let at = super::deletion::parse_pg_time(&at)?;
         // The locked account row admits no further commitment, so this set can only shrink while
-        // the tenant locks are taken.
-        let affected = self.tenants(AFFECTED, account).await?;
-        let refs: Vec<&str> = affected.iter().map(String::as_str).collect();
+        // the tenant locks are taken. A machine being attached is either read below or, once these
+        // locks are released, attached to an account that reads `terminated`.
+        let mut locked = self.tenants(AFFECTED, account).await?;
+        locked.extend(self.tenants(ATTACHING, account).await?);
+        let refs: Vec<&str> = locked.iter().map(String::as_str).collect();
         ledger::serialize(self, &refs).await?;
         let affected = self.tenants(AFFECTED, account).await?;
-        let open = "SELECT count(*) FROM provisiond.commitments c JOIN provisiond.operations o ON o.id=c.operation_id WHERE c.state='open' AND o.provider_account=$1";
-        let before: i64 = self.rows(open, &[&account]).await?[0].get(0);
+        // Nothing else opens or closes these tenants' commitments while their locks are held. The
+        // commitments name their operations, but retention may have pruned those.
+        let open =
+            "SELECT count(*) FROM provisiond.commitments WHERE state='open' AND tenant_id=ANY($1)";
+        let before: i64 = self.rows(open, &[&affected]).await?[0].get(0);
         // LDG-38/74, OPS-48: each machine's closing increment, then its release and episode close.
         for row in self.rows("SELECT id::text FROM provisiond.machines WHERE provider_account=$1 AND meter_stopped_at IS NULL ORDER BY id", &[&account]).await? {
             self.record_gone(row.get(0), &at).await?;
@@ -83,7 +93,7 @@ impl Transaction {
                 self.release_create(row.get(0), row.get(1)).await?;
             }
         }
-        let after: i64 = self.rows(open, &[&account]).await?[0].get(0);
+        let after: i64 = self.rows(open, &[&affected]).await?[0].get(0);
         Ok((affected, before - after))
     }
 }

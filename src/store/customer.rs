@@ -133,7 +133,7 @@ impl super::Transaction {
         machine: &Value,
         observed_at: &chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
-        let rows=self.rows("SELECT o.machine_id::text,o.request_summary::text,m.first_unit_debit_id IS NOT NULL,m.state_observed_at IS NOT NULL,COALESCE(t.status,'active') FROM provisiond.operations o JOIN provisiond.machines m ON m.id=o.machine_id LEFT JOIN provisiond.tenants t ON t.id=o.tenant_id WHERE o.id=$1::text::uuid AND o.status='succeeded'",&[&c.id]).await?;
+        let rows=self.rows("SELECT o.machine_id::text,o.request_summary::text,m.first_unit_debit_id IS NOT NULL,m.state_observed_at IS NOT NULL,COALESCE(t.status,'active'),s.status IS NOT DISTINCT FROM 'terminated' FROM provisiond.operations o JOIN provisiond.machines m ON m.id=o.machine_id LEFT JOIN provisiond.tenants t ON t.id=o.tenant_id LEFT JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id=$1::text::uuid AND o.status='succeeded'",&[&c.id]).await?;
         let Some(row) = rows.first() else {
             return Ok(());
         };
@@ -204,6 +204,10 @@ impl super::Transaction {
         // OPS-27/API-58/SEC-45: an earlier suspension must also cancel a paid delivery.
         if row.get::<_, String>(4) == "suspended" {
             self.enqueue_cleanup(&id, "tenant_suspended").await?;
+        }
+        // API-63/OPS-36: the termination released this create's account before the machine was known.
+        if row.get::<_, bool>(5) {
+            self.enqueue_cleanup(&id, "late_attach_cleanup").await?;
         }
         Ok(())
     }
