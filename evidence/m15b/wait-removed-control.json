@@ -1,7 +1,7 @@
 {
   "item": "CNF-388 control",
   "specification_commit": "31745dc2cb094bfecced4445751dd963e530062e",
-  "implementation_commit": "12e2decc52916bc1163149a8cae3c9e9c029bc2a",
+  "implementation_commit": "1a2b7adce8ee6eb24f2a1c6c579852ad7a418c23",
   "clean_tree": false,
   "rust": "1.97.1",
   "postgresql": "18.7",
@@ -28,6 +28,14 @@
       "test": "test_a_slow_account_delays_no_other",
       "result": "fail",
       "first_failure": "False is not true"
+    },
+    {
+      "test": "test_a_window_widened_during_a_pass_records_no_absence",
+      "result": "pass"
+    },
+    {
+      "test": "test_a_window_widened_during_a_sweep_settles_nothing",
+      "result": "pass"
     },
     {
       "test": "test_an_upgrade_stops_every_account_that_may_share_a_refused_credential",
@@ -57,6 +65,10 @@
       "test": "test_kill_mid_sweep",
       "result": "fail",
       "first_failure": "Lists differ: ['failed', 1, 'closed', False] != ['queued', 0, 'open', True]"
+    },
+    {
+      "test": "test_no_account_still_logs_one_summary",
+      "result": "pass"
     },
     {
       "test": "test_only_the_accounts_own_creates_wait",
