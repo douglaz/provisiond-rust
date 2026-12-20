@@ -693,8 +693,9 @@ class PilotSpendTests(unittest.TestCase):
             eventually(lambda: journey.steps_for(first).get('resolution_read', {}).get('all_unpaid_expired'))
             operator(w, f'/v1/operations/{first}/actions/resolve',
                      dict(resolution='absent', operator_ref='fixture-unpaid-expiry'), 'unpaid-payee-absent')
-            retire(w, first)
+            # PRV-9: once retention removes the row, nothing binds its key, so let the sweep act first.
             eventually(lambda: not upstream.keys)
+            retire(w, first)
             w.stop_engine()
             w.start_engine()
 
