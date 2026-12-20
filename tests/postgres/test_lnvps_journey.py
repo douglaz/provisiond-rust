@@ -279,7 +279,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                payment_expires=None, machine_expires=None, balances=[],
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
                                historical_payments=[], machine_overrides={}, payment_lightning=None,
-                               before_invoice_read=lambda: None, before_payment_read=lambda: None)
+                               before_invoice_read=lambda: None, before_payment_read=lambda: None,
+                               after_order=lambda: None, key_data={})
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
@@ -343,11 +344,15 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             upstream.requests[self.command, self.path, status] += 1
             value = data if self.path.endswith('/payments') else dict(data=data)
             encoded = json.dumps(value).encode()
-            self.send_response(status)
-            self.send_header('Content-Length', str(len(encoded)))
-            self.send_header('Connection', 'close')
-            self.end_headers()
-            self.wfile.write(encoded)
+            try:
+                self.send_response(status)
+                self.send_header('Content-Length', str(len(encoded)))
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.write(encoded)
+            except (BrokenPipeError, ConnectionResetError):
+                # CNF-386 drill: the engine was killed while this request was in flight.
+                pass
 
         def do_GET(self):
             payment_hash, encoded, _ = upstream.invoice
@@ -404,6 +409,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                     self.reply(400, None)
             elif self.path == '/api/v1/ssh-key' and not upstream.keys:
                 upstream.keys[1] = body['name']
+                upstream.key_data[1] = body['key_data']
                 self.reply(200, dict(id=1, name=body['name']))
             elif custom and self.path == '/api/v1/vm/custom-template' and upstream.stage == 'absent' and (
                     body == dict(spec, ip4_count=1, ip6_count=1, image_id=1, ssh_key_id=1)
@@ -413,6 +419,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             elif not custom and self.path == '/api/v1/vm' and upstream.stage == 'absent' and body == {
                     'template_id': 1, 'image_id': 1, 'ssh_key_id': 1}:
                 upstream.stage = 'unpaid'
+                upstream.after_order()
                 self.reply(200, unpaid_vm)
             else:
                 self.reply(409, None)
