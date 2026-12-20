@@ -562,6 +562,35 @@ class StartupTests(unittest.TestCase):
                     stopped = snapshot(w, bought)['machines'][0]['meter_stopped_at']
                     self.assertEqual((stopped, stamped), (None, 't' if second else 'f'))
 
+    def test_a_window_widened_during_a_sweep_settles_nothing(self):
+        # PRV-36: as above, for the direct reads of a lost create and of an accepted delete.
+        with case('widened_resolution'), cleanup_workflow() as w:
+            owner = tenant_of(w, 'sim-a', 'widened-owner')
+            bought = queue_create(w, owner, 'widened-bought')
+            w.wait_status(bought, 'succeeded')
+            kill_engine(w)
+            delete = deletion(w, owner, snapshot(w, bought)['machines'][0]['id'], 'widened-delete')
+            create = queue_create(w, tenant_of(w, 'sim-a', 'widened-other'), 'widened-create')
+            hold = w.h.root/'provider/hold-reconciliation'
+            hold.touch()
+            w.provider_control(evidence=dict(operation=None))
+            w.provider_control(mode='drop_reply', evidence=dict(operation=delete, delete='acceptance_not_applied'))
+            w.start_engine()
+            for op in (delete, create):
+                w.wait_status(op, 'needs_reconciliation')
+            kill_engine(w)
+            (dropped,) = [e for e in external(w, create) if e['stage'] == 'reply_dropped']
+            w.provider_control(mode='normal', remove_resource=dropped['resource'])
+            w.h.sql("UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '3 hours'")
+            mark = len(w.external()['events'])
+            w.start_engine()
+            eventually(lambda: any(e['stage'] == 'resolution_read_held' for e in w.external()['events'][mark:]))
+            w.h.sql("""INSERT INTO provisiond.provider_observations
+                VALUES('sim-a',gen_random_uuid(),clock_timestamp()-interval '4 hours',clock_timestamp())""")
+            hold.unlink()
+            eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) > 1)
+            self.assertEqual([w.status(op) for op in (delete, create)], ['needs_reconciliation'] * 2)
+
     def test_no_account_still_logs_one_summary(self):
         with case('no_account'), cleanup_workflow() as w:
             kill_engine(w)

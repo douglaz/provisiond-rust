@@ -33,6 +33,26 @@ async fn managed_machines(
     Ok(serde_json::from_str(&rows[0].get::<_, String>(0))?)
 }
 
+/// PRV-36: settle on a read begun at `read_at` only if that was past the effective window from
+/// `wait_ended`, which a sample committed meanwhile can have widened. A machine found settles anyway.
+async fn resolve_past_window(
+    tx: &mut Transaction,
+    account: &str,
+    read_at: &chrono::DateTime<chrono::Utc>,
+    wait_ended: &str,
+    resolution: &Resolution,
+) -> Result<bool> {
+    crate::ledger::serialize(tx, &[&resolution.tenant]).await?;
+    let sql = format!("SELECT $2::text::timestamptz-$3::text::timestamptz>={WINDOW}");
+    let rows = tx
+        .rows(&sql, &[&account, &read_at.to_rfc3339(), &wait_ended])
+        .await?;
+    if resolution.verb != "observed" && !rows[0].get::<_, bool>(0) {
+        return Ok(false);
+    }
+    tx.resolve(resolution).await
+}
+
 impl Engine {
     /// PRV-41: every reconciliation read and key cleanup uses the same durable
     /// credential stop. A pending snapshot never licenses a later rejected call.
@@ -83,10 +103,10 @@ impl Engine {
         let id = row["id"].as_str().context("delete operation")?;
         let tenant = row["tenant_id"].as_str().context("delete tenant")?;
         let account = row["provider_account"].as_str().context("delete account")?;
-        let wait = chrono::DateTime::parse_from_rfc3339(
-            row["wait_ended"].as_str().context("delete wait end")?,
-        )?;
-        if ((chrono::Utc::now() - wait.with_timezone(&chrono::Utc)).num_milliseconds() as f64)
+        let wait_ended = row["wait_ended"].as_str().context("delete wait end")?;
+        let wait = chrono::DateTime::parse_from_rfc3339(wait_ended)?;
+        let read_at = chrono::Utc::now();
+        if ((read_at - wait.with_timezone(&chrono::Utc)).num_milliseconds() as f64)
             < row["effective_visibility"]
                 .as_f64()
                 .context("effective window")?
@@ -142,9 +162,12 @@ impl Engine {
                 earliest_date: None,
                 observed_at,
             };
+            let (account, wait_ended) = (account.to_owned(), wait_ended.to_owned());
             self.transaction(component, move |tx| {
-                let r = r.clone();
-                Box::pin(async move { tx.resolve(&r).await })
+                let (r, account, wait_ended) = (r.clone(), account.clone(), wait_ended.clone());
+                Box::pin(async move {
+                    resolve_past_window(tx, &account, &read_at, &wait_ended, &r).await
+                })
             })
             .await?;
         } else {
@@ -646,9 +669,10 @@ impl Engine {
         let id = row["id"].as_str().context("operation")?;
         let tenant = row["tenant_id"].as_str().context("tenant")?;
         let account = row["provider_account"].as_str().context("account")?;
-        let wait =
-            chrono::DateTime::parse_from_rfc3339(row["wait_ended"].as_str().context("wait end")?)?;
-        let age = (chrono::Utc::now() - wait.with_timezone(&chrono::Utc)).num_milliseconds();
+        let wait_ended = row["wait_ended"].as_str().context("wait end")?;
+        let wait = chrono::DateTime::parse_from_rfc3339(wait_ended)?;
+        let read_at = chrono::Utc::now();
+        let age = (read_at - wait.with_timezone(&chrono::Utc)).num_milliseconds();
         let negative = descriptor["negative_seconds"].as_i64().unwrap_or(60) * 1000;
         let visibility = row["effective_visibility"]
             .as_f64()
@@ -820,10 +844,14 @@ impl Engine {
         if let Some(resolution) = resolution {
             let operation = resolution.id.clone();
             let verb = resolution.verb.clone();
+            let (account, wait_ended) = (account.to_owned(), wait_ended.to_owned());
             let affected = self
                 .transaction(component, move |tx| {
-                    let r = resolution.clone();
-                    Box::pin(async move { tx.resolve(&r).await })
+                    let (r, account, wait_ended) =
+                        (resolution.clone(), account.clone(), wait_ended.clone());
+                    Box::pin(async move {
+                        resolve_past_window(tx, &account, &read_at, &wait_ended, &r).await
+                    })
                 })
                 .await?;
             component.trace(json!({"event":"resolution_recorded","operation":operation,"resolution":verb,"affected":affected}));
