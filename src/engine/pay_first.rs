@@ -2,7 +2,7 @@
 mod deletion;
 mod resolution;
 
-use super::reconciliation::ReadTiming;
+use super::credentials::ReadTiming;
 use super::*;
 use crate::{
     lnvps::{self, OrderTemplate, invoice},
@@ -217,7 +217,7 @@ async fn record_call(
             steps.record(step, outcome.clone()).await?;
             Ok(outcome)
         }
-        Err(error) if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() => Err(error),
+        Err(error) if unrecorded(&error) => Err(error),
         Err(error) => {
             let error = driver_failure(&error);
             steps
@@ -328,9 +328,7 @@ async fn after_order(
         .await
     {
         Ok(reply) => reply,
-        Err(error) if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() => {
-            return Err(error);
-        }
+        Err(error) if unrecorded(&error) => return Err(error),
         Err(error) => {
             let error = driver_failure(&error);
             steps
@@ -364,9 +362,7 @@ async fn after_order(
         let read_started = steps.now();
         let page = match steps.call("/payments", sub.clone(), None).await {
             Ok(page) => page,
-            Err(error) if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() => {
-                return Err(error);
-            }
+            Err(error) if unrecorded(&error) => return Err(error),
             Err(error) => {
                 let error = driver_failure(&error);
                 if read_started <= decoded.expires_at && can_poll(&error) {
@@ -386,6 +382,7 @@ async fn after_order(
             &page,
             Some(&decoded.payment_hash),
             Some(decoded.expires_at),
+            true,
             read_started,
         );
         if payment.is_some_and(|p| p["paid"] == true) {
@@ -493,9 +490,7 @@ async fn after_order(
                     matched_in_progress = in_progress;
                 }
             }
-            Err(error) if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() => {
-                return Err(error);
-            }
+            Err(error) if unrecorded(&error) => return Err(error),
             Err(error) => {
                 let error = driver_failure(&error);
                 if !can_poll(&error) {
@@ -558,6 +553,7 @@ fn unpaid_expiry_evidence(
     page: &Value,
     invoice_id: Option<&str>,
     invoice_expiry: Option<DateTime<Utc>>,
+    requested: bool,
     started: DateTime<Utc>,
 ) -> Value {
     let mut expiries = BTreeMap::new();
@@ -575,7 +571,9 @@ fn unpaid_expiry_evidence(
             all_unpaid_expired = false;
         }
     }
-    all_unpaid_expired &= !expiries.is_empty()
+    // PRV-51 step 6: with no invoice requested, a complete list of none leaves nothing to settle.
+    // Once one was requested its reply may be lost, so an empty list then proves nothing.
+    all_unpaid_expired &= (!requested || !expiries.is_empty())
         && invoice_id.is_none_or(|hash| expiries.contains_key(hash))
         && invoice_expiry.is_none_or(|at| started > at);
     if let Some(bound) = invoice_id.and_then(|hash| expiries.get_mut(hash)) {
@@ -593,7 +591,8 @@ fn unpaid_expiry_evidence(
         .collect();
     json!({"provider_complete":page["complete"] == true,
         "payment_hashes":expiries.keys().collect::<Vec<_>>(), "invoice_expiries":expiries,
-        "all_unpaid_expired":all_unpaid_expired, "unlinked_paid":unlinked, "read_at":started})
+        "all_unpaid_expired":all_unpaid_expired, "invoice_requested":requested,
+        "unlinked_paid":unlinked, "read_at":started})
 }
 
 fn matches_machine(machine: &Value, vm: &str, subscription: &str) -> bool {
@@ -631,7 +630,7 @@ async fn credit_read(steps: &impl Steps, failure_status: &str) -> Result<Value> 
         Ok(_) => {
             Ok(json!({"status":failure_status,"read_at":at,"error":"incomplete credit reply"}))
         }
-        Err(error) if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() => Err(error),
+        Err(error) if unrecorded(&error) => Err(error),
         Err(error) => {
             Ok(json!({"status":failure_status,"read_at":at,"error":driver_failure(&error).0}))
         }
@@ -656,6 +655,18 @@ fn can_poll(error: &Error) -> bool {
         error.0["kind"].as_str(),
         Some("network" | "timeout" | "rate_limited" | "provider")
     )
+}
+
+/// PRV-41: a request never sent is no evidence, so no step records one. A stop or a lost engine
+/// records none either.
+fn unrecorded(error: &anyhow::Error) -> bool {
+    error.is::<ExecutionStopped>() || error.is::<FatalEngine>() || not_sent(error)
+}
+
+fn not_sent(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Error>()
+        .is_some_and(crate::provider::was_not_sent)
 }
 
 fn driver_failure(error: &anyhow::Error) -> Error {

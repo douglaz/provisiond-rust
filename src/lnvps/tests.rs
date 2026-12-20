@@ -320,14 +320,20 @@ async fn prv41_only_signed_401_rejects_the_credential() {
     };
     let reads = async {
         let quote = client.list_offers().await.err().unwrap();
-        assert!(matches!(&*client.contact.lock().await, Some(Ok(()))));
+        assert!(matches!(
+            &*client.contact.lock().await,
+            Some(Contact::Accepted)
+        ));
         let signed = client.list_ssh_keys().await.err().unwrap();
         (quote, signed)
     };
     let ((quote, signed), ()) = tokio::join!(reads, server);
     check_error(quote, "provider", Some(401), Some(false));
     check_error(signed, "authentication", Some(401), Some(false));
-    assert!(matches!(&*client.contact.lock().await, Some(Err(_))));
+    assert!(matches!(
+        &*client.contact.lock().await,
+        Some(Contact::Refused)
+    ));
 }
 
 #[tokio::test]
@@ -552,7 +558,7 @@ async fn prv52_failed_contact_prevents_the_operation_and_never_reports_absence()
             let reply = timeout(Duration::from_millis(150), second.order_unpaid(1, 1, 1))
                 .await
                 .expect("an authentication failure must stop later sends on the credential");
-            check_error(reply.err().unwrap(), kind, Some(status), Some(false));
+            assert!(crate::provider::was_not_sent(&reply.err().unwrap()));
         }
     }
 }
@@ -978,12 +984,10 @@ async fn prv41_late_authentication_failure_stops_the_shared_credential() {
         Some(false),
     );
     let second = client_with_key(address, first.key.clone());
-    check_error(
-        second.order_unpaid(1, 1, 1).await.err().unwrap(),
-        "authentication",
-        Some(401),
-        Some(false),
-    );
+    // The provider saw one refusal. This is a local error with no upstream status.
+    let prevented = second.order_unpaid(1, 1, 1).await.err().unwrap();
+    assert_eq!(prevented.0["kind"], "authentication");
+    assert!(prevented.0["details"]["status"].is_null());
     assert!(
         timeout(Duration::from_millis(30), listener.accept())
             .await

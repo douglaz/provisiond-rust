@@ -1,4 +1,5 @@
 //! OVR-9/STO-7/STO-55: sole transaction entry, admission, pools and COMMIT ownership.
+mod account;
 mod accounting;
 mod business;
 mod cleanup;
@@ -1001,7 +1002,7 @@ impl Store {
             &[],
         )
         .await?;
-        let claim = tx.claim_inner().await?;
+        let claim = tx.claim_inner(None).await?;
         Ok((tx, claim))
     }
     async fn dedicated(&self) -> Result<Session> {

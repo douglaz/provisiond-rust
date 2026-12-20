@@ -147,10 +147,12 @@ impl Transaction {
         );
         ensure!(c.kind == "delete", "delete outcome requires delete claim");
         let account=self.rows("SELECT s.status FROM provisiond.operations o JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id=$1::text::uuid",&[&c.id]).await?;
-        if account
-            .first()
-            .is_none_or(|r| r.get::<_, String>(0) != "healthy")
-        {
+        let status = account.first().map(|r| r.get::<_, String>(0));
+        // PRV-41: the recorded stop answers with its own local error.
+        if status.as_deref() == Some("credentials_rejected") {
+            return Err(crate::provider::credential_stopped().into());
+        }
+        if status.as_deref() != Some("healthy") {
             return Err(Error::new(
                 "conflict",
                 "provider account unavailable",
@@ -479,7 +481,7 @@ fn exit_boundary(
     }
 }
 
-fn parse_pg_time(s: &str) -> Result<DateTime<Utc>> {
+pub(super) fn parse_pg_time(s: &str) -> Result<DateTime<Utc>> {
     let mut s = s.replace(' ', "T");
     if s.ends_with("+00") {
         s.push_str(":00");

@@ -1,4 +1,5 @@
 //! API-7/33/43/57, WIR-4/4a: local customer service; no provider dependency.
+mod accounts;
 mod audit;
 mod billing;
 mod catalogue;

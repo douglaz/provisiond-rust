@@ -30,7 +30,7 @@ impl Steps for Fixture {
     ) -> Result<Value> {
         fields["operation"] = json!("fixture-operation");
         let descriptor = json!({"account":"fixture","allow_orders":true,"image_id":1});
-        let reply = crate::engine::reconciliation::read_before(
+        let reply = crate::engine::credentials::read_before(
             deadline,
             self.provider.call_entered(&descriptor, path, &fields),
         )

@@ -180,49 +180,54 @@ pub async fn prepare(store: std::sync::Arc<Store>) -> Result<()> {
     let id = incident["id"].as_str().context("incident ID")?;
     let accounts = store.value("SELECT COALESCE(jsonb_agg(jsonb_build_object('account',p.account,'descriptor',p.descriptor,'status',s.status) ORDER BY p.account),'[]'::jsonb)::text FROM provisiond.provider_accounts p JOIN provisiond.provider_account_status s ON s.provider_account=p.account", &[]).await?;
     let mut statuses = Vec::new();
+    let mut probes = Vec::new();
     for account in accounts.as_array().context("configured accounts")? {
         let name = account["account"].as_str().context("account name")?;
         let old = account["status"].as_str().context("account status")?;
-        let status = if matches!(old, "terminated" | "credentials_rejected") {
-            old
-        } else {
-            let (descriptor, driver) =
-                provider::Driver::configured(&component, name, &account["descriptor"])?;
-            let credential = driver.credential_id();
-            let status = component
-                .value(provider::ACCOUNT_STATUS, &[&name, &credential])
-                .await?;
-            match status.as_str() {
-                Some("credentials_rejected") => "credentials_rejected",
-                Some("terminated") => "terminated",
-                _ => match driver
-                    .call(
-                        &component,
-                        &descriptor,
-                        "/offers",
-                        &json!({"account":name,"recovery":true}),
-                    )
-                    .await
-                {
-                    Ok(v) if v.is_array() => "healthy",
-                    Err(error) if error.0["kind"] == "authentication" => {
-                        if let Some(credential) = credential.as_deref() {
-                            // PRV-41: persist before another account or the
-                            // recovery audit can fail. The step mark is separate.
-                            let mut tx = component.begin().await?;
-                            provider::reject_credential(&mut tx, name, Some(credential)).await?;
-                            ensure!(
-                                component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
-                                "LNVPS credential rejection unacknowledged"
-                            );
-                        }
-                        "credentials_rejected"
-                    }
-                    _ => "account_unreachable",
-                },
+        if matches!(old, "terminated" | "credentials_rejected") {
+            statuses.push((name.to_owned(), old));
+            continue;
+        }
+        let (descriptor, driver) =
+            provider::Driver::configured(&component, name, &account["descriptor"])?;
+        let credential = driver.credential_id(name, &descriptor);
+        probes.push((name.to_owned(), descriptor, driver, credential));
+    }
+    // PRV-41: one refusal stops the credential on every account configured with it.
+    let mut refused = std::collections::BTreeSet::new();
+    for (name, descriptor, driver, credential) in &probes {
+        if refused.contains(credential) {
+            statuses.push((name.clone(), "credentials_rejected"));
+            continue;
+        }
+        let probe = json!({"account":name,"recovery":true});
+        let reply = driver.call(&component, descriptor, "/offers", &probe).await;
+        let status = match reply {
+            Ok(v) if v.is_array() => "healthy",
+            Err(error) if error.0["kind"] == "authentication" => {
+                let refused_at = chrono::Utc::now();
+                refused.insert(credential);
+                let affected: Vec<String> = probes
+                    .iter()
+                    .filter(|(_, _, _, other)| other == credential)
+                    .map(|(name, ..)| name.clone())
+                    .collect();
+                for account in &affected {
+                    provider::refusal_alarm("recovery", account);
+                }
+                // Record before another account or the recovery audit can fail. The step mark is
+                // separate.
+                let mut tx = component.begin().await?;
+                provider::record_stop(&mut tx, &affected, &refused_at).await?;
+                ensure!(
+                    component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
+                    "provider credential stop unacknowledged"
+                );
+                "credentials_rejected"
             }
+            _ => "account_unreachable",
         };
-        statuses.push((name.to_owned(), status));
+        statuses.push((name.clone(), status));
     }
     let mut tx = component.begin().await?;
     lock(&mut tx).await?;
@@ -233,8 +238,9 @@ pub async fn prepare(store: std::sync::Arc<Store>) -> Result<()> {
         // Consistent restored marks/entries can pass while history is missing.
         tx.rows("SELECT provisiond.audit_machine_meters()", &[])
             .await?;
+        // STO-47: the operator runs this step. `driver_observation` belongs to PRV-41's stop alone.
         for (name, status) in statuses {
-            tx.rows("UPDATE provisiond.provider_account_status SET status=$2,source='provider',observed_at=transaction_timestamp(),updated_at=transaction_timestamp() WHERE provider_account=$1 AND status NOT IN ('terminated','credentials_rejected') RETURNING provider_account", &[&name,&status]).await?;
+            tx.rows("UPDATE provisiond.provider_account_status SET status=$2,source='operator_record',observed_at=transaction_timestamp(),updated_at=transaction_timestamp() WHERE provider_account=$1 AND status NOT IN ('terminated','credentials_rejected') RETURNING provider_account", &[&name,&status]).await?;
         }
         tx.rows("UPDATE provisiond.recovery_incidents SET steps_completed=1 WHERE id=$1::text::uuid AND steps_completed=0 RETURNING id", &[&id]).await?;
     }

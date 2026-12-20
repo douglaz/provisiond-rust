@@ -89,9 +89,9 @@ async fn reconcile(
     // OPS-27/32/33 and LDG-74: share the periodic checkout and track each
     // scheduled wait independently. On equal deadlines resolve evidence first.
     let resolution_interval = Duration::from_secs(1);
-    let now = Instant::now();
-    let mut next_resolution = now + resolution_interval;
-    let mut next_sweep = now + sweep_interval;
+    // OPS-15: after a start both begin at once, without first waiting out their intervals.
+    let mut next_resolution = Instant::now();
+    let mut next_sweep = next_resolution;
     loop {
         sleep_until(next_resolution.min(next_sweep)).await;
         let now = Instant::now();

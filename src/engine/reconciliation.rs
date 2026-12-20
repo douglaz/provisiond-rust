@@ -1,47 +1,9 @@
 //! OPS-27/28/29/30/32/33: read-only provider evidence, retained across store retries.
-use super::dispatch::provider_io;
+use super::credentials::ReadTiming;
+use super::startup::{PassEnd, Unowned};
 use super::*;
-use crate::provider::{self, Driver};
+use crate::provider::was_not_sent;
 use crate::store::Resolution;
-
-#[derive(Default)]
-pub(super) struct ReadTiming<'a> {
-    pub execution: Option<&'a Execution>,
-    pub deadline: Option<tokio::time::Instant>,
-}
-
-impl<'a> From<&'a Execution> for ReadTiming<'a> {
-    fn from(execution: &'a Execution) -> Self {
-        Self {
-            execution: Some(execution),
-            deadline: None,
-        }
-    }
-}
-
-// PRV-51: limit the provider read itself. The store checks around it have their own bounds.
-pub(super) async fn read_before<T>(
-    deadline: Option<tokio::time::Instant>,
-    read: impl std::future::Future<Output = std::result::Result<T, crate::wire::Error>>,
-) -> std::result::Result<T, crate::wire::Error> {
-    let Some(deadline) = deadline else {
-        return read.await;
-    };
-    let expired = || {
-        crate::wire::Error::new(
-            "timeout",
-            "LNVPS read bound elapsed",
-            false,
-            json!({"accepted":false}),
-        )
-    };
-    if tokio::time::Instant::now() >= deadline {
-        return Err(expired());
-    }
-    tokio::time::timeout_at(deadline, read)
-        .await
-        .unwrap_or_else(|_| Err(expired()))
-}
 
 impl Engine {
     /// PRV-41: every reconciliation read and key cleanup uses the same durable
@@ -57,166 +19,21 @@ impl Engine {
         self.credential_read(component, d, descriptor, path, body, ReadTiming::default())
             .await
     }
-    /// PRV-41/OPS-21: ordinary verification and periodic reads share the durable
-    /// credential stop; only external I/O is subject to worker cancellation.
-    pub(super) async fn credential_read(
-        &self,
-        component: &Component,
-        d: &Dispatcher,
-        descriptor: &Value,
-        path: &str,
-        body: &Value,
-        timing: ReadTiming<'_>,
-    ) -> Result<std::result::Result<Value, crate::wire::Error>> {
-        let account = body["account"].as_str().context("provider account")?;
-        let driver = d.driver(account)?;
-        if !self
-            .credential_healthy(component, account, driver, timing.execution)
-            .await?
-        {
-            return Ok(Err(crate::wire::Error::conflict("state")));
-        }
-        let read = read_before(
-            timing.deadline,
-            driver.call(component, descriptor, path, body),
-        );
-        let result = if let Some(execution) = timing.execution {
-            provider_io(execution, async { Ok(read.await) }).await?
-        } else {
-            read.await
-        };
-        self.credential_result(component, account, driver, path, result)
-            .await
-    }
-    /// PRV-41/OPS-12: store checks and rejection records surround one external
-    /// permit. Neither a store retry nor a stop ever repeats provider I/O.
-    pub(super) async fn credential_mutation(
-        &self,
-        c: &Claim,
-        component: &Component,
-        d: &Dispatcher,
-        path: &str,
-        body: &Value,
-        execution: &Execution,
-    ) -> Result<Value> {
-        let account = body["account"].as_str().context("provider account")?;
-        let descriptor = d.catalog.get(account).context("provider descriptor")?;
-        let driver = d.driver(account)?;
-        if !self
-            .credential_healthy(component, account, driver, Some(execution))
-            .await?
-        {
-            return Err(crate::wire::Error::conflict("state").into());
-        }
-        let permit = {
-            let workers = self.workers.lock().expect("workers");
-            let w = workers.get(&c.id).context("mutation worker")?;
-            if execution.stopped.load(Ordering::Acquire) {
-                return Err(ExecutionStopped.into());
-            }
-            ensure!(
-                w.claim.number == c.number
-                    && w.execution
-                        .as_ref()
-                        .is_some_and(|x| std::ptr::eq(x.as_ref(), execution)),
-                "mutation execution replaced"
-            );
-            let permit = component.external(crate::store::ExternalKind::Provider)?;
-            execution.dispatched.store(true, Ordering::Release);
-            permit
-        };
-        let result = provider_io(execution, async {
-            Ok(driver.call_entered(descriptor, path, body).await)
-        })
-        .await;
-        drop(permit);
-        Ok(self
-            .credential_result(component, account, driver, path, result?)
-            .await??)
-    }
-    async fn credential_healthy(
-        &self,
-        component: &Component,
-        account: &str,
-        driver: &Driver,
-        execution: Option<&Execution>,
-    ) -> Result<bool> {
-        if self
-            .rejected_credentials
-            .lock()
-            .expect("credential state")
-            .contains(account)
-        {
-            return Ok(false);
-        }
-        let query_account = account.to_owned();
-        let credential = driver.credential_id();
-        // OPS-21/49: this worker read may finish a sent attempt, but a stop
-        // forbids beginning or repeating another transaction before dispatch.
-        let healthy = self
-            .transaction_stoppable(
-                component,
-                &mut move |tx| {
-                    let account = query_account.clone();
-                    let credential = credential.clone();
-                    Box::pin(async move {
-                        let rows = tx
-                            .rows(provider::ACCOUNT_STATUS, &[&account, &credential])
-                            .await?;
-                        Ok(serde_json::from_str::<Value>(rows[0].get::<_, &str>(0))? == "healthy")
-                    })
-                },
-                execution.map(|e| &e.stopped),
-                None,
-            )
-            .await?;
-        Ok(healthy
-            && !self
-                .rejected_credentials
-                .lock()
-                .expect("credential state")
-                .contains(account))
-    }
-    pub(super) async fn credential_result(
-        &self,
-        component: &Component,
-        account: &str,
-        driver: &Driver,
-        path: &str,
-        result: std::result::Result<Value, crate::wire::Error>,
-    ) -> Result<std::result::Result<Value, crate::wire::Error>> {
-        let account = account.to_owned();
-        if result
-            .as_ref()
-            .is_err_and(|error| error.0["kind"] == "authentication")
-        {
-            self.rejected_credentials
-                .lock()
-                .expect("credential state")
-                .insert(account.clone());
-            component.trace(json!({"event":"provider_credentials_rejected","provider_account":account,"path":path,"scheduled_retry":false}));
-            let credential = driver.credential_id();
-            self.transaction(component, move |tx| {
-                let account = account.clone();
-                let credential = credential.clone();
-                Box::pin(async move {
-                    provider::reject_credential(tx, &account, credential.as_deref()).await
-                })
-            })
-            .await?;
-        }
-        Ok(result)
-    }
     // OPS-49 fixture: retain completed read-only evidence without a store owner.
     // Ordinary binaries never read this file or pause their reconciliation.
+    // OPS-15: creates wait for the first account passes, so until those complete held evidence is
+    // dropped (false) instead of holding the passes behind it.
     async fn reconciliation_read_boundary(
         &self,
         component: &Component,
         subject: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         #[cfg(feature = "store-test-hooks")]
         if let Ok(root) = std::env::var("PROVISIOND_TEST_CONTROL") {
             let hold = std::path::Path::new(&root).join("hold-reconciliation-record");
+            if hold.exists() && !self.test_all_converged() {
+                return Ok(false);
+            }
             if hold.exists() {
                 component.trace(json!({"event":"reconciliation_evidence_held","subject":subject,"checkout_held":false}));
                 while hold.exists() {
@@ -226,7 +43,7 @@ impl Engine {
             }
         }
         let _ = (component, subject);
-        Ok(())
+        Ok(true)
     }
     async fn reconcile_delete(
         &self,
@@ -268,6 +85,7 @@ impl Engine {
                 )
                 .await?;
             let verb = match result {
+                Err(error) if was_not_sent(&error) => return Ok(()),
                 Ok(v) if v.is_null() => Some("applied"),
                 Ok(v) if v["external_id"] == external && v["account"] == account => {
                     match v["present"].as_bool() {
@@ -280,7 +98,9 @@ impl Engine {
             };
             (verb, chrono::Utc::now())
         };
-        self.reconciliation_read_boundary(component, id).await?;
+        if !self.reconciliation_read_boundary(component, id).await? {
+            return Ok(());
+        }
         component.trace(json!({"event":"delete_resolution_read","operation":id,"resolution":verb}));
         if let Some(verb) = verb {
             let r = Resolution {
@@ -331,7 +151,7 @@ impl Engine {
             let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(o)||jsonb_build_object('wait_ended',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_visibility',greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))),'[]')::text
              FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account
              WHERE o.status='needs_reconciliation' AND o.resolution IS NULL AND (
-                EXISTS(SELECT 1 FROM provisiond.provider_account_status s WHERE s.provider_account=o.provider_account AND s.status='healthy')
+                EXISTS(SELECT 1 FROM provisiond.provider_account_status s WHERE s.provider_account=o.provider_account AND s.status NOT IN ('credentials_rejected','terminated'))
                 OR (o.kind='delete' AND a.descriptor->>'kind'='lnvps' AND EXISTS(
                     SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=o.id
                        AND s.step IN ('resolution_read','delete_gone') AND s.outcome->>'status'='absent'
@@ -380,9 +200,9 @@ impl Engine {
                 Box::pin(async move { tx.pay_first_exposures().await })
             })
             .await?;
-        for (id, account, healthy) in exposures {
+        for (id, account, readable) in exposures {
             self.database.ensure_new_work()?;
-            if healthy
+            if readable
                 && d.catalog
                     .get(&account)
                     .is_some_and(crate::pricing::pay_first)
@@ -394,20 +214,33 @@ impl Engine {
         Ok(())
     }
 
-    /// OPS-32/47: run the scheduled account pass in the shared periodic reservation.
+    /// OPS-32/47: run the scheduled account pass in the shared periodic reservation. OPS-15: the
+    /// first round after a start ends each account's startup wait and then logs the summary.
     pub async fn sweep_accounts(&self, d: &Dispatcher) -> Result<()> {
         self.database.ensure_new_work()?;
         let component = self.database.periodic_component();
         for (account, descriptor) in &d.catalog {
             self.database.ensure_new_work()?;
-            let account_owned = account.clone();
-            let healthy=self.transaction(&component,move|tx|{let account=account_owned.clone();Box::pin(async move{Ok(tx.rows("SELECT status='healthy' FROM provisiond.provider_account_status WHERE provider_account=$1",&[&account]).await?.first().is_some_and(|r|r.get::<_,bool>(0)))})}).await?;
-            if healthy {
-                self.account_pass(&component, d, account, descriptor)
-                    .await?;
-            }
+            let owned = account.clone();
+            let status = self
+                .transaction(&component, move |tx| {
+                    let account = owned.clone();
+                    Box::pin(async move { crate::provider::account_status(tx, &account).await })
+                })
+                .await?;
+            let end = match status.as_deref() {
+                Some("terminated") => continue,
+                // PRV-41: the stop skips the pass.
+                Some("credentials_rejected") => PassEnd::stopped("authentication"),
+                _ if d.credential(account)?.refused() => PassEnd::stopped("authentication"),
+                _ => {
+                    self.account_pass(&component, d, account, descriptor)
+                        .await?
+                }
+            };
+            self.pass_ended(account, end);
         }
-        Ok(())
+        self.startup_summary(&component).await
     }
     async fn account_pass(
         &self,
@@ -415,7 +248,8 @@ impl Engine {
         d: &Dispatcher,
         account: &str,
         descriptor: &Value,
-    ) -> Result<()> {
+    ) -> Result<PassEnd> {
+        component.trace(json!({"event":"account_pass_begun","provider_account":account}));
         // STO-54/OPS-32: first complete post-event pass cannot record absence;
         // only a later pass separated by the current effective window may do so.
         let recovery_account = account.to_owned();
@@ -424,6 +258,9 @@ impl Engine {
         })}).await?;
         let mut resources = BTreeMap::new();
         let mut complete = true;
+        // OPS-15: the kind of the first error this pass met. A partial reply is the provider's.
+        let mut met: Option<String> = None;
+        let kind = |error: &crate::wire::Error| error.0["kind"].as_str().map(str::to_owned);
         'channels: for channel in descriptor["channels"]
             .as_array()
             .context("account channels")?
@@ -437,6 +274,7 @@ impl Engine {
                     Ok(page) => page,
                     Err(error) => {
                         complete = false;
+                        met = met.or_else(|| kind(&error));
                         if error.0["kind"] == "rate_limited" {
                             break 'channels;
                         }
@@ -491,8 +329,9 @@ impl Engine {
                     Value::Array(keys) if keys.iter().all(Value::is_object) => Some(keys),
                     _ => None,
                 },
-                Err(error) if error.0["kind"] == "rate_limited" => {
-                    complete = false;
+                Err(error) => {
+                    complete &= error.0["kind"] != "rate_limited";
+                    met = met.or_else(|| kind(&error));
                     None
                 }
                 _ => None,
@@ -569,6 +408,7 @@ impl Engine {
                     // OPS-32: yield to the throttle; this pass is incomplete from here on.
                     Err(error) if error.0["kind"] == "rate_limited" => {
                         complete = false;
+                        met = met.or_else(|| kind(&error));
                         None
                     }
                     _ => None,
@@ -605,15 +445,21 @@ impl Engine {
                     Ok(())
                 })}).await?;
         }
-        for external in resources.keys().filter(|id| !known.contains(*id)) {
+        let mut unowned = Vec::new();
+        for (external, resource) in resources.iter().filter(|(id, _)| !known.contains(*id)) {
+            unowned.push(Unowned::new("machine", resource));
             component.trace(json!({"event":"unrecorded_provider_resource","provider_account":account,"external_id":external,"auto_attached":false}));
         }
         if !complete {
+            let error_kind = met.unwrap_or_else(|| "provider".into());
             component.trace(
                 json!({"event":"account_pass_complete","provider_account":account,
-                "complete":false,"resources":resources.len()}),
+                "complete":false,"error_kind":error_kind,"resources":resources.len()}),
             );
-            return Ok(());
+            return Ok(PassEnd {
+                error_kind: Some(error_kind),
+                unowned,
+            });
         }
         {
             let account = account.to_owned();
@@ -626,7 +472,7 @@ impl Engine {
         // key listing. Without key evidence only the machine reports can be replaced.
         let keys = keys.as_deref();
         let has_registration_ids = d.driver(account)?.has_key_registration_ids(descriptor);
-        let (reports, deletions) = self
+        let (reports, deletions, unowned_keys) = self
             .cleanup_verdicts(
                 component,
                 account,
@@ -647,6 +493,14 @@ impl Engine {
             Box::pin(async move { tx.replace_cleanup_reports(&account, kinds, &reports).await })
         })
         .await?;
+        unowned.extend(unowned_keys);
+        // OPS-15: the account is listed in full only with its temporary keys, which a crash can
+        // also leave behind. Without that listing the creates go on waiting.
+        let listed = keys.is_some() || descriptor["temporary_keys"] != true;
+        let error_kind = (!listed).then(|| met.unwrap_or_else(|| "provider".into()));
+        if listed {
+            self.converged(component, account);
+        }
         for command in deletions {
             let reply = self
                 .reconciliation_call(component, d, descriptor, "/keys/delete", &command)
@@ -656,15 +510,19 @@ impl Engine {
                 "outcome":match &reply {Ok(_) => json!("gone"), Err(error) => error.0["kind"].clone()}}));
             // OPS-32: a delete into the throttle stops this pass's deletions; the next complete
             // pass lists and decides again. A delete answered already-gone is a success (OPS-11).
-            if reply.is_err_and(|error| error.0["kind"] == "rate_limited") {
+            // PRV-41: once the credential is stopped no later delete would be sent.
+            if reply.is_err_and(|error| error.0["kind"] == "rate_limited" || was_not_sent(&error)) {
                 break;
             }
         }
         component.trace(
             json!({"event":"account_pass_complete","provider_account":account,
-            "complete":true,"resources":resources.len()}),
+            "complete":true,"keys_listed":listed,"resources":resources.len()}),
         );
-        Ok(())
+        Ok(PassEnd {
+            error_kind,
+            unowned,
+        })
     }
 
     /// PRV-9/OPS-32 (ADR-0056): one verdict per listed resource. A key is deleted only where the
@@ -682,7 +540,7 @@ impl Engine {
         known: &std::collections::BTreeSet<String>,
         keys: Option<&[Value]>,
         has_registration_ids: bool,
-    ) -> Result<(Vec<Value>, Vec<Value>)> {
+    ) -> Result<(Vec<Value>, Vec<Value>, Vec<Unowned>)> {
         let mut reports: Vec<Value> = resources
             .iter()
             .filter(|(id, _)| !known.contains(*id))
@@ -691,9 +549,9 @@ impl Engine {
                     "resource_kind":"machine","external_id":id,"channel":resource["channel"]}})
             })
             .collect();
-        let mut deletions = Vec::new();
+        let (mut deletions, mut unowned) = (Vec::new(), Vec::new());
         let Some(keys) = keys else {
-            return Ok((reports, deletions));
+            return Ok((reports, deletions, unowned));
         };
         let tag = |key: &Value| {
             key["operation"]
@@ -727,6 +585,7 @@ impl Engine {
             .await?;
         for (key, binding) in keys.iter().zip(bindings) {
             if binding["bound"] != true {
+                unowned.push(Unowned::new("key", key));
                 let resource = registration_id(key)
                     .or_else(|| key["fingerprint"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| key["operation"].to_string());
@@ -740,7 +599,7 @@ impl Engine {
                 deletions.push(json!({"account":account,"operation":tag(key),"key_id":key["id"]}));
             }
         }
-        Ok((reports, deletions))
+        Ok((reports, deletions, unowned))
     }
     async fn reconcile_create(
         &self,
@@ -840,6 +699,8 @@ impl Engine {
                         }
                         authoritative &= channel_authoritative;
                     }
+                    // PRV-41: a search the engine did not send is no evidence.
+                    Err(error) if was_not_sent(&error) => return Ok(()),
                     Err(error) => {
                         authoritative = false;
                         component.trace(json!({"event":"resolution_read_refused","operation":id,"channel":channel,"kind":error.0["kind"]}));
@@ -891,7 +752,9 @@ impl Engine {
             previous["single_match"] == true
                 || previous["authoritative"] == true && previous["matches"] == 1
         };
-        self.reconciliation_read_boundary(component, id).await?;
+        if !self.reconciliation_read_boundary(component, id).await? {
+            return Ok(());
+        }
         let evidence = json!({"source":"all_channel_search","authoritative":can_resolve,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"in_progress_channels":progress_evidence,"single_match":single_match});
         component.trace(json!({"event":"resolution_search","operation":id,"evidence":evidence}));
         let mut resolution = None;

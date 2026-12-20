@@ -153,6 +153,10 @@ impl Component {
     pub(crate) fn trace(&self, value: serde_json::Value) {
         (self.store.trace)(value);
     }
+    /// How long the server lets a transaction sit between statements before it ends it.
+    pub(crate) fn idle_transaction(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.store.settings.idle_transaction_ms.into())
+    }
     /// CNF-298, STO-55, LDG-69: applies to provider, rail and rescue adapters alike.
     pub fn external(&self, kind: ExternalKind) -> Result<ExternalCall> {
         self.ensure_live()?;

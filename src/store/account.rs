@@ -1,0 +1,89 @@
+//! API-63, SEC-46, STO-47: one account's recorded status, and what a termination releases.
+use super::Transaction;
+use crate::{ledger, wire::Error};
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+
+// WIR-50: the owners of any metered subject or open commitment in the account. Only machines are
+// metered subjects here.
+const AFFECTED: &str = "SELECT t.tenant_id FROM (
+    SELECT tenant_id FROM provisiond.machines WHERE provider_account=$1 AND meter_stopped_at IS NULL
+    UNION ALL SELECT c.tenant_id FROM provisiond.commitments c
+        JOIN provisiond.operations o ON o.id=c.operation_id
+        WHERE c.state='open' AND o.provider_account=$1) t
+    GROUP BY t.tenant_id ORDER BY t.tenant_id COLLATE \"C\"";
+
+impl Transaction {
+    /// The account row is locked first, as admission and dispatch lock it, then every affected
+    /// tenant in ascending order. `before` is the status this call found.
+    pub(crate) async fn record_account_status(
+        &mut self,
+        account: &str,
+        body: &Value,
+        before: &mut Value,
+    ) -> Result<Value> {
+        let status = body["status"].as_str().context("validated status")?;
+        let rows = self.rows("SELECT status,source FROM provisiond.provider_account_status WHERE provider_account=$1 FOR UPDATE", &[&account]).await?;
+        let row = rows.first().context("configured account status")?;
+        let (old, source): (String, String) = (row.get(0), row.get(1));
+        *before = json!(old);
+        // API-63: a termination is write-once. A status the driver itself reported stands, except
+        // that PRV-41's stop observes a credential and not the account.
+        if old == "terminated"
+            || source == "driver_observation" && !matches!(status, "healthy" | "terminated")
+        {
+            return Err(Error::conflict("state").into());
+        }
+        self.rows("UPDATE provisiond.provider_account_status SET status=$2,source='operator_record',observed_at=$3::text::timestamptz,operator_ref=$4,updated_at=clock_timestamp() WHERE provider_account=$1 RETURNING provider_account", &[&account,&status,&body["observed_at"].as_str(),&body["operator_ref"].as_str()]).await?;
+        let (affected, released) = if status == "terminated" {
+            self.terminate_account(account).await?
+        } else {
+            (Vec::new(), 0)
+        };
+        let assigned = self.tenants("SELECT tenant_id FROM provisiond.tenant_provider_accounts WHERE provider_account=$1 ORDER BY tenant_id COLLATE \"C\"", account).await?;
+        Ok(
+            json!({"provider_account":account,"status":status,"source":"operator_record",
+            "observed_at":body["observed_at"],"affected_tenants":affected,
+            "assigned_tenants":assigned,"commitments_released":released}),
+        )
+    }
+    async fn tenants(&mut self, sql: &str, account: &str) -> Result<Vec<String>> {
+        let rows = self.rows(sql, &[&account]).await?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+    async fn terminate_account(&mut self, account: &str) -> Result<(Vec<String>, i64)> {
+        let at: String = self
+            .rows("SELECT transaction_timestamp()::text", &[])
+            .await?[0]
+            .get(0);
+        let at = super::deletion::parse_pg_time(&at)?;
+        // The locked account row admits no further commitment, so this set can only shrink while
+        // the tenant locks are taken.
+        let affected = self.tenants(AFFECTED, account).await?;
+        let refs: Vec<&str> = affected.iter().map(String::as_str).collect();
+        ledger::serialize(self, &refs).await?;
+        let affected = self.tenants(AFFECTED, account).await?;
+        let open = "SELECT count(*) FROM provisiond.commitments c JOIN provisiond.operations o ON o.id=c.operation_id WHERE c.state='open' AND o.provider_account=$1";
+        let before: i64 = self.rows(open, &[&account]).await?[0].get(0);
+        // LDG-38/74, OPS-48: each machine's closing increment, then its release and episode close.
+        for row in self.rows("SELECT id::text FROM provisiond.machines WHERE provider_account=$1 AND meter_stopped_at IS NULL ORDER BY id", &[&account]).await? {
+            self.record_gone(row.get(0), &at).await?;
+        }
+        // Creates and cancellations never claimed have touched no provider.
+        let error = Error::new(
+            "conflict",
+            "provider account terminated",
+            false,
+            json!({"reason":"account_terminated"}),
+        )
+        .0
+        .to_string();
+        for row in self.rows("UPDATE provisiond.operations SET status='failed',error=$2::text::jsonb,request=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE provider_account=$1 AND status='queued' AND claim_number=0 AND (kind='create' OR kind='delete' AND (requested_by='system' OR requested_by='operator' AND episode_id IS NOT NULL)) RETURNING id::text,commitment_id::text,kind", &[&account,&error]).await? {
+            if row.get::<_, String>(2) == "create" {
+                self.release_create(row.get(0), row.get(1)).await?;
+            }
+        }
+        let after: i64 = self.rows(open, &[&account]).await?[0].get(0);
+        Ok((affected, before - after))
+    }
+}

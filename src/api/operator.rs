@@ -225,6 +225,52 @@ fn invalid(field: &str) -> Error {
         json!({"field":field}),
     )
 }
+pub(super) fn idempotency_key(r: &Request) -> Result<&str, Error> {
+    r.headers
+        .get("idempotency-key")
+        .map(String::as_str)
+        .filter(|key| {
+            (8..=200).contains(&key.len())
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        })
+        .ok_or_else(|| invalid("/idempotency_key"))
+}
+/// API-10/11, WIR-3: one principal owns a key across all routes. An exact repeat gets its stored
+/// result; the same key on another request is refused.
+pub(super) async fn receipt(
+    tx: &mut crate::store::Transaction,
+    principal: &str,
+    key: &str,
+    fingerprint: &str,
+) -> Result<Option<(u16, Value)>> {
+    tx.rows(
+        "SELECT pg_advisory_xact_lock(1347572817,hashtext($1))",
+        &[&principal],
+    )
+    .await?;
+    let prior=tx.rows("SELECT fingerprint,status,response_body::text,expires_at<=transaction_timestamp(),provisiond.wire_time(expires_at) FROM provisiond.idempotency_records WHERE scope_kind='operator' AND scope_id=$1 AND key=$2",&[&principal,&key]).await?;
+    let Some(prior) = prior.first() else {
+        return Ok(None);
+    };
+    if prior.get::<_, String>(0) != fingerprint {
+        return Err(Error::conflict("idempotency_mismatch").into());
+    }
+    if prior.get::<_, bool>(3) {
+        return Err(Error::new(
+            "gone",
+            "receipt retention ended",
+            false,
+            json!({"retained_until":prior.get::<_, String>(4)}),
+        )
+        .into());
+    }
+    Ok(Some((
+        prior.get::<_, i32>(1) as u16,
+        serde_json::from_str(&prior.get::<_, String>(2))?,
+    )))
+}
 impl State {
     pub(super) async fn operator_handle(
         &self,
@@ -279,9 +325,9 @@ impl State {
                     "provider-accounts",
                     account,
                     "actions",
-                    "record-billing",
+                    verb @ ("record-billing" | "record-status"),
                 ],
-            ) => Some(("provider_account", *account, "record-billing")),
+            ) => Some(("provider_account", *account, *verb)),
             _ => None,
         };
         let mut early_audit = supported.map(|(entity, id, verb)| {
@@ -395,15 +441,18 @@ impl State {
                 "provider-accounts",
                 account,
                 "actions",
-                "record-billing",
+                verb @ ("record-billing" | "record-status"),
             ],
         ) = (r.method.as_str(), parts.as_slice())
         {
-            // API-66: only POST records; the verb audits each outcome itself from here on.
+            // API-63/66: only POST records; each verb audits its outcome itself from here on.
             *decision_started = true;
-            return self
-                .record_billing(r, correlation, principal, account)
-                .await;
+            return if *verb == "record-status" {
+                self.record_status(r, correlation, principal, account).await
+            } else {
+                self.record_billing(r, correlation, principal, account)
+                    .await
+            };
         }
         let (entity, id, verb) = match (r.method.as_str(), parts.as_slice()) {
             ("POST", ["", "v1", "operations", id, "actions", "resolve"]) => {
@@ -422,16 +471,7 @@ impl State {
             ) => ("episode", *id, *verb),
             _ => return Err(unsupported().into()),
         };
-        let key = r
-            .headers
-            .get("idempotency-key")
-            .filter(|key| {
-                (8..=200).contains(&key.len())
-                    && key
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-            })
-            .ok_or_else(|| invalid("/idempotency_key"))?;
+        let key = idempotency_key(r)?;
         let record = if entity == "operation" {
             // API-7/11, STO-25/33: authorize a retired identity by its retained
             // tenant. Retirement copies the actual kind and audit identity,

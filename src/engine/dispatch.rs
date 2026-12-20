@@ -1,4 +1,5 @@
 //! OPS-43 ordered first-refusal dispatch and OPS-27 independent verification.
+use super::credentials::Credential;
 use super::*;
 use crate::{
     pricing,
@@ -7,6 +8,8 @@ use crate::{
 };
 pub struct Dispatcher {
     drivers: BTreeMap<String, Driver>,
+    // PRV-41: one entry per account; accounts configured with one credential share its state.
+    credentials: BTreeMap<String, Arc<Credential>>,
     pub(super) catalog: BTreeMap<String, Value>,
 }
 impl Dispatcher {
@@ -14,6 +17,7 @@ impl Dispatcher {
         let v = engine.configuration().await?;
         let mut catalog = BTreeMap::new();
         let mut drivers = BTreeMap::new();
+        let mut shared: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let component = engine.component();
         for (account, config) in v.as_object().context("configured descriptors")? {
             let (descriptor, driver) = Driver::configured(&component, account, config)?;
@@ -22,10 +26,32 @@ impl Dispatcher {
                     "capabilities":descriptor["capabilities"],"stop_cost":descriptor["stop_cost"],
                     "delete_shape":descriptor["delete_shape"],"delete_seconds":descriptor["delete_seconds"]}));
             }
+            shared
+                .entry(driver.credential_id(account, &descriptor))
+                .or_default()
+                .push(account.clone());
             drivers.insert(account.clone(), driver);
             catalog.insert(account.clone(), descriptor);
         }
-        Ok(Self { drivers, catalog })
+        let credentials = shared
+            .into_values()
+            .flat_map(|accounts| {
+                let credential = Arc::new(Credential::new(accounts.clone()));
+                accounts.into_iter().map(move |a| (a, credential.clone()))
+            })
+            .collect();
+        Ok(Self {
+            drivers,
+            credentials,
+            catalog,
+        })
+    }
+
+    pub(super) fn credential(&self, account: &str) -> Result<&Credential> {
+        self.credentials
+            .get(account)
+            .map(Arc::as_ref)
+            .context("missing configured credential")
     }
 
     pub(super) fn driver(&self, account: &str) -> Result<&Driver> {
@@ -145,7 +171,7 @@ impl Engine {
         let engine = self.clone();
         self.process.submit(async move{
    let _execution_slot=slot;
-   let returned=if claim.kind=="delete" {engine.run_delete(&claim,&component,&execution,&dispatcher).await} else {engine.run_order(&claim,&component,&execution,&dispatcher).await};
+   let returned=if claim.kind=="delete" {Box::pin(engine.run_delete(&claim,&component,&execution,&dispatcher)).await} else {Box::pin(engine.run_order(&claim,&component,&execution,&dispatcher)).await};
    match returned{
     Ok(Some(value))=>{*outcome.lock().expect("outcome")=Some(value);component.trace(json!({"event":"execute_returned","operation":claim.id,"claim_number":claim.number}));}
     Ok(None)=>{execution.done.store(true,Ordering::Release);engine.retire(&claim.id,claim.number);return;}

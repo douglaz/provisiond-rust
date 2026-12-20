@@ -68,13 +68,15 @@ async fn main() -> Result<()> {
                 "unfenced"=> {
                     let c=Claim {id:"00000000-0000-0000-0000-000000000001".into(),tenant:"unfenced".into(),kind:"create".into(),number:1};
                     let mut t=api.begin().await?;
-                    let r=match arg {"claim"=>t.claim().await.map(|_|()),"defer"=>t.defer(&c).await.map(|_|()),"license"=>t.license_create(&c).await.map(|_|()),"verified"=>t.settle_verified_create(&c,"unfenced",None).await.map(|_|()),"reacquire"=>t.reacquire(&c).await.map(|_|()),_=>t.settle(&c,"failed",&Value::Null,&Value::Null).await.map(|_|())};
+                    let r=match arg {"claim"=>t.claim(None).await.map(|_|()),"defer"=>t.defer(&c).await.map(|_|()),"license"=>t.license_create(&c).await.map(|_|()),"verified"=>t.settle_verified_create(&c,"unfenced",None).await.map(|_|()),"reacquire"=>t.reacquire(&c).await.map(|_|()),_=>t.settle(&c,"failed",&Value::Null,&Value::Null).await.map(|_|())};
                     let refused=r.as_ref().err().is_some_and(|e|e.to_string().contains("engine-only transaction requires generation fence"));
                     t.rollback().await?;Ok(json!({"refused":refused}))
                 }
                 "engine_start"=> {
                     let wait=if arg.is_empty(){500}else{provisiond::store::startup_milliseconds(arg)?};
                     let e=Engine::start(entry::local_engine_store(process.clone(),trace.clone())?,process.clone(),wait,Duration::from_secs(2),Duration::from_secs(1)).await?;
+                    // These store cases claim creates with no provider pass, so no startup wait applies.
+                    e.test_without_startup_wait();
                     let result=json!({"generation":e.generation(),"lock_pid":e.lock_pid()});
                     component=e.component();engine=Some(e);Ok(result)
                 }

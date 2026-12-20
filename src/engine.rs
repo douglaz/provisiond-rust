@@ -1,11 +1,15 @@
 //! OPS-15/16/21/47/49/50: prototype startup, claims and bounded shielded records.
 //! Independent create/delete dispatch and non-mutating evidence reconciliation.
+// Each wrapper copies an unboxed future, and a debug pay-first dispatch overflows its thread that way.
+#![warn(clippy::large_futures)]
 mod alarms;
+mod credentials;
 mod deletion;
 mod dispatch;
 mod listing;
 mod pay_first;
 mod reconciliation;
+mod startup;
 use crate::store::{
     Claim, CommitOutcome, Component, EngineDatabase, FatalEngine, Store, Transaction,
 };
@@ -84,9 +88,7 @@ pub struct Engine {
     database: EngineDatabase,
     process: Arc<crate::store::Process>,
     workers: Mutex<BTreeMap<String, Worker>>,
-    // PRV-41: stop new calls as soon as rejection is observed, including while
-    // its durable status transaction is retrying. Restart reads durable health.
-    rejected_credentials: Mutex<std::collections::BTreeSet<String>>,
+    startup: Arc<Mutex<startup::Startup>>,
     // OPS-21: active observation belongs to a claim, independently of the
     // current operation-id worker. Entries end with their terminal result.
     records: Mutex<BTreeMap<(String, i64), Arc<Record>>>,
@@ -115,7 +117,7 @@ impl Engine {
             database,
             process,
             workers: Mutex::new(BTreeMap::new()),
-            rejected_credentials: Mutex::new(std::collections::BTreeSet::new()),
+            startup: Arc::default(),
             records: Mutex::new(BTreeMap::new()),
             worker_slots,
             lock_observation: tokio::sync::Mutex::new(()),
@@ -558,9 +560,11 @@ impl Engine {
                 component.trace(json!({"event":"claim_attempt_started"}));
             }
             let started = Instant::now();
+            // OPS-15: a create waits for its account's first complete pass; nothing waits behind it.
+            let creates = self.claimable_creates();
             let attempt = async {
                 let mut tx = component.begin_new_work().await?;
-                let claim = tx.claim().await?;
+                let claim = tx.claim(creates.as_deref()).await?;
                 anyhow::Ok((tx, claim))
             }
             .await;
