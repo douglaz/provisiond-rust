@@ -270,26 +270,61 @@ class CleanupJourneyTests(unittest.TestCase):
             self.assertIn(f'key {fingerprint}', reports(w))
             self.assertEqual(deletes(w, fingerprint), [])
 
-    def test_ops32_incomplete_key_listing_stops_before_direct_reads(self):
+    def test_ops32_key_listing_failures_preserve_machine_reconciliation(self):
+        # OPS-32/LDG-74: a key endpoint failure does not prolong billing for a gone machine.
         with cleanup_workflow() as w:
-            op, machine, external = settle(w, 'key-list-incomplete')
-            (key,) = registrations(w, op)
-            w.provider_control(remove_resource=external)
-            before = machine_row(w, machine)
-            for fault in ('rate_limited', 'incomplete'):
+            _, present, external = settle(w, 'key-list-present')
+            actual = w.external()['resources'][external]
+            w.provider_control(fixture_resource=dict(actual, external_id='KEY-LIST-UNRECORDED'))
+            w.h.sql(f"""INSERT INTO provisiond.cleanup_reports(provider_account,resource_kind,resource_id)
+                VALUES ('{ACCOUNT}','key','prior-key')""")
+
+            faults = (('provider', 'stopped'), ('incomplete', 'running'),
+                      ('malformed', 'stopped'), ('malformed_entry', 'running'))
+            for fault, state in faults:
                 with self.subTest(fault=fault):
+                    hold_sweep(w, True)
+                    op, machine, external = settle(w, f'key-list-{fault}')
+                    (key,) = registrations(w, op)
                     w.stop_engine()
-                    w.provider_control(key_list_fault=fault)
+                    w.provider_control(remove_resource=external, key_list_fault=fault,
+                                       fixture_resource=dict(actual, state=state))
+                    before = machine_row(w, machine)
                     hold_sweep(w, False)
                     checkpoint = len(w.external()['events'])
                     w.start_engine()
                     passes(w, complete=None)
                     requests = w.external()['events'][checkpoint:]
                     self.assertTrue(any(e['stage'] == 'keys_listed' for e in requests))
-                    self.assertFalse(any(e['stage'] == 'read_only' and e.get('path') == '/get'
-                                         for e in requests))
-                    self.assertEqual(machine_row(w, machine), before)
+                    observed = machine_row(w, machine)
+                    self.assertEqual(observed['state'], 'deleted', 'key listing failure cannot suppress absence')
+                    self.assertNotEqual(observed['state_observed_at'], before['state_observed_at'])
+                    self.assertIsNotNone(observed['meter_stopped_at'])
+                    self.assertEqual(machine_row(w, present)['state'], state)
+                    self.assertEqual(reports(w), {'key prior-key', 'machine KEY-LIST-UNRECORDED'})
                     self.assertIn(key, registrations(w))
+                    self.assertEqual(deletes(w, key), [])
+
+    def test_ops32_key_listing_throttle_stops_before_direct_reads(self):
+        with cleanup_workflow() as w:
+            op, machine, external = settle(w, 'key-list-incomplete')
+            (key,) = registrations(w, op)
+            w.provider_control(remove_resource=external)
+            before = machine_row(w, machine)
+            w.stop_engine()
+            w.provider_control(key_list_fault='rate_limited')
+            hold_sweep(w, False)
+            checkpoint = len(w.external()['events'])
+            w.start_engine()
+            passes(w, complete=False)
+            requests = w.external()['events'][checkpoint:]
+            self.assertTrue(any(e['stage'] == 'key_list_refused' for e in requests))
+            self.assertFalse(any(e['stage'] == 'read_only' and e.get('path') == '/get'
+                                 for e in requests))
+            self.assertEqual(machine_row(w, machine), before)
+            self.assertEqual(reports(w), set())
+            self.assertIn(key, registrations(w))
+            self.assertEqual(deletes(w, key), [])
             # A later direct-read throttle also discards an absence already confirmed on this pass.
             hold_sweep(w, True)
             _, other_machine, other_external = settle(w, 'direct-read-interrupted')

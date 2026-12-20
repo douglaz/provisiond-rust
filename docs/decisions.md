@@ -7574,14 +7574,16 @@ therefore re-creates `operations_request_summary_check` with `temporary_key_ids`
 so a create settled before 0013 binds no key, and the sweep keeps and reports its key. That outcome
 is lawful under PRV-9.
 
-**The sweep.** `Engine::account_pass` lists the account's keys with its machines, before any direct
-read can yield. A pass whose listing was incomplete, or in which any direct read answered
-`rate_limited`, returns before cleanup. An unsuccessful or incomplete key listing ends the pass
-before direct machine reads. Confirmed absences are held until the pass finishes its direct reads
-without throttling. An interrupted pass can write present observations and writes no cleanup
-reports, key deletes or absences. A complete pass computes one verdict per listed resource
-(`Engine::cleanup_verdicts`, `Transaction::key_bindings`) using `Cleanup.lean`'s ownership and
-eligibility guards and the LNVPS attachment limit below:
+**The sweep.** `Engine::account_pass` lists the account's machines and then its keys before
+starting direct reads. An incomplete machine listing or a throttle during the reads stops
+further direct reads, absence writes and cleanup. The pass can still record machines it observed present. Confirmed
+absences are held until the pass finishes its direct reads without throttling.
+
+If the key listing fails without a throttle, is malformed or is incomplete, the sweep leaves
+keys and their existing reports alone. It continues with machine observations, direct absence
+confirmation, meter stops under LDG-74 and unrecorded-machine reports. With a complete listing
+of both resource kinds, the sweep computes its cleanup verdicts using `Cleanup.lean`'s ownership
+and eligibility guards and the LNVPS attachment limit below:
 
 - A key is bound only where its tag names an operation row on this account whose
   `temporary_key_ids` holds the listed registration's identifier. A tag alone, a fingerprint, a
@@ -7592,7 +7594,8 @@ eligibility guards and the LNVPS attachment limit below:
 - Otherwise a bound key is kept silently.
 - Every unbound key is kept and reported, as is a listed machine that no `machines` row records.
 
-Each pass replaces the account's reports. The alarm pass raises `unowned_provider_key` or
+A completed pass replaces the account's machine reports and replaces its key reports when the
+key listing completed. The alarm pass raises `unowned_provider_key` or
 `unrecorded_provider_resource` once per episode, with subject `account/kind/resource`, through the
 existing `alarm_episodes` (D-114). A delete answered as already gone counts as success (OPS-11). A
 delete that meets `rate_limited` ends that pass's deletions.

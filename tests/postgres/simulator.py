@@ -330,6 +330,16 @@ def main():
                     self.reply({'error':{'kind':'rate_limited','message':'controlled key list throttle',
                                         'retryable':True,'details':{'retry_after_ms':1000}}})
                     return
+                if fault == 'provider':
+                    self.reply({'error':{'kind':'provider','message':'controlled key list failure',
+                                        'retryable':True}})
+                    return
+                if fault == 'malformed':
+                    self.reply(dict(keys={}, complete=True))
+                    return
+                if fault == 'malformed_entry':
+                    self.reply(dict(keys=[*keys, None], complete=True))
+                    return
                 if not body.get('require_complete'):
                     self.reply(keys)  # Historical fixture clients use the bare list.
                     return

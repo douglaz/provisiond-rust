@@ -473,8 +473,9 @@ impl Engine {
                 }
             }
         }
-        // OPS-32/PRV-9 (ADR-0056): list the account's temporary keys with its machines, before any
-        // direct read can yield to a throttle, so what a pass saw before it yielded decides nothing.
+        // OPS-32/PRV-9 (ADR-0056): key cleanup needs a complete key listing. LDG-74 still
+        // requires reconciling the completed machine listing if the key inventory is unavailable.
+        // A throttle interrupts both kinds of work, but already-listed machines can be observed.
         let keys = if descriptor["temporary_keys"] == true && complete {
             let listing = self
                 .reconciliation_call(
@@ -485,17 +486,17 @@ impl Engine {
                     &json!({"account":account,"resolution":true,"require_complete":true}),
                 )
                 .await?;
-            let keys = listing.ok().and_then(|mut listing| {
-                (listing["complete"] == true).then(|| listing["keys"].take())
-            });
-            let Some(Value::Array(keys)) = keys else {
-                component.trace(
-                    json!({"event":"account_pass_complete","provider_account":account,
-                    "complete":false,"resources":resources.len()}),
-                );
-                return Ok(());
-            };
-            Some(keys)
+            match listing {
+                Ok(mut listing) if listing["complete"] == true => match listing["keys"].take() {
+                    Value::Array(keys) if keys.iter().all(Value::is_object) => Some(keys),
+                    _ => None,
+                },
+                Err(error) if error.0["kind"] == "rate_limited" => {
+                    complete = false;
+                    None
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -621,9 +622,8 @@ impl Engine {
                 Ok(())
             })}).await?;
         }
-        // OPS-32 (ADR-0056): "Only a complete account pass deletes a key." A pass that yielded to
-        // `rate_limited`, or whose listing was incomplete, reports and deletes nothing and leaves
-        // every key to the next complete pass.
+        // OPS-32 (ADR-0056): key verdicts require both complete machine reads and a complete
+        // key listing. Without key evidence only the machine reports can be replaced.
         let keys = keys.as_deref();
         let has_registration_ids = d.driver(account)?.has_key_registration_ids(descriptor);
         let (reports, deletions) = self
