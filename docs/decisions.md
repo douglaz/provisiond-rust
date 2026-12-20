@@ -7689,10 +7689,17 @@ account passes at once instead of after one interval.
   neither present nor absent, leaves the pass incomplete. The pass then ends no wait, records no
   absence and is no recovery pass. Machines it already observed present keep that observation.
 - *Windows.* Another loop can record a longer visibility sample while a pass or the sweep waits on
-  the provider. The transactions that record a machine's absence, stamp a recovery's second pass or
-  settle an operation on a read therefore evaluate the window again (STO-53, STO-54, PRV-36). The gap
-  is still measured to the start of the pass, to its listing or to the start of the read. A result
-  too early under the widened window is not recorded; a create whose machine was found still settles.
+  the provider. The engine therefore rechecks the account's effective visibility window before
+  recording a machine absence, a restore's second pass, or a sweep resolution of create `absent` or
+  delete `applied` or `not_applied` (STO-53, STO-54, PRV-36). Each recheck is a read in the recording
+  transaction after the provider reads; an absence's machine age and recovery gap come from one
+  statement and one value of the window. The gap is still measured to the start of the pass, to its
+  listing or to the start of the read. A recheck defers recording when the window it reads makes the
+  evidence too early; a sample committed after that read is not seen, as if it arrived after the
+  recording. A create whose machine was found settles whatever the window. A deferred create keeps its
+  search evidence, including whether the provider reported the setup fee and first unit charged,
+  so the negative-window release (OPS-33) still sees its single match and a later absence still
+  records those fees (LDG-39). A deferred delete records its attempt.
 - *Keys.* On an account with temporary keys, a throttled key listing leaves the pass incomplete and
   the wait in force. Any other key-listing failure still lets OPS-32 complete the machine half of
   the pass, but does not end the wait and does not count as one of a recovery's passes (STO-54).
