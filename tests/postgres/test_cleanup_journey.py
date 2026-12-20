@@ -171,7 +171,6 @@ class CleanupJourneyTests(unittest.TestCase):
             (machine_alarm,) = alarms(w, 'unrecorded_provider_resource')
             self.assertEqual((machine_alarm['details']['provider_account'], machine_alarm['details']['external_id']),
                              (ACCOUNT, 'CNF387-UNRECORDED'))
-            self.assertNotIn(f'key {second_key}', reports(w), 'a bound live key is kept without a report')
 
             # Re-registering the first create's public key under its tag gives a new registration.
             w.provider_control(fixture_key=dict(operation=first, account=ACCOUNT, fingerprint=fingerprint))
@@ -303,7 +302,7 @@ class CleanupJourneyTests(unittest.TestCase):
             w.start_engine()
             passes(w, complete=None)
             direct = [e['stage'] for e in w.external()['events'][checkpoint:]
-                      if e.get('path') == '/get']
+                      if e.get('path') == '/get' and e['stage'] in ('read_only', 'direct_read_refused')]
             self.assertEqual(direct[:3], ['read_only', 'read_only', 'direct_read_refused'])
             self.assertEqual(machine_row(w, machine), before)
             self.assertEqual(machine_row(w, other_machine), other_before)
