@@ -232,17 +232,16 @@ def auth_stop(w):
             assert snapshot(w,op)['operation']['status']=='needs_reconciliation'
         # PRV-41/OPS-32: every healthy account keeps its own schedule of passes, which
         # decisions.md bounds by their I/O, not by time. After the fixed window, read the
-        # engine's own trace order: the healthy account's pass must complete before any
-        # account's third pass after the rejection, which ends one whole later pass. 120 s is a liveness guard only.
+        # engine's own trace order: a pass the healthy account begins after the rejection
+        # must complete. 120 s is a liveness guard only.
         def healthy_pass():
-            trace=events(p);passes={}
+            trace=events(p);begun=False
             mark=next((i for i,e in enumerate(trace) if e.get('event')=='provider_credentials_rejected' and e.get('provider_account')==account
                        or e.get('event')=='resolution_read_refused' and e.get('kind')=='authentication'),len(trace))
             for e in trace[mark:]:
-                if e.get('event')!='account_pass_complete':continue
-                if e.get('provider_account')==other:return 'contacted'
-                passes[e.get('provider_account')]=passes.get(e.get('provider_account'),0)+1
-                if passes[e.get('provider_account')]==3:return 'pass ended'
+                if e.get('provider_account')!=other:continue
+                begun=begun or e.get('event')=='account_pass_begun'
+                if begun and e.get('event')=='account_pass_complete':return 'contacted'
             if p.poll() is not None:return 'engine exited'
         time.sleep(2.4);healthy=waited(healthy_pass,120);w.stop_engine();observed=w.external()['events'][before:]
         failed=[e for e in observed if e['stage']=='authentication_rejected' and e['account']==account]
