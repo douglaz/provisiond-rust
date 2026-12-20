@@ -1,7 +1,7 @@
 # Implementation decisions
 
 This file records implementation and operating choices the pinned specification
-(`douglaz/provisiond@369bdd13b869a51c243e6484405923493a43d9e8`) leaves open. A decision here never
+(`douglaz/provisiond@11f6e7ef4cdf4f93a157c5a0217d136a59f8e251`) leaves open. A decision here never
 creates or changes a provisiond requirement. If a choice turns out to need a requirement change, stop
 the affected path and raise it against the specification instead.
 
@@ -6730,7 +6730,8 @@ accepted attempt with no absence evidence goes to `needs_reconciliation`. A pres
 resolution leaves the attempt open. A recorded 404 resolves `applied` after restart, including if the
 credential has since been rejected. Refusals such as 409 use OPS-11's
 ordinary path. The trial left registered SSH keys on the account and a non-billable provider
-firewall filter. [D-106](#d-106-maintenance-after-the-pay-first-lifecycle) covers the later key sweep.
+firewall filter. [D-106](#d-106-maintenance-after-the-pay-first-lifecycle) covers the later key sweep,
+and [D-115](#d-115-store-backed-key-cleanup-and-the-offline-canary-drill) replaces its ownership rule.
 
 **Credit.** After obtaining and recording the absent read, the engine reads
 `GET /api/v1/account/credit` once. `pay_first_steps.provider_credit` records the balances in provider
@@ -6768,7 +6769,8 @@ create, a key referenced by a running VM, a settled create with an unused key
 and two registrations without matching evidence. pvr-tb4o stays open for keys
 the provider keeps bound after settlement and keys whose ownership evidence was
 lost. A supported key-detach operation or a specification decision about bound
-keys is needed for the rest of PRV-9. [Pinned delete handler](https://github.com/LNVPS/api/blob/4da5d8a2a28a7dd72567e1cc1ecbc0b2c4191d1b/lnvps_api/src/api/routes.rs#L1405-L1426).
+keys is needed for the rest of PRV-9. [D-115](#d-115-store-backed-key-cleanup-and-the-offline-canary-drill) replaces this ownership rule with the
+store binding of ADR-0056. [Pinned delete handler](https://github.com/LNVPS/api/blob/4da5d8a2a28a7dd72567e1cc1ecbc0b2c4191d1b/lnvps_api/src/api/routes.rs#L1405-L1426).
 
 [OPS-49](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/03-operation-lifecycle.md#L1996) excludes observed synchronous standby wait from retry accounting and allows
 unsampled wait to count. [STO-7](https://github.com/douglaz/provisiond/blob/2be7224d83de08cdd40ace298cb7a60d77e960c5/05-persistence.md#L180) excludes the standby wait from the store-call deadline
@@ -7211,7 +7213,8 @@ on payment without a second one.
 `pay_first_orders`, the key ID in the create's key step and the VM in its order step, and
 refuses while the operation is unsettled. This no longer depends on the operation row or on the
 account echoed in the step. The provider still declines to delete a key that an active VM
-references, so pvr-tb4o stays open.
+references, so pvr-tb4o stays open. [D-115](#d-115-store-backed-key-cleanup-and-the-offline-canary-drill) replaces this binding: a pruned row now binds
+nothing.
 [PRV-9](https://github.com/douglaz/provisiond/blob/97849f73e51bd8c57ac9d10e8563c10891d8100a/02-provider-contract.md#L158).
 
 **Pilot flag (pvr-k9ip, pvr-dt92).** The deployment encodes an enabled `internal_pilot` as the record that carries
@@ -7545,3 +7548,104 @@ runs and claims no other run.
 - CNF-385 is covered in part: the clean journey's paid and unpaid BTC orders and the retired EUR
   order's read after retention. Its two-EUR-order fixture with both cost references, the
   before-and-after-retention snapshot comparison and `limit=1` paging are not yet tested.
+
+### D-115. Store-backed key cleanup and the offline canary drill
+
+**2026-12-20.** [ADR-0056](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/docs/adr/0056-orphan-cleanup-reads-ownership-from-the-store.md),
+[PRV-9](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/02-provider-contract.md#L158), [OPS-32](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/03-operation-lifecycle.md#L1746),
+[DEF-6](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/09-known-defects.md#L100), [STO-50](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/05-persistence.md#L609),
+[CNF-303](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/10-conformance-checklist.md#L3377), [CNF-386](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/10-conformance-checklist.md#L5249)
+and [CNF-387](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/10-conformance-checklist.md#L5283) at the pin. The pinned Lean model is
+`tools/formal/Provisiond/Cleanup.lean`. This replaces the key-ownership paragraphs of
+[D-106](#d-106-maintenance-after-the-pay-first-lifecycle) and
+[D-111](#d-111-retained-pay-first-attribution-millisatoshi-btc-and-the-pilot-flag): ownership no
+longer comes from `pay_first_orders`, a key step or a tag, and a pruned operation row now binds
+nothing.
+
+**Where the binding is stored.** The create records the identifier the provider gave its key
+registration in `operations.request_summary.temporary_key_ids`, an array, under its running claim
+and before any order is sent (`Transaction::record_temporary_key`). The dispatcher records it from
+the `/keys` reply. The LNVPS pay-first worker records it with its `ssh_key` step. A lost claim
+stops the create with nothing ordered. STO-50 keeps `request_summary` a closed enumeration and
+allows "any provider-side identifiers that were created". Migration 0013 (schema 13, semantics 5)
+therefore re-creates `operations_request_summary_check` with `temporary_key_ids` added. It also adds
+`provisiond.cleanup_reports`, keyed by account, resource kind and resource. Nothing is backfilled,
+so a create settled before 0013 binds no key, and the sweep keeps and reports its key. That outcome
+is lawful under PRV-9.
+
+**The sweep.** `Engine::account_pass` lists the account's keys with its machines, before any direct
+read can yield. A pass whose listing was incomplete, or in which any direct read answered
+`rate_limited`, returns before cleanup. It writes no report, deletes nothing and records no
+absence. A complete pass computes one verdict per listed resource (`Engine::cleanup_verdicts`,
+`Transaction::key_bindings`), and the verdicts match `Cleanup.lean`:
+
+- A key is bound only where its tag names an operation row on this account whose
+  `temporary_key_ids` holds the listed registration's identifier. A tag alone, a fingerprint, a
+  vanished row and a lost registration reply bind nothing.
+- A bound key is deleted when its operation has succeeded or failed and no machine it produced reads
+  `provisioning`. The machine is found by `machine_id`, or by an `operation_uuid` correlator equal to
+  the operation id. Its state is read from the store and from this pass's listing.
+- Otherwise a bound key is kept silently.
+- Every unbound key is kept and reported, as is a listed machine that no `machines` row records.
+
+Each pass replaces the account's reports. The alarm pass raises `unowned_provider_key` or
+`unrecorded_provider_resource` once per episode, with subject `account/kind/resource`, through the
+existing `alarm_episodes` (D-114). A delete answered as already gone counts as success (OPS-11). A
+delete that meets `rate_limited` ends that pass's deletions.
+
+**Choices the specification leaves open:**
+
+- **Robot.** This prototype has no Robot driver. The simulator's `fingerprint_keys` mode stands in
+  for a provider that names keys only by fingerprint. Its registrations carry no identifier, so
+  nothing binds and every key is reported.
+- **LNVPS keys in use.** The pinned LNVPS API declines to delete a key that an active VM references.
+  `lnvps::Client::ssh_key_usage` reports that use from the listing's `vms`, and a missing list counts
+  as in use. The sweep does not send a delete for a bound key the provider reports in use. It keeps
+  that key silently and deletes it at the first complete pass after the VM is gone.
+
+  This departs from PRV-9's "MUST be deleted" for an eligible key whose machine is running, and
+  only on LNVPS:
+  - *Requirement:* PRV-9 eligibility after settlement.
+  - *Reproducer:* the paid LNVPS journey keeps the key while the VM runs.
+  - *Impact:* a registration lives as long as its VM. Sending the delete would change nothing,
+    because the provider refuses it.
+  - *Smallest proposed decision:* a PRV-9 note that a provider which refuses to delete an attached
+    key defers eligibility until the attachment ends.
+
+  pvr-tb4o tracks this.
+- **Kill paths in the drill.** CNF-386 lets each path "settle under its owning rules". After a kill,
+  the create stays `needs_reconciliation`, because PRV-51 never re-sends an order or an invoice. The
+  drill settles it by the operator's `abandoned` resolution (OPS-15) once the fixture reads the
+  machine absent. The create ends `failed` with no debit and no deficiency, and the next complete pass
+  deletes the bound key.
+
+**Evidence.** Rust 1.97.1 and PostgreSQL 18.7, all offline, with simulators on loopback only. The recorded
+runs at `0f0cf41`, on a clean tree:
+
+- `python3 -m unittest discover -v -s tests/postgres -p test_cleanup_journey.py` exited 0 in 40.639
+  seconds with three tests, recorded in [cleanup journeys](../evidence/m14b/cleanup-journeys.json):
+  - CNF-387's complete, interrupted, lost-reply, stale-listing and re-registration cases;
+  - CNF-303's fingerprint-only, retention-removed and lost-reply registrations.
+- With `key_bindings` patched back to binding by tag, and a vanished row read as settled, the two
+  binding tests failed at their keep-and-report assertions, with exit 1 (expected negative
+  demonstration). The patch was then reverted.
+- `python3 -m unittest discover -v -s tests/postgres -p test_canary_drill.py` exited 0 with five paths,
+  recorded in the [drill report](../evidence/m14b/canary-drill-report.json):
+  - clean: one invoice, one rail submission, one `first_unit_debit`;
+  - duplicate payer: one rail submission;
+  - kill after order: no invoice;
+  - kill after the invoice marker: one invoice request, unpaid;
+  - ordering disabled while queued: no order and no key.
+
+  Every path ends with empty fixture machine and key listings. On every path that registered a
+  key, the sweep deleted it by the identifier the create recorded.
+- The same run wrote the [admission-record draft](../evidence/m14b/admission-record-draft.json),
+  which leaves the live items waiting. No live canary is authorized.
+
+**Deferred CNF-303 arms.** pvr-jogr tracks these:
+- rescue keys and begin-rescue error details;
+- Robot's standard-channel operator attach;
+- a Cloud or DigitalOcean machine whose correlator is read only through `correlator_value` after
+  retention;
+- the same-fingerprint retry refusal on a provider that refuses duplicates;
+- a pre-acceptance failed owned deletion reported in error details.

@@ -1,0 +1,35 @@
+{
+  "items": [
+    "CNF-387",
+    "CNF-303 (subset)"
+  ],
+  "specification_commit": "11f6e7ef4cdf4f93a157c5a0217d136a59f8e251",
+  "implementation_commit": "0f0cf4145ff62cd7c493c146d0867686afd0082f",
+  "clean_tree": true,
+  "command": "python3 -m unittest discover -v -s tests/postgres -p test_cleanup_journey.py",
+  "fixture": "loopback provider simulator (tests/postgres/simulator.py) and private PostgreSQL 18.7",
+  "rust": "1.97.1",
+  "postgresql": "18.7",
+  "exit_status": 0,
+  "wall_seconds": 40.639,
+  "result": "pass",
+  "tests": [
+    {
+      "test": "test_cnf303_unbound_registrations_are_kept_and_reported",
+      "result": "pass"
+    },
+    {
+      "test": "test_cnf387_complete_pass_deletes_owned_keys_and_reports_the_rest",
+      "result": "pass"
+    },
+    {
+      "test": "test_cnf387_lost_delete_reply_and_stale_listing",
+      "result": "pass"
+    }
+  ],
+  "red_control": {
+    "description": "key_bindings patched to bind by tag alone with a vanished row read as settled (the rule before ADR-0056); the two binding cases failed at their keep-and-report assertions and the lost-reply case passed; the patch was reverted",
+    "result": "expected negative demonstration",
+    "exit_status": 1
+  }
+}

@@ -1,6 +1,7 @@
 //! OVR-9/STO-7/STO-55: sole transaction entry, admission, pools and COMMIT ownership.
 mod accounting;
 mod business;
+mod cleanup;
 mod commit;
 mod component;
 mod customer;
@@ -8,6 +9,7 @@ mod deletion;
 mod reconciliation;
 pub(crate) use business::validate_charge;
 pub use business::{Claim, CreateRequest, Payment};
+pub(crate) use cleanup::registration_id;
 pub use component::{
     Component, EngineDatabase, ExternalCall, ExternalKind, FatalEngine, startup_milliseconds,
 };

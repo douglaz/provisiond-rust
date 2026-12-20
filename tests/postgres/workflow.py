@@ -984,10 +984,10 @@ def temporary_keys(w):
         records=[e for e in w.external()['events'] if e.get('command')==op]
         paths=[e['path'] for e in records if e['stage']=='request_received']
         assert paths[0]=='/offers' and paths[1]=='/keys'
-        if mode=='reject_order':assert paths==['/offers','/keys','/order','/keys/delete'] and op not in w.external()['keys']
+        if mode=='reject_order':assert paths==['/offers','/keys','/order','/keys/delete'] and not any(k['operation']==op for k in w.external()['keys'].values())
         if mode=='duplicate_key':assert paths==['/offers','/keys'] and not [e for e in records if e['stage']=='key_deleted']
-        if mode=='normal':assert paths[:3]==['/offers','/keys','/order'] and w.external()['keys'][op]['name']==op
-        if mode=='drop_key_reply':assert paths==['/offers','/keys'] and op in w.external()['keys'] and not [e for e in records if e['stage']=='key_deleted']
+        if mode=='normal':assert paths[:3]==['/offers','/keys','/order'] and [k['operation'] for k in w.external()['keys'].values()].count(op)==1
+        if mode=='drop_key_reply':assert paths==['/offers','/keys'] and any(k['operation']==op for k in w.external()['keys'].values()) and not [e for e in records if e['stage']=='key_deleted']
         h.event('temporary_key_observed',mode=mode,operation=op,requests=paths,owns_only_acknowledged_registration=True,sweep_cleanup='not run')
     h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(dict(w.descriptor,account=account)),account))
     w.provider_control(mode='normal')

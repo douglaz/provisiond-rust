@@ -25,6 +25,12 @@ fn message(name: &str) -> &'static str {
              admitted earlier can still reach the provider: stop the engine and follow the runbook"
         }
         "spend_window_ceiling" => "a pay-first invoice was refused at a UTC spend ceiling",
+        "unowned_provider_key" => {
+            "a temporary key the store binds to no operation was kept; the sweep never deletes it"
+        }
+        "unrecorded_provider_resource" => {
+            "a billable resource no machines row records was kept; it is never auto-attached"
+        }
         _ => "reconciliation condition",
     }
 }
@@ -49,9 +55,16 @@ impl Engine {
                     let rows = tx
                         .rows(
                             &format!(
+                                // PRV-9/OPS-32: each resource the latest complete account
+                                // pass kept and reported is its own condition.
                                 "SELECT jsonb_build_object('conditions',(SELECT COALESCE(jsonb_agg(
                                     jsonb_build_object('name',name,'subject',subject,'details',details)),'[]')
-                                    FROM provisiond.reconciliation_conditions),'facts',{})::text",
+                                    FROM (SELECT name,subject,details FROM provisiond.reconciliation_conditions
+                                          UNION ALL
+                                          SELECT CASE resource_kind WHEN 'key' THEN 'unowned_provider_key'
+                                                 ELSE 'unrecorded_provider_resource' END,
+                                                 provider_account||'/'||resource_kind||'/'||resource_id,details
+                                          FROM provisiond.cleanup_reports) c),'facts',{})::text",
                                 // The payables facts scan every cost record and tenant balance:
                                 // read them only when there is a stated holding to compare.
                                 if held_sats.is_some() { payables::FACTS } else { "null" }

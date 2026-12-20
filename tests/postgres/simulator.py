@@ -1,6 +1,7 @@
 """Independent loopback test provider/rail process. Durable effects live outside PG."""
 import argparse
 import calendar
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -75,8 +76,8 @@ def main():
             e=json.loads(line);sequence=e['sequence']
             if e['stage']=='resource_created':state['resources'][e['resource']]=e['value']
             if e['stage']=='resource_created' and not e.get('test_fixture'):state['orders'][e['resource']]=e['value']
-            if e['stage']=='key_registered':state['keys'][e['command']]={'name':e['command'],'owner':e['command'],'account':e['account']}
-            if e['stage']=='key_deleted':state['keys'].pop(e['command'],None)
+            if e['stage']=='key_registered':state['keys'][e['key_id']]=e['key']
+            if e['stage']=='key_deleted':state['keys'].pop(e['key_id'],None)
             if e['stage']=='resource_deleted':state['resources'].pop(e['resource'],None)
             if e['stage']=='rail_observation':retain_settlement(e)
             if e['stage']=='invoice_cancelled':state['cancelled'].append(e['destination'])
@@ -173,6 +174,15 @@ def main():
                     if 'fixture_resource' in body:
                         resource=body['fixture_resource'];state['resources'][resource['external_id']]=resource
                         record('resource_created',resource=resource['external_id'],value=resource,test_fixture=True)
+                    if 'fixture_key' in body:
+                        # PRV-9 test fixture: a registration this deployment never made, or a
+                        # re-registration of a public key under a copied tag.
+                        key=dict(body['fixture_key']);key.setdefault('id','KEY-'+str(sequence+1))
+                        record('key_registered',key_id=key['id'],key=key,account=key['account'],test_fixture=True)
+                        state['keys'][key['id']]=key
+                    if 'stale_keys' in body:state['stale_keys']=body['stale_keys']
+                    if 'key_fault' in body:state['key_fault']=body['key_fault']
+                    if 'direct_read_fault' in body:state['direct_read_fault']=body['direct_read_fault']
                     if 'offers' in body:state['offers']=body['offers']
                     if 'mode' in body:state['mode']=body['mode']
                     if 'authentication_fault' in body:state['authentication_fault']=body['authentication_fault']
@@ -306,18 +316,40 @@ def main():
                     self.reply({'resources':page,'complete':False,'next':None});return
                 self.reply({'resources':page,'complete':cursor is None,'next':cursor});return
             if self.path=='/keys/list':
-                self.reply([dict(v,operation=k) for k,v in state['keys'].items() if v['account']==body['account']]);return
+                # PRV-9: each registration carries its own identifier and its tag. A fingerprint-only
+                # provider (Robot) names a registration by its public key's fingerprint alone.
+                with lock:listed=[dict(v) for v in state['keys'].values() if v['account']==body['account']]
+                listed+=[dict(v) for v in state.get('stale_keys',[]) if v['account']==body['account']]
+                record('keys_listed',keys=[v.get('id',v.get('fingerprint')) for v in listed],**identity)
+                self.reply([{k:v[k] for k in ('id','operation','fingerprint','in_use') if k in v} for v in listed]);return
             mode=state['mode']
             if self.path=='/offers':record('read_only',**identity);self.reply(state['offers'].get(body['account'],[]));return
             if self.path=='/keys':
                 if mode=='duplicate_key':
                     self.reply({'error':{'kind':'conflict','message':'duplicate simulator key','retryable':False,'details':{'reason':'state','accepted':False}}});return
-                state['keys'][operation]={'name':operation,'owner':operation,'account':body['account']};record('key_registered',**identity)
+                public=((body.get('request') or {}).get('ssh_public_keys') or [''])[0]
+                fingerprint='SHA256:'+hashlib.sha256(public.encode()).hexdigest()[:16]
+                with lock:
+                    key=dict(operation=operation,account=body['account'],fingerprint=fingerprint)
+                    if mode!='fingerprint_keys':key['id']='KEY-'+str(sequence+1)
+                    registered=record('key_registered',key_id=key.get('id',fingerprint),key=key,**identity)
+                    state['keys'][key.get('id',fingerprint)]=key
                 if mode=='drop_key_reply':
                     self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
-                self.reply({'id':operation,'owned':True});return
+                self.reply({k:key[k] for k in ('id','fingerprint') if k in key}|{'owned':True});return
             if self.path=='/keys/delete':
-                state['keys'].pop(operation,None);record('key_deleted',**identity);self.reply({'ok':True});return
+                key_id=body.get('key_id');fault=state.get('key_fault')
+                if fault=='delete_rate_limited':
+                    record('key_delete_refused',key_id=key_id,**identity)
+                    self.reply({'error':{'kind':'rate_limited','message':'controlled key throttle','retryable':True,'details':{'accepted':False,'retry_after_ms':1000}}});return
+                with lock:
+                    present=state['keys'].pop(key_id,None) if key_id is not None else None
+                    record('key_deleted' if present else 'key_delete_absent',key_id=key_id,**identity)
+                if fault=='drop_delete_reply' and present:
+                    record('key_delete_reply_dropped',key_id=key_id,**identity)
+                    self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
+                # OPS-11: a delete of an absent registration answers that it is already gone.
+                self.reply({'gone':True,'already_absent':not present});return
             if self.path=='/order':
                 # PRV-5/OPS-11: errors from the mutating request itself, with
                 # durable receipt/response facts and no invented acceptance.
@@ -408,6 +440,9 @@ def main():
                 if mode=='search_wrong_exact' and self.path=='/get':resource=dict(resource,correlator='unrelated')
                 if body.get('resolution') and self.path=='/get' and proof.get('search')=='wrong':
                     resource=dict(resource,correlator='unrelated')
+                if body.get('resolution') and self.path=='/get' and state.get('direct_read_fault')=='rate_limited':
+                    record('direct_read_refused',external_id=body.get('external_id'),**identity)
+                    self.reply({'error':{'kind':'rate_limited','message':'controlled read throttle','retryable':True,'details':{'accepted':None,'retry_after_ms':1000}}});return
                 if body.get('resolution') and self.path=='/get' and proof.get('direct'):
                     record('resolution_direct_activated',direct=proof['direct'],**identity)
                     if proof['direct']=='failed':

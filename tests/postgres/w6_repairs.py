@@ -197,8 +197,10 @@ def auth_stop(w):
                 eligible(w,created)
             elif site.startswith('/keys'):
                 w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(descriptor,'{{temporary_keys}}','true') WHERE account='{account}'")
-                # Eligible settled key, already owned by this test's real operation.
-                http(w.h.ports[5],'POST','/keys',{'account':account,'operation':created})
+                # Eligible settled key: this test's real operation registered it, and its row
+                # records the registration identifier (PRV-9, ADR-0056).
+                key=http(w.h.ports[5],'POST','/keys',{'account':account,'operation':created})[1]['id']
+                w.h.sql(f"UPDATE provisiond.operations SET request_summary=jsonb_set(request_summary,'{{temporary_key_ids}}',jsonb_build_array('{key}'::text)) WHERE id='{created}'")
         endpoint='/get' if site in ('account-get','delete-get') else site
         fault={'account':account,'path':endpoint}
         if site in ('/search','/get','/constraints','delete-get'):fault['operation']=op
