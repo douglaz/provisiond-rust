@@ -436,26 +436,35 @@ def pause_dispatch(w,p):
     return hold
 
 
+def periodic_held(w,p):
+    """With hold-resolution-sweep set before the start and hold-reconciliation-record set, wait until
+    neither the sweep nor any account's pass can begin a transaction."""
+    from harness import eventually
+    eventually(lambda:any(e['hold']=='hold-resolution-sweep' for e in events(p,'test_held')))
+    accounts=set(w.h.sql('SELECT account FROM provisiond.provider_accounts').splitlines())
+    held=eventually(lambda:(rows:=events(p,'reconciliation_evidence_held')) and accounts<={e['subject'] for e in rows} and rows)
+    assert all(e['checkout_held'] is False for e in held)
+    return held
+
+
 def stop_record(w):
     """OPS-21: later stop at an actual record boundary, before/after outcome."""
     from harness import eventually
     for arm in ('cut_off','returned','returned_land','cut_off_commit','returned_commit'):
         t,body,op=admit(w,'w5-record-'+arm);h=w.h
-        hold=w.control/'hold-step-9'
-        if arm.startswith('cut_off'):hold.touch()
-        gate=h.proxy.arm('SET status=$3,result=','send') if not arm.startswith('cut_off') else None
-        pause=None;reply=None
+        hold=w.control/'hold-step-9';hold.touch()
+        sweep_hold=w.control/'hold-resolution-sweep';sweep_hold.touch()
+        gate=None;reply=None
         try:
             p=w.start_engine()
+            eventually(lambda:any(e.get('operation')==op for e in events(p,'dispatch_step_held')))
+            pause_dispatch(w,p);periodic_held(w,p)
+            gate=h.proxy.arm('SET status=$3,result=','send')
             if arm.startswith('cut_off'):
-                eventually(lambda:any(e.get('operation')==op for e in events(p,'dispatch_step_held')))
-                pause=pause_dispatch(w,p)
-                gate=h.proxy.arm('SET status=$3,result=','send')
                 publish_control(w.control/'stop-operation',op)
             else:
-                gate.wait()
+                hold.unlink();gate.wait()
                 assert any(e.get('operation')==op for e in events(p,'execute_returned'))
-                pause=pause_dispatch(w,p)
                 publish_control(w.control/'stop-operation',op)
                 eventually(lambda:any(e.get('operation')==op for e in events(p,'stop_record_started')))
             connection=gate.wait()
@@ -489,7 +498,7 @@ def stop_record(w):
         finally:
             if gate:gate.release()
             if reply:reply.release()
-            for path in (hold,w.control/'later-stop',w.control/'stop-operation',w.control/'hold-dispatch'):
+            for path in (hold,sweep_hold,w.control/'later-stop',w.control/'stop-operation',w.control/'hold-dispatch'):
                 if path.exists():path.unlink()
         before=snapshot(w,op)['operation']['status']
         successor(w,op,'needs_reconciliation' if before=='running' else before)
@@ -502,10 +511,11 @@ def generation_record(w):
     from harness import eventually
     t,body,op=admit(w,'w5-generation-record');h=w.h
     hold=w.control/'hold-step-9';hold.touch();gate=None
+    sweep_hold=w.control/'hold-resolution-sweep';sweep_hold.touch()
     try:
         p=w.start_engine()
         eventually(lambda:any(e.get('operation')==op and e.get('step')==9 for e in events(p,'dispatch_step_held')))
-        pause_dispatch(w,p)
+        pause_dispatch(w,p);periodic_held(w,p)
         gate=h.proxy.arm('FOR SHARE /* OPS-50 first statement */','send')
         publish_control(w.control/'stop-operation',op)
         connection=gate.wait();before=snapshot(w,op)
@@ -523,7 +533,7 @@ def generation_record(w):
         assert not any(e['event']=='bytes_transmitted' and e.get('query','').startswith('BEGIN') for e in h.events[marker:])
     finally:
         if gate:gate.release()
-        for path in (hold,w.control/'hold-dispatch',w.control/'stop-operation'):
+        for path in (hold,sweep_hold,w.control/'hold-dispatch',w.control/'stop-operation'):
             if path.exists():path.unlink()
     successor(w,op,'needs_reconciliation')
     trace(w,op,'generation refusal during stop record',no_retry=True)
@@ -773,10 +783,7 @@ def contention(w):
         # each account's read-only provider hold before pausing replication, so this
         # W5 global-pool assertion still has exactly one checkout owner. Never weaken
         # the release assertion.
-        eventually(lambda:any(e['hold']==sweep_hold.name for e in events(p,'test_held')))
-        accounts=set(h.sql('SELECT account FROM provisiond.provider_accounts').splitlines())
-        held=eventually(lambda:(rows:=events(p,'reconciliation_evidence_held')) and accounts<={e['subject'] for e in rows} and rows)
-        assert all(e['checkout_held'] is False for e in held)
+        held=periodic_held(w,p)
         h.event('w5_periodic_read_held_before_contention',operation=op,evidence_boundary=held)
         gate=h.proxy.arm('SET status=$3,result=','send');hold.unlink();connection=gate.wait()
         provider=external(w,op);assert any(e.get('operation')==op for e in events(p,'execute_returned'))
@@ -988,10 +995,11 @@ def generation_after_lost_record(w):
     from harness import eventually
     t,body,op=admit(w,'w5-generation-after-record');h=w.h
     hold=w.control/'hold-step-9';hold.touch();statement=None;reply=None;repeat=None
+    sweep_hold=w.control/'hold-resolution-sweep';sweep_hold.touch()
     try:
         p=w.start_engine()
         eventually(lambda:any(e.get('operation')==op and e.get('step')==9 for e in events(p,'dispatch_step_held')))
-        pause_dispatch(w,p)
+        pause_dispatch(w,p);periodic_held(w,p)
         statement=h.proxy.arm('SET status=$3,result=','send')
         publish_control(w.control/'stop-operation',op)
         connection=statement.wait();pid=connection['pid']
@@ -1013,7 +1021,7 @@ def generation_after_lost_record(w):
     finally:
         for gate in (statement,reply,repeat):
             if gate:gate.release()
-        for path in (hold,w.control/'hold-dispatch',w.control/'stop-operation'):
+        for path in (hold,sweep_hold,w.control/'hold-dispatch',w.control/'stop-operation'):
             if path.exists():path.unlink()
     successor(w,op,'failed')
     assert snapshot(w,op)==committed and not orders(w,op)
