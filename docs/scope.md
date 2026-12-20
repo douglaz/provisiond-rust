@@ -64,8 +64,9 @@ the owner's explicit approval and pilot admission.
 [D-109](decisions.md#d-109-capped-internal-pilot-custom-orders),
 [D-110](decisions.md#d-110-hosted-lnvps-invoice-and-traffic-terms).
 
-After every start the engine runs its first resolution sweep and one pass per provider account at
-once, claims no create on an account until a complete pass of its own has run there
+After every start the engine begins its first resolution sweep and one pass per provider account at
+once, each in a loop of its own so that none waits for another account's provider. It claims no
+create on an account until a complete pass of its own has run there
 ([OPS-15](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/03-operation-lifecycle.md#L377)), and then logs one summary of what needs a
 person. A provider's refusal of a credential stops it for the whole process and records each account
 that uses it; a restart does not try it again until an operator replaces the credential and records the account

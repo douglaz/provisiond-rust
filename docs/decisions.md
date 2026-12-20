@@ -7678,13 +7678,19 @@ out creates on any other account, so later work is claimed past them. Nothing is
 times out and no setting controls it. The engine now starts its first resolution sweep and first
 account passes at once instead of after one interval.
 
-- *One loop.* The resolution sweep and the account passes share the periodic checkout, so the
-  first pass begins after the first resolution sweep and a second account's after the first
-  account's. Every provider call is bounded, so a slow sweep delays a first pass by a bounded time.
-  The pool sizes of STO-55 are unchanged.
+- *One loop per account.* The resolution sweep and each account's passes run in loops of their own and
+  all begin at once, so a slow provider delays neither the sweep nor another account's first pass.
+  Accounts that share a credential still take turns until the provider accepts it (PRV-41). The
+  summary follows the last account's first pass.
+- *One checkout.* These loops count as one periodic component in STO-55 and D-94. Each waits on its
+  own provider calls holding nothing, and their store transactions take turns, so together they hold
+  at most one checkout. The pool sizes and the 250 ms checkout bound are unchanged.
+- *Unanswered reads.* A direct read of a machine missing from the listing that fails, or that says
+  neither present nor absent, leaves the pass incomplete. The pass then ends no wait, records no
+  absence and is no recovery pass. Machines it already observed present keep that observation.
 - *Keys.* On an account with temporary keys, a throttled key listing leaves the pass incomplete and
   the wait in force. Any other key-listing failure still lets OPS-32 complete the machine half of
-  the pass, but does not end the wait.
+  the pass, but does not end the wait and does not count as one of a recovery's passes (STO-54).
 - *Partial replies.* A listing that is incomplete with no error of its own is reported as kind
   `provider`.
 
@@ -7705,19 +7711,29 @@ credential. A provider `401` sets the stop for the rest of the process. `provide
 writes `credentials_rejected` with `source: driver_observation` on each of those accounts in one
 transaction, in identifier order, leaving `terminated` rows alone. A whole-transaction repeat writes
 it again over whatever an operator recorded in between. Each provider call first reads the account's
-row in a committed transaction, which is stricter than PRV-41's once per pass and per operation. A request the
+row in a committed transaction, which is stricter than PRV-41's once per pass and per operation. A
+request that has to wait for the credential's first answer makes that read after the wait, so a stop
+or a status recorded meanwhile still prevents it. A request the
 stop prevents is a local `authentication` error marked as not sent: no step, observation or
 resolution is recorded from it.
 
 The process reads one credential per account once, at start (OVR-10c), so replacing it takes a
 restart. A crash between the refusal and its record lets the next start ask once more, which PRV-41
-now accepts. Migration 0014 (schema 14, semantics 5) turns each stored digest into the account's
-own `credentials_rejected` status and drops the column.
+now accepts. Migration 0014 (schema 14, semantics 5) replaces the stored digests with the recorded
+status and drops the column. A digest does not say which other labels were configured with the refused
+credential, so the migration fails closed: when any digest exists, every LNVPS account that is not
+`terminated` is recorded `credentials_rejected`, and an operator records the unaffected ones `healthy`.
 
 **Recording a status.** `POST /v1/provider-accounts/{account}/actions/record-status` is
 implemented. `healthy` and `terminated` are accepted over a status the engine recorded, any other is
-refused `409` `state`. `terminated` is write-once and, in one transaction, records each machine
-gone, releases the account's reservations and fails its unclaimed work.
+refused `409` `state`. `terminated` is write-once. In one transaction it records the account's
+known machines gone, closes their episodes, releases their open commitments and those of
+never-claimed queued creates, and fails those creates and eligible never-claimed cancellation
+attempts. A potentially dispatched create retains its commitment at termination.
+
+When such a create is later attached, the attachment opens the machine's cleanup episode, on a pay-first
+account too. The attempt fails with `account_terminated` before OPS-41's funding test, which would
+otherwise close the episode as funded, and the episode waits as `stalled` (API-63, OPS-48).
 
 **Absent before any invoice.** PRV-51 step 6 resolves a create `absent` when no invoice of its order
 can still settle. The engine's resolution read now also covers an order for which it never
@@ -7731,19 +7747,18 @@ committed, an empty list proves nothing and is refused as before.
   channel with a verified correlator, on which kill points 2 and 3 settle with no operator action.
 - *Power operations and tenant suspension.* Neither exists in this prototype. A delete stands for
   the power operation, and the suspension run is not done.
-- *The offer refresh in CNF-284's concurrent reads.* The first two reads and the refresh run in two
-  loops. The held request keeps its own loop from reaching the next decision, so the three cannot all
-  be waiting at once. The case shows another component's
-  request waiting behind the held one.
+- *Two arms of CNF-284.* A pay-first resolution read that the stop prevents, and two accounts refused on
+  distinct credentials, are not run.
 
-**Evidence**, on loopback fixtures at `a475e81`, on a clean tree, with Rust 1.97.1 and
+**Evidence**, on loopback fixtures at `12e2dec`, on a clean tree, with Rust 1.97.1 and
 PostgreSQL 18.7:
 
 - [restart journeys](../evidence/m15b/restart-journey-report.json): the uninterrupted run, the five
-  kill points, the startup wait and the summary all pass;
+  kill points, the startup wait and the summary pass, and so do the unanswered direct read, the slow
+  account, the upgrade with a refused shared credential, and a late attachment on each create channel;
 - [startup and credential cases](../evidence/m15b/startup-cases.json): `w6_credential_stop`,
   `w6_startup_summary` and `w7_lossy` pass;
 - [canary drill](../evidence/m15b/canary-drill-report.json) and
-  [cleanup journeys](../evidence/m15b/cleanup-journeys.json), run again on the new startup order;
+  [cleanup journeys](../evidence/m15b/cleanup-journeys.json), run again with the separate loops;
 - [control](../evidence/m15b/wait-removed-control.json): with the wait removed in a scratch copy,
-  6 of the 8 journey tests fail, an expected negative demonstration.
+  8 of the 13 journey tests fail, an expected negative demonstration. Each first fails on the wait.

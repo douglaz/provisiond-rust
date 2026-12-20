@@ -6,8 +6,8 @@ reports.
 
 Each row ends with a link to the evidence or with the word "open". A link shows where today's facts
 come from; it does not say the condition is met. "Open" means nothing in this repository or the
-pinned specification settles it. `tests/entry_points.rs` fails when a row has neither, or when a
-link does not resolve.
+pinned specification settles it. `tests/entry_points.rs` fails when a row has neither, when a local
+link fails to resolve, or when a pinned specification file is missing from the lock.
 
 | Condition | What is true today | Evidence |
 |---|---|---|
@@ -20,13 +20,13 @@ link does not resolve.
 | **Billing read and alerts.** The operator can read costs, orders and payables, and is alerted when records disagree. | Built, and run on loopback. The coverage figure leaves out the stress reserve and always reports itself incomplete. A shortfall raises an alarm but does not halt sales. No alert has been delivered to a person. | [D-114](decisions.md#d-114-operator-billing-payables-and-reconciliation-alarms), [runbook](runbook.md) |
 | **Offline canary and cleanup.** Order, pay, deliver, delete and clean up, with the engine killed part way. | Done on loopback fixtures only. | [Drill report](../evidence/m15b/canary-drill-report.json), [cleanup journeys](../evidence/m15b/cleanup-journeys.json) |
 | **Live canary.** The same drill against the real provider. | Not run and not approved. | open |
-| **Restart without an operator.** After a crash the engine settles its work, and orders nothing on an account until it has read that account in full. | Done on loopback fixtures. An interrupted pay-first create still needs an operator, because that channel offers no correlator. | [Restart journeys](../evidence/m15b/restart-journey-report.json), [D-116](decisions.md#d-116-the-startup-wait-its-summary-and-the-recorded-credential-stop) |
+| **Restart without an operator.** After a crash the engine settles its work, and orders nothing on an account until it has read that account in full. | The startup wait and delete recovery ran on loopback fixtures. Recovery without an operator remains open for interrupted pay-first creates. | [Restart journeys](../evidence/m15b/restart-journey-report.json), [D-116](decisions.md#d-116-the-startup-wait-its-summary-and-the-recorded-credential-stop) |
 | **Recovery and cancellation rehearsed on separate hosts.** | Not run. Every recovery test used one host, and no person has followed the [recovery](recovery.md) or [release](release.md) procedure. The fleet stays at one small machine until this has run ([decision](exposure.md#maximum-initial-fleet-and-resource-count)). | open |
 | **Rate for customer sales** ([LDG-58](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/12-billing-and-ledger.md#L1439)): "The rate MUST be the median of at least three independent sources." | No rate feed is built. The [proposal](rate-feed-proposal.md) is unsigned. The pilot uses the provider's own rate, which never enters the customer rate. | open |
 | **Hosted provider facts.** The [provider notes](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/08-provider-notes.md#hosted-lnvps-pilot) list what must be verified for each offer and account. | One offer's quote, order, payment and cleanup were observed on 2026-12-17. Exclusive funding over time, other possible liabilities, visibility bounds and account linkage "still need evidence for the selected provider account". | open |
 | **Key left behind after settlement** (`pvr-tb4o`, P1). | The provider refuses to delete a login key while a running machine uses it, so the key outlives the point where it should go. It is deleted after the machine is gone. | open |
 | **Queued create with no end** (`pv-pjoj`, P2). | A caller cannot cancel a queued create and no deadline ends one. While an account stays unreachable after a start, the tenant's satoshis stay committed. | open |
-| **Quarantine and solvency halt have no stored home** (`pv-ca0g`, P1). | The specification does not say where either is kept, so neither is known to survive a restart. | open |
+| **Quarantine and solvency halt have no stored home** (`pv-ca0g`, P1). | The specification does not say where either is kept. Here both are stored columns, `machines.meter_quarantined` and `funding_health.solvency_halt`, so a value set there survives a restart. | open |
 | **Solvency check does not halt sales** (`pvr-icn9`, P2). | The halt is honoured where it is read, but nothing sets or lifts it. | open |
 | **Fixed BTC unit conversion** (`pv-7zgx`, P1). | The conversion is specified and tested on loopback. The issue stays open for pilot admission. | open |
 | **Test gate gap** (`pvr-ic6h`, P1). | One late-attachment test can stop before its witness appears. Its cause is not known. | open |

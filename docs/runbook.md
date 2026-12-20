@@ -218,8 +218,15 @@ engine asks once, records the stop again and alarms again.
 
 `record-status` also takes `account_unreachable`, `credentials_rejected` and `terminated`. It is
 refused with `409`, `reason: "state"`, over a status the engine recorded, except for `healthy` and
-`terminated`. `terminated` is final: it stops every meter on the account, releases all its
-reservations and fails its queued work. Record it only when the provider account is lost.
+`terminated`. `terminated` is final. It records the account's known machines gone, stops their
+meters, and releases their open commitments. It fails never-claimed queued creates and releases
+their commitments, and fails eligible never-claimed queued cancellations and episode retries. A
+potentially dispatched create keeps its commitment at termination and follows the ordinary
+resolution rules. Record this status only when the provider account is lost.
+
+If such a create is resolved `observed` later, its machine's cleanup cannot reach the provider: the
+attempt fails with reason `account_terminated` and the episode waits as `stalled`
+([episodes](#keep-or-retry-a-delete-episode)).
 
 ## Keep or retry a delete episode
 
