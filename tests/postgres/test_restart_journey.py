@@ -144,8 +144,9 @@ def probe(test, journey, upstream, machine, name):
     return started
 
 
-def unsettled_after_paid_read(test, journey, upstream, op):
-    """Kill points 2 and 3: a pass sees the retained invoice paid and finds no delivery yet."""
+def unsettled_after_paid_read(test, journey, upstream, op, refused):
+    """Kill points 2 and 3: a pass sees the retained invoice paid and finds no delivery yet. With
+    `refused`, the credential is refused after a further restart, before the operator resolves."""
     w = journey.workflow
     eventually(lambda: (read := journey.steps_for(op).get('resolution_read'))
                and read['paid_seen'] and read['recorded_invoice_paid'], seconds=60)
@@ -155,10 +156,24 @@ def unsettled_after_paid_read(test, journey, upstream, op):
     upstream.stage = 'delivered'
     eventually(lambda: (journey.steps_for(op).get('delivery_read') or journey.steps_for(op)['resolution_read'])
                .get('machine'), seconds=60)
+    if refused:
+        kill_engine(w)
+        upstream.credential_refused, before = True, sum(upstream.requests.values())
+        w.start_engine()
+        eventually(lambda: events(w.engine, 'startup_summary'))
+        test.assertEqual(sum(upstream.requests.values()) - before, 1, 'PRV-41 one refusal stops the credential')
+        test.assertEqual(w.h.sql("SELECT status FROM provisiond.provider_account_status WHERE provider_account='lab'"),
+                         'credentials_rejected')
+        test.assertEqual(w.status(op), 'needs_reconciliation', 'the recorded delivery survives the refusal')
     # PRV-33: this channel declares no correlator, so attaching the machine is an operator action.
     operator(w, f'/v1/operations/{op}/actions/resolve',
              dict(resolution='observed', external_id='1', operator_ref='restart-observed'), 'restart-observed')
     test.assertEqual(w.status(op), 'succeeded')
+    if refused:
+        kill_engine(w)
+        upstream.credential_refused = False
+        record_status(w, 'lab', 'healthy', 'restart-credential-replaced')
+        w.start_engine()
 
 
 def run_path(test, path):
@@ -208,7 +223,7 @@ def run_path(test, path):
                 test.assertEqual(w.status(op), 'running')
                 started = kill_here()
             if path in ('after_invoice', 'after_payment'):
-                unsettled_after_paid_read(test, journey, upstream, op)
+                unsettled_after_paid_read(test, journey, upstream, op, path == 'after_payment')
                 REPORT['timings']['restart_to_resolved_operation'].append(round(time.monotonic() - started, 3))
             else:
                 w.wait_status(op, 'succeeded')
@@ -351,6 +366,9 @@ class StartupTests(unittest.TestCase):
         with case('startup_wait'), cleanup_workflow() as w:
             owner, waiting, other = (tenant_of(w, *t) for t in (
                 ('sim-a', 'wait-owner'), ('sim-a', 'wait-a'), ('sim-b', 'wait-b')))
+            keeper = tenant_of(w, 'sim-a', 'wait-keeper')
+            kept = queue_create(w, keeper, 'wait-kept')
+            w.wait_status(kept, 'succeeded')
             faults = dict(throttled=dict(key_list_fault=dict(account='sim-a', fault='rate_limited')),
                           unreachable=dict(unreachable_account='sim-a'))
             for name, fault in faults.items():
@@ -388,6 +406,12 @@ class StartupTests(unittest.TestCase):
             w.provider_control(key_list_fault=dict(account='sim-a', fault='rate_limited'))
             w.start_engine()
             incomplete_passes(w, 'sim-a')
+            self.assert_waits(w, create, waiting)
+            # CNF-188: a refusing status claims nothing for the create either, and keeps its reservation.
+            record_status(w, 'sim-a', 'account_unreachable', 'wait-unreachable')
+            behind = deletion(w, keeper, snapshot(w, kept)['machines'][0]['id'], 'wait-behind')
+            eventually(lambda: w.status(behind) not in ('queued', 'running'))
+            self.assertGreater(operation(w, behind)[1], 0)
             self.assert_waits(w, create, waiting)
             # API-63: termination settles a waiting create and releases it, still with no request.
             record_status(w, 'sim-a', 'terminated', 'wait-terminated')

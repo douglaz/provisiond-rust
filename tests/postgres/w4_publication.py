@@ -174,6 +174,7 @@ def lock_dispatch_arm(w,mode):
             rows=trace_events(p.log)
             return [e for e in rows if event is None or e.get('event')==event]
         eventually(lambda:any(e.get('operation')==active and e.get('step')==9 for e in current('dispatch_step_held')))
+        w.converged(b['account'])  # OPS-15: B is claimable only after its own account's first pass
         lock_pid=current('startup_lock_acquired')[-1]['session']
         generation=h.sql('SELECT generation FROM provisiond.startup_generation')
         # Keep CNF-366's real claim and STO-7's session bounds. Pause between

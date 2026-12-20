@@ -282,7 +282,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                before_invoice_read=lambda: None, before_payment_read=lambda: None,
                                after_order=lambda: None, before_renewal_off=lambda: None,
                                after_vm_delete=lambda: None, after_key_list=lambda: None,
-                               invoice_issued=True, key_data={}, next_key_id=1,
+                               invoice_issued=True, credential_refused=False, key_data={}, next_key_id=1,
                                attached_key=1 if paid else None, enumeration_blocked=False)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
@@ -352,6 +352,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             pass
 
         def reply(self, status, data):
+            if upstream.credential_refused:
+                status, data = 401, None
             upstream.requests[self.command, self.path, status] += 1
             value = data if self.path.endswith('/payments') else dict(data=data)
             encoded = json.dumps(value).encode()

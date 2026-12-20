@@ -333,10 +333,13 @@ def lossy(w,widen=False,late=False):
     # The backup deliberately inherits a completed but still-open predecessor.
     # History replacement must supersede it, just as a second promotion does.
     new_incident(w);w.stop_engine()
+    from w5 import events
     from w6 import create,deletion
     residual_tenant,_,residual_machine=create(w,'rollback-residual-machine')
     residual_before=w.request('GET','/v1/machines/'+residual_machine,tenant=residual_tenant)
     balance_before=w.request('GET','/v1/balance',tenant=residual_tenant)
+    ordinary_restore=not (widen or late)
+    if ordinary_restore:behind_tenant,_,behind_machine=create(w,'rollback-behind-machine')
     barrier=h.root/'provider/hold-reconciliation';barrier.touch(exist_ok=True)
     tenant,body,op=admit(w,'rollback-create')
     h.sql(f"UPDATE provisiond.operations SET available_at=clock_timestamp()+interval '1 hour' WHERE id='{op}'")
@@ -428,8 +431,21 @@ def lossy(w,widen=False,late=False):
         limit='A finite skip-forward test is not proof of address non-reuse under an arbitrarily large unbounded rollback.')
     assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{id}'")=='0','STO-54 no complete post-restore pass while reconciliation is held'
     before_absence=json.loads(h.sql(f"SELECT jsonb_build_object('state',state,'state_observed_at',state_observed_at,'meter_stopped_at',meter_stopped_at) FROM provisiond.machines WHERE id='{residual_machine}'"))
-    barrier.unlink();w.start_engine()
     account=residual_before['provider_account']
+    if ordinary_restore:
+        # CNF-388 (OPS-15, STO-54): after step 3 a create on the restored account waits for its first
+        # complete pass, and an operation behind it does not.
+        waiting=w.request('POST','/v1/machines',w.create_body(residual_tenant),residual_tenant,'restored-waiting-create',status=202)['id']
+        reissue(w,behind_tenant,'post-rollback-behind-replacement')
+        behind=deletion(w,behind_tenant,behind_machine,'restored-behind')
+        w.provider_control(evidence=dict(operation=None,enumeration='rate_limited'))
+    barrier.unlink();w.start_engine()
+    if ordinary_restore:
+        w.wait_status(behind,'succeeded')
+        eventually(lambda:any(e['provider_account']==account and not e['complete'] for e in events(w.engine,'account_pass_complete')))
+        assert h.sql(f"SELECT status='queued' AND claim_number=0 FROM provisiond.operations WHERE id='{waiting}'")=='t','OPS-15 a restored account buys nothing before its first complete pass'
+        assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{id}'")=='0'
+        w.provider_control(evidence=dict(operation=None))
     eventually(lambda:h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{id}' AND provider_account='{account}'")=='1')
     def account_observation(since='transaction_timestamp()',timeout=12,port=None):
         # STO-53/54, PRV-36: read the persisted max, including the real
@@ -518,6 +534,10 @@ def lossy(w,widen=False,late=False):
         from w6_forced_waits import LATE_POLL_LIMIT,late_poll
         late_poll(w,lambda cap,port:later_pass(time.monotonic(),cap,port),"'second_pass_after_window'",
             f'STO-54 later complete pass not observed within the {LATE_POLL_LIMIT} s limit')
+    if ordinary_restore:
+        w.wait_status(waiting,'succeeded')
+        assert record(w)['closed_at'] is None
+        h.event('w7_restored_create_waited',operation=waiting,claimed_first=behind,incident_open=True)
     w.wait_status(known_op,'succeeded');w.stop_engine()
     assert w.status(op)=='needs_reconciliation','OPS-27 missing restored correlator must remain operator-owned'
     assert len([e for e in w.external()['events'] if e.get('stage')=='accepted' and e.get('command')==op])==1
