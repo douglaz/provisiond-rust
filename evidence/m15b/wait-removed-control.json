@@ -1,0 +1,49 @@
+{
+  "item": "CNF-388 control",
+  "specification_commit": "31745dc2cb094bfecced4445751dd963e530062e",
+  "implementation_commit": "a475e81aecd4b313bc5b3aadfada1263b7e3110d",
+  "clean_tree": false,
+  "rust": "1.97.1",
+  "postgresql": "18.7",
+  "change": "`Engine::claimable_creates` returns no account filter, so a create is claimed without waiting for a pass; made in a scratch copy and discarded",
+  "command": "each test of tests/postgres/test_restart_journey.py in its own process",
+  "exit_status": 1,
+  "result": "expected negative demonstration",
+  "tests": [
+    {
+      "test": "test_kill_after_the_invoice",
+      "result": "fail"
+    },
+    {
+      "test": "test_kill_after_the_order",
+      "result": "fail"
+    },
+    {
+      "test": "test_kill_mid_delete",
+      "result": "fail"
+    },
+    {
+      "test": "test_kill_after_the_payment_evidence",
+      "result": "fail"
+    },
+    {
+      "test": "test_uninterrupted",
+      "result": "pass"
+    },
+    {
+      "test": "test_kill_mid_sweep",
+      "result": "fail"
+    },
+    {
+      "test": "test_summary_names_what_needs_a_person",
+      "result": "pass"
+    },
+    {
+      "test": "test_only_the_accounts_own_creates_wait",
+      "result": "fail"
+    }
+  ],
+  "assertions": [
+    "the probe must still wait"
+  ]
+}

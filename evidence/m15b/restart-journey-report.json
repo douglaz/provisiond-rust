@@ -1,0 +1,93 @@
+{
+  "item": "CNF-388 (subset)",
+  "specification_commit": "31745dc2cb094bfecced4445751dd963e530062e",
+  "implementation_commit": "a475e81aecd4b313bc5b3aadfada1263b7e3110d",
+  "clean_tree": true,
+  "live": false,
+  "result": "pass",
+  "fixture": "loopback LNVPS fixture, provider simulator, external payer fixture and private PostgreSQL",
+  "paths": {
+    "uninterrupted": {
+      "outcome": "pass",
+      "operation_status": "succeeded",
+      "invoice_requests": 1,
+      "costs_msat": [
+        10000000
+      ],
+      "balance_minor": 0,
+      "accrual_minor": 0
+    },
+    "after_order": {
+      "outcome": "pass",
+      "operation_status": "failed",
+      "invoice_requests": 0,
+      "costs_msat": [],
+      "balance_minor": 0,
+      "accrual_minor": 0
+    },
+    "after_invoice": {
+      "outcome": "pass",
+      "operation_status": "succeeded",
+      "invoice_requests": 1,
+      "costs_msat": [
+        10000000
+      ],
+      "balance_minor": 0,
+      "accrual_minor": 0
+    },
+    "after_payment": {
+      "outcome": "pass",
+      "operation_status": "succeeded",
+      "invoice_requests": 1,
+      "costs_msat": [
+        10000000
+      ],
+      "balance_minor": 0,
+      "accrual_minor": 0
+    },
+    "mid_delete": {
+      "outcome": "pass",
+      "operation_status": "succeeded",
+      "invoice_requests": 1,
+      "costs_msat": [
+        10000000
+      ],
+      "balance_minor": 0,
+      "accrual_minor": 0
+    },
+    "mid_sweep": {
+      "outcome": "pass",
+      "operation_status": "succeeded",
+      "invoice_requests": 1,
+      "costs_msat": [
+        10000000
+      ],
+      "balance_minor": 0,
+      "accrual_minor": 0
+    }
+  },
+  "cases": {
+    "startup_wait": "pass",
+    "startup_summary": "pass"
+  },
+  "timings": {
+    "note": "seconds on one local loopback machine, from engine launch, polled every 50 ms",
+    "startup_to_complete_pass": [
+      0.428,
+      0.37,
+      0.831,
+      0.424,
+      0.481,
+      0.431,
+      1.026
+    ],
+    "restart_to_resolved_operation": [
+      3.848,
+      3.449,
+      6.111
+    ],
+    "restart_to_orphan_key_deleted": [
+      1.669
+    ]
+  }
+}
