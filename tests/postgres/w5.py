@@ -763,15 +763,19 @@ def contention(w):
     hold=w.control/'hold-step-9';hold.touch();funding=w.control/'hold-funding';funding.touch()
     gate=None;locker=None;paused=False
     evidence_hold=w.control/'hold-reconciliation-record';evidence_hold.touch()
+    sweep_hold=w.control/'hold-resolution-sweep'
     try:
         p=w.start_engine()
         eventually(lambda:any(e.get('operation')==op and e.get('step')==9 for e in events(p,'dispatch_step_held')))
         pause_dispatch(w,p)
-        # W6 adds another engine component. Attribute its read-only provider hold
-        # before pausing replication, so this W5 global-pool assertion still has
-        # exactly one checkout owner. Never weaken the release assertion.
-        held=eventually(lambda:events(p,'reconciliation_evidence_held'))[-1]
-        assert held['checkout_held'] is False
+        # W6 adds another engine component. Hold its resolution sweep and attribute
+        # each account's read-only provider hold before pausing replication, so this
+        # W5 global-pool assertion still has exactly one checkout owner. Never weaken
+        # the release assertion.
+        sweep_hold.touch();eventually(lambda:any(e['hold']==sweep_hold.name for e in events(p,'test_held')))
+        accounts=set(h.sql('SELECT account FROM provisiond.provider_accounts').splitlines())
+        held=eventually(lambda:(rows:=events(p,'reconciliation_evidence_held')) and accounts<={e['subject'] for e in rows} and rows)
+        assert all(e['checkout_held'] is False for e in held)
         h.event('w5_periodic_read_held_before_contention',operation=op,evidence_boundary=held)
         gate=h.proxy.arm('SET status=$3,result=','send');hold.unlink();connection=gate.wait()
         provider=external(w,op);assert any(e.get('operation')==op for e in events(p,'execute_returned'))
@@ -801,7 +805,7 @@ def contention(w):
             locker.stdin.write('ROLLBACK;\n\\q\n');locker.stdin.flush();locker.wait(timeout=5)
         if paused:resume_standby(h)
         if gate:gate.release()
-        for path in (hold,funding,evidence_hold,w.control/'hold-dispatch'):
+        for path in (hold,funding,evidence_hold,sweep_hold,w.control/'hold-dispatch'):
             if path.exists():path.unlink()
     successor(w,op,'needs_reconciliation')
     assert len(orders(w,op))==1

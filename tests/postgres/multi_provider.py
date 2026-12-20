@@ -445,9 +445,9 @@ class SelectionCases:
         second = w.start_engine()
         hold.unlink()
         assert first.poll() is not None and second.poll() is None
-        checkpoint = len(w.events('engine', 'account_pass_complete'))
-        eventually(lambda: any(e['provider_account'] == B
-                               for e in w.events('engine', 'account_pass_complete')[checkpoint:]))
+        # The second of these sweeps began after the provider's reads were released.
+        checkpoint = len(w.events('engine', 'resolution_sweep_complete'))
+        eventually(lambda: len(w.events('engine', 'resolution_sweep_complete')) >= checkpoint + 2)
         assert pending(w, op)['commitment'] == reserve
         assert self.submit(key)['id'] == op
         self.bound(op, 1, 1, 'needs_reconciliation')

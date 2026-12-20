@@ -129,6 +129,8 @@ impl Engine {
     /// and refuses a new pass after detected lifetime-lock loss.
     pub async fn reconcile_operations(&self, d: &Dispatcher) -> Result<()> {
         self.database.ensure_new_work()?;
+        self.test_hold("hold-resolution-sweep", "operations")
+            .await?;
         // OPS-32/LDG-69: no worker permit or machine hold is acquired, and no
         // pool checkout is retained across the provider reads below. STO-55: this
         // periodic component checks out from the write checkout set aside for it.
@@ -206,6 +208,7 @@ impl Engine {
                     .await?;
             }
         }
+        component.trace(json!({"event":"resolution_sweep_complete"}));
         Ok(())
     }
 

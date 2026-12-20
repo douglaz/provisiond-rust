@@ -590,12 +590,11 @@ def exit_accounting(w):
 def complete_search(w,p,op,account):
     """OPS-27/29: the first complete (authoritative) search of op traced by engine p.
     A refused channel read leaves a search incomplete; it resolves nothing and the
-    operation stays pending (reconciliation.rs: each pass runs the pending loop, then
-    each account's pass, which traces account_pass_complete). A pass searches op
-    before its account passes, so an account_pass_complete for op's account ends a
-    pass. pvr-lr4r: PRV-36 skips op silently in any pass inside its effective window,
+    operation stays pending (reconciliation.rs: each resolution sweep runs the pending
+    loop, then OPS-33's release, then traces resolution_sweep_complete, which ends a
+    pass here). pvr-lr4r: PRV-36 skips op silently in any pass inside its effective window,
     which is recomputed every pass and widens when another operation's observation is
-    recorded, while that pass's account pass still completes. So a pass counts only
+    recorded, while that pass still completes. So a pass counts only
     when it traced a search of op: the third counted pass means op's first search and
     two later searches were all incomplete; the trace is read in order, so a search
     after that cutoff is not accepted. 120 s is a liveness guard only."""
@@ -609,7 +608,7 @@ def complete_search(w,p,op,account):
                         incomplete_searches=len(searches),liveness_guard_seconds=120,elapsed_seconds=120-(end-time.monotonic()))
                     return e,searches
                 searches.append(e);searched=True
-            elif searches and e.get('event')=='account_pass_complete' and e.get('provider_account')==account:
+            elif searches and e.get('event')=='resolution_sweep_complete':
                 if not searched:
                     skipped+=1;continue
                 passes+=1;searched=False
@@ -626,7 +625,7 @@ def skipped_passes(w,p,op,account,**complete):
     caller's proof) is traced, record one sample on op's account 25 s longer than op's age
     since its wait end, as another operation's slow observation would. The effective window
     then exceeds op's age, so PRV-36 skips op in the next passes (two fit even at about 11 s
-    a pass) while the account's own pass still completes; the complete two-channel proof is
+    a pass) while the sweep still completes; the complete two-channel proof is
     restored for the search after."""
     import uuid
     from harness import eventually
@@ -639,28 +638,28 @@ def skipped_passes(w,p,op,account,**complete):
 def skips_observed(w,p,op,account):
     """pvr-lr4r forcing check: the forced condition really occurred before the complete search,
     read from the engine trace apart from complete_search: an incomplete first search, then at
-    least two passes of op's account that did not search op (enough for the earlier count)."""
+    least two sweeps that did not search op (enough for the earlier count)."""
     incomplete=skipped=0;searched=False
     for e in events(p):
         if e.get('event')=='resolution_search' and e.get('operation')==op:
             if e['evidence']['authoritative'] is True:break
             incomplete+=1;searched=True
-        elif incomplete and e.get('event')=='account_pass_complete' and e.get('provider_account')==account:
+        elif incomplete and e.get('event')=='resolution_sweep_complete':
             skipped+=not searched;searched=False
     w.h.event('w6_forced_skips',operation=op,incomplete_searches=incomplete,skipped_passes=skipped)
     assert incomplete>=1 and skipped>=2,('forced skipped passes did not occur before the complete search',incomplete,skipped)
 
 
 def pass_finished(w,p,op,account):
-    """pvr-jp4o forcing: let the pass that traced op's complete search reach its account
-    pass, so that pass's OPS-33 step, which follows the searches (reconciliation.rs), has
-    run before the engine stops."""
+    """pvr-jp4o forcing: let the sweep that traced op's complete search finish, so that its
+    OPS-33 step, which follows the searches (reconciliation.rs), has run before the engine
+    stops."""
     from harness import eventually
     def finished():
         found=False
         for e in events(p):
             if e.get('event')=='resolution_search' and e.get('operation')==op and e['evidence']['authoritative'] is True:found=True
-            elif found and e.get('event')=='account_pass_complete' and e.get('provider_account')==account:return True
+            elif found and e.get('event')=='resolution_sweep_complete':return True
     eventually(finished)
 
 
@@ -671,9 +670,9 @@ def incomplete_search(w,p,op,account):
     """pvr-4fyf, OPS-27/29/33: the search of op traced by engine p that read the incomplete-channel
     proof, or None, with the evidence of every search of op p traced before it stopped reading. p
     started after that proof was posted, and op's age is past OPS-33's 60 s for all of p's life, so
-    p's first complete pass closes the commitment after its pending loop, and only then traces its
-    account passes (reconcile, reconciliation.rs). So p's trace is read in order up to its first
-    account_pass_complete for op's account: a later search could follow the close. A search counts
+    p's first resolution sweep closes the commitment after its pending loop, and only then traces
+    resolution_sweep_complete (reconciliation.rs). So p's trace is read in order up to the first of
+    those: a later search could follow the close. A search counts
     when its evidence is not authoritative and has no matches: the proof answers the orders channel
     completely and empty, so only the alternate channel's incomplete reply or a refused read takes
     authority away, provided p traced no refused read of op's orders channel since its previous
@@ -702,7 +701,7 @@ def incomplete_search(w,p,op,account):
                     and (replied or 'alternate' in refused)):
                 return e['evidence'],searches,dict(incomplete_reply=replied,refused=sorted(refused))
             refused=set()
-        elif e.get('event')=='account_pass_complete' and e.get('provider_account')==account:break
+        elif e.get('event')=='resolution_sweep_complete':break
     return None,searches,dict(incomplete_reply=replied,refused=sorted(refused))
 
 
@@ -820,7 +819,7 @@ def cnf281_duplicate_after_positive(w,op,account,descriptor,purchase,arm,before_
     else:
         proof(w,op,search='many',incomplete_channel='alternate' if incomplete else None)
     p=w.start_engine()
-    eventually(lambda:any(e['provider_account']==account for e in events(p,'account_pass_complete')))
+    eventually(lambda:events(p,'resolution_sweep_complete'))
     w.stop_engine()
     state=pending(w,op)
     replies=[e for e in external(w,op) if e['stage']=='resolution_evidence_returned'
@@ -871,7 +870,7 @@ def cnf281_uncovered(w,account,arm,search):
         w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(descriptor),account))
         aged=age_past_search_windows(w,op)
         p=w.start_engine();hold.unlink()
-        eventually(lambda:any(e['provider_account']==account for e in events(p,'account_pass_complete')))
+        eventually(lambda:events(p,'resolution_sweep_complete'))
         w.stop_engine()
         final=snapshot(w,op)
         journal=w.external()

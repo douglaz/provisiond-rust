@@ -69,7 +69,7 @@ def paid_reserve_after_worker(journey, upstream):
         for event in w.events('engine'):
             if event.get('event') == 'lnvps_request':
                 seen |= journey.request_shape(event['request']) == ('GET', '/api/v1/vm/1', status)
-            if seen and event.get('event') == 'account_pass_complete':
+            if seen and event.get('event') == 'resolution_sweep_complete':
                 return journey.steps_for(op)['resolution_read']
 
     for stage, code in [('incomplete', 200), ('outage', 503)]:
@@ -599,9 +599,12 @@ def cleanup_reports(h):
 
 
 def account_passes(w, count=2):
-    """Wait for whole reconciliation passes that started after this call."""
-    seen = len(w.events('engine', 'account_pass_complete'))
-    eventually(lambda: len(w.events('engine', 'account_pass_complete')) >= seen + count)
+    """Wait for whole account passes and resolution sweeps, with the alarms that follow a sweep, that
+    started after this call."""
+    def ended():
+        return len(w.events('engine', 'account_pass_complete')), len(w.events('engine', 'resolution_sweep_complete'))
+    passes, sweeps = ended()
+    eventually(lambda: (now := ended()) and now[0] >= passes + count and now[1] >= sweeps + count + 1)
 
 
 class SpendFixture:

@@ -76,10 +76,9 @@ def visibility_money(w):
     w.stop_engine()
     w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
     received=len(external(w,op));p=w.start_engine()
-    # A completed account pass follows local bookkeeping in both the unchanged
-    # runtime and the fix. Observe it instead of cutting off a busy phase after
+    # A completed resolution sweep includes the local bookkeeping. Observe it instead of cutting off a busy phase after
     # an assumed 1.4 seconds, before its first bookkeeping transaction finishes.
-    eventually(lambda:events(p,'account_pass_complete'));w.stop_engine()
+    eventually(lambda:events(p,'resolution_sweep_complete'));w.stop_engine()
     after=snapshot(w,op)
     trace(w,op,'healthy expiry before effective provider-read window',before=before,after=after,effective_seconds=effective,injected_sample_seconds=120)
     assert after['commitment']['state']=='closed' and after['commitment']['reserved_sats']==0,'R2 OPS-33 healthy expiry independent of visibility'
@@ -231,12 +230,10 @@ def auth_stop(w):
             w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
             waited(lambda:snapshot(w,op)['commitment']['state']=='closed',20)
             assert snapshot(w,op)['operation']['status']=='needs_reconciliation'
-        # PRV-41/OPS-32: one engine pass reads pending operations, then each healthy
-        # account in catalog order, so the healthy account's pass is due later in the
-        # pass that saw the rejection, after any work ahead of it; decisions.md bounds
-        # a pass by its I/O, not by time. After the fixed window, read the engine's own
-        # trace order: that pass must complete before any account's third pass after
-        # the rejection, which ends one whole later pass. 120 s is a liveness guard only.
+        # PRV-41/OPS-32: every healthy account keeps its own schedule of passes, which
+        # decisions.md bounds by their I/O, not by time. After the fixed window, read the
+        # engine's own trace order: the healthy account's pass must complete before any
+        # account's third pass after the rejection, which ends one whole later pass. 120 s is a liveness guard only.
         def healthy_pass():
             trace=events(p);passes={}
             mark=next((i for i,e in enumerate(trace) if e.get('event')=='provider_credentials_rejected' and e.get('provider_account')==account
