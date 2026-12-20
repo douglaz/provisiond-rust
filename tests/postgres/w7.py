@@ -166,6 +166,9 @@ def lossless(w):
     b,_,running=admit(w,'recovery-running-null')
     c,_,queued=admit(w,'recovery-queued')
     h.sql(f"UPDATE provisiond.operations SET available_at=clock_timestamp()+interval '1 hour' WHERE id='{queued}'")
+    # OPS-32: the sweep's held read of the lost create can time out and record an unresolved search,
+    # so the sweep waits until the rows below have been compared.
+    sweep=w.control/'hold-resolution-sweep';sweep.touch()
     hold=w.control/'hold-step-1';hold.touch();w.start_engine()
     eventually(lambda:any(e.get('event')=='dispatch_step_held' and e.get('operation')==running for e in trace_events(w.engine.log)))
     assert h.sql(f"SELECT status||':'||(about_to_order_at IS NULL) FROM provisiond.operations WHERE id='{running}'")=='running:true'
@@ -209,7 +212,7 @@ def lossless(w):
     initial=record(w)
     h.event('w7_lossless_incident_observed',record=initial,three_rows_survived=True)
     assert initial is not None and initial['steps_completed']==0 and initial['grace_ends_at'] is None,'STO-54 lossless promotion must establish incident before component startup'
-    hold.unlink();w.provider_control(mode='normal')
+    hold.unlink();sweep.unlink();w.provider_control(mode='normal')
     continue_recovery(w)
     w.stop_engine()
     assert h.sql('SELECT generation FROM provisiond.startup_generation')!=generation
