@@ -90,6 +90,24 @@ async fn record_search(
     tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp(),error=jsonb_set(error,'{details}',COALESCE(error->'details','{}')||jsonb_build_object('reconciliation', $2::text::jsonb,'provider_identifiers',COALESCE(error->'details'->'provider_identifiers','{}')||jsonb_build_object('reconciliation',$3::text::jsonb))),updated_at=CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN clock_timestamp() ELSE updated_at END,revision=revision+CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN 1 ELSE 0 END WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id,&evidence.to_string(),&ids]).await?;
     Ok(())
 }
+/// OPS-33: what a deferred settlement stores. It weakens nothing stored: an earlier single match
+/// stays for the negative-window release, and an earlier charge stays on the record.
+fn deferred_evidence(previous: &Value, evidence: &Value) -> Value {
+    let mut kept = evidence.clone();
+    if kept["matches"] == 0
+        && (previous["single_match"] == true
+            || previous["authoritative"] == true && previous["matches"] == 1)
+    {
+        kept["matches"] = json!(1);
+        kept["single_match"] = json!(true);
+    }
+    for field in ["setup_fee_charged", "first_unit_charged"] {
+        if previous[field] == true {
+            kept[field] = json!(true);
+        }
+    }
+    kept
+}
 /// The attempt of an unresolved delete that read nothing it can settle on.
 async fn record_delete_attempt(tx: &mut Transaction, id: &str) -> Result<()> {
     tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp() WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id]).await?;
@@ -866,12 +884,10 @@ impl Engine {
         if !self.reconciliation_read_boundary(component, id).await? {
             return Ok(());
         }
-        // LDG-39: a charge the provider reported for this order's resource stays evidenced after the
-        // resource has gone from later searches.
-        let charged = |field: &str| {
-            previous[field] == true
-                || resources.len() == 1 && resources.values().all(|r| r[field] == true)
-        };
+        // LDG-39/67: what the provider reports charged on this search's single match. Only the direct
+        // read of that resource turns it into a deficiency, so it is never carried from an earlier search.
+        let charged =
+            |field: &str| resources.len() == 1 && resources.values().all(|r| r[field] == true);
         let evidence = json!({"source":"all_channel_search","authoritative":can_resolve,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"in_progress_channels":progress_evidence,"single_match":single_match,
             "setup_fee_charged":charged("setup_fee_charged"),"first_unit_charged":charged("first_unit_charged")});
         component.trace(json!({"event":"resolution_search","operation":id,"evidence":evidence}));
@@ -906,17 +922,17 @@ impl Engine {
             let operation = resolution.id.clone();
             let verb = resolution.verb.clone();
             let (account, wait_ended) = (account.to_owned(), wait_ended.to_owned());
+            let kept = deferred_evidence(previous, &evidence);
             let affected = self
                 .transaction(component, move |tx| {
                     let (r, account, wait_ended) =
                         (resolution.clone(), account.clone(), wait_ended.clone());
-                    let (id, tenant, evidence) = (id.clone(), tenant.clone(), evidence.clone());
+                    let (id, tenant, kept) = (id.clone(), tenant.clone(), kept.clone());
                     Box::pin(async move {
                         let affected =
                             resolve_past_window(tx, &account, &read_at, &wait_ended, &r).await?;
-                        // Deferred: keep what this search found, as an unresolved search would.
                         if affected.is_none() {
-                            record_search(tx, &id, &tenant, &evidence).await?;
+                            record_search(tx, &id, &tenant, &kept).await?;
                         }
                         Ok(affected)
                     })
