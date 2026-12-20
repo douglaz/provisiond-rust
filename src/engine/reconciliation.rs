@@ -237,7 +237,7 @@ impl Engine {
             ),
         };
         if self.pass_ended(account, end) == d.catalog.len() {
-            self.startup_summary(&component).await?;
+            self.startup_summary().await?;
         }
         Ok(())
     }

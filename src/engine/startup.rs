@@ -171,12 +171,13 @@ impl Engine {
     /// Log the summary once per start, after every first pass has ended. The append finishes while
     /// its transaction still holds OPS-50's lock, so no superseded engine logs one, and a store
     /// repeat does not append it again.
-    pub(super) async fn startup_summary(&self, component: &Component) -> Result<()> {
+    pub async fn startup_summary(&self) -> Result<()> {
         if self.startup.lock().expect("startup wait").logged {
             return Ok(());
         }
+        let component = self.database.reconciliation_component();
         let (startup, log) = (self.startup.clone(), component.clone());
-        self.transaction(component, move |tx| {
+        self.transaction(&component, move |tx| {
             let (startup, log) = (startup.clone(), log.clone());
             Box::pin(async move {
                 if startup.lock().expect("startup wait").logged {

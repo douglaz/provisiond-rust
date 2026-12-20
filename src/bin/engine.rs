@@ -116,7 +116,11 @@ async fn sweep_accounts(
         }
     });
     futures_util::future::try_join_all(sweeps).await?;
-    // Reached only with no account to sweep.
+    // Reached only with no account to sweep. OPS-15: then no pass is left to end before the summary.
+    if let Err(error) = engine.startup_summary().await {
+        engine.observe_lock().await?;
+        return Err(error);
+    }
     std::future::pending().await
 }
 /// OPS-51 (D-94): the offer-listing refresh pass. Its first tick runs as soon as the engine has

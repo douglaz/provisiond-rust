@@ -524,6 +524,17 @@ class StartupTests(unittest.TestCase):
                     eventually(lambda: ended() >= seen + 3)
                     self.assertEqual(json.loads(w.h.sql(recorded)), passed)
 
+    def test_no_account_still_logs_one_summary(self):
+        with case('no_account'), cleanup_workflow() as w:
+            kill_engine(w)
+            w.stop_api()
+            w.h.sql('''DELETE FROM provisiond.offer_listings; DELETE FROM provisiond.provider_account_status;
+                DELETE FROM provisiond.provider_accounts''')
+            w.start_engine()
+            eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) > 2)
+            (summary,) = events(w.engine, 'startup_summary')
+            self.assertEqual({v for k, v in summary.items() if k != 'event'}, {'none'})
+
     def test_a_slow_account_delays_no_other(self):
         with case('independent_passes'), cleanup_workflow() as w:
             lost_owner, other = tenant_of(w, 'sim-a', 'slow-owner'), tenant_of(w, 'sim-b', 'slow-other')
