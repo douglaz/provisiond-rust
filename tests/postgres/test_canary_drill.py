@@ -12,6 +12,7 @@ beside it admission-record-draft.json, a draft with the fields the pilot rule li
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
 from fcntl import LOCK_EX, flock
 import json
 import os
@@ -26,7 +27,7 @@ import harness
 from harness import eventually
 from test_billing_journey import billing
 from test_lnvps_journey import (SimulatedPayer, account_passes, disable_orders, iteration_only, lnvps_database,
-                                submit_order)
+                                simulated_invoice, submit_order)
 from w5 import snapshot
 from w6 import deletion, operator
 
@@ -34,6 +35,8 @@ PATHS = ('clean', 'kill_after_order', 'kill_after_invoice_marker', 'orders_disab
          'duplicate_payer')
 REPORT = {}
 CONFIGURATION = {}
+# The kill-after-marker path's invoice outlives one pass after the restart, then expires.
+INVOICE_SECONDS = 25
 
 
 class DrillPayer(SimulatedPayer):
@@ -127,6 +130,28 @@ def registration_witness(journey, op):
     return key['id']
 
 
+def invoice_requests(upstream):
+    return sum(c for (m, p, _), c in upstream.requests.items() if (m, p) == ('GET', '/api/v1/vm/1/renew'))
+
+
+def kill_before_invoice(journey, upstream, op):
+    """CNF-388's first kill point: the provider accepted the unpaid order, its row holds the order and
+    the key's registration, and no invoice has been requested. Returns the registration."""
+    w, seen = journey.workflow, {}
+    upstream.invoice_issued = False
+
+    def before_renewal_off():
+        seen['witness'] = registration_witness(journey, op)
+        seen['steps'] = set(journey.steps_for(op))
+        kill_engine(w)
+    upstream.before_renewal_off = before_renewal_off
+    w.start_engine()
+    eventually(lambda: 'steps' in seen and w.engine is None)
+    upstream.before_renewal_off = lambda: None
+    assert 'order' in seen['steps'] and 'invoice_requested' not in seen['steps'], seen
+    return seen['witness']
+
+
 def money(h, op):
     rows = h.sql(f"""SELECT COALESCE(jsonb_agg(kind ORDER BY seq),'[]')::text FROM provisiond.ledger_entries
         WHERE operation_id='{op}' AND kind IN ('first_unit_debit','setup_fee_debit')""")
@@ -136,9 +161,18 @@ def money(h, op):
     return json.loads(rows), json.loads(deficiencies)
 
 
-def abandon(w, op, ref):
-    operator(w, f'/v1/operations/{op}/actions/resolve', dict(resolution='abandoned', operator_ref=ref),
+def resolve_absent(journey, op, ref):
+    """PRV-51 step 6: once a provider read shows no invoice of the order able to settle, the operator,
+    whose payer's record shows no payment, resolves the create absent and it is released in full."""
+    w = journey.workflow
+    proof = eventually(lambda: (read := journey.steps_for(op).get('resolution_read'))
+                       and read['all_unpaid_expired'] and read, seconds=60)
+    operator(w, f'/v1/operations/{op}/actions/resolve', dict(resolution='absent', operator_ref=ref),
              f'{ref}-resolution')
+    state = snapshot(w, op)
+    assert state['operation']['status'] == 'failed' and state['operation']['resolution'] == 'absent'
+    assert (state['commitment']['state'], state['commitment']['reserved_sats']) == ('closed', 0)
+    return proof
 
 
 @iteration_only
@@ -158,7 +192,7 @@ class CanaryDrillTests(unittest.TestCase):
         registration = record.get('registration')
         if registration is not None:
             self.assertEqual(upstream.deleted_keys, [registration], 'the sweep deleted the recorded registration')
-        invoices = sum(c for (m, p, _), c in upstream.requests.items() if (m, p) == ('GET', '/api/v1/vm/1/renew'))
+        invoices = invoice_requests(upstream)
         self.assertLessEqual(invoices, 1, 'at most one invoice request')
         # WIR-54: the account's derived amounts equal the drill's own record of costs and payments.
         read = billing(w)
@@ -202,11 +236,11 @@ class CanaryDrillTests(unittest.TestCase):
     def paid_path(self, path, *, duplicate=False):
         with self.drill(path) as (journey, upstream):
             w, tenant = journey.workflow, journey.tenant
-            w.stop_engine()
             # CNF-386: hold account enumeration until the operation's registration is witnessed.
+            # OPS-15: the engine's first complete pass comes before the create.
+            w.converged('lab')
             upstream.enumeration_blocked = True
             op = submit_order(journey, f'drill-{path}')
-            w.start_engine()
             eventually(lambda: journey.payable_invoice(op))
             registration = registration_witness(journey, op)
             upstream.enumeration_blocked = False
@@ -239,23 +273,15 @@ class CanaryDrillTests(unittest.TestCase):
             w = journey.workflow
             w.stop_engine()
             op = submit_order(journey, 'drill-kill-order')
-            seen = {}
-
-            def after_order():
-                seen['witness'] = registration_witness(journey, op)
-                kill_engine(w)
-            upstream.after_order = after_order
-            w.start_engine()
-            eventually(lambda: 'witness' in seen and w.engine is None)
-            upstream.after_order = lambda: None
-            registration = seen['witness']
+            registration = kill_before_invoice(journey, upstream, op)
             w.start_engine()
             w.wait_status(op, 'needs_reconciliation')
             account_passes(w)
             self.assertEqual(upstream.deleted_keys, [], 'an unresolved create keeps its key')
-            # OPS-15: the order reply was lost, so the operator resolves it; the provider then
-            # drops the unpaid order at its own expiry.
-            abandon(w, op, 'drill-kill-order')
+            # CNF-386: the provider lists no invoice for the order, so the operator resolves it absent;
+            # the provider then drops the unpaid order at its own expiry.
+            proof = resolve_absent(journey, op, 'drill-kill-order')
+            self.assertEqual((proof['payment_hashes'], proof['invoice_requested']), ([], False))
             upstream.stage = 'absent'
             eventually(lambda: upstream.deleted_keys == [registration], seconds=60)
             self.finish('kill_after_order', journey, upstream, op, paid=False,
@@ -269,6 +295,10 @@ class CanaryDrillTests(unittest.TestCase):
             seen = {}
 
             def before_invoice_read():
+                # The invoice issued now stays payable long enough for a pass after the restart.
+                issued = datetime.now(timezone.utc)
+                upstream.invoice = simulated_invoice(issued, expiry=INVOICE_SECONDS)
+                upstream.payment_expires = (issued + timedelta(seconds=INVOICE_SECONDS)).isoformat()
                 # STO-61: the marker committed before the request; kill before the reply arrives.
                 seen['marker'] = 'invoice_requested' in journey.steps_for(op)
                 seen['witness'] = registration_witness(journey, op)
@@ -281,9 +311,14 @@ class CanaryDrillTests(unittest.TestCase):
             registration = seen['witness']
             w.start_engine()
             w.wait_status(op, 'needs_reconciliation')
-            eventually(lambda: 'resolution_read' in journey.steps_for(op), seconds=60)
+            read = eventually(lambda: journey.steps_for(op).get('resolution_read'), seconds=60)
+            self.assertEqual((read['payment_hashes'], read['all_unpaid_expired']), ([upstream.invoice[0]], False),
+                             'the first pass reads the issued invoice while it can still settle')
             self.assertIsNone(journey.payable_invoice(op), 'no invoice reply was recorded')
-            abandon(w, op, 'drill-kill-invoice')
+            self.assertEqual(invoice_requests(upstream), 1, 'the restart requests no second invoice')
+            proof = resolve_absent(journey, op, 'drill-kill-invoice')
+            self.assertGreater(datetime.fromisoformat(proof['read_at']),
+                               datetime.fromisoformat(upstream.payment_expires), 'the proof was read after the expiry')
             upstream.stage = 'absent'
             eventually(lambda: upstream.deleted_keys == [registration], seconds=60)
             self.finish('kill_after_invoice_marker', journey, upstream, op, paid=False,

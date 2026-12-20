@@ -182,7 +182,8 @@ def main():
                         state['keys'][key['id']]=key
                     if 'stale_keys' in body:state['stale_keys']=body['stale_keys']
                     if 'key_fault' in body:state['key_fault']=body['key_fault']
-                    for setting in ('direct_read_fault', 'key_lists_remaining', 'key_list_fault'):
+                    for setting in ('direct_read_fault', 'key_lists_remaining', 'key_list_fault',
+                                    'unreachable_account', 'enumeration_delay', 'refused_accounts'):
                         if setting in body:
                             state[setting] = body[setting]
                     if 'offers' in body:state['offers']=body['offers']
@@ -272,6 +273,8 @@ def main():
                 if armed:timing['late']=dict(point=armed['point'],seconds=armed['seconds'])
             late('receive')
             record('request_received',**identity)
+            if body.get('account') is not None and body['account']==state.get('unreachable_account'):
+                self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
             # PRV-13b/OVR-19 test tooling only: one attributed request, after
             # readiness. Observe peer EOF while withholding the response, so the
             # measured reply wait excludes database and process-startup work.
@@ -298,16 +301,24 @@ def main():
             if held:record('request_held',**identity)
             while hold.exists():time.sleep(.002)
             if held:record('request_released',**identity)
-            if body.get('resolution'):
+            # OPS-15: creates wait for an account's listings, so this barrier holds only the reads
+            # that name an operation or a machine.
+            if body.get('resolution') and self.path not in ('/enumerate','/keys/list'):
                 barrier=args.root/'hold-reconciliation'
                 if barrier.exists():record('resolution_read_held',**identity)
                 while barrier.exists():time.sleep(.002)
             proof=state['evidence'].get(operation,{})
+            if body.get('account') in state.get('refused_accounts',()):
+                while (args.root/'hold-refusal').exists():time.sleep(.002)
+                record('authentication_rejected',**identity)
+                self.reply({'error':{'kind':'authentication','message':'controlled credential rejection','retryable':False,'details':{'accepted':False,'status':401}}});return
             fault=state.get('authentication_fault')
             if fault and body.get('account')==fault['account'] and self.path==fault['path'] and ('operation' not in fault or operation==fault['operation']):
                 record('authentication_rejected',**identity)
                 self.reply({'error':{'kind':'authentication','message':'controlled credential rejection','retryable':False,'details':{'accepted':False,'status':401}}});return
             if self.path=='/enumerate':
+                delay=state.get('enumeration_delay')
+                if delay and delay['account']==body['account']:time.sleep(delay['seconds'])
                 with lock:rows=[r for r in state['resources'].values() if r['account']==body['account']]
                 offset=int(body.get('cursor') or 0);page=rows[offset:offset+2]
                 cursor=str(offset+2) if offset+2<len(rows) else None
@@ -323,8 +334,10 @@ def main():
                 with lock:listed=[dict(v) for v in state['keys'].values() if v['account']==body['account']]
                 listed+=[dict(v) for v in state.get('stale_keys',[]) if v['account']==body['account']]
                 record('keys_listed',keys=[v.get('id',v.get('fingerprint')) for v in listed],**identity)
-                keys = [{k:v[k] for k in ('id','operation','fingerprint','in_use') if k in v} for v in listed]
+                keys = [{k:v[k] for k in ('id','name','operation','fingerprint','in_use') if k in v} for v in listed]
                 fault, remaining = state.get('key_list_fault'), state.get('key_lists_remaining')
+                if isinstance(fault, dict):  # one account only
+                    fault = fault['fault'] if fault['account'] == body['account'] else None
                 if body.get('require_complete') and remaining is not None:
                     # Later passes can record present observations, but the throttle blocks absence and cleanup writes.
                     if remaining == 0:fault = 'rate_limited'

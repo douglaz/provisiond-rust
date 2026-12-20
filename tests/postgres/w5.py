@@ -920,7 +920,8 @@ def claim_precommit(w):
         prefix=events(p)[:learned]
         retries=[e for e in prefix if e.get('event')=='claim_precommit_retry']
         assert len(retries)==1 and retries[0]['spent_ms']<2000
-        assert sum(e.get('event')=='claim_attempt_started' for e in prefix)==2
+        # OPS-15: attempts before the account's first pass find nothing to claim; the failed one is repeated once.
+        assert sum(e.get('event')=='claim_attempt_started' for e in prefix[prefix.index(retries[0]):])==1
         w.stop_engine();assert len(orders(w,op))==1
         successor(w,op,'succeeded')
         trace(w,op,'claim failed definitely before COMMIT dispatch',whole_claim_retried=True)

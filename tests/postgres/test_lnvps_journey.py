@@ -268,7 +268,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                    pilot_cap=None, invoice_msat=10_000_000, late_delivery=False, reject_delete=False,
                    evidence='pilot', rate_age=timedelta(0), lose_invoice_reply=False,
                    standard_throttle_gb=None, price_msat=10_000_000,
-                   daily_ceiling=100_000, monthly_ceiling=200_000, held_sats=None):
+                   daily_ceiling=100_000, monthly_ceiling=200_000, held_sats=None, journey_type=LnvpsJourney):
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(days=30)).replace(microsecond=0).isoformat()
     invoice = simulated_invoice(now, invoice_msat)
@@ -280,7 +280,9 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
                                historical_payments=[], machine_overrides={}, payment_lightning=None,
                                before_invoice_read=lambda: None, before_payment_read=lambda: None,
-                               after_order=lambda: None, key_data={}, next_key_id=1,
+                               after_order=lambda: None, before_renewal_off=lambda: None,
+                               after_vm_delete=lambda: None, after_key_list=lambda: None,
+                               invoice_issued=True, key_data={}, next_key_id=1,
                                attached_key=1 if paid else None, enumeration_blocked=False)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
@@ -370,12 +372,14 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                 upstream.before_payment_read()
                 payment = dict(id=payment_hash, subscription_id=1, expires=upstream.payment_expires or expires,
                                is_paid=upstream.paid, data=dict(lightning=upstream.payment_lightning or encoded))
-                payments = [payment, *upstream.historical_payments]
+                payments = [payment, *upstream.historical_payments] if upstream.invoice_issued else []
                 total = len(payments) + (not upstream.payment_page_complete)
                 self.reply(200, dict(data=payments, total=total, limit=50, offset=0))
                 return
             if self.path == '/api/v1/vm/1/renew':
+                upstream.invoice_issued = True
                 upstream.before_invoice_read()
+                payment_hash, encoded, _ = upstream.invoice
                 if lose_invoice_reply:
                     self.reply(503, None)
                     return
@@ -413,6 +417,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                     return
             status = 503 if self.path == '/api/v1/vm/1' and stage == 'outage' else 200 if data is not None else 404
             self.reply(status, data)
+            if self.path == '/api/v1/ssh-key':
+                upstream.after_key_list()
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -445,6 +451,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         def do_PATCH(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             if self.path == '/api/v1/subscriptions/1' and body == {'auto_renewal_enabled': False}:
+                upstream.before_renewal_off()
                 upstream.renewal = False
                 self.reply(200, dict(id=1, expires=None, is_active=False, auto_renewal_enabled=False))
             else:
@@ -453,6 +460,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         def do_DELETE(self):
             if self.path == '/api/v1/vm/1':
                 upstream.vm_delete_started = True
+                upstream.after_vm_delete()
                 self.reply(409 if reject_delete else 200, None)
             elif self.path.startswith('/api/v1/ssh-key/'):
                 key = int(self.path.rsplit('/', 1)[1])
@@ -476,7 +484,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         parameters = None if held_sats is None else dict(PARAMETERS, held_sats=held_sats)
         args = SimpleNamespace(smoke=False, key_file=path, run_dir=h.root, account_overrides=account_overrides,
                                parameters=parameters)
-        journey = LnvpsJourney(h, args)
+        journey = journey_type(h, args)
         try:
             h.release_port(h.ports[5])
             with ThreadingHTTPServer(('127.0.0.1', h.ports[5]), Provider) as server:

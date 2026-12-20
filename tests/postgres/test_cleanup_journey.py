@@ -26,8 +26,9 @@ def cleanup_workflow(key_identity='registration'):
                     WHERE account='{account}'""")
             h.sql(f"UPDATE provisiond.provider_accounts SET assignable=(account='{ACCOUNT}')")
             w.restart_api()
-            hold_sweep(w, True)
             w.start_engine()
+            w.converged(ACCOUNT)
+            hold_sweep(w, True)
             yield w
         finally:
             w.close()
@@ -127,6 +128,9 @@ class CleanupJourneyTests(unittest.TestCase):
             # The third machine is past PRV-36's window, unlisted, and its direct re-read answers absent.
             w.provider_control(remove_resource=third_external)
             before = machine_row(w, third_machine)
+            # A start begins its first pass at once, so the window must already be behind it.
+            eventually(lambda: h.sql(f"""SELECT clock_timestamp()>COALESCE(mutation_wait_ended_at,updated_at)
+                +interval '2 seconds' FROM provisiond.operations WHERE id='{third}'""") == 't')
 
             # OPS-32: the pass yields to rate_limited after listing every key, before the third machine.
             hold_sweep(w, False)
@@ -284,10 +288,11 @@ class CleanupJourneyTests(unittest.TestCase):
 
             faults = (('provider', 'stopped'), ('incomplete', 'running'),
                       ('malformed', 'stopped'), ('malformed_entry', 'running'))
+            # OPS-15: a failed key listing ends no startup wait, so every create settles first.
+            settled = {fault: settle(w, f'key-list-{fault}') for fault, _ in faults}
             for fault, state in faults:
                 with self.subTest(fault=fault):
-                    hold_sweep(w, True)
-                    op, machine, external = settle(w, f'key-list-{fault}')
+                    op, machine, external = settled[fault]
                     (key,) = registrations(w, op)
                     w.stop_engine()
                     w.provider_control(remove_resource=external, key_list_fault=fault,
@@ -311,6 +316,7 @@ class CleanupJourneyTests(unittest.TestCase):
     def test_ops32_key_listing_throttle_stops_before_direct_reads(self):
         with cleanup_workflow() as w:
             op, machine, external = settle(w, 'key-list-incomplete')
+            _, other_machine, other_external = settle(w, 'direct-read-interrupted')
             (key,) = registrations(w, op)
             w.provider_control(remove_resource=external)
             before = machine_row(w, machine)
@@ -329,8 +335,6 @@ class CleanupJourneyTests(unittest.TestCase):
             self.assertIn(key, registrations(w))
             self.assertEqual(deletes(w, key), [])
             # A later direct-read throttle also discards an absence already confirmed on this pass.
-            hold_sweep(w, True)
-            _, other_machine, other_external = settle(w, 'direct-read-interrupted')
             w.stop_engine()
             w.provider_control(remove_resource=other_external)
             other_before = machine_row(w, other_machine)
