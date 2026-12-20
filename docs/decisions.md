@@ -1,7 +1,7 @@
 # Implementation decisions
 
 This file records implementation and operating choices the pinned specification
-(`douglaz/provisiond@11f6e7ef4cdf4f93a157c5a0217d136a59f8e251`) leaves open. A decision here never
+(`douglaz/provisiond@31745dc2cb094bfecced4445751dd963e530062e`) leaves open. A decision here never
 creates or changes a provisiond requirement. If a choice turns out to need a requirement change, stop
 the affected path and raise it against the specification instead.
 
@@ -7551,11 +7551,11 @@ runs and claims no other run.
 
 ### D-115. Store-backed key cleanup and the offline canary drill
 
-**2026-12-20.** [ADR-0056](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/docs/adr/0056-orphan-cleanup-reads-ownership-from-the-store.md),
-[PRV-9](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/02-provider-contract.md#L158), [OPS-32](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/03-operation-lifecycle.md#L1746),
-[DEF-6](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/09-known-defects.md#L100), [STO-50](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/05-persistence.md#L609),
-[CNF-303](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/10-conformance-checklist.md#L3377), [CNF-386](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/10-conformance-checklist.md#L5249)
-and [CNF-387](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/10-conformance-checklist.md#L5283) at the pin. The pinned Lean model is
+**2026-12-20.** [ADR-0056](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/docs/adr/0056-orphan-cleanup-reads-ownership-from-the-store.md),
+[PRV-9](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/02-provider-contract.md#L158), [OPS-32](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/03-operation-lifecycle.md#L1817),
+[DEF-6](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/09-known-defects.md#L100), [STO-50](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/05-persistence.md#L609),
+[CNF-303](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/10-conformance-checklist.md#L3435), [CNF-386](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/10-conformance-checklist.md#L5308)
+and [CNF-387](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/10-conformance-checklist.md#L5348) at the pin. The pinned Lean model is
 `tools/formal/Provisiond/Cleanup.lean`. This replaces the key-ownership paragraphs of
 [D-106](#d-106-maintenance-after-the-pay-first-lifecycle) and
 [D-111](#d-111-retained-pay-first-attribution-millisatoshi-btc-and-the-pilot-flag): ownership no
