@@ -26,6 +26,8 @@ rehearsal. No real provider accounts or funds may be used.
 - `docs/conformance-map.md`: requirement, pinned source, implementation symbol, test, evidence and
   status for the first slice.
 - `docs/decisions.md`: implementation choices the specification leaves open, and their basis.
+- `docs/launch-gate.md`: what must be settled before the service goes past its internal pilot, and
+  what is true today. `docs/open-items.md` counts the open conformance items.
 
 The gate is `nix develop --command bash tools/check.sh`; CI runs `tools/check.sh` on every pull
 request.
