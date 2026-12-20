@@ -59,7 +59,8 @@ impl Unowned {
 pub(super) struct Startup {
     /// Accounts on which a pass this process began has completed.
     converged: BTreeSet<String>,
-    first: BTreeMap<String, PassEnd>,
+    /// How each account's first pass ended; `None` for a terminated account, which takes none.
+    first: BTreeMap<String, Option<PassEnd>>,
     logged: bool,
     #[cfg(feature = "store-test-hooks")]
     unfenced: bool,
@@ -74,9 +75,14 @@ fn or_none(entries: Vec<Value>) -> Value {
 }
 
 impl Startup {
+    fn passes(&self) -> impl Iterator<Item = (&String, &PassEnd)> {
+        self.first
+            .iter()
+            .filter_map(|(account, pass)| Some((account, pass.as_ref()?)))
+    }
     fn unowned(&self) -> Vec<Value> {
         let mut entries = Vec::new();
-        for (account, pass) in &self.first {
+        for (account, pass) in self.passes() {
             let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
             for resource in &pass.unowned {
                 match &resource.identifier {
@@ -93,8 +99,7 @@ impl Startup {
         entries
     }
     fn waiting(&self, terminated: &Value) -> Vec<Value> {
-        self.first
-            .iter()
+        self.passes()
             .filter(|(account, _)| !self.converged.contains(*account))
             .filter(|(account, _)| {
                 !terminated
@@ -147,7 +152,7 @@ impl Engine {
     #[cfg(feature = "store-test-hooks")]
     pub(super) fn test_all_converged(&self) -> bool {
         let startup = self.startup.lock().expect("startup wait");
-        startup.logged && startup.first.keys().all(|a| startup.converged.contains(a))
+        startup.logged && startup.passes().all(|(a, _)| startup.converged.contains(a))
     }
     /// A complete pass ends the account's wait at once, before any deletion the pass licensed.
     pub(super) fn converged(&self, component: &Component, account: &str) {
@@ -156,9 +161,11 @@ impl Engine {
             component.trace(json!({"event":"startup_wait_ended","provider_account":account}));
         }
     }
-    pub(super) fn pass_ended(&self, account: &str, end: PassEnd) {
+    /// Keep how the account's first pass ended, and say how many accounts have ended theirs.
+    pub(super) fn pass_ended(&self, account: &str, end: Option<PassEnd>) -> usize {
         let mut startup = self.startup.lock().expect("startup wait");
         startup.first.entry(account.to_owned()).or_insert(end);
+        startup.first.len()
     }
     /// Log the summary once per start, after every first pass has ended. The append finishes while
     /// its transaction still holds OPS-50's lock, so no superseded engine logs one, and a store

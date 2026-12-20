@@ -47,6 +47,10 @@ impl Dispatcher {
         })
     }
 
+    pub fn accounts(&self) -> impl Iterator<Item = &String> {
+        self.catalog.keys()
+    }
+
     pub(super) fn credential(&self, account: &str) -> Result<&Credential> {
         self.credentials
             .get(account)

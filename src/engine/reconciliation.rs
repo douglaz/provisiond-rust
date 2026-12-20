@@ -127,17 +127,12 @@ impl Engine {
     }
     /// OPS-47/50/49: supervised periodic work uses generation-first transactions
     /// and refuses a new pass after detected lifetime-lock loss.
-    pub async fn reconcile(&self, d: &Dispatcher) -> Result<()> {
-        self.reconcile_operations(d).await?;
-        self.sweep_accounts(d).await
-    }
-
     pub async fn reconcile_operations(&self, d: &Dispatcher) -> Result<()> {
         self.database.ensure_new_work()?;
         // OPS-32/LDG-69: no worker permit or machine hold is acquired, and no
         // pool checkout is retained across the provider reads below. STO-55: this
         // periodic component checks out from the write checkout set aside for it.
-        let component = self.database.periodic_component();
+        let component = self.database.reconciliation_component();
         let pending=self.transaction(&component,|tx|Box::pin(async move {
             // OPS-33: normalize older unresolved rows once, before any mutable
             // evidence write. New startup classifications already have an origin.
@@ -214,33 +209,34 @@ impl Engine {
         Ok(())
     }
 
-    /// OPS-32/47: run the scheduled account pass in the shared periodic reservation. OPS-15: the
-    /// first round after a start ends each account's startup wait and then logs the summary.
-    pub async fn sweep_accounts(&self, d: &Dispatcher) -> Result<()> {
+    /// OPS-32/47: one account's scheduled pass, in the shared periodic reservation and independent
+    /// of every other account's. OPS-15: the first one after a start ends the account's startup
+    /// wait, and the last account's first one is followed by the summary.
+    pub async fn sweep_account(&self, d: &Dispatcher, account: &str) -> Result<()> {
         self.database.ensure_new_work()?;
-        let component = self.database.periodic_component();
-        for (account, descriptor) in &d.catalog {
-            self.database.ensure_new_work()?;
-            let owned = account.clone();
-            let status = self
-                .transaction(&component, move |tx| {
-                    let account = owned.clone();
-                    Box::pin(async move { crate::provider::account_status(tx, &account).await })
-                })
-                .await?;
-            let end = match status.as_deref() {
-                Some("terminated") => continue,
-                // PRV-41: the stop skips the pass.
-                Some("credentials_rejected") => PassEnd::stopped("authentication"),
-                _ if d.credential(account)?.refused() => PassEnd::stopped("authentication"),
-                _ => {
-                    self.account_pass(&component, d, account, descriptor)
-                        .await?
-                }
-            };
-            self.pass_ended(account, end);
+        let component = self.database.reconciliation_component();
+        let descriptor = d.catalog.get(account).context("configured descriptor")?;
+        let owned = account.to_owned();
+        let status = self
+            .transaction(&component, move |tx| {
+                let account = owned.clone();
+                Box::pin(async move { crate::provider::account_status(tx, &account).await })
+            })
+            .await?;
+        let end = match status.as_deref() {
+            Some("terminated") => None,
+            // PRV-41: the stop skips the pass.
+            Some("credentials_rejected") => Some(PassEnd::stopped("authentication")),
+            _ if d.credential(account)?.refused() => Some(PassEnd::stopped("authentication")),
+            _ => Some(
+                self.account_pass(&component, d, account, descriptor)
+                    .await?,
+            ),
+        };
+        if self.pass_ended(account, end) == d.catalog.len() {
+            self.startup_summary(&component).await?;
         }
-        self.startup_summary(&component).await
+        Ok(())
     }
     async fn account_pass(
         &self,
@@ -405,13 +401,13 @@ impl Engine {
                     {
                         Some((false, v, chrono::Utc::now(), "direct_read"))
                     }
-                    // OPS-32: yield to the throttle; this pass is incomplete from here on.
-                    Err(error) if error.0["kind"] == "rate_limited" => {
+                    // OPS-32: a read that says neither present nor absent leaves the pass
+                    // incomplete from here on, whether it failed or answered something else.
+                    reply => {
                         complete = false;
-                        met = met.or_else(|| kind(&error));
+                        met = met.or_else(|| reply.err().as_ref().and_then(kind));
                         None
                     }
-                    _ => None,
                 }
             } else {
                 None
@@ -420,8 +416,8 @@ impl Engine {
                 observations.push((machine, observation));
             }
         }
-        // OPS-32: a later read can interrupt the pass. Previously observed present states
-        // remain usable, but none of this pass's absences may be recorded on a throttle.
+        // OPS-32: a later read can interrupt the pass. Present states already observed remain
+        // usable, but an interrupted pass records none of its absences.
         for (machine, (gone, resource, at, source)) in observations {
             if gone && !complete {
                 continue;
@@ -461,7 +457,11 @@ impl Engine {
                 unowned,
             });
         }
-        {
+        // OPS-15/STO-54: the account is listed in full only with its temporary keys, which a crash
+        // can also leave behind. Without that listing this is no complete pass for recovery, and
+        // the creates go on waiting.
+        let listed = keys.is_some() || descriptor["temporary_keys"] != true;
+        if listed {
             let account = account.to_owned();
             self.transaction(component,move|tx|{let account=account.clone();Box::pin(async move {
                 tx.rows("INSERT INTO provisiond.recovery_account_passes(incident_id,provider_account,first_completed_at) SELECT id,$1,transaction_timestamp() FROM provisiond.recovery_incidents WHERE closed_at IS NULL ON CONFLICT(incident_id,provider_account) DO UPDATE SET second_completed_at=CASE WHEN $2 THEN COALESCE(provisiond.recovery_account_passes.second_completed_at,EXCLUDED.first_completed_at) ELSE provisiond.recovery_account_passes.second_completed_at END RETURNING incident_id", &[&account,&recovery_absence]).await?;
@@ -494,9 +494,6 @@ impl Engine {
         })
         .await?;
         unowned.extend(unowned_keys);
-        // OPS-15: the account is listed in full only with its temporary keys, which a crash can
-        // also leave behind. Without that listing the creates go on waiting.
-        let listed = keys.is_some() || descriptor["temporary_keys"] != true;
         let error_kind = (!listed).then(|| met.unwrap_or_else(|| "provider".into()));
         if listed {
             self.converged(component, account);

@@ -155,7 +155,8 @@ class CleanupJourneyTests(unittest.TestCase):
 
             # The same fixture through one complete pass. Every later pass is throttled at its key
             # listing, so it can record no absence and write no report.
-            w.provider_control(direct_read_fault=None, key_lists_remaining=1)
+            w.provider_control(direct_read_fault=None,
+                               key_lists_remaining=dict(account=ACCOUNT, count=1))
             checkpoint = len(w.events('engine', 'account_pass_complete'))
             w.start_engine()
             eventually(lambda: any(e['provider_account'] == ACCOUNT and e['complete']

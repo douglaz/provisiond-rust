@@ -296,10 +296,10 @@ def main():
                 record('deadline_delay_finished',wait_seconds=closed if closed is not None else time.monotonic()-started,
                        peer_closed=closed is not None,measurement='peer EOF' if closed is not None else 'lower bound before reply',**identity)
                 if closed is not None:return
-            hold=args.root/('hold-'+self.path.strip('/'))
-            held=hold.exists()
+            holds=[args.root/('hold-'+name) for name in (self.path.strip('/'),f"account-{body.get('account')}")]
+            held=any(hold.exists() for hold in holds)
             if held:record('request_held',**identity)
-            while hold.exists():time.sleep(.002)
+            while any(hold.exists() for hold in holds):time.sleep(.002)
             if held:record('request_released',**identity)
             # OPS-15: creates wait for an account's listings, so this barrier holds only the reads
             # that name an operation or a machine.
@@ -338,10 +338,10 @@ def main():
                 fault, remaining = state.get('key_list_fault'), state.get('key_lists_remaining')
                 if isinstance(fault, dict):  # one account only
                     fault = fault['fault'] if fault['account'] == body['account'] else None
-                if body.get('require_complete') and remaining is not None:
+                if body.get('require_complete') and remaining and remaining['account'] == body['account']:
                     # Later passes can record present observations, but the throttle blocks absence and cleanup writes.
-                    if remaining == 0:fault = 'rate_limited'
-                    else:state['key_lists_remaining'] -= 1
+                    if remaining['count'] == 0:fault = 'rate_limited'
+                    else:remaining['count'] -= 1
                 if fault == 'rate_limited':
                     record('key_list_refused', **identity)
                     self.reply({'error':{'kind':'rate_limited','message':'controlled key list throttle',
@@ -493,6 +493,7 @@ def main():
                     if proof['direct']=='failed':
                         self.reply({'error':{'kind':'network','message':'controlled read failure','retryable':True,'details':{'accepted':None}}});return
                     if proof['direct']=='absent':self.reply(None);return
+                    if proof['direct']=='unclear':self.reply({});return
                     if proof['direct']=='wrong_account':self.reply(dict(resource,account='unrelated'));return
 
                 if self.path=='/get' and mode in ('get_error','get_absent'):

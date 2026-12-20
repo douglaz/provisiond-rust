@@ -15,6 +15,14 @@ fn emit(v: Value) {
     println!("{v}");
     io::stdout().flush().unwrap();
 }
+/// One resolution sweep, then one pass on every account.
+async fn reconcile(engine: &Engine, dispatcher: &provisiond::engine::Dispatcher) -> Result<()> {
+    engine.reconcile_operations(dispatcher).await?;
+    for account in dispatcher.accounts() {
+        engine.sweep_account(dispatcher, account).await?;
+    }
+    Ok(())
+}
 #[tokio::main]
 async fn main() -> Result<()> {
     let trace: Trace = Arc::new(emit);
@@ -86,8 +94,8 @@ async fn main() -> Result<()> {
                     Ok(json!({"episodes":[a?,b?]}))
                 }
                 "dispatcher"=> {let e=engine.as_ref().context("no engine")?;dispatcher=Some(Arc::new(provisiond::engine::Dispatcher::load(e).await?));Ok(json!({}))}
-                "reconcile"=> {let e=engine.as_ref().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;e.reconcile(&d).await?;Ok(json!({}))}
-                "reconcile_start"=> {let e=engine.clone().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;pending_reconcile=Some(tokio::spawn(async move {e.reconcile(&d).await}));Ok(json!({}))}
+                "reconcile"=> {let e=engine.as_ref().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;reconcile(e,&d).await?;Ok(json!({}))}
+                "reconcile_start"=> {let e=engine.clone().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;pending_reconcile=Some(tokio::spawn(async move {reconcile(&e,&d).await}));Ok(json!({}))}
                 "reconcile_join"=> {pending_reconcile.take().context("no reconciliation")?.await??;Ok(json!({}))}
                 // OPS-51/STO-55 (D-94): one tick of the real offer-listing refresh pass, with a fresh
                 // schedule for the stated interval in seconds; and the reserved checkouts left free.

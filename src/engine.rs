@@ -313,6 +313,8 @@ impl Engine {
             }
             Ok(())
         };
+        // Outside the retry budget, which measures the store and not the other loops.
+        let _turn = component.turn().await;
         let mut spent = Duration::ZERO;
         let mut last_error = None;
         loop {
