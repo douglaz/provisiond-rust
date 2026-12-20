@@ -763,16 +763,17 @@ def contention(w):
     hold=w.control/'hold-step-9';hold.touch();funding=w.control/'hold-funding';funding.touch()
     gate=None;locker=None;paused=False
     evidence_hold=w.control/'hold-reconciliation-record';evidence_hold.touch()
-    sweep_hold=w.control/'hold-resolution-sweep'
+    # Held from its first run: later, an operation an earlier case left would stop it at the other hold.
+    sweep_hold=w.control/'hold-resolution-sweep';sweep_hold.touch()
     try:
         p=w.start_engine()
         eventually(lambda:any(e.get('operation')==op and e.get('step')==9 for e in events(p,'dispatch_step_held')))
         pause_dispatch(w,p)
-        # W6 adds another engine component. Hold its resolution sweep and attribute
+        # W6 adds another engine component. Observe its resolution sweep held and attribute
         # each account's read-only provider hold before pausing replication, so this
         # W5 global-pool assertion still has exactly one checkout owner. Never weaken
         # the release assertion.
-        sweep_hold.touch();eventually(lambda:any(e['hold']==sweep_hold.name for e in events(p,'test_held')))
+        eventually(lambda:any(e['hold']==sweep_hold.name for e in events(p,'test_held')))
         accounts=set(h.sql('SELECT account FROM provisiond.provider_accounts').splitlines())
         held=eventually(lambda:(rows:=events(p,'reconciliation_evidence_held')) and accounts<={e['subject'] for e in rows} and rows)
         assert all(e['checkout_held'] is False for e in held)

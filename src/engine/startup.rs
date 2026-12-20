@@ -150,9 +150,10 @@ impl Engine {
         self.startup.lock().expect("startup wait").unfenced = true;
     }
     #[cfg(feature = "store-test-hooks")]
-    pub(super) fn test_all_converged(&self) -> bool {
+    pub(super) fn test_converged(&self, subject: &str) -> bool {
         let startup = self.startup.lock().expect("startup wait");
-        startup.logged && startup.passes().all(|(a, _)| startup.converged.contains(a))
+        let all = startup.logged && startup.passes().all(|(a, _)| startup.converged.contains(a));
+        all || startup.converged.contains(subject)
     }
     /// A complete pass ends the account's wait at once, before any deletion the pass licensed.
     pub(super) fn converged(&self, component: &Component, account: &str) {

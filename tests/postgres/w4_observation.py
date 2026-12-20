@@ -20,6 +20,7 @@ def observation(w):
         h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(descriptor),account))
         op=w.request('POST','/v1/machines',w.create_body(t),t,'observation-'+mode,status=202)['id']
         hold=h.root/'provider/hold-constraints';hold.touch()
+        listings=h.root/'provider/hold-enumerate'
         statement=h.proxy.arm('SET status=$3,result=','send') if mode=='reply_loss' else None
         probe=None
         try:
@@ -33,6 +34,8 @@ def observation(w):
             # A held constraint request for THIS operation proves the successful
             # authoritative /get has returned to the engine, before settlement.
             eventually(lambda:any(e['path']=='/constraints' and e['stage']=='request_held' for e in calls()))
+            # A later account pass would date the machine again, so list nothing until the checks end.
+            listings.touch()
             events=calls()
             read=next(e for e in events if e['path']=='/get' and e['stage']=='request_received')
             constraint=next(e for e in events if e['path']=='/constraints' and e['stage']=='request_received')
@@ -88,7 +91,7 @@ def observation(w):
             h.results.append(dict(test='W4-provider-observation-'+mode,result='pass'))
         finally:
             if statement:statement.release()
-            if hold.exists():hold.unlink()
+            for path in (hold,listings):path.unlink(missing_ok=True)
             if probe:probe.finish()
             w.stop_engine()
             h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(dict(w.descriptor,account=account)),account))

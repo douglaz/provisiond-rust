@@ -21,8 +21,8 @@ impl Engine {
     }
     // OPS-49 fixture: retain completed read-only evidence without a store owner.
     // Ordinary binaries never read this file or pause their reconciliation.
-    // OPS-15: creates wait for the first account passes, so until those complete held evidence is
-    // dropped (false) instead of holding the passes behind it.
+    // OPS-15: creates wait for their account's first pass, so a pass is held only once its own account
+    // has converged, and the sweep drops held evidence (false) until every account has.
     async fn reconciliation_read_boundary(
         &self,
         component: &Component,
@@ -31,7 +31,7 @@ impl Engine {
         #[cfg(feature = "store-test-hooks")]
         if let Ok(root) = std::env::var("PROVISIOND_TEST_CONTROL") {
             let hold = std::path::Path::new(&root).join("hold-reconciliation-record");
-            if hold.exists() && !self.test_all_converged() {
+            if hold.exists() && !self.test_converged(subject) {
                 return Ok(false);
             }
             if hold.exists() {
