@@ -566,7 +566,8 @@ class StartupTests(unittest.TestCase):
                     self.assertEqual((stopped, stamped), (None, 't' if second else 'f'))
 
     def test_a_window_widened_during_a_sweep_settles_nothing(self):
-        # PRV-36: as above, for the direct reads of a lost create and of an accepted delete.
+        # PRV-36: as above, for the direct reads of a lost create and of an accepted delete. A deferred
+        # create keeps what its search found, and a later absence still records the charged fees.
         with case('widened_resolution'), cleanup_workflow() as w:
             owner = tenant_of(w, 'sim-a', 'widened-owner')
             bought = queue_create(w, owner, 'widened-bought')
@@ -582,8 +583,10 @@ class StartupTests(unittest.TestCase):
             for op in (delete, create):
                 w.wait_status(op, 'needs_reconciliation')
             kill_engine(w)
-            (dropped,) = [e for e in external(w, create) if e['stage'] == 'reply_dropped']
-            w.provider_control(mode='normal', remove_resource=dropped['resource'])
+            (made,) = [e['value'] for e in external(w, create) if e['stage'] == 'resource_created']
+            charged = dict(made, setup_fee_charged=True, first_unit_charged=True)
+            w.provider_control(mode='normal', evidence=dict(operation=create, search='normal', direct='absent',
+                                                            resources=[charged]))
             w.h.sql("UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '3 hours'")
             mark = len(w.external()['events'])
             w.start_engine()
@@ -593,6 +596,21 @@ class StartupTests(unittest.TestCase):
             hold.unlink()
             eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) > 1)
             self.assertEqual([w.status(op) for op in (delete, create)], ['needs_reconciliation'] * 2)
+            self.assertEqual(w.h.sql(f"""SELECT resolution_attempted_at IS NOT NULL FROM provisiond.operations
+                WHERE id='{delete}'"""), 't')
+            self.assertEqual(snapshot(w, create)['commitment']['state'], 'open')
+            kept = json.loads(w.h.sql(f"SELECT error->'details'->>'reconciliation' FROM provisiond.operations WHERE id='{create}'"))
+            self.assertEqual({k: kept[k] for k in ('matches', 'single_match', 'setup_fee_charged', 'first_unit_charged')},
+                             dict(matches=1, single_match=True, setup_fee_charged=True, first_unit_charged=True))
+            self.assertIn(made['external_id'], kept['provider_identifiers'])
+            # Gone from the search, the create resolves absent past the wider window with both fees.
+            kill_engine(w)
+            w.provider_control(remove_resource=made['external_id'], evidence=dict(operation=create, search='normal'))
+            w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '5 hours' WHERE id='{create}'")
+            w.start_engine()
+            w.wait_status(create, 'failed')
+            self.assertEqual(w.h.sql(f"""SELECT string_agg(cause,',' ORDER BY cause) FROM provisiond.operator_deficiencies
+                WHERE operation_id='{create}'"""), 'unrecoverable_first_unit,unrecoverable_setup_fee')
 
     def test_no_account_still_logs_one_summary(self):
         with case('no_account'), cleanup_workflow() as w:

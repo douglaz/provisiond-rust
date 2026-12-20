@@ -60,22 +60,40 @@ async fn managed_machines(
 
 /// PRV-36: settle on a read begun at `read_at` only if that was past the effective window from
 /// `wait_ended`, which a sample committed meanwhile can have widened. A machine found settles anyway.
+/// `None`: deferred, and nothing written.
 async fn resolve_past_window(
     tx: &mut Transaction,
     account: &str,
     read_at: &chrono::DateTime<chrono::Utc>,
     wait_ended: &str,
     resolution: &Resolution,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     crate::ledger::serialize(tx, &[&resolution.tenant]).await?;
     let sql = format!("SELECT $2::text::timestamptz-$3::text::timestamptz>={WINDOW}");
     let rows = tx
         .rows(&sql, &[&account, &read_at.to_rfc3339(), &wait_ended])
         .await?;
     if resolution.verb != "observed" && !rows[0].get::<_, bool>(0) {
-        return Ok(false);
+        return Ok(None);
     }
-    tx.resolve(resolution).await
+    tx.resolve(resolution).await.map(Some)
+}
+/// OPS-27/33: keep an unresolved create's search evidence for later passes.
+async fn record_search(
+    tx: &mut Transaction,
+    id: &str,
+    tenant: &str,
+    evidence: &Value,
+) -> Result<()> {
+    crate::ledger::serialize(tx, &[tenant]).await?;
+    let ids = evidence["provider_identifiers"].to_string();
+    tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp(),error=jsonb_set(error,'{details}',COALESCE(error->'details','{}')||jsonb_build_object('reconciliation', $2::text::jsonb,'provider_identifiers',COALESCE(error->'details'->'provider_identifiers','{}')||jsonb_build_object('reconciliation',$3::text::jsonb))),updated_at=CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN clock_timestamp() ELSE updated_at END,revision=revision+CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN 1 ELSE 0 END WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id,&evidence.to_string(),&ids]).await?;
+    Ok(())
+}
+/// The attempt of an unresolved delete that read nothing it can settle on.
+async fn record_delete_attempt(tx: &mut Transaction, id: &str) -> Result<()> {
+    tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp() WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id]).await?;
+    Ok(())
 }
 
 impl Engine {
@@ -191,13 +209,23 @@ impl Engine {
             self.transaction(component, move |tx| {
                 let (r, account, wait_ended) = (r.clone(), account.clone(), wait_ended.clone());
                 Box::pin(async move {
-                    resolve_past_window(tx, &account, &read_at, &wait_ended, &r).await
+                    if resolve_past_window(tx, &account, &read_at, &wait_ended, &r)
+                        .await?
+                        .is_none()
+                    {
+                        record_delete_attempt(tx, &r.id).await?;
+                    }
+                    Ok(())
                 })
             })
             .await?;
         } else {
             let id = id.to_owned();
-            self.transaction(component,move|tx|{let id=id.clone();Box::pin(async move{tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp() WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id]).await?;Ok(())})}).await?;
+            self.transaction(component, move |tx| {
+                let id = id.clone();
+                Box::pin(async move { record_delete_attempt(tx, &id).await })
+            })
+            .await?;
         }
         Ok(())
     }
@@ -838,7 +866,14 @@ impl Engine {
         if !self.reconciliation_read_boundary(component, id).await? {
             return Ok(());
         }
-        let evidence = json!({"source":"all_channel_search","authoritative":can_resolve,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"in_progress_channels":progress_evidence,"single_match":single_match});
+        // LDG-39: a charge the provider reported for this order's resource stays evidenced after the
+        // resource has gone from later searches.
+        let charged = |field: &str| {
+            previous[field] == true
+                || resources.len() == 1 && resources.values().all(|r| r[field] == true)
+        };
+        let evidence = json!({"source":"all_channel_search","authoritative":can_resolve,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"in_progress_channels":progress_evidence,"single_match":single_match,
+            "setup_fee_charged":charged("setup_fee_charged"),"first_unit_charged":charged("first_unit_charged")});
         component.trace(json!({"event":"resolution_search","operation":id,"evidence":evidence}));
         let mut resolution = None;
         if can_resolve && resources.len() == 1 && !in_progress {
@@ -849,7 +884,7 @@ impl Engine {
                     let date=self.reconciliation_call(component, d, descriptor,"/constraints",&json!({"account":account,"operation":id,"external_id":external,"resolution":true})).await?.ok().and_then(|v|v["earliest_cancellation_date"].as_str().map(str::to_owned));
                     resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"observed".into(),resolver:"engine".into(),automatic:true,evidence:evidence.clone(),machine,earliest_date:date,observed_at});
                 } else if machine.is_null() || machine["present"]==false && machine["external_id"]==*external && machine["account"]==account {
-                    resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"absent".into(),resolver:"engine".into(),automatic:true,evidence:json!({"search":evidence,"direct_absence":true,"setup_fee_charged":resources[external]["setup_fee_charged"],"first_unit_charged":resources[external]["first_unit_charged"]}),machine:Value::Null,earliest_date:None,observed_at});
+                    resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"absent".into(),resolver:"engine".into(),automatic:true,evidence:json!({"search":evidence,"direct_absence":true,"setup_fee_charged":evidence["setup_fee_charged"],"first_unit_charged":evidence["first_unit_charged"]}),machine:Value::Null,earliest_date:None,observed_at});
                 }
             }
         } else if can_resolve && resources.is_empty() && !in_progress && age >= negative {
@@ -865,6 +900,8 @@ impl Engine {
                 observed_at: chrono::Utc::now(),
             });
         }
+        let id = id.to_owned();
+        let tenant = tenant.to_owned();
         if let Some(resolution) = resolution {
             let operation = resolution.id.clone();
             let verb = resolution.verb.clone();
@@ -873,22 +910,26 @@ impl Engine {
                 .transaction(component, move |tx| {
                     let (r, account, wait_ended) =
                         (resolution.clone(), account.clone(), wait_ended.clone());
+                    let (id, tenant, evidence) = (id.clone(), tenant.clone(), evidence.clone());
                     Box::pin(async move {
-                        resolve_past_window(tx, &account, &read_at, &wait_ended, &r).await
+                        let affected =
+                            resolve_past_window(tx, &account, &read_at, &wait_ended, &r).await?;
+                        // Deferred: keep what this search found, as an unresolved search would.
+                        if affected.is_none() {
+                            record_search(tx, &id, &tenant, &evidence).await?;
+                        }
+                        Ok(affected)
                     })
                 })
                 .await?;
-            component.trace(json!({"event":"resolution_recorded","operation":operation,"resolution":verb,"affected":affected}));
+            component.trace(json!({"event":"resolution_recorded","operation":operation,"resolution":verb,"affected":affected.unwrap_or(false),"deferred":affected.is_none()}));
         } else {
             // Positive, in-progress evidence is never a negative timeout.
-            let id = id.to_owned();
-            let tenant = tenant.to_owned();
-            self.transaction(component,move |tx|{let id=id.clone();let tenant=tenant.clone();let evidence=evidence.clone();Box::pin(async move{
-                crate::ledger::serialize(tx,&[&tenant]).await?;
-                let ids=evidence["provider_identifiers"].to_string();
-                tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp(),error=jsonb_set(error,'{details}',COALESCE(error->'details','{}')||jsonb_build_object('reconciliation', $2::text::jsonb,'provider_identifiers',COALESCE(error->'details'->'provider_identifiers','{}')||jsonb_build_object('reconciliation',$3::text::jsonb))),updated_at=CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN clock_timestamp() ELSE updated_at END,revision=revision+CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN 1 ELSE 0 END WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id,&evidence.to_string(),&ids]).await?;
-                Ok(())
-            })}).await?;
+            self.transaction(component, move |tx| {
+                let (id, tenant, evidence) = (id.clone(), tenant.clone(), evidence.clone());
+                Box::pin(async move { record_search(tx, &id, &tenant, &evidence).await })
+            })
+            .await?;
         }
         Ok(())
     }
