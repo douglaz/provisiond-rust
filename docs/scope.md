@@ -64,6 +64,17 @@ the owner's explicit approval and pilot admission.
 [D-109](decisions.md#d-109-capped-internal-pilot-custom-orders),
 [D-110](decisions.md#d-110-hosted-lnvps-invoice-and-traffic-terms).
 
+After every start the engine runs its first resolution sweep and one pass per provider account at
+once, claims no create on an account until a complete pass of its own has run there
+([OPS-15](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/03-operation-lifecycle.md#L377)), and then logs one summary of what needs a
+person. A provider's refusal of a credential stops it for the whole process and records each account
+that uses it; a restart does not try it again until an operator replaces the credential and records the account
+`healthy` ([PRV-41](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/02-provider-contract.md#L1433),
+[API-63](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/04-api-contract.md#L1512)). The [restart journeys](../evidence/m15b/restart-journey-report.json) run this
+against simulators only. Power operations and tenant suspension do not exist here, and the pay-first
+channel has no correlator, so an interrupted pay-first create still needs an operator.
+[D-116](decisions.md#d-116-the-startup-wait-its-summary-and-the-recorded-credential-stop).
+
 LNVPS BTC amounts are recorded in millisatoshis under the `1/1000` identity, with
 no exchange-rate dependency; creates admitted in micro-BTC keep their identity.
 A pay-first order's account, order, invoice, payment and conversion evidence
@@ -537,7 +548,7 @@ amid 20,000 added operations and 200,000 added receipts. Supplemental exact scal
 retain their existing no-work, mixed, protected-alias, unsettled, receiptless and financial-history
 checks; they do not substitute for canonical activation. Eventual retired-history lookup scaling
 is deferred. Preflight offers, temporary-key registration, ordering, pre-acceptance key cleanup
-and deletion share the durable credential stop, with one external permit per entered call and no
+and deletion share the recorded credential stop (D-116), with one external permit per entered call and no
 provider I/O in a store transaction. Other accounts and local negative expiry remain independent.
 Every reached non-clamp deficiency now carries null `clamped_sats`, while actual clamp overflow
 keeps its exact satoshi remainder and native partition. Schema 3 remains the unpublished offline

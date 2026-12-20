@@ -167,6 +167,60 @@ that invoice paid, the engine values it at the rational accepted with the order 
 operator deficiency for it, even after the operation row has been pruned (LDG-39, STO-61). You do
 not need to act again; the billing read below shows the link.
 
+For a pay-first create, choose `absent` only when a provider read shows that no invoice of the order
+can still settle and the payer's own record shows no payment to any of them (PRV-51 step 6). The
+engine refuses it until its own read agrees. An order killed before its invoice was requested
+qualifies once a complete invoice list comes back empty.
+
+## After an engine start
+
+Every start, planned or after a crash, lists each provider account in full before it buys on it
+(OPS-15). Until an account's first complete pass ends, its queued creates stay `queued` with their
+money reserved. Deletes, and creates on other accounts, go ahead. There is no timeout: an account that cannot
+be listed buys nothing until it can.
+
+When every account's first pass has ended, the engine writes one `startup_summary` line to its
+event file. Each field is a list, or `"none"`:
+
+| Field | What it lists | What to do |
+|---|---|---|
+| `needs_reconciliation` | operations whose outcome is uncertain, by id and kind | [Resolve](#resolve-an-operation) each one that does not settle by itself within a few passes. |
+| `unowned_resources` | machines and keys at the provider that the store owns nothing for: the provider's identifier, or a count where that identifier is only a name or fingerprint | See `unowned_provider_key` and `unrecorded_provider_resource` under [Alarms](#alarms). |
+| `open_rate_outages` | open rate-outage deficiencies | Restore the rate source; the cost stays provisional until then. |
+| `invoices_for_payer_review` | creates outside the internal pilot that hold a payable invoice with no payment recorded | Check the payer's record before paying: a payment may already be in flight. |
+| `closed_ordering_channels` | ordering channels closed by the provider, and until when | Wait, or order on another account. |
+| `accounts_waiting` | accounts still not listed in full, with the error kind | `authentication`: see below. Anything else: check the provider. Creates there keep waiting and each later sweep tries again. |
+
+No `startup_summary` within a minute or so of a start means that a first pass is still running, or that the
+engine stopped. Check the unit before anything else.
+
+## Replace a refused provider credential
+
+After one authentication refusal the engine sends nothing more with that credential, on any account
+that uses it, and records each of those accounts `credentials_rejected` (PRV-41). Restarting does not
+try it again. Operations already at the provider keep their evidence and wait.
+
+1. Replace the credential in the engine's credential file ([release](release.md)).
+2. Restart the engine. It still sends nothing: the recorded status stops it.
+3. Record each affected account `healthy`, with a fresh `Idempotency-Key` for each. Take the list
+   from the alarms, one per account. `observed_at` is the time you checked:
+
+   ```sh
+   auth | curl -s -X POST -H @- -H 'Content-Type: application/json' \
+     -H 'Idempotency-Key: healthy-lab-ticket-126' \
+     -d '{"status":"healthy","observed_at":"2027-02-01T09:00:00Z","operator_ref":"ticket-126"}' \
+     "$OP/v1/provider-accounts/lab/actions/record-status" | jq
+   ```
+
+The order matters. An engine that still holds the refused credential keeps its stop in memory, so
+`healthy` without a restart sends nothing. If the new credential is refused too, the
+engine asks once, records the stop again and alarms again.
+
+`record-status` also takes `account_unreachable`, `credentials_rejected` and `terminated`. It is
+refused with `409`, `reason: "state"`, over a status the engine recorded, except for `healthy` and
+`terminated`. `terminated` is final: it stops every meter on the account, releases all its
+reservations and fails its queued work. Record it only when the provider account is lost.
+
 ## Keep or retry a delete episode
 
 A delete that stalls opens an episode (OPS-45/48, API-68). List and read them:
@@ -320,6 +374,7 @@ the next pass, is a new episode with a new `episode_id`.
 | `ledger_audit_mismatch` | The ledger audit found a mismatch and latched new admission off (LDG-70). The latch blocks new admission only: a create admitted before the mismatch can still reach the provider's order call. | Pull the lever on every account that buys before collecting evidence, so a create already queued is refused at its next claim. Do not restart to clear the latch: it persists. Keep the database, collect the audit output, and escalate. Repair is an offline operator task. |
 | `spend_window_ceiling` | A pay-first invoice was refused because it would cross the UTC day or month ceiling (`details.reason`). | Nothing was paid. Decide whether the order should proceed in the next window or be resolved `abandoned`. Change a ceiling only by a reviewed configuration change. |
 | `unowned_provider_key` | A complete account pass found a temporary key the store binds to no operation (`details.provider_account`, `details.registration`, `details.tag`, `details.fingerprint`): a tag alone, a fingerprint-only provider, a lost registration reply or a pruned operation row. The sweep never deletes it. | Check whether the key is still needed, for example by a live machine or an operator. Remove it at the provider by hand if it is not; the episode clears at the next complete pass that no longer lists it. |
+| `provider_credential_refused` | The provider refused the credential this account uses (`details.provider_account`). One line for each account configured with it. The engine sends nothing more on them. It is not an episode: each refusal writes its own line, with its own `episode_id`. | [Replace the credential](#replace-a-refused-provider-credential). |
 | `unrecorded_provider_resource` | A complete account pass listed a billable machine that no `machines` row records (`details.provider_account`, `details.external_id`). It is never auto-attached. | Identify the machine at the provider. Attach it to a tenant only as an operator action, or delete it at the provider; the episode clears when a complete pass no longer lists it unrecorded. |
 
 ## Profile parameters used here

@@ -7662,3 +7662,88 @@ runs at `0f0cf41`, on a clean tree:
   retention;
 - the same-fingerprint retry refusal on a provider that refuses duplicates;
 - a pre-acceptance failed owned deletion reported in error details.
+
+### D-116. The startup wait, its summary and the recorded credential stop
+
+**2026-12-20.** [ADR-0057](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/docs/adr/0057-creates-wait-for-their-accounts-first-complete-pass-after-a-start.md),
+[OPS-15](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/03-operation-lifecycle.md#L377), [PRV-41](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/02-provider-contract.md#L1433),
+[API-63](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/04-api-contract.md#L1512), [WIR-50](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/13-wire-contract.md#L1373),
+[STO-47](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/05-persistence.md#L1324) and [PRV-51](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/02-provider-contract.md#L283) at the pin. This replaces the
+credential digests of [D-106](#d-106-maintenance-after-the-pay-first-lifecycle) and the part of
+[D-55](#d-55-bounded-retirement-terminal-credentials-and-nullable-deficiency-fields) that describes the stop.
+
+**The startup wait.** `startup::Startup` holds the set of accounts on which a pass begun by this
+process has completed. `Engine::claimable_creates` passes that set to the claim query, which leaves
+out creates on any other account, so later work is claimed past them. Nothing is stored, nothing
+times out and no setting controls it. The engine now starts its first resolution sweep and first
+account passes at once instead of after one interval.
+
+- *One loop.* The resolution sweep and the account passes share the periodic checkout, so the
+  first pass begins after the first resolution sweep and a second account's after the first
+  account's. Every provider call is bounded, so a slow sweep delays a first pass by a bounded time.
+  The pool sizes of STO-55 are unchanged.
+- *Keys.* On an account with temporary keys, a throttled key listing leaves the pass incomplete and
+  the wait in force. Any other key-listing failure still lets OPS-32 complete the machine half of
+  the pass, but does not end the wait.
+- *Partial replies.* A listing that is incomplete with no error of its own is reported as kind
+  `provider`.
+
+**The summary.** One `startup_summary` line on the engine's event stream, with OPS-15's six entries
+and nothing else. The transaction reads the store after the generation check and appends the line
+while it still holds that check's lock. The server ends a transaction that sits idle for a second,
+and the lock with it, so the append is bounded at half of that: past the bound the process exits and
+the line is never written late. Plain threads write and time it, because a blocked event stream can
+hold every runtime thread.
+
+OPS-15 "leaves out an account already recorded `terminated`". That is read as the wait for its pass and
+the sixth entry. The first five list every matching row, including one on a terminated account,
+since each still needs a person.
+
+**The credential stop.** `credentials::Credential` is shared by every account configured with one
+credential, compared in memory only. It serializes requests until the provider first accepts the
+credential. A provider `401` sets the stop for the rest of the process. `provider::record_stop` then
+writes `credentials_rejected` with `source: driver_observation` on each of those accounts in one
+transaction, in identifier order, leaving `terminated` rows alone. A whole-transaction repeat writes
+it again over whatever an operator recorded in between. Each provider call first reads the account's
+row in a committed transaction, which is stricter than PRV-41's once per pass and per operation. A request the
+stop prevents is a local `authentication` error marked as not sent: no step, observation or
+resolution is recorded from it.
+
+The process reads one credential per account once, at start (OVR-10c), so replacing it takes a
+restart. A crash between the refusal and its record lets the next start ask once more, which PRV-41
+now accepts. Migration 0014 (schema 14, semantics 5) turns each stored digest into the account's
+own `credentials_rejected` status and drops the column.
+
+**Recording a status.** `POST /v1/provider-accounts/{account}/actions/record-status` is
+implemented. `healthy` and `terminated` are accepted over a status the engine recorded, any other is
+refused `409` `state`. `terminated` is write-once and, in one transaction, records each machine
+gone, releases the account's reservations and fails its unclaimed work.
+
+**Absent before any invoice.** PRV-51 step 6 resolves a create `absent` when no invoice of its order
+can still settle. The engine's resolution read now also covers an order for which it never
+requested an invoice, and then accepts a complete, empty invoice list. Once the request marker is
+committed, an empty list proves nothing and is refused as before.
+
+**What the journeys cannot show here**
+
+- *An engine-settled create.* The pay-first channel declares `correlator: none`, so PRV-33 leaves an
+  interrupted create to the operator, who resolves it `observed` from the retained evidence. CNF-388 asks for a
+  channel with a verified correlator, on which kill points 2 and 3 settle with no operator action.
+- *Power operations and tenant suspension.* Neither exists in this prototype. A delete stands for
+  the power operation, and the suspension run is not done.
+- *The offer refresh in CNF-284's concurrent reads.* The first two reads and the refresh run in two
+  loops. The held request keeps its own loop from reaching the next decision, so the three cannot all
+  be waiting at once. The case shows another component's
+  request waiting behind the held one.
+
+**Evidence**, on loopback fixtures at `a475e81`, on a clean tree, with Rust 1.97.1 and
+PostgreSQL 18.7:
+
+- [restart journeys](../evidence/m15b/restart-journey-report.json): the uninterrupted run, the five
+  kill points, the startup wait and the summary all pass;
+- [startup and credential cases](../evidence/m15b/startup-cases.json): `w6_credential_stop`,
+  `w6_startup_summary` and `w7_lossy` pass;
+- [canary drill](../evidence/m15b/canary-drill-report.json) and
+  [cleanup journeys](../evidence/m15b/cleanup-journeys.json), run again on the new startup order;
+- [control](../evidence/m15b/wait-removed-control.json): with the wait removed in a scratch copy,
+  6 of the 8 journey tests fail, an expected negative demonstration.
