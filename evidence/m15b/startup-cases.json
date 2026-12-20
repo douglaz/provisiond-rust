@@ -6,7 +6,7 @@
     "CNF-388 (subset)"
   ],
   "specification_commit": "31745dc2cb094bfecced4445751dd963e530062e",
-  "implementation_commit": "1a2b7adce8ee6eb24f2a1c6c579852ad7a418c23",
+  "implementation_commit": "3b4ee580b1f76b6b3c9247f5a5a22ac1b07b245e",
   "clean_tree": true,
   "rust": "1.97.1",
   "postgresql": "18.7",
@@ -21,7 +21,7 @@
       "case": "w6_credential_stop",
       "result": "pass",
       "seed": 20261124,
-      "tested_source_sha256": "6ce43c8914d804c9ba45830d421c77c7161e87052a6193a2ff227801cbdd0196",
+      "tested_source_sha256": "847d34ccf5d49d3d7844f77b71c3a248b91fed6ec076e09da45e66c63c98eeb4",
       "shows": "one request on a refused credential shared by two accounts, both recorded and alarmed; a third account keeps passing; the record outlives restarts, a lost acknowledgement, a rolled-back write and supersession; a sweep read, a resolution read and the offer refresh wait behind one held request; a status recorded while a request waits prevents that request",
       "observations": [
         {
@@ -39,7 +39,7 @@
       "case": "w6_startup_summary",
       "result": "pass",
       "seed": 20261124,
-      "tested_source_sha256": "6ce43c8914d804c9ba45830d421c77c7161e87052a6193a2ff227801cbdd0196",
+      "tested_source_sha256": "847d34ccf5d49d3d7844f77b71c3a248b91fed6ec076e09da45e66c63c98eeb4",
       "shows": "no summary from a superseded engine; the generation advance waits while the line is appended; a blocked event stream ends the process; a lost acknowledgement appends no second line",
       "observations": [
         {
@@ -53,7 +53,7 @@
       "case": "w7_lossy",
       "result": "pass",
       "seed": 20261124,
-      "tested_source_sha256": "6ce43c8914d804c9ba45830d421c77c7161e87052a6193a2ff227801cbdd0196",
+      "tested_source_sha256": "847d34ccf5d49d3d7844f77b71c3a248b91fed6ec076e09da45e66c63c98eeb4",
       "shows": "on a restored store a create waits for its account's first complete pass while a delete behind it is claimed, with the recovery incident open",
       "observations": [
         {
@@ -63,11 +63,11 @@
         {
           "event": "w7_lossy_account_window",
           "phase": "later_complete_pass",
-          "elapsed_seconds": 1.1057656229968416
+          "elapsed_seconds": 1.0474347729905276
         },
         {
           "event": "w7_restored_create_waited",
-          "claimed_first": "29968b7b-6ffa-4c02-aa9c-60b9bf68eb86",
+          "claimed_first": "0382fc39-88bb-4d68-9d8b-556f8bb122b3",
           "incident_open": true
         }
       ]
