@@ -391,7 +391,7 @@ class Workflow:
             ssh_public_keys=['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'],
             user_data=None,labels={},provider_options={},runway_seconds=3600,max_commitment_sats=100,acknowledge_purchase=True,**changes)
     def status(self,id):return self.h.sql(f"SELECT status FROM provisiond.operations WHERE id='{id}'")
-    def wait_status(self,id,value):eventually(lambda:self.status(id)==value)
+    def wait_status(self,id,value,seconds=20):eventually(lambda:self.status(id)==value,seconds)
     def operation_reads(self,t,op,kind=None,retryable=False,details=None):
         """WIR-9/9b/10/10b/26, API-51, DOM-17: equal advice on both HTTP reads."""
         detail=self.request('GET','/v1/operations/'+op,tenant=t)

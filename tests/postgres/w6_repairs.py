@@ -64,6 +64,9 @@ def stable_window(w):
 def visibility_money(w):
     """OPS-33 release is local; PRV-36 continues to forbid early reads."""
     from w6 import lost,proof,one_purchase,eligible
+    # A sweep first reads every unresolved operation the phase's earlier cases left. On a busy machine that
+    # can pass the ordinary 20 s fixture wait; no requirement bounds it.
+    sweep=60
     t,_,op,hold=lost(w,'repair-visibility',resource=True,search='incomplete')
     account=t['account']
     # A retained ordinary sample, rather than changing the declared bound.
@@ -78,7 +81,7 @@ def visibility_money(w):
     received=len(external(w,op));p=w.start_engine()
     # A completed resolution sweep includes the local bookkeeping. Observe it instead of cutting off a busy phase after
     # an assumed 1.4 seconds, before its first bookkeeping transaction finishes.
-    eventually(lambda:events(p,'resolution_sweep_complete'));w.stop_engine()
+    eventually(lambda:events(p,'resolution_sweep_complete'),sweep);w.stop_engine()
     after=snapshot(w,op)
     trace(w,op,'healthy expiry before effective provider-read window',before=before,after=after,effective_seconds=effective,injected_sample_seconds=120)
     assert after['commitment']['state']=='closed' and after['commitment']['reserved_sats']==0,'R2 OPS-33 healthy expiry independent of visibility'
@@ -88,18 +91,18 @@ def visibility_money(w):
     # This control uses a separate real lost purchase; do not reopen a commitment.
     t2,_,op2,barrier=lost(w,'repair-progress',search='in_progress')
     eligible(w,op2);w.start_engine();barrier.unlink()
-    eventually(lambda:any(e.get('evidence',{}).get('in_progress') for e in w.events('engine','resolution_search') if e['operation']==op2))
+    eventually(lambda:any(e.get('evidence',{}).get('in_progress') for e in w.events('engine','resolution_search') if e['operation']==op2),sweep)
     # The search trace precedes its store transaction. Establish retained
     # positive knowledge before the controlled stop tests its survival.
-    eventually(lambda:snapshot(w,op2)['operation']['error']['details'].get('reconciliation',{}).get('in_progress') is True)
+    eventually(lambda:snapshot(w,op2)['operation']['error']['details'].get('reconciliation',{}).get('in_progress') is True,sweep)
     w.h.event('w6_repair_in_progress_durable',operation=op2,snapshot=snapshot(w,op2))
     w.stop_engine();w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '130 seconds' WHERE id='{op2}'; UPDATE provisiond.provider_account_status SET status='account_unreachable' WHERE provider_account='{t2['account']}'")
     w.start_engine();time.sleep(1.2);w.stop_engine()
     assert snapshot(w,op2)['commitment']['reserved_sats']==43
     w.h.sql(f"UPDATE provisiond.provider_account_status SET status='healthy' WHERE provider_account='{t2['account']}'")
-    proof(w,op2,search='normal');eligible(w,op2);w.start_engine();w.wait_status(op2,'succeeded');w.stop_engine();one_purchase(w,op2)
+    proof(w,op2,search='normal');eligible(w,op2);w.start_engine();w.wait_status(op2,'succeeded',sweep);w.stop_engine();one_purchase(w,op2)
     # The released original attaches later under OPS-36, with exclusion settled.
-    proof(w,op,search='normal');eligible(w,op);w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
+    proof(w,op,search='normal');eligible(w,op);w.start_engine();w.wait_status(op,'succeeded',sweep);w.stop_engine()
     assert not snapshot(w,op)['exclusions'];one_purchase(w,op)
     from w5 import restore_resource
     restore_resource(w,t)
