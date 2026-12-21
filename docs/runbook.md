@@ -197,13 +197,23 @@ engine stopped. Check the unit before anything else.
 ## Replace a refused provider credential
 
 After one authentication refusal the engine sends nothing more with that credential, on any account
-that uses it, and records each of those accounts `credentials_rejected` (PRV-41). Restarting does not
-try it again. Operations already at the provider keep their evidence and wait.
+that uses it, and records each of those accounts `credentials_rejected` (PRV-41). Once that is
+recorded, restarting does not try the credential again. If the engine exits before the record commits,
+the next start can present it once more. Operations already at the provider keep their evidence and wait.
 
-1. Replace the credential in the engine's credential file ([release](release.md)).
+1. Replace the credential at its source. For an LNVPS account that is the signing key the engine reads
+   once, at start, from the file named by the account's `credential_name` in the directory systemd
+   names in `CREDENTIALS_DIRECTORY` ([release](release.md)). Change the file that the engine unit's
+   `LoadCredential=` line for that name copies in; the shipped unit has no such line, so a deployment
+   adds it. The provider simulator has no credential.
 2. Restart the engine. It still sends nothing: the recorded status stops it.
 3. Record each affected account `healthy`, with a fresh `Idempotency-Key` for each. Take the list
-   from the alarms, one per account. `observed_at` is the time you checked:
+   from the alarms, one per account. The schema 14 migration stops accounts without an alarm: take
+   those from `accounts_waiting` in the first [startup summary](#after-an-engine-start), which lists every
+   stopped account with the error kind `authentication`. An account whose credential was never refused
+   needs only to be recorded `healthy`, followed by the restart if one is needed: an engine that has
+   met no refusal of that credential takes the account up again by itself. `observed_at` is the time you
+   checked:
 
    ```sh
    auth | curl -s -X POST -H @- -H 'Content-Type: application/json' \

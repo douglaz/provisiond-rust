@@ -69,8 +69,9 @@ once, each in a loop of its own so that none waits for another account's provide
 create on an account until a complete pass of its own has run there
 ([OPS-15](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/03-operation-lifecycle.md#L377)), and then logs one summary of what needs a
 person. A provider's refusal of a credential stops it for the whole process and records each account
-that uses it; a restart does not try it again until an operator replaces the credential and records the account
-`healthy` ([PRV-41](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/02-provider-contract.md#L1433),
+that uses it; once that record commits, a restart does not try it again until an operator replaces the
+credential and records the account `healthy`. A process that exits before the record commits lets the
+next start present the credential once more ([PRV-41](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/02-provider-contract.md#L1433),
 [API-63](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/04-api-contract.md#L1512)). The [restart journeys](../evidence/m15b/restart-journey-report.json) run this
 against simulators only. Power operations and tenant suspension do not exist here, and the pay-first
 channel has no correlator, so an interrupted pay-first create still needs an operator.

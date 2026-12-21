@@ -7699,8 +7699,9 @@ account passes at once instead of after one interval.
   recording. A create whose machine was found settles whatever the window. A deferral weakens
   nothing stored: a deferred create keeps the earlier positive match and charge evidence, so a
   deferred empty search leaves that match in place for the negative-window release check (OPS-33).
-  A charge becomes a deficiency only when a direct read confirms its resource gone (LDG-39, LDG-67):
-  a create settled `absent` on an empty search books none, whatever an earlier search reported.
+  For an invoiced-later create resolved `absent` by the sweep, a setup fee or first-unit charge becomes
+  a deficiency only when a direct read confirms the charged resource is gone (LDG-39, LDG-67). An empty
+  search books neither deficiency.
   A deferred delete records its attempt.
 - *Keys.* On an account with temporary keys, a throttled key listing leaves the pass incomplete and
   the wait in force. Any other key-listing failure still lets OPS-32 complete the machine half of
