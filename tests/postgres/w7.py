@@ -756,6 +756,9 @@ def close_terminated(w):
                      dict(status='terminated', observed_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                           operator_ref='fixture-termination'), 'close-terminated-status')
     assert snapshot(w, create)['commitment']['state'] == 'open'
+    # OPS-15: model a restored running row from before the dispatch marker.
+    h.sql(f"UPDATE provisiond.operations SET status='running', about_to_order_at=NULL, "
+          f"mutation_wait_ended_at=NULL, error=NULL WHERE id='{create}'")
     incident = new_incident(w)
     eventually(lambda: h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents WHERE id='{incident}'") == 't')
     eventually(lambda: h.sql(f"SELECT provider_account FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND second_completed_at IS NOT NULL") in {'sim-a', 'sim-b'} - {account})
@@ -763,17 +766,34 @@ def close_terminated(w):
                    for e in trace_events(w.engine.log))
     blocked = operator(w, 'close', incident, ok=False)
     assert blocked.returncode != 0 and record(w)['id'] == incident
+    assert account in blocked.stderr and 'outstanding recovery work' in blocked.stderr
     assert snapshot(w, create)['commitment']['state'] == 'open'
+
+    # OPS-33: age the wait-end instant and let the sweep release the money.
+    h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' "
+          f"WHERE id='{create}'")
+    eventually(lambda: snapshot(w, create)['commitment']['state'] == 'closed')
+    pending = snapshot(w, create)
+    assert pending['operation']['status'] == 'needs_reconciliation'
+    assert pending['operation']['about_to_order_at'] is None
+    assert pending['operation']['resolution'] is None
+    assert h.sql(f"SELECT count(*) FROM provisiond.machines WHERE provider_account='{account}'") == '0'
+    blocked = operator(w, 'close', incident, ok=False)
+    assert blocked.returncode != 0, 'STO-56 unresolved create still blocks close after OPS-33 release'
+    assert record(w)['id'] == incident
+    assert account in blocked.stderr and 'outstanding recovery work' in blocked.stderr
 
     account_operator(w, f'/v1/operations/{create}/actions/resolve',
                      dict(resolution='absent', operator_ref='fixture-confirmed-absent'), 'close-terminated-resolve')
-    assert snapshot(w, create)['commitment']['state'] == 'closed'
+    settled = snapshot(w, create)
+    assert settled['operation']['resolution'] == 'absent'
+    assert settled['commitment']['state'] == 'closed'
     operator(w, 'close', incident)
     assert record(w) is None
-    assert account in blocked.stderr and 'outstanding recovery work' in blocked.stderr
     assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND provider_account='{account}'") == '0'
     h.event('w7_causal_trace', scenario=w.case, incident=incident, provider_account=account,
-            refused_with_open_commitment=True, resolved_by_operator=True,
+            refused_with_open_commitment=True, refused_after_commitment_release=True,
+            dispatch_marker_missing=True, resolved_by_operator=True,
             closed_without_terminated_account_pass=True)
 
 

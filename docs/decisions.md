@@ -7789,12 +7789,13 @@ PostgreSQL 18.7:
 
 ### D-117. Recovery close on an account terminated before the incident
 
-[STO-56](https://github.com/douglaz/provisiond/blob/5edb359a61e59a491bf016a970246f1bc4b27d8b/05-persistence.md#L1603)
+[STO-56](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/05-persistence.md#L1603)
 allows a missing second pass only when the retained account was recorded `terminated` before
 the restore instant, with no outstanding recovery work. Use the write-once row's `updated_at` as
 the recording instant. At close, check for machines that are not gone, open commitments on
-machines or operations, and unresolved creates that may have been dispatched. The prototype
-has no separate billable attachments. The machine table lock orders late attachments with the
+machines or operations, and unresolved creates that may have been dispatched.
+A create quarantined by recovery remains potentially dispatched until resolved, including when its stored dispatch marker is null or its commitment has been released.
+The prototype has no separate billable attachments. The machine table lock orders late attachments with the
 close. An account with a missing requirement is named in the refusal along with its unmet reason.
 No pass mark or observation is written for a skipped account.
 
@@ -7802,5 +7803,8 @@ On Rust 1.97.1 and PostgreSQL 18.7,
 `python3 tests/postgres/harness.py --phase w7 --case w7_close_terminated --jobs 1 --seed 20261124`
 exited 1 with the test on `7fc5d30` and 0 with the close fix. The fixture uses the status and
 resolution operator verbs, promotes the standby and completes the other account's second pass.
-The first close is refused while the dispatched create is unresolved and its commitment open.
+The fixture also models a retained running create from before its dispatch marker. Recovery
+quarantines it, then close refuses and names the account both before and after the OPS-33 sweep
+releases its commitment. With this extension on `7be275c`, the case exited 1 because the second
+close attempt succeeded. With the corrected guard, the same command exited 0.
 After recorded absence, the close succeeds and the terminated account still has no pass mark.

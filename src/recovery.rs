@@ -272,9 +272,11 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
         "step 3 and wall-clock grace must complete before close"
     );
     // STO-56 (D-117): a prior terminal account with no work needs no second
-    // inspection. Read its current obligations without writing a sweep mark.
-    let accounts = tx.rows(
-        "WITH missing_pass AS (
+    // inspection. Recovery can quarantine a create whose dispatch marker was
+    // lost, and OPS-33 can release its commitment before resolution.
+    let accounts = tx
+        .rows(
+            "WITH missing_pass AS (
             SELECT a.account, s.status,
                    s.source='operator_record' AND s.updated_at<r.restore_instant AS recorded_before,
                    EXISTS(SELECT 1 FROM provisiond.machines m
@@ -286,8 +288,8 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
                              LEFT JOIN provisiond.commitments c ON c.id=o.commitment_id
                              WHERE o.provider_account=a.account
                                AND (c.state='open' OR (o.kind='create'
-                                    AND o.status IN ('running','needs_reconciliation')
-                                    AND o.resolution IS NULL AND o.about_to_order_at IS NOT NULL))) AS outstanding
+                                    AND o.status IN ('queued','running','needs_reconciliation')
+                                    AND o.resolution IS NULL))) AS outstanding
             FROM provisiond.provider_accounts a
             CROSS JOIN provisiond.recovery_incidents r
             LEFT JOIN provisiond.provider_account_status s ON s.provider_account=a.account
@@ -303,8 +305,10 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
         END
         FROM missing_pass
         WHERE status IS DISTINCT FROM 'terminated' OR recorded_before IS NOT TRUE OR outstanding
-        ORDER BY account", &[&id]
-    ).await?;
+        ORDER BY account",
+            &[&id],
+        )
+        .await?;
     ensure!(
         accounts.is_empty(),
         "STO-56 account obligations remain unsatisfied: {}",
