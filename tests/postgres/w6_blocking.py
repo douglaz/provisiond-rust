@@ -102,7 +102,9 @@ def credential(w,site):
     assert p.poll() is None,p.error.read_text()
     eventually(lambda:any(e['stage']=='authentication_rejected' and e['command']==op and e['path']==site for e in w.external()['events'][before:]))
     w.wait_status(op,'failed')
-    # OPS-15: a stop recorded before the account's first complete pass leaves its creates waiting.
+    # OPS-15: a stop recorded before the account's first complete pass leaves its creates waiting. The
+    # summary follows every account's first pass, so by then this one has ended or been stopped.
+    eventually(lambda:events(p,'startup_summary'),60)
     waits=not any(e['provider_account']==account for e in events(p,'startup_wait_ended'))
     assert site=='/delete' or not waits
     if not waits:eventually(lambda:w.status(queued) in ('failed','succeeded','needs_reconciliation'))

@@ -70,9 +70,9 @@ def visibility_money(w):
     t,_,op,hold=lost(w,'repair-visibility',resource=True,search='incomplete')
     account=t['account']
     # A retained ordinary sample, rather than changing the declared bound.
-    w.h.sql(f"INSERT INTO provisiond.provider_observations VALUES('{account}','{uuid.uuid4()}',clock_timestamp()-interval '120 seconds',clock_timestamp())")
+    w.h.sql(f"INSERT INTO provisiond.provider_observations VALUES('{account}','{uuid.uuid4()}',clock_timestamp()-interval '240 seconds',clock_timestamp())")
     effective=float(w.h.sql(f"SELECT greatest(1,COALESCE(max(extract(epoch FROM observed_at-dispatched_at)),0)) FROM provisiond.provider_observations WHERE provider_account='{account}'"))
-    assert effective>=120
+    assert effective>=240
     w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '54 seconds' WHERE id='{op}'")
     w.start_engine();hold.unlink();time.sleep(1.3)
     before=snapshot(w,op);assert before['commitment']['reserved_sats']==43
@@ -83,8 +83,9 @@ def visibility_money(w):
     # an assumed 1.4 seconds, before its first bookkeeping transaction finishes.
     eventually(lambda:events(p,'resolution_sweep_complete'),sweep);w.stop_engine()
     after=snapshot(w,op)
-    trace(w,op,'healthy expiry before effective provider-read window',before=before,after=after,effective_seconds=effective,injected_sample_seconds=120)
+    trace(w,op,'healthy expiry before effective provider-read window',before=before,after=after,effective_seconds=effective,injected_sample_seconds=240)
     assert after['commitment']['state']=='closed' and after['commitment']['reserved_sats']==0,'R2 OPS-33 healthy expiry independent of visibility'
+    assert w.h.sql(f"SELECT c.closed_at<o.mutation_wait_ended_at+{effective}*interval '1 second' FROM provisiond.commitments c JOIN provisiond.operations o ON o.commitment_id=c.id WHERE o.id='{op}'")=='t','R2 released before the visibility window'
     assert after['operation']['status']=='needs_reconciliation' and len(after['exclusions'])==1
     assert not any(e.get('resolution') for e in external(w,op)[received:] if e['stage']=='request_received')
     # Positive matched-in-progress knowledge survives local expiry while unhealthy.
@@ -96,7 +97,7 @@ def visibility_money(w):
     # positive knowledge before the controlled stop tests its survival.
     eventually(lambda:snapshot(w,op2)['operation']['error']['details'].get('reconciliation',{}).get('in_progress') is True,sweep)
     w.h.event('w6_repair_in_progress_durable',operation=op2,snapshot=snapshot(w,op2))
-    w.stop_engine();w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '130 seconds' WHERE id='{op2}'; UPDATE provisiond.provider_account_status SET status='account_unreachable' WHERE provider_account='{t2['account']}'")
+    w.stop_engine();w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '250 seconds' WHERE id='{op2}'; UPDATE provisiond.provider_account_status SET status='account_unreachable' WHERE provider_account='{t2['account']}'")
     w.start_engine();time.sleep(1.2);w.stop_engine()
     assert snapshot(w,op2)['commitment']['reserved_sats']==43
     w.h.sql(f"UPDATE provisiond.provider_account_status SET status='healthy' WHERE provider_account='{t2['account']}'")
