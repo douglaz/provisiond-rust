@@ -185,10 +185,12 @@ impl Engine {
      let reported=error.downcast_ref::<Error>();
      let mut error=reported.cloned().unwrap_or_else(||Error::new("internal","worker could not complete",true,json!({})));
      let dispatched=execution.dispatched.load(Ordering::Acquire);
-     let unsent=provider::was_not_sent(&error)||(!dispatched&&reported.is_none());
+     let accepted=error.0["details"]["accepted"]==true;
+     // PRV-5: an unsent verification read cannot undo acceptance of the earlier mutation.
+     let unsent=(provider::was_not_sent(&error)&&!accepted)||(!dispatched&&reported.is_none());
      // PRV-5/OPS-11: keep the driver's status and acceptance evidence through settlement.
      let uncertain_kind=provider::uncertain_failure(&error.0);
-     let ambiguous=dispatched&&!unsent&&(uncertain_kind||provider::acceptance_unknown(&error.0)||error.0["details"]["accepted"]==true);
+     let ambiguous=dispatched&&!unsent&&(uncertain_kind||provider::acceptance_unknown(&error.0)||accepted);
      if !dispatched && uncertain_kind {error.0["retryable"]=json!(true);}
      if ambiguous{error.0["retryable"]=json!(false);error.0["details"]["attempted"]=json!(if claim.kind=="delete" {"delete_machine"}else{"create_machine"});}
      *outcome.lock().expect("outcome")=Some(if claim.kind=="delete" && !unsent {Outcome::DeleteFailure{error:error.0}} else {Outcome::Settled{status:if ambiguous{"needs_reconciliation"}else{"failed"}.into(),result:Value::Null,error:error.0}});

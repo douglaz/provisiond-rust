@@ -293,6 +293,30 @@ class CleanupJourneyTests(unittest.TestCase):
                                  for e in w.external()['events']))
             self.assertEqual(w.status(op), 'failed')
 
+    def test_accepted_order_survives_unsent_verification(self):
+        # OPS-11/PRV-5: refusal to send a verification read preserves known order acceptance.
+        with cleanup_workflow() as w:
+            tenant = funded(w, 'accepted-order')
+            reply = w.h.root / 'provider' / 'hold-after-create'
+            reply.touch()
+            try:
+                op = w.request('POST', '/v1/machines', w.create_body(tenant), tenant,
+                               'accepted-order', status=202)['id']
+                def order_events():
+                    return [e for e in w.external()['events'] if e.get('command') == op]
+
+                eventually(lambda: any(e['stage'] == 'resource_created' for e in order_events()))
+                w.h.sql(f"UPDATE provisiond.provider_account_status SET status='credentials_rejected' "
+                        f"WHERE provider_account='{ACCOUNT}'")
+            finally:
+                reply.unlink()
+            eventually(lambda: w.status(op) not in ('queued', 'running'))
+            state = operation_state(w, op)
+            self.assertFalse(any(e.get('path') == '/search' for e in order_events()))
+            self.assertTrue(state['operation']['error']['details']['accepted'])
+            self.assertEqual(state['operation']['status'], 'needs_reconciliation')
+            self.assertEqual([c['state'] for c in state['commitments']], ['open'])
+
     def test_cnf303_kill_before_key_binding(self):
         # PRV-9/OPS-15: the provider registered the key, but the store has no binding at the kill.
         with cleanup_workflow() as w:
