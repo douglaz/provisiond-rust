@@ -248,6 +248,15 @@ async fn run(
     .await
     {
         Ok(key) => key,
+        // OPS-11/PRV-5: an unconfirmed step-9 key upload leaves the create ambiguous.
+        // A known key registration never establishes acceptance of the unpaid order.
+        Err(error)
+            if error
+                .downcast_ref::<Error>()
+                .is_some_and(|error| crate::provider::acceptance_unknown(&error.0)) =>
+        {
+            return disposition(error, None);
+        }
         Err(error) => return disposition(error, Some(false)),
     };
     let args = match terms.template {

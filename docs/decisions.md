@@ -7793,7 +7793,7 @@ Set `PROVISIOND_HARNESS_ROOT` to an absolute private run directory outside `/tmp
 
 ### D-117. Recovery close on an account terminated before the incident
 
-[STO-56](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/05-persistence.md#L1608)
+[STO-56](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/05-persistence.md#L1608)
 allows a missing second pass for an account whose operator-recorded `terminated` status
 was read from the restored store at incident establishment, with no outstanding recovery work.
 Store that account set in `history_evidence.terminated_at_establishment` in the establishing
