@@ -645,7 +645,9 @@ def skipped_passes(w,p,op,account,**complete):
     restored for the search after."""
     import uuid
     from harness import eventually
-    eventually(lambda:[e for e in events(p,'resolution_search') if e['operation']==op])
+    first=eventually(lambda:[e for e in events(p,'resolution_search') if e['operation']==op])[0]['evidence']
+    assert (first['matches'],first['authoritative'],first['single_match'])==(2,False,False), (
+        'OPS-27/33 two identities in a partial search do not establish a single match',first)
     w.h.sql(f"INSERT INTO provisiond.provider_observations SELECT provider_account,'{uuid.uuid4()}',clock_timestamp()-(clock_timestamp()-COALESCE(mutation_wait_ended_at,updated_at)+interval '25 seconds'),clock_timestamp() FROM provisiond.operations WHERE id='{op}' AND provider_account='{account}'")
     w.h.event('w6_forced_window',operation=op,sample_seconds='age since wait end plus 25',basis='one recorded sample widens the account window after the first search; declaration and ordinary bounds unchanged')
     proof(w,op,**complete)

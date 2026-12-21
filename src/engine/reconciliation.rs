@@ -905,10 +905,13 @@ impl Engine {
         } else {
             json!(progress_channels)
         };
-        // OPS-27/33: use positive evidence from authoritative replies even when
-        // another channel is unanswered. Full coverage is needed for an empty verdict.
-        let single_match = if !complete_matches.is_empty() || can_resolve {
-            complete_matches.len() == 1
+        // OPS-27/33: one exact resource from an authoritative reply protects its
+        // commitment while another channel is unanswered. An incomplete reply
+        // can still report a competing identity, so count all exact resources here.
+        let single_match = if confirmed_duplicate {
+            false
+        } else if can_resolve || complete_matches.len() == 1 && resources.len() == 1 {
+            resources.len() == 1
         } else {
             previous["single_match"] == true
                 || previous["authoritative"] == true && previous["matches"] == 1
