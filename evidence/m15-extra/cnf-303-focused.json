@@ -1,0 +1,29 @@
+{
+  "items": [
+    "CNF-303 (subset)"
+  ],
+  "specification_commit": "fb29c9a22ec7051646ae1c13ee31f486d730d8dc",
+  "implementation_commit": "fddb36913dc19f3dfa35251fbfd173e378fcdc6f",
+  "clean_tree": true,
+  "command": "python3 -m unittest discover -v -s tests/postgres -p test_cleanup_journey.py -k cnf303",
+  "fixture": "Loopback provider simulator and private PostgreSQL",
+  "rust": "1.97.1",
+  "postgresql": "18.7",
+  "exit_status": 0,
+  "wall_seconds": 71.67,
+  "result": "pass",
+  "tests": [
+    {
+      "test": "test_cnf303_fingerprint_provider_never_binds",
+      "result": "pass"
+    },
+    {
+      "test": "test_cnf303_kill_before_key_binding",
+      "result": "pass"
+    },
+    {
+      "test": "test_cnf303_unbound_registrations_are_kept_and_reported",
+      "result": "pass"
+    }
+  ]
+}
