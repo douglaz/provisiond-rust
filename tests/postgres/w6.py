@@ -871,6 +871,9 @@ def cnf281_uncovered(w,account,arm,search):
         aged=age_past_search_windows(w,op)
         p=w.start_engine();hold.unlink()
         eventually(lambda:events(p,'resolution_sweep_complete'))
+        # A sweep can attach an earlier arm's machine late and queue its cleanup. A stop inside that delete
+        # leaves the machine recorded but gone, and the next arm's held reads then keep its pass incomplete.
+        eventually(lambda:w.h.sql(f"SELECT count(*) FROM provisiond.operations WHERE provider_account='{account}' AND kind='delete' AND status IN ('queued','running')")=='0')
         w.stop_engine()
         final=snapshot(w,op)
         journal=w.external()
