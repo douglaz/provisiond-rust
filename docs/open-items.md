@@ -4,7 +4,7 @@ How much of the checklist that a first pilot needs is demonstrated here, read fr
 [conformance map](conformance-map.md) on 2026-12-20. It counts records and judges no item's difficulty.
 
 On 2026-12-15 the checklist's 264 items were sorted for the pilot: 213 to be demonstrated first, 40 that
-may wait under [OVR-20](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/00-overview.md#L368),
+may wait under [OVR-20](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/00-overview.md#L368),
 and 11 that do not apply to it. The sort was not redone.
 
 ## The 213 required first
@@ -66,18 +66,18 @@ These apply to the pilot and are not in the 213. The state is the map's.
 
 | Item | What it asserts | State in the map |
 |---|---|---|
-| [CNF-375](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5059) | A pay-first create is paid outside the engine and charges a customer only when paid and delivered | not implemented |
-| [CNF-376](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5113) | A first-contact account record is the driver's own request and creates nothing else | not implemented |
-| [CNF-377](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5126) | A throttle limit has a distinct declared and disclosed bound | implemented |
-| [CNF-378](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5134) | Traffic admission follows the dated throttle terms | implemented |
-| [CNF-379](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5143) | The invoice ceiling uses the claim-rechecked native price and hard cap | implemented |
-| [CNF-380](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5157) | The single-source EUR basis stays inside the opted-in pilot | implemented |
-| [CNF-381](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5182) | The opt-in's payable invoices stop at the UTC day ceiling | implemented |
-| [CNF-382](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5199) | The month ceiling holds across days, restarts and a promotion | implemented |
-| [CNF-385](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5289) | A billing read keeps each pay-first order's attribution, and a payment discharges only its own order | implemented |
-| [CNF-386](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5312) | The offline canary drill ends with an empty account and balanced books on each of five paths | partial |
-| [CNF-387](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5352) | One complete pass removes an owned settled key, and keeps and reports a key no record owns | implemented |
-| [CNF-388](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/10-conformance-checklist.md#L5377) | A restart converges each provider account before it buys on it, and says what needs a person | partial |
+| [CNF-375](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5062) | A pay-first create is paid outside the engine and charges a customer only when paid and delivered | not implemented |
+| [CNF-376](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5116) | A first-contact account record is the driver's own request and creates nothing else | not implemented |
+| [CNF-377](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5129) | A throttle limit has a distinct declared and disclosed bound | implemented |
+| [CNF-378](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5137) | Traffic admission follows the dated throttle terms | implemented |
+| [CNF-379](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5146) | The invoice ceiling uses the claim-rechecked native price and hard cap | implemented |
+| [CNF-380](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5160) | The single-source EUR basis stays inside the opted-in pilot | implemented |
+| [CNF-381](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5185) | The opt-in's payable invoices stop at the UTC day ceiling | implemented |
+| [CNF-382](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5202) | The month ceiling holds across days, restarts and a promotion | implemented |
+| [CNF-385](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5292) | A billing read keeps each pay-first order's attribution, and a payment discharges only its own order | implemented |
+| [CNF-386](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5315) | The offline canary drill ends with an empty account and balanced books on each of five paths | partial |
+| [CNF-387](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5355) | One complete pass removes an owned settled key, and keeps and reports a key no record owns | implemented |
+| [CNF-388](https://github.com/douglaz/provisiond/blob/a2c9cf354e20bfe17e652572cc13564a07812334/10-conformance-checklist.md#L5380) | A restart converges each provider account before it buys on it, and says what needs a person | partial |
 
 CNF-383 and CNF-384 were also added. They need a second provider account, so they do not apply to a
 pilot on one account. The map marks both `implemented`.

@@ -137,7 +137,12 @@ pub async fn establish(store: &Store, request: Establish) -> Result<Value> {
             "STO-56 current predecessor mismatch; keep components stopped"
         );
         tx.rows("UPDATE provisiond.recovery_incidents SET closed_at=transaction_timestamp() WHERE closed_at IS NULL RETURNING id", &[]).await?;
-        let rows = tx.rows("INSERT INTO provisiond.recovery_incidents(id,restore_instant,history_evidence_ref,history_evidence,supersedes_incident_id,rederivation_seconds,derivation_gap) VALUES($1::text::uuid,transaction_timestamp(),$2,$3::text::jsonb,$4::text::uuid,$5,$6) RETURNING to_jsonb(recovery_incidents)::text",
+        // STO-56: snapshot retained terminations in the same write that establishes the incident.
+        let rows = tx.rows("INSERT INTO provisiond.recovery_incidents(id,restore_instant,history_evidence_ref,history_evidence,supersedes_incident_id,rederivation_seconds,derivation_gap)
+            VALUES($1::text::uuid,transaction_timestamp(),$2,$3::text::jsonb || jsonb_build_object(
+                'terminated_at_establishment', (SELECT COALESCE(jsonb_agg(provider_account ORDER BY provider_account),'[]'::jsonb)
+                FROM provisiond.provider_account_status WHERE status='terminated' AND source='operator_record')),
+                $4::text::uuid,$5,$6) RETURNING to_jsonb(recovery_incidents)::text",
             &[&request.id,&evidence["reference"].as_str(),&evidence.to_string(),&request.predecessor,&request.rederivation_seconds,&request.derivation_gap]).await?;
         tx.rows("UPDATE provisiond.operations SET restore_markers_untrusted=true WHERE kind IN ('install','rescue_inventory') AND status IN ('queued','running','needs_reconciliation') RETURNING id", &[]).await?;
         if crate::store::test_defect("w7_supersession_inherits") && request.predecessor.is_some() {
@@ -278,7 +283,7 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
         .rows(
             "WITH missing_pass AS (
             SELECT a.account, s.status,
-                   s.source='operator_record' AND s.updated_at<r.restore_instant AS recorded_before,
+                   (r.history_evidence->'terminated_at_establishment') ? a.account AS recorded_before,
                    EXISTS(SELECT 1 FROM provisiond.machines m
                           WHERE m.provider_account=a.account AND m.state<>'deleted')
                    OR EXISTS(SELECT 1 FROM provisiond.commitments c

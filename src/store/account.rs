@@ -27,8 +27,8 @@ impl Transaction {
         let row = rows.first().context("configured account status")?;
         let (old, source): (String, String) = (row.get(0), row.get(1));
         *before = json!(old);
-        // API-63: a termination is write-once. A status the driver itself reported stands, except
-        // that PRV-41's stop observes a credential and not the account.
+        // STO-47/WIR-50: termination and its recording instant are write-once. A status the driver
+        // itself reported stands, except that PRV-41's stop observes a credential.
         if old == "terminated"
             || source == "driver_observation" && !matches!(status, "healthy" | "terminated")
         {
