@@ -90,15 +90,15 @@ async fn record_search(
     tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp(),error=jsonb_set(error,'{details}',COALESCE(error->'details','{}')||jsonb_build_object('reconciliation', $2::text::jsonb,'provider_identifiers',COALESCE(error->'details'->'provider_identifiers','{}')||jsonb_build_object('reconciliation',$3::text::jsonb))),updated_at=CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN clock_timestamp() ELSE updated_at END,revision=revision+CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN 1 ELSE 0 END WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id,&evidence.to_string(),&ids]).await?;
     Ok(())
 }
-/// OPS-33: what a deferred settlement stores. It weakens nothing stored: an earlier single match
-/// stays for the negative-window release, and an earlier charge stays on the record.
+/// OPS-33: what a deferred settlement stores. It weakens nothing stored: `single_match` keeps an
+/// earlier match for the negative-window release, `matches` says what this search found, and an
+/// earlier charge stays on the record.
 fn deferred_evidence(previous: &Value, evidence: &Value) -> Value {
     let mut kept = evidence.clone();
     if kept["matches"] == 0
         && (previous["single_match"] == true
             || previous["authoritative"] == true && previous["matches"] == 1)
     {
-        kept["matches"] = json!(1);
         kept["single_match"] = json!(true);
     }
     for field in ["setup_fee_charged", "first_unit_charged"] {

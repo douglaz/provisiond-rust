@@ -602,14 +602,14 @@ class StartupTests(unittest.TestCase):
             self.assertEqual([w.status(op) for op in (delete, create, present)], ['needs_reconciliation'] * 3)
             self.assertEqual(w.h.sql(f"""SELECT resolution_attempted_at IS NOT NULL FROM provisiond.operations
                 WHERE id='{delete}'"""), 't')
-            def kept_evidence():
+            def kept_evidence(matches):
                 self.assertEqual(snapshot(w, create)['commitment']['state'], 'open')
                 kept = json.loads(w.h.sql(f"""SELECT error->'details'->>'reconciliation' FROM provisiond.operations
                     WHERE id='{create}'"""))
                 self.assertEqual({k: kept[k] for k in ('matches', 'single_match', 'setup_fee_charged', 'first_unit_charged')},
-                                 dict(matches=1, single_match=True, setup_fee_charged=True, first_unit_charged=True))
+                                 dict(matches=matches, single_match=True, setup_fee_charged=True, first_unit_charged=True))
                 self.assertIn(made['external_id'], kept['provider_identifiers'])
-            kept_evidence()
+            kept_evidence(1)
             # OPS-33: deferred again on a search that no longer finds the machine, the create keeps that
             # match, and the negative window releases nothing.
             kill_engine(w)
@@ -628,7 +628,7 @@ class StartupTests(unittest.TestCase):
             recorded = [e['deferred'] for e in events(w.engine, 'resolution_recorded') if e['operation'] == create]
             self.assertEqual((searched, recorded), ([0], [True]))
             self.assertEqual(w.status(create), 'needs_reconciliation')
-            kept_evidence()
+            kept_evidence(0)
             # LDG-39/67: settled on an empty search, the create books no deficiency; the other create's
             # machine, read present, is observed and books none either.
             kill_engine(w)
