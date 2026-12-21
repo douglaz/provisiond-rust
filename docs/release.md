@@ -333,11 +333,13 @@ Before this procedure, or any start of a component, uses a database that a build
    contract step. Schema-8 binaries refuse schema 9. Schema 14 replaces the stored digests of refused
    LNVPS credentials with the recorded status. A digest does not say which other labels share the
    credential, so if any exists the migration records every LNVPS account that is not `terminated` as
-   `credentials_rejected`. The migration raises no `provider_credential_refused` alarm. The full list is
-   in the first `startup_summary` after it, under `accounts_waiting` with the error kind
-   `authentication`. An account whose credential was never refused needs only to be recorded `healthy`
-   before ordering there again, followed by a restart if one is needed
-   ([runbook](runbook.md#replace-a-refused-provider-credential)). Rollback uses an older binary against the
+   `credentials_rejected`. Schema 14 raises no `provider_credential_refused` alarm. In the first
+   `startup_summary`, check `accounts_waiting` for entries with `error_kind: authentication`.
+   This is the startup wait list. The summary waits for every first pass to end, with no timeout.
+   See the “No `startup_summary` within a minute” check in the [runbook](runbook.md#after-an-engine-start).
+   To find all accounts whose recorded stop still needs action, check
+   `provisiond.provider_account_status` for `credentials_rejected`. For an account whose credential
+   was never refused, record `healthy`. Rollback uses an older binary against the
    current schema only when it declares support and preserves every guard. Past a contract step
    use STO-54 restore/incident recovery.
    A binary from before pvr-w6nq reads the database address only from the environment and
