@@ -249,13 +249,20 @@ class CleanupJourneyTests(unittest.TestCase):
             lost = w.request('POST', '/v1/machines', w.create_body(t), t, 'cnf303-lost-reply', status=202)['id']
             w.wait_status(lost, 'needs_reconciliation')
             w.provider_control(mode='normal')
-            (lost_key,) = registrations(w, lost)
+            registered = registrations(w, lost)
             self.assertEqual(recorded_keys(w, lost), [])
-            self.assertFalse(any(e['stage'] == 'accepted' and e.get('command') == lost
-                                 for e in w.external()['events']))
+            w.engine.kill()
+            self.assertEqual(w.engine.wait(timeout=5), -9)
+            w.start_engine()
             hold_sweep(w, False)
             passes(w)
-            self.assertIn(lost_key, registrations(w), 'a needs_reconciliation create keeps its key')
+            self.assertEqual(w.status(lost), 'needs_reconciliation')
+            requests = [e['path'] for e in w.external()['events']
+                        if e['stage'] == 'request_received' and e.get('command') == lost]
+            self.assertEqual(requests.count('/keys'), 1, 'restart sends no duplicate registration')
+            self.assertNotIn('/order', requests, 'restart sends no order after the lost key reply')
+            self.assertEqual(registrations(w, lost), registered, 'restart keeps the unbound registration')
+            (lost_key,) = registered
             operator(w, f'/v1/operations/{lost}/actions/resolve',
                      dict(resolution='abandoned', operator_ref='cnf303-lost-reply'), 'cnf303-lost-resolve')
             w.wait_status(lost, 'failed')
@@ -266,6 +273,36 @@ class CleanupJourneyTests(unittest.TestCase):
             for key in (refused_key, retained_key, lost_key):
                 self.assertEqual(deletes(w, key), [], key)
             h.event('cnf303_unbound_keys', unacknowledged=refused_key, retained=retained_key, lost_reply=lost_key)
+
+    def test_cnf303_kill_before_key_binding(self):
+        # PRV-9/OPS-15: the provider registered the key, but the store has no binding at the kill.
+        with cleanup_workflow() as w:
+            tenant = funded(w, 'cnf303-kill-before-binding')
+            gate = w.h.proxy.arm("'{temporary_key_ids}'", 'send')
+            try:
+                op = w.request('POST', '/v1/machines', w.create_body(tenant), tenant,
+                               'cnf303-kill-before-binding', status=202)['id']
+                connection = gate.wait()
+                (key,) = registrations(w, op)
+                self.assertEqual(recorded_keys(w, op), [])
+                self.assertEqual(w.status(op), 'running')
+                w.engine.kill()
+                self.assertEqual(w.engine.wait(timeout=5), -9)
+                w.h.proxy.close_connection(connection, 'key_binding_not_sent')
+            finally:
+                gate.release()
+            hold_sweep(w, False)
+            w.start_engine()
+            passes(w)
+            status = eventually(lambda: found if (found := w.status(op)) in
+                                ('needs_reconciliation', 'succeeded', 'failed') else None)
+            self.assertEqual(status, 'needs_reconciliation', 'the interrupted create is never replayed')
+            requests = [e['path'] for e in w.external()['events']
+                        if e['stage'] == 'request_received' and e.get('command') == op]
+            self.assertEqual(requests.count('/keys'), 1)
+            self.assertNotIn('/order', requests)
+            self.assertEqual(list(registrations(w, op)), [key])
+            self.assertEqual(deletes(w, key), [])
 
     def test_cnf303_fingerprint_provider_never_binds(self):
         with cleanup_workflow(key_identity='fingerprint') as w:

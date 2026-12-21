@@ -334,7 +334,8 @@ Before this procedure, or any start of a component, uses a database that a build
    contract step. Schema-8 binaries refuse schema 9. Schema 14 replaces the stored digests of refused
    LNVPS credentials with the recorded status. A digest does not say which other labels share the
    credential, so if any exists the migration records every LNVPS account that is not `terminated` as
-   `credentials_rejected`. Schema 14 raises no `provider_credential_refused` alarm. In the first
+   `credentials_rejected`. The migration emits no `provider_credential_refused` alarm.
+   A credential the running service presents and the provider refuses still raises the alarm. In the first
    `startup_summary`, check `accounts_waiting` for entries with `error_kind: authentication`.
    This is the startup wait list. The summary waits for every first pass to end, with no timeout.
    See the “No `startup_summary` within a minute” check in the [runbook](runbook.md#after-an-engine-start).
