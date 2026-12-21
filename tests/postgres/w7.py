@@ -558,7 +558,7 @@ def lossy(w,widen=False,late=False):
 
 def new_incident(w,api=True):
     predecessor=record(w)
-    promote(w);bootstrap(w)
+    promote(w);bootstrap(w);wait_for_recovery_checkout(w.h)
     id,_=establish(w,predecessor=predecessor['id'] if predecessor else None)
     operator(w,'prepare');w.quiesced=False
     w.start_engine();eventually(lambda:record(w)['steps_completed']==2)
