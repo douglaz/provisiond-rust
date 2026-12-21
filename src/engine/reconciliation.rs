@@ -5,6 +5,7 @@ use super::*;
 use crate::provider::was_not_sent;
 use crate::store::Resolution;
 use serde_json::Map;
+use std::collections::BTreeSet;
 
 /// STO-53, PRV-36: account $1's effective window, under the samples stored now.
 const WINDOW: &str = "greatest(COALESCE((SELECT (descriptor->>'visibility_seconds')::numeric FROM provisiond.provider_accounts WHERE account=$1),1),COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0))*interval '1 second'";
@@ -763,8 +764,8 @@ impl Engine {
         if (age as f64) < visibility {
             return Ok(());
         }
-        let mut resources = BTreeMap::new();
-        let mut complete_matches = std::collections::BTreeSet::new();
+        let mut resources = BTreeSet::new();
+        let mut complete_matches = BTreeSet::new();
         let previous = &row["error"]["details"]["reconciliation"];
         let mut charges = previous["charges_by_resource"]
             .as_object()
@@ -784,11 +785,11 @@ impl Engine {
             && row["correlator_value"].is_string()
             && descriptor["correlator"] == "operation_id";
         let order_channel = row["request_summary"]["correlator"]["channel"].as_str();
-        let mut searched_channels = std::collections::BTreeSet::new();
-        let mut progress_channels = std::collections::BTreeSet::new();
+        let mut searched_channels = BTreeSet::new();
+        let mut progress_channels = BTreeSet::new();
         // OPS-13/27: retained safe identities are evidence, separate from this
         // pass's authority/cardinality verdict. Partial rereads cannot erase them.
-        let mut identifiers = std::collections::BTreeSet::new();
+        let mut identifiers = BTreeSet::new();
         for prior in [
             &row["error"]["details"]["provider_identifiers"]["reconciliation"],
             &row["error"]["details"]["reconciliation"]["provider_identifiers"],
@@ -841,7 +842,7 @@ impl Engine {
                                     {
                                         channel_matches.push(external.to_owned());
                                         retain_charges(&mut charges, external, resource);
-                                        resources.insert(external.to_owned(), resource.clone());
+                                        resources.insert(external.to_owned());
                                     } else {
                                         channel_authoritative = false;
                                     }
@@ -919,8 +920,7 @@ impl Engine {
         let charged = |field: &str| {
             resources.len() == 1
                 && resources
-                    .keys()
-                    .next()
+                    .first()
                     .and_then(|external| charges.get(external))
                     .is_some_and(|r| r[field] == true)
         };
@@ -932,7 +932,7 @@ impl Engine {
         component.trace(json!({"event":"resolution_search","operation":id,"evidence":evidence}));
         let mut resolution = None;
         if can_resolve && resources.len() == 1 && !in_progress {
-            let external = resources.keys().next().context("matched resource")?;
+            let external = resources.first().context("matched resource")?;
             if let Ok(machine)=self.reconciliation_call(component, d, descriptor,"/get",&json!({"account":account,"operation":id,"external_id":external,"resolution":true})).await? {
                 let observed_at=chrono::Utc::now();
                 if machine["present"]==true && machine["external_id"]==*external && machine["account"]==account && (machine["correlator"]==row["correlator_value"] || crate::store::test_defect("w6_non_exact")) {

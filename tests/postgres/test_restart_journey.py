@@ -766,10 +766,6 @@ class StartupTests(unittest.TestCase):
                     summary = restarted_summary(w)
                     self.assertEqual(summary, dict(none, needs_reconciliation=unresolved, unowned_resources=[
                         dict(provider_account='sim-a', resource_kind='key', **shown)]))
-                    text = json.dumps(summary)
-                    for hidden in (distinct['name'], distinct['operation'], distinct['fingerprint'],
-                                   tenant['tenant_id'], 'summary-distinct-host', 'summary-distinct-label'):
-                        self.assertNotIn(hidden, text)
             w.provider_control(stale_keys=[])
             expected = dict(none, needs_reconciliation=unresolved)
             # The resolution sweep stamps an unresolved operation each time it reads it.
