@@ -351,9 +351,7 @@ impl Store {
         }
         let bound = self.settings.checkout_bound;
         let acquisition = async {
-            // STO-55: a consumer first waits for its own share, as deadpool waits for a slot,
-            // so the request after the stated number is refused at the same bound, in the same
-            // words, as before.
+            // STO-55: a consumer first waits for its own share within the whole checkout bound.
             let permit = tokio::time::timeout(bound, share.clone().acquire_owned())
                 .await
                 .map_err(|_| {
@@ -1168,48 +1166,38 @@ mod tests {
         }
     }
 
-    /// The error chain of a checkout that waited out its share, as deadpool words a slot wait.
+    /// A held share can time out at either the slot wait or the whole checkout deadline.
     fn share_refused(error: &anyhow::Error) -> bool {
-        let shown = format!("{error:#}");
-        shown.contains(
-            "pool checkout/create/check: Timeout occurred while waiting for a slot to become available",
-        )
+        error.is::<tokio::time::error::Elapsed>()
+            || error.to_string().contains(
+                "pool checkout/create/check: Timeout occurred while waiting for a slot to become available",
+            )
     }
 
-    /// STO-55 (pvr-x13z): each pool is its stated concurrency plus its reservation, and the two
-    /// shares are kept apart. With every ordinary share held, an ordinary consumer is refused at
-    /// the checkout bound, with the refusal's existing wording, while a periodic one passes its
-    /// share; with the reservation held, the reverse.
+    /// STO-55: each pool preserves both shares when either is fully occupied.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_two_shares_reserve_their_checkouts() {
         let trace: Trace = Arc::new(|_| {});
         let mut process = Process::new(trace.clone());
         let bound = Duration::from_millis(100);
-        {
+        let checked = async {
             let store = Store::sized(
                 unreachable_settings(bound),
                 process.clone(),
                 PoolSize::new(1, 2),
                 PoolSize::new(3, 1),
                 trace.clone(),
-            )
-            .expect("store");
-            assert_eq!(
-                store.pool_sizes(),
-                (PoolSize::new(1, 2), PoolSize::new(3, 1))
+            )?;
+            ensure!(
+                store.pool_sizes() == (PoolSize::new(1, 2), PoolSize::new(3, 1))
+                    && store.write.pool.status().max_size == 4
+                    && store.read.pool.status().max_size == 3,
+                "pool sizes differ from their concurrency and reservations"
             );
-            assert_eq!(store.write.pool.status().max_size, 4);
-            assert_eq!(store.read.pool.status().max_size, 3);
-            let periodic = store.periodic().expect("reservation");
+            let periodic = store.periodic()?;
             for (partition, ordinary_count, periodic_count) in
                 [(&store.read, 1, 2), (&store.write, 3, 1)]
             {
-                let ordinary = partition
-                    .ordinary
-                    .clone()
-                    .try_acquire_many_owned(ordinary_count)
-                    .expect("ordinary share");
-                assert_eq!(partition.ordinary.available_permits(), 0);
                 let reading = std::ptr::eq(partition, &store.read);
                 let session = |s: &Store| {
                     let s = s.sibling(s.consumer);
@@ -1221,49 +1209,44 @@ mod tests {
                         }
                     }
                 };
-                let started = std::time::Instant::now();
-                let refused = session(&store).await.expect_err("ordinary share held");
-                assert!(share_refused(&refused), "{refused:#}");
-                assert!(
-                    started.elapsed() >= bound,
-                    "refused before the checkout bound"
-                );
-                let passed = session(&periodic).await.expect_err("nothing listens");
-                assert!(!share_refused(&passed), "reservation refused: {passed:#}");
-                drop(ordinary);
-                let reserved = partition
-                    .periodic
-                    .clone()
-                    .try_acquire_many_owned(periodic_count)
-                    .expect("periodic share");
-                let refused = session(&periodic).await.expect_err("reservation held");
-                assert!(share_refused(&refused), "{refused:#}");
-                let passed = session(&store).await.expect_err("nothing listens");
-                assert!(
-                    !share_refused(&passed),
-                    "ordinary share refused: {passed:#}"
-                );
-                drop(reserved);
+                for (held, other, permits, count) in [
+                    (&store, &periodic, &partition.ordinary, ordinary_count),
+                    (&periodic, &store, &partition.periodic, periodic_count),
+                ] {
+                    let _held = permits.clone().try_acquire_many_owned(count)?;
+                    let started = std::time::Instant::now();
+                    let Err(refused) = session(held).await else {
+                        bail!("checkout succeeded with its share held");
+                    };
+                    ensure!(share_refused(&refused), "held share: {refused:#}");
+                    ensure!(started.elapsed() >= bound, "refused before checkout bound");
+                    let Err(passed) = session(other).await else {
+                        bail!("connected to an unused test port");
+                    };
+                    ensure!(
+                        passed.chain().any(|cause| {
+                            cause.downcast_ref::<std::io::Error>().is_some_and(|err| {
+                                err.kind() == std::io::ErrorKind::ConnectionRefused
+                            })
+                        }),
+                        "the other share did not reach the backend: {passed:#}"
+                    );
+                }
             }
-            // A store with nothing set aside has no periodic handle.
-            let tool = Store::new(
-                unreachable_settings(bound),
-                process.clone(),
-                1,
-                1,
-                trace.clone(),
-            )
-            .expect("store");
-            assert_eq!(
-                tool.pool_sizes(),
-                (PoolSize::new(1, 0), PoolSize::new(1, 0))
+            let tool = Store::new(unreachable_settings(bound), process.clone(), 1, 1, trace)?;
+            ensure!(
+                tool.pool_sizes() == (PoolSize::new(1, 0), PoolSize::new(1, 0))
+                    && tool.periodic().is_err(),
+                "an unreserved pool supplied a periodic handle"
             );
-            assert!(tool.periodic().is_err());
+            Ok::<_, anyhow::Error>(())
         }
+        .await;
         Arc::get_mut(&mut process)
             .expect("stores dropped")
             .shutdown(Duration::from_secs(2))
             .await
             .expect("shutdown");
+        checked.expect("pool shares preserve their checkouts");
     }
 }

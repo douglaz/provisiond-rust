@@ -4908,8 +4908,8 @@ unchanged; no migration, no new dependency, no new setting.
   ordinary consumers together never hold more than the stated concurrency, the periodic components
   never more than their reservation, and the pool never more than the sum: neither share can take the
   other's connections. The request after the stated number waits for its share and is refused at the
-  same 250 ms bound, with deadpool's own wording ("Timeout occurred while waiting for a slot to become
-  available"), before any BEGIN, and the API answers it `overloaded` as before. Housekeeping and the
+  same 250 ms bound before any BEGIN. The message names either the slot wait or the whole checkout
+  deadline, depending on which expires first. The API answers either with `overloaded`. Housekeeping and the
   funding watcher get their periodic handles in `api::serve`, which refuses to start on a store that
   reserves fewer checkouts than the API's periodic components need; the engine's reconciliation pass
   uses the engine's periodic component. Rejected:
@@ -5015,8 +5015,8 @@ unchanged; no migration, no new dependency, no new setting.
     sizes of the engine (default and five workers), the API, a process without periodic components and
     a component that only reads.
   - `src/store/mod.rs`, unit tests `the_two_shares_reserve_their_checkouts` (with every permit of one
-    share held, that share's handle is refused at the checkout bound in deadpool's words while the
-    other share's handle passes to the connection, for the read and the write pool, both ways; a store
+    share held, that share's handle is refused at the checkout bound while the other share's handle
+    reaches the backend, for the read and the write pool, both ways; a store
     with nothing set aside has no periodic handle) and
     `a_reserved_success_ends_an_ordinary_refusal_streak_only_once_the_share_frees`.
   - `tests/postgres/w4_pools.py`, seven focused cases of the workflow phase, run as
