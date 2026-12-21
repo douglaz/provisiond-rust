@@ -1051,19 +1051,25 @@ class LnvpsJourneyTests(unittest.TestCase):
                 upstream.redirect_path = path
                 if not still_present:
                     upstream.after_vm_delete = lambda: setattr(upstream, 'stage', 'gone')
-                upstream.paid, upstream.stage = True, 'delivered'
-                w.wait_status(create, 'succeeded')
-                (episode,) = operation_state(w, create)['episodes']
-                delete = episode['current_operation_id']
-                eventually(lambda: w.status(delete) not in ('queued', 'running'))
-                pending = operation_state(w, delete)
-                self.assertEqual(pending['operation']['status'], 'needs_reconciliation')
-                error = pending['operation']['error']
-                self.assertEqual(error['kind'], 'provider')
-                self.assertFalse(error['retryable'])
-                self.assertEqual(error['details']['status'], 303)
-                self.assertIsNone(error['details']['accepted'])
-                self.assertEqual(pending['episodes'][0]['state'], 'uncertain')
+                sweep = w.h.proxy.arm("WHERE o.status='needs_reconciliation' AND o.resolution IS NULL AND (", 'send')
+                try:
+                    upstream.paid, upstream.stage = True, 'delivered'
+                    w.wait_status(create, 'succeeded')
+                    (episode,) = operation_state(w, create)['episodes']
+                    delete = episode['current_operation_id']
+                    eventually(lambda: w.status(delete) not in ('queued', 'running'))
+                    pending = operation_state(w, delete)
+                    self.assertEqual(pending['operation']['status'], 'needs_reconciliation')
+                    error = pending['operation']['error']
+                    self.assertEqual(error['kind'], 'provider')
+                    self.assertFalse(error['retryable'])
+                    self.assertEqual(error['details']['status'], 303)
+                    self.assertIsNone(error['details']['accepted'])
+                    self.assertEqual(pending['episodes'][0]['state'], 'uncertain')
+                    self.assertNotIn('resolution_read', journey.steps_for(delete))
+                    sweep.wait()
+                finally:
+                    sweep.release()
 
                 if still_present:
                     read = eventually(lambda: journey.steps_for(delete).get('resolution_read'))
