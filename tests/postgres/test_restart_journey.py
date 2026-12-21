@@ -35,6 +35,8 @@ from workflow import Workflow, http
 
 SECOND = 'sim-b'
 PATHS = ('uninterrupted', 'after_order', 'after_invoice', 'after_payment', 'mid_delete', 'mid_sweep')
+CASES = ('late_attach_pay_first', 'startup_wait', 'direct_read', 'widened_window', 'widened_resolution',
+         'no_account', 'independent_passes', 'late_attach', 'upgrade', 'startup_summary')
 SUMMARY_FIELDS = {'needs_reconciliation', 'unowned_resources', 'open_rate_outages', 'invoices_for_payer_review',
                   'closed_ordering_channels', 'accounts_waiting'}
 REPORT = dict(paths={}, cases={}, timings=dict(startup_to_complete_pass=[], restart_to_resolved_operation=[],
@@ -827,13 +829,15 @@ def tearDownModule():
     root = Path(os.environ.get('PROVISIOND_HARNESS_ROOT', '.'))
     target = Path(os.environ.get('PROVISIOND_RESTART_REPORT') or root/'restart-journey-report.json')
     git = lambda *args: subprocess.run(['git', *args], capture_output=True, text=True).stdout.strip()
-    paths = {path: REPORT['paths'].get(path, dict(outcome='fail or not run')) for path in PATHS}
-    passed = all(p['outcome'] == 'pass' for p in paths.values()) and set(REPORT['cases'].values()) <= {'pass'}
+    paths = {path: REPORT['paths'].get(path, dict(outcome='not run')) for path in PATHS}
+    cases = dict.fromkeys(CASES, 'not run') | REPORT['cases']
+    passed = (all(path['outcome'] == 'pass' for path in paths.values())
+              and all(outcome == 'pass' for outcome in cases.values()))
     target.write_text(json.dumps(dict(
         item='CNF-388 (subset)', specification_commit=harness.SPEC, implementation_commit=git('rev-parse', 'HEAD'),
         clean_tree=git('status', '--porcelain') == '', live=False, result='pass' if passed else 'fail',
         fixture='loopback LNVPS fixture, provider simulator, external payer fixture and private PostgreSQL',
-        paths=paths, cases=REPORT['cases'],
+        paths=paths, cases=cases,
         timings=dict(note='seconds on one local loopback machine, from engine launch, polled every 50 ms',
                      **REPORT['timings'])), indent=2) + '\n')
 
