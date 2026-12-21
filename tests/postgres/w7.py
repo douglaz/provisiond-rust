@@ -759,7 +759,6 @@ def close_terminated(w):
     incident = new_incident(w)
     eventually(lambda: h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents WHERE id='{incident}'") == 't')
     eventually(lambda: h.sql(f"SELECT provider_account FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND second_completed_at IS NOT NULL") in {'sim-a', 'sim-b'} - {account})
-    assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND provider_account='{account}'") == '0'
     assert not any(e.get('event') == 'account_pass_begun' and e['provider_account'] == account
                    for e in trace_events(w.engine.log))
     blocked = operator(w, 'close', incident, ok=False)
@@ -772,6 +771,10 @@ def close_terminated(w):
     operator(w, 'close', incident)
     assert record(w) is None
     assert account in blocked.stderr and 'outstanding recovery work' in blocked.stderr
+    assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND provider_account='{account}'") == '0'
+    h.event('w7_causal_trace', scenario=w.case, incident=incident, provider_account=account,
+            refused_with_open_commitment=True, resolved_by_operator=True,
+            closed_without_terminated_account_pass=True)
 
 
 def wait_quarantine(w):
