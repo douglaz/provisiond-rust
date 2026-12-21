@@ -153,6 +153,11 @@ def credential_stop(w):
     w.stop_engine()
     assert len(requests(w, mark)) == 1, 'PRV-41 the recorded stop sends nothing after a restart'
     record_status(w, A, 'account_unreachable', 'stop-unreachable', 409)
+    # SEC-32: the audit's outcome names the status the refusal left in place, not the requested one.
+    audited = eventually(lambda: len(found := [e for e in w.events('api', 'operator_decision')
+                                               if e['reason'] == 'ref-stop-unreachable']) == 2 and found)
+    assert [(e['outcome'], e['status_before'], e['status_after']) for e in audited] == [
+        ('intent', None, 'account_unreachable'), ('refused', 'credentials_rejected', 'credentials_rejected')]
     healthy(w, 'stop-cleared')
     engine = w.start_engine()
     for account in SHARED:

@@ -76,6 +76,15 @@ impl State {
             Ok((200, response))
         }
         .await;
+        // The status after is the requested one only once the update is acknowledged. A refusal leaves
+        // the status it found, or null where it read none. A replay reads none, and an unacknowledged
+        // commit may have landed or not.
+        if outcome != "acknowledged" {
+            event["status_after"] = match outcome {
+                "refused" => before.clone(),
+                _ => Value::Null,
+            };
+        }
         event["status_before"] = before;
         event["outcome"] = json!(outcome);
         event["error_kind"] = json!(
