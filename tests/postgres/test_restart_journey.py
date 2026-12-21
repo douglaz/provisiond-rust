@@ -283,7 +283,7 @@ def run_path(test, path):
         restart(w)
         btc = next((c for c in billing(w)['currencies'] if c['currency'] == 'BTC'),
                    dict(balance_minor=0, accrual_minor=0))
-        REPORT['paths'][path] = dict(outcome='pass', operation_status=w.status(op), invoice_requests=invoice_requests(upstream),
+        REPORT['paths'][path] = dict(outcome='fail', operation_status=w.status(op), invoice_requests=invoice_requests(upstream),
                                      costs_msat=costs, balance_minor=btc['balance_minor'],
                                      accrual_minor=btc['accrual_minor'])
         return btc['balance_minor'], btc['accrual_minor']
@@ -321,7 +321,9 @@ def snapshot_resolution(w, op):
 
 @cache
 def uninterrupted():
-    return run_path(unittest.TestCase(), 'uninterrupted')
+    read = run_path(unittest.TestCase(), 'uninterrupted')
+    REPORT['paths']['uninterrupted']['outcome'] = 'pass'
+    return read
 
 
 @contextmanager
@@ -333,14 +335,16 @@ def case(name):
 
 @iteration_only
 class KillPointTests(unittest.TestCase):
-    def check(self, path):
-        self.assertEqual(run_path(self, path), uninterrupted(), 'the billing read equals the uninterrupted run')
+    def check(self, path, expected=None, message='the billing read equals the uninterrupted run'):
+        read = run_path(self, path)
+        self.assertEqual(read, expected or uninterrupted(), message)
+        REPORT['paths'][path]['outcome'] = 'pass'
 
     def test_uninterrupted(self):
         uninterrupted()
 
     def test_kill_after_the_order(self):
-        self.assertEqual(run_path(self, 'after_order'), (0, 0), 'an unpaid order costs nothing')
+        self.check('after_order', (0, 0), 'an unpaid order costs nothing')
 
     def test_kill_after_the_invoice(self):
         self.check('after_invoice')
@@ -405,6 +409,15 @@ def assert_stalled_cleanup(test, w, create):
 
 @iteration_only
 class StartupTests(unittest.TestCase):
+    def run(self, result=None):
+        # A failed subtest raises nothing in its case, so the report takes the whole test's verdict.
+        result = result or self.defaultTestResult()
+        known, failures = set(REPORT['cases']), len(result.failures) + len(result.errors)
+        super().run(result)
+        if len(result.failures) + len(result.errors) > failures:
+            REPORT['cases'].update(dict.fromkeys(set(REPORT['cases']) - known, 'fail'))
+        return result
+
     def assert_waits(self, w, create, tenant):
         self.assertEqual(operation(w, create), WAITING)
         self.assertEqual(w.request('GET', f'/v1/operations/{create}', tenant=tenant)['status'], 'queued')
