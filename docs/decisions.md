@@ -7771,6 +7771,8 @@ committed, an empty list proves nothing and is refused as before.
 **Evidence**, on loopback fixtures at `b8e80b3`, on a clean tree, with Rust 1.97.1 and
 PostgreSQL 18.7:
 
+Run both commands from the repository root in the configured PostgreSQL harness environment. Set `PROVISIOND_HARNESS_ROOT` to an absolute private run directory outside `/tmp` and `PROVISIOND_HARNESS_UNIT` to the fixture's `.service` unit.
+
 - [restart journeys](../evidence/m15b/restart-journey-report.json) reproduce with
   `python3 -m unittest discover -s tests/postgres -p test_restart_journey.py`. The recorded
   run exited 0 with 16 tests. The uninterrupted run, the five
