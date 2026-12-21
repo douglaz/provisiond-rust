@@ -431,7 +431,7 @@ def main():
                 record('read_only',**identity)
                 if body.get('resolution') and proof:
                     search=proof.get('search','normal')
-                    if search=='failed':
+                    if search=='failed' or proof.get('failed_channel')==body['channel']:
                         record('resolution_search_failed',**identity)
                         self.reply({'error':{'kind':'network','message':'controlled search failure','retryable':True,'details':{}}});return
                     with lock:found=[r for r in state['orders'].values() if r['account']==body['account'] and r['channel']==body['channel'] and r['correlator']==body['correlator']]

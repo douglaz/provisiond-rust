@@ -4908,8 +4908,8 @@ unchanged; no migration, no new dependency, no new setting.
   ordinary consumers together never hold more than the stated concurrency, the periodic components
   never more than their reservation, and the pool never more than the sum: neither share can take the
   other's connections. The request after the stated number waits for its share and is refused at the
-  same 250 ms bound, with deadpool's own wording ("Timeout occurred while waiting for a slot to become
-  available"), before any BEGIN, and the API answers it `overloaded` as before. Housekeeping and the
+  same 250 ms bound before any BEGIN. The message names either the slot wait or the whole checkout
+  deadline, depending on which expires first. The API answers either with `overloaded`. Housekeeping and the
   funding watcher get their periodic handles in `api::serve`, which refuses to start on a store that
   reserves fewer checkouts than the API's periodic components need; the engine's reconciliation pass
   uses the engine's periodic component. Rejected:
@@ -5015,8 +5015,8 @@ unchanged; no migration, no new dependency, no new setting.
     sizes of the engine (default and five workers), the API, a process without periodic components and
     a component that only reads.
   - `src/store/mod.rs`, unit tests `the_two_shares_reserve_their_checkouts` (with every permit of one
-    share held, that share's handle is refused at the checkout bound in deadpool's words while the
-    other share's handle passes to the connection, for the read and the write pool, both ways; a store
+    share held, that share's handle is refused at the checkout bound while the other share's handle
+    reaches the backend, for the read and the write pool, both ways; a store
     with nothing set aside has no periodic handle) and
     `a_reserved_success_ends_an_ordinary_refusal_streak_only_once_the_share_frees`.
   - `tests/postgres/w4_pools.py`, seven focused cases of the workflow phase, run as
@@ -7701,7 +7701,9 @@ account passes at once instead of after one interval.
   deferred empty search leaves that match in place for the negative-window release check (OPS-33).
   For an invoiced-later create resolved `absent` by the sweep, a setup fee or first-unit charge becomes
   a deficiency only when a direct read confirms the charged resource is gone (LDG-39, LDG-67). An empty
-  search books neither deficiency.
+  search books neither deficiency. Charge observations stay with the provider resource that
+  incurred them, even if a later search omits the flags. Older unkeyed flags are usable when the
+  operation retained exactly one provider resource identity.
   A deferred delete records its attempt.
 - *Keys.* On an account with temporary keys, a throttled key listing leaves the pass incomplete and
   the wait in force. Any other key-listing failure still lets OPS-32 complete the machine half of
@@ -7769,14 +7771,45 @@ committed, an empty list proves nothing and is refused as before.
 **Evidence**, on loopback fixtures at `b8e80b3`, on a clean tree, with Rust 1.97.1 and
 PostgreSQL 18.7:
 
-- [restart journeys](../evidence/m15b/restart-journey-report.json): the uninterrupted run, the five
+Run both commands from the repository root inside the capped PostgreSQL harness user service.
+Set `PROVISIOND_HARNESS_ROOT` to an absolute private run directory outside `/tmp` and
+`PROVISIOND_HARNESS_UNIT` to the `.service` name of the unit running the command.
+
+- [restart journeys](../evidence/m15b/restart-journey-report.json) reproduce with
+  `python3 -m unittest discover -s tests/postgres -p test_restart_journey.py`. The recorded
+  run exited 0 with 16 tests. The uninterrupted run, the five
   kill points, the startup wait and the summary pass, and so do the unanswered direct read, the slow
   account, the upgrade with a refused shared credential, a late attachment on each create channel, a
   window widened during a pass and during a sweep, twice in a row for a lost create, and an engine
   with no account;
 - [startup and credential cases](../evidence/m15b/startup-cases.json): `w6_credential_stop`,
   `w6_prevented_search`, `w6_startup_summary` and `w7_lossy` pass;
-- [canary drill](../evidence/m15b/canary-drill-report.json) and
-  [cleanup journeys](../evidence/m15b/cleanup-journeys.json), run again with the separate loops;
+- [canary drill](../evidence/m15b/canary-drill-report.json) reproduces with
+  `python3 -m unittest discover -s tests/postgres -p test_canary_drill.py`. The recorded run
+  exited 0 with five paths. The [cleanup journeys](../evidence/m15b/cleanup-journeys.json) also
+  ran with the separate loops;
 - [control](../evidence/m15b/wait-removed-control.json): with the wait removed in a scratch copy,
   8 of the 16 journey tests fail, an expected negative demonstration. Each first fails on the wait.
+
+### D-117. Recovery close on an account terminated before the incident
+
+[STO-56](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/05-persistence.md#L1603)
+allows a missing second pass only when the retained account was recorded `terminated` before
+the restore instant, with no outstanding recovery work. Use the write-once row's `updated_at` as
+the recording instant. At close, check for machines that are not gone, open commitments on
+machines or operations, and unresolved creates that may have been dispatched. A create
+quarantined by recovery remains potentially dispatched until resolved, including
+when its stored dispatch marker is null or its commitment has been released. The prototype
+has no separate billable attachments. The machine table lock orders late attachments with the
+close. An account with a missing requirement is named in the refusal along with its unmet reason.
+No pass mark or observation is written for a skipped account.
+
+On Rust 1.97.1 and PostgreSQL 18.7,
+`python3 tests/postgres/harness.py --phase w7 --case w7_close_terminated --jobs 1 --seed 20261124`
+exited 1 with the test on `7fc5d30` and 0 with the close fix. The fixture uses the status and
+resolution operator verbs, promotes the standby and completes the other account's second pass.
+The fixture also models a retained running create from before its dispatch marker. Recovery
+quarantines it, then close refuses and names the account both before and after the OPS-33 sweep
+releases its commitment. With this extension on `7be275c`, the case exited 1 because the second
+close attempt succeeded. With the corrected guard, the same command exited 0.
+After recorded absence, the close succeeds and the terminated account still has no pass mark.

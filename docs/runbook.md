@@ -208,12 +208,12 @@ the next start can present it once more. Operations already at the provider keep
    adds it. The provider simulator has no credential.
 2. Restart the engine. It still sends nothing: the recorded status stops it.
 3. Record each affected account `healthy`, with a fresh `Idempotency-Key` for each. Take the list
-   from the alarms, one per account. The schema 14 migration stops accounts without an alarm: take
-   those from `accounts_waiting` in the first [startup summary](#after-an-engine-start), which lists every
-   stopped account with the error kind `authentication`. An account whose credential was never refused
-   needs only to be recorded `healthy`, followed by the restart if one is needed: an engine that has
-   met no refusal of that credential takes the account up again by itself. `observed_at` is the time you
-   checked:
+   from the alarms, one per account. Schema 14 raises no `provider_credential_refused` alarm.
+   In the first [startup summary](#after-an-engine-start), check `accounts_waiting` for entries with
+   `error_kind: authentication`. This is the startup wait list. To find all accounts whose recorded
+   stop still needs action, check `provisiond.provider_account_status` for `credentials_rejected`.
+   For an account whose credential was never refused, record `healthy`. Set `observed_at` to the
+   time you checked.
 
    ```sh
    auth | curl -s -X POST -H @- -H 'Content-Type: application/json' \

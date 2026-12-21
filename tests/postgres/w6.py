@@ -105,12 +105,28 @@ def empty(w):
         _,_,op,hold=lost(w,'charged-gone-'+str(fee)+'-'+str(unit),search='normal',direct='absent')
         resource=next(e['value'] for e in external(w,op) if e['stage']=='resource_created')
         w.provider_control(remove_resource=resource['external_id'])
-        proof(w,op,search='normal',direct='absent',resources=[dict(resource,setup_fee_charged=fee,first_unit_charged=unit)])
-        eligible(w,op);w.start_engine();hold.unlink();w.wait_status(op,'failed');w.stop_engine()
+        reply=dict(resource,setup_fee_charged=fee,first_unit_charged=unit)
+        if unit:
+            # LDG-39/67: retain charges through a failed direct read. Charge
+            # evidence for another resource cannot authorize a deficiency here.
+            prior=resource if fee else dict(resource,external_id=resource['external_id']+'-other')
+            proof(w,op,search='normal',direct='failed',
+                  resources=[dict(prior,setup_fee_charged=True,first_unit_charged=fee)])
+            eligible(w,op);w.start_engine();hold.unlink()
+            eventually(lambda:any(e['stage']=='resolution_direct_activated' and e['direct']=='failed'
+                                  for e in external(w,op)))
+            eventually(lambda:snapshot(w,op)['operation']['error']['details']
+                       .get('reconciliation',{}).get('setup_fee_charged'))
+            w.stop_engine()
+            if fee:
+                reply=resource
+        proof(w,op,search='normal',direct='absent',resources=[reply])
+        eligible(w,op);w.start_engine();hold.unlink(missing_ok=True);w.wait_status(op,'failed');w.stop_engine()
         final=operation_state(w,op)
         assert final['operation']['resolution']=='absent' and not final['ledger'] and final['machine'] is None
         causes={d['cause'] for d in final['deficiencies']}
-        assert causes==({'unrecoverable_setup_fee'} if fee else set())|({'unrecoverable_first_unit'} if unit else set())
+        assert causes==({'unrecoverable_setup_fee'} if fee else set())|({'unrecoverable_first_unit'} if unit else set()), (
+            'LDG-39/67 only charges on the directly confirmed resource become deficiencies', causes)
         assert all(d['subject_kind']=='operation' and d['absorbed_seconds']==0 for d in final['deficiencies'])
         deficiency_fields(w,op,final)
         checkpoint(w,op,'matched direct absence with independently evidenced charged obligations',setup_fee_charged=fee,first_unit_charged=unit,deficiencies=final['deficiencies'])
@@ -629,7 +645,9 @@ def skipped_passes(w,p,op,account,**complete):
     restored for the search after."""
     import uuid
     from harness import eventually
-    eventually(lambda:[e for e in events(p,'resolution_search') if e['operation']==op])
+    first=eventually(lambda:[e for e in events(p,'resolution_search') if e['operation']==op])[0]['evidence']
+    assert (first['matches'],first['authoritative'],first['single_match'])==(2,False,False), (
+        'OPS-27/33 two identities in a partial search do not establish a single match',first)
     w.h.sql(f"INSERT INTO provisiond.provider_observations SELECT provider_account,'{uuid.uuid4()}',clock_timestamp()-(clock_timestamp()-COALESCE(mutation_wait_ended_at,updated_at)+interval '25 seconds'),clock_timestamp() FROM provisiond.operations WHERE id='{op}' AND provider_account='{account}'")
     w.h.event('w6_forced_window',operation=op,sample_seconds='age since wait end plus 25',basis='one recorded sample widens the account window after the first search; declaration and ordinary bounds unchanged')
     proof(w,op,**complete)

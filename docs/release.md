@@ -252,11 +252,11 @@ Before this procedure, or any start of a component, uses a database that a build
    This keeps migration progress on the terminal and sends stderr, including LDG-72 meter
    quarantine alarms, to the journal. Read it with
    `journalctl --user --identifier=provisiond-migrate`.
-   The runner accepts exact historical prefixes 0 through 4 and the declared 5/5 history.
+   The runner accepts exact historical prefixes 0 through 13 and the declared schema 14 history.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial
    acquisition or reconnect exits immediately without connection retry. Diagnostics identify
-   migrate, release 5/5, acquisition stage and the unchanged database reason plus SQLSTATE.
+   migrate, schema 14 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
    Failed acquisition records nothing and retains prior completions. Unacknowledged completion
    is uncertain; inspect history and invoke migrate later, with components still stopped.
    Two migrators can serialize; neither starts components. Do not start components because a
@@ -280,8 +280,9 @@ Before this procedure, or any start of a component, uses a database that a build
    )
    ```
 
-   Require versions/semantics 1/1 through 5/5 and the exact declarations the new binaries
-   accept, and exit 0 from every schema check. Then, in this order:
+   Require migration records for versions 1 through 14 and exit 0 from every schema check.
+   The schema check compares every version's semantics and declarations with the release.
+   Then proceed in this order.
 
    ```sh
    ln -sfn "$NEW_RELEASE" "$HOME/.local/lib/provisiond/current"
@@ -322,9 +323,9 @@ Before this procedure, or any start of a component, uses a database that a build
    key after an uncertain reply; after 503 overloaded they obey retry_after_ms and Retry-After
    with bounded attempts. No receipt is created by a checkout refusal.
 
-7. **Apply the rollback rule.** The runtime binaries accept schema range 9..=9, shared-row
-   semantics 5, the declared contract steps and rollback floor 5; migrate additionally accepts
-   historical input prefixes. Versions 1 through 5 are conservatively marked contract with floor
+7. **Apply the rollback rule.** The runtime binaries accept schema range `14..=14`, shared-row
+   semantics 5, contract steps 1–5, 9–11 and 14, and rollback floor 5. The migrator also accepts
+   exact historical prefixes. Versions 1 through 5 are conservatively marked contract with floor
    equal to their semantics. The initial about_to_order_at release prohibits earlier
    claimers; legacy running backfills mean potentially dispatched, never proof of no dispatch.
    Schema 5 tightens attachment ownership and disallows schema-4 binaries. Schema 6 adds the
@@ -333,11 +334,13 @@ Before this procedure, or any start of a component, uses a database that a build
    contract step. Schema-8 binaries refuse schema 9. Schema 14 replaces the stored digests of refused
    LNVPS credentials with the recorded status. A digest does not say which other labels share the
    credential, so if any exists the migration records every LNVPS account that is not `terminated` as
-   `credentials_rejected`. The migration raises no `provider_credential_refused` alarm. The full list is
-   in the first `startup_summary` after it, under `accounts_waiting` with the error kind
-   `authentication`. An account whose credential was never refused needs only to be recorded `healthy`
-   before ordering there again, followed by a restart if one is needed
-   ([runbook](runbook.md#replace-a-refused-provider-credential)). Rollback uses an older binary against the
+   `credentials_rejected`. Schema 14 raises no `provider_credential_refused` alarm. In the first
+   `startup_summary`, check `accounts_waiting` for entries with `error_kind: authentication`.
+   This is the startup wait list. The summary waits for every first pass to end, with no timeout.
+   See the “No `startup_summary` within a minute” check in the [runbook](runbook.md#after-an-engine-start).
+   To find all accounts whose recorded stop still needs action, check
+   `provisiond.provider_account_status` for `credentials_rejected`. For an account whose credential
+   was never refused, record `healthy`. Rollback uses an older binary against the
    current schema only when it declares support and preserves every guard. Past a contract step
    use STO-54 restore/incident recovery.
    A binary from before pvr-w6nq reads the database address only from the environment and
