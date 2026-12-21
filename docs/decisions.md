@@ -7766,7 +7766,7 @@ committed, an empty list proves nothing and is refused as before.
 - *Two arms of CNF-284.* A pay-first resolution read that the stop prevents, and two accounts refused on
   distinct credentials, are not run.
 
-**Evidence**, on loopback fixtures at `4317d70`, on a clean tree, with Rust 1.97.1 and
+**Evidence**, on loopback fixtures at `b8e80b3`, on a clean tree, with Rust 1.97.1 and
 PostgreSQL 18.7:
 
 - [restart journeys](../evidence/m15b/restart-journey-report.json): the uninterrupted run, the five
@@ -7775,7 +7775,7 @@ PostgreSQL 18.7:
   window widened during a pass and during a sweep, twice in a row for a lost create, and an engine
   with no account;
 - [startup and credential cases](../evidence/m15b/startup-cases.json): `w6_credential_stop`,
-  `w6_startup_summary` and `w7_lossy` pass;
+  `w6_prevented_search`, `w6_startup_summary` and `w7_lossy` pass;
 - [canary drill](../evidence/m15b/canary-drill-report.json) and
   [cleanup journeys](../evidence/m15b/cleanup-journeys.json), run again with the separate loops;
 - [control](../evidence/m15b/wait-removed-control.json): with the wait removed in a scratch copy,
