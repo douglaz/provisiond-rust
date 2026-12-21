@@ -7701,7 +7701,9 @@ account passes at once instead of after one interval.
   deferred empty search leaves that match in place for the negative-window release check (OPS-33).
   For an invoiced-later create resolved `absent` by the sweep, a setup fee or first-unit charge becomes
   a deficiency only when a direct read confirms the charged resource is gone (LDG-39, LDG-67). An empty
-  search books neither deficiency.
+  search books neither deficiency. Charge observations stay with the provider resource that
+  incurred them, even if a later search omits the flags. Older unkeyed flags are usable when the
+  operation retained exactly one provider resource identity.
   A deferred delete records its attempt.
 - *Keys.* On an account with temporary keys, a throttled key listing leaves the pass incomplete and
   the wait in force. Any other key-listing failure still lets OPS-32 complete the machine half of

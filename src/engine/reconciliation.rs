@@ -4,6 +4,7 @@ use super::startup::{PassEnd, Unowned};
 use super::*;
 use crate::provider::was_not_sent;
 use crate::store::Resolution;
+use serde_json::Map;
 
 /// STO-53, PRV-36: account $1's effective window, under the samples stored now.
 const WINDOW: &str = "greatest(COALESCE((SELECT (descriptor->>'visibility_seconds')::numeric FROM provisiond.provider_accounts WHERE account=$1),1),COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0))*interval '1 second'";
@@ -90,9 +91,19 @@ async fn record_search(
     tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp(),error=jsonb_set(error,'{details}',COALESCE(error->'details','{}')||jsonb_build_object('reconciliation', $2::text::jsonb,'provider_identifiers',COALESCE(error->'details'->'provider_identifiers','{}')||jsonb_build_object('reconciliation',$3::text::jsonb))),updated_at=CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN clock_timestamp() ELSE updated_at END,revision=revision+CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN 1 ELSE 0 END WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id,&evidence.to_string(),&ids]).await?;
     Ok(())
 }
-/// OPS-33: what a deferred settlement stores. It weakens nothing stored: `single_match` keeps an
-/// earlier match for the negative-window release, `matches` says what this search found, and an
-/// earlier charge stays on the record.
+const CHARGE_FLAGS: [&str; 2] = ["setup_fee_charged", "first_unit_charged"];
+
+/// LDG-39/67: keep each positive charge observation with its resource identity.
+fn retain_charges(charges: &mut Map<String, Value>, external: &str, evidence: &Value) {
+    for field in CHARGE_FLAGS {
+        if evidence[field] == true {
+            charges.entry(external).or_insert_with(|| json!({}))[field] = Value::Bool(true);
+        }
+    }
+}
+
+/// OPS-33: an empty search deferred by the visibility window can keep a prior
+/// positive match without changing the count from this search.
 fn deferred_evidence(previous: &Value, evidence: &Value) -> Value {
     let mut kept = evidence.clone();
     if kept["matches"] == 0
@@ -100,10 +111,10 @@ fn deferred_evidence(previous: &Value, evidence: &Value) -> Value {
             || previous["authoritative"] == true && previous["matches"] == 1)
     {
         kept["single_match"] = json!(true);
-    }
-    for field in ["setup_fee_charged", "first_unit_charged"] {
-        if previous[field] == true {
-            kept[field] = json!(true);
+        for field in CHARGE_FLAGS {
+            if previous[field] == true {
+                kept[field] = json!(true);
+            }
         }
     }
     kept
@@ -754,6 +765,21 @@ impl Engine {
         }
         let mut resources = BTreeMap::new();
         let mut complete_matches = std::collections::BTreeSet::new();
+        let previous = &row["error"]["details"]["reconciliation"];
+        let mut charges = previous["charges_by_resource"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        // Older evidence stored unbound flags. Only a single retained identity
+        // can attribute those flags without guessing which resource was charged.
+        if previous["charges_by_resource"].is_null()
+            && let Some([identity]) = previous["provider_identifiers"]
+                .as_array()
+                .map(Vec::as_slice)
+            && let Some(external) = identity.as_str().filter(|s| safe_identity(s))
+        {
+            retain_charges(&mut charges, external, previous);
+        }
         let mut authoritative = row["correlator_kind"] == "operation_uuid"
             && row["correlator_value"].is_string()
             && descriptor["correlator"] == "operation_id";
@@ -814,6 +840,7 @@ impl Engine {
                                         && safe_identity(external)
                                     {
                                         channel_matches.push(external.to_owned());
+                                        retain_charges(&mut charges, external, resource);
                                         resources.insert(external.to_owned(), resource.clone());
                                     } else {
                                         channel_authoritative = false;
@@ -850,7 +877,6 @@ impl Engine {
             order_channel.is_some_and(|name| searched_channels.contains(name));
         let can_resolve = authoritative && covered_order_channel;
         let confirmed_duplicate = complete_matches.len() > 1;
-        let previous = &row["error"]["details"]["reconciliation"];
         // OPS-33: a duplicate on other channels cannot retract in-progress evidence.
         let confirms_delivery =
             (can_resolve && !resources.is_empty()) || (authoritative && confirmed_duplicate);
@@ -889,12 +915,20 @@ impl Engine {
         if !self.reconciliation_read_boundary(component, id).await? {
             return Ok(());
         }
-        // LDG-39/67: what the provider reports charged on this search's single match. Only the direct
-        // read of that resource turns it into a deficiency, so it is never carried from an earlier search.
-        let charged =
-            |field: &str| resources.len() == 1 && resources.values().all(|r| r[field] == true);
-        let evidence = json!({"source":"all_channel_search","authoritative":can_resolve,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"in_progress_channels":progress_evidence,"single_match":single_match,
+        // LDG-39/67: only a direct absence of this resource can book its retained charges.
+        let charged = |field: &str| {
+            resources.len() == 1
+                && resources
+                    .keys()
+                    .next()
+                    .and_then(|external| charges.get(external))
+                    .is_some_and(|r| r[field] == true)
+        };
+        let mut evidence = json!({"source":"all_channel_search","authoritative":can_resolve,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"in_progress_channels":progress_evidence,"single_match":single_match,
             "setup_fee_charged":charged("setup_fee_charged"),"first_unit_charged":charged("first_unit_charged")});
+        if !charges.is_empty() {
+            evidence["charges_by_resource"] = Value::Object(charges);
+        }
         component.trace(json!({"event":"resolution_search","operation":id,"evidence":evidence}));
         let mut resolution = None;
         if can_resolve && resources.len() == 1 && !in_progress {
