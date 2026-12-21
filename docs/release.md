@@ -252,11 +252,11 @@ Before this procedure, or any start of a component, uses a database that a build
    This keeps migration progress on the terminal and sends stderr, including LDG-72 meter
    quarantine alarms, to the journal. Read it with
    `journalctl --user --identifier=provisiond-migrate`.
-   The runner accepts exact historical prefixes 0 through 4 and the declared 5/5 history.
+   The runner accepts exact historical prefixes 0 through 13 and the declared schema 14 history.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial
    acquisition or reconnect exits immediately without connection retry. Diagnostics identify
-   migrate, release 5/5, acquisition stage and the unchanged database reason plus SQLSTATE.
+   migrate, schema 14 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
    Failed acquisition records nothing and retains prior completions. Unacknowledged completion
    is uncertain; inspect history and invoke migrate later, with components still stopped.
    Two migrators can serialize; neither starts components. Do not start components because a
@@ -280,8 +280,9 @@ Before this procedure, or any start of a component, uses a database that a build
    )
    ```
 
-   Require versions/semantics 1/1 through 5/5 and the exact declarations the new binaries
-   accept, and exit 0 from every schema check. Then, in this order:
+   Require migration records for versions 1 through 14 and exit 0 from every schema check.
+   The schema check compares every version's semantics and declarations with the release.
+   Then proceed in this order.
 
    ```sh
    ln -sfn "$NEW_RELEASE" "$HOME/.local/lib/provisiond/current"
@@ -322,9 +323,9 @@ Before this procedure, or any start of a component, uses a database that a build
    key after an uncertain reply; after 503 overloaded they obey retry_after_ms and Retry-After
    with bounded attempts. No receipt is created by a checkout refusal.
 
-7. **Apply the rollback rule.** The runtime binaries accept schema range 9..=9, shared-row
-   semantics 5, the declared contract steps and rollback floor 5; migrate additionally accepts
-   historical input prefixes. Versions 1 through 5 are conservatively marked contract with floor
+7. **Apply the rollback rule.** The runtime binaries accept schema range `14..=14`, shared-row
+   semantics 5, contract steps 1–5, 9–11 and 14, and rollback floor 5. The migrator also accepts
+   exact historical prefixes. Versions 1 through 5 are conservatively marked contract with floor
    equal to their semantics. The initial about_to_order_at release prohibits earlier
    claimers; legacy running backfills mean potentially dispatched, never proof of no dispatch.
    Schema 5 tightens attachment ownership and disallows schema-4 binaries. Schema 6 adds the
