@@ -206,15 +206,38 @@ async fn prv5_http_status_transport_and_deadline() {
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = client(listener.local_addr().unwrap());
-    client.bound = Duration::from_millis(150);
+    let mut slow_client = client(listener.local_addr().unwrap());
+    slow_client.bound = Duration::from_millis(150);
     let server = async {
         let (stream, _) = listener.accept().await.unwrap();
         sleep(Duration::from_millis(225)).await;
         drop(stream);
     };
-    let (reply, ()) = tokio::join!(client.list_ssh_keys(), server);
+    let (reply, ()) = tokio::join!(slow_client.list_ssh_keys(), server);
     check_error(reply.err().unwrap(), "timeout", None, Some(false));
+
+    // PRV-5: a redirect can follow a mutation the provider already performed.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = client(listener.local_addr().unwrap());
+    let server = async {
+        let mut contact = accept_first_contact(&listener).await;
+        reply_empty_list(&mut contact).await;
+        let mut stream = fixture_request(&listener, "POST /api/v1/ssh-key", true).await;
+        stream
+            .write_all(b"HTTP/1.0 303 See Other\r\nLocation: /api/v1/ssh-key/1\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (reply, ()) = tokio::join!(
+        client.register_ssh_key("order", "ssh-ed25519 fixture"),
+        server
+    );
+    check_error(reply.err().unwrap(), "provider", Some(303), None);
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 async fn read_head(stream: &mut (impl AsyncBufRead + Unpin)) -> String {
