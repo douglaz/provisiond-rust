@@ -48,6 +48,7 @@ pub struct Component {
     store: Arc<Store>,
     gate: Arc<Semaphore>,
     fence: Option<Fence>,
+    turn: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 impl Store {
     pub fn component(self: &Arc<Self>) -> Component {
@@ -55,10 +56,19 @@ impl Store {
             store: self.clone(),
             gate: Arc::new(Semaphore::new(1)),
             fence: None,
+            turn: None,
         }
     }
 }
 impl Component {
+    /// STO-55: held for one whole store transaction by the loops that share one checkout. The wait
+    /// is for the turn, not for the pool, and nothing holds a turn across a provider call.
+    pub(crate) async fn turn(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        match &self.turn {
+            Some(turn) => Some(turn.lock().await),
+            None => None,
+        }
+    }
     pub async fn begin(&self) -> Result<Transaction> {
         self.begin_entry(false).await
     }
@@ -153,6 +163,10 @@ impl Component {
     pub(crate) fn trace(&self, value: serde_json::Value) {
         (self.store.trace)(value);
     }
+    /// How long the server lets a transaction sit between statements before it ends it.
+    pub(crate) fn idle_transaction(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.store.settings.idle_transaction_ms.into())
+    }
     /// CNF-298, STO-55, LDG-69: applies to provider, rail and rescue adapters alike.
     pub fn external(&self, kind: ExternalKind) -> Result<ExternalCall> {
         self.ensure_live()?;
@@ -179,6 +193,8 @@ pub struct EngineDatabase {
     store: Arc<Store>,
     // STO-55: the same pools, checking out from the reservation for periodic components.
     periodic: Arc<Store>,
+    // STO-55: reconciliation counts as one periodic component however many of its loops run.
+    reconciliation: Arc<tokio::sync::Mutex<()>>,
     lock: Session,
     fence: Fence,
     _observer: super::accounting::Observer,
@@ -343,6 +359,7 @@ impl EngineDatabase {
         Ok(Self {
             periodic: Arc::new(store.sibling(super::Consumer::Periodic)),
             store: Arc::new(store),
+            reconciliation: Arc::default(),
             lock,
             _observer: observer,
             fence: Fence {
@@ -358,6 +375,7 @@ impl EngineDatabase {
             store: self.store.clone(),
             gate: Arc::new(Semaphore::new(1)),
             fence: Some(self.fence.clone()),
+            turn: None,
         }
     }
     /// STO-55: a fenced component that checks out from the write checkouts set aside for
@@ -367,6 +385,16 @@ impl EngineDatabase {
             store: self.periodic.clone(),
             gate: Arc::new(Semaphore::new(1)),
             fence: Some(self.fence.clone()),
+            turn: None,
+        }
+    }
+    /// STO-55: a periodic component for one of the reconciliation loops: the resolution sweep and
+    /// each account's passes. Each waits on its own provider calls, and their transactions take
+    /// turns on the one checkout set aside for reconciliation.
+    pub fn reconciliation_component(&self) -> Component {
+        Component {
+            turn: Some(self.reconciliation.clone()),
+            ..self.periodic_component()
         }
     }
     /// STO-55: the stated worker count, not the write pool's size, which also holds the

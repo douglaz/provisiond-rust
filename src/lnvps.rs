@@ -30,7 +30,12 @@ use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, wire::Error>;
 type Credential = (String, [u8; 32]);
-type FirstContact = Arc<AsyncMutex<Option<Result<()>>>>;
+type FirstContact = Arc<AsyncMutex<Option<Contact>>>;
+
+enum Contact {
+    Accepted,
+    Refused,
+}
 
 const SSH_KEYS_PATH: &str = "/api/v1/ssh-key";
 const SAVED_PAYMENT_METHODS_PATH: &str = "/api/v1/payment-methods";
@@ -59,14 +64,10 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    /// PRV-41: identify the endpoint and public key across account labels and restarts.
+    /// PRV-41: identify the endpoint and public key across account labels. Never stored.
     pub(crate) fn credential_id(&self) -> String {
         let mut digest = Sha256::new();
-        // Keep durable credential IDs stable for existing loopback accounts.
-        match &self.endpoint {
-            http::Endpoint::Loopback(address) => digest.update(address.to_string()),
-            endpoint => digest.update(endpoint.origin()),
-        }
+        digest.update(self.endpoint.origin());
         digest.update(self.key.verifying_key().to_bytes());
         format!("{:x}", digest.finalize())
     }
@@ -366,12 +367,7 @@ impl Client {
         let mut contact = self.first_contact(deadline).await?;
         let result = self.send(method, path, body, write, deadline).await;
         if matches!(&result, Err(failure) if failure.0["kind"] == "authentication") {
-            *contact = Some(Err(error(
-                "authentication",
-                "LNVPS credential rejected",
-                Some(401),
-                Some(false),
-            )));
+            *contact = Some(Contact::Refused);
         }
         result
     }
@@ -379,7 +375,7 @@ impl Client {
     async fn first_contact(
         &self,
         deadline: Instant,
-    ) -> Result<tokio::sync::MutexGuard<'_, Option<Result<()>>>> {
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<Contact>>> {
         // PRV-41: serialize requests sharing a credential so a 401 prevents
         // the next send, even when another account label uses the same key.
         let mut contact = timeout_at(deadline, self.contact.lock())
@@ -392,8 +388,8 @@ impl Client {
                     Some(false),
                 )
             })?;
-        if let Some(Err(failure)) = &*contact {
-            return Err(failure.clone());
+        if matches!(&*contact, Some(Contact::Refused)) {
+            return Err(crate::provider::credential_stopped());
         }
         if contact.is_none() {
             // PRV-52: the first authenticated request is always a separate key list.
@@ -409,10 +405,12 @@ impl Client {
                     failure.0["message"] = json!("LNVPS first contact failed");
                     failure
                 });
-            if result.is_ok()
-                || matches!(&result, Err(failure) if failure.0["kind"] == "authentication")
-            {
-                *contact = Some(result.clone());
+            match &result {
+                Ok(()) => *contact = Some(Contact::Accepted),
+                Err(failure) if failure.0["kind"] == "authentication" => {
+                    *contact = Some(Contact::Refused);
+                }
+                Err(_) => (),
             }
             result?;
         }

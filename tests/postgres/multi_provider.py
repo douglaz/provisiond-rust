@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import socket
+import time
 from threading import Event, Thread
 
 from harness import eventually
@@ -444,9 +445,9 @@ class SelectionCases:
         second = w.start_engine()
         hold.unlink()
         assert first.poll() is not None and second.poll() is None
-        checkpoint = len(w.events('engine', 'account_pass_complete'))
-        eventually(lambda: any(e['provider_account'] == B
-                               for e in w.events('engine', 'account_pass_complete')[checkpoint:]))
+        # The second of these sweeps began after the provider's reads were released.
+        checkpoint = len(w.events('engine', 'resolution_sweep_complete'))
+        eventually(lambda: len(w.events('engine', 'resolution_sweep_complete')) >= checkpoint + 2)
         assert pending(w, op)['commitment'] == reserve
         assert self.submit(key)['id'] == op
         self.bound(op, 1, 1, 'needs_reconciliation')
@@ -494,7 +495,10 @@ class SelectionCases:
     def terminate(self):
         w = self.w
         op = self.admit('queued-termination', A, reserve=43)
-        w.health(A, 'terminated')
+        # API-63: recording the account settles a create still waiting for its first pass (OPS-15).
+        operator(w, f'/v1/provider-accounts/{A}/actions/record-status',
+                 dict(status='terminated', observed_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                      operator_ref='selection-terminated'), 'selection-terminated')
         w.start_engine()
         w.wait_status(op, 'failed')
         detail = self.bound(op, 0, 0, 'failed')

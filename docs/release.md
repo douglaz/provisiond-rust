@@ -330,7 +330,14 @@ Before this procedure, or any start of a component, uses a database that a build
    Schema 5 tightens attachment ownership and disallows schema-4 binaries. Schema 6 adds the
    deposit expiry index and the pending settlement table offline. The migration records
    semantics 5 and rollback floor 5. Schema 9 tightens the pay-first payer handoff and is a
-   contract step. Schema-8 binaries refuse schema 9. Rollback uses an older binary against the
+   contract step. Schema-8 binaries refuse schema 9. Schema 14 replaces the stored digests of refused
+   LNVPS credentials with the recorded status. A digest does not say which other labels share the
+   credential, so if any exists the migration records every LNVPS account that is not `terminated` as
+   `credentials_rejected`. The migration raises no `provider_credential_refused` alarm. The full list is
+   in the first `startup_summary` after it, under `accounts_waiting` with the error kind
+   `authentication`. An account whose credential was never refused needs only to be recorded `healthy`
+   before ordering there again, followed by a restart if one is needed
+   ([runbook](runbook.md#replace-a-refused-provider-credential)). Rollback uses an older binary against the
    current schema only when it declares support and preserves every guard. Past a contract step
    use STO-54 restore/incident recovery.
    A binary from before pvr-w6nq reads the database address only from the environment and

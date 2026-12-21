@@ -26,8 +26,9 @@ def cleanup_workflow(key_identity='registration'):
                     WHERE account='{account}'""")
             h.sql(f"UPDATE provisiond.provider_accounts SET assignable=(account='{ACCOUNT}')")
             w.restart_api()
-            hold_sweep(w, True)
             w.start_engine()
+            w.converged(ACCOUNT)
+            hold_sweep(w, True)
             yield w
         finally:
             w.close()
@@ -86,6 +87,12 @@ def passes(w, count=1, *, complete=True):
     eventually(lambda: len(mine()) >= seen + count, seconds=60)
 
 
+def past_window(w, op):
+    """PRV-36: a start begins its first pass at once, so the window must already be behind it."""
+    eventually(lambda: w.h.sql(f"""SELECT clock_timestamp()>COALESCE(mutation_wait_ended_at,updated_at)
+        +interval '2 seconds' FROM provisiond.operations WHERE id='{op}'""") == 't')
+
+
 def deletes(w, key_id):
     """Every delete request the simulator journalled for one registration."""
     return [e for e in w.external()['events']
@@ -127,6 +134,7 @@ class CleanupJourneyTests(unittest.TestCase):
             # The third machine is past PRV-36's window, unlisted, and its direct re-read answers absent.
             w.provider_control(remove_resource=third_external)
             before = machine_row(w, third_machine)
+            past_window(w, third)
 
             # OPS-32: the pass yields to rate_limited after listing every key, before the third machine.
             hold_sweep(w, False)
@@ -147,7 +155,8 @@ class CleanupJourneyTests(unittest.TestCase):
 
             # The same fixture through one complete pass. Every later pass is throttled at its key
             # listing, so it can record no absence and write no report.
-            w.provider_control(direct_read_fault=None, key_lists_remaining=1)
+            w.provider_control(direct_read_fault=None,
+                               key_lists_remaining=dict(account=ACCOUNT, count=1))
             checkpoint = len(w.events('engine', 'account_pass_complete'))
             w.start_engine()
             eventually(lambda: any(e['provider_account'] == ACCOUNT and e['complete']
@@ -284,10 +293,11 @@ class CleanupJourneyTests(unittest.TestCase):
 
             faults = (('provider', 'stopped'), ('incomplete', 'running'),
                       ('malformed', 'stopped'), ('malformed_entry', 'running'))
+            # OPS-15: a failed key listing ends no startup wait, so every create settles first.
+            settled = {fault: settle(w, f'key-list-{fault}') for fault, _ in faults}
             for fault, state in faults:
                 with self.subTest(fault=fault):
-                    hold_sweep(w, True)
-                    op, machine, external = settle(w, f'key-list-{fault}')
+                    op, machine, external = settled[fault]
                     (key,) = registrations(w, op)
                     w.stop_engine()
                     w.provider_control(remove_resource=external, key_list_fault=fault,
@@ -311,6 +321,7 @@ class CleanupJourneyTests(unittest.TestCase):
     def test_ops32_key_listing_throttle_stops_before_direct_reads(self):
         with cleanup_workflow() as w:
             op, machine, external = settle(w, 'key-list-incomplete')
+            other, other_machine, other_external = settle(w, 'direct-read-interrupted')
             (key,) = registrations(w, op)
             w.provider_control(remove_resource=external)
             before = machine_row(w, machine)
@@ -329,11 +340,10 @@ class CleanupJourneyTests(unittest.TestCase):
             self.assertIn(key, registrations(w))
             self.assertEqual(deletes(w, key), [])
             # A later direct-read throttle also discards an absence already confirmed on this pass.
-            hold_sweep(w, True)
-            _, other_machine, other_external = settle(w, 'direct-read-interrupted')
             w.stop_engine()
             w.provider_control(remove_resource=other_external)
             other_before = machine_row(w, other_machine)
+            past_window(w, other)
             w.provider_control(key_list_fault=None, direct_read_fault=1)
             hold_sweep(w, False)
             checkpoint = len(w.external()['events'])

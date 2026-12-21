@@ -278,6 +278,10 @@ class Workflow:
             assert eligible and attempt<3,'current engine startup failed before readiness: '+self.engine.error.read_text()
             self.h.event('engine_fixture_deployment_repeated',failed_attempt=attempt,
                 previous_process_exited=True,pre_admission=True,events=shape,checkout_ms=250)
+    def converged(self,account):
+        # OPS-15: creates naming the account are claimable once this engine's first complete pass ends.
+        eventually(lambda:any(e.get('event')=='startup_wait_ended' and e['provider_account']==account
+            for e in trace_events(self.engine.log)))
     def stop_engine(self):
         if self.engine and self.engine.poll() is None:self.engine.terminate();self.engine.wait(timeout=5)
         self.engine=None
@@ -387,7 +391,7 @@ class Workflow:
             ssh_public_keys=['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'],
             user_data=None,labels={},provider_options={},runway_seconds=3600,max_commitment_sats=100,acknowledge_purchase=True,**changes)
     def status(self,id):return self.h.sql(f"SELECT status FROM provisiond.operations WHERE id='{id}'")
-    def wait_status(self,id,value):eventually(lambda:self.status(id)==value)
+    def wait_status(self,id,value,seconds=20):eventually(lambda:self.status(id)==value,seconds)
     def operation_reads(self,t,op,kind=None,retryable=False,details=None):
         """WIR-9/9b/10/10b/26, API-51, DOM-17: equal advice on both HTTP reads."""
         detail=self.request('GET','/v1/operations/'+op,tenant=t)

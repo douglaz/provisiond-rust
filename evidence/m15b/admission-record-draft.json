@@ -1,0 +1,90 @@
+{
+  "status": "draft: produced by the offline drill; not an admission and not a go-ahead",
+  "specification_commit": "31745dc2cb094bfecced4445751dd963e530062e",
+  "implementation_commit": "b8e80b39324fdbc198af214eb0cae063757ffd9b",
+  "clean_tree": true,
+  "configuration": {
+    "account": {
+      "kind": "lnvps",
+      "allow_orders": true,
+      "network": "regtest",
+      "image_id": 1,
+      "delivery_seconds": 120,
+      "delete_seconds": 30,
+      "meter_seconds": 1,
+      "call_seconds": 5,
+      "visibility_seconds": 5,
+      "resolution_seconds": 5,
+      "read_seconds": 5,
+      "hold_seconds": 1,
+      "margin_seconds": 1,
+      "margin_bps": 0,
+      "max_rate_outage_seconds": 600,
+      "negative_seconds": 900
+    },
+    "offer": {
+      "id": "1",
+      "currency": "BTC",
+      "recurring_price": "0.0001",
+      "recurring_period": "month",
+      "setup_fee": "0",
+      "period_seconds": 2678400
+    }
+  },
+  "account": {
+    "kind": "lnvps",
+    "dedicated": "operator to confirm (OVR-20 1)",
+    "linked_accounts": "operator to record any SEC-44 link (OVR-20 1)"
+  },
+  "waiting_items": [
+    {
+      "item": "hosted canary authorization",
+      "reason": "requires separate owner approval and hosted provider evidence under OVR-20"
+    }
+  ],
+  "waiting_items_note": "operator to complete from docs/conformance-map.md; nothing that bounds spend, cleanup, the credential or recovery may wait (ADR-0049)",
+  "cap_and_evidence": {
+    "cap": "operator states it before the first paid create (OVR-20 3, ADR-0052)",
+    "drill_payer_cap_sats": 10001,
+    "drill_rail_submissions": {
+      "clean": 1,
+      "kill_after_order": 0,
+      "kill_after_invoice_marker": 0,
+      "orders_disabled_while_queued": 0,
+      "duplicate_payer": 1
+    }
+  },
+  "first_order_worst_case": {
+    "fixture_invoice_msat": 10000000,
+    "fixture_routing_fee_sats": 1,
+    "basis": "one month all-in price at the 31-day upper bound plus the routing fee (ADR-0052); recompute from the hosted offer at admission"
+  },
+  "records_to_read": {
+    "records": [
+      "provider account order and machine listings",
+      "billable attachments",
+      "provider invoices and credit",
+      "independent payer journal"
+    ],
+    "when": [
+      "before each approval",
+      "after each paid create once the listing can show it",
+      "once each cancellation is effective",
+      "at least once every provider billing period while the account holds anything (OVR-20 5)"
+    ]
+  },
+  "stop_procedure": {
+    "procedure": "approve nothing further, suspend unsubmitted payer authorizations, restart with allow_orders false and reconcile outstanding payments (OVR-20)",
+    "rehearsal": {
+      "path": "orders_disabled_while_queued",
+      "outcome": "pass",
+      "queued_create": "failed",
+      "provider_orders": 0
+    },
+    "claimed_creates_resolved": {
+      "kill_after_order": "failed",
+      "kill_after_invoice_marker": "failed"
+    }
+  },
+  "reviewer": "unassigned: someone other than the record's author (ADR-0049)"
+}

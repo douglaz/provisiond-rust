@@ -15,6 +15,14 @@ fn emit(v: Value) {
     println!("{v}");
     io::stdout().flush().unwrap();
 }
+/// One resolution sweep, then one pass on every account.
+async fn reconcile(engine: &Engine, dispatcher: &provisiond::engine::Dispatcher) -> Result<()> {
+    engine.reconcile_operations(dispatcher).await?;
+    for account in dispatcher.accounts() {
+        engine.sweep_account(dispatcher, account).await?;
+    }
+    Ok(())
+}
 #[tokio::main]
 async fn main() -> Result<()> {
     let trace: Trace = Arc::new(emit);
@@ -68,13 +76,15 @@ async fn main() -> Result<()> {
                 "unfenced"=> {
                     let c=Claim {id:"00000000-0000-0000-0000-000000000001".into(),tenant:"unfenced".into(),kind:"create".into(),number:1};
                     let mut t=api.begin().await?;
-                    let r=match arg {"claim"=>t.claim().await.map(|_|()),"defer"=>t.defer(&c).await.map(|_|()),"license"=>t.license_create(&c).await.map(|_|()),"verified"=>t.settle_verified_create(&c,"unfenced",None).await.map(|_|()),"reacquire"=>t.reacquire(&c).await.map(|_|()),_=>t.settle(&c,"failed",&Value::Null,&Value::Null).await.map(|_|())};
+                    let r=match arg {"claim"=>t.claim(None).await.map(|_|()),"defer"=>t.defer(&c).await.map(|_|()),"license"=>t.license_create(&c).await.map(|_|()),"verified"=>t.settle_verified_create(&c,"unfenced",None).await.map(|_|()),"reacquire"=>t.reacquire(&c).await.map(|_|()),_=>t.settle(&c,"failed",&Value::Null,&Value::Null).await.map(|_|())};
                     let refused=r.as_ref().err().is_some_and(|e|e.to_string().contains("engine-only transaction requires generation fence"));
                     t.rollback().await?;Ok(json!({"refused":refused}))
                 }
                 "engine_start"=> {
                     let wait=if arg.is_empty(){500}else{provisiond::store::startup_milliseconds(arg)?};
                     let e=Engine::start(entry::local_engine_store(process.clone(),trace.clone())?,process.clone(),wait,Duration::from_secs(2),Duration::from_secs(1)).await?;
+                    // These store cases claim creates with no provider pass, so no startup wait applies.
+                    e.test_without_startup_wait();
                     let result=json!({"generation":e.generation(),"lock_pid":e.lock_pid()});
                     component=e.component();engine=Some(e);Ok(result)
                 }
@@ -84,8 +94,8 @@ async fn main() -> Result<()> {
                     Ok(json!({"episodes":[a?,b?]}))
                 }
                 "dispatcher"=> {let e=engine.as_ref().context("no engine")?;dispatcher=Some(Arc::new(provisiond::engine::Dispatcher::load(e).await?));Ok(json!({}))}
-                "reconcile"=> {let e=engine.as_ref().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;e.reconcile(&d).await?;Ok(json!({}))}
-                "reconcile_start"=> {let e=engine.clone().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;pending_reconcile=Some(tokio::spawn(async move {e.reconcile(&d).await}));Ok(json!({}))}
+                "reconcile"=> {let e=engine.as_ref().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;reconcile(e,&d).await?;Ok(json!({}))}
+                "reconcile_start"=> {let e=engine.clone().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;pending_reconcile=Some(tokio::spawn(async move {reconcile(&e,&d).await}));Ok(json!({}))}
                 "reconcile_join"=> {pending_reconcile.take().context("no reconciliation")?.await??;Ok(json!({}))}
                 // OPS-51/STO-55 (D-94): one tick of the real offer-listing refresh pass, with a fresh
                 // schedule for the stated interval in seconds; and the reserved checkouts left free.

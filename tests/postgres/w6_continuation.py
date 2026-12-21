@@ -37,7 +37,7 @@ def single_match(w):
     before=snapshot(w,op);w.stop_engine()
     assert before['commitment']['reserved_sats']==43
     w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
-    p=w.start_engine();eventually(lambda:events(p,'account_pass_complete'));w.stop_engine()
+    p=w.start_engine();eventually(lambda:events(p,'resolution_sweep_complete'));w.stop_engine()
     after=snapshot(w,op)
     trace(w,op,'C1 exact single match, failed direct read, successor past negative window',before=before,after=after,fixture_age_seconds=61)
     assert after['commitment']['state']=='open' and after['commitment']['reserved_sats']==43,'C1 OPS-27 single exact match preserves original funding after failed confirmation'
@@ -137,7 +137,7 @@ def legacy_unresolved(w):
     assert after['episodes'][0]['state']=='uncertain' and after['machine']['destroy_committed'] is None
     proof(w,op,direct='failed');w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '5 seconds' WHERE id='{op}'")
     p=w.start_engine();eventually(lambda:any(e['stage']=='resolution_direct_activated' for e in external(w,op)))
-    eventually(lambda:events(p,'account_pass_complete'));assert p.poll() is None;w.stop_engine()
+    eventually(lambda:events(p,'resolution_sweep_complete'));assert p.poll() is None;w.stop_engine()
     assert w.status(op)=='needs_reconciliation' and operation_state(w,op)['episodes'][0]['state']=='uncertain'
     operator(w,f'/v1/operations/{op}/actions/resolve',{'resolution':'not_applied','operator_ref':'legacy-present'},'legacy-unresolved-resolution')
     assert operation_state(w,op)['episodes'][0]['state']=='stalled'

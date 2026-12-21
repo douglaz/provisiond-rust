@@ -259,3 +259,100 @@ fn engine_refuses_an_invalid_account_sweep_interval() {
         );
     }
 }
+
+/// Every link target in `text`.
+fn link_targets(text: &str) -> Vec<&str> {
+    text.split("](")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(')').map(|(target, _)| target))
+        .collect()
+}
+
+/// Whether a page has a heading whose generated anchor is `anchor`.
+fn has_heading(page: &str, anchor: &str) -> bool {
+    page.lines().filter(|l| l.starts_with('#')).any(|line| {
+        let slug: String = line
+            .trim_start_matches('#')
+            .trim()
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .map(|c| if c == ' ' { '-' } else { c })
+            .collect();
+        slug == anchor
+    })
+}
+
+/// Why a launch-gate page is not acceptable: a row with neither a link nor "open" or without its
+/// leading pipe, or a link that resolves neither in this repository nor to a file of the pinned
+/// specification.
+fn launch_gate_faults(page: &str) -> Vec<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock: serde_json::Value =
+        serde_json::from_str(include_str!("../spec-lock.json")).expect("spec lock");
+    let pinned = format!(
+        "{}/blob/{}/",
+        lock["specification"]["repository"]
+            .as_str()
+            .expect("repository"),
+        lock["specification"]["commit"].as_str().expect("commit")
+    );
+    let resolves = |target: &str| {
+        if let Some(path) = target.strip_prefix(&pinned) {
+            let path = path.split('#').next().unwrap_or_default();
+            let files = lock["files"].as_array().expect("locked files");
+            return files.iter().any(|file| file["path"] == path);
+        }
+        let (path, anchor) = target.split_once('#').unwrap_or((target, ""));
+        std::fs::read_to_string(root.join("docs").join(path))
+            .is_ok_and(|text| anchor.is_empty() || has_heading(&text, anchor))
+    };
+    let mut faults: Vec<String> = link_targets(page)
+        .into_iter()
+        .filter(|target| !resolves(target))
+        .map(|target| format!("unresolved link: {target}"))
+        .collect();
+    let rows: Vec<&str> = page
+        .lines()
+        .skip_while(|line| !line.starts_with("| Condition |"))
+        .skip(2)
+        .take_while(|line| !line.trim().is_empty())
+        .collect();
+    if rows.is_empty() {
+        faults.push("no condition table".to_owned());
+    }
+    for row in rows {
+        let cells: Vec<&str> = row.trim_matches('|').split(" | ").map(str::trim).collect();
+        let evidence = cells.last().copied().unwrap_or_default();
+        if !row.starts_with('|') {
+            faults.push(format!("row without its leading pipe: {row}"));
+        } else if cells.len() != 3 || (evidence != "open" && link_targets(evidence).is_empty()) {
+            faults.push(format!("row with neither a link nor \"open\": {row}"));
+        }
+    }
+    faults
+}
+
+/// OVR-20: each launch-gate condition shows its evidence or says it is open.
+#[test]
+fn launch_gate_rows_link_their_evidence_or_say_open() {
+    let page = include_str!("../docs/launch-gate.md");
+    assert_eq!(launch_gate_faults(page), Vec::<String>::new());
+    for (good, bad) in [
+        ("| open |\n| **Restart without", "| |\n| **Restart without"),
+        ("\n| **Restart without", "\n**Restart without"),
+        ("(rate-feed-proposal.md)", "(no-such-page.md)"),
+        (
+            "(exposure.md#acceptable-exposure)",
+            "(exposure.md#no-such-heading)",
+        ),
+        ("/00-overview.md#L613", "/no-such-file.md#L613"),
+    ] {
+        assert!(page.contains(good), "{good}");
+        assert_eq!(
+            launch_gate_faults(&page.replacen(good, bad, 1)).len(),
+            1,
+            "{bad}"
+        );
+    }
+}

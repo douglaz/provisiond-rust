@@ -20,6 +20,7 @@ def observation(w):
         h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(descriptor),account))
         op=w.request('POST','/v1/machines',w.create_body(t),t,'observation-'+mode,status=202)['id']
         hold=h.root/'provider/hold-constraints';hold.touch()
+        listings=h.root/'provider/hold-enumerate';step=w.control/'hold-step-1'
         statement=h.proxy.arm('SET status=$3,result=','send') if mode=='reply_loss' else None
         probe=None
         try:
@@ -28,7 +29,16 @@ def observation(w):
                 executable=h.target/'debug/examples/core-probe'
                 h.event('workflow_binary_started',component='core-probe',case=w.case,**w.build_identity(executable,['store-test-hooks']))
                 probe=core_probe(h);probe.command('engine_start');probe.command('dispatch_provider')
-            else:w.start_engine()
+            else:
+                # A later account pass would date the machine again. The create waits at its first step
+                # until every account's loop is held at a listing, so none is on its way to the store.
+                step.touch();w.start_engine()
+                eventually(lambda:any(e['operation']==op for e in w.events('engine','dispatch_step_held')))
+                passing=set(h.sql("""SELECT account FROM provisiond.provider_accounts WHERE account NOT IN (SELECT provider_account
+                    FROM provisiond.provider_account_status WHERE status IN ('terminated','credentials_rejected'))""").splitlines())
+                mark=len(w.external()['events']);listings.touch()
+                eventually(lambda:passing<={e['account'] for e in w.external()['events'][mark:] if e['path']=='/enumerate' and e['stage']=='request_held'})
+                step.unlink()
             def calls():return [e for e in w.external()['events'] if e.get('command')==op]
             # A held constraint request for THIS operation proves the successful
             # authoritative /get has returned to the engine, before settlement.
@@ -88,7 +98,7 @@ def observation(w):
             h.results.append(dict(test='W4-provider-observation-'+mode,result='pass'))
         finally:
             if statement:statement.release()
-            if hold.exists():hold.unlink()
+            for path in (hold,listings,step):path.unlink(missing_ok=True)
             if probe:probe.finish()
             w.stop_engine()
             h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(dict(w.descriptor,account=account)),account))

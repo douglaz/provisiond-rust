@@ -32,21 +32,18 @@ async fn main() {
         // claim COMMIT. Keep both futures alive until whole-process exit: neither
         // a pending claim receipt nor its sent transaction is a shutdown lever.
         let dispatch = dispatch(engine.clone(), dispatcher.clone());
-        let reconciliation = reconcile(
-            engine.clone(),
-            dispatcher.clone(),
-            sweep_interval,
-            held_sats,
-        );
+        let resolution = resolve_operations(engine.clone(), dispatcher.clone(), held_sats);
+        let sweeps = sweep_accounts(engine.clone(), dispatcher.clone(), sweep_interval);
         let listings = refresh_listings(engine.clone(), dispatcher, refresh);
         let observation = observe(engine.clone());
         let controls = test_stops(engine);
-        tokio::pin!(dispatch, observation, controls, reconciliation, listings);
+        tokio::pin!(dispatch, observation, controls, resolution, sweeps, listings);
         let stopped = tokio::select! {
             result = &mut dispatch => result,
             result = &mut observation => result,
             result = &mut controls => result,
-            result = &mut reconciliation => result,
+            result = &mut resolution => result,
+            result = &mut sweeps => result,
             result = &mut listings => result,
         };
         eprintln!("provisiond engine loop stopped: {stopped:?}");
@@ -78,53 +75,57 @@ async fn main() {
         std::process::exit(1);
     }
 }
-async fn reconcile(
+/// OPS-27/33: the resolution sweep. Like every loop here, an error ends the engine through the lock
+/// observation, while the other loops stay polled.
+async fn resolve_operations(
     engine: Arc<Engine>,
     dispatcher: Arc<provisiond::engine::Dispatcher>,
-    sweep_interval: Duration,
     held_sats: Option<i64>,
 ) -> anyhow::Result<()> {
-    use tokio::time::{Instant, sleep_until};
-
-    // OPS-27/32/33 and LDG-74: share the periodic checkout and track each
-    // scheduled wait independently. On equal deadlines resolve evidence first.
-    let resolution_interval = Duration::from_secs(1);
-    let now = Instant::now();
-    let mut next_resolution = now + resolution_interval;
-    let mut next_sweep = now + sweep_interval;
     loop {
-        sleep_until(next_resolution.min(next_sweep)).await;
-        let now = Instant::now();
-        let resolve = now >= next_resolution;
-        let sweep = now >= next_sweep;
         let result = async {
-            if resolve {
-                engine.reconcile_operations(&dispatcher).await?;
-                // After this pass's evidence is retained, alarm each new disagreement once.
-                engine.reconciliation_alarms(held_sats).await?;
-            }
-            if sweep {
-                engine.sweep_accounts(&dispatcher).await?;
-            }
-            Ok(())
+            engine.reconcile_operations(&dispatcher).await?;
+            // After this pass's evidence is retained, alarm each new disagreement once.
+            engine.reconciliation_alarms(held_sats).await
         }
         .await;
         if let Err(error) = result {
             engine.observe_lock().await?;
             return Err(error);
         }
-        let finished = Instant::now();
-        if resolve {
-            next_resolution = finished + resolution_interval;
-        }
-        if sweep {
-            next_sweep = finished + sweep_interval;
-        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+/// OPS-32, LDG-74: every account's passes, each account on its own schedule, so that one provider's
+/// slow reply delays no other account. OPS-15: after a start all of them begin at once.
+async fn sweep_accounts(
+    engine: Arc<Engine>,
+    dispatcher: Arc<provisiond::engine::Dispatcher>,
+    interval: Duration,
+) -> anyhow::Result<()> {
+    let sweeps = dispatcher.accounts().map(|account| {
+        let (engine, dispatcher) = (&engine, &dispatcher);
+        async move {
+            loop {
+                if let Err(error) = engine.sweep_account(dispatcher, account).await {
+                    engine.observe_lock().await?;
+                    return Err::<(), anyhow::Error>(error);
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }
+    });
+    futures_util::future::try_join_all(sweeps).await?;
+    // Reached only with no account to sweep. OPS-15: then no pass is left to end before the summary.
+    if let Err(error) = engine.startup_summary().await {
+        engine.observe_lock().await?;
+        return Err(error);
+    }
+    std::future::pending().await
 }
 /// OPS-51 (D-94): the offer-listing refresh pass. Its first tick runs as soon as the engine has
 /// started, so an account with no stored listing is read at once; after that each account is
-/// read half an interval after its previous read was dispatched. Like the reconciliation loop, an
+/// read half an interval after its previous read was dispatched. Like the reconciliation loops, an
 /// error ends the engine through the same lock observation and exit.
 async fn refresh_listings(
     engine: Arc<Engine>,

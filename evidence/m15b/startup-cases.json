@@ -1,0 +1,85 @@
+{
+  "items": [
+    "OPS-15",
+    "PRV-41",
+    "CNF-284 (subset)",
+    "CNF-388 (subset)"
+  ],
+  "specification_commit": "31745dc2cb094bfecced4445751dd963e530062e",
+  "implementation_commit": "b8e80b39324fdbc198af214eb0cae063757ffd9b",
+  "clean_tree": true,
+  "rust": "1.97.1",
+  "postgresql": "18.7",
+  "command": "python3 tests/postgres/harness.py --phase <phase> --case <case> --seed 20261124",
+  "fixture": "loopback provider simulator, protocol proxy and private PostgreSQL",
+  "live": false,
+  "exit_status": 0,
+  "result": "pass",
+  "cases": [
+    {
+      "phase": "w6",
+      "case": "w6_credential_stop",
+      "result": "pass",
+      "seed": 20261124,
+      "tested_source_sha256": "f9763eae9312420b8302dc4f68ad0f44da7ab80d1969c40c658e23d475923152",
+      "shows": "one request on a refused credential shared by two accounts, both recorded and alarmed; a third account keeps passing; the record outlives restarts, a lost acknowledgement, a rolled-back write and supersession; a sweep read, a resolution read and the offer refresh wait behind one held request; a status recorded while a request waits prevents that request",
+      "observations": [
+        {
+          "event": "w6_credential_stop_activated",
+          "accounts": [
+            "sim-stop-a",
+            "sim-stop-b"
+          ],
+          "requests": 1
+        }
+      ]
+    },
+    {
+      "phase": "w6",
+      "case": "w6_prevented_search",
+      "result": "pass",
+      "seed": 20261124,
+      "tested_source_sha256": "f9763eae9312420b8302dc4f68ad0f44da7ab80d1969c40c658e23d475923152",
+      "shows": "with the negative window past, the first of two channels reports the order in progress and the credential stop prevents the second channel's search: the second channel is never searched, the progress is stored as an incomplete search and the commitment stays open",
+      "observations": []
+    },
+    {
+      "phase": "w6",
+      "case": "w6_startup_summary",
+      "result": "pass",
+      "seed": 20261124,
+      "tested_source_sha256": "f9763eae9312420b8302dc4f68ad0f44da7ab80d1969c40c658e23d475923152",
+      "shows": "no summary from a superseded engine; the generation advance waits while the line is appended; a blocked event stream ends the process; a lost acknowledgement appends no second line",
+      "observations": [
+        {
+          "event": "w6_startup_append_activated",
+          "blocked_by": "SELECT jsonb_build_object("
+        }
+      ]
+    },
+    {
+      "phase": "w7",
+      "case": "w7_lossy",
+      "result": "pass",
+      "seed": 20261124,
+      "tested_source_sha256": "f9763eae9312420b8302dc4f68ad0f44da7ab80d1969c40c658e23d475923152",
+      "shows": "on a restored store a create waits for its account's first complete pass while a delete behind it is claimed, with the recovery incident open",
+      "observations": [
+        {
+          "event": "w7_lossy_account_window",
+          "phase": "first_complete_pass"
+        },
+        {
+          "event": "w7_lossy_account_window",
+          "phase": "later_complete_pass",
+          "elapsed_seconds": 1.1234317300113617
+        },
+        {
+          "event": "w7_restored_create_waited",
+          "claimed_first": "c0914986-0f63-4fa8-8367-5c138b29a042",
+          "incident_open": true
+        }
+      ]
+    }
+  ]
+}

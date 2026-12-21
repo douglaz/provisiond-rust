@@ -145,7 +145,7 @@ fn unpaid_expiry_proof(reads: &[Value]) -> Option<&Value> {
                 return false;
             };
             let listed: BTreeMap<_, _> = listed_expiries(candidate).collect();
-            !listed.is_empty()
+            (!listed.is_empty() || candidate["invoice_requested"] == false)
                 && observed.iter().all(|(hash, bound)| {
                     listed.contains_key(hash) && bound.is_some_and(|end| started > end)
                 })
@@ -369,7 +369,7 @@ impl Transaction {
     pub(crate) async fn pay_first_exposures(&mut self) -> Result<Vec<(String, String, bool)>> {
         let rows = self
             .rows(
-                "SELECT e.operation_id::text,e.provider_account,COALESCE(s.status='healthy',false)
+                "SELECT e.operation_id::text,e.provider_account,COALESCE(s.status NOT IN ('credentials_rejected','terminated'),false)
                  FROM provisiond.pay_first_open_exposures e
                  LEFT JOIN provisiond.provider_account_status s ON s.provider_account=e.provider_account
                  ORDER BY e.operation_id",

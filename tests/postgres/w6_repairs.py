@@ -64,43 +64,46 @@ def stable_window(w):
 def visibility_money(w):
     """OPS-33 release is local; PRV-36 continues to forbid early reads."""
     from w6 import lost,proof,one_purchase,eligible
+    # A sweep first reads every unresolved operation the phase's earlier cases left. On a busy machine that
+    # can pass the ordinary 20 s fixture wait; no requirement bounds it.
+    sweep=60
     t,_,op,hold=lost(w,'repair-visibility',resource=True,search='incomplete')
     account=t['account']
     # A retained ordinary sample, rather than changing the declared bound.
-    w.h.sql(f"INSERT INTO provisiond.provider_observations VALUES('{account}','{uuid.uuid4()}',clock_timestamp()-interval '120 seconds',clock_timestamp())")
+    w.h.sql(f"INSERT INTO provisiond.provider_observations VALUES('{account}','{uuid.uuid4()}',clock_timestamp()-interval '240 seconds',clock_timestamp())")
     effective=float(w.h.sql(f"SELECT greatest(1,COALESCE(max(extract(epoch FROM observed_at-dispatched_at)),0)) FROM provisiond.provider_observations WHERE provider_account='{account}'"))
-    assert effective>=120
+    assert effective>=240
     w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '54 seconds' WHERE id='{op}'")
     w.start_engine();hold.unlink();time.sleep(1.3)
     before=snapshot(w,op);assert before['commitment']['reserved_sats']==43
     w.stop_engine()
     w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
     received=len(external(w,op));p=w.start_engine()
-    # A completed account pass follows local bookkeeping in both the unchanged
-    # runtime and the fix. Observe it instead of cutting off a busy phase after
+    # A completed resolution sweep includes the local bookkeeping. Observe it instead of cutting off a busy phase after
     # an assumed 1.4 seconds, before its first bookkeeping transaction finishes.
-    eventually(lambda:events(p,'account_pass_complete'));w.stop_engine()
+    eventually(lambda:events(p,'resolution_sweep_complete'),sweep);w.stop_engine()
     after=snapshot(w,op)
-    trace(w,op,'healthy expiry before effective provider-read window',before=before,after=after,effective_seconds=effective,injected_sample_seconds=120)
+    trace(w,op,'healthy expiry before effective provider-read window',before=before,after=after,effective_seconds=effective,injected_sample_seconds=240)
     assert after['commitment']['state']=='closed' and after['commitment']['reserved_sats']==0,'R2 OPS-33 healthy expiry independent of visibility'
+    assert w.h.sql(f"SELECT c.closed_at<o.mutation_wait_ended_at+{effective}*interval '1 second' FROM provisiond.commitments c JOIN provisiond.operations o ON o.commitment_id=c.id WHERE o.id='{op}'")=='t','R2 released before the visibility window'
     assert after['operation']['status']=='needs_reconciliation' and len(after['exclusions'])==1
     assert not any(e.get('resolution') for e in external(w,op)[received:] if e['stage']=='request_received')
     # Positive matched-in-progress knowledge survives local expiry while unhealthy.
     # This control uses a separate real lost purchase; do not reopen a commitment.
     t2,_,op2,barrier=lost(w,'repair-progress',search='in_progress')
     eligible(w,op2);w.start_engine();barrier.unlink()
-    eventually(lambda:any(e.get('evidence',{}).get('in_progress') for e in w.events('engine','resolution_search') if e['operation']==op2))
+    eventually(lambda:any(e.get('evidence',{}).get('in_progress') for e in w.events('engine','resolution_search') if e['operation']==op2),sweep)
     # The search trace precedes its store transaction. Establish retained
     # positive knowledge before the controlled stop tests its survival.
-    eventually(lambda:snapshot(w,op2)['operation']['error']['details'].get('reconciliation',{}).get('in_progress') is True)
+    eventually(lambda:snapshot(w,op2)['operation']['error']['details'].get('reconciliation',{}).get('in_progress') is True,sweep)
     w.h.event('w6_repair_in_progress_durable',operation=op2,snapshot=snapshot(w,op2))
-    w.stop_engine();w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '130 seconds' WHERE id='{op2}'; UPDATE provisiond.provider_account_status SET status='account_unreachable' WHERE provider_account='{t2['account']}'")
+    w.stop_engine();w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '250 seconds' WHERE id='{op2}'; UPDATE provisiond.provider_account_status SET status='account_unreachable' WHERE provider_account='{t2['account']}'")
     w.start_engine();time.sleep(1.2);w.stop_engine()
     assert snapshot(w,op2)['commitment']['reserved_sats']==43
     w.h.sql(f"UPDATE provisiond.provider_account_status SET status='healthy' WHERE provider_account='{t2['account']}'")
-    proof(w,op2,search='normal');eligible(w,op2);w.start_engine();w.wait_status(op2,'succeeded');w.stop_engine();one_purchase(w,op2)
+    proof(w,op2,search='normal');eligible(w,op2);w.start_engine();w.wait_status(op2,'succeeded',sweep);w.stop_engine();one_purchase(w,op2)
     # The released original attaches later under OPS-36, with exclusion settled.
-    proof(w,op,search='normal');eligible(w,op);w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
+    proof(w,op,search='normal');eligible(w,op);w.start_engine();w.wait_status(op,'succeeded',sweep);w.stop_engine()
     assert not snapshot(w,op)['exclusions'];one_purchase(w,op)
     from w5 import restore_resource
     restore_resource(w,t)
@@ -231,21 +234,18 @@ def auth_stop(w):
             w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
             waited(lambda:snapshot(w,op)['commitment']['state']=='closed',20)
             assert snapshot(w,op)['operation']['status']=='needs_reconciliation'
-        # PRV-41/OPS-32: one engine pass reads pending operations, then each healthy
-        # account in catalog order, so the healthy account's pass is due later in the
-        # pass that saw the rejection, after any work ahead of it; decisions.md bounds
-        # a pass by its I/O, not by time. After the fixed window, read the engine's own
-        # trace order: that pass must complete before any account's third pass after
-        # the rejection, which ends one whole later pass. 120 s is a liveness guard only.
+        # PRV-41/OPS-32: every healthy account keeps its own schedule of passes, which
+        # decisions.md bounds by their I/O, not by time. After the fixed window, read the
+        # engine's own trace order: a pass the healthy account begins after the rejection
+        # must complete. 120 s is a liveness guard only.
         def healthy_pass():
-            trace=events(p);passes={}
+            trace=events(p);begun=False
             mark=next((i for i,e in enumerate(trace) if e.get('event')=='provider_credentials_rejected' and e.get('provider_account')==account
                        or e.get('event')=='resolution_read_refused' and e.get('kind')=='authentication'),len(trace))
             for e in trace[mark:]:
-                if e.get('event')!='account_pass_complete':continue
-                if e.get('provider_account')==other:return 'contacted'
-                passes[e.get('provider_account')]=passes.get(e.get('provider_account'),0)+1
-                if passes[e.get('provider_account')]==3:return 'pass ended'
+                if e.get('provider_account')!=other:continue
+                begun=begun or e.get('event')=='account_pass_begun'
+                if begun and e.get('event')=='account_pass_complete':return 'contacted'
             if p.poll() is not None:return 'engine exited'
         time.sleep(2.4);healthy=waited(healthy_pass,120);w.stop_engine();observed=w.external()['events'][before:]
         failed=[e for e in observed if e['stage']=='authentication_rejected' and e['account']==account]

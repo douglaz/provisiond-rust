@@ -23,10 +23,6 @@ impl Engine {
         else {
             return Ok(());
         };
-        if history["invoice_requested"].is_null() {
-            return Ok(());
-        }
-
         let started = Utc::now();
         let read = self
             .credential_read(
@@ -38,6 +34,9 @@ impl Engine {
                 ReadTiming::default(),
             )
             .await?;
+        if read.as_ref().is_err_and(crate::provider::was_not_sent) {
+            return Ok(());
+        }
         // STO-61: a payment the page confirms is confirmed when the provider's reply arrives.
         let replied = Utc::now();
         let page = read.unwrap_or(Value::Null);
@@ -165,6 +164,7 @@ fn payment_evidence(
         page,
         invoice["provider_payment_id"].as_str(),
         instant(&invoice["decoded"]["expires_at"]),
+        !history["invoice_requested"].is_null(),
         read_started,
     );
     if paid_seen {

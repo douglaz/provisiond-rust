@@ -90,10 +90,12 @@ pub(super) async fn run_delete(
         if let Some(observed_at) = record_delete_gone(steps, &read, &Value::Null).await? {
             return Ok(Outcome::DeleteGone { observed_at });
         }
-        if matches!(
-            read["error"]["kind"].as_str(),
-            Some("authentication" | "conflict" | "rate_limited")
-        ) {
+        if read["status"] == "not_sent"
+            || matches!(
+                read["error"]["kind"].as_str(),
+                Some("authentication" | "conflict" | "rate_limited")
+            )
+        {
             break;
         }
         steps
@@ -147,9 +149,9 @@ async fn read_delete(
             json!({"status":"present","state":v["state"],"expires":v["expires"]})
         }
         Ok(_) => json!({"status":"failed","error":"invalid VM read"}),
-        Err(error) if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() => {
-            return Err(error);
-        }
+        // PRV-41: a read the engine did not send is no evidence and records nothing.
+        Err(error) if not_sent(&error) => return Ok(json!({"status":"not_sent"})),
+        Err(error) if unrecorded(&error) => return Err(error),
         Err(error) => json!({"status":"failed","error":driver_failure(&error).0}),
     };
     let mut read = read;
@@ -179,7 +181,13 @@ async fn record_delete_gone(
                     json!({"request_id":uuid::Uuid::new_v4().to_string(),"requested_at":steps.now()}),
                 )
                 .await?;
-            credit_read(steps, "failed").await?
+            match credit_read(steps, "failed").await {
+                // The absence above stands without its credit evidence.
+                Err(error) if not_sent(&error) => {
+                    json!({"status":"failed","read_at":null,"error":"credit read not sent"})
+                }
+                credit => credit?,
+            }
         } else {
             // A restart cannot tell whether the read already reached the provider.
             json!({"status":"failed","read_at":null,"error":"credit read interrupted"})

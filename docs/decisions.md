@@ -1,7 +1,7 @@
 # Implementation decisions
 
 This file records implementation and operating choices the pinned specification
-(`douglaz/provisiond@11f6e7ef4cdf4f93a157c5a0217d136a59f8e251`) leaves open. A decision here never
+(`douglaz/provisiond@31745dc2cb094bfecced4445751dd963e530062e`) leaves open. A decision here never
 creates or changes a provisiond requirement. If a choice turns out to need a requirement change, stop
 the affected path and raise it against the specification instead.
 
@@ -7551,11 +7551,11 @@ runs and claims no other run.
 
 ### D-115. Store-backed key cleanup and the offline canary drill
 
-**2026-12-20.** [ADR-0056](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/docs/adr/0056-orphan-cleanup-reads-ownership-from-the-store.md),
-[PRV-9](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/02-provider-contract.md#L158), [OPS-32](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/03-operation-lifecycle.md#L1746),
-[DEF-6](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/09-known-defects.md#L100), [STO-50](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/05-persistence.md#L609),
-[CNF-303](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/10-conformance-checklist.md#L3377), [CNF-386](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/10-conformance-checklist.md#L5249)
-and [CNF-387](https://github.com/douglaz/provisiond/blob/11f6e7ef4cdf4f93a157c5a0217d136a59f8e251/10-conformance-checklist.md#L5283) at the pin. The pinned Lean model is
+**2026-12-20.** [ADR-0056](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/docs/adr/0056-orphan-cleanup-reads-ownership-from-the-store.md),
+[PRV-9](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/02-provider-contract.md#L158), [OPS-32](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/03-operation-lifecycle.md#L1817),
+[DEF-6](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/09-known-defects.md#L100), [STO-50](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/05-persistence.md#L609),
+[CNF-303](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/10-conformance-checklist.md#L3435), [CNF-386](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/10-conformance-checklist.md#L5308)
+and [CNF-387](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/10-conformance-checklist.md#L5348) at the pin. The pinned Lean model is
 `tools/formal/Provisiond/Cleanup.lean`. This replaces the key-ownership paragraphs of
 [D-106](#d-106-maintenance-after-the-pay-first-lifecycle) and
 [D-111](#d-111-retained-pay-first-attribution-millisatoshi-btc-and-the-pilot-flag): ownership no
@@ -7662,3 +7662,121 @@ runs at `0f0cf41`, on a clean tree:
   retention;
 - the same-fingerprint retry refusal on a provider that refuses duplicates;
 - a pre-acceptance failed owned deletion reported in error details.
+
+### D-116. The startup wait, its summary and the recorded credential stop
+
+**2026-12-20.** [ADR-0057](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/docs/adr/0057-creates-wait-for-their-accounts-first-complete-pass-after-a-start.md),
+[OPS-15](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/03-operation-lifecycle.md#L377), [PRV-41](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/02-provider-contract.md#L1433),
+[API-63](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/04-api-contract.md#L1512), [WIR-50](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/13-wire-contract.md#L1373),
+[STO-47](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/05-persistence.md#L1324) and [PRV-51](https://github.com/douglaz/provisiond/blob/31745dc2cb094bfecced4445751dd963e530062e/02-provider-contract.md#L283) at the pin. This replaces the
+credential digests of [D-106](#d-106-maintenance-after-the-pay-first-lifecycle) and the part of
+[D-55](#d-55-bounded-retirement-terminal-credentials-and-nullable-deficiency-fields) that describes the stop.
+
+**The startup wait.** `startup::Startup` holds the set of accounts on which a pass begun by this
+process has completed. `Engine::claimable_creates` passes that set to the claim query, which leaves
+out creates on any other account, so later work is claimed past them. Nothing is stored, nothing
+times out and no setting controls it. The engine now starts its first resolution sweep and first
+account passes at once instead of after one interval.
+
+- *One loop per account.* The resolution sweep and each account's passes run in loops of their own and
+  all begin at once, so a slow provider delays neither the sweep nor another account's first pass.
+  Accounts that share a credential still take turns until the provider accepts it (PRV-41). The
+  summary follows the last account's first pass, and an engine with no account logs it at once.
+- *One checkout.* These loops count as one periodic component in STO-55 and D-94. Each waits on its
+  own provider calls holding nothing, and their store transactions take turns, so together they hold
+  at most one checkout. The pool sizes and the 250 ms checkout bound are unchanged.
+- *Unanswered reads.* A direct read of a machine missing from the listing that fails, or that says
+  neither present nor absent, leaves the pass incomplete. The pass then ends no wait, records no
+  absence and is no recovery pass. Machines it already observed present keep that observation.
+- *Windows.* Another loop can record a longer visibility sample while a pass or the sweep waits on
+  the provider. The engine therefore rechecks the account's effective visibility window before
+  recording a machine absence, a restore's second pass, or a sweep resolution of create `absent` or
+  delete `applied` or `not_applied` (STO-53, STO-54, PRV-36). Each recheck is a read in the recording
+  transaction after the provider reads; an absence's machine age and recovery gap come from one
+  statement and one value of the window. The gap is still measured to the start of the pass, to its
+  listing or to the start of the read. A recheck defers recording when the window it reads makes the
+  evidence too early; a sample committed after that read is not seen, as if it arrived after the
+  recording. A create whose machine was found settles whatever the window. A deferral weakens
+  nothing stored: a deferred create keeps the earlier positive match and charge evidence, so a
+  deferred empty search leaves that match in place for the negative-window release check (OPS-33).
+  For an invoiced-later create resolved `absent` by the sweep, a setup fee or first-unit charge becomes
+  a deficiency only when a direct read confirms the charged resource is gone (LDG-39, LDG-67). An empty
+  search books neither deficiency.
+  A deferred delete records its attempt.
+- *Keys.* On an account with temporary keys, a throttled key listing leaves the pass incomplete and
+  the wait in force. Any other key-listing failure still lets OPS-32 complete the machine half of
+  the pass, but does not end the wait and does not count as one of a recovery's passes (STO-54).
+- *Partial replies.* A listing that is incomplete with no error of its own is reported as kind
+  `provider`.
+
+**The summary.** One `startup_summary` line on the engine's event stream, with OPS-15's six entries
+and nothing else. The transaction reads the store after the generation check and appends the line
+while it still holds that check's lock. The server ends a transaction that sits idle for a second,
+and the lock with it, so the append is bounded at half of that: past the bound the process exits and
+the line is never written late. Plain threads write and time it, because a blocked event stream can
+hold every runtime thread.
+
+OPS-15 "leaves out an account already recorded `terminated`". That is read as the wait for its pass and
+the sixth entry. The first five list every matching row, including one on a terminated account,
+since each still needs a person.
+
+**The credential stop.** `credentials::Credential` is shared by every account configured with one
+credential, compared in memory only. It serializes requests until the provider first accepts the
+credential. A provider `401` sets the stop for the rest of the process. `provider::record_stop` then
+writes `credentials_rejected` with `source: driver_observation` on each of those accounts in one
+transaction, in identifier order, leaving `terminated` rows alone. A whole-transaction repeat writes
+it again over whatever an operator recorded in between. Each provider call first reads the account's
+row in a committed transaction, which is stricter than PRV-41's once per pass and per operation. A
+request that has to wait for the credential's first answer makes that read after the wait, so a stop
+or a status recorded meanwhile still prevents it. A request the
+stop prevents is a local `authentication` error marked as not sent: no step, observation or
+resolution is recorded from it. Where it is a later channel's search, what the channels before it
+answered is still stored, as an incomplete search.
+
+The process reads one credential per account once, at start (OVR-10c), so replacing it takes a
+restart. A crash between the refusal and its record lets the next start ask once more, which PRV-41
+now accepts. Migration 0014 (schema 14, semantics 5) replaces the stored digests with the recorded
+status and drops the column. A digest does not say which other labels were configured with the refused
+credential, so the migration fails closed: when any digest exists, every LNVPS account that is not
+`terminated` is recorded `credentials_rejected`, and an operator records the unaffected ones `healthy`.
+
+**Recording a status.** `POST /v1/provider-accounts/{account}/actions/record-status` is
+implemented. `healthy` and `terminated` are accepted over a status the engine recorded, any other is
+refused `409` `state`. `terminated` is write-once. In one transaction it records the account's
+known machines gone, closes their episodes, releases their open commitments and those of
+never-claimed queued creates, and fails those creates and eligible never-claimed cancellation
+attempts. A potentially dispatched create retains its commitment at termination.
+
+When such a create is later attached, the attachment opens the machine's cleanup episode, on a pay-first
+account too. The attempt fails with `account_terminated` before OPS-41's funding test, which would
+otherwise close the episode as funded, and the episode waits as `stalled` (API-63, OPS-48).
+
+**Absent before any invoice.** PRV-51 step 6 resolves a create `absent` when no invoice of its order
+can still settle. The engine's resolution read now also covers an order for which it never
+requested an invoice, and then accepts a complete, empty invoice list. Once the request marker is
+committed, an empty list proves nothing and is refused as before.
+
+**What the journeys cannot show here**
+
+- *An engine-settled create.* The pay-first channel declares `correlator: none`, so PRV-33 leaves an
+  interrupted create to the operator, who resolves it `observed` from the retained evidence. CNF-388 asks for a
+  channel with a verified correlator, on which kill points 2 and 3 settle with no operator action.
+- *Power operations and tenant suspension.* Neither exists in this prototype. A delete stands for
+  the power operation, and the suspension run is not done.
+- *Two arms of CNF-284.* A pay-first resolution read that the stop prevents, and two accounts refused on
+  distinct credentials, are not run.
+
+**Evidence**, on loopback fixtures at `b8e80b3`, on a clean tree, with Rust 1.97.1 and
+PostgreSQL 18.7:
+
+- [restart journeys](../evidence/m15b/restart-journey-report.json): the uninterrupted run, the five
+  kill points, the startup wait and the summary pass, and so do the unanswered direct read, the slow
+  account, the upgrade with a refused shared credential, a late attachment on each create channel, a
+  window widened during a pass and during a sweep, twice in a row for a lost create, and an engine
+  with no account;
+- [startup and credential cases](../evidence/m15b/startup-cases.json): `w6_credential_stop`,
+  `w6_prevented_search`, `w6_startup_summary` and `w7_lossy` pass;
+- [canary drill](../evidence/m15b/canary-drill-report.json) and
+  [cleanup journeys](../evidence/m15b/cleanup-journeys.json), run again with the separate loops;
+- [control](../evidence/m15b/wait-removed-control.json): with the wait removed in a scratch copy,
+  8 of the 16 journey tests fail, an expected negative demonstration. Each first fails on the wait.

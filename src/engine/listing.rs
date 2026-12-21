@@ -7,6 +7,7 @@
 //! account's row, replacing an existing row only when the incoming `read_at` is later. A failed
 //! read MUST leave the row unchanged. The read's caller publishes the result, outside the driver
 //! read".
+use super::credentials::ReadTiming;
 use super::dispatch::Dispatcher;
 use super::*;
 use crate::pricing;
@@ -198,53 +199,31 @@ impl Engine {
         account: &str,
         descriptor: &Value,
     ) -> Result<Instant> {
-        let driver = d.driver(account)?;
-        let stopped = || {
-            self.rejected_credentials
-                .lock()
-                .expect("credential state")
-                .contains(account)
-        };
-        // PRV-41: the latch stops new calls as soon as a rejection is observed in this process;
-        // the durable status keeps the stop across restarts. A terminated account (write-once,
-        // 05-persistence.md) is not read either.
-        let status = if stopped() {
-            Value::Null
-        } else {
-            let owned = account.to_owned();
-            let credential = driver.credential_id();
-            self.transaction(component, move |tx| {
-                let account = owned.clone();
-                let credential = credential.clone();
-                Box::pin(async move {
-                    let rows = tx
-                        .rows(crate::provider::ACCOUNT_STATUS, &[&account, &credential])
-                        .await?;
-                    Ok(serde_json::from_str::<Value>(&rows[0].get::<_, String>(0))?)
-                })
-            })
-            .await?
-        };
-        if stopped() || matches!(status.as_str(), Some("credentials_rejected" | "terminated")) {
-            component.trace(json!({"event":"offer_listing_read_skipped","provider_account":account,
-                "status":if stopped() {json!("credentials_rejected")} else {status},"scheduled_retry":false}));
-            return Ok(Instant::now());
-        }
-        // STO-60: `read_at` is the dispatch instant of the call; no transaction or checkout is
-        // held across it (the component's external permit refuses one while a transaction is open).
-        let dispatched = Instant::now();
-        let read_at = chrono::Utc::now();
-        let result = driver
-            .call(
+        // PRV-41: the credential stop and the committed status row come before the read. A
+        // terminated account (write-once, 05-persistence.md) is not read either. No transaction or
+        // checkout is held across the call (the component's external permit refuses one).
+        let (result, dispatched) = self
+            .credential_read_at(
                 component,
+                d,
                 descriptor,
                 "/offers",
                 &json!({"account":account}),
+                ReadTiming::default(),
             )
-            .await;
-        let result = self
-            .credential_result(component, account, driver, "/offers", result)
             .await?;
+        // STO-60: `read_at` is the dispatch instant of the call; a read never sent has none.
+        let Some((dispatched, read_at)) = dispatched
+            .filter(|_| !matches!(&result, Err(error) if crate::provider::was_not_sent(error)))
+        else {
+            let stopped = matches!(&result, Err(error) if error.0["kind"] == "authentication");
+            component.trace(
+                json!({"event":"offer_listing_read_skipped","provider_account":account,
+                "status":if stopped {"credentials_rejected"} else {"terminated"},
+                "scheduled_retry":false}),
+            );
+            return Ok(Instant::now());
+        };
         let offers = match result {
             Ok(offers) if offers.is_array() => offers,
             Ok(_) => {

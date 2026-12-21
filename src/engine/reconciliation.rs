@@ -1,46 +1,117 @@
 //! OPS-27/28/29/30/32/33: read-only provider evidence, retained across store retries.
-use super::dispatch::provider_io;
+use super::credentials::ReadTiming;
+use super::startup::{PassEnd, Unowned};
 use super::*;
-use crate::provider::{self, Driver};
+use crate::provider::was_not_sent;
 use crate::store::Resolution;
 
-#[derive(Default)]
-pub(super) struct ReadTiming<'a> {
-    pub execution: Option<&'a Execution>,
-    pub deadline: Option<tokio::time::Instant>,
+/// STO-53, PRV-36: account $1's effective window, under the samples stored now.
+const WINDOW: &str = "greatest(COALESCE((SELECT (descriptor->>'visibility_seconds')::numeric FROM provisiond.provider_accounts WHERE account=$1),1),COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0))*interval '1 second'";
+
+/// STO-54: whether a pass that began at `started` is, for every open recovery, separated from the
+/// first complete pass of account $1 by `window`.
+fn recovery_clear(window: &str, started: &str) -> String {
+    format!(
+        "NOT EXISTS(SELECT 1 FROM provisiond.recovery_incidents r WHERE r.closed_at IS NULL AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_account_passes p WHERE p.incident_id=r.id AND p.provider_account=$1 AND p.first_completed_at+{window}<={started}::text::timestamptz))"
+    )
+}
+/// PRV-36: whether machine `m`'s create had ended its wait `window` before the listing at `listed`.
+fn machine_past(window: &str, listed: &str) -> String {
+    format!(
+        "COALESCE({listed}::text::timestamptz-(SELECT COALESCE(o.mutation_wait_ended_at,o.updated_at) FROM provisiond.operations o WHERE o.machine_id=m.id AND o.kind='create' ORDER BY o.created_at LIMIT 1)>={window},true)"
+    )
+}
+async fn past_recovery_window(tx: &mut Transaction, account: &str, started: &str) -> Result<bool> {
+    let sql = format!("SELECT {}", recovery_clear(WINDOW, "$2"));
+    Ok(tx.rows(&sql, &[&account, &started]).await?[0].get(0))
+}
+/// STO-53/54: both of an absence's windows, from one statement and one value of the window.
+async fn absence_past_window(
+    tx: &mut Transaction,
+    account: &str,
+    started: &str,
+    listed: &chrono::DateTime<chrono::Utc>,
+    machine: &str,
+) -> Result<bool> {
+    let sql = format!(
+        "WITH w AS MATERIALIZED (SELECT {WINDOW} AS v) SELECT {} AND {} FROM w, provisiond.machines m WHERE m.id=$4::text::uuid",
+        recovery_clear("w.v", "$2"),
+        machine_past("w.v", "$3")
+    );
+    let rows = tx
+        .rows(&sql, &[&account, &started, &listed.to_rfc3339(), &machine])
+        .await?;
+    Ok(rows.first().is_some_and(|row| row.get(0)))
+}
+/// The account's machines, each with whether its create's wait had ended the effective window
+/// before the listing at `listed`.
+async fn managed_machines(
+    tx: &mut Transaction,
+    account: &str,
+    listed: &chrono::DateTime<chrono::Utc>,
+) -> Result<Value> {
+    let sql = format!(
+        "SELECT COALESCE(jsonb_agg(to_jsonb(m)||jsonb_build_object('past_window',{})),'[]')::text FROM provisiond.machines m WHERE provider_account=$1",
+        machine_past(WINDOW, "$2")
+    );
+    let rows = tx.rows(&sql, &[&account, &listed.to_rfc3339()]).await?;
+    Ok(serde_json::from_str(&rows[0].get::<_, String>(0))?)
 }
 
-impl<'a> From<&'a Execution> for ReadTiming<'a> {
-    fn from(execution: &'a Execution) -> Self {
-        Self {
-            execution: Some(execution),
-            deadline: None,
+/// PRV-36: settle on a read begun at `read_at` only if that was past the effective window from
+/// `wait_ended`, which a sample committed meanwhile can have widened. A machine found settles anyway.
+/// `None`: deferred, and nothing written.
+async fn resolve_past_window(
+    tx: &mut Transaction,
+    account: &str,
+    read_at: &chrono::DateTime<chrono::Utc>,
+    wait_ended: &str,
+    resolution: &Resolution,
+) -> Result<Option<bool>> {
+    crate::ledger::serialize(tx, &[&resolution.tenant]).await?;
+    let sql = format!("SELECT $2::text::timestamptz-$3::text::timestamptz>={WINDOW}");
+    let rows = tx
+        .rows(&sql, &[&account, &read_at.to_rfc3339(), &wait_ended])
+        .await?;
+    if resolution.verb != "observed" && !rows[0].get::<_, bool>(0) {
+        return Ok(None);
+    }
+    tx.resolve(resolution).await.map(Some)
+}
+/// OPS-27/33: keep an unresolved create's search evidence for later passes.
+async fn record_search(
+    tx: &mut Transaction,
+    id: &str,
+    tenant: &str,
+    evidence: &Value,
+) -> Result<()> {
+    crate::ledger::serialize(tx, &[tenant]).await?;
+    let ids = evidence["provider_identifiers"].to_string();
+    tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp(),error=jsonb_set(error,'{details}',COALESCE(error->'details','{}')||jsonb_build_object('reconciliation', $2::text::jsonb,'provider_identifiers',COALESCE(error->'details'->'provider_identifiers','{}')||jsonb_build_object('reconciliation',$3::text::jsonb))),updated_at=CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN clock_timestamp() ELSE updated_at END,revision=revision+CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN 1 ELSE 0 END WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id,&evidence.to_string(),&ids]).await?;
+    Ok(())
+}
+/// OPS-33: what a deferred settlement stores. It weakens nothing stored: `single_match` keeps an
+/// earlier match for the negative-window release, `matches` says what this search found, and an
+/// earlier charge stays on the record.
+fn deferred_evidence(previous: &Value, evidence: &Value) -> Value {
+    let mut kept = evidence.clone();
+    if kept["matches"] == 0
+        && (previous["single_match"] == true
+            || previous["authoritative"] == true && previous["matches"] == 1)
+    {
+        kept["single_match"] = json!(true);
+    }
+    for field in ["setup_fee_charged", "first_unit_charged"] {
+        if previous[field] == true {
+            kept[field] = json!(true);
         }
     }
+    kept
 }
-
-// PRV-51: limit the provider read itself. The store checks around it have their own bounds.
-pub(super) async fn read_before<T>(
-    deadline: Option<tokio::time::Instant>,
-    read: impl std::future::Future<Output = std::result::Result<T, crate::wire::Error>>,
-) -> std::result::Result<T, crate::wire::Error> {
-    let Some(deadline) = deadline else {
-        return read.await;
-    };
-    let expired = || {
-        crate::wire::Error::new(
-            "timeout",
-            "LNVPS read bound elapsed",
-            false,
-            json!({"accepted":false}),
-        )
-    };
-    if tokio::time::Instant::now() >= deadline {
-        return Err(expired());
-    }
-    tokio::time::timeout_at(deadline, read)
-        .await
-        .unwrap_or_else(|_| Err(expired()))
+/// The attempt of an unresolved delete that read nothing it can settle on.
+async fn record_delete_attempt(tx: &mut Transaction, id: &str) -> Result<()> {
+    tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp() WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id]).await?;
+    Ok(())
 }
 
 impl Engine {
@@ -57,166 +128,21 @@ impl Engine {
         self.credential_read(component, d, descriptor, path, body, ReadTiming::default())
             .await
     }
-    /// PRV-41/OPS-21: ordinary verification and periodic reads share the durable
-    /// credential stop; only external I/O is subject to worker cancellation.
-    pub(super) async fn credential_read(
-        &self,
-        component: &Component,
-        d: &Dispatcher,
-        descriptor: &Value,
-        path: &str,
-        body: &Value,
-        timing: ReadTiming<'_>,
-    ) -> Result<std::result::Result<Value, crate::wire::Error>> {
-        let account = body["account"].as_str().context("provider account")?;
-        let driver = d.driver(account)?;
-        if !self
-            .credential_healthy(component, account, driver, timing.execution)
-            .await?
-        {
-            return Ok(Err(crate::wire::Error::conflict("state")));
-        }
-        let read = read_before(
-            timing.deadline,
-            driver.call(component, descriptor, path, body),
-        );
-        let result = if let Some(execution) = timing.execution {
-            provider_io(execution, async { Ok(read.await) }).await?
-        } else {
-            read.await
-        };
-        self.credential_result(component, account, driver, path, result)
-            .await
-    }
-    /// PRV-41/OPS-12: store checks and rejection records surround one external
-    /// permit. Neither a store retry nor a stop ever repeats provider I/O.
-    pub(super) async fn credential_mutation(
-        &self,
-        c: &Claim,
-        component: &Component,
-        d: &Dispatcher,
-        path: &str,
-        body: &Value,
-        execution: &Execution,
-    ) -> Result<Value> {
-        let account = body["account"].as_str().context("provider account")?;
-        let descriptor = d.catalog.get(account).context("provider descriptor")?;
-        let driver = d.driver(account)?;
-        if !self
-            .credential_healthy(component, account, driver, Some(execution))
-            .await?
-        {
-            return Err(crate::wire::Error::conflict("state").into());
-        }
-        let permit = {
-            let workers = self.workers.lock().expect("workers");
-            let w = workers.get(&c.id).context("mutation worker")?;
-            if execution.stopped.load(Ordering::Acquire) {
-                return Err(ExecutionStopped.into());
-            }
-            ensure!(
-                w.claim.number == c.number
-                    && w.execution
-                        .as_ref()
-                        .is_some_and(|x| std::ptr::eq(x.as_ref(), execution)),
-                "mutation execution replaced"
-            );
-            let permit = component.external(crate::store::ExternalKind::Provider)?;
-            execution.dispatched.store(true, Ordering::Release);
-            permit
-        };
-        let result = provider_io(execution, async {
-            Ok(driver.call_entered(descriptor, path, body).await)
-        })
-        .await;
-        drop(permit);
-        Ok(self
-            .credential_result(component, account, driver, path, result?)
-            .await??)
-    }
-    async fn credential_healthy(
-        &self,
-        component: &Component,
-        account: &str,
-        driver: &Driver,
-        execution: Option<&Execution>,
-    ) -> Result<bool> {
-        if self
-            .rejected_credentials
-            .lock()
-            .expect("credential state")
-            .contains(account)
-        {
-            return Ok(false);
-        }
-        let query_account = account.to_owned();
-        let credential = driver.credential_id();
-        // OPS-21/49: this worker read may finish a sent attempt, but a stop
-        // forbids beginning or repeating another transaction before dispatch.
-        let healthy = self
-            .transaction_stoppable(
-                component,
-                &mut move |tx| {
-                    let account = query_account.clone();
-                    let credential = credential.clone();
-                    Box::pin(async move {
-                        let rows = tx
-                            .rows(provider::ACCOUNT_STATUS, &[&account, &credential])
-                            .await?;
-                        Ok(serde_json::from_str::<Value>(rows[0].get::<_, &str>(0))? == "healthy")
-                    })
-                },
-                execution.map(|e| &e.stopped),
-                None,
-            )
-            .await?;
-        Ok(healthy
-            && !self
-                .rejected_credentials
-                .lock()
-                .expect("credential state")
-                .contains(account))
-    }
-    pub(super) async fn credential_result(
-        &self,
-        component: &Component,
-        account: &str,
-        driver: &Driver,
-        path: &str,
-        result: std::result::Result<Value, crate::wire::Error>,
-    ) -> Result<std::result::Result<Value, crate::wire::Error>> {
-        let account = account.to_owned();
-        if result
-            .as_ref()
-            .is_err_and(|error| error.0["kind"] == "authentication")
-        {
-            self.rejected_credentials
-                .lock()
-                .expect("credential state")
-                .insert(account.clone());
-            component.trace(json!({"event":"provider_credentials_rejected","provider_account":account,"path":path,"scheduled_retry":false}));
-            let credential = driver.credential_id();
-            self.transaction(component, move |tx| {
-                let account = account.clone();
-                let credential = credential.clone();
-                Box::pin(async move {
-                    provider::reject_credential(tx, &account, credential.as_deref()).await
-                })
-            })
-            .await?;
-        }
-        Ok(result)
-    }
     // OPS-49 fixture: retain completed read-only evidence without a store owner.
     // Ordinary binaries never read this file or pause their reconciliation.
+    // OPS-15: creates wait for their account's first pass, so a pass is held only once its own account
+    // has converged, and the sweep drops held evidence (false) until every account has.
     async fn reconciliation_read_boundary(
         &self,
         component: &Component,
         subject: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         #[cfg(feature = "store-test-hooks")]
         if let Ok(root) = std::env::var("PROVISIOND_TEST_CONTROL") {
             let hold = std::path::Path::new(&root).join("hold-reconciliation-record");
+            if hold.exists() && !self.test_converged(subject) {
+                return Ok(false);
+            }
             if hold.exists() {
                 component.trace(json!({"event":"reconciliation_evidence_held","subject":subject,"checkout_held":false}));
                 while hold.exists() {
@@ -226,7 +152,7 @@ impl Engine {
             }
         }
         let _ = (component, subject);
-        Ok(())
+        Ok(true)
     }
     async fn reconcile_delete(
         &self,
@@ -238,10 +164,10 @@ impl Engine {
         let id = row["id"].as_str().context("delete operation")?;
         let tenant = row["tenant_id"].as_str().context("delete tenant")?;
         let account = row["provider_account"].as_str().context("delete account")?;
-        let wait = chrono::DateTime::parse_from_rfc3339(
-            row["wait_ended"].as_str().context("delete wait end")?,
-        )?;
-        if ((chrono::Utc::now() - wait.with_timezone(&chrono::Utc)).num_milliseconds() as f64)
+        let wait_ended = row["wait_ended"].as_str().context("delete wait end")?;
+        let wait = chrono::DateTime::parse_from_rfc3339(wait_ended)?;
+        let read_at = chrono::Utc::now();
+        if ((read_at - wait.with_timezone(&chrono::Utc)).num_milliseconds() as f64)
             < row["effective_visibility"]
                 .as_f64()
                 .context("effective window")?
@@ -268,6 +194,7 @@ impl Engine {
                 )
                 .await?;
             let verb = match result {
+                Err(error) if was_not_sent(&error) => return Ok(()),
                 Ok(v) if v.is_null() => Some("applied"),
                 Ok(v) if v["external_id"] == external && v["account"] == account => {
                     match v["present"].as_bool() {
@@ -280,7 +207,9 @@ impl Engine {
             };
             (verb, chrono::Utc::now())
         };
-        self.reconciliation_read_boundary(component, id).await?;
+        if !self.reconciliation_read_boundary(component, id).await? {
+            return Ok(());
+        }
         component.trace(json!({"event":"delete_resolution_read","operation":id,"resolution":verb}));
         if let Some(verb) = verb {
             let r = Resolution {
@@ -294,30 +223,40 @@ impl Engine {
                 earliest_date: None,
                 observed_at,
             };
+            let (account, wait_ended) = (account.to_owned(), wait_ended.to_owned());
             self.transaction(component, move |tx| {
-                let r = r.clone();
-                Box::pin(async move { tx.resolve(&r).await })
+                let (r, account, wait_ended) = (r.clone(), account.clone(), wait_ended.clone());
+                Box::pin(async move {
+                    if resolve_past_window(tx, &account, &read_at, &wait_ended, &r)
+                        .await?
+                        .is_none()
+                    {
+                        record_delete_attempt(tx, &r.id).await?;
+                    }
+                    Ok(())
+                })
             })
             .await?;
         } else {
             let id = id.to_owned();
-            self.transaction(component,move|tx|{let id=id.clone();Box::pin(async move{tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp() WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id]).await?;Ok(())})}).await?;
+            self.transaction(component, move |tx| {
+                let id = id.clone();
+                Box::pin(async move { record_delete_attempt(tx, &id).await })
+            })
+            .await?;
         }
         Ok(())
     }
     /// OPS-47/50/49: supervised periodic work uses generation-first transactions
     /// and refuses a new pass after detected lifetime-lock loss.
-    pub async fn reconcile(&self, d: &Dispatcher) -> Result<()> {
-        self.reconcile_operations(d).await?;
-        self.sweep_accounts(d).await
-    }
-
     pub async fn reconcile_operations(&self, d: &Dispatcher) -> Result<()> {
         self.database.ensure_new_work()?;
+        self.test_hold("hold-resolution-sweep", "operations")
+            .await?;
         // OPS-32/LDG-69: no worker permit or machine hold is acquired, and no
         // pool checkout is retained across the provider reads below. STO-55: this
         // periodic component checks out from the write checkout set aside for it.
-        let component = self.database.periodic_component();
+        let component = self.database.reconciliation_component();
         let pending=self.transaction(&component,|tx|Box::pin(async move {
             // OPS-33: normalize older unresolved rows once, before any mutable
             // evidence write. New startup classifications already have an origin.
@@ -331,7 +270,7 @@ impl Engine {
             let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(o)||jsonb_build_object('wait_ended',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_visibility',greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))),'[]')::text
              FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account
              WHERE o.status='needs_reconciliation' AND o.resolution IS NULL AND (
-                EXISTS(SELECT 1 FROM provisiond.provider_account_status s WHERE s.provider_account=o.provider_account AND s.status='healthy')
+                EXISTS(SELECT 1 FROM provisiond.provider_account_status s WHERE s.provider_account=o.provider_account AND s.status NOT IN ('credentials_rejected','terminated'))
                 OR (o.kind='delete' AND a.descriptor->>'kind'='lnvps' AND EXISTS(
                     SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=o.id
                        AND s.step IN ('resolution_read','delete_gone') AND s.outcome->>'status'='absent'
@@ -380,9 +319,9 @@ impl Engine {
                 Box::pin(async move { tx.pay_first_exposures().await })
             })
             .await?;
-        for (id, account, healthy) in exposures {
+        for (id, account, readable) in exposures {
             self.database.ensure_new_work()?;
-            if healthy
+            if readable
                 && d.catalog
                     .get(&account)
                     .is_some_and(crate::pricing::pay_first)
@@ -391,21 +330,36 @@ impl Engine {
                     .await?;
             }
         }
+        component.trace(json!({"event":"resolution_sweep_complete"}));
         Ok(())
     }
 
-    /// OPS-32/47: run the scheduled account pass in the shared periodic reservation.
-    pub async fn sweep_accounts(&self, d: &Dispatcher) -> Result<()> {
+    /// OPS-32/47: one account's scheduled pass, in the shared periodic reservation and independent
+    /// of every other account's. OPS-15: the first one after a start ends the account's startup
+    /// wait, and the last account's first one is followed by the summary.
+    pub async fn sweep_account(&self, d: &Dispatcher, account: &str) -> Result<()> {
         self.database.ensure_new_work()?;
-        let component = self.database.periodic_component();
-        for (account, descriptor) in &d.catalog {
-            self.database.ensure_new_work()?;
-            let account_owned = account.clone();
-            let healthy=self.transaction(&component,move|tx|{let account=account_owned.clone();Box::pin(async move{Ok(tx.rows("SELECT status='healthy' FROM provisiond.provider_account_status WHERE provider_account=$1",&[&account]).await?.first().is_some_and(|r|r.get::<_,bool>(0)))})}).await?;
-            if healthy {
+        let component = self.database.reconciliation_component();
+        let descriptor = d.catalog.get(account).context("configured descriptor")?;
+        let owned = account.to_owned();
+        let status = self
+            .transaction(&component, move |tx| {
+                let account = owned.clone();
+                Box::pin(async move { crate::provider::account_status(tx, &account).await })
+            })
+            .await?;
+        let end = match status.as_deref() {
+            Some("terminated") => None,
+            // PRV-41: the stop skips the pass.
+            Some("credentials_rejected") => Some(PassEnd::stopped("authentication")),
+            _ if d.credential(account)?.refused() => Some(PassEnd::stopped("authentication")),
+            _ => Some(
                 self.account_pass(&component, d, account, descriptor)
-                    .await?;
-            }
+                    .await?,
+            ),
+        };
+        if self.pass_ended(account, end) == d.catalog.len() {
+            self.startup_summary().await?;
         }
         Ok(())
     }
@@ -415,15 +369,27 @@ impl Engine {
         d: &Dispatcher,
         account: &str,
         descriptor: &Value,
-    ) -> Result<()> {
+    ) -> Result<PassEnd> {
+        component.trace(json!({"event":"account_pass_begun","provider_account":account}));
         // STO-54/OPS-32: first complete post-event pass cannot record absence;
         // only a later pass separated by the current effective window may do so.
-        let recovery_account = account.to_owned();
-        let recovery_absence=self.transaction(component,move|tx|{let account=recovery_account.clone();Box::pin(async move {
-            Ok(tx.rows("SELECT NOT EXISTS(SELECT 1 FROM provisiond.recovery_incidents r WHERE r.closed_at IS NULL AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_account_passes p WHERE p.incident_id=r.id AND p.provider_account=$1 AND p.first_completed_at+greatest(COALESCE((SELECT (descriptor->>'visibility_seconds')::numeric FROM provisiond.provider_accounts WHERE account=$1),1),COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0))*interval '1 second'<=transaction_timestamp()))", &[&account]).await?[0].get::<_,bool>(0))
-        })}).await?;
+        let owned = account.to_owned();
+        let (started, recovery_absence) = self
+            .transaction(component, move |tx| {
+                let account = owned.clone();
+                Box::pin(async move {
+                    let at = tx.rows("SELECT transaction_timestamp()::text", &[]).await?;
+                    let started: String = at[0].get(0);
+                    let absence = past_recovery_window(tx, &account, &started).await?;
+                    Ok((started, absence))
+                })
+            })
+            .await?;
         let mut resources = BTreeMap::new();
         let mut complete = true;
+        // OPS-15: the kind of the first error this pass met. A partial reply is the provider's.
+        let mut met: Option<String> = None;
+        let kind = |error: &crate::wire::Error| error.0["kind"].as_str().map(str::to_owned);
         'channels: for channel in descriptor["channels"]
             .as_array()
             .context("account channels")?
@@ -437,6 +403,7 @@ impl Engine {
                     Ok(page) => page,
                     Err(error) => {
                         complete = false;
+                        met = met.or_else(|| kind(&error));
                         if error.0["kind"] == "rate_limited" {
                             break 'channels;
                         }
@@ -491,8 +458,9 @@ impl Engine {
                     Value::Array(keys) if keys.iter().all(Value::is_object) => Some(keys),
                     _ => None,
                 },
-                Err(error) if error.0["kind"] == "rate_limited" => {
-                    complete = false;
+                Err(error) => {
+                    complete &= error.0["kind"] != "rate_limited";
+                    met = met.or_else(|| kind(&error));
                     None
                 }
                 _ => None,
@@ -504,10 +472,12 @@ impl Engine {
         self.reconciliation_read_boundary(component, account)
             .await?;
         let owned = account.to_owned();
-        let managed=self.transaction(component,move|tx|{let account=owned.clone();Box::pin(async move{
-            let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(m)||jsonb_build_object('wait_end',(SELECT COALESCE(o.mutation_wait_ended_at,o.updated_at) FROM provisiond.operations o WHERE o.machine_id=m.id AND o.kind='create' ORDER BY o.created_at LIMIT 1),'visibility',greatest(COALESCE((SELECT (descriptor->>'visibility_seconds')::numeric FROM provisiond.provider_accounts WHERE account=$1),1),COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0)))),'[]')::text FROM provisiond.machines m WHERE provider_account=$1",&[&account]).await?;
-            Ok(serde_json::from_str::<Value>(&rows[0].get::<_,String>(0))?)
-        })}).await?;
+        let managed = self
+            .transaction(component, move |tx| {
+                let account = owned.clone();
+                Box::pin(async move { managed_machines(tx, &account, &observed_at).await })
+            })
+            .await?;
         let mut known = std::collections::BTreeSet::new();
         let pay_first = crate::pricing::pay_first(descriptor);
         let mut observations = Vec::new();
@@ -522,17 +492,7 @@ impl Engine {
             let observation = if let Some(resource) = resources.get(external) {
                 Some((false, resource.clone(), observed_at, "account_list"))
             } else if complete && recovery_absence {
-                let eligible = machine["wait_end"]
-                    .as_str()
-                    .map(|s| {
-                        chrono::DateTime::parse_from_rfc3339(s).map(|t| {
-                            (observed_at - t.with_timezone(&chrono::Utc)).num_milliseconds() as f64
-                                >= machine["visibility"].as_f64().unwrap_or(f64::INFINITY) * 1000.0
-                        })
-                    })
-                    .transpose()?
-                    .unwrap_or(true);
-                if !eligible {
+                if machine["past_window"] != true {
                     continue;
                 }
                 let mut get = json!({"account":account,"external_id":external,"resolution":true});
@@ -566,12 +526,13 @@ impl Engine {
                     {
                         Some((false, v, chrono::Utc::now(), "direct_read"))
                     }
-                    // OPS-32: yield to the throttle; this pass is incomplete from here on.
-                    Err(error) if error.0["kind"] == "rate_limited" => {
+                    // OPS-32: a read that says neither present nor absent leaves the pass
+                    // incomplete from here on, whether it failed or answered something else.
+                    reply => {
                         complete = false;
+                        met = met.or_else(|| reply.err().as_ref().and_then(kind));
                         None
                     }
-                    _ => None,
                 }
             } else {
                 None
@@ -580,8 +541,8 @@ impl Engine {
                 observations.push((machine, observation));
             }
         }
-        // OPS-32: a later read can interrupt the pass. Previously observed present states
-        // remain usable, but none of this pass's absences may be recorded on a throttle.
+        // OPS-32: a later read can interrupt the pass. Present states already observed remain
+        // usable, but an interrupted pass records none of its absences.
         for (machine, (gone, resource, at, source)) in observations {
             if gone && !complete {
                 continue;
@@ -591,8 +552,13 @@ impl Engine {
                 .as_str()
                 .context("machine tenant")?
                 .to_owned();
-            self.transaction(component,move|tx|{let id=id.clone();let tenant=tenant.clone();let resource=resource.clone();Box::pin(async move{
+            let (account, started) = (account.to_owned(), started.clone());
+            self.transaction(component,move|tx|{let id=id.clone();let tenant=tenant.clone();let resource=resource.clone();let (account,started)=(account.clone(),started.clone());Box::pin(async move{
                     crate::ledger::serialize(tx,&[&tenant]).await?;
+                    // STO-53/54: a sample committed since the pass began can have widened the window.
+                    if gone && !absence_past_window(tx,&account,&started,&observed_at,&id).await? {
+                        return Ok(());
+                    }
                     if pay_first && (gone || resource["present"]==true) {
                         let evidence = json!({"source":source,"present":!gone,"observed_at":at,
                             "state":resource["state"],"expires":resource["expires"],
@@ -605,19 +571,30 @@ impl Engine {
                     Ok(())
                 })}).await?;
         }
-        for external in resources.keys().filter(|id| !known.contains(*id)) {
+        let mut unowned = Vec::new();
+        for (external, resource) in resources.iter().filter(|(id, _)| !known.contains(*id)) {
+            unowned.push(Unowned::new("machine", resource));
             component.trace(json!({"event":"unrecorded_provider_resource","provider_account":account,"external_id":external,"auto_attached":false}));
         }
         if !complete {
+            let error_kind = met.unwrap_or_else(|| "provider".into());
             component.trace(
                 json!({"event":"account_pass_complete","provider_account":account,
-                "complete":false,"resources":resources.len()}),
+                "complete":false,"error_kind":error_kind,"resources":resources.len()}),
             );
-            return Ok(());
+            return Ok(PassEnd {
+                error_kind: Some(error_kind),
+                unowned,
+            });
         }
-        {
+        // OPS-15/STO-54: the account is listed in full only with its temporary keys, which a crash
+        // can also leave behind. Without that listing this is no complete pass for recovery, and
+        // the creates go on waiting.
+        let listed = keys.is_some() || descriptor["temporary_keys"] != true;
+        if listed {
             let account = account.to_owned();
-            self.transaction(component,move|tx|{let account=account.clone();Box::pin(async move {
+            self.transaction(component,move|tx|{let (account,started)=(account.clone(),started.clone());Box::pin(async move {
+                let recovery_absence=recovery_absence && past_recovery_window(tx,&account,&started).await?;
                 tx.rows("INSERT INTO provisiond.recovery_account_passes(incident_id,provider_account,first_completed_at) SELECT id,$1,transaction_timestamp() FROM provisiond.recovery_incidents WHERE closed_at IS NULL ON CONFLICT(incident_id,provider_account) DO UPDATE SET second_completed_at=CASE WHEN $2 THEN COALESCE(provisiond.recovery_account_passes.second_completed_at,EXCLUDED.first_completed_at) ELSE provisiond.recovery_account_passes.second_completed_at END RETURNING incident_id", &[&account,&recovery_absence]).await?;
                 Ok(())
             })}).await?;
@@ -626,7 +603,7 @@ impl Engine {
         // key listing. Without key evidence only the machine reports can be replaced.
         let keys = keys.as_deref();
         let has_registration_ids = d.driver(account)?.has_key_registration_ids(descriptor);
-        let (reports, deletions) = self
+        let (reports, deletions, unowned_keys) = self
             .cleanup_verdicts(
                 component,
                 account,
@@ -647,6 +624,11 @@ impl Engine {
             Box::pin(async move { tx.replace_cleanup_reports(&account, kinds, &reports).await })
         })
         .await?;
+        unowned.extend(unowned_keys);
+        let error_kind = (!listed).then(|| met.unwrap_or_else(|| "provider".into()));
+        if listed {
+            self.converged(component, account);
+        }
         for command in deletions {
             let reply = self
                 .reconciliation_call(component, d, descriptor, "/keys/delete", &command)
@@ -656,15 +638,19 @@ impl Engine {
                 "outcome":match &reply {Ok(_) => json!("gone"), Err(error) => error.0["kind"].clone()}}));
             // OPS-32: a delete into the throttle stops this pass's deletions; the next complete
             // pass lists and decides again. A delete answered already-gone is a success (OPS-11).
-            if reply.is_err_and(|error| error.0["kind"] == "rate_limited") {
+            // PRV-41: once the credential is stopped no later delete would be sent.
+            if reply.is_err_and(|error| error.0["kind"] == "rate_limited" || was_not_sent(&error)) {
                 break;
             }
         }
         component.trace(
             json!({"event":"account_pass_complete","provider_account":account,
-            "complete":true,"resources":resources.len()}),
+            "complete":true,"keys_listed":listed,"resources":resources.len()}),
         );
-        Ok(())
+        Ok(PassEnd {
+            error_kind,
+            unowned,
+        })
     }
 
     /// PRV-9/OPS-32 (ADR-0056): one verdict per listed resource. A key is deleted only where the
@@ -682,7 +668,7 @@ impl Engine {
         known: &std::collections::BTreeSet<String>,
         keys: Option<&[Value]>,
         has_registration_ids: bool,
-    ) -> Result<(Vec<Value>, Vec<Value>)> {
+    ) -> Result<(Vec<Value>, Vec<Value>, Vec<Unowned>)> {
         let mut reports: Vec<Value> = resources
             .iter()
             .filter(|(id, _)| !known.contains(*id))
@@ -691,9 +677,9 @@ impl Engine {
                     "resource_kind":"machine","external_id":id,"channel":resource["channel"]}})
             })
             .collect();
-        let mut deletions = Vec::new();
+        let (mut deletions, mut unowned) = (Vec::new(), Vec::new());
         let Some(keys) = keys else {
-            return Ok((reports, deletions));
+            return Ok((reports, deletions, unowned));
         };
         let tag = |key: &Value| {
             key["operation"]
@@ -727,6 +713,7 @@ impl Engine {
             .await?;
         for (key, binding) in keys.iter().zip(bindings) {
             if binding["bound"] != true {
+                unowned.push(Unowned::new("key", key));
                 let resource = registration_id(key)
                     .or_else(|| key["fingerprint"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| key["operation"].to_string());
@@ -740,7 +727,7 @@ impl Engine {
                 deletions.push(json!({"account":account,"operation":tag(key),"key_id":key["id"]}));
             }
         }
-        Ok((reports, deletions))
+        Ok((reports, deletions, unowned))
     }
     async fn reconcile_create(
         &self,
@@ -752,9 +739,10 @@ impl Engine {
         let id = row["id"].as_str().context("operation")?;
         let tenant = row["tenant_id"].as_str().context("tenant")?;
         let account = row["provider_account"].as_str().context("account")?;
-        let wait =
-            chrono::DateTime::parse_from_rfc3339(row["wait_ended"].as_str().context("wait end")?)?;
-        let age = (chrono::Utc::now() - wait.with_timezone(&chrono::Utc)).num_milliseconds();
+        let wait_ended = row["wait_ended"].as_str().context("wait end")?;
+        let wait = chrono::DateTime::parse_from_rfc3339(wait_ended)?;
+        let read_at = chrono::Utc::now();
+        let age = (read_at - wait.with_timezone(&chrono::Utc)).num_milliseconds();
         let negative = descriptor["negative_seconds"].as_i64().unwrap_or(60) * 1000;
         let visibility = row["effective_visibility"]
             .as_f64()
@@ -799,10 +787,10 @@ impl Engine {
             };
             for channel in channels.iter().take(channel_limit) {
                 let channel_name = channel.as_str().context("ordering channel")?;
-                searched_channels.insert(channel_name);
                 let found=self.reconciliation_call(component, d, descriptor,"/search",&json!({"account":account,"operation":id,"correlator":row["correlator_value"],"channel":channel,"resolution":true})).await?;
                 match found {
                     Ok(found) => {
+                        searched_channels.insert(channel_name);
                         // OPS-27: isolate a search that treats a partial reply as authoritative.
                         let mut channel_authoritative = (found["authoritative"] == true
                             || crate::store::test_defect("w6_incomplete_complete"))
@@ -839,6 +827,15 @@ impl Engine {
                             complete_matches.extend(channel_matches);
                         }
                         authoritative &= channel_authoritative;
+                    }
+                    // PRV-41: a search the engine did not send is no evidence and covers no channel.
+                    // What the channels before it answered is kept, as an incomplete search.
+                    Err(error) if was_not_sent(&error) => {
+                        if searched_channels.is_empty() {
+                            return Ok(());
+                        }
+                        authoritative = false;
+                        break;
                     }
                     Err(error) => {
                         authoritative = false;
@@ -891,8 +888,15 @@ impl Engine {
             previous["single_match"] == true
                 || previous["authoritative"] == true && previous["matches"] == 1
         };
-        self.reconciliation_read_boundary(component, id).await?;
-        let evidence = json!({"source":"all_channel_search","authoritative":can_resolve,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"in_progress_channels":progress_evidence,"single_match":single_match});
+        if !self.reconciliation_read_boundary(component, id).await? {
+            return Ok(());
+        }
+        // LDG-39/67: what the provider reports charged on this search's single match. Only the direct
+        // read of that resource turns it into a deficiency, so it is never carried from an earlier search.
+        let charged =
+            |field: &str| resources.len() == 1 && resources.values().all(|r| r[field] == true);
+        let evidence = json!({"source":"all_channel_search","authoritative":can_resolve,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"in_progress_channels":progress_evidence,"single_match":single_match,
+            "setup_fee_charged":charged("setup_fee_charged"),"first_unit_charged":charged("first_unit_charged")});
         component.trace(json!({"event":"resolution_search","operation":id,"evidence":evidence}));
         let mut resolution = None;
         if can_resolve && resources.len() == 1 && !in_progress {
@@ -903,7 +907,7 @@ impl Engine {
                     let date=self.reconciliation_call(component, d, descriptor,"/constraints",&json!({"account":account,"operation":id,"external_id":external,"resolution":true})).await?.ok().and_then(|v|v["earliest_cancellation_date"].as_str().map(str::to_owned));
                     resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"observed".into(),resolver:"engine".into(),automatic:true,evidence:evidence.clone(),machine,earliest_date:date,observed_at});
                 } else if machine.is_null() || machine["present"]==false && machine["external_id"]==*external && machine["account"]==account {
-                    resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"absent".into(),resolver:"engine".into(),automatic:true,evidence:json!({"search":evidence,"direct_absence":true,"setup_fee_charged":resources[external]["setup_fee_charged"],"first_unit_charged":resources[external]["first_unit_charged"]}),machine:Value::Null,earliest_date:None,observed_at});
+                    resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"absent".into(),resolver:"engine".into(),automatic:true,evidence:json!({"search":evidence,"direct_absence":true,"setup_fee_charged":evidence["setup_fee_charged"],"first_unit_charged":evidence["first_unit_charged"]}),machine:Value::Null,earliest_date:None,observed_at});
                 }
             }
         } else if can_resolve && resources.is_empty() && !in_progress && age >= negative {
@@ -919,26 +923,36 @@ impl Engine {
                 observed_at: chrono::Utc::now(),
             });
         }
+        let id = id.to_owned();
+        let tenant = tenant.to_owned();
         if let Some(resolution) = resolution {
             let operation = resolution.id.clone();
             let verb = resolution.verb.clone();
+            let (account, wait_ended) = (account.to_owned(), wait_ended.to_owned());
+            let kept = deferred_evidence(previous, &evidence);
             let affected = self
                 .transaction(component, move |tx| {
-                    let r = resolution.clone();
-                    Box::pin(async move { tx.resolve(&r).await })
+                    let (r, account, wait_ended) =
+                        (resolution.clone(), account.clone(), wait_ended.clone());
+                    let (id, tenant, kept) = (id.clone(), tenant.clone(), kept.clone());
+                    Box::pin(async move {
+                        let affected =
+                            resolve_past_window(tx, &account, &read_at, &wait_ended, &r).await?;
+                        if affected.is_none() {
+                            record_search(tx, &id, &tenant, &kept).await?;
+                        }
+                        Ok(affected)
+                    })
                 })
                 .await?;
-            component.trace(json!({"event":"resolution_recorded","operation":operation,"resolution":verb,"affected":affected}));
+            component.trace(json!({"event":"resolution_recorded","operation":operation,"resolution":verb,"affected":affected.unwrap_or(false),"deferred":affected.is_none()}));
         } else {
             // Positive, in-progress evidence is never a negative timeout.
-            let id = id.to_owned();
-            let tenant = tenant.to_owned();
-            self.transaction(component,move |tx|{let id=id.clone();let tenant=tenant.clone();let evidence=evidence.clone();Box::pin(async move{
-                crate::ledger::serialize(tx,&[&tenant]).await?;
-                let ids=evidence["provider_identifiers"].to_string();
-                tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp(),error=jsonb_set(error,'{details}',COALESCE(error->'details','{}')||jsonb_build_object('reconciliation', $2::text::jsonb,'provider_identifiers',COALESCE(error->'details'->'provider_identifiers','{}')||jsonb_build_object('reconciliation',$3::text::jsonb))),updated_at=CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN clock_timestamp() ELSE updated_at END,revision=revision+CASE WHEN error->'details'->'reconciliation' IS DISTINCT FROM $2::text::jsonb THEN 1 ELSE 0 END WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL RETURNING id",&[&id,&evidence.to_string(),&ids]).await?;
-                Ok(())
-            })}).await?;
+            self.transaction(component, move |tx| {
+                let (id, tenant, evidence) = (id.clone(), tenant.clone(), evidence.clone());
+                Box::pin(async move { record_search(tx, &id, &tenant, &evidence).await })
+            })
+            .await?;
         }
         Ok(())
     }

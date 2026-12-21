@@ -44,7 +44,7 @@ impl Transaction {
             return Ok("deferred".into());
         }
         ledger::serialize(self, &[&c.tenant]).await?;
-        let rows=self.rows("SELECT o.machine_id::text,o.episode_id::text,o.requested_by,m.state,m.destroy_committed::text,e.state,COALESCE(t.status,'active') FROM provisiond.operations o JOIN provisiond.machines m ON m.id=o.machine_id LEFT JOIN provisiond.episodes e ON e.id=o.episode_id LEFT JOIN provisiond.tenants t ON t.id=o.tenant_id WHERE o.id=$1::text::uuid AND o.status='running' AND o.claim_number=$2 FOR UPDATE OF o,m",&[&c.id,&c.number]).await?;
+        let rows=self.rows("SELECT o.machine_id::text,o.episode_id::text,o.requested_by,m.state,m.destroy_committed::text,e.state,COALESCE(t.status,'active'),s.status IS NOT DISTINCT FROM 'terminated' FROM provisiond.operations o JOIN provisiond.machines m ON m.id=o.machine_id LEFT JOIN provisiond.episodes e ON e.id=o.episode_id LEFT JOIN provisiond.tenants t ON t.id=o.tenant_id LEFT JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id=$1::text::uuid AND o.status='running' AND o.claim_number=$2 FOR UPDATE OF o,m",&[&c.id,&c.number]).await?;
         let Some(row) = rows.first() else {
             return Ok("finished".into());
         };
@@ -60,6 +60,12 @@ impl Transaction {
             )
             .await?;
             return Ok("finished".into());
+        }
+        // API-63/OPS-48: no cancellation reaches a terminated account. The attempt fails before the
+        // funding test, which would close the episode as funded or stop without a rate, and the
+        // episode waits as `stalled` for an operator.
+        if row.get::<_, bool>(7) {
+            return Err(crate::provider::not_sent("conflict", "account_terminated").into());
         }
         if let Some(episode) = episode {
             let retry = row.get::<_, String>(2) == "operator"
@@ -147,10 +153,15 @@ impl Transaction {
         );
         ensure!(c.kind == "delete", "delete outcome requires delete claim");
         let account=self.rows("SELECT s.status FROM provisiond.operations o JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id=$1::text::uuid",&[&c.id]).await?;
-        if account
-            .first()
-            .is_none_or(|r| r.get::<_, String>(0) != "healthy")
-        {
+        let status = account.first().map(|r| r.get::<_, String>(0));
+        // PRV-41: the recorded stop answers with its own local error.
+        if status.as_deref() == Some("credentials_rejected") {
+            return Err(crate::provider::credential_stopped().into());
+        }
+        if status.as_deref() == Some("terminated") {
+            return Err(crate::provider::not_sent("conflict", "account_terminated").into());
+        }
+        if status.as_deref() != Some("healthy") {
             return Err(Error::new(
                 "conflict",
                 "provider account unavailable",
@@ -479,7 +490,7 @@ fn exit_boundary(
     }
 }
 
-fn parse_pg_time(s: &str) -> Result<DateTime<Utc>> {
+pub(super) fn parse_pg_time(s: &str) -> Result<DateTime<Utc>> {
     let mut s = s.replace(' ', "T");
     if s.ends_with("+00") {
         s.push_str(":00");

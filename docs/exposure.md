@@ -164,8 +164,8 @@ machine are the cheapest and dearest in these inputs, respectively.
 
 ## What the local runs measured
 
-W7 and W8 ran on one machine with both database nodes and the simulators on it.
-The cited arms used PostgreSQL 18.6. Samples below are individual observations.
+W7, W8 and the restart journeys ran on one machine with both database nodes and the simulators on it.
+The cited arms used PostgreSQL 18.6, and the restart journeys 18.7. Samples below are individual observations.
 They support no percentile, separate-host timing claim or service objective.
 Historical timing from another topology cannot fill these gaps.
 
@@ -192,6 +192,9 @@ same run. The duration table names its input key and rounds to milliseconds.
 | Lossy restore replacement readiness to verified WAL flush and identity | `wal_after_readiness_lossy` | 0.062 | 1 |
 | Lossless replacement verification to scripted incident acknowledgment | `scripted_acknowledgment` | 0.182 | 1 |
 | Lossy engine launch after hold release to observed ambiguity disposition | `provider_ambiguity_observation_interval` | 13.809 | 1 |
+| Engine launch to an account's first complete pass | `startup_to_complete_pass` | 0.697 | 7 |
+| Engine launch after a kill to the interrupted operation resolved | `restart_to_resolved_operation` | 6.111 | 3 |
+| Engine launch after a kill to the leftover key deleted | `restart_to_orphan_key_deleted` | 1.719 | 1 |
 <!-- measurements:end -->
 
 **Restoring safe write service.** W8 step C15 restored the designated standby on unchanged history, passed a fresh
@@ -254,6 +257,25 @@ case both remain unknown.
 - `evidence/w7/scenario-w7_lossy.json#/events/2964/elapsed` = `35.814950050000334`
 - `evidence/w7/scenario-w7_lossy.json#/events/2964/restored_create_resolved_observed` = `true`
 - `evidence/w7/scenario-w7_lossy.json#/events/2964/missing_correlator_requires_operator` = `true`
+
+**Engine restart and key cleanup.** The CNF-388 journeys killed and restarted the engine against loopback
+fixtures. The table gives the longest sample of each interval. All three are local loopback timings:
+one machine, a fixture that answers at once and visibility windows of a few seconds. The resolution
+interval includes steps the test added: the evidence of delivery held back and an operator's
+resolution in two samples, and a second restart in one of them. None of the three says how long a
+hosted provider would take.
+
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/0` = `0.604`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/1` = `0.597`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/2` = `0.541`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/3` = `0.652`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/4` = `0.6`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/5` = `0.537`
+- `evidence/m15b/restart-journey-report.json#/timings/startup_to_complete_pass/6` = `0.697`
+- `evidence/m15b/restart-journey-report.json#/timings/restart_to_resolved_operation/0` = `4.13`
+- `evidence/m15b/restart-journey-report.json#/timings/restart_to_resolved_operation/1` = `4.07`
+- `evidence/m15b/restart-journey-report.json#/timings/restart_to_resolved_operation/2` = `6.111`
+- `evidence/m15b/restart-journey-report.json#/timings/restart_to_orphan_key_deleted/0` = `1.719`
 
 **Customer observations informing the synthetic workload.** W7 demonstrated
 credential invalidation and quarantine in one lossless run and two replayed payments

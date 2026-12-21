@@ -12,29 +12,69 @@ pub(crate) enum Driver {
     Lnvps(Box<lnvps::Client>),
 }
 
-/// PRV-41: a retained rejection applies to any label using the same LNVPS credential.
-pub(crate) const ACCOUNT_STATUS: &str = "SELECT COALESCE((SELECT to_jsonb(CASE
-    WHEN a.status<>'terminated' AND EXISTS(SELECT 1 FROM provisiond.provider_account_status r
-        WHERE $2::text=ANY(r.rejected_lnvps_credentials)) THEN 'credentials_rejected'
-    ELSE a.status END) FROM provisiond.provider_account_status a WHERE a.provider_account=$1),
-    'null'::jsonb)::text";
+const NOT_SENT: &str = "provider request not sent";
 
-pub(crate) async fn reject_credential(
+/// PRV-41: a local error for a request the engine decided not to send. The provider never saw it,
+/// so it is no refusal and no evidence about the operation that wanted it.
+pub(crate) fn not_sent(kind: &str, reason: &str) -> Error {
+    Error::new(
+        kind,
+        NOT_SENT,
+        false,
+        json!({"reason":reason,"accepted":false}),
+    )
+}
+pub(crate) fn credential_stopped() -> Error {
+    not_sent("authentication", "token")
+}
+pub(crate) fn was_not_sent(error: &Error) -> bool {
+    error.0["message"] == NOT_SENT
+}
+
+/// PRV-41, STO-47: the account's recorded status.
+pub(crate) async fn account_status(
     tx: &mut Transaction,
     account: &str,
-    credential: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let rows = tx
+        .rows(
+            "SELECT status FROM provisiond.provider_account_status WHERE provider_account=$1",
+            &[&account],
+        )
+        .await?;
+    Ok(rows.first().map(|row| row.get(0)))
+}
+
+/// PRV-41: record the stop on every account configured with the refused credential. The rows lock
+/// in account order, a `terminated` one is left alone, and nothing about the credential is stored.
+pub(crate) async fn record_stop(
+    tx: &mut Transaction,
+    accounts: &[String],
+    refused_at: &chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<()> {
     tx.rows(
-        "UPDATE provisiond.provider_account_status SET
-            status=CASE WHEN status='terminated' THEN status ELSE 'credentials_rejected' END,
-            source=CASE WHEN status='terminated' THEN source ELSE 'provider' END,
-            observed_at=CASE WHEN status='terminated' THEN observed_at ELSE clock_timestamp() END,
-            rejected_lnvps_credentials=CASE WHEN $2::text IS NULL OR $2=ANY(rejected_lnvps_credentials)
-                THEN rejected_lnvps_credentials ELSE array_append(rejected_lnvps_credentials,$2) END
-         WHERE provider_account=$1 AND (status<>'terminated' OR $2::text IS NOT NULL) RETURNING provider_account",
-        &[&account, &credential],
-    ).await?;
+        "WITH stopped AS (SELECT provider_account FROM provisiond.provider_account_status
+            WHERE provider_account=ANY($1) ORDER BY provider_account COLLATE \"C\" FOR UPDATE)
+         UPDATE provisiond.provider_account_status s SET status='credentials_rejected',
+            source='driver_observation',operator_ref=NULL,observed_at=$2::text::timestamptz,
+            updated_at=clock_timestamp()
+         FROM stopped WHERE s.provider_account=stopped.provider_account AND s.status<>'terminated'
+         RETURNING s.provider_account",
+        &[&accounts, &refused_at.to_rfc3339()],
+    )
+    .await?;
     Ok(())
+}
+
+pub(crate) fn refusal_alarm(component: &str, account: &str) {
+    crate::entry::named_alarm(
+        component,
+        "provider_credential_refused",
+        &uuid::Uuid::new_v4().to_string(),
+        "the provider refused this account's credential; nothing more is sent on it until the \
+         credential is replaced, the engine is restarted and the account is recorded healthy",
+        &json!({"provider_account":account}),
+    );
 }
 
 impl Driver {
@@ -71,10 +111,17 @@ impl Driver {
         }
     }
 
-    pub(crate) fn credential_id(&self) -> Option<String> {
+    /// PRV-41: which accounts share a credential, compared only in this process's memory. The
+    /// simulator has no credential, so a descriptor label stands for one.
+    pub(crate) fn credential_id(&self, account: &str, descriptor: &Value) -> String {
         match self {
-            Self::Lnvps(client) => Some(client.credential_id()),
-            Self::Simulator(_) => None,
+            Self::Lnvps(client) => format!("lnvps:{}", client.credential_id()),
+            Self::Simulator(_) => format!(
+                "simulator:{}",
+                descriptor["simulator_credential"]
+                    .as_str()
+                    .unwrap_or(account)
+            ),
         }
     }
 

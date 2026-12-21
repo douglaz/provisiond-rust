@@ -48,7 +48,7 @@ impl Engine {
     /// satoshis.
     pub async fn reconciliation_alarms(&self, held_sats: Option<i64>) -> Result<()> {
         self.database.ensure_new_work()?;
-        let component = self.database.periodic_component();
+        let component = self.database.reconciliation_component();
         let raised = self
             .transaction(&component, move |tx| {
                 Box::pin(async move {

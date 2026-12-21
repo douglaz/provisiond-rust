@@ -1,0 +1,87 @@
+{
+  "item": "CNF-388 control",
+  "specification_commit": "31745dc2cb094bfecced4445751dd963e530062e",
+  "implementation_commit": "b8e80b39324fdbc198af214eb0cae063757ffd9b",
+  "clean_tree": false,
+  "rust": "1.97.1",
+  "postgresql": "18.7",
+  "change": "`Engine::claimable_creates` returns no account filter, so a create is claimed without waiting for a pass; made in a scratch copy and discarded",
+  "command": "each test of tests/postgres/test_restart_journey.py in its own process",
+  "exit_status": 1,
+  "result": "expected negative demonstration",
+  "first_failure": "Each failing test first fails where its create should still be waiting, or should have been claimed only after the wait.",
+  "tests": [
+    {
+      "test": "test_a_create_attached_after_the_termination_ends_stalled",
+      "result": "pass"
+    },
+    {
+      "test": "test_a_direct_read_without_an_answer_completes_no_pass",
+      "result": "fail",
+      "first_failure": "Lists differ: ['succeeded', 1, 'open', True] != ['queued', 0, 'open', True]"
+    },
+    {
+      "test": "test_a_paid_order_attached_after_the_termination_ends_stalled",
+      "result": "pass"
+    },
+    {
+      "test": "test_a_slow_account_delays_no_other",
+      "result": "fail",
+      "first_failure": "False is not true"
+    },
+    {
+      "test": "test_a_window_widened_during_a_pass_records_no_absence",
+      "result": "pass"
+    },
+    {
+      "test": "test_a_window_widened_during_a_sweep_settles_nothing",
+      "result": "pass"
+    },
+    {
+      "test": "test_an_upgrade_stops_every_account_that_may_share_a_refused_credential",
+      "result": "pass"
+    },
+    {
+      "test": "test_kill_after_the_invoice",
+      "result": "fail",
+      "first_failure": "Lists differ: ['failed', 1, 'closed', False] != ['queued', 0, 'open', True]"
+    },
+    {
+      "test": "test_kill_after_the_order",
+      "result": "fail",
+      "first_failure": "Lists differ: ['failed', 1, 'closed', False] != ['queued', 0, 'open', True]"
+    },
+    {
+      "test": "test_kill_after_the_payment_evidence",
+      "result": "fail",
+      "first_failure": "Lists differ: ['failed', 1, 'closed', False] != ['queued', 0, 'open', True]"
+    },
+    {
+      "test": "test_kill_mid_delete",
+      "result": "fail",
+      "first_failure": "Lists differ: ['failed', 1, 'closed', False] != ['queued', 0, 'open', True]"
+    },
+    {
+      "test": "test_kill_mid_sweep",
+      "result": "fail",
+      "first_failure": "Lists differ: ['failed', 1, 'closed', False] != ['queued', 0, 'open', True]"
+    },
+    {
+      "test": "test_no_account_still_logs_one_summary",
+      "result": "pass"
+    },
+    {
+      "test": "test_only_the_accounts_own_creates_wait",
+      "result": "fail",
+      "first_failure": "Lists differ: ['succeeded', 1, 'open', True] != ['queued', 0, 'open', True]"
+    },
+    {
+      "test": "test_summary_names_what_needs_a_person",
+      "result": "pass"
+    },
+    {
+      "test": "test_uninterrupted",
+      "result": "pass"
+    }
+  ]
+}

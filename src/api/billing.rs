@@ -3,7 +3,7 @@ use super::*;
 use crate::payables;
 
 /// `WIR-1`: a UTC instant with second precision and a `Z` suffix.
-fn wire_instant(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(super) fn wire_instant(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
     let text = value.as_str()?;
     (text.len() == 20 && text.ends_with('Z'))
         .then(|| chrono::DateTime::parse_from_rfc3339(text).ok())
@@ -22,7 +22,7 @@ fn billing_period(value: &str) -> bool {
 }
 
 /// An opaque reference: no spaces, names or contact strings (`WIR-50`'s constraint).
-fn reference(value: &Value) -> bool {
+pub(super) fn reference(value: &Value) -> bool {
     value.as_str().is_some_and(super::operator::opaque)
 }
 
@@ -104,7 +104,7 @@ fn validate(body: &Value) -> Result<(), Error> {
 
 impl State {
     /// `WIR-50`: the path names a configured provider account.
-    async fn billing_account(&self, account: &str) -> Result<()> {
+    pub(super) async fn configured_account(&self, account: &str) -> Result<()> {
         let known = self
             .store
             .value(
@@ -126,7 +126,7 @@ impl State {
         principal: &str,
         account: &str,
     ) -> Result<Value> {
-        self.billing_account(account).await?;
+        self.configured_account(account).await?;
         let limit = wire::page_limit(super::query(&r.target, "limit")?.as_deref())?;
         let scope = json!(["billing", principal, account]).to_string();
         let cursor = match super::query(&r.target, "cursor")? {
@@ -196,17 +196,8 @@ impl State {
         (self.trace)(intent);
         let mut outcome = "refused";
         let result = async {
-            let key = r
-                .headers
-                .get("idempotency-key")
-                .filter(|key| {
-                    (8..=200).contains(&key.len())
-                        && key
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-                })
-                .ok_or_else(|| Error::field("/idempotency_key"))?;
-            self.billing_account(account).await?;
+            let key = super::operator::idempotency_key(r)?;
+            self.configured_account(account).await?;
             let body = wire::parse(&r.body)?;
             validate(&body)?;
             self.record_billing_transaction(r, principal, account, key, &body, &mut outcome)
@@ -238,30 +229,9 @@ impl State {
         let fingerprint = wire::fingerprint(&r.method, &r.target, body);
         let component = self.store.component();
         let mut tx = component.begin().await?;
-        // API-10: one principal owns a key across all routes.
-        tx.rows(
-            "SELECT pg_advisory_xact_lock(1347572817,hashtext($1))",
-            &[&principal],
-        )
-        .await?;
-        let prior=tx.rows("SELECT fingerprint,status,response_body::text,expires_at<=transaction_timestamp(),provisiond.wire_time(expires_at) FROM provisiond.idempotency_records WHERE scope_kind='operator' AND scope_id=$1 AND key=$2",&[&principal,&key]).await?;
-        if let Some(prior) = prior.first() {
-            if prior.get::<_, String>(0) != fingerprint {
-                return Err(Error::conflict("idempotency_mismatch").into());
-            }
-            if prior.get::<_, bool>(3) {
-                return Err(Error::new(
-                    "gone",
-                    "receipt retention ended",
-                    false,
-                    json!({"retained_until":prior.get::<_, String>(4)}),
-                )
-                .into());
-            }
-            let response = (
-                prior.get::<_, i32>(1) as u16,
-                serde_json::from_str(&prior.get::<_, String>(2))?,
-            );
+        if let Some(response) =
+            super::operator::receipt(&mut tx, principal, key, &fingerprint).await?
+        {
             tx.rollback().await?;
             *outcome = "replayed";
             return Ok(response);
