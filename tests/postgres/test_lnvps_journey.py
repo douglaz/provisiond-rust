@@ -284,7 +284,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                after_vm_delete=lambda: None, before_key_list_reply=lambda: None,
                                invoice_issued=True, credential_refused=False, key_data={}, next_key_id=1,
                                attached_key=1 if paid else None, enumeration_blocked=False,
-                               redirect_path=None)
+                               redirect_path=None, malformed_key_reply=False)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
@@ -438,7 +438,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                 upstream.keys[key] = body['name']
                 upstream.key_data[key] = body['key_data']
                 upstream.after_key_upload()
-                self.reply(303 if self.path == upstream.redirect_path else 200, dict(id=key, name=body['name']))
+                reply = {} if upstream.malformed_key_reply else dict(id=key, name=body['name'])
+                self.reply(303 if self.path == upstream.redirect_path else 200, reply)
             elif custom and self.path == '/api/v1/vm/custom-template' and upstream.stage == 'absent' and (
                     body.get('ssh_key_id') in upstream.keys
                     and body == dict(spec, ip4_count=1, ip6_count=1, image_id=1, ssh_key_id=body['ssh_key_id'])
@@ -997,6 +998,29 @@ class PilotSpendTests(unittest.TestCase):
 
 class LnvpsJourneyTests(unittest.TestCase):
     @iteration_only
+    def test_unbound_key_upload_reconciles_without_ordering(self):
+        # PRV-5/9/51, OPS-11: a registered key can remain after an upload that sent no order.
+        for malformed in (False, True):
+            with self.subTest(malformed=malformed), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                upstream.malformed_key_reply = malformed
+                if not malformed:
+                    w.h.sql("""ALTER TABLE provisiond.operations ADD CONSTRAINT fixture_no_key_binding
+                               CHECK (NOT (request_summary ? 'temporary_key_ids'))""")
+                op = submit_order(journey, 'unbound-key')
+                eventually(lambda: w.status(op) not in ('queued', 'running'))
+                state = operation_state(w, op)
+                self.assertEqual(upstream.keys, {1: op})
+                self.assertEqual({(p, s): n for (m, p, s), n in upstream.requests.copy().items() if m == 'POST'},
+                                 {('/api/v1/ssh-key', 200): 1})
+                if not malformed:
+                    self.assertNotIn('ssh_key', journey.steps_for(op))
+                operation = state['operation']
+                self.assertEqual(operation['status'], 'needs_reconciliation')
+                self.assertIs(operation['error']['details']['accepted'], False)
+                self.assertIs(operation['error']['details']['key_upload_accepted'], True)
+
+    @iteration_only
     def test_local_admission_failure_leaves_mutation_unsent(self):
         # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence.
         for step, method, path in [('ssh_key', 'POST', '/api/v1/ssh-key'),
@@ -1103,7 +1127,7 @@ class LnvpsJourneyTests(unittest.TestCase):
                 self.assertEqual(error['kind'], 'provider')
                 self.assertFalse(error['retryable'])
                 self.assertEqual(error['details']['status'], 303)
-                self.assertIsNone(error['details']['accepted'])
+                self.assertIs(error['details']['accepted'], False if step == 'ssh_key' else None)
                 self.assertEqual(journey.steps_for(op)[step]['error']['details'],
                                  {'status': 303, 'accepted': None})
                 self.assertEqual([c['state'] for c in state['commitments']], ['open'])

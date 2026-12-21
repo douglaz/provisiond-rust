@@ -79,7 +79,7 @@ pub(super) async fn run_delete(
     interval: Duration,
 ) -> Result<Outcome> {
     let target = json!({"external_id":external});
-    record_call(steps, "delete_request", "/delete", target, |v| {
+    record_call(steps, "delete_request", "/delete", target, false, |v| {
         (v["accepted"] == true).then(|| v.clone())
     })
     .await?;

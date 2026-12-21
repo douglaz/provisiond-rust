@@ -207,16 +207,19 @@ async fn record_call(
     step: &str,
     path: &str,
     args: Value,
+    mutation: bool,
     project: impl FnOnce(&Value) -> Option<Value> + Send,
 ) -> Result<Value> {
     match steps.call(path, args, None).await {
-        Ok(value) => {
+        Ok(value) => async {
             let outcome = project(&value).ok_or_else(|| {
                 Error::new("provider", "incomplete pay-first reply", false, json!({}))
             })?;
             steps.record(step, outcome.clone()).await?;
             Ok(outcome)
         }
+        .await
+        .map_err(|error| retain_acceptance(error, mutation.then_some(json!(true)))),
         Err(error) if unrecorded(&error) || !error.is::<Error>() => Err(error),
         Err(error) => {
             let error = driver_failure(&error);
@@ -243,27 +246,19 @@ async fn run(
         "ssh_key",
         "/keys",
         json!({"public_key":terms.public_key}),
+        true,
         |v| Some(json!({"id":v["id"].as_u64()?,"provider_account":v["provider_account"]})),
     )
     .await
     {
         Ok(key) => key,
-        // OPS-11/PRV-5: an unconfirmed step-9 key upload leaves the create ambiguous.
-        // A known key registration never establishes acceptance of the unpaid order.
-        Err(error)
-            if error
-                .downcast_ref::<Error>()
-                .is_some_and(|error| crate::provider::acceptance_unknown(&error.0)) =>
-        {
-            return disposition(error, None);
-        }
-        Err(error) => return disposition(error, Some(false)),
+        Err(error) => return key_upload_failure(error),
     };
     let args = match terms.template {
         OrderTemplate::Standard(id) => json!({"template_id":id,"ssh_key_id":key["id"]}),
         OrderTemplate::Custom(id) => json!({"custom_offer_id":id,"ssh_key_id":key["id"]}),
     };
-    let order = match record_call(steps, "order", "/order", args, |v| {
+    let order = match record_call(steps, "order", "/order", args, false, |v| {
         Some(json!({"accepted":true,"vm_id":v["external_id"].as_str()?,
                     "subscription_id":v["subscription_id"].as_u64()?.to_string()}))
     })
@@ -292,13 +287,23 @@ async fn after_order(
     interval: Duration,
 ) -> Result<Outcome> {
     let sub = json!({"subscription":subscription});
-    record_call(steps, "renewal_change", "/renewal_off", sub.clone(), |v| {
-        Some(json!({"auto_renewal_enabled":v["auto_renewal_enabled"].as_bool()?}))
-    })
+    record_call(
+        steps,
+        "renewal_change",
+        "/renewal_off",
+        sub.clone(),
+        false,
+        |v| Some(json!({"auto_renewal_enabled":v["auto_renewal_enabled"].as_bool()?})),
+    )
     .await?;
-    let readback = record_call(steps, "renewal_read", "/subscription", sub.clone(), |v| {
-        Some(json!({"auto_renewal_enabled":v["auto_renewal_enabled"].as_bool()?}))
-    })
+    let readback = record_call(
+        steps,
+        "renewal_read",
+        "/subscription",
+        sub.clone(),
+        false,
+        |v| Some(json!({"auto_renewal_enabled":v["auto_renewal_enabled"].as_bool()?})),
+    )
     .await?;
     if readback["auto_renewal_enabled"] != false {
         return Err(failure("conflict", "LNVPS renewal did not read back off").into());
@@ -309,6 +314,7 @@ async fn after_order(
         "saved_payment_methods",
         "/saved_payment_methods",
         json!({}),
+        false,
         |v| Some(json!({"empty":v["empty"].as_bool()?})),
     )
     .await?;
@@ -685,6 +691,32 @@ fn driver_failure(error: &anyhow::Error) -> Error {
         .unwrap_or_else(|| failure("internal", "pay-first step failed"))
 }
 
+fn retain_acceptance(error: anyhow::Error, accepted: Option<Value>) -> anyhow::Error {
+    if let Some(accepted) = accepted
+        && !error.is::<ExecutionStopped>()
+        && !error.is::<FatalEngine>()
+    {
+        let mut error = driver_failure(&error);
+        error.0["details"]["accepted"] = accepted;
+        return error.into();
+    }
+    error
+}
+
+fn key_upload_failure(error: anyhow::Error) -> Result<Outcome> {
+    if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() {
+        return Err(error);
+    }
+    let mut error = driver_failure(&error);
+    // OPS-11/PRV-5/9: a key may remain registered after step 9. No unpaid order
+    // was attempted. Classify from the upload and record the two facts separately.
+    let upload = error.0["details"]["accepted"].clone();
+    let ambiguous = upload != false;
+    error.0["details"]["key_upload_accepted"] = upload;
+    error.0["details"]["accepted"] = json!(false);
+    Ok(create_failure(error, ambiguous))
+}
+
 fn disposition(error: anyhow::Error, accepted: Option<bool>) -> Result<Outcome> {
     if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() {
         return Err(error);
@@ -694,11 +726,15 @@ fn disposition(error: anyhow::Error, accepted: Option<bool>) -> Result<Outcome> 
         error.0["details"]["accepted"] = json!(accepted);
     }
     let ambiguous = error.0["details"]["accepted"] != false;
+    Ok(create_failure(error, ambiguous))
+}
+
+fn create_failure(mut error: Error, ambiguous: bool) -> Outcome {
     if ambiguous {
         error.0["details"]["attempted"] = json!("create_machine");
         error.0["retryable"] = json!(false);
     }
-    Ok(Outcome::Settled {
+    Outcome::Settled {
         status: if ambiguous {
             "needs_reconciliation"
         } else {
@@ -707,7 +743,7 @@ fn disposition(error: anyhow::Error, accepted: Option<bool>) -> Result<Outcome> 
         .into(),
         result: Value::Null,
         error: error.0,
-    })
+    }
 }
 
 #[cfg(test)]
