@@ -260,6 +260,56 @@ def snapshot_error(w, op):
         FROM provisiond.operations WHERE id='{op}'"""))
 
 
+def prevented_search(w):
+    """PRV-41, OPS-27/33: the stop prevents the second channel's search. The progress the first channel
+    reported is kept, as an incomplete search, and the negative window releases nothing."""
+    from w6 import lost
+    from w6_continuation import dedicated_account, restore_accounts
+    h, searched, refused = w.h, 'sim-prevented', 'sim-prevented-refused'
+    w.stop_engine()
+    saved = dedicated_account(w, searched)
+    # The refused account shares the credential, so its refusal stops both. No held read times out.
+    h.sql(f"""UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{"simulator_credential":"prevented",
+            "channels":["orders","alternate"],"read_seconds":60,"call_seconds":60}}' WHERE account='{searched}';
+        INSERT INTO provisiond.provider_accounts SELECT '{refused}',false,descriptor||'{{"account":"{refused}"}}'
+            FROM provisiond.provider_accounts WHERE account='{searched}'""")
+    w.restart_api()
+    _, _, op, hold = lost(w, 'prevented-search', search='in_progress')
+    hold.unlink()
+
+    def waited(seconds):
+        h.sql(f"""UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '{seconds} seconds'
+            WHERE id='{op}'""")
+    # Nothing reads the operation until the credential is accepted, and its first read is then held.
+    waited(-3600)
+    engine = w.start_engine()
+    for account in (searched, refused):
+        w.converged(account)
+    held = h.root/f'provider/hold-account-{searched}'
+    held.touch()
+    mark = len(external(w, op))
+    waited(30)
+    eventually(lambda: any(e['stage'] == 'request_held' and e['path'] == '/search' for e in external(w, op)), 60)
+    waited(61)
+    w.provider_control(refused_accounts=[refused])
+    stop_recorded(engine)
+    sweeps = len(events(engine, 'resolution_sweep_complete'))
+    held.unlink()
+    eventually(lambda: len(events(engine, 'resolution_sweep_complete')) > sweeps, 60)
+    w.stop_engine()
+    w.provider_control(refused_accounts=[])
+    state = snapshot(w, op)
+    sent = [e['channel'] for e in external(w, op)[mark:] if e['stage'] == 'request_received']
+    h.event('w6_causal_trace', scenario=w.case, operation=op, boundary='a search prevented after an answered one',
+            snapshot=state, provider=external(w, op))
+    assert sent == ['orders'], 'PRV-41 the second channel is never searched'
+    assert (state['commitment']['state'], state['commitment']['reserved_sats']) == ('open', 43), (
+        'OPS-33 an order in progress keeps its commitment past the negative window')
+    kept = state['operation']['error']['details']['reconciliation']
+    assert (kept['authoritative'], kept['in_progress'], kept['in_progress_channels']) == (False, True, ['orders'])
+    restore_accounts(w, saved)
+
+
 def startup_summary(w):
     h = w.h
 
@@ -337,4 +387,5 @@ def startup_summary(w):
             snapshot=None, provider=None)
 
 
-STARTUP = dict(w6_credential_stop=credential_stop, w6_startup_summary=startup_summary)
+STARTUP = dict(w6_credential_stop=credential_stop, w6_prevented_search=prevented_search,
+               w6_startup_summary=startup_summary)

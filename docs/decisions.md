@@ -7729,7 +7729,8 @@ row in a committed transaction, which is stricter than PRV-41's once per pass an
 request that has to wait for the credential's first answer makes that read after the wait, so a stop
 or a status recorded meanwhile still prevents it. A request the
 stop prevents is a local `authentication` error marked as not sent: no step, observation or
-resolution is recorded from it.
+resolution is recorded from it. Where it is a later channel's search, what the channels before it
+answered is still stored, as an incomplete search.
 
 The process reads one credential per account once, at start (OVR-10c), so replacing it takes a
 restart. A crash between the refusal and its record lets the next start ask once more, which PRV-41

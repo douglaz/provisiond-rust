@@ -787,10 +787,10 @@ impl Engine {
             };
             for channel in channels.iter().take(channel_limit) {
                 let channel_name = channel.as_str().context("ordering channel")?;
-                searched_channels.insert(channel_name);
                 let found=self.reconciliation_call(component, d, descriptor,"/search",&json!({"account":account,"operation":id,"correlator":row["correlator_value"],"channel":channel,"resolution":true})).await?;
                 match found {
                     Ok(found) => {
+                        searched_channels.insert(channel_name);
                         // OPS-27: isolate a search that treats a partial reply as authoritative.
                         let mut channel_authoritative = (found["authoritative"] == true
                             || crate::store::test_defect("w6_incomplete_complete"))
@@ -828,8 +828,15 @@ impl Engine {
                         }
                         authoritative &= channel_authoritative;
                     }
-                    // PRV-41: a search the engine did not send is no evidence.
-                    Err(error) if was_not_sent(&error) => return Ok(()),
+                    // PRV-41: a search the engine did not send is no evidence and covers no channel.
+                    // What the channels before it answered is kept, as an incomplete search.
+                    Err(error) if was_not_sent(&error) => {
+                        if searched_channels.is_empty() {
+                            return Ok(());
+                        }
+                        authoritative = false;
+                        break;
+                    }
                     Err(error) => {
                         authoritative = false;
                         component.trace(json!({"event":"resolution_read_refused","operation":id,"channel":channel,"kind":error.0["kind"]}));
