@@ -274,6 +274,25 @@ class CleanupJourneyTests(unittest.TestCase):
                 self.assertEqual(deletes(w, key), [], key)
             h.event('cnf303_unbound_keys', unacknowledged=refused_key, retained=retained_key, lost_reply=lost_key)
 
+    def test_cnf303_local_order_failure_after_key_binding(self):
+        # OPS-11/PRV-5: a registered key supplies no evidence of order acceptance.
+        with cleanup_workflow() as w:
+            tenant = funded(w, 'local-order')
+            gate = w.h.proxy.arm("'{temporary_key_ids}'", 'send')
+            try:
+                op = w.request('POST', '/v1/machines', w.create_body(tenant), tenant,
+                               'local-order', status=202)['id']
+                gate.wait()
+                w.h.proxy.reject_credential_admission = True
+            finally:
+                gate.release()
+            eventually(lambda: w.status(op) not in ('queued', 'running'))
+            (key,) = registrations(w, op)
+            self.assertEqual(recorded_keys(w, op), [key])
+            self.assertFalse(any(e.get('path') == '/order' and e.get('command') == op
+                                 for e in w.external()['events']))
+            self.assertEqual(w.status(op), 'failed')
+
     def test_cnf303_kill_before_key_binding(self):
         # PRV-9/OPS-15: the provider registered the key, but the store has no binding at the kill.
         with cleanup_workflow() as w:

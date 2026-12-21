@@ -70,6 +70,7 @@ class Proxy:
         self.refuse_after = None
         # Focused worker preflight regression: kill only matching read transports.
         self.fail_query = None
+        self.reject_credential_admission = False
         self.observer_identity_mismatch = False
         # Opt-in F1 evidence: only the named machine's gone-write timestamp,
         # never general parameters or authentication payloads.
@@ -148,6 +149,11 @@ class Proxy:
                 body = receive(c['client'],struct.unpack('!I',length)[0]-4)
                 if tag in (b'Q',b'P'):
                     c['query']=(body.rstrip(b'\0') if tag==b'Q' else body.split(b'\0',2)[1]).decode()
+                    if 'precommit verify' in c['query']:
+                        c['reject_commit'] = c.get('reject_after_statement', False)
+                    elif 'store COMMIT' not in c['query']:
+                        c['reject_after_statement'] = self.reject_credential_admission and (
+                            c['query'] == 'SELECT status FROM provisiond.provider_account_status WHERE provider_account=$1')
                     self.h.event('send_requested',query=c['query'],session=c['pid'],protocol=tag.decode())
                     self.gate(c,'send')
                     if self.fail_query and self.fail_query in c['query']:
@@ -205,6 +211,13 @@ class Proxy:
                 self.gate(c,'reply',tag)
                 self.gate(c,'commit_reply',tag)
                 self.gate(c,'execute_reply',tag)
+                if tag == b'C' and 'store COMMIT' in c['query'] and c.pop('reject_commit', False):
+                    # Report rejection of the fixture's read-only COMMIT. The real ReadyForQuery
+                    # still ends the transaction; no application write was part of this read.
+                    tag = b'E'
+                    body = b'SERROR\0VERROR\0C23514\0Mfixture admission commit rejected\0\0'
+                    length = struct.pack('!I', len(body) + 4)
+                    self.h.event('fault_activated', fault='admission_commit_rejected', session=c['pid'])
                 if tag==b'D' and self.observer_identity_mismatch and 'OPS-49 observer' in c['query']:
                     # OPS-49 exact identity sensitivity: alter only backend_start
                     # in an actual observer DataRow, preserving all protocol types.

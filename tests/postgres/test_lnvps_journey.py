@@ -280,7 +280,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
                                historical_payments=[], machine_overrides={}, payment_lightning=None,
                                before_invoice_read=lambda: None, before_payment_read=lambda: None,
-                               after_order=lambda: None, before_renewal_off=lambda: None,
+                               after_key_upload=lambda: None, after_order=lambda: None, before_renewal_off=lambda: None,
                                after_vm_delete=lambda: None, before_key_list_reply=lambda: None,
                                invoice_issued=True, credential_refused=False, key_data={}, next_key_id=1,
                                attached_key=1 if paid else None, enumeration_blocked=False,
@@ -437,6 +437,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                 upstream.next_key_id += 1
                 upstream.keys[key] = body['name']
                 upstream.key_data[key] = body['key_data']
+                upstream.after_key_upload()
                 self.reply(303 if self.path == upstream.redirect_path else 200, dict(id=key, name=body['name']))
             elif custom and self.path == '/api/v1/vm/custom-template' and upstream.stage == 'absent' and (
                     body.get('ssh_key_id') in upstream.keys
@@ -995,6 +996,48 @@ class PilotSpendTests(unittest.TestCase):
 
 
 class LnvpsJourneyTests(unittest.TestCase):
+    @iteration_only
+    def test_local_admission_failure_leaves_mutation_unsent(self):
+        # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence.
+        for step, method, path in [('ssh_key', 'POST', '/api/v1/ssh-key'),
+                                   ('order', 'POST', '/api/v1/vm'),
+                                   ('delete_request', 'DELETE', '/api/v1/vm/1')]:
+            with self.subTest(step=step), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                proxy = w.h.proxy
+                if step == 'delete_request':
+                    create = payable_order(journey, 'local-delete-create')
+                    tenant = journey.tenant['tenant_id']
+                    w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant}'")
+                    license = proxy.arm("SET write_started_at=COALESCE(write_started_at", 'send')
+                    try:
+                        upstream.paid, upstream.stage = True, 'delivered'
+                        license.wait()
+                        proxy.reject_credential_admission = True
+                    finally:
+                        license.release()
+                    (episode,) = operation_state(w, create)['episodes']
+                    op = episode['current_operation_id']
+                else:
+                    if step == 'ssh_key':
+                        license = proxy.arm("about_to_order_at=COALESCE(about_to_order_at", 'send')
+                        try:
+                            op = submit_order(journey, 'local-create')
+                            license.wait()
+                            proxy.reject_credential_admission = True
+                        finally:
+                            license.release()
+                    else:
+                        upstream.after_key_upload = lambda: setattr(proxy, 'reject_credential_admission', True)
+                        op = submit_order(journey, 'local-create')
+
+                eventually(lambda: w.status(op) not in ('queued', 'running'))
+                state = operation_state(w, op)
+                error = state['operation']['error']
+                self.assertEqual(error['kind'], 'internal')
+                self.assertFalse(any((m, p) == (method, path) for m, p, _ in upstream.requests.copy()))
+                self.assertEqual(state['operation']['status'], 'failed')
+
     @iteration_only
     def test_delete_redirect_reconciles_without_repeating_mutation(self):
         # OPS-11/12/27: unknown acceptance goes to the independent read, never a second DELETE.

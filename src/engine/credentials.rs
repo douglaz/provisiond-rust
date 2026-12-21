@@ -167,12 +167,17 @@ impl Engine {
         body: &Value,
         execution: &Execution,
     ) -> Result<Value> {
-        let account = body["account"].as_str().context("provider account")?;
-        let descriptor = d.catalog.get(account).context("provider descriptor")?;
-        let (driver, credential) = (d.driver(account)?, d.credential(account)?);
-        let turn = self
-            .admit(component, credential, account, path, &execution.into())
-            .await??;
+        let admission = async {
+            let account = body["account"].as_str().context("provider account")?;
+            let descriptor = d.catalog.get(account).context("provider descriptor")?;
+            let (driver, credential) = (d.driver(account)?, d.credential(account)?);
+            let turn = self
+                .admit(component, credential, account, path, &execution.into())
+                .await??;
+            Ok((account, descriptor, driver, credential, turn))
+        };
+        let (account, descriptor, driver, credential, turn) =
+            admission.await.map_err(mutation_not_sent)?;
         let permit = || {
             let workers = self.workers.lock().expect("workers");
             let w = workers.get(&c.id).context("mutation worker")?;
@@ -203,7 +208,7 @@ impl Engine {
         let sent = provider_io(execution, async { Ok(credential.exchange(call).await) }).await;
         drop(turn);
         if let Some(error) = unpermitted {
-            return Err(error);
+            return Err(mutation_not_sent(error));
         }
         let sent = sent?;
         if sent.refusal {
@@ -335,4 +340,14 @@ impl Engine {
         let _ = (name, subject);
         Ok(())
     }
+}
+
+// OPS-11/PRV-5: a local failure before the permit has a known unsent request.
+fn mutation_not_sent(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() || error.is::<Error>() {
+        return error;
+    }
+    let mut error = provider::not_sent("internal", "state");
+    error.0["retryable"] = json!(true);
+    error.into()
 }
