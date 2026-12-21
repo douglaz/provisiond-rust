@@ -265,21 +265,23 @@ def snapshot_error(w, op):
         FROM provisiond.operations WHERE id='{op}'"""))
 
 
-def prevented_search(w):
-    """PRV-41, OPS-27/33: the stop prevents the second channel's search. The progress the first channel
-    reported is kept, as an incomplete search, and the negative window releases nothing."""
+def partial_channel_search(w, *, exact=False, alternate='prevented'):
+    """PRV-41, OPS-27/33: a later channel that cannot answer leaves a positive match protected."""
     from w6 import lost
     from w6_continuation import dedicated_account, restore_accounts
-    h, searched, refused = w.h, 'sim-prevented', 'sim-prevented-refused'
+    h = w.h
+    searched = 'sim-' + w.case.removeprefix('w6_').replace('_', '-')
+    refused = searched + '-refused'
     w.stop_engine()
     saved = dedicated_account(w, searched)
     # The refused account shares the credential, so its refusal stops both. No held read times out.
-    h.sql(f"""UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{"simulator_credential":"prevented",
+    h.sql(f"""UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{"simulator_credential":"{searched}",
             "channels":["orders","alternate"],"read_seconds":60,"call_seconds":60}}' WHERE account='{searched}';
         INSERT INTO provisiond.provider_accounts SELECT '{refused}',false,descriptor||'{{"account":"{refused}"}}'
             FROM provisiond.provider_accounts WHERE account='{searched}'""")
     w.restart_api()
-    _, _, op, hold = lost(w, 'prevented-search', search='in_progress')
+    _, _, op, hold = lost(w, w.case, search='normal' if exact else 'in_progress',
+                          failed_channel='alternate' if alternate == 'failed' else None)
     hold.unlink()
 
     def waited(seconds):
@@ -296,22 +298,32 @@ def prevented_search(w):
     waited(30)
     eventually(lambda: any(e['stage'] == 'request_held' and e['path'] == '/search' for e in external(w, op)), 60)
     waited(61)
-    w.provider_control(refused_accounts=[refused])
-    stop_recorded(engine)
+    if alternate == 'prevented':
+        w.provider_control(refused_accounts=[refused])
+        stop_recorded(engine)
     sweeps = len(events(engine, 'resolution_sweep_complete'))
     held.unlink()
     eventually(lambda: len(events(engine, 'resolution_sweep_complete')) > sweeps, 60)
     w.stop_engine()
     w.provider_control(refused_accounts=[])
     state = snapshot(w, op)
-    sent = [e['channel'] for e in external(w, op)[mark:] if e['stage'] == 'request_received']
-    h.event('w6_causal_trace', scenario=w.case, operation=op, boundary='a search prevented after an answered one',
-            snapshot=state, provider=external(w, op))
-    assert sent == ['orders'], 'PRV-41 the second channel is never searched'
+    reads = external(w, op)[mark:]
+    sent = [e['channel'] for e in reads if e['stage'] == 'request_received']
+    h.event('w6_causal_trace', scenario=w.case, operation=op, later_channel=alternate,
+            snapshot=state, provider=reads)
+    if alternate == 'failed':
+        assert sent == ['orders', 'alternate']
+        assert any(e['stage'] == 'resolution_search_failed' and e['channel'] == 'alternate' for e in reads)
+    else:
+        assert sent == ['orders'], 'PRV-41 the second channel is never sent'
     assert (state['commitment']['state'], state['commitment']['reserved_sats']) == ('open', 43), (
-        'OPS-33 an order in progress keeps its commitment past the negative window')
+        'OPS-33 a positive match keeps its commitment past the negative window')
     kept = state['operation']['error']['details']['reconciliation']
-    assert (kept['authoritative'], kept['in_progress'], kept['in_progress_channels']) == (False, True, ['orders'])
+    assert not kept['authoritative']
+    if exact:
+        assert (kept['matches'], kept['single_match'], kept['in_progress']) == (1, True, False)
+    else:
+        assert (kept['in_progress'], kept['in_progress_channels']) == (True, ['orders'])
     restore_accounts(w, saved)
 
 
@@ -392,5 +404,7 @@ def startup_summary(w):
             snapshot=None, provider=None)
 
 
-STARTUP = dict(w6_credential_stop=credential_stop, w6_prevented_search=prevented_search,
+STARTUP = dict(w6_credential_stop=credential_stop, w6_prevented_search=partial_channel_search,
+               w6_exact_search_failed=lambda w: partial_channel_search(w, exact=True, alternate='failed'),
+               w6_exact_search_prevented=lambda w: partial_channel_search(w, exact=True),
                w6_startup_summary=startup_summary)

@@ -878,12 +878,10 @@ impl Engine {
         } else {
             json!(progress_channels)
         };
-        // OPS-27: two distinct exact matches from authoritative replies disprove
-        // a single match even if a different channel is incomplete or unavailable.
-        let single_match = if confirmed_duplicate {
-            false
-        } else if authoritative && (covered_order_channel || !resources.is_empty()) {
-            resources.len() == 1
+        // OPS-27/33: use positive evidence from authoritative replies even when
+        // another channel is unanswered. Full coverage is needed for an empty verdict.
+        let single_match = if !complete_matches.is_empty() || can_resolve {
+            complete_matches.len() == 1
         } else {
             previous["single_match"] == true
                 || previous["authoritative"] == true && previous["matches"] == 1
