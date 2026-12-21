@@ -217,7 +217,9 @@ async fn prv5_http_status_transport_and_deadline() {
     check_error(reply.err().unwrap(), "timeout", None, Some(false));
 
     // PRV-5: a redirect can follow a mutation the provider already performed.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
     let client = client(listener.local_addr().unwrap());
     let server = async {
         let mut contact = accept_first_contact(&listener).await;
