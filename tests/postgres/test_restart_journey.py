@@ -257,11 +257,11 @@ def run_path(test, path):
             test.assertEqual(sum(c for (m, p, _), c in upstream.requests.items()
                                  if (m, p) == ('DELETE', '/api/v1/vm/1')), 1, 'one delete request')
             if path == 'mid_sweep':
-                # The listing returns the key; the engine dies before its pass can license a deletion.
-                upstream.after_key_list = lambda: kill_engine(w)
+                # The engine dies with its key listing unanswered, before its pass can license a deletion.
+                upstream.before_key_list_reply = lambda: kill_engine(w)
                 upstream.enumeration_blocked = False
                 eventually(lambda: w.engine is None)
-                upstream.after_key_list = lambda: None
+                upstream.before_key_list_reply = lambda: None
                 test.assertEqual((list(upstream.keys), upstream.deleted_keys), ([registration], []),
                                  'the key is still listed at the restart')
                 started = kill_here()

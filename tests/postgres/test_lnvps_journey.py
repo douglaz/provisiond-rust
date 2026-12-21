@@ -281,7 +281,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                historical_payments=[], machine_overrides={}, payment_lightning=None,
                                before_invoice_read=lambda: None, before_payment_read=lambda: None,
                                after_order=lambda: None, before_renewal_off=lambda: None,
-                               after_vm_delete=lambda: None, after_key_list=lambda: None,
+                               after_vm_delete=lambda: None, before_key_list_reply=lambda: None,
                                invoice_issued=True, credential_refused=False, key_data={}, next_key_id=1,
                                attached_key=1 if paid else None, enumeration_blocked=False)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
@@ -418,9 +418,9 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                     self.reply(503, None)
                     return
             status = 503 if self.path == '/api/v1/vm/1' and stage == 'outage' else 200 if data is not None else 404
-            self.reply(status, data)
             if self.path == '/api/v1/ssh-key':
-                upstream.after_key_list()
+                upstream.before_key_list_reply()
+            self.reply(status, data)
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
