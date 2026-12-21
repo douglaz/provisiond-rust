@@ -7771,7 +7771,9 @@ committed, an empty list proves nothing and is refused as before.
 **Evidence**, on loopback fixtures at `b8e80b3`, on a clean tree, with Rust 1.97.1 and
 PostgreSQL 18.7:
 
-Run both commands from the repository root in the configured PostgreSQL harness environment. Set `PROVISIOND_HARNESS_ROOT` to an absolute private run directory outside `/tmp` and `PROVISIOND_HARNESS_UNIT` to the fixture's `.service` unit.
+Run both commands from the repository root inside the capped PostgreSQL harness user service.
+Set `PROVISIOND_HARNESS_ROOT` to an absolute private run directory outside `/tmp` and
+`PROVISIOND_HARNESS_UNIT` to the `.service` name of the unit running the command.
 
 - [restart journeys](../evidence/m15b/restart-journey-report.json) reproduce with
   `python3 -m unittest discover -s tests/postgres -p test_restart_journey.py`. The recorded
@@ -7795,9 +7797,10 @@ Run both commands from the repository root in the configured PostgreSQL harness 
 allows a missing second pass only when the retained account was recorded `terminated` before
 the restore instant, with no outstanding recovery work. Use the write-once row's `updated_at` as
 the recording instant. At close, check for machines that are not gone, open commitments on
-machines or operations, and unresolved creates that may have been dispatched.
-A create quarantined by recovery remains potentially dispatched until resolved, including when its stored dispatch marker is null or its commitment has been released.
-The prototype has no separate billable attachments. The machine table lock orders late attachments with the
+machines or operations, and unresolved creates that may have been dispatched. A create
+quarantined by recovery remains potentially dispatched until resolved, including
+when its stored dispatch marker is null or its commitment has been released. The prototype
+has no separate billable attachments. The machine table lock orders late attachments with the
 close. An account with a missing requirement is named in the refusal along with its unmet reason.
 No pass mark or observation is written for a skipped account.
 
