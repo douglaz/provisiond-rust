@@ -305,7 +305,8 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
         )
         SELECT account, CASE
             WHEN status IS DISTINCT FROM 'terminated' THEN 'second account pass missing'
-            WHEN recorded_before IS NOT TRUE THEN 'termination was not recorded before the incident'
+            WHEN recorded_before IS NULL THEN 'incident has no establishment termination snapshot'
+            WHEN NOT recorded_before THEN 'termination was absent from the establishment snapshot'
             ELSE 'terminated account has outstanding recovery work'
         END
         FROM missing_pass

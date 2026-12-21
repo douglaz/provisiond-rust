@@ -827,10 +827,19 @@ def close_late_termination(w, account):
     assert json.loads(replay.stdout) == record(w) == before
     blocked = operator(w, 'close', incident, ok=False)
     assert blocked.returncode != 0, 'STO-56 a backdated mid-incident termination cannot waive the pass'
-    assert account in blocked.stderr and 'termination was not recorded before the incident' in blocked.stderr
     assert record(w)['id'] == incident
+
+    # Model an older incident by removing only the snapshot introduced for STO-56.
+    h.sql(f"UPDATE provisiond.recovery_incidents SET history_evidence=history_evidence-'terminated_at_establishment' "
+          f"WHERE id='{incident}'")
+    older = operator(w, 'close', incident, ok=False)
+    assert older.returncode != 0 and record(w)['id'] == incident
+    assert account in older.stderr and account in blocked.stderr
+    expected = ('termination was absent from the establishment snapshot',
+                'incident has no establishment termination snapshot')
+    assert expected[0] in blocked.stderr and expected[1] in older.stderr, (blocked.stderr, older.stderr)
     h.event('w7_causal_trace', scenario=w.case, incident=incident, provider_account=account,
-            backdated_mid_incident_termination_refused=True)
+            backdated_mid_incident_termination_refused=True, missing_termination_snapshot_refused=True)
 
 
 def termination_replay(w, account, queued):
