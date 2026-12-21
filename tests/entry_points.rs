@@ -283,8 +283,9 @@ fn has_heading(page: &str, anchor: &str) -> bool {
     })
 }
 
-/// Why a launch-gate page is not acceptable: a row with neither a link nor "open", or a link
-/// that resolves neither in this repository nor to a file of the pinned specification.
+/// Why a launch-gate page is not acceptable: a row with neither a link nor "open" or without its
+/// leading pipe, or a link that resolves neither in this repository nor to a file of the pinned
+/// specification.
 fn launch_gate_faults(page: &str) -> Vec<String> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let lock: serde_json::Value =
@@ -315,7 +316,7 @@ fn launch_gate_faults(page: &str) -> Vec<String> {
         .lines()
         .skip_while(|line| !line.starts_with("| Condition |"))
         .skip(2)
-        .take_while(|line| line.starts_with('|'))
+        .take_while(|line| !line.trim().is_empty())
         .collect();
     if rows.is_empty() {
         faults.push("no condition table".to_owned());
@@ -323,7 +324,9 @@ fn launch_gate_faults(page: &str) -> Vec<String> {
     for row in rows {
         let cells: Vec<&str> = row.trim_matches('|').split(" | ").map(str::trim).collect();
         let evidence = cells.last().copied().unwrap_or_default();
-        if cells.len() != 3 || (evidence != "open" && link_targets(evidence).is_empty()) {
+        if !row.starts_with('|') {
+            faults.push(format!("row without its leading pipe: {row}"));
+        } else if cells.len() != 3 || (evidence != "open" && link_targets(evidence).is_empty()) {
             faults.push(format!("row with neither a link nor \"open\": {row}"));
         }
     }
@@ -337,6 +340,7 @@ fn launch_gate_rows_link_their_evidence_or_say_open() {
     assert_eq!(launch_gate_faults(page), Vec::<String>::new());
     for (good, bad) in [
         ("| open |\n| **Restart without", "| |\n| **Restart without"),
+        ("\n| **Restart without", "\n**Restart without"),
         ("(rate-feed-proposal.md)", "(no-such-page.md)"),
         (
             "(exposure.md#acceptable-exposure)",
