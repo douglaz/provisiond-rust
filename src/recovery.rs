@@ -271,10 +271,53 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
         rows[0].get::<_, bool>(0),
         "step 3 and wall-clock grace must complete before close"
     );
-    let unmet = tx.rows("SELECT EXISTS(SELECT 1 FROM provisiond.recovery_waiting_parents WHERE incident_id=$1::text::uuid AND disposition IS NULL) OR EXISTS(SELECT 1 FROM provisiond.provider_accounts a WHERE NOT EXISTS(SELECT 1 FROM provisiond.recovery_account_passes p WHERE p.incident_id=$1::text::uuid AND p.provider_account=a.account AND second_completed_at IS NOT NULL)) OR EXISTS(SELECT 1 FROM provisiond.machines m CROSS JOIN provisiond.recovery_incidents r WHERE r.id=$1::text::uuid AND m.state<>'deleted' AND m.destroy_committed IS NULL AND provisiond.recovery_rate_present(m.native_terms->'offer'->>'currency',r.grace_ends_at-r.rederivation_seconds*interval '1 second',transaction_timestamp())<r.rederivation_seconds)", &[&id]).await?[0].get::<_,bool>(0);
+    // STO-56 (D-117): a prior terminal account with no work needs no second
+    // inspection. Read its current obligations without writing a sweep mark.
+    let accounts = tx.rows(
+        "WITH missing_pass AS (
+            SELECT a.account, s.status,
+                   s.source='operator_record' AND s.updated_at<r.restore_instant AS recorded_before,
+                   EXISTS(SELECT 1 FROM provisiond.machines m
+                          WHERE m.provider_account=a.account AND m.state<>'deleted')
+                   OR EXISTS(SELECT 1 FROM provisiond.commitments c
+                             JOIN provisiond.machines m ON m.id=c.machine_id
+                             WHERE m.provider_account=a.account AND c.state='open')
+                   OR EXISTS(SELECT 1 FROM provisiond.operations o
+                             LEFT JOIN provisiond.commitments c ON c.id=o.commitment_id
+                             WHERE o.provider_account=a.account
+                               AND (c.state='open' OR (o.kind='create'
+                                    AND o.status IN ('running','needs_reconciliation')
+                                    AND o.resolution IS NULL AND o.about_to_order_at IS NOT NULL))) AS outstanding
+            FROM provisiond.provider_accounts a
+            CROSS JOIN provisiond.recovery_incidents r
+            LEFT JOIN provisiond.provider_account_status s ON s.provider_account=a.account
+            WHERE r.id=$1::text::uuid AND NOT EXISTS(
+                SELECT 1 FROM provisiond.recovery_account_passes p
+                WHERE p.incident_id=r.id AND p.provider_account=a.account
+                  AND p.second_completed_at IS NOT NULL)
+        )
+        SELECT account, CASE
+            WHEN status IS DISTINCT FROM 'terminated' THEN 'second account pass missing'
+            WHEN recorded_before IS NOT TRUE THEN 'termination was not recorded before the incident'
+            ELSE 'terminated account has outstanding recovery work'
+        END
+        FROM missing_pass
+        WHERE status IS DISTINCT FROM 'terminated' OR recorded_before IS NOT TRUE OR outstanding
+        ORDER BY account", &[&id]
+    ).await?;
+    ensure!(
+        accounts.is_empty(),
+        "STO-56 account obligations remain unsatisfied: {}",
+        accounts
+            .iter()
+            .map(|row| format!("{}: {}", row.get::<_, String>(0), row.get::<_, String>(1)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let unmet = tx.rows("SELECT EXISTS(SELECT 1 FROM provisiond.recovery_waiting_parents WHERE incident_id=$1::text::uuid AND disposition IS NULL) OR EXISTS(SELECT 1 FROM provisiond.machines m CROSS JOIN provisiond.recovery_incidents r WHERE r.id=$1::text::uuid AND m.state<>'deleted' AND m.destroy_committed IS NULL AND provisiond.recovery_rate_present(m.native_terms->'offer'->>'currency',r.grace_ends_at-r.rederivation_seconds*interval '1 second',transaction_timestamp())<r.rederivation_seconds)", &[&id]).await?[0].get::<_,bool>(0);
     ensure!(
         !unmet,
-        "STO-56 waiting parents, second account pass or per-currency grace remains unsatisfied"
+        "STO-56 waiting parents or per-currency grace remains unsatisfied"
     );
     tx.rows("UPDATE provisiond.recovery_incidents SET closed_at=transaction_timestamp() WHERE id=$1::text::uuid AND closed_at IS NULL RETURNING id", &[&id]).await?;
     ensure!(

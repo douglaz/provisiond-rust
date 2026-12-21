@@ -26,6 +26,7 @@ CASES.append('w7_lossy_widened')
 # pvr-ytnq: w7_lossy again, with a second-pass poll held across its limit.
 CASES.append('w7_lossy_late_poll')
 CASES.extend(['w7_meter_audit_alarms','w7_meter_audit_startup'])
+CASES.append('w7_close_terminated')
 
 def record(w):
     return json.loads(w.h.sql("SELECT COALESCE((SELECT to_jsonb(r) FROM provisiond.recovery_incidents r WHERE closed_at IS NULL),'null'::jsonb)::text"))
@@ -731,6 +732,47 @@ def close_case(w):
     w.start_engine();w.stop_engine()
     h.event('w7_causal_trace',scenario=w.case,incident=id,guarded_close=True,close_reblocked_after_fence_clear=True,
         closed_incident_ordinary_restart=True,seeded_machine_disposition=True,independent_currencies=['USD','EUR'])
+
+def close_terminated(w):
+    """STO-56, API-63: a prior termination leaves no pass to record."""
+    from w5 import snapshot
+    from w6 import operator as account_operator
+
+    h = w.h
+    w.stop_engine()
+    tenant, _, create = admit(w, 'close-terminated')
+    account = tenant['account']
+    hold = h.root/'provider/hold-reconciliation'
+    hold.touch()
+    w.provider_control(mode='drop_reply')
+    w.start_engine()
+    w.wait_status(create, 'needs_reconciliation')
+    w.stop_engine()
+    external = next(e['resource'] for e in w.external()['events']
+                    if e.get('command') == create and e['stage'] == 'resource_created')
+    w.provider_control(mode='normal', remove_resource=external)
+    hold.unlink()
+    account_operator(w, f'/v1/provider-accounts/{account}/actions/record-status',
+                     dict(status='terminated', observed_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                          operator_ref='fixture-termination'), 'close-terminated-status')
+    assert snapshot(w, create)['commitment']['state'] == 'open'
+    incident = new_incident(w)
+    eventually(lambda: h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents WHERE id='{incident}'") == 't')
+    eventually(lambda: h.sql(f"SELECT provider_account FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND second_completed_at IS NOT NULL") in {'sim-a', 'sim-b'} - {account})
+    assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND provider_account='{account}'") == '0'
+    assert not any(e.get('event') == 'account_pass_begun' and e['provider_account'] == account
+                   for e in trace_events(w.engine.log))
+    blocked = operator(w, 'close', incident, ok=False)
+    assert blocked.returncode != 0 and record(w)['id'] == incident
+    assert snapshot(w, create)['commitment']['state'] == 'open'
+
+    account_operator(w, f'/v1/operations/{create}/actions/resolve',
+                     dict(resolution='absent', operator_ref='fixture-confirmed-absent'), 'close-terminated-resolve')
+    assert snapshot(w, create)['commitment']['state'] == 'closed'
+    operator(w, 'close', incident)
+    assert record(w) is None
+    assert account in blocked.stderr and 'outstanding recovery work' in blocked.stderr
+
 
 def wait_quarantine(w):
     # STO-54(2): wait for the owner to receive COMMIT, plus its persisted mark.
@@ -1562,7 +1604,8 @@ def w7(h,case=None,defect=None):
             {'w7_ordinary':ordinary,'w7_rebuild':rebuild,'w7_lossless':lossless,'w7_continuation':continuation,'w7_supersession':supersession,'w7_lossy':lossy,
              'w7_markers':markers,'w7_grace':grace,'w7_paused':paused,'w7_close':close_case,'w7_reporting':reporting,'w7_default_hooks':default_hooks,'w7_interruptions':interruptions,'w7_credentials':credentials,'w7_legacy_upgrade':legacy_upgrade,'w7_parent_retirement':parent_retirement,'w7_caller_grace':caller_grace,'w7_coherent_rates':coherent_rates,'w7_attachment_order':attachment_order,'w7_expired_replay':expired_replay,'w7_reporting_progress':reporting_progress,
              'w7_lossy_widened':lambda w:lossy(w,widen=True),'w7_lossy_late_poll':lambda w:lossy(w,late=True),
-             'w7_meter_audit_alarms':meter_audit_alarms,'w7_meter_audit_startup':meter_audit_startup}[name](w)
+             'w7_meter_audit_alarms':meter_audit_alarms,'w7_meter_audit_startup':meter_audit_startup,
+             'w7_close_terminated':close_terminated}[name](w)
             h.results.append(dict(test=name,result='pass'))
         expected=[case] if case else CASES
         h.event('w7_inventory_complete',required=expected,observed=[r['test'] for r in h.results if r['test'] in CASES])
