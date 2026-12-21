@@ -150,6 +150,7 @@ def healthy_standby(h, component):
     import json
     h.identity()
     target=h.sql('SELECT pg_current_wal_flush_lsn()')
+    h.wait_for_standby_flush(target=target)
     rows=json.loads(h.sql("SELECT jsonb_agg(jsonb_build_object('pid',pid,'role',usename,'name',application_name,'address',host(client_addr),'state',state,'sync_state',sync_state,'flush',flush_lsn::text)) FROM pg_stat_replication WHERE application_name='provisiond_sync'"))
     assert len(rows)==1 and rows[0]['role']=='replicator' and rows[0]['address']=='127.0.0.1' and rows[0]['state']=='streaming' and rows[0]['sync_state']=='sync'
     assert h.sql(f"SELECT flush_lsn >= '{target}'::pg_lsn FROM pg_stat_replication WHERE pid={rows[0]['pid']}")=='t'
@@ -389,6 +390,9 @@ def settlement_blocked(w):
         from datetime import datetime
         assert datetime.fromisoformat(after['machines'][0]['state_observed_at'])==datetime.fromisoformat(verified[0]['state_observed_at'])
         assert len(after['ledger'])==2
+        # STO-7: finish fixture catch-up before the successor opens its first checked connection.
+        target=h.sql('SELECT pg_log_standby_snapshot()')
+        h.wait_for_standby_flush(target=target)
         successor(w,op,'succeeded')
         assert snapshot(w,op)==after and external(w,op)==evidence and len(orders(w,op))==1
         trace(w,op,'known outcome; settlement transport fails before COMMIT',whole_transaction_repeat=True,no_provider_or_verification_repeat=True)

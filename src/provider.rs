@@ -31,6 +31,23 @@ pub(crate) fn was_not_sent(error: &Error) -> bool {
     error.0["message"] == NOT_SENT
 }
 
+/// PRV-5: distinguish reported unknown acceptance from errors without an acceptance fact.
+pub(crate) fn acceptance_unknown(error: &Value) -> bool {
+    error["details"].get("accepted").is_some_and(Value::is_null)
+}
+
+/// OPS-11: failure kinds that can hide an effect after dispatch.
+pub(crate) fn uncertain_failure(error: &Value) -> bool {
+    matches!(
+        error["kind"].as_str(),
+        Some("network" | "timeout" | "internal")
+    ) || error["kind"] == "provider"
+        && error["details"]["status"]
+            .as_u64()
+            .is_none_or(|status| status >= 500)
+        || error["kind"] == "conflict" && error["details"]["reason"] == "cut_off"
+}
+
 /// PRV-41, STO-47: the account's recorded status.
 pub(crate) async fn account_status(
     tx: &mut Transaction,

@@ -163,6 +163,21 @@ def unsettled_after_paid_read(test, journey, upstream, op, refused):
     w.converged('lab')
     test.assertEqual(w.status(op), 'needs_reconciliation')
     test.assertEqual(money(journey.h, op), ([], []), 'no debit posts without evidence of delivery')
+    if refused:
+        # PRV-51: a paid VM that claims to be running but has no address cannot settle.
+        upstream.machine_overrides = {'ip_assignments': []}
+        upstream.stage = 'delivered'
+        direct_read = ('GET', '/api/v1/vm/1', 200)
+        reads = upstream.requests[direct_read]
+        eventually(lambda: upstream.requests[direct_read] >= reads + 2, seconds=60)
+        reply = operator(w, f'/v1/operations/{op}/actions/resolve',
+                         dict(resolution='observed', external_id='1', operator_ref='missing-address'),
+                         'restart-missing-address', status=409)
+        test.assertEqual(reply['error']['kind'], 'conflict')
+        test.assertEqual(snapshot(w, op)['commitment']['state'], 'open')
+        test.assertEqual(money(journey.h, op), ([], []))
+        test.assertEqual(upstream.deleted_keys, [])
+        upstream.machine_overrides = {}
     upstream.stage = 'delivered'
     eventually(lambda: (journey.steps_for(op).get('delivery_read') or journey.steps_for(op)['resolution_read'])
                .get('machine'), seconds=60)
@@ -188,6 +203,7 @@ def unsettled_after_paid_read(test, journey, upstream, op, refused):
 
 def run_path(test, path):
     """One drill order on `lab`, killed at `path`'s point, to an empty account and its billing read."""
+    REPORT['paths'][path] = dict(outcome='fail')
     with lnvps_database(journey_type=RestartJourney) as (journey, upstream):
         w, tenant, h = journey.workflow, journey.tenant, journey.h
         h.sql(f"""INSERT INTO provisiond.tenant_provider_accounts(tenant_id,provider_account,policy_version)
@@ -285,7 +301,7 @@ def run_path(test, path):
         restart(w)
         btc = next((c for c in billing(w)['currencies'] if c['currency'] == 'BTC'),
                    dict(balance_minor=0, accrual_minor=0))
-        REPORT['paths'][path] = dict(outcome='fail', operation_status=w.status(op), invoice_requests=invoice_requests(upstream),
+        REPORT['paths'][path].update(operation_status=w.status(op), invoice_requests=invoice_requests(upstream),
                                      costs_msat=costs, balance_minor=btc['balance_minor'],
                                      accrual_minor=btc['accrual_minor'])
         return btc['balance_minor'], btc['accrual_minor']
@@ -821,7 +837,7 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(restarted_summary(w), expected)
 
 
-def tearDownModule():
+def write_report():
     root = Path(os.environ.get('PROVISIOND_HARNESS_ROOT', '.'))
     target = Path(os.environ.get('PROVISIOND_RESTART_REPORT') or root/'restart-journey-report.json')
     git = lambda *args: subprocess.run(['git', *args], capture_output=True, text=True).stdout.strip()
@@ -836,6 +852,16 @@ def tearDownModule():
         paths=paths, cases=cases,
         timings=dict(note='seconds on one local loopback machine, from engine launch, polled every 50 ms',
                      **REPORT['timings'])), indent=2) + '\n')
+
+
+def load_tests(_loader, tests, _pattern):
+    if tests.countTestCases() == 0:
+        write_report()
+    return tests
+
+
+def tearDownModule():
+    write_report()
 
 
 if __name__ == '__main__':

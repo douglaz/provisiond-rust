@@ -208,7 +208,8 @@ the next start can present it once more. Operations already at the provider keep
    adds it. The provider simulator has no credential.
 2. Restart the engine. It still sends nothing: the recorded status stops it.
 3. Record each affected account `healthy`, with a fresh `Idempotency-Key` for each. Take the list
-   from the alarms, one per account. Schema 14 raises no `provider_credential_refused` alarm.
+   from the alarms, one per account. The schema 14 migration emits no `provider_credential_refused`
+   alarm. A refusal of a credential presented by the running service still raises the alarm.
    In the first [startup summary](#after-an-engine-start), check `accounts_waiting` for entries with
    `error_kind: authentication`. This is the startup wait list. To find all accounts whose recorded
    stop still needs action, check `provisiond.provider_account_status` for `credentials_rejected`.

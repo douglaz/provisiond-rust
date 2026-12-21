@@ -7793,16 +7793,23 @@ Set `PROVISIOND_HARNESS_ROOT` to an absolute private run directory outside `/tmp
 
 ### D-117. Recovery close on an account terminated before the incident
 
-[STO-56](https://github.com/douglaz/provisiond/blob/a392cb84b17846b4c95662d1293c601b89410f45/05-persistence.md#L1603)
-allows a missing second pass only when the retained account was recorded `terminated` before
-the restore instant, with no outstanding recovery work. Use the write-once row's `updated_at` as
-the recording instant. At close, check for machines that are not gone, open commitments on
+[STO-56](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/05-persistence.md#L1608)
+allows a missing second pass for an account whose operator-recorded `terminated` status
+was read from the restored store at incident establishment, with no outstanding recovery work.
+Store that account set in `history_evidence.terminated_at_establishment` in the establishing
+insert. A matching retry preserves the stored set. An older incident without the set requires
+the second pass. At close, check for machines that are not gone, open commitments on
 machines or operations, and unresolved creates that may have been dispatched. A create
 quarantined by recovery remains potentially dispatched until resolved, including
 when its stored dispatch marker is null or its commitment has been released. The prototype
 has no separate billable attachments. The machine table lock orders late attachments with the
 close. An account with a missing requirement is named in the refusal along with its unmet reason.
 No pass mark or observation is written for a skipped account.
+
+STO-47 uses the write-once `updated_at` for the termination recording instant. WIR-50 replays
+the original receipt and refuses a fresh write. The schema 14 migration preserves
+operator-recorded terminations. It initializes `updated_at` at migration for the legacy `provider` source that it converts to
+`operator_record`. That timestamp is independent of the incident's account set.
 
 On Rust 1.97.1 and PostgreSQL 18.7,
 `python3 tests/postgres/harness.py --phase w7 --case w7_close_terminated --jobs 1 --seed 20261124`
@@ -7813,3 +7820,10 @@ quarantines it, then close refuses and names the account both before and after t
 releases its commitment. With this extension on `7be275c`, the case exited 1 because the second
 close attempt succeeded. With the corrected guard, the same command exited 0.
 After recorded absence, the close succeeds and the terminated account still has no pass mark.
+
+With the same W7 command, an API kill after the termination COMMIT blocked its reply.
+Disabling the receipt read made the replay return 409 and the case exited 1. The
+original timestamp comparison also exited 1 when it let a backdated mid-incident
+termination waive the pass. The corrected case exited 0. It compared the original
+receipt and status after restart, and checked that repeating incident establishment
+after the late termination preserved the account set and still blocked close.

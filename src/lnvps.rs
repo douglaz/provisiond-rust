@@ -516,7 +516,8 @@ async fn send_request<T: DeserializeOwned>(
     let accepted = match (write, reply.status) {
         (false, _) => Some(false),
         (true, Some(200..=299)) => Some(true),
-        (true, Some(300..=499)) => Some(false),
+        // PRV-5: a redirect can follow a completed mutation.
+        (true, Some(400..=499)) => Some(false),
         (true, _) if reply.sent => None,
         (true, _) => Some(false),
     };

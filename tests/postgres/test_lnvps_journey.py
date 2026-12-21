@@ -280,10 +280,11 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
                                historical_payments=[], machine_overrides={}, payment_lightning=None,
                                before_invoice_read=lambda: None, before_payment_read=lambda: None,
-                               after_order=lambda: None, before_renewal_off=lambda: None,
+                               after_key_upload=lambda: None, after_order=lambda: None, before_renewal_off=lambda: None,
                                after_vm_delete=lambda: None, before_key_list_reply=lambda: None,
                                invoice_issued=True, credential_refused=False, key_data={}, next_key_id=1,
-                               attached_key=1 if paid else None, enumeration_blocked=False)
+                               attached_key=1 if paid else None, enumeration_blocked=False,
+                               redirect_path=None)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
@@ -361,6 +362,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                 self.send_response(status)
                 self.send_header('Content-Length', str(len(encoded)))
                 self.send_header('Connection', 'close')
+                if status == 303:
+                    self.send_header('Location', '/redirect-target')
                 self.end_headers()
                 self.wfile.write(encoded)
             except (BrokenPipeError, ConnectionResetError):
@@ -434,7 +437,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                 upstream.next_key_id += 1
                 upstream.keys[key] = body['name']
                 upstream.key_data[key] = body['key_data']
-                self.reply(200, dict(id=key, name=body['name']))
+                upstream.after_key_upload()
+                self.reply(303 if self.path == upstream.redirect_path else 200, dict(id=key, name=body['name']))
             elif custom and self.path == '/api/v1/vm/custom-template' and upstream.stage == 'absent' and (
                     body.get('ssh_key_id') in upstream.keys
                     and body == dict(spec, ip4_count=1, ip6_count=1, image_id=1, ssh_key_id=body['ssh_key_id'])
@@ -446,7 +450,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                   and body == {'template_id': 1, 'image_id': 1, 'ssh_key_id': body['ssh_key_id']}):
                 upstream.stage, upstream.attached_key = 'unpaid', body['ssh_key_id']
                 upstream.after_order()
-                self.reply(200, dict(unpaid_vm, ssh_key=dict(id=upstream.attached_key)))
+                self.reply(303 if self.path == upstream.redirect_path else 200,
+                           dict(unpaid_vm, ssh_key=dict(id=upstream.attached_key)))
             else:
                 self.reply(409, None)
 
@@ -463,7 +468,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             if self.path == '/api/v1/vm/1':
                 upstream.vm_delete_started = True
                 upstream.after_vm_delete()
-                self.reply(409 if reject_delete else 200, None)
+                self.reply(303 if self.path == upstream.redirect_path else 409 if reject_delete else 200, None)
             elif self.path.startswith('/api/v1/ssh-key/'):
                 key = int(self.path.rsplit('/', 1)[1])
                 if key == upstream.attached_key and upstream.stage in ('unpaid', 'delivered'):
@@ -991,6 +996,124 @@ class PilotSpendTests(unittest.TestCase):
 
 
 class LnvpsJourneyTests(unittest.TestCase):
+    @iteration_only
+    def test_local_admission_failure_leaves_mutation_unsent(self):
+        # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence.
+        for step, method, path in [('ssh_key', 'POST', '/api/v1/ssh-key'),
+                                   ('order', 'POST', '/api/v1/vm'),
+                                   ('delete_request', 'DELETE', '/api/v1/vm/1')]:
+            with self.subTest(step=step), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                proxy = w.h.proxy
+                if step == 'delete_request':
+                    create = payable_order(journey, 'local-delete-create')
+                    tenant = journey.tenant['tenant_id']
+                    w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant}'")
+                    license = proxy.arm("SET write_started_at=COALESCE(write_started_at", 'send')
+                    try:
+                        upstream.paid, upstream.stage = True, 'delivered'
+                        license.wait()
+                        proxy.reject_credential_admission = True
+                    finally:
+                        license.release()
+                    (episode,) = operation_state(w, create)['episodes']
+                    op = episode['current_operation_id']
+                else:
+                    if step == 'ssh_key':
+                        license = proxy.arm("about_to_order_at=COALESCE(about_to_order_at", 'send')
+                        try:
+                            op = submit_order(journey, 'local-create')
+                            license.wait()
+                            proxy.reject_credential_admission = True
+                        finally:
+                            license.release()
+                    else:
+                        upstream.after_key_upload = lambda: setattr(proxy, 'reject_credential_admission', True)
+                        op = submit_order(journey, 'local-create')
+
+                eventually(lambda: w.status(op) not in ('queued', 'running'))
+                state = operation_state(w, op)
+                error = state['operation']['error']
+                self.assertEqual(error['kind'], 'internal')
+                self.assertFalse(any((m, p) == (method, path) for m, p, _ in upstream.requests.copy()))
+                self.assertEqual(state['operation']['status'], 'failed')
+
+    @iteration_only
+    def test_delete_redirect_reconciles_without_repeating_mutation(self):
+        # OPS-11/12/27: unknown acceptance goes to the independent read, never a second DELETE.
+        path = '/api/v1/vm/1'
+        for still_present in (False, True):
+            with self.subTest(still_present=still_present), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                create = payable_order(journey, 'redirect-delete-create')
+                tenant = journey.tenant['tenant_id']
+                w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant}'")
+                upstream.redirect_path = path
+                if not still_present:
+                    upstream.after_vm_delete = lambda: setattr(upstream, 'stage', 'gone')
+                sweep = w.h.proxy.arm("WHERE o.status='needs_reconciliation' AND o.resolution IS NULL AND (", 'send')
+                try:
+                    upstream.paid, upstream.stage = True, 'delivered'
+                    w.wait_status(create, 'succeeded')
+                    (episode,) = operation_state(w, create)['episodes']
+                    delete = episode['current_operation_id']
+                    eventually(lambda: w.status(delete) not in ('queued', 'running'))
+                    pending = operation_state(w, delete)
+                    self.assertEqual(pending['operation']['status'], 'needs_reconciliation')
+                    error = pending['operation']['error']
+                    self.assertEqual(error['kind'], 'provider')
+                    self.assertFalse(error['retryable'])
+                    self.assertEqual(error['details']['status'], 303)
+                    self.assertIsNone(error['details']['accepted'])
+                    self.assertEqual(pending['episodes'][0]['state'], 'uncertain')
+                    self.assertNotIn('resolution_read', journey.steps_for(delete))
+                    sweep.wait()
+                finally:
+                    sweep.release()
+
+                if still_present:
+                    read = eventually(lambda: journey.steps_for(delete).get('resolution_read'))
+                    self.assertEqual(read['status'], 'present')
+                    current = operation_state(w, delete)
+                    self.assertEqual(current['operation']['status'], 'needs_reconciliation')
+                    self.assertTrue(any(c['state'] == 'open' for c in current['commitments']))
+                    upstream.stage = 'gone'
+                w.wait_status(delete, 'succeeded', seconds=40)
+                final = operation_state(w, delete)
+                self.assertEqual(journey.steps_for(delete)['delete_gone']['http_status'], 404)
+                self.assertEqual(final['operation']['resolution'], 'applied')
+                self.assertEqual(final['episodes'][0]['state'], 'closed')
+                requests = upstream.requests.copy()
+                self.assertEqual({key: count for key, count in requests.items() if key[:2] == ('DELETE', path)},
+                                 {('DELETE', path, 303): 1})
+                self.assertFalse(any(p == '/redirect-target' for _, p, _ in requests))
+
+    @iteration_only
+    def test_create_redirect_preserves_unknown_acceptance(self):
+        # OPS-11/12, PRV-5: the key upload and unpaid order each start mutating work.
+        for step, path in [('ssh_key', '/api/v1/ssh-key'), ('order', '/api/v1/vm')]:
+            with self.subTest(step=step), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                upstream.redirect_path = path
+                op = submit_order(journey, 'redirect-create')
+                eventually(lambda: w.status(op) not in ('queued', 'running'))
+                state = operation_state(w, op)
+                self.assertEqual(state['operation']['status'], 'needs_reconciliation')
+                error = state['operation']['error']
+                self.assertEqual(error['kind'], 'provider')
+                self.assertFalse(error['retryable'])
+                self.assertEqual(error['details']['status'], 303)
+                self.assertIsNone(error['details']['accepted'])
+                self.assertEqual(journey.steps_for(op)[step]['error']['details'],
+                                 {'status': 303, 'accepted': None})
+                self.assertEqual([c['state'] for c in state['commitments']], ['open'])
+                self.assertFalse(state['ledger'])
+                self.assertIsNone(journey.payable_invoice(op))
+                requests = upstream.requests.copy()
+                self.assertEqual({(p, s): n for (m, p, s), n in requests.items() if m == 'POST'},
+                                 {(path, 303): 1} | ({('/api/v1/ssh-key', 200): 1} if step == 'order' else {}))
+                self.assertFalse(any(p == '/redirect-target' for _, p, _ in requests))
+
     @iteration_only
     def test_reconciliation_values_legacy_paid_sibling(self):
         # PRV-51/STO-61: a complete provider listing values both confirmed payments.

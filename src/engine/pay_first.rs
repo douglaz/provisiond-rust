@@ -209,15 +209,15 @@ async fn record_call(
     args: Value,
     project: impl FnOnce(&Value) -> Option<Value> + Send,
 ) -> Result<Value> {
-    let result = steps.call(path, args, None).await.and_then(|value| {
-        project(&value).ok_or_else(|| failure("provider", "incomplete pay-first reply").into())
-    });
-    match result {
-        Ok(outcome) => {
+    match steps.call(path, args, None).await {
+        Ok(value) => {
+            let outcome = project(&value).ok_or_else(|| {
+                Error::new("provider", "incomplete pay-first reply", false, json!({}))
+            })?;
             steps.record(step, outcome.clone()).await?;
             Ok(outcome)
         }
-        Err(error) if unrecorded(&error) => Err(error),
+        Err(error) if unrecorded(&error) || !error.is::<Error>() => Err(error),
         Err(error) => {
             let error = driver_failure(&error);
             steps
@@ -248,6 +248,15 @@ async fn run(
     .await
     {
         Ok(key) => key,
+        // OPS-11/PRV-5: an unconfirmed step-9 key upload leaves the create ambiguous.
+        // A known key registration never establishes acceptance of the unpaid order.
+        Err(error)
+            if error
+                .downcast_ref::<Error>()
+                .is_some_and(|error| crate::provider::acceptance_unknown(&error.0)) =>
+        {
+            return disposition(error, None);
+        }
         Err(error) => return disposition(error, Some(false)),
     };
     let args = match terms.template {

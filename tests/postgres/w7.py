@@ -558,7 +558,7 @@ def lossy(w,widen=False,late=False):
 
 def new_incident(w,api=True):
     predecessor=record(w)
-    promote(w);bootstrap(w)
+    promote(w);bootstrap(w);wait_for_recovery_checkout(w.h)
     id,_=establish(w,predecessor=predecessor['id'] if predecessor else None)
     operator(w,'prepare');w.quiesced=False
     w.start_engine();eventually(lambda:record(w)['steps_completed']==2)
@@ -752,9 +752,9 @@ def close_terminated(w):
                     if e.get('command') == create and e['stage'] == 'resource_created')
     w.provider_control(mode='normal', remove_resource=external)
     hold.unlink()
-    account_operator(w, f'/v1/provider-accounts/{account}/actions/record-status',
-                     dict(status='terminated', observed_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-                          operator_ref='fixture-termination'), 'close-terminated-status')
+    _, _, queued = admit(w, 'close-terminated-queued', tenant=tenant)
+    assert snapshot(w, queued)['commitment']['state'] == 'open'
+    termination_replay(w, account, queued)
     assert snapshot(w, create)['commitment']['state'] == 'open'
     # OPS-15: model a restored running row from before the dispatch marker.
     h.sql(f"UPDATE provisiond.operations SET status='running', about_to_order_at=NULL, "
@@ -795,6 +795,106 @@ def close_terminated(w):
             refused_with_open_commitment=True, refused_after_commitment_release=True,
             dispatch_marker_missing=True, resolved_by_operator=True,
             closed_without_terminated_account_pass=True)
+    close_late_termination(w, ({'sim-a', 'sim-b'} - {account}).pop())
+
+
+def close_late_termination(w, account):
+    """STO-56: a backward clock step cannot move a termination before establishment."""
+    from w6 import operator as account_operator
+
+    h = w.h
+    w.provider_control(evidence=dict(operation=None, enumeration='rate_limited'))
+    incident = new_incident(w)
+    eventually(lambda: any(e['provider_account'] == account and not e['complete']
+                           for e in trace_events(w.engine.log)
+                           if e.get('event') == 'account_pass_complete'))
+    account_operator(w, f'/v1/provider-accounts/{account}/actions/record-status',
+                     dict(status='terminated', observed_at='2000-01-01T00:00:00Z',
+                          operator_ref='fixture-late-termination'), 'close-late-terminated-status')
+    # Change only the fixture's recorded time. The real status write has already committed.
+    h.sql(f"""UPDATE provisiond.provider_account_status
+              SET updated_at=(SELECT restore_instant-interval '1 second'
+                              FROM provisiond.recovery_incidents WHERE id='{incident}')
+              WHERE provider_account='{account}'""")
+    eventually(lambda: h.sql(f"SELECT grace_ends_at<=clock_timestamp() "
+                             f"FROM provisiond.recovery_incidents WHERE id='{incident}'") == 't')
+    assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes "
+                 f"WHERE incident_id='{incident}'") == '0'
+    before = record(w)
+    w.stop_engine()
+    w.stop_api()
+    _, replay = establish(w, incident, extra={'PROVISIOND_RECOVERY_EXPECTED_INSTANT': before['restore_instant']})
+    assert json.loads(replay.stdout) == record(w) == before
+    blocked = operator(w, 'close', incident, ok=False)
+    assert blocked.returncode != 0, 'STO-56 a backdated mid-incident termination cannot waive the pass'
+    assert record(w)['id'] == incident
+
+    # Model an older incident by removing only the snapshot introduced for STO-56.
+    h.sql(f"UPDATE provisiond.recovery_incidents SET history_evidence=history_evidence-'terminated_at_establishment' "
+          f"WHERE id='{incident}'")
+    older = operator(w, 'close', incident, ok=False)
+    assert older.returncode != 0 and record(w)['id'] == incident
+    assert account in older.stderr and account in blocked.stderr
+    expected = ('termination was absent from the establishment snapshot',
+                'incident has no establishment termination snapshot')
+    assert expected[0] in blocked.stderr and expected[1] in older.stderr, (blocked.stderr, older.stderr)
+    h.event('w7_causal_trace', scenario=w.case, incident=incident, provider_account=account,
+            backdated_mid_incident_termination_refused=True, missing_termination_snapshot_refused=True)
+
+
+def termination_replay(w, account, queued):
+    """WIR-24/50, STO-35/47: a lost termination reply keeps the original release and receipt."""
+    from concurrent.futures import ThreadPoolExecutor
+    from http.client import RemoteDisconnected
+    from w5 import snapshot
+    from w6 import operator as account_operator
+
+    h = w.h
+    path = f'/v1/provider-accounts/{account}/actions/record-status'
+    body = dict(status='terminated', observed_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                operator_ref='fixture-termination')
+    key = 'close-terminated-status'
+
+    def retained():
+        return json.loads(h.sql(f"""SELECT jsonb_build_array(to_jsonb(s),
+            (SELECT to_jsonb(r) FROM provisiond.idempotency_records r
+             WHERE scope_kind='operator' AND key='{key}'))
+            FROM provisiond.provider_account_status s WHERE provider_account='{account}'"""))
+
+    insert = h.proxy.arm("'provider_account_status',gen_random_uuid()", 'send')
+    commit = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(http, h.ports[7], 'POST', path, body, w.operator_tokens[0], key)
+        try:
+            connection = insert.wait()
+            commit = h.proxy.arm('store COMMIT', 'commit_reply', session=connection['pid'])
+            insert.release()
+            assert commit.wait() is connection and not pending.done()
+            status, receipt = retained()
+            released = snapshot(w, queued)
+            assert status['status'] == 'terminated' and receipt['status'] == 200
+            assert receipt['response_body']['commitments_released'] == 1
+            assert released['commitment']['state'] == 'closed'
+            w.api.kill()
+            assert w.api.wait(timeout=5) == -9
+            try:
+                pending.result(timeout=8)
+            except (RemoteDisconnected, ConnectionResetError):
+                pass
+            else:
+                raise AssertionError('WIR-50 termination unexpectedly returned before API death')
+        finally:
+            insert.release()
+            if commit is not None:
+                commit.release()
+    w.reserve_api_ports()
+    w.launch_api()
+    assert account_operator(w, path, body, key) == receipt['response_body'], 'WIR-24 exact termination replay'
+    refused = account_operator(w, path, body, 'close-terminated-fresh-key', status=409)
+    assert refused['error']['details']['reason'] == 'state'
+    assert retained() == [status, receipt] and snapshot(w, queued) == released
+    h.event('w7_termination_reply_lost', account=account, released=1, exact_replay=True,
+            fresh_key_refused=True, status_unchanged=True)
 
 
 def wait_quarantine(w):
@@ -949,6 +1049,7 @@ def reporting_redaction(w,predecessor):
         marker_printed='[redacted]' in established.stdout,loss_reports=len(reports))
     assert not leaked,('SEC-3/DOM-6: a made-up secret of the report input kept in the clear',leaked)
     expected=dict(incident_id=id,reference='local-history/'+id,finite_duration_established=False,invalid_certificate_input=False,
+        terminated_at_establishment=[],
         certificate_support='not run: source/event clock and continuous-prefix certificates unavailable',
         lower_unknown_reason='no certified source clock error; pasted [redacted] by mistake',
         upper_unknown_reason='[redacted]: no certified event clock error bound',

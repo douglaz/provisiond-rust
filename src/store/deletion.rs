@@ -183,12 +183,8 @@ impl Transaction {
         let row = row.first().context("delete attempt")?;
         let ambiguous = error["details"]["accepted"] == true
             || (row.get::<_, bool>(0) || row.get::<_, bool>(1))
-                && (matches!(
-                    error["kind"].as_str(),
-                    Some("network" | "timeout" | "internal")
-                ) || error["kind"] == "provider"
-                    && error["details"]["status"].as_u64().is_none_or(|n| n >= 500)
-                    || error["kind"] == "conflict" && error["details"]["reason"] == "cut_off");
+                && (crate::provider::uncertain_failure(error)
+                    || crate::provider::acceptance_unknown(error));
         let mut error = error.clone();
         if ambiguous {
             error["retryable"] = json!(false);
