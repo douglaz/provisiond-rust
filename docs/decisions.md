@@ -7929,9 +7929,12 @@ the one poll that resumes it. The call therefore runs under `within`, which read
 before every poll and polls the call only before it. Inside one poll the writer reads the clock
 before and after the swap and refuses at or after its bound, so a claim that goes on was made
 before the bound, and reads it again before it queues the message and before every poll of the
-connection (`before`), which is all that writes to the socket. At or after the bound the writer
-drops its socket with nothing more sent, not even the termination message, so a claimed message
-is never written after its writer's bound. The unit tests in `store::message::tests` use a fake
+connection (`before`). Inside one poll the connection can read and then write a queued request,
+and authentication can write its answer to what it just read, so the socket itself
+(`message::DeadlineStream`, wrapping the TCP stream given to `connect_raw`) refuses every read,
+write, flush and shutdown at or after the bound, and the writer reports that refusal as the call
+deadline. At or after the bound the writer drops its socket with nothing more sent, not even the
+termination message, so a claimed message is never written after its writer's bound. The unit tests in `store::message::tests` use a fake
 server that trusts the client and keeps every byte. `an_expired_call_claims_and_sends_nothing`
 holds the writer after authentication past a 300 ms bound and asserts that nothing was claimed
 and nothing reached the server; against the writer that read no clock around its claim it
@@ -7940,8 +7943,13 @@ failed with the claim made and the message's query received after the bound.
 the claim and the second clock read; against the writer that read the clock only around the
 swap, the server received the query.
 `a_deadline_passing_across_the_swap_sends_nothing` stalls it between the swap and the second
-read; with that read removed, the server received the query. A test-only pause, compiled only
-into unit tests, makes these stalls.
+read; with that read removed, the server received the query.
+`a_queued_message_is_never_written_past_the_deadline` stalls it inside the connection's first
+poll after the message is queued, after the read and before the write, and
+`authentication_never_answers_past_the_deadline` stalls it right after authentication has read
+a password request; with the socket's checks disabled the server received the query and the
+password, and with them it receives nothing. A test-only pause, compiled only into unit tests,
+makes these stalls.
 After the claim, `simple_query_raw(...).now_or_never()` encodes the request and the client's
 unbounded channel to its connection accepts it, without waiting for the network. Dispatch
 promises nothing about the wire: the writer polls the connection afterwards, so the request can
@@ -7980,8 +7988,20 @@ the store probes print every event, their own results included, through the proc
 so one process's events reach stdout in one order. `Process::shutdown` then waits, within the
 rest of its bound, for the writer to take every event traced before it, and fails at the bound
 when the sink stalls; `Process::exit`, which the binaries, probes and engine use to exit,
-waits at most 500 ms for it. OPS-15's startup append waits for its event to be written
-(`Component::trace_written`), so its bound still covers the write. The earlier writer sent its
+waits at most 500 ms for it. A store given any other sink registers its writer with its
+process, so `Process::shutdown` waits for that writer too, within the same rest of its bound,
+then drops its handle, and `Process::exit` waits for every writer within its one 500 ms bound
+(`Writer::flush_all_blocking`). With a store sink that takes 20 ms an event,
+`shutdown_writes_every_event_a_store_traced_to_its_own_sink` drops the store after 20 events
+and stops the process: before the registration the stop returned `Ok` with none of them
+written, and now all 20 are written first. With a store sink that stalls,
+`shutdown_keeps_its_bound_on_a_stores_stalled_sink` stopped without error before the
+registration and now fails at its 200 ms bound. OPS-15's startup append waits for its event to
+be written (`Component::trace_written`), so its bound still covers the write, and it fails when
+the writer never took the event, as when a sink that panics, like `println!` on a closed
+stdout, has stopped it, so the summary is not remembered as logged.
+`an_append_the_log_never_took_fails` appends through a store whose sink panics: before this the
+append returned `Ok`. The earlier writer sent its
 events to a task on the check's runtime, which called the sink there. With a sink that takes
 one lock and holds it 1 s on each `check_message_*` event, whichever thread calls it,
 `a_current_thread_check_never_waits_for_the_writers_sink` and
@@ -7990,17 +8010,19 @@ timer and one observation trace) of 1.0 s and 2.0 s; they pass within 250 ms, an
 arrives unchanged and in order. `dropping_the_runtime_keeps_every_writer_event` drops a
 current-thread runtime that never yielded after the writer started: the earlier writer's events
 were all lost, and its writer panicked on the dropped runtime's timer; now both arrive. Other
-stdout writers, such as `auth`'s, stay outside this path (pvr-l988). Nothing waits for the
-writer of a store given its own sink at exit, so a direct caller of `Store::new` that exits must
-let it drain; no binary or probe does that. The supervised recovery tool still exits at once
-when its parent's pipe closes, so its last queued lines can be lost (pvr-z7cb).
+stdout writers, such as `auth`'s, stay outside this path (pvr-l988). The supervised recovery
+tool still exits at once when its parent's pipe closes, so its last queued lines can be lost
+(pvr-z7cb).
 
 Because events are written after they happen, the check and message events carry `at_ns`, a
 process-wide monotonic time in nanoseconds taken where the operation happens:
 `check_observation` when its statement returns, `check_message_queued` just before the message
-is queued, and `session_admitted`, `check_failed`, `destination_discarded`,
-`check_message_started`, the two hold events and `check_message_finished` where they are
-traced. The `check_message` arms order events by `at_ns`, never by printed position
+is queued, and `check_target`, `session_admitted`, `check_failed`, `destination_discarded`,
+`check_message_started`, `check_message_connected`, the two hold events and
+`check_message_finished` where they are traced. `every_writer_event_carries_its_time` requires it
+on each writer event, and the cut arms on each check event of the kind they check; before
+`check_target` and `check_message_connected` carried it, `partial_record` passed admission and
+then failed at that assertion. The `check_message` arms order events by `at_ns`, never by printed position
 (`corrections.ordered`, `corrections.by_time`; `test_event_order.py`). Against one correct run
 whose message event was printed after the check's, the rule by printed position refused it and
 the `at_ns` rule accepted it, and refused the same events with the times inverted
@@ -8125,7 +8147,12 @@ it passed or was refused: the store probe's `elapsed_ms` for `tx_begin` is at mo
 50 ms for the timer and the session's close or `BEGIN` after it. It asserts that the claimed
 message was dispatched and that its connection sent only the message, and, when the checkout
 passed, that a passing observation came after the hold began and that the connection was
-admitted before the message was queued. An earlier writer queued the message under a mutex that
+admitted before the message was queued. The writer stamps its hold before it hands the event
+over, so a refusal at the checkout bound can be printed before a hold that happened earlier:
+the arm keeps a refusal printed first (`held`), still fails on a pass printed first, then waits
+for the hold and the finished message and asserts by `at_ns` that the hold came after the writer
+started and before it queued the message (`hold_before_queue`). Before this, `held` failed on
+the refusal (`test_event_order.py`). An earlier writer queued the message under a mutex that
 the check's end also took, so a writer descheduled while holding it kept the checkout from
 yielding to its timeout: under this hold the arm exited 1 with `tx_begin` passing after 602 ms.
 With the atomic claim, `--case check_message` exited 0 with all six arms, `message_decided`
