@@ -242,11 +242,12 @@ mod tests {
     /// A store with a sink of its own, which takes `stall` for each event it records.
     fn own_sink_store(process: &Arc<Process>, stall: Duration) -> (Store, Arc<Mutex<Vec<Value>>>) {
         let (sink, log) = recording(stall);
+        (sink_store(process, sink), log)
+    }
+
+    fn sink_store(process: &Arc<Process>, sink: Trace) -> Store {
         let settings = super::super::tests::unreachable_settings(Duration::from_millis(250));
-        (
-            Store::new(settings, process.clone(), 1, 1, sink).unwrap(),
-            log,
-        )
+        Store::new(settings, process.clone(), 1, 1, sink).unwrap()
     }
 
     /// D-119: a clean stop also writes every event a dropped store traced to a sink of its own.
@@ -295,18 +296,35 @@ mod tests {
     }
 
     /// D-119: a stop that fails at its bound leaves the store writers registered, so the exit
-    /// that must follow still waits for their events.
+    /// that must follow still waits for their events. The store's sink waits for a gate the
+    /// test opens only after the stop, so the stop's flush always reaches the bound, while the
+    /// empty supervisor's drain has the whole bound; it then takes 100 ms an event.
     #[tokio::test]
     async fn a_failed_stop_leaves_the_store_writers_to_the_exit() {
         let (sink, _) = recording(Duration::ZERO);
         let mut process = Process::new(sink);
-        let (store, log) = own_sink_store(&process, Duration::from_millis(100));
+        // Dropping the sender opens the gate: every wait on it then returns at once.
+        let (gate, opened) = std::sync::mpsc::channel::<()>();
+        let opened = Mutex::new(opened);
+        let (record, log) = recording(Duration::from_millis(100));
+        let store = sink_store(
+            &process,
+            Arc::new(move |event| {
+                let _ = opened.lock().unwrap().recv();
+                record(event)
+            }),
+        );
         for n in 0..5 {
             (store.trace)(json!({ "n": n }));
         }
         drop(store);
         let process = Arc::get_mut(&mut process).unwrap();
-        assert!(process.shutdown(Duration::from_millis(50)).await.is_err());
+        let stopped = process.shutdown(Duration::from_secs(1)).await;
+        assert_eq!(
+            stopped.map_err(|e| e.to_string()),
+            Err("trace output not written at process stop bound".into())
+        );
+        drop(gate);
         assert!(process.flush_for_exit(Duration::from_secs(5)));
         assert_eq!(
             log.lock().unwrap().clone(),
