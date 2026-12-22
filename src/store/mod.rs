@@ -1153,7 +1153,7 @@ impl Transaction {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// STO-55 (pvr-x13z): an ordinary consumer refused at the checkout bound starts a streak.
@@ -1223,7 +1223,7 @@ mod tests {
         assert!(quiet.alarms(started, free) && quiet.alarms(started, exhausted));
     }
 
-    fn unreachable_settings(checkout_bound: Duration) -> Settings {
+    pub(crate) fn unreachable_settings(checkout_bound: Duration) -> Settings {
         Settings {
             // Nothing listens on port 1: a checkout that passes its share fails to connect.
             connection: "host=127.0.0.1 port=1 user=nobody dbname=none sslmode=disable"
