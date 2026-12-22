@@ -22,11 +22,15 @@ use tokio_postgres::NoTls;
 const MESSAGE: &str =
     "SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)";
 
+const CALL_DEADLINE: &str = "check message call deadline";
+
 /// The check's end, held by the check. The message is decided once, by whichever comes first:
 /// the writer's claim, which dispatches it, or dropping this end when the check ends, which
 /// stops it. Both set one flag, the writer by an atomic swap, so they exclude each other and
 /// neither waits for the other: the message is either dispatched before the check ends or never
-/// sent, and the check's end never waits for the writer.
+/// sent, and the check's end never waits for the writer. The writer's own call deadline stops
+/// it the same way: a claim at or after that deadline is refused, so the message is never
+/// dispatched after it.
 ///
 /// Dispatch is the claim. The writer then encodes the claimed message and hands it, whole, to
 /// its connection's queue for writing, without waiting for the network. Dispatch promises
@@ -130,11 +134,22 @@ async fn write(
             trace(json!({"event":"check_message_dispatch_held","kind":kind,"session":session}));
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        // Dispatch is the claim (see `End`).
+        // Dispatch is the claim (see `End`), made only before the call deadline. The timeout
+        // is checked only between polls, so a writer that resumes past its deadline would
+        // otherwise claim, queue and write in the poll that resumes it. The clock is read again
+        // after the swap, so a claim that goes on was made before the deadline. Refusing drops
+        // the socket without the termination message.
+        let late = || tokio::time::Instant::now() >= deadline;
+        if late() {
+            anyhow::bail!(CALL_DEADLINE);
+        }
         if decided.swap(true, Ordering::SeqCst) {
             // The check has ended: close without dispatching the message.
             drop(client);
             return connection.await.context("check message close");
+        }
+        if late() {
+            anyhow::bail!(CALL_DEADLINE);
         }
         dispatched = Some(Instant::now());
         #[cfg(feature = "store-test-hooks")]
@@ -178,7 +193,7 @@ async fn write(
     let error = match outcome {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(format!("{error:#}")),
-        Err(_) => Some("check message call deadline".into()),
+        Err(_) => Some(CALL_DEADLINE.into()),
     };
     finished(dispatched, replied, error);
 }
@@ -186,8 +201,50 @@ async fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{net::Ipv4Addr, time::Duration};
+    use serde_json::Value;
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_postgres::{Config, config::SslMode};
+
+    fn settings(address: SocketAddr, bound: Duration) -> Settings {
+        let mut connection = Config::new();
+        connection
+            .host(address.ip().to_string())
+            .port(address.port())
+            .user("check")
+            .ssl_mode(SslMode::Disable);
+        Settings {
+            connection,
+            designated_name: "standby".into(),
+            designated_role: "replicator".into(),
+            designated_address: "standby".into(),
+            statement_ms: 100,
+            lock_ms: 100,
+            idle_transaction_ms: 100,
+            call_bound: bound,
+            check_bound: bound,
+            checkout_bound: bound,
+            keepalive_idle: Duration::from_secs(1),
+            keepalive_interval: Duration::from_secs(1),
+            keepalive_count: 1,
+        }
+    }
+
+    /// A trace that records each `check_message_finished` error and runs `stall` first.
+    fn recording(stall: &'static str, errors: &Arc<std::sync::Mutex<Vec<Value>>>) -> Trace {
+        let seen = errors.clone();
+        Arc::new(move |event| {
+            if event["event"] == stall {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if event["event"] == "check_message_finished" {
+                seen.lock().unwrap().push(event["error"].clone());
+            }
+        })
+    }
 
     /// STO-7 (D-119): the message connection's call deadline starts when it takes the store's
     /// message slot, before it traces or does anything else, so a stalled trace counts
@@ -203,40 +260,14 @@ mod tests {
             let _held = listener.accept().await;
             std::future::pending::<()>().await;
         });
-        let mut connection = Config::new();
-        connection
-            .host(address.ip().to_string())
-            .port(address.port())
-            .user("check")
-            .ssl_mode(SslMode::Disable);
         let bound = Duration::from_millis(400);
-        let settings = Settings {
-            connection,
-            designated_name: "standby".into(),
-            designated_role: "replicator".into(),
-            designated_address: "standby".into(),
-            statement_ms: 100,
-            lock_ms: 100,
-            idle_transaction_ms: 100,
-            call_bound: bound,
-            check_bound: bound,
-            checkout_bound: bound,
-            keepalive_idle: Duration::from_secs(1),
-            keepalive_interval: Duration::from_secs(1),
-            keepalive_count: 1,
-        };
-        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = errors.clone();
-        let trace: Trace = Arc::new(move |event| match event["event"].as_str() {
-            // A stdout that stalls on the first trace after the slot is taken.
-            Some("check_message_started") => std::thread::sleep(Duration::from_millis(500)),
-            Some("check_message_finished") => seen.lock().unwrap().push(event["error"].clone()),
-            _ => {}
-        });
+        let errors = Arc::default();
+        // A stdout that stalls on the first trace after the slot is taken.
+        let trace = recording("check_message_started", &errors);
         let (_wake, woken) = oneshot::channel();
         let started = Instant::now();
         write(
-            settings,
+            settings(address, bound),
             trace,
             Arc::new(Semaphore::new(1)),
             1,
@@ -251,6 +282,58 @@ mod tests {
         assert!(
             elapsed >= bound && elapsed < Duration::from_millis(700),
             "{elapsed:?}"
+        );
+    }
+
+    /// STO-7 (D-119): a writer that resumes after its own call deadline claims nothing and
+    /// sends nothing. The timeout is checked only between polls, so the writer held after
+    /// authentication would otherwise claim, queue and write the message in the poll that
+    /// resumes it.
+    #[tokio::test]
+    async fn an_expired_call_claims_and_sends_nothing() {
+        // A server that trusts the client, then keeps everything it receives until it closes.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let length = socket.read_i32().await.unwrap();
+            let mut startup = vec![0; usize::try_from(length).unwrap() - 4];
+            socket.read_exact(&mut startup).await.unwrap();
+            // AuthenticationOk, then ReadyForQuery (idle).
+            socket
+                .write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'])
+                .await
+                .unwrap();
+            let mut received = Vec::new();
+            let _ = socket.read_to_end(&mut received).await;
+            received
+        });
+        let errors = Arc::default();
+        // The writer held after authentication, past its 300 ms deadline.
+        let trace = recording("check_message_connected", &errors);
+        let decided = Arc::new(AtomicBool::new(false));
+        let (_wake, woken) = oneshot::channel();
+        write(
+            settings(address, Duration::from_millis(300)),
+            trace,
+            Arc::new(Semaphore::new(1)),
+            1,
+            "admission".into(),
+            decided.clone(),
+            woken,
+        )
+        .await;
+        assert_eq!(*errors.lock().unwrap(), ["check message call deadline"]);
+        // Nothing was claimed, and nothing but, at most, the termination message ('X')
+        // reached the server.
+        let claimed = decided.load(Ordering::SeqCst);
+        let received = server.await.unwrap();
+        assert!(
+            !claimed && (received.is_empty() || received == [b'X', 0, 0, 0, 4]),
+            "claimed {claimed}, received {:?}",
+            String::from_utf8_lossy(&received)
         );
     }
 }
