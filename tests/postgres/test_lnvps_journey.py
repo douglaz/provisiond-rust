@@ -1096,6 +1096,50 @@ class LnvpsJourneyTests(unittest.TestCase):
                     self.assertIs(history['delete_request']['already_absent'], status == 404)
 
     @iteration_only
+    def test_stop_preserves_accepted_unrecorded_mutation(self):
+        # OPS-21, PRV-5: lose the startup lock after a 2xx and before its step commits.
+        for step, method, path in [('order', 'POST', '/api/v1/vm'),
+                                   ('delete_request', 'DELETE', '/api/v1/vm/1')]:
+            with self.subTest(step=step), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                gates = []
+
+                def hold_record():
+                    gates.append(w.h.proxy.arm('INSERT INTO provisiond.pay_first_steps', 'send'))
+
+                if step == 'order':
+                    upstream.after_order = hold_record
+                    op = submit_order(journey, 'stop-before-order-record')
+                else:
+                    create = payable_order(journey, 'stop-before-delete-record-create')
+                    upstream.paid, upstream.stage = True, 'delivered'
+                    w.wait_status(create, 'succeeded')
+                    machine = operation_state(w, create)['machine']['id']
+                    upstream.after_vm_delete = hold_record
+                    op = deletion(w, journey.tenant, machine, 'stop-before-delete-record')
+
+                gate = eventually(lambda: gates and gates[0])
+                try:
+                    gate.wait()
+                    self.assertEqual(upstream.requests[method, path, 200], 1)
+                    lock = w.events('engine', 'startup_lock_acquired')[-1]['session']
+                    self.assertEqual(w.h.sql(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                                             f"WHERE pid={lock} AND state='idle'"), 't')
+                    eventually(lambda: any(e.get('operation') == op
+                                           for e in w.events('engine', 'stop_record_started')), seconds=2)
+                finally:
+                    gate.release()
+                self.assertEqual(w.engine.wait(timeout=5), 1)
+                self.assertNotIn(step, journey.steps_for(op))
+                operation = operation_state(w, op)['operation']
+                self.assertEqual(operation['status'], 'needs_reconciliation')
+                details = operation['error']['details']
+                self.assertEqual(details['reason'], 'cut_off')
+                self.assertIs(details.get('accepted'), True)
+                if step == 'order':
+                    self.assertEqual(details['order'], dict(accepted=True, vm_id='1', subscription_id='1'))
+
+    @iteration_only
     def test_local_admission_failure_leaves_mutation_unsent(self):
         # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence.
         for action, method, path in [('/keys', 'POST', '/api/v1/ssh-key'),

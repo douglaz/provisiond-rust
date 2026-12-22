@@ -107,7 +107,8 @@ impl Steps for OperationSteps<'_> {
         fields["operation"] = json!(self.id);
         if mutation_path(path) {
             let (claim, execution) = self.worker.context("pay-first mutation worker")?;
-            self.engine
+            let result = self
+                .engine
                 .credential_mutation(
                     claim,
                     self.component,
@@ -116,7 +117,31 @@ impl Steps for OperationSteps<'_> {
                     &fields,
                     execution,
                 )
-                .await
+                .await;
+            let acceptance = match (path, &result) {
+                ("/order", Ok(reply)) => Some(
+                    order_reply(reply)
+                        .map_or(PayFirstAcceptance::Accepted, PayFirstAcceptance::Order),
+                ),
+                ("/delete", Ok(reply)) if reply["accepted"] == true => {
+                    Some(PayFirstAcceptance::Accepted)
+                }
+                ("/order" | "/delete", Err(error))
+                    if error
+                        .downcast_ref::<Error>()
+                        .is_some_and(|error| error.0["details"]["accepted"] == true) =>
+                {
+                    Some(PayFirstAcceptance::Accepted)
+                }
+                _ => None,
+            };
+            if let Some(acceptance) = acceptance {
+                *execution
+                    .pay_first_acceptance
+                    .lock()
+                    .expect("pay-first acceptance") = Some(acceptance);
+            }
+            result
         } else {
             Ok(self
                 .engine
@@ -261,6 +286,13 @@ async fn record_call(
     }
 }
 
+fn order_reply(value: &Value) -> Option<Value> {
+    Some(
+        json!({"accepted":true, "vm_id":value["external_id"].as_str()?,
+               "subscription_id":value["subscription_id"].as_u64()?.to_string()}),
+    )
+}
+
 async fn run(
     steps: &impl Steps,
     terms: Terms<'_>,
@@ -284,12 +316,7 @@ async fn run(
         OrderTemplate::Standard(id) => json!({"template_id":id,"ssh_key_id":key["id"]}),
         OrderTemplate::Custom(id) => json!({"custom_offer_id":id,"ssh_key_id":key["id"]}),
     };
-    let order = match record_call(steps, "order", "/order", args, |v| {
-        Some(json!({"accepted":true,"vm_id":v["external_id"].as_str()?,
-                    "subscription_id":v["subscription_id"].as_u64()?.to_string()}))
-    })
-    .await
-    {
+    let order = match record_call(steps, "order", "/order", args, order_reply).await {
         Ok(order) => order,
         Err(error) => return disposition(error, None),
     };

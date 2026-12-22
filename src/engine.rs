@@ -66,6 +66,12 @@ struct Execution {
     stopped: AtomicBool,
     done: AtomicBool,
     dispatched: AtomicBool,
+    pay_first_acceptance: Mutex<Option<PayFirstAcceptance>>,
+}
+#[derive(Clone)]
+enum PayFirstAcceptance {
+    Accepted,
+    Order(Value),
 }
 #[derive(Debug)]
 struct ExecutionStopped;
@@ -1104,8 +1110,12 @@ impl Engine {
             #[cfg(feature = "store-test-hooks")]
             component.trace(json!({"event":"stop_record_outcome","operation":operation_id,"claim_number":number,"external_id":match &outcome {Some(Outcome::VerifiedCreate{external_id,..})=>Some(external_id),_=>None}}));
             let dispatched = execution.as_ref().is_some_and(|e| e.dispatched.load(Ordering::Acquire));
+            let acceptance = execution.as_ref().and_then(|e| {
+                e.pay_first_acceptance.lock().expect("pay-first acceptance").clone()
+            });
             let result=engine.transaction_record(&component,&record,move |tx| {
                 let claim=claim.clone();let outcome=outcome.clone();
+                let acceptance=acceptance.clone();
                 Box::pin(async move {
                     if let Some(outcome)=outcome {return apply_outcome(tx,&claim,&outcome).await;}
                     crate::ledger::serialize(tx,&[&claim.tenant]).await?;
@@ -1119,7 +1129,15 @@ impl Engine {
                     },"refresh"=>false,"power"|"delete"=>row.get::<_,bool>(1),_=>anyhow::bail!("unsupported stop kind")};
                     // OPS-21, WIR-9/10b: retain cut-off classification and detail
                     // while supplying the mandatory human-readable message.
-                    let error=crate::wire::Error::new("conflict","operation execution was cut off by a stop",!ambiguous,json!({"reason":"cut_off"}));
+                    // PRV-5/OPS-13: a returned mutation reply survives cancellation of its step write.
+                    let mut details = json!({"reason":"cut_off"});
+                    if let Some(acceptance) = acceptance {
+                        details["accepted"] = json!(true);
+                        if let PayFirstAcceptance::Order(reply) = acceptance {
+                            details["order"] = reply;
+                        }
+                    }
+                    let error=crate::wire::Error::new("conflict","operation execution was cut off by a stop",!ambiguous,details);
                     if kind=="delete" {return tx.delete_failure(&claim,&error.0).await;}
                     tx.settle(&claim,if ambiguous {"needs_reconciliation"}else{"failed"},&Value::Null,&error.0).await
                 })
