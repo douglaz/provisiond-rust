@@ -798,14 +798,21 @@ def close_terminated(w):
 
     incident = new_incident(w)
     wait_for_termination_close(h, incident, other_account)
-    # Superuser-only setup models an incident created before snapshots existed.
-    h.sql(f"""BEGIN; SET LOCAL session_replication_role=replica;
-              UPDATE provisiond.recovery_incidents
+    # Model an incident created before snapshots existed.
+    force_incident_evidence(h, f"""UPDATE provisiond.recovery_incidents
               SET history_evidence=history_evidence-'terminated_at_establishment'
-              WHERE id='{incident}'; COMMIT;""")
+              WHERE id='{incident}'""")
     older = operator(w, 'close', incident, ok=False)
     assert older.returncode != 0 and account in older.stderr and record(w)['id'] == incident
     assert 'incident has no establishment termination snapshot' in older.stderr
+    blank = attestation_update(incident, account, 'chr(9)')
+    admitted_blank = admitted_attestation_writes(h, incident, [('tab-only', 'migrator', blank)])
+    force_incident_evidence(h, blank)
+    rejected_blank = operator(w, 'close', incident, ok=False)
+    assert not admitted_blank and rejected_blank.returncode != 0, (
+        f'STO-56 blank reference accepted: guard={admitted_blank}, close exit={rejected_blank.returncode}')
+    assert account in rejected_blank.stderr and 'no establishment termination snapshot' in rejected_blank.stderr
+    force_incident_evidence(h, clear_attestation(incident))
     admitted = record_legacy_attestation(h, incident, account)
     # STO-56: a legacy attestation still requires current operator provenance.
     h.sql(f"UPDATE provisiond.provider_account_status SET source='driver_observation' WHERE provider_account='{account}'")
@@ -830,12 +837,25 @@ def wait_for_termination_close(h, incident, other_account):
                              f"WHERE incident_id='{incident}' AND second_completed_at IS NOT NULL") == other_account)
 
 
-def attestation_update(incident, account):
+def force_incident_evidence(h, update):
+    """Prepare retained evidence states that the live guard will not write."""
+    table = 'provisiond.recovery_incidents'
+    trigger = 'recovery_attestations_guarded'
+    h.sql(f"""BEGIN; ALTER TABLE {table} DISABLE TRIGGER {trigger};
+        {update}; ALTER TABLE {table} ENABLE TRIGGER {trigger}; COMMIT;""", role='migrator')
+
+
+def clear_attestation(incident):
+    return f"""UPDATE provisiond.recovery_incidents
+        SET history_evidence=history_evidence-'legacy_termination_evidence' WHERE id='{incident}'"""
+
+
+def attestation_update(incident, account, reference="'fixture-pre-promotion-receipt'"):
     """STO-56: the recovery procedure's JSONB update for one evidence reference."""
     return f"""UPDATE provisiond.recovery_incidents
         SET history_evidence=jsonb_set(history_evidence, '{{legacy_termination_evidence}}',
             COALESCE(history_evidence->'legacy_termination_evidence', '{{}}'::jsonb) ||
-            jsonb_build_object('{account}', 'fixture-pre-promotion-receipt'))
+            jsonb_build_object('{account}', {reference}))
         WHERE id='{incident}'"""
 
 
@@ -864,8 +884,7 @@ def record_legacy_attestation(h, incident, account):
     assert after == before
     return admitted + admitted_attestation_writes(h, incident, [
         ('replacement', 'migrator', update.replace('pre-promotion', 'replacement')),
-        ('entry removal', 'migrator',
-         f"UPDATE {table} SET history_evidence=history_evidence-'legacy_termination_evidence' WHERE id='{incident}'"),
+        ('entry removal', 'migrator', clear_attestation(incident)),
     ])
 
 

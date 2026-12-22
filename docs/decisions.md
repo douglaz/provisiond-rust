@@ -7867,3 +7867,7 @@ With Rust 1.97.1 and PostgreSQL 18.7,
 exited 1 when the old migration completed on a schema 14 incident with the key.
 With the migration check it exited 0 after verifying the refusal, unchanged schema
 history and unchanged incident, followed by a successful upgrade of the clean fixture.
+
+The guard and close share the same Unicode whitespace check. The W7 close case
+above exited 1 when a tab-only reference passed both checks and exited 0 when
+both refused it while the valid legacy reference still allowed close.

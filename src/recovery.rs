@@ -286,8 +286,8 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
                    CASE
                        WHEN r.history_evidence ? 'terminated_at_establishment'
                            THEN (r.history_evidence->'terminated_at_establishment') ? a.account
-                       WHEN jsonb_typeof(r.history_evidence->'legacy_termination_evidence'->a.account)='string'
-                            AND btrim(r.history_evidence->'legacy_termination_evidence'->>a.account)<>''
+                       WHEN provisiond.recovery_attestation_has_reference(
+                           r.history_evidence->'legacy_termination_evidence'->a.account)
                            THEN true
                    END AS recorded_before,
                    EXISTS(SELECT 1 FROM provisiond.machines m

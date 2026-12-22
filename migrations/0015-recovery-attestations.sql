@@ -1,3 +1,12 @@
+-- STO-56: share the reference check between the guard and incident close.
+-- Trim the Unicode whitespace recognized by Rust's str::trim (as in 0010).
+CREATE FUNCTION provisiond.recovery_attestation_has_reference(reference jsonb) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT SET search_path=pg_catalog AS $$
+    SELECT jsonb_typeof(reference) = 'string' AND btrim(reference #>> '{}',
+        U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680'
+          '\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') <> ''
+$$;
+
 -- STO-56: retain establishment snapshots and allow only the schema owner to
 -- append attestations to open incidents from before snapshots were recorded.
 CREATE FUNCTION provisiond.guard_recovery_attestations() RETURNS trigger
@@ -42,7 +51,7 @@ BEGIN
     END IF;
     IF EXISTS (
         SELECT FROM jsonb_each(proposed) AS entry
-        WHERE jsonb_typeof(entry.value) <> 'string' OR btrim(entry.value #>> '{}') = ''
+        WHERE NOT provisiond.recovery_attestation_has_reference(entry.value)
     ) THEN
         RAISE EXCEPTION 'recovery attestations require nonblank references';
     END IF;
