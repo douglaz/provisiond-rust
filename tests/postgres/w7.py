@@ -788,6 +788,15 @@ def close_terminated(w):
     settled = snapshot(w, create)
     assert settled['operation']['resolution'] == 'absent'
     assert settled['commitment']['state'] == 'closed'
+    # STO-56: an incident established before snapshots needs retained, ordered evidence.
+    h.sql(f"UPDATE provisiond.recovery_incidents SET history_evidence=history_evidence-'terminated_at_establishment' "
+          f"WHERE id='{incident}'")
+    older = operator(w, 'close', incident, ok=False)
+    assert older.returncode != 0 and account in older.stderr and record(w)['id'] == incident
+    h.sql(f"""UPDATE provisiond.recovery_incidents
+              SET history_evidence=history_evidence||jsonb_build_object(
+                'legacy_termination_evidence', jsonb_build_object('{account}', 'fixture-pre-promotion-receipt'))
+              WHERE id='{incident}'""")
     operator(w, 'close', incident)
     assert record(w) is None
     assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND provider_account='{account}'") == '0'
@@ -825,12 +834,18 @@ def close_late_termination(w, account):
     w.stop_api()
     _, replay = establish(w, incident, extra={'PROVISIOND_RECOVERY_EXPECTED_INSTANT': before['restore_instant']})
     assert json.loads(replay.stdout) == record(w) == before
+    # Even a supplied reference cannot override an establishment snapshot.
+    h.sql(f"""UPDATE provisiond.recovery_incidents
+              SET history_evidence=history_evidence||jsonb_build_object(
+                'legacy_termination_evidence', jsonb_build_object('{account}', 'fixture-inapplicable-attestation'))
+              WHERE id='{incident}'""")
     blocked = operator(w, 'close', incident, ok=False)
     assert blocked.returncode != 0, 'STO-56 a backdated mid-incident termination cannot waive the pass'
     assert record(w)['id'] == incident
 
-    # Model an older incident by removing only the snapshot introduced for STO-56.
-    h.sql(f"UPDATE provisiond.recovery_incidents SET history_evidence=history_evidence-'terminated_at_establishment' "
+    # Model an older incident without qualifying evidence.
+    h.sql(f"UPDATE provisiond.recovery_incidents "
+          f"SET history_evidence=history_evidence-'terminated_at_establishment'-'legacy_termination_evidence' "
           f"WHERE id='{incident}'")
     older = operator(w, 'close', incident, ok=False)
     assert older.returncode != 0 and record(w)['id'] == incident

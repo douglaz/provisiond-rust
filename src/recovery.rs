@@ -283,7 +283,13 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
         .rows(
             "WITH missing_pass AS (
             SELECT a.account, s.status,
-                   (r.history_evidence->'terminated_at_establishment') ? a.account AS recorded_before,
+                   CASE
+                       WHEN r.history_evidence ? 'terminated_at_establishment'
+                           THEN (r.history_evidence->'terminated_at_establishment') ? a.account
+                       WHEN jsonb_typeof(r.history_evidence->'legacy_termination_evidence'->a.account)='string'
+                            AND btrim(r.history_evidence->'legacy_termination_evidence'->>a.account)<>''
+                           THEN true
+                   END AS recorded_before,
                    EXISTS(SELECT 1 FROM provisiond.machines m
                           WHERE m.provider_account=a.account AND m.state<>'deleted')
                    OR EXISTS(SELECT 1 FROM provisiond.commitments c
@@ -305,7 +311,7 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
         )
         SELECT account, CASE
             WHEN status IS DISTINCT FROM 'terminated' THEN 'second account pass missing'
-            WHEN recorded_before IS NULL THEN 'incident has no establishment termination snapshot'
+            WHEN recorded_before IS NULL THEN 'incident has no establishment termination snapshot or qualifying legacy attestation'
             WHEN NOT recorded_before THEN 'termination was absent from the establishment snapshot'
             ELSE 'terminated account has outstanding recovery work'
         END

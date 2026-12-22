@@ -7793,12 +7793,13 @@ Set `PROVISIOND_HARNESS_ROOT` to an absolute private run directory outside `/tmp
 
 ### D-117. Recovery close on an account terminated before the incident
 
-[STO-56](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/05-persistence.md#L1608)
+[STO-56](https://github.com/douglaz/provisiond/blob/78fad27300ca2493804faa717ccc86c1f8c7c9a3/05-persistence.md#L1608)
 allows a missing second pass for an account whose operator-recorded `terminated` status
 was read from the restored store at incident establishment, with no outstanding recovery work.
 Store that account set in `history_evidence.terminated_at_establishment` in the establishing
-insert. A matching retry preserves the stored set. An older incident without the set requires
-the second pass. At close, check for machines that are not gone, open commitments on
+insert. A matching retry preserves the stored set. For an older incident without the set, see
+[D-118](#d-118-attested-termination-evidence-for-incidents-without-a-snapshot).
+At close, check for machines that are not gone, open commitments on
 machines or operations, and unresolved creates that may have been dispatched. A create
 quarantined by recovery remains potentially dispatched until resolved, including
 when its stored dispatch marker is null or its commitment has been released. The prototype
@@ -7827,3 +7828,21 @@ original timestamp comparison also exited 1 when it let a backdated mid-incident
 termination waive the pass. The corrected case exited 0. It compared the original
 receipt and status after restart, and checked that repeating incident establishment
 after the late termination preserved the account set and still blocked close.
+
+### D-118. Attested termination evidence for incidents without a snapshot
+
+[STO-56](https://github.com/douglaz/provisiond/blob/78fad27300ca2493804faa717ccc86c1f8c7c9a3/05-persistence.md#L1613)
+allows an account-specific, operator-attested reference to retained evidence when the
+incident predates establishment snapshots. The schema owner records the reference as a
+string under `history_evidence.legacy_termination_evidence`, keyed by account, using the
+[recovery procedure](recovery.md#grace-and-close). The reference attests that the termination was
+present in the restored store at establishment. The runtime uses an existing snapshot
+exclusively and applies the same current termination and outstanding work checks to a
+legacy attestation.
+
+On Rust 1.97.1 and PostgreSQL 18.7,
+`python3 tests/postgres/harness.py --phase w7 --case w7_close_terminated --jobs 1 --seed 20261124`
+exited 1 on the prior close implementation, which refused the attested incident for lack of
+an establishment snapshot. It exited 0 with the new close path. The case also checks that
+close refuses without evidence, that a stored snapshot takes precedence over an attestation,
+and that no second pass is recorded for the terminated account.
