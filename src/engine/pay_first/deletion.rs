@@ -79,16 +79,22 @@ pub(super) async fn run_delete(
     interval: Duration,
 ) -> Result<Outcome> {
     let target = json!({"external_id":external});
-    record_call(steps, "delete_request", "/delete", target, |v| {
-        (v["accepted"] == true).then(|| v.clone())
+    let reply = record_call(steps, "delete_request", "/delete", target, |v| {
+        (v["accepted"] == true || v["already_absent"] == true).then(|| v.clone())
     })
     .await?;
 
-    // PRV-5/OPS-11: the DELETE was accepted. Verification can fail without
-    // changing that fact.
+    // PRV-5/51: both reply shapes require verification. Its failure preserves
+    // the acceptance fact and the adapter's already-absent result.
     verify_delete(steps, external, bound, interval)
         .await
-        .map_err(|error| retain_acceptance(error, Some(json!(true))))
+        .map_err(|error| {
+            retain_acceptance(
+                error,
+                reply.get("accepted").cloned(),
+                reply["already_absent"] == true,
+            )
+        })
 }
 
 async fn verify_delete(

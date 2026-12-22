@@ -284,7 +284,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                after_vm_delete=lambda: None, before_key_list_reply=lambda: None,
                                invoice_issued=True, credential_refused=False, key_data={}, next_key_id=1,
                                attached_key=1 if paid else None, enumeration_blocked=False,
-                               redirect_path=None, malformed_key_reply=False)
+                               redirect_path=None, malformed_key_reply=False, delete_status=None)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
@@ -469,7 +469,9 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             if self.path == '/api/v1/vm/1':
                 upstream.vm_delete_started = True
                 upstream.after_vm_delete()
-                self.reply(303 if self.path == upstream.redirect_path else 409 if reject_delete else 200, None)
+                status = upstream.delete_status or (303 if self.path == upstream.redirect_path
+                                                    else 409 if reject_delete else 200)
+                self.reply(status, None)
             elif self.path.startswith('/api/v1/ssh-key/'):
                 key = int(self.path.rsplit('/', 1)[1])
                 if key == upstream.attached_key and upstream.stage in ('unpaid', 'delivered'):
@@ -1051,15 +1053,20 @@ class LnvpsJourneyTests(unittest.TestCase):
                     self.assertIsNone(error['details']['accepted'])
 
     @iteration_only
-    def test_accepted_delete_survives_recording_errors(self):
-        # PRV-5/51, OPS-11: neither recording nor verification can undo a successful DELETE.
-        for error_kind in ('conflict', 'internal'):
-            with self.subTest(error_kind=error_kind), lnvps_database() as (journey, upstream):
+    def test_delete_acceptance_survives_recording_errors(self):
+        # PRV-5/51 and OPS-11: an accepted DELETE and a provider 404 are different facts.
+        cases = [(status, kind) for status in (200, 404) for kind in ('conflict', 'internal')]
+        for status, error_kind in cases:
+            with self.subTest(status=status, error_kind=error_kind), lnvps_database() as (journey, upstream):
                 w = journey.workflow
                 create = payable_order(journey, 'delete-record-create')
                 upstream.paid, upstream.stage = True, 'delivered'
                 w.wait_status(create, 'succeeded')
                 machine = operation_state(w, create)['machine']['id']
+                upstream.delete_status = status
+                if status == 404:
+                    # Keep the resolver from settling the conflict before observing the worker error.
+                    upstream.stage = 'outage' if error_kind == 'conflict' else 'gone'
                 if error_kind == 'conflict':
                     # A different singleton step outcome makes the store refuse the write.
                     upstream.after_vm_delete = lambda: w.h.sql("""
@@ -1071,15 +1078,22 @@ class LnvpsJourneyTests(unittest.TestCase):
                                CHECK (step <> 'resolution_read')""")
                 op = deletion(w, journey.tenant, machine, 'delete-record')
                 eventually(lambda: w.status(op) not in ('queued', 'running'))
-                self.assertEqual(upstream.requests['DELETE', '/api/v1/vm/1', 200], 1)
+                self.assertEqual(upstream.requests['DELETE', '/api/v1/vm/1', status], 1)
                 history = journey.steps_for(op)
-                self.assertIs(history['delete_request'].get('accepted'), True if error_kind == 'internal' else None)
                 if error_kind == 'internal':
                     self.assertNotIn('resolution_read', history)
+                else:
+                    self.assertNotIn('accepted', history['delete_request'])
                 operation = operation_state(w, op)['operation']
                 self.assertEqual(operation['error']['kind'], error_kind)
-                self.assertEqual(operation['status'], 'needs_reconciliation')
-                self.assertIs(operation['error']['details']['accepted'], True)
+                if status == 200:
+                    self.assertEqual(operation['status'], 'needs_reconciliation')
+                self.assertIs(operation['error']['details']['accepted'], status == 200)
+                if status == 404:
+                    self.assertIs(operation['error']['details']['already_absent'], True)
+                if error_kind == 'internal':
+                    self.assertIs(history['delete_request']['accepted'], status == 200)
+                    self.assertIs(history['delete_request']['already_absent'], status == 404)
 
     @iteration_only
     def test_local_admission_failure_leaves_mutation_unsent(self):

@@ -215,15 +215,19 @@ async fn record_call(
 ) -> Result<Value> {
     match steps.call(path, args, None).await {
         Ok(value) => {
-            let accepted = mutation_path(path).then_some(Value::Bool(true));
+            // PRV-5: an already-absent DELETE reply carries a separate acceptance fact.
+            let accepted =
+                mutation_path(path).then(|| json!(value["accepted"].as_bool().unwrap_or(true)));
+            let already_absent = value["already_absent"] == true;
             let outcome = project(&value).ok_or_else(|| {
                 retain_acceptance(
                     Error::new("provider", "incomplete pay-first reply", false, json!({})).into(),
                     accepted.clone(),
+                    already_absent,
                 )
             })?;
             steps.record(step, outcome.clone()).await.map_err(|error| {
-                let mut error = retain_acceptance(error, accepted);
+                let mut error = retain_acceptance(error, accepted, already_absent);
                 // OPS-13: settle with the projected identifiers if the step could not land.
                 if step == "order"
                     && let Some(error) = error.downcast_mut::<Error>()
@@ -249,7 +253,7 @@ async fn record_call(
                 }
                 // PRV-5: unknown acceptance keeps the original mutation failure.
                 Err(local) if !crate::provider::acceptance_unknown(&error.0) => Err(
-                    retain_acceptance(local, error.0["details"].get("accepted").cloned()),
+                    retain_acceptance(local, error.0["details"].get("accepted").cloned(), false),
                 ),
                 _ => Err(error.into()),
             }
@@ -702,13 +706,20 @@ fn driver_failure(error: &anyhow::Error) -> Error {
         .unwrap_or_else(|| failure("internal", "pay-first step failed"))
 }
 
-fn retain_acceptance(error: anyhow::Error, accepted: Option<Value>) -> anyhow::Error {
+fn retain_acceptance(
+    error: anyhow::Error,
+    accepted: Option<Value>,
+    already_absent: bool,
+) -> anyhow::Error {
     if let Some(accepted) = accepted
         && !error.is::<ExecutionStopped>()
         && !error.is::<FatalEngine>()
     {
         let mut error = driver_failure(&error);
         error.0["details"]["accepted"] = accepted;
+        if already_absent {
+            error.0["details"]["already_absent"] = json!(true);
+        }
         return error.into();
     }
     error

@@ -245,7 +245,7 @@ async fn lnvps_call(
         },
         "/delete" => {
             let already_absent = client.delete_machine(field("external_id")?).await?;
-            Ok(json!({"accepted":true,"already_absent":already_absent}))
+            Ok(json!({"accepted":!already_absent,"already_absent":already_absent}))
         }
         "/credit" => Ok(json!(client.account_credit().await?)),
         "/saved_payment_methods" => {
