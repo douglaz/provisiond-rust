@@ -135,6 +135,22 @@ class Within(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual((started,self.workers),([],[]))
 
+    def test_no_worker_starts_when_construction_uses_the_time_left(self):
+        # The clock passes the deadline while the worker is being built, before its start.
+        started=[]
+        class SlowBuild(threading.Thread):
+            def __init__(self,*args,**kwargs):
+                super().__init__(*args,**kwargs)
+                time.sleep(.2)
+            def start(self):
+                started.append(self)
+                super().start()
+        with patch.object(harness.threading,'Thread',SlowBuild):
+            result,_=self.run_within(f'cat > {self.record}',.1)
+        self.assertIsNone(result)
+        self.assertEqual((started,self.workers),([],[]))
+        self.assertFalse(self.record.exists())
+
     def test_the_join_after_a_slow_start_is_only_the_time_left(self):
         # Starting a thread is scheduler latency; the wait joins for what is left after it.
         joined=[]

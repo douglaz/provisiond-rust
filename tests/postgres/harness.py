@@ -109,9 +109,9 @@ def within(cmd, statement, env, end, workers):
     - Late results are never counted: a result that arrives at or after `end` is discarded,
       and the wait raises TimeoutExpired.
     - No unbounded wait: `gate` is held only to decide, never across a launch, a write or a
-      wait. The wait refuses to start a worker when no time is left, and joins it only for
-      the time left after starting it; starting a thread is scheduler latency. Teardown joins
-      workers under a bound (`reap`).
+      wait. Immediately before starting a worker, the wait refuses to start it when no time
+      is left; it joins it only for the time left after starting it, since starting a thread
+      is scheduler latency. Teardown joins workers under a bound (`reap`).
 
     At `end` the wait kills the child if the worker has registered it. The worker registers
     its child under `gate` as soon as the launch returns and kills it itself if the wait is
@@ -119,8 +119,6 @@ def within(cmd, statement, env, end, workers):
     """
     data = statement.encode()
     assert len(data) <= select.PIPE_BUF  # a write this short to an empty pipe never blocks
-    if end - time.monotonic() <= 0:
-        raise subprocess.TimeoutExpired(cmd[0], 0)
     gate = threading.Lock()
     shared = dict(state='open', child=None)  # 'open', then 'written' or 'gone', once
     outcome = {}
@@ -153,6 +151,9 @@ def within(cmd, statement, env, end, workers):
             outcome['error'] = error
         outcome['at'] = time.monotonic()
     worker = threading.Thread(target=run, daemon=True)
+    # Checked immediately before the start: building the worker takes time too.
+    if end - time.monotonic() <= 0:
+        raise subprocess.TimeoutExpired(cmd[0], 0)
     workers.append(worker)
     worker.start()
     worker.join(max(0, end - time.monotonic()))
