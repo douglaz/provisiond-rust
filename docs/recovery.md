@@ -199,7 +199,7 @@ SET history_evidence = jsonb_set(history_evidence, '{legacy_termination_evidence
 WHERE id = :'incident'::uuid AND closed_at IS NULL
   AND NOT (history_evidence ? 'terminated_at_establishment')
   AND NOT (COALESCE(history_evidence->'legacy_termination_evidence', '{}'::jsonb) ? :'account')
-  AND btrim(:'evidence_ref') <> '';
+  AND provisiond.recovery_attestation_has_reference(to_jsonb(:'evidence_ref'::text));
 ```
 
 Retry `recovery close INCIDENT_ID` after recording the evidence. Close checks current status,
