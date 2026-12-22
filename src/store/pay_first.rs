@@ -267,9 +267,12 @@ impl Transaction {
     }
 
     pub(crate) async fn pay_first_history(&mut self, id: &str) -> Result<Value> {
+        // OPS-13: a failed order step write can leave its projected reply in the operation error.
         let rows = self
             .rows(
-                "SELECT COALESCE(jsonb_object_agg(evidence_key,outcome-'encoded_invoice'),'{}')::text
+                "SELECT COALESCE(jsonb_object_agg(evidence_key,outcome-'encoded_invoice'),'{}')::text,
+                       (SELECT (error#>'{details,order}')::text FROM provisiond.operations
+                        WHERE id=$1::text::uuid AND kind='create')
              FROM (SELECT DISTINCT ON(evidence_key) evidence_key,outcome
                    FROM provisiond.pay_first_steps s
                    CROSS JOIN LATERAL (VALUES (s.step),
@@ -286,7 +289,13 @@ impl Transaction {
                 &[&id],
             )
             .await?;
-        Ok(serde_json::from_str(&rows[0].get::<_, String>(0))?)
+        let mut history: Value = serde_json::from_str(&rows[0].get::<_, String>(0))?;
+        if (history["order"]["vm_id"].is_null() || history["order"]["subscription_id"].is_null())
+            && let Some(reply) = rows[0].get::<_, Option<String>>(1)
+        {
+            history["order"] = serde_json::from_str(&reply)?;
+        }
+        Ok(history)
     }
 
     pub(super) async fn pay_first_expiry_proof(&mut self, id: &str) -> Result<Value> {

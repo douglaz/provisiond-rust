@@ -1021,21 +1021,34 @@ class LnvpsJourneyTests(unittest.TestCase):
                 self.assertIs(operation['error']['details']['key_upload_accepted'], True)
 
     @iteration_only
-    def test_accepted_order_survives_recording_rejection(self):
-        # PRV-5/51: a local constraint cannot undo the unpaid order's acceptance.
-        with lnvps_database() as (journey, upstream):
-            w = journey.workflow
-            w.h.sql("""ALTER TABLE provisiond.pay_first_steps ADD CONSTRAINT fixture_no_order
-                       CHECK (step <> 'order')""")
-            op = submit_order(journey, 'unrecorded-order')
-            w.wait_status(op, 'needs_reconciliation')
-            self.assertEqual(upstream.stage, 'unpaid')
-            self.assertEqual(upstream.requests['POST', '/api/v1/vm', 200], 1)
-            self.assertNotIn('order', journey.steps_for(op))
-            self.assertTrue(upstream.renewal)
-            self.assertIsNone(journey.payable_invoice(op))
-            error = operation_state(w, op)['operation']['error']
-            self.assertIs(error['details']['accepted'], True)
+    def test_order_evidence_survives_recording_rejection(self):
+        # OPS-13, PRV-5/51: keep reply identifiers or the original ambiguous failure.
+        for status in (200, 303):
+            with self.subTest(status=status), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                path = '/api/v1/vm'
+                if status == 303:
+                    upstream.redirect_path = path
+                w.h.sql("""ALTER TABLE provisiond.pay_first_steps ADD CONSTRAINT fixture_no_order
+                           CHECK (step <> 'order')""")
+                op = submit_order(journey, 'unrecorded-order')
+                w.wait_status(op, 'needs_reconciliation')
+                self.assertEqual(upstream.stage, 'unpaid')
+                self.assertEqual(upstream.requests['POST', path, status], 1)
+                self.assertNotIn('order', journey.steps_for(op))
+                self.assertTrue(upstream.renewal)
+                self.assertIsNone(journey.payable_invoice(op))
+                error = operation_state(w, op)['operation']['error']
+                if status == 200:
+                    self.assertIs(error['details']['accepted'], True)
+                    self.assertEqual(error['details'].get('order'), dict(
+                        accepted=True, vm_id='1', subscription_id='1'))
+                    eventually(lambda: 'resolution_read' in journey.steps_for(op))
+                    self.assertGreater(upstream.requests['GET', '/api/v1/subscriptions/1/payments', 200], 0)
+                else:
+                    self.assertEqual(error['kind'], 'provider')
+                    self.assertEqual(error['details']['status'], 303)
+                    self.assertIsNone(error['details']['accepted'])
 
     @iteration_only
     def test_accepted_delete_survives_recording_errors(self):

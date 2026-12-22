@@ -214,29 +214,45 @@ async fn record_call(
     project: impl FnOnce(&Value) -> Option<Value> + Send,
 ) -> Result<Value> {
     match steps.call(path, args, None).await {
-        Ok(value) => async {
+        Ok(value) => {
+            let accepted = mutation_path(path).then_some(Value::Bool(true));
             let outcome = project(&value).ok_or_else(|| {
-                Error::new("provider", "incomplete pay-first reply", false, json!({}))
+                retain_acceptance(
+                    Error::new("provider", "incomplete pay-first reply", false, json!({})).into(),
+                    accepted.clone(),
+                )
             })?;
-            steps.record(step, outcome.clone()).await?;
+            steps.record(step, outcome.clone()).await.map_err(|error| {
+                let mut error = retain_acceptance(error, accepted);
+                // OPS-13: settle with the projected identifiers if the step could not land.
+                if step == "order"
+                    && let Some(error) = error.downcast_mut::<Error>()
+                {
+                    error.0["details"]["order"] = outcome.clone();
+                }
+                error
+            })?;
             Ok(outcome)
         }
-        .await
-        .map_err(|error| {
-            retain_acceptance(error, mutation_path(path).then_some(Value::Bool(true)))
-        }),
         Err(error) if unrecorded(&error) || !error.is::<Error>() => Err(error),
         Err(error) => {
             let error = driver_failure(&error);
-            let accepted = error.0["details"].get("accepted").cloned();
-            steps
+            let recorded = steps
                 .record(
                     step,
                     json!({"accepted":error.0["details"]["accepted"],"error":error.0}),
                 )
-                .await
-                .map_err(|error| retain_acceptance(error, accepted))?;
-            Err(error.into())
+                .await;
+            match recorded {
+                Err(local) if local.is::<ExecutionStopped>() || local.is::<FatalEngine>() => {
+                    Err(local)
+                }
+                // PRV-5: unknown acceptance keeps the original mutation failure.
+                Err(local) if !crate::provider::acceptance_unknown(&error.0) => Err(
+                    retain_acceptance(local, error.0["details"].get("accepted").cloned()),
+                ),
+                _ => Err(error.into()),
+            }
         }
     }
 }
