@@ -7877,3 +7877,48 @@ an establishment snapshot. It exited 1 when a negative control gave the
 attestation precedence. With the original predicate it exited 0 after close
 identified the account absent from the snapshot both with the conflict and
 after its removal.
+
+### D-119. Connection checks complete a record cut at the flush target
+
+[STO-7](https://github.com/douglaz/provisiond/blob/78fad27300ca2493804faa717ccc86c1f8c7c9a3/05-persistence.md#L215)
+admits a new connection only once the designated walsender reports a flush position at or
+beyond the flush position the primary reports on that connection, and it repeats that check
+after a deposit destination read
+([line 226](https://github.com/douglaz/provisiond/blob/78fad27300ca2493804faa717ccc86c1f8c7c9a3/05-persistence.md#L226)).
+The primary's WAL writer flushes whole pages. When a record crosses a page boundary and its
+tail is inserted but not yet flushed, the primary reports the boundary as its flush
+position, the walsender reports that position as sent, and the designated standby reports
+the end of the last whole record before it. On an otherwise idle primary nothing flushes
+the tail within the 250 ms checkout bound, so the check could never pass and the checkout
+was refused before `BEGIN`. Observed positions are below; why the standby's report stops at
+the last whole record, rather than at the received page boundary, is not established here.
+
+`Session::check` keeps its single target, sampled before any observation, and its
+designated identity and synchronous streaming checks. When the first valid observation
+falls short of the target it runs
+`pg_logical_emit_message(false, 'provisiond', '', true)` once. The message is
+non-transactional, assigns no transaction ID, writes no COMMIT record, changes no table and
+runs inside the session's read-only transaction; PostgreSQL 18.7 accepts it with
+`default_transaction_read_only = on` and `wal_level = replica`, and `PUBLIC` may execute it.
+Its flush completes every record before it, including one the target cut. It is never
+evidence: only a later walsender observation at or beyond the original target admits the
+connection, so a paused or absent standby still holds admission and destination exposure
+until the check bound. No deadline, pool bound or `synchronous_commit` setting changes.
+
+The corrections case `partial_record` places the primary's flush position on a page
+boundary inside a logical message whose tail is unflushed, waits until the walsender has
+sent the boundary and the standby reports the end of the previous record, then checks out a
+write session. It asserts that admission sampled the boundary as its target and first saw
+the standby short of it, so the fault occurred, and then that the checkout succeeded.
+
+On Rust 1.97.1 and PostgreSQL 18.7,
+`python3 tests/postgres/harness.py --phase corrections --case partial_record --jobs 1 --seed 20261124`
+exited 1 on the prior check: target `0/3056000`, insert position `0/3056040`, sent
+`0/3056000`, standby flush and replay `0/3055FE8`, and `tx_begin` refused after 252 ms with
+`whole pool checkout deadline (waiting/create/admission): deadline has elapsed`. With the
+message it exited 0 twice, the checkout succeeding in 65 ms and 79 ms; after the first, the
+insert, flush, sent, standby flush and replay positions were all `0/30560B8`. An earlier run
+with the message, at one-minute load 20.7, exited 1: one observation, then the message call
+was still running when the 250 ms checkout deadline closed the session. Its WAL had been
+inserted but the primary's flush position had not moved when sampled, so the time went to
+the flush itself; that run kept no statement timings to show more.

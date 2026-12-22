@@ -668,7 +668,9 @@ impl Session {
         Ok(result)
     }
     /// STO-7: one fixed primary FLUSH target, refreshed implicit statement snapshots.
-    /// Never executes state-changing SQL or uses insertion position.
+    /// Only the designated walsender's flush position is evidence, never a commit
+    /// or the insertion position. When the first observation falls short, one
+    /// flushed WAL message completes any record the target cuts (D-119).
     async fn check(&self, kind: &str) -> Result<()> {
         // STO-54 sensitivity control: an isolated test build admits the engine
         // without its replacement peer. The fixture must observe real startup
@@ -682,6 +684,7 @@ impl Session {
         let result = tokio::time::timeout(self.settings.check_bound, async {
             let target=self.scalar(&format!("SELECT pg_current_wal_flush_lsn()::text /* store {kind} target */")).await?;
             (self.trace)(json!({"event":"check_target","kind":kind,"session":self.pid,"target":target}));
+            let mut nudged = false;
             loop {
                 let messages=self.query("SELECT pid::text, usename::text, application_name, host(client_addr), state, sync_state, flush_lsn::text FROM store_guard.sample() /* store poll */").await?;
                 let rows:Vec<_>=messages.into_iter().filter_map(|m|if let SimpleQueryMessage::Row(r)=m {Some(r)} else {None}).collect();
@@ -691,6 +694,16 @@ impl Session {
                 ensure!(values[1]==self.settings.designated_role && values[2]==self.settings.designated_name && values[3]==self.settings.designated_address,"wrong designated identity");
                 ensure!(values[4]=="streaming" && values[5]=="sync","not designated synchronous streaming peer");
                 if lsn(&values[6])? >= lsn(&target)? { return Ok(()); }
+                if !nudged {
+                    // The WAL writer flushes whole pages, so the target can end inside a
+                    // record whose tail is not flushed; the standby then reports the end
+                    // of the last whole record until more WAL is flushed (D-119). Flush
+                    // one message through it: no transaction ID, no COMMIT, and still
+                    // only a later sender observation can satisfy the original target.
+                    self.query("SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)").await?;
+                    nudged = true;
+                    continue;
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await;

@@ -4,8 +4,68 @@ from scenarios import prepare, Probe
 from harness import eventually
 
 
+def place_partial_record(h):
+    """Leave the primary's flush position on a page boundary inside a record.
+
+    PostgreSQL 18, 8 KiB pages: a message with prefix 'x' has 56 bytes of
+    aligned overhead. The long message ends 24 bytes before a page boundary and
+    the next one, inserted without a flush, crosses it. The WAL writer then
+    flushes the whole first page only. Returns the positions, or None when
+    other WAL flushed past the boundary first.
+    """
+    offset = int(h.sql("SELECT mod(pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'0/0'),8192)"))
+    space = 8192 - offset
+    if space < 512:
+        space += 8192 - 24  # continuation page header
+    end = h.sql(f"SELECT pg_logical_emit_message(false,'x',repeat('x',{space-24-56}),true)")
+    h.sql("SELECT pg_logical_emit_message(false,'x','cross',false)")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        insert, target, sent, flush, replay = h.sql("""SELECT pg_current_wal_insert_lsn(),
+            pg_current_wal_flush_lsn(),sent_lsn,flush_lsn,replay_lsn FROM pg_stat_replication
+            WHERE application_name='provisiond_sync'""").split('|')
+        if target == insert:
+            return None
+        if int(target.split('/')[1], 16) % 8192 == 0 and sent == target and flush == replay == end:
+            return dict(insert=insert, target=target, sent=sent, flush=flush, replay=replay)
+        time.sleep(.05)
+    return None
+
+
+def partial_record(h):
+    """STO-7/STO-55: admission completes when the flush position ends inside a record."""
+    h.sql("ALTER SYSTEM SET wal_writer_delay = '1s'")
+    h.sql('SELECT pg_reload_conf()')
+    try:
+        for _ in range(3):
+            before = place_partial_record(h)
+            if before:
+                break
+        else:
+            raise AssertionError('fixture could not place a partial record at a page boundary')
+        p = Probe(h)
+        start = time.monotonic()
+        result = p.command('tx_begin', ok=None)
+        elapsed = time.monotonic()-start
+        h.event('partial_record', before=before, checkout_seconds=elapsed, result=result)
+        # The fault occurred: admission sampled the boundary and first saw the
+        # standby at the end of the last whole record.
+        target = next(e['target'] for e in p.events if e.get('event') == 'check_target')
+        first = next(e['observed'][6] for e in p.events if e.get('event') == 'check_observation')
+        assert (target, first) == (before['target'], before['flush']), (before, target, first)
+        assert result['ok'], (before, elapsed, result)
+        p.command('rollback')
+        p.finish()
+        h.results.append(dict(test='partial-record', result='pass', before=before, elapsed=elapsed))
+    finally:
+        h.sql('ALTER SYSTEM RESET wal_writer_delay')
+        h.sql('SELECT pg_reload_conf()')
+
+
 def corrections(h, case=None, defect=None):
     prepare(h)
+    if case in (None, 'partial_record'):
+        partial_record(h)
     if case in (None, 'admission_latency'):
         # Controlled comparison: same cold client/session/settings/admission path;
         # only both proxy socket TCP_NODELAY values change. Retain every sample.
