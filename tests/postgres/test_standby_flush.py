@@ -36,7 +36,20 @@ def wait(costs,caught_up_at,target='0/1',later=0.0,launch=0.0,reap=0.0,refused=(
             raise harness.CommandFailure(['psql','-p','5432'],SimpleNamespace(returncode=2,stderr='connection to server refused'))
         if 'pg_current_wal_flush_lsn' in statement:return '0/2'
         return 't' if clock.now>=caught_up_at else 'f'
-    with patch.object(harness,'time',clock):
+    def within(work,seconds):
+        # The wait's own thread stops waiting at `seconds`; launch, reap and a late
+        # reply stay on the worker.
+        start=clock.now
+        try:
+            result=work();error=None
+        except Exception as e:
+            result,error=None,e
+        if clock.now-start>seconds:
+            clock.now=start+seconds
+            raise subprocess.TimeoutExpired('psql',seconds)
+        if error:raise error
+        return result
+    with patch.object(harness,'time',clock),patch.object(harness,'within',within,create=True):
         try:
             result=harness.Harness.wait_for_standby_flush(SimpleNamespace(sql=sql),target=target)
         except AssertionError as error:
@@ -74,8 +87,13 @@ class StandbyFlush(unittest.TestCase):
         self.outcome(None,[12,1],caught_up_at=25,later=.01)
 
     def test_launch_and_reap_stay_inside_the_deadline(self):
-        # Launching a psql and reaping it after its timeout take time outside that timeout.
-        self.outcome(None,[12,12],caught_up_at=25,launch=.01,reap=.01)
+        # Launching a psql and reaping it after its timeout take time outside that timeout,
+        # here more than any fixed margin the wait might reserve.
+        self.outcome(None,[12,12],caught_up_at=25,launch=.1,reap=.7)
+
+    def test_a_late_reply_is_not_an_observation(self):
+        # The observation that would succeed finishes only after the deadline.
+        self.outcome(None,[12,7.95],caught_up_at=19.9,launch=.1)
 
     def test_a_refused_message_and_observation_keep_polling(self):
         # The first observation and the message exit nonzero; the standby then catches up.

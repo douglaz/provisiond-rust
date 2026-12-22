@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import tomllib
@@ -94,8 +95,27 @@ def eventually(check, seconds=20):
     raise AssertionError(f'condition did not activate within {seconds}s; last={last!r}')
 
 
-# Reserved from a deadline for launching one psql and, after its timeout, killing and reaping it.
-STEP_MARGIN = .5
+def within(work, seconds):
+    """Run `work` on a worker thread and wait at most `seconds` for it.
+
+    Launching a command, and killing and reaping it after its own timeout, happen on the
+    worker, so the caller's wait ends at `seconds` however long they take. A result that
+    arrives later is discarded with the worker.
+    """
+    outcome = {}
+    def run():
+        try:
+            outcome['result'] = work()
+        except BaseException as error:
+            outcome['error'] = error
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise subprocess.TimeoutExpired('psql', seconds)
+    if 'error' in outcome:
+        raise outcome['error']
+    return outcome['result']
 
 
 class CommandFailure(AssertionError):
@@ -375,22 +395,25 @@ tcp_keepalives_count = 2
         short, flush one WAL message once so a record the target cuts can complete.
         One 20-second deadline, started before the target is sampled, covers the
         sample, the first observation, the message and the later polling. Each
-        statement's timeout is the time left less STEP_MARGIN, which is reserved for
-        launching psql and, after a timeout, killing and reaping it, both outside the
-        timeout; a statement that the margin leaves no time for is not started. A launch
-        or reap slower than the margin can still end a statement late, and then the wait
-        fails rather than counting it: no observation counts once the deadline has
+        statement runs on a worker thread (`within`) and the wait stops waiting for it
+        when the time left runs out, so launching psql and killing and reaping it never
+        hold the wait past the deadline. No observation counts once the deadline has
         passed, and no pause runs past it. A statement that fails or exits nonzero is
         not an observation, and polling goes on.
         """
         end = time.monotonic() + 20
-        def left(margin=0):
-            remaining = end - time.monotonic() - margin
+        def left():
+            remaining = end - time.monotonic()
             if remaining <= 0:
                 raise AssertionError(f'standby flush of {target} not observed within 20s')
             return remaining
         def sql(statement):
-            result = self.sql(statement, node=primary, timeout=left(STEP_MARGIN))
+            seconds = left()
+            try:
+                result = within(lambda: self.sql(statement, node=primary, timeout=seconds), seconds)
+            except subprocess.TimeoutExpired:
+                left()
+                raise
             left()
             return result
         failed = (subprocess.SubprocessError, OSError, CommandFailure)
