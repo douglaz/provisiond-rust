@@ -1053,6 +1053,32 @@ class LnvpsJourneyTests(unittest.TestCase):
                     self.assertIsNone(error['details']['accepted'])
 
     @iteration_only
+    def test_conflicting_order_identifiers_withhold_resolution(self):
+        # OPS-13 and PRV-51: preserve both order records and use neither as proof.
+        with lnvps_database() as (journey, upstream):
+            w = journey.workflow
+            upstream.after_order = lambda: w.h.sql("""
+                INSERT INTO provisiond.pay_first_steps(operation_id, step, outcome)
+                SELECT id, 'order', '{"accepted":true,"vm_id":"2","subscription_id":"1"}'
+                FROM provisiond.operations WHERE kind='create' AND status='running'""")
+            op = submit_order(journey, 'conflicting-order')
+            w.wait_status(op, 'needs_reconciliation')
+            error = operation_state(w, op)['operation']['error']
+            self.assertEqual(error['details']['order'], dict(accepted=True, vm_id='1', subscription_id='1'))
+            account_passes(w, count=1)
+            self.assertEqual(upstream.requests['GET', '/api/v1/subscriptions/1/payments', 200], 0,
+                             'PRV-51 reconciliation read a subscription despite conflicting order identifiers')
+            steps = journey.steps_for(op)
+            self.assertEqual(steps['order']['vm_id'], '2')
+            self.assertNotIn('resolution_read', steps)
+            self.assertTrue(any(event['operation'] == op for event in
+                                w.events('engine', 'pay_first_order_identifier_conflict')))
+            operator(w, f'/v1/operations/{op}/actions/resolve',
+                     dict(resolution='abandoned', operator_ref='fixture-order-conflict'), 'conflicting-resolution',
+                     status=409)
+            self.assertEqual(w.status(op), 'needs_reconciliation')
+
+    @iteration_only
     def test_delete_acceptance_survives_recording_errors(self):
         # PRV-5/51 and OPS-11: an accepted DELETE and a provider 404 are different facts.
         cases = [(status, kind) for status in (200, 404) for kind in ('conflict', 'internal')]

@@ -17,6 +17,10 @@ impl Engine {
                 Box::pin(async move { tx.pay_first_history(&id).await })
             })
             .await?;
+        if history["order_identifier_conflict"] == true {
+            component.trace(json!({"event":"pay_first_order_identifier_conflict","operation":id}));
+            return Ok(());
+        }
         let order = &history["order"];
         let (Some(vm), Some(subscription)) =
             (order["vm_id"].as_str(), order["subscription_id"].as_str())
