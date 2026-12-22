@@ -11,6 +11,8 @@ use futures_util::{FutureExt, TryStreamExt, future::poll_fn};
 use serde_json::json;
 use std::{
     future::Future,
+    io,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -18,7 +20,11 @@ use std::{
     task::{Context as Cx, Poll},
     time::Instant,
 };
-use tokio::sync::{Notify, oneshot};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
+    sync::{Notify, oneshot},
+};
 use tokio_postgres::NoTls;
 
 /// One non-transactional WAL message, flushed: no transaction ID, no COMMIT, no table.
@@ -79,6 +85,70 @@ fn before<T>(
         }
         poll(cx)
     })
+}
+
+/// STO-7 (D-119): the message connection's socket, which refuses every read and write at or after
+/// the call deadline. `within` and `before` check the deadline before a poll, but inside one poll
+/// the connection can read and then write a queued request, and authentication can write its
+/// answer to what it just read, so the deadline is also checked at the socket.
+struct DeadlineStream {
+    socket: TcpStream,
+    deadline: tokio::time::Instant,
+}
+impl DeadlineStream {
+    fn open(&self) -> io::Result<()> {
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, CALL_DEADLINE));
+        }
+        Ok(())
+    }
+}
+impl AsyncRead for DeadlineStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Cx<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.open()?;
+        #[cfg(test)]
+        tests::pause("reading");
+        let read = Pin::new(&mut this.socket).poll_read(cx, buf);
+        #[cfg(test)]
+        if read.is_ready() {
+            tests::pause("read");
+        }
+        read
+    }
+}
+impl AsyncWrite for DeadlineStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Cx<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.open()?;
+        Pin::new(&mut this.socket).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Cx<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.open()?;
+        Pin::new(&mut this.socket).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Cx<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.open()?;
+        Pin::new(&mut this.socket).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Cx<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.open()?;
+        Pin::new(&mut this.socket).poll_shutdown(cx)
+    }
 }
 
 /// The check's end, held by the check. The message is decided once, by whichever comes first:
@@ -213,8 +283,9 @@ async fn write(
             .options(options.trim_start())
             .application_name("provisiond-check-message");
         let (host, port) = endpoint(&config)?;
-        let socket = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+        let socket = TcpStream::connect((host.as_str(), port)).await?;
         socket.set_nodelay(true)?;
+        let socket = DeadlineStream { socket, deadline };
         let (client, mut connection) = config
             .connect_raw(socket, NoTls)
             .await
@@ -231,9 +302,10 @@ async fn write(
         // Dispatch is the claim (see `End`), made only before the call deadline. A writer
         // can resume past its deadline inside one poll, so the clock is read again after the
         // swap, so a claim that goes on was made before the deadline, and again before the
-        // message is queued and before every poll of the connection: a claimed message is
-        // never written at or after the deadline. Refusing drops the socket without the
-        // termination message.
+        // message is queued and before every poll of the connection, and the socket refuses
+        // every read and write at or after it (`DeadlineStream`): a claimed message is never
+        // written at or after the deadline. Refusing drops the socket without the termination
+        // message.
         let late = || tokio::time::Instant::now() >= deadline;
         if late() {
             anyhow::bail!(CALL_DEADLINE);
@@ -269,6 +341,8 @@ async fn write(
         #[cfg(feature = "store-test-hooks")]
         let queued_at = at_ns();
         let queued = client.simple_query_raw(MESSAGE).now_or_never();
+        #[cfg(test)]
+        tests::pause("queued");
         #[cfg(feature = "store-test-hooks")]
         if gap {
             trace(json!({"event":"check_message_queued","kind":kind,"session":session,"at_ns":queued_at}));
@@ -305,7 +379,17 @@ async fn write(
         .await
     })
     .await;
-    let error = outcome.err().map(|error| format!("{error:#}"));
+    // A read or write the socket refused at the deadline reports the deadline itself.
+    let error = outcome.err().map(|error| {
+        if error
+            .chain()
+            .any(|cause| cause.to_string() == CALL_DEADLINE)
+        {
+            CALL_DEADLINE.to_owned()
+        } else {
+            format!("{error:#}")
+        }
+    });
     finished(dispatched, replied, error);
 }
 
@@ -321,18 +405,25 @@ mod tests {
     use tokio_postgres::{Config, config::SslMode};
 
     std::thread_local! {
-        /// Where the writer on this thread stalls, and for how long.
-        static PAUSE: std::cell::Cell<Option<(&'static str, Duration)>> =
+        /// Where the writer on this thread stalls, once, and for how long: at the last point of
+        /// the path, once it has passed the points before it in order.
+        static PAUSE: std::cell::Cell<Option<(&'static [&'static str], Duration)>> =
             const { std::cell::Cell::new(None) };
     }
 
     /// Blocks the writer's thread at `point` when a test on this thread asked for it, as a
     /// descheduled thread would be.
     pub(super) fn pause(point: &'static str) {
-        if let Some((at, stall)) = PAUSE.get()
+        if let Some((path, stall)) = PAUSE.get()
+            && let Some((&at, rest)) = path.split_first()
             && at == point
         {
-            std::thread::sleep(stall);
+            if rest.is_empty() {
+                PAUSE.set(None);
+                std::thread::sleep(stall);
+            } else {
+                PAUSE.set(Some((rest, stall)));
+            }
         }
     }
 
@@ -525,9 +616,16 @@ mod tests {
         );
     }
 
-    /// A server that trusts the client (`AuthenticationOk`, `ReadyForQuery`), then keeps every
-    /// byte it receives until the client goes.
-    async fn trusting_server() -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
+    /// `AuthenticationOk`, then `ReadyForQuery` (idle): the server trusts the client.
+    const TRUST: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'];
+    /// `AuthenticationCleartextPassword`: the client must answer with its password.
+    const ASK_PASSWORD: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 3];
+
+    /// A server that answers the startup packet with `reply`, then keeps every byte it receives
+    /// until the client goes.
+    async fn answering_server(
+        reply: &'static [u8],
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -537,11 +635,7 @@ mod tests {
             let length = socket.read_i32().await.unwrap();
             let mut startup = vec![0; usize::try_from(length).unwrap() - 4];
             socket.read_exact(&mut startup).await.unwrap();
-            // AuthenticationOk, then ReadyForQuery (idle).
-            socket
-                .write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'])
-                .await
-                .unwrap();
+            socket.write_all(reply).await.unwrap();
             let mut received = Vec::new();
             let _ = socket.read_to_end(&mut received).await;
             received
@@ -549,16 +643,22 @@ mod tests {
         (address, server)
     }
 
-    /// Runs one writer, against a 300 ms call bound, stalled for 500 ms at `point`. Returns
-    /// its error, whether it claimed the message, and what the server received.
-    async fn stalled_at(point: &'static str) -> (Vec<Value>, bool, Vec<u8>) {
-        let (address, server) = trusting_server().await;
+    /// Runs one writer against a server that answers with `reply`, against a 300 ms call bound,
+    /// stalled for 500 ms at the end of `path`. Returns its error, whether it claimed the
+    /// message, and what the server received after the startup packet.
+    async fn stalled_at(
+        reply: &'static [u8],
+        path: &'static [&'static str],
+    ) -> (Vec<Value>, bool, Vec<u8>) {
+        let (address, server) = answering_server(reply).await;
         let errors = Arc::default();
         let decided = Arc::new(AtomicBool::new(false));
         let (_wake, woken) = oneshot::channel();
-        PAUSE.set(Some((point, Duration::from_millis(500))));
+        let mut settings = settings(address, Duration::from_millis(300));
+        settings.connection.password("check");
+        PAUSE.set(Some((path, Duration::from_millis(500))));
         write(
-            settings(address, Duration::from_millis(300)),
+            settings,
             recording("", &errors),
             Arc::default(),
             1,
@@ -593,7 +693,7 @@ mod tests {
     /// it sends nothing: no query and no termination reach the server.
     #[tokio::test]
     async fn a_claim_that_resumes_past_the_deadline_sends_nothing() {
-        let (errors, claimed, received) = stalled_at("claimed").await;
+        let (errors, claimed, received) = stalled_at(TRUST, &["claimed"]).await;
         assert_eq!(errors, ["check message call deadline"]);
         assert!(claimed);
         assert!(
@@ -607,8 +707,38 @@ mod tests {
     /// caught by the second read: nothing reaches the server.
     #[tokio::test]
     async fn a_deadline_passing_across_the_swap_sends_nothing() {
-        let (errors, _, received) = stalled_at("swapped").await;
+        let (errors, _, received) = stalled_at(TRUST, &["swapped"]).await;
         assert_eq!(errors, ["check message call deadline"]);
+        assert!(
+            received.is_empty(),
+            "received {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    }
+
+    /// STO-7 (D-119): a writer that queued the message before its deadline, and is held inside
+    /// the connection's next poll after it has read and before it writes, sends nothing: the
+    /// socket refuses the query at the deadline.
+    #[tokio::test]
+    async fn a_queued_message_is_never_written_past_the_deadline() {
+        let (errors, claimed, received) = stalled_at(TRUST, &["queued", "reading"]).await;
+        assert_eq!(errors, ["check message call deadline"]);
+        assert!(claimed);
+        assert!(
+            received.is_empty(),
+            "received {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    }
+
+    /// STO-7 (D-119): a writer held right after authentication has read the server's request,
+    /// past its deadline, never writes its answer: the socket refuses the password at the
+    /// deadline.
+    #[tokio::test]
+    async fn authentication_never_answers_past_the_deadline() {
+        let (errors, claimed, received) = stalled_at(ASK_PASSWORD, &["read"]).await;
+        assert_eq!(errors, ["check message call deadline"]);
+        assert!(!claimed);
         assert!(
             received.is_empty(),
             "received {:?}",
@@ -624,7 +754,7 @@ mod tests {
         let errors = Arc::default();
         let (_wake, woken) = oneshot::channel();
         let bound = Duration::from_millis(400);
-        PAUSE.set(Some(("slot_taken", Duration::from_millis(500))));
+        PAUSE.set(Some((&["slot_taken"], Duration::from_millis(500))));
         let started = Instant::now();
         write(
             settings(address, bound),
@@ -649,7 +779,7 @@ mod tests {
     /// resumes it.
     #[tokio::test]
     async fn an_expired_call_claims_and_sends_nothing() {
-        let (address, server) = trusting_server().await;
+        let (address, server) = answering_server(TRUST).await;
         let errors = Arc::default();
         // The writer held after authentication, past its 300 ms deadline.
         let trace = recording("check_message_connected", &errors);
