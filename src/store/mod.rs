@@ -678,6 +678,7 @@ impl Session {
             );
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let result = tokio::time::timeout(self.settings.check_bound, async {
             let target=self.scalar(&format!("SELECT pg_current_wal_flush_lsn()::text /* store {kind} target */")).await?;
             (self.trace)(json!({"event":"check_target","kind":kind,"session":self.pid,"target":target}));
@@ -724,10 +725,20 @@ impl Session {
                 () = message => unreachable!("the check message future never completes"),
             }
         }).await;
-        if result.is_err() {
+        let deadline = result.is_err();
+        if deadline {
             self.close();
         }
-        result.context("read-only check deadline")?
+        let result = match result.context("read-only check deadline") {
+            Ok(inner) => inner,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &result {
+            (self.trace)(
+                json!({"event":"check_failed","kind":kind,"session":self.pid,"deadline":deadline,"elapsed_ms":started.elapsed().as_millis(),"error":format!("{error:#}")}),
+            );
+        }
+        result
     }
     async fn destination(&self, id: i32, attempt: u32) -> Result<String> {
         let value=self.scalar(&format!("SELECT destination FROM fixture.destinations WHERE id={id} /* destination SELECT */")).await?;

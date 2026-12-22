@@ -1,7 +1,7 @@
 """STO-7/STO-55 regressions through actual Store methods, real PostgreSQL."""
 import time
 from scenarios import prepare, Probe
-from harness import eventually
+from harness import LOOPBACK, eventually
 
 
 def place_partial_record(h):
@@ -39,13 +39,27 @@ def message_events(p, kind, name):
     return [e for e in p.events if e.get('event') == name and e.get('kind') == kind]
 
 
+def passed_later(observations, target):
+    """STO-7: the check passed on a later designated synchronous walsender observation at or
+    beyond the original target, never on the first, short one."""
+    passing = [n for n, e in enumerate(observations) if lsn(e['observed'][6]) >= lsn(target)]
+    assert passing and passing[0] > 0 and passing[0] == len(observations) - 1, (target, observations)
+    assert observations[-1]['observed'][1:6] == ['replicator', 'provisiond_sync', LOOPBACK, 'streaming', 'sync'], observations[-1]
+
+
+def helper_statements(h, mark):
+    """Every message connection since `mark` sent the message and nothing else (harness proxy)."""
+    sent = [e for e in h.events[mark:] if e.get('event') == 'send_requested']
+    helpers = list(dict.fromkeys(e['session'] for e in sent if 'pg_logical_emit_message' in e['query']))
+    assert helpers and all([e['query'] for e in sent if e['session'] == s] == [MESSAGE] for s in helpers), sent
+    return helpers
+
+
 def message_written(h, p, kind, mark, start):
     """STO-7 (D-119): the check's message was sent and closed, took no transaction ID, wrote
     no COMMIT, and its connection sent no statement but the message and left no backend."""
     eventually(lambda: message_events(p, kind, 'check_message_finished'), seconds=5)
-    sent = [e for e in h.events[mark:] if e.get('event') == 'send_requested']
-    helpers = {e['session'] for e in sent if 'pg_logical_emit_message' in e['query']}
-    assert len(helpers) == 1 and [e['query'] for e in sent if e['session'] in helpers] == [MESSAGE], sent
+    assert len(helper_statements(h, mark)) == 1
     end = h.sql('SELECT pg_current_wal_flush_lsn()')
     records = [r.split('|') for r in h.sql(f"""SELECT resource_manager, xid, description
         FROM pg_get_wal_records_info('{start}', '{end}')""").splitlines()]
@@ -81,9 +95,11 @@ def partial_record(h):
         # The fault occurred: admission sampled the boundary and first saw the
         # standby at the end of the last whole record.
         target = next(e['target'] for e in p.events if e.get('event') == 'check_target')
-        first = next(e['observed'][6] for e in p.events if e.get('event') == 'check_observation')
+        observations = [e for e in p.events if e.get('event') == 'check_observation']
+        first = observations[0]['observed'][6]
         assert (target, first) == (before['target'], before['flush']), (before, target, first)
         assert result['ok'], (before, elapsed, result)
+        passed_later(observations, target)
         written = message_written(h, p, 'admission', mark, before['flush'])
         p.command('rollback')
         p.finish()
@@ -109,9 +125,11 @@ def deposit_cut(h):
         read = p.events[seen:]
         assert not [e for e in read if e.get('event') == 'check_target' and e['kind'] == 'admission'], read
         target = next(e['target'] for e in read if e.get('event') == 'check_target' and e['kind'] == 'post_read')
-        first = next(e['observed'][6] for e in read if e.get('event') == 'check_observation' and e['kind'] == 'post_read')
+        observations = [e for e in read if e.get('event') == 'check_observation' and e['kind'] == 'post_read']
+        first = observations[0]['observed'][6]
         assert (target, first) == (before['target'], before['flush']), (before, target, first)
         assert result['ok'] and result['value']['value'] == 'deposit-cut', result
+        passed_later(observations, target)
         written = message_written(h, p, 'post_read', mark, before['flush'])
         p.finish()
         h.results.append(dict(test='deposit-cut', result='pass', before=before, **written))
@@ -131,6 +149,7 @@ def message_paused(h):
     pause_standby(h)
     try:
         h.sql("SELECT pg_logical_emit_message(false,'x','lag',true)")
+        mark = len(h.events)
         result = p.command('read 1901', ok=False)
     finally:
         resume_standby(h, verify=False)
@@ -140,8 +159,14 @@ def message_paused(h):
     index = {id(e): n for n, e in enumerate(read)}
     finished = [e for e in read if e.get('event') == 'check_message_finished' and e['kind'] == 'post_read']
     discarded = [e for e in read if e.get('event') == 'destination_discarded' and e['attempt'] == 1]
+    failed = [e for e in read if e.get('event') == 'check_failed' and e['kind'] == 'post_read']
     assert [(e.get('sent'), e['error']) for e in finished] == [(True, None)], read
-    assert discarded and index[id(finished[0])] < index[id(discarded[0])], read
+    # The first attempt was refused by its own check, at the 3 s check bound, after the
+    # message finished; its message connection sent the message and nothing else.
+    assert [e['deadline'] for e in failed] == [True] and 3000 <= failed[0]['elapsed_ms'] < 3500, failed
+    assert discarded and failed[0]['session'] == discarded[0]['session'], read
+    assert index[id(finished[0])] < index[id(failed[0])] < index[id(discarded[0])], read
+    helper_statements(h, mark)
     assert not [e for e in read if e.get('event') == 'destination_exposed'], read
     p.finish()
     h.results.append(dict(test='message-paused', result='pass', error=result['error']))
