@@ -253,7 +253,7 @@ impl Engine {
         }
         Ok(
             match self
-                .prevented(component, credential, account, timing.execution)
+                .prevented(component, credential, account, path, timing.execution)
                 .await?
             {
                 Some(error) => Err(error),
@@ -268,12 +268,14 @@ impl Engine {
         component: &Component,
         credential: &Credential,
         account: &str,
+        path: &str,
         execution: Option<&Execution>,
     ) -> Result<Option<Error>> {
         if credential.refused() {
             return Ok(Some(provider::credential_stopped()));
         }
         let owned = account.to_owned();
+        let path = path.to_owned();
         // OPS-21/49: this worker read may finish a sent attempt, but a stop
         // forbids beginning or repeating another transaction before dispatch.
         let status = self
@@ -281,7 +283,8 @@ impl Engine {
                 component,
                 &mut move |tx| {
                     let account = owned.clone();
-                    Box::pin(async move { provider::account_status(tx, &account).await })
+                    let path = path.clone();
+                    Box::pin(async move { provider::account_status(tx, &account, &path).await })
                 },
                 execution.map(|e| &e.stopped),
                 None,

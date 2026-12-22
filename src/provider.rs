@@ -5,7 +5,7 @@ use crate::{
     wire::{self, Error},
 };
 use serde_json::{Value, json};
-use std::{net::SocketAddr, time::Duration};
+use std::{borrow::Cow, net::SocketAddr, time::Duration};
 
 pub(crate) enum Driver {
     Simulator(Client),
@@ -52,13 +52,17 @@ pub(crate) fn uncertain_failure(error: &Value) -> bool {
 pub(crate) async fn account_status(
     tx: &mut Transaction,
     account: &str,
+    path: &str,
 ) -> anyhow::Result<Option<String>> {
-    let rows = tx
-        .rows(
-            "SELECT status FROM provisiond.provider_account_status WHERE provider_account=$1",
-            &[&account],
-        )
-        .await?;
+    let query = "SELECT status FROM provisiond.provider_account_status WHERE provider_account=$1";
+    // Identify mutation admission transactions in PostgreSQL traces.
+    let query = match path {
+        "/keys" | "/order" | "/delete" => {
+            Cow::Owned(format!("{query} /* mutation admission {path} */"))
+        }
+        _ => Cow::Borrowed(query),
+    };
+    let rows = tx.rows(&query, &[&account]).await?;
     Ok(rows.first().map(|row| row.get(0)))
 }
 

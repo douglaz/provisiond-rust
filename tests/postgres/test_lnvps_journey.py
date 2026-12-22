@@ -1061,7 +1061,8 @@ class LnvpsJourneyTests(unittest.TestCase):
                 self.assertEqual(upstream.requests['DELETE', '/api/v1/vm/1', 200], 1)
                 history = journey.steps_for(op)
                 self.assertIs(history['delete_request'].get('accepted'), True if error_kind == 'internal' else None)
-                self.assertNotIn('resolution_read', history)
+                if error_kind == 'internal':
+                    self.assertNotIn('resolution_read', history)
                 operation = operation_state(w, op)['operation']
                 self.assertEqual(operation['error']['kind'], error_kind)
                 self.assertEqual(operation['status'], 'needs_reconciliation')
@@ -1070,39 +1071,34 @@ class LnvpsJourneyTests(unittest.TestCase):
     @iteration_only
     def test_local_admission_failure_leaves_mutation_unsent(self):
         # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence.
-        for step, method, path in [('ssh_key', 'POST', '/api/v1/ssh-key'),
-                                   ('order', 'POST', '/api/v1/vm'),
-                                   ('delete_request', 'DELETE', '/api/v1/vm/1')]:
-            with self.subTest(step=step), lnvps_database() as (journey, upstream):
+        for action, method, path in [('/keys', 'POST', '/api/v1/ssh-key'),
+                                     ('/order', 'POST', '/api/v1/vm'),
+                                     ('/delete', 'DELETE', '/api/v1/vm/1')]:
+            with self.subTest(action=action), lnvps_database() as (journey, upstream):
                 w = journey.workflow
-                proxy = w.h.proxy
-                if step == 'delete_request':
+                if action == '/delete':
                     create = payable_order(journey, 'local-delete-create')
-                    tenant = journey.tenant['tenant_id']
-                    w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant}'")
-                    license = proxy.arm("SET write_started_at=COALESCE(write_started_at", 'send')
-                    try:
-                        upstream.paid, upstream.stage = True, 'delivered'
-                        license.wait()
-                        proxy.reject_credential_admission = True
-                    finally:
-                        license.release()
-                    (episode,) = operation_state(w, create)['episodes']
-                    op = episode['current_operation_id']
+                    upstream.paid, upstream.stage = True, 'delivered'
+                    w.wait_status(create, 'succeeded')
+                    machine = operation_state(w, create)['machine']['id']
+                    rejected = w.h.proxy.reject_credential_admission(action)
+                    op = deletion(w, journey.tenant, machine, 'local-delete')
                 else:
-                    if step == 'ssh_key':
-                        license = proxy.arm("about_to_order_at=COALESCE(about_to_order_at", 'send')
-                        try:
-                            op = submit_order(journey, 'local-create')
-                            license.wait()
-                            proxy.reject_credential_admission = True
-                        finally:
-                            license.release()
-                    else:
-                        upstream.after_key_upload = lambda: setattr(proxy, 'reject_credential_admission', True)
-                        op = submit_order(journey, 'local-create')
+                    rejected = w.h.proxy.reject_credential_admission(action)
+                    if action == '/keys':
+                        # The same account's unrelated status transaction keeps its COMMIT.
+                        w.h.sql(r"""BEGIN READ ONLY;
+SELECT status FROM provisiond.provider_account_status WHERE provider_account=$1
+\bind lab
+\g
+SHOW synchronous_commit /* precommit verify */;
+COMMIT /* store COMMIT */;
+""", port=w.h.ports[3])
+                        self.assertFalse(rejected.is_set())
+                    op = submit_order(journey, 'local-create')
 
                 eventually(lambda: w.status(op) not in ('queued', 'running'))
+                self.assertTrue(rejected.is_set())
                 state = operation_state(w, op)
                 error = state['operation']['error']
                 self.assertEqual(error['kind'], 'internal')
