@@ -257,6 +257,11 @@ impl StartupKeepalives {
         Ok(session)
     }
 }
+/// STO-55: the ordinary connections the engine holds beside its pools, which its startup fit
+/// check and the deployment budget both count: the startup lock (OPS-47), the commit observer
+/// and the transient startup advance (OPS-49), and its store's one check-message connection
+/// (STO-7, D-119).
+const ENGINE_FIXED_CONNECTIONS: usize = 4;
 impl EngineDatabase {
     pub async fn start(store: Store, wait_ms: u32) -> Result<Self> {
         Self::start_with_retry_bound(store, wait_ms, Duration::from_secs(2)).await
@@ -290,8 +295,9 @@ impl EngineDatabase {
         let lock = keepalives.connect(&store).await?;
         let capacity=lock.scalar("SELECT (current_setting('max_connections')::int-current_setting('superuser_reserved_connections')::int-current_setting('reserved_connections')::int)::text").await?.parse::<usize>()?;
         ensure!(
-            store.read.size.checkouts() + store.write.size.checkouts() + 3 <= capacity,
-            "engine pools plus lock, observer and startup advance exceed ordinary PostgreSQL capacity"
+            store.read.size.checkouts() + store.write.size.checkouts() + ENGINE_FIXED_CONNECTIONS
+                <= capacity,
+            "engine pools plus lock, observer, startup advance and check message exceed ordinary PostgreSQL capacity"
         );
         let started = Instant::now();
         loop {
@@ -322,7 +328,7 @@ impl EngineDatabase {
         // first write. Startup also budgets the transient generation session.
         let observer_session = store.dedicated().await?;
         (store.trace)(
-            json!({"event":"commit_observer_started","session":observer_session.pid,"backend_start":observer_session.backend_start,"sampling_ms":20,"ordinary_capacity":capacity,"startup_sessions":store.read.size.checkouts() + store.write.size.checkouts() + 3}),
+            json!({"event":"commit_observer_started","session":observer_session.pid,"backend_start":observer_session.backend_start,"sampling_ms":20,"ordinary_capacity":capacity,"startup_sessions":store.read.size.checkouts() + store.write.size.checkouts() + ENGINE_FIXED_CONNECTIONS}),
         );
         let fatal = Arc::new(AtomicBool::new(false));
         let (accounting, observer) = super::accounting::Accounting::start(

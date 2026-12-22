@@ -195,7 +195,8 @@ The startup-lock keepalives explicitly share the local pooled values (idle 2 s, 
 count 2), validated and observed on the dedicated session; D-6 remains Open for production.
 Engine startup also requires `PROVISIOND_STARTUP_WAIT_MS`, an integer in 1..2147483647;
 its local worker count is `PROVISIOND_WORKERS` (default 3). Startup budgets its pools, lock,
-dedicated observer and transient generation session. These are local fixture values,
+dedicated observer, transient generation session and check-message connection (D-119).
+These are local fixture values,
 not a production deployment configuration.
 
 Bootstrap roles and the narrow observer before migration. The isolated harness creates roles
