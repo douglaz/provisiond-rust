@@ -765,8 +765,9 @@ mod tests {
     }
 
     /// STO-7 (D-119): a writer that queued the message before its deadline, and is held inside
-    /// the connection's next poll after it has read and before it writes, sends nothing: the
-    /// socket refuses the query at the deadline.
+    /// the connection's next poll after the socket's deadline check for the read and before the
+    /// delegated read, while the query is still unwritten, sends nothing: the socket refuses
+    /// the query at the deadline.
     #[tokio::test]
     async fn a_queued_message_is_never_written_past_the_deadline() {
         let (errors, claimed, received) = stalled_at(TRUST, &["queued", "reading"]).await;
