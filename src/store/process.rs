@@ -115,10 +115,15 @@ impl Process {
     /// Exits the process once every sink has taken the events already traced, or after a short
     /// bound if one has not. Live work is not unwound.
     pub fn exit(&self, code: i32) -> ! {
+        self.flush_for_exit(EXIT_FLUSH_BOUND);
+        std::process::exit(code)
+    }
+
+    /// `exit`'s flush: every registered writer and the process's own, under one bound.
+    fn flush_for_exit(&self, bound: Duration) -> bool {
         let mut writers = self.writers().clone();
         writers.push(self.writer.clone());
-        Writer::flush_all_blocking(&writers, EXIT_FLUSH_BOUND);
-        std::process::exit(code)
+        Writer::flush_all_blocking(&writers, bound)
     }
 
     pub(crate) fn submit(
@@ -172,8 +177,7 @@ impl Process {
             std::process::abort();
         }
         let left = bound.saturating_sub(started.elapsed());
-        // The store writers' handles go here, so their threads end once they have written.
-        let mut writers = std::mem::take(&mut *self.writers());
+        let mut writers = self.writers().clone();
         writers.push(self.writer.clone());
         let flushed =
             futures_util::future::join_all(writers.iter().map(|writer| writer.flush(left))).await;
@@ -181,6 +185,9 @@ impl Process {
             flushed.into_iter().all(|flushed| flushed),
             "trace output not written at process stop bound"
         );
+        // Only a complete flush releases the store writers' handles, so their threads end once
+        // they have written; after a failure the exit still waits for them.
+        self.writers().clear();
         Ok(())
     }
 }
@@ -283,6 +290,27 @@ mod tests {
             "the stop passed with a store's events unwritten"
         );
         assert!(took < Duration::from_millis(300), "{took:?}");
+    }
+
+    /// D-119: a stop that fails at its bound leaves the store writers registered, so the exit
+    /// that must follow still waits for their events.
+    #[tokio::test]
+    async fn a_failed_stop_leaves_the_store_writers_to_the_exit() {
+        let (sink, _) = recording(Duration::ZERO);
+        let mut process = Process::new(sink);
+        let (store, log) = own_sink_store(&process, Duration::from_millis(100));
+        for n in 0..5 {
+            (store.trace)(json!({ "n": n }));
+        }
+        drop(store);
+        let process = Arc::get_mut(&mut process).unwrap();
+        assert!(process.shutdown(Duration::from_millis(50)).await.is_err());
+        assert!(process.flush_for_exit(Duration::from_secs(5)));
+        assert_eq!(
+            log.lock().unwrap().clone(),
+            (0..5).map(|n| json!({ "n": n })).collect::<Vec<_>>(),
+            "the exit after a failed stop did not wait for a store's events"
+        );
     }
 
     /// D-119: a stalled sink holds the stop no longer than its bound.
