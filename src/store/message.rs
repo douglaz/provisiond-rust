@@ -23,10 +23,11 @@ const MESSAGE: &str =
 /// the lock that the writer holds while it dispatches the message, so the message is either
 /// dispatched before the check ends or never sent.
 ///
-/// Dispatch is queue acceptance: the client encodes the request and its connection's queue
-/// accepts it, with no wait. It says nothing about the wire. The connection writes the
-/// request to the socket only when the writer next polls it, which can be after the check
-/// has ended, and never if the connection fails first.
+/// Dispatch is queue acceptance: the client has encoded the message and handed it, whole, to
+/// its connection's queue for writing, without waiting for the network. Dispatch promises
+/// nothing about the wire: the connection writes the request to the socket only when the
+/// writer next polls it, which can be after the check has ended, and never if the connection
+/// fails first.
 pub(super) struct End {
     ended: Arc<Mutex<bool>>,
     _wake: oneshot::Sender<()>,
