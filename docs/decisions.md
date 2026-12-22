@@ -7897,9 +7897,18 @@ the last whole record, rather than at the received page boundary, is not establi
 designated identity and synchronous streaming checks. When the first valid observation
 falls short of the target it asks once for
 `pg_logical_emit_message(false, 'provisiond', '', true)` and keeps polling. The message is
-written on a separate connection that the store opens for it, one per store at a time, with
-the store's statement timeout and `default_transaction_read_only = on`; that connection
-writes nothing else and is closed when the check ends. The message is non-transactional,
+written on a separate connection that the store opens for it (`store::message`). That
+connection is neither checked nor admitted, so it is kept narrow by construction: nothing
+outside the module reaches its client, it sends no statement but that one message, and it
+takes the store's statement timeout, `default_transaction_read_only = on` and the
+application name `provisiond-check-message` as connection parameters. A store holds at most
+one, through a one-permit slot taken before it connects and released after its client is
+closed. The check does not wait for it. When the check ends first, the connection stops only
+before it sends the message: a connection still authenticating finishes, then closes without
+sending, and a message already sent is let finish. The client then terminates an idle
+backend, so successive message connections do not overlap; only a connection attempt or
+message that the store's call bound cuts off can leave a backend after its client, which
+STO-55's residual-backend rule covers. The message is non-transactional,
 assigns no transaction ID, writes no COMMIT record and changes no table; PostgreSQL 18.7
 accepts it with `default_transaction_read_only = on` and `wal_level = replica`, and
 `PUBLIC` may execute it. Its flush completes every record before it, including one the
@@ -7908,15 +7917,18 @@ at or beyond the original target admits the connection, so a paused or absent st
 holds admission and destination exposure until the check bound, and an acknowledgement that
 arrives while the message is being written admits as soon as it is observed. The writer runs
 on a blocking-pool thread, because authenticating a connection is CPU work that would
-otherwise hold the runtime worker driving the check's timers. No deadline, pool bound or
-`synchronous_commit` setting changes.
+otherwise hold the runtime worker driving the check's timers. The engine's startup fit check
+counts the message connection with the lock, observer and startup advance
+(`ENGINE_FIXED_CONNECTIONS`, four), and refuses with "engine pools plus lock, observer,
+startup advance and check message exceed ordinary PostgreSQL capacity". No deadline, pool
+bound or `synchronous_commit` setting changes.
 
 `STO-7` calls this check "the read-only flush-position check" and `ADR-0045` says "The check
 is a read, not a write". Whether one non-evidence WAL message fits that wording is an open
 specification question; an amendment that would allow it is drafted on the specification's
-`m16a-standby-core-spec` branch and is not pinned here. The message connection is outside
-`STO-55`'s pool sizing and the engine's `max_connections` fit check, which that question also
-covers.
+`m16a-standby-core-spec` branch and is not pinned here. That draft makes the message
+connection the new-connection rule's one exception, with the limits above, and counts it in
+`STO-55`'s budget and the engine's fit check.
 
 The corrections case `partial_record` places the primary's flush position on a page
 boundary inside a logical message whose tail is unflushed, waits until the walsender has
@@ -7955,6 +7967,30 @@ checked session made no observation while that authentication ran, and three of 
 `partial_record` runs at one-minute loads of 20 to 36 were refused, one after a 134 ms
 creation of the checked connection itself. On the blocking-pool thread polling continued about every 22 ms during
 the connection, and three of three runs passed in 85, 112 and 126 ms.
+
+The corrections case `check_message` runs four arms. `partial_record` and `deposit_cut`
+place a cut record before the admission check and before a deposit read's check, the read
+reusing an admitted session so its own check meets the cut. Each asserts, through the
+harness proxy, that the message connection sent exactly one statement, the message; through
+`pg_walinspect`, that the `provisiond` message record has transaction ID 0 and that no
+`Transaction` record lies between the start of the cut record and the flush position after
+the check; and that no `provisiond-check-message` backend remains. `message_ack` uses ordinary
+lag with a fully flushed target, resumes the receiver only after the held statement has
+reported itself, and asserts that the connection was admitted after that report and before
+the message finished. `message_paused` pauses the receiver before a deposit read and asserts
+that the read's check sent its message and finished it, and was still discarded without
+exposing the destination. Against the store before this change, the same tests failed
+`partial_record` at the statement assertion (the message connection sent
+`SET statement_timeout=1000; SET default_transaction_read_only=on; SELECT
+pg_catalog.pg_logical_emit_message(...)`) and `message_ack` at "checkout ended before the
+message was held", the checkout refused at the whole pool checkout deadline. With it,
+`python3 tests/postgres/harness.py --phase corrections --case check_message --jobs 1 --seed 20261124`
+exited 0: the admission checkout passed in 86 ms and the held-message checkout in 80 ms.
+
+The core case `generation` starts the engine with 15 workers, whose pools (15 workers, one
+read and two periodic checkouts) with the lock, observer and startup advance fill all 21
+ordinary fixture slots. Before the message connection was counted, that engine ran past its
+fit check; now it is refused, and `--phase core --case generation` exited 0.
 
 ### D-120. Fixture starts are single attempts
 
