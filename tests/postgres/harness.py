@@ -24,7 +24,7 @@ import tomllib
 
 from runner import BLOCKING_CLEANUP_SECONDS, source_digest
 
-SPEC = '78fad27300ca2493804faa717ccc86c1f8c7c9a3'
+SPEC = 'a0df897f4454f7357db58b19116d7177c866f6ee'
 # The loopback address every fixture node, proxy and component listens on.
 LOOPBACK = socket.inet_ntoa(socket.INADDR_LOOPBACK.to_bytes(4, 'big'))
 # The caller's capped unit and its private, owned run directory (outside git and /tmp).

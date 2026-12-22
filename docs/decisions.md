@@ -7886,11 +7886,11 @@ after its removal.
 
 ### D-119. Connection checks complete a record cut at the flush target
 
-[STO-7](https://github.com/douglaz/provisiond/blob/78fad27300ca2493804faa717ccc86c1f8c7c9a3/05-persistence.md#L215)
+[STO-7](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/05-persistence.md#L215)
 admits a new connection only once the designated walsender reports a flush position at or
 beyond the flush position the primary reports on that connection, and it repeats that check
 after a deposit destination read
-([line 226](https://github.com/douglaz/provisiond/blob/78fad27300ca2493804faa717ccc86c1f8c7c9a3/05-persistence.md#L226)).
+([line 260](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/05-persistence.md#L260)).
 The primary's WAL writer flushes whole pages. When a record crosses a page boundary and its
 tail is inserted but not yet flushed, the primary reports the boundary as its flush
 position, the walsender reports that position as sent, and the designated standby reports
@@ -7987,13 +7987,19 @@ checkout's timer cannot interrupt. Each `Process` therefore owns one trace write
 never blocks; `Process::trace` hands events to it. A store given the process's trace shares
 the writer, and a store given any other sink gives it a writer of its own. The binaries and
 the store probes print every event, their own results included, through the process's trace,
-so one process's events reach stdout in one order. `Process::shutdown` then waits, within the
-rest of its bound, for the writer to take every event traced before it, and fails at the bound
-when the sink stalls; `Process::exit`, which the binaries, probes and engine use to exit,
-waits at most 500 ms for it. A store given any other sink registers its writer with its
-process, so `Process::shutdown` waits for that writer too, within the same rest of its bound,
-then drops its handle, and `Process::exit` waits for every writer within its one 500 ms bound
-(`Writer::flush_all_blocking`). With a store sink that takes 20 ms an event,
+so one process's events reach stdout in one order. `Process::shutdown` takes one deadline when
+it starts, for the supervisor's drain and for every flush (`Writer::flush_until`), waits until
+then for the writer to take every event traced before the stop, and fails at the deadline when
+the sink stalls; `Process::exit`, which the binaries, probes and engine use to exit, waits at
+most 500 ms for it. A store given any other sink registers its writer with its process, so
+`Process::shutdown` waits for that writer too, against the same deadline, and releases its
+handle only once every flush has succeeded. After a failed stop the handle stays registered,
+and `Process::exit` waits for every registered writer within its one 500 ms bound
+(`Process::flush_for_exit`, `Writer::flush_all_blocking`).
+`a_failed_stop_leaves_the_store_writers_to_the_exit` stops with a 50 ms bound while a store
+sink takes 100 ms an event, then runs the exit's flush: when the stop took the writers out of
+the registry, the flush found none and returned with none of the five events written; now all
+five are written. With a store sink that takes 20 ms an event,
 `shutdown_writes_every_event_a_store_traced_to_its_own_sink` drops the store after 20 events
 and stops the process: before the registration the stop returned `Ok` with none of them
 written, and now all 20 are written first. With a store sink that stalls,
@@ -8036,14 +8042,14 @@ budget is eight: its three read and four write checkouts and the message connect
 (`store::MESSAGE_CONNECTIONS`, asserted in `entry`'s pool-size test). No deadline, pool
 bound or `synchronous_commit` setting changes.
 
-At the pin, `STO-7` calls this check "the read-only flush-position check" and `ADR-0045` says
-"The check is a read, not a write". The specification amendment that allows the message was
-accepted on 2026-12-22: it amends `STO-7`, `STO-55` and `ADR-0045` so the check may write one
-non-transactional, non-evidence WAL message on a separate, budgeted connection, makes that
-connection the new-connection rule's one exception, with the limits above, and counts it in
-`STO-55`'s budget and the engine's fit check. It is on the specification's
-`m16a-standby-core-spec` branch and is not pinned here yet; the pin follows its merge. On that
-branch `CNF-389`'s arm that holds the message connection after its claim releases the hold
+Before the amendment, `STO-7` called this check "the read-only flush-position check" and
+`ADR-0045` said "The check is a read, not a write". The specification amendment that allows the
+message was accepted on 2026-12-22 and landed as `douglaz/provisiond#100` at
+`a0df897f4454f7357db58b19116d7177c866f6ee`, to which `spec-lock.json` is now pinned. It amends
+`STO-7`, `STO-55` and `ADR-0045` so the check may write one non-transactional, non-evidence WAL
+message on a separate, budgeted connection, makes that connection the new-connection rule's one
+exception, with the limits above, and counts it in `STO-55`'s budget and the engine's fit check
+(`05-persistence.md` lines 226 and 236, `ADR-0045` line 111). At the pin `CNF-389`'s arm that holds the message connection after its claim releases the hold
 before the connection's own deadline, since `STO-7` closes the connection there; its expired
 arm holds the connection past that deadline both before and after the claim, and its
 diagnostics arm stalls the output on each of the message connection's diagnostics, whichever
@@ -8149,7 +8155,15 @@ it passed or was refused: the store probe's `elapsed_ms` for `tx_begin` is at mo
 50 ms for the timer and the session's close or `BEGIN` after it. It asserts that the claimed
 message was dispatched and that its connection sent only the message, and, when the checkout
 passed, that a passing observation came after the hold began and that the connection was
-admitted before the message was queued. The writer stamps its hold before it hands the event
+admitted before the message was queued. When it was refused, the refusal counts only as the
+checkout reaching its bound during the hold, as `CNF-389` requires: the error is the checkout
+deadline's own ("pool checkout refused before BEGIN: whole pool checkout deadline
+(waiting/create/admission): deadline has elapsed"), `elapsed_ms` is at least 250, and the
+probe's result, which the store probe stamps with `at_ns` on the store's clock when the command
+ends (`store::test_at_ns`), falls after the hold began and before the message was queued
+(`decided_in_hold`). Before this any refusal within the bound passed: unit tests with an
+unrelated `driver failed` at 42 ms, and with deadline refusals stamped before the hold or after
+the queueing, were all accepted. The writer stamps its hold before it hands the event
 over, so a refusal at the checkout bound can be printed before a hold that happened earlier:
 the arm keeps a refusal printed first (`held`), still fails on a pass printed first, then waits
 for the hold and the finished message and asserts by `at_ns` that the hold came after the writer
@@ -8177,7 +8191,14 @@ and `message_decided` in 107 ms. With the trace writer thread, the deadline guar
 flush, the failed append, `at_ns` on every check event and the early refusal kept, a run at 33%
 full I/O pressure passed every arm, `partial_record` in 94 ms, `message_ack` in 82 ms and
 `message_decided` admitted in 103 ms, so the early refusal did not occur in it. A store writer
-registered with its process lives until the process stops (pvr-bvfy).
+registered with its process lives until the process stops (pvr-bvfy). With the store writers
+kept registered after a failed stop, one deadline for the stop, the refusal required to be the
+checkout deadline's own inside the hold, and every stall test required to stall, a run at 20%
+full I/O pressure passed every arm, `partial_record` in 112 ms, `message_ack` in 86 ms and
+`message_decided` admitted in 82 ms, so the refusal branch did not occur in it either. A
+throwaway unit test, run once and not kept, showed that a store's `begin` refused at its
+250 ms checkout bound by a server that never answers reports exactly the error
+`decided_in_hold` requires.
 
 The fixture's own standby flush wait (`Harness.wait_for_standby_flush`) follows the same rule
 under one 20 s deadline. Each statement runs under `harness.within`, which takes that absolute
@@ -8210,7 +8231,7 @@ This withdraws D-68's repeated fixture deployment attempts and the fixture catch
 that worked around the same refusal. D-119 removes the startup checkout refusal's cause in
 the product, so a fixture that repeated a refused start, or wrote a standby snapshot and
 waited for its flush report before a component started, would now hide a regression of
-[STO-7](https://github.com/douglaz/provisiond/blob/78fad27300ca2493804faa717ccc86c1f8c7c9a3/05-persistence.md#L215)
+[STO-7](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/05-persistence.md#L215)
 rather than tolerate a known defect.
 
 `Workflow.launch_api` and `Workflow.start_engine` start the component once. If it exits
