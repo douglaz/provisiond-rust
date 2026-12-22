@@ -82,9 +82,13 @@ class Proxy:
         self.threads.append(t)
         t.start()
 
-    def arm(self, pattern, direction='reply', session=None):
+    def arm(self, pattern, direction='reply', session=None, application=None):
+        """Hold the first matching connection. With `application`, only a connection whose
+        startup packet names that application matches, and its query must equal `pattern`
+        exactly; otherwise `pattern` is a substring of the query."""
         gate = Gate(pattern,direction)
         gate.session_filter=session
+        gate.application=application
         gate.on_release=lambda:self.h.event('fault_released',fault='transport_gate',pattern=pattern,direction=direction,activated=gate.activated.is_set())
         self.gates.append(gate)
         self.h.event('fault_requested', fault='transport_gate', pattern=pattern,direction=direction)
@@ -129,7 +133,9 @@ class Proxy:
 
     def gate(self,c,direction,tag=None):
         for g in self.gates:
-            if (not g.released.is_set() and (g.session_filter is None or g.session_filter==c['pid']) and g.direction==direction and g.pattern in c['query'] and
+            if (not g.released.is_set() and (g.session_filter is None or g.session_filter==c['pid']) and g.direction==direction and
+                (g.pattern in c['query'] if g.application is None else
+                 c.get('application')==g.application and c['query']==g.pattern) and
                 (not g.activated.is_set() or g.connection is c) and
                 (direction not in ('commit_reply','execute_reply') or tag==b'C')):
                 if not g.activated.is_set():

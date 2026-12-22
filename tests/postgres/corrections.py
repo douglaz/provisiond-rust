@@ -63,6 +63,14 @@ def only_message(h, mark):
     return helpers
 
 
+def sent_after(h, session, mark, after):
+    """The proxy passed `session`'s statements to the server only at event index `after` or
+    later, and passed at least one."""
+    sent = [n for n, e in enumerate(h.events[mark:], mark)
+            if e.get('event') == 'bytes_transmitted' and e['session'] == session]
+    assert sent and sent[0] >= after, (session, after, sent)
+
+
 def message_written(h, p, kind, mark, start):
     """STO-7 (D-119): the check's message was sent and closed, took no transaction ID, wrote
     no COMMIT, and its connection sent no statement but the message and left no backend."""
@@ -195,8 +203,9 @@ def message_ack(h):
     try:
         lag = h.sql("SELECT pg_logical_emit_message(false,'x','lag',true)")
         mark = len(h.events)
-        # The harness proxy holds the message until after the checkout and past its bound.
-        gate = h.proxy.arm(MESSAGE, 'send')
+        # The harness proxy holds the message until after the checkout and past its bound: the
+        # exact message, and only on a message connection.
+        gate = h.proxy.arm(MESSAGE, 'send', application=HELPER)
         p = Probe(h)
         start = time.monotonic()
         p.send('tx_begin')
@@ -207,6 +216,9 @@ def message_ack(h):
         resume_standby(h, verify=False)
         result = p.result('tx_begin', ok=None)
         elapsed = time.monotonic()-start
+        # The checkout has returned, so admission is over: every proxy event from here on
+        # comes after it.
+        admitted = len(h.events)
         time.sleep(max(0, .3-(time.monotonic()-held)))
     finally:
         if gate:
@@ -227,7 +239,10 @@ def message_ack(h):
     assert order == ['session_admitted', 'check_message_finished'], p.events
     finished = message_events(p, 'admission', 'check_message_finished')
     assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
-    assert len(only_message(h, mark)) == 1
+    helpers = only_message(h, mark)
+    # The gate held the one message connection, which sent the message only after admission.
+    assert list(helpers) == [gate.connection['pid']], (helpers, gate.connection.get('application'))
+    sent_after(h, gate.connection['pid'], mark, admitted)
     p.command('rollback')
     p.finish()
     h.identity()
