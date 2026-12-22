@@ -1,16 +1,32 @@
 #!/usr/bin/env bash
-# The repository gate: format, lint, tests, and the spec lock's shape. CI runs this same script.
+# The repository gate: format, lint, tests, Lean source hashes, and the spec lock's shape.
+# CI runs this same script.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo fmt --all --check
-cargo clippy --all-targets --all-features --locked -- -D warnings
-cargo test --all-targets --all-features --locked
+export LEAN_ABORT_ON_PANIC=1
+
 python3 - <<'PY'
+import hashlib
 import json
+from pathlib import Path
+
 d = json.load(open("spec-lock.json"))
 commit = d["specification"]["commit"]
 assert len(commit) == 40 and all(c in "0123456789abcdef" for c in commit), commit
 assert d["files"] and all(len(f["sha256"]) == 64 for f in d["files"])
+
+lean_dir = Path("lean")
+manifest = lean_dir / "sources.sha256"
+rows = [line.strip().split() for line in manifest.read_text().splitlines() if line.strip()]
+assert len(rows) == 3, rows
+for expected, rel in rows:
+    assert len(expected) == 64 and all(c in "0123456789abcdef" for c in expected), expected
+    actual = hashlib.sha256((lean_dir / rel).read_bytes()).hexdigest()
+    assert actual == expected, f"lean/{rel}: expected {expected}, got {actual}"
 PY
+
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-targets --all-features --locked
 echo "check.sh: all checks passed"

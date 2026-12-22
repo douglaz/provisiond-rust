@@ -12,7 +12,19 @@
     in {
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ cargo rustc clippy rustfmt python3 git postgresql_18 ];
+          packages = with pkgs; [
+            cargo
+            rustc
+            clippy
+            rustfmt
+            python3
+            git
+            postgresql_18
+            lean4
+            stdenv.cc
+          ];
+          PROVISIOND_LEAN_TOOLCHAIN = "${pkgs.lean4}";
+          LEAN_ABORT_ON_PANIC = "1";
         };
       });
     };
