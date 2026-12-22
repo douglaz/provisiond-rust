@@ -710,14 +710,12 @@ impl Session {
             // wait for it; its end only stops a message not yet sent.
             let message = async {
                 wanted.notified().await;
-                let (_ended, ended) = tokio::sync::oneshot::channel::<()>();
-                message::spawn(
+                let _end = message::spawn(
                     self.settings.clone(),
                     self.trace.clone(),
                     self.message_slot.clone(),
                     self.pid,
                     kind.to_owned(),
-                    ended,
                 );
                 std::future::pending::<()>().await
             };

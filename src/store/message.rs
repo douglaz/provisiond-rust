@@ -6,9 +6,12 @@
 //! outside this module can reach its client: `spawn` takes no statement and returns nothing.
 use super::{Settings, Trace, endpoint};
 use anyhow::Context;
-use futures_util::future::poll_fn;
+use futures_util::{FutureExt, TryStreamExt, future::poll_fn};
 use serde_json::json;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
 use tokio::sync::{Semaphore, oneshot};
 use tokio_postgres::{AsyncMessage, NoTls};
 
@@ -31,24 +34,40 @@ fn statement() -> &'static str {
     MESSAGE
 }
 
-/// Starts the message for one check. The check does not wait for it: dropping `ended`'s
-/// sender, when the check ends, stops the message only before it is sent. A store holds at
-/// most one message connection, through `slot`, from before it connects until its client is
-/// closed; the client is closed after the server's reply to what it sent, or at the call
-/// bound. Authentication is CPU work, so the writer runs on a blocking-pool thread rather
-/// than on the worker that drives the check's timers.
+/// The check's end, held by the check. Dropping it ends the check for the writer: under
+/// the lock that the writer holds while it queues the message, so the message is either
+/// queued before the check ends or never sent.
+pub(super) struct End {
+    ended: Arc<Mutex<bool>>,
+    _wake: oneshot::Sender<()>,
+}
+impl Drop for End {
+    fn drop(&mut self) {
+        *self.ended.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+}
+
+/// Starts the message for one check. The check does not wait for it: dropping the returned
+/// `End`, when the check ends, stops the message unless it has already been queued. A store
+/// holds at most one message connection, through `slot`, from before it connects until its
+/// client is closed; the client is closed after the server's reply to what it sent, or at
+/// the call bound. Authentication is CPU work, so the writer runs on a blocking-pool thread
+/// rather than on the worker that drives the check's timers.
 pub(super) fn spawn(
     settings: Settings,
     trace: Trace,
     slot: Arc<Semaphore>,
     session: i32,
     kind: String,
-    ended: oneshot::Receiver<()>,
-) {
+) -> End {
+    let ended = Arc::new(Mutex::new(false));
+    let (wake, woken) = oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
+    let gate = ended.clone();
     drop(tokio::task::spawn_blocking(move || {
-        runtime.block_on(write(settings, trace, slot, session, kind, ended))
+        runtime.block_on(write(settings, trace, slot, session, kind, gate, woken))
     }));
+    End { ended, _wake: wake }
 }
 
 async fn write(
@@ -57,7 +76,8 @@ async fn write(
     slot: Arc<Semaphore>,
     session: i32,
     kind: String,
-    mut ended: oneshot::Receiver<()>,
+    ended: Arc<Mutex<bool>>,
+    mut woken: oneshot::Receiver<()>,
 ) {
     let started = Instant::now();
     let finished = |sent: bool, error: Option<String>| {
@@ -67,7 +87,7 @@ async fn write(
     };
     let permit = tokio::select! {
         biased;
-        _ = &mut ended => return finished(false, None),
+        _ = &mut woken => return finished(false, None),
         permit = slot.acquire_owned() => permit,
     };
     let Ok(_slot) = permit else {
@@ -93,14 +113,27 @@ async fn write(
             .await
             .context("check message connection")?;
         trace(json!({"event":"check_message_connected","kind":kind,"session":session,"elapsed_ms":started.elapsed().as_millis()}));
-        if !matches!(ended.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        #[cfg(feature = "store-test-hooks")]
+        if super::test_defect("check_message_dispatch_gap") {
+            trace(json!({"event":"check_message_dispatch_held","kind":kind,"session":session}));
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        // Queue the message under the check's end lock: the request is encoded and handed to
+        // the connection without waiting, so the check's end waits at most for that.
+        let queued = {
+            let ended = ended.lock().unwrap_or_else(PoisonError::into_inner);
+            (!*ended).then(|| client.simple_query_raw(statement()).now_or_never())
+        };
+        let Some(queued) = queued else {
             // The check has ended: close without sending the message.
             drop(client);
             return connection.await.context("check message close");
-        }
-        sent = true;
+        };
+        let stream = queued.context("check message not queued at once")?;
         let result = {
-            let query = client.simple_query(statement());
+            let stream = stream.context("check message")?;
+            sent = true;
+            let query = stream.try_collect::<Vec<_>>();
             tokio::pin!(query);
             loop {
                 tokio::select! {

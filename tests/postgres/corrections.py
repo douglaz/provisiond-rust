@@ -198,18 +198,63 @@ def message_ack(h):
     h.results.append(dict(test='message-ack', result='pass', target=target, first=first, elapsed=elapsed))
 
 
+def message_cancelled(h):
+    """STO-7 (D-119): a check that ends while its message connection is between connecting
+    and sending stops the message. The test build holds the writer there for 500 ms."""
+    from scenarios import pause_standby, resume_standby
+    pause_standby(h)
+    try:
+        start = h.sql("SELECT pg_logical_emit_message(false,'x','lag',true)")
+        mark = len(h.events)
+        p = Probe(h, defect='check_message_dispatch_gap')
+        p.send('tx_begin')
+        while True:
+            e = p.queue.get(timeout=12)
+            assert e is not None, 'probe output closed before the writer was held'
+            assert e.get('event') != 'result', ('checkout ended before the writer was held', e)
+            if e.get('event') == 'check_message_dispatch_held':
+                break
+        resume_standby(h, verify=False)
+        result = p.result('tx_begin', ok=None)
+    finally:
+        if h.paused:
+            resume_standby(h, verify=False)
+    h.event('message_cancelled', result=result)
+    assert result['ok'], result
+    eventually(lambda: message_events(p, 'admission', 'check_message_finished'), seconds=5)
+    order = [e.get('event') for e in p.events if e.get('event') in
+             ('check_message_dispatch_held', 'session_admitted', 'check_message_finished')]
+    assert order == ['check_message_dispatch_held', 'session_admitted', 'check_message_finished'], p.events
+    finished = message_events(p, 'admission', 'check_message_finished')
+    assert [(e.get('sent'), e['error']) for e in finished] == [(False, None)], finished
+    # Nothing reached the server: no statement through the proxy, no message in the WAL.
+    sent = [e for e in h.events[mark:] if e.get('event') == 'send_requested']
+    assert not [e for e in sent if 'pg_logical_emit_message' in e['query']], sent
+    end = h.sql('SELECT pg_current_wal_flush_lsn()')
+    # With nothing flushed after the lag message there is no record to read.
+    records = h.sql(f"SELECT description FROM pg_get_wal_records_info('{start}', '{end}')") if lsn(end) > lsn(start) else ''
+    assert 'prefix "provisiond";' not in records, records
+    eventually(lambda: h.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name='provisiond-check-message'") == '0', seconds=2)
+    p.command('rollback')
+    p.finish()
+    h.identity()
+    h.results.append(dict(test='message-cancelled', result='pass'))
+
+
 def corrections(h, case=None, defect=None):
     prepare(h)
-    if case in (None, 'partial_record', 'check_message'):
+    if case in (None, 'partial_record', 'check_message', 'deposit_cut', 'message_cancelled'):
         h.sql('CREATE EXTENSION IF NOT EXISTS pg_walinspect')
     if case in (None, 'partial_record', 'check_message'):
         partial_record(h)
-    if case in (None, 'check_message'):
+    if case in (None, 'deposit_cut', 'check_message'):
         deposit_cut(h)
     if case in (None, 'message_ack', 'check_message'):
         message_ack(h)
-    if case in (None, 'check_message'):
+    if case in (None, 'message_paused', 'check_message'):
         message_paused(h)
+    if case in (None, 'message_cancelled', 'check_message'):
+        message_cancelled(h)
     if case in (None, 'admission_latency'):
         # Controlled comparison: same cold client/session/settings/admission path;
         # only both proxy socket TCP_NODELAY values change. Retain every sample.
