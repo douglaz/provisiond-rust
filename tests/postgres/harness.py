@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -95,27 +96,71 @@ def eventually(check, seconds=20):
     raise AssertionError(f'condition did not activate within {seconds}s; last={last!r}')
 
 
-def within(work, seconds):
-    """Run `work` on a worker thread and wait at most `seconds` for it.
+def within(cmd, statement, env, end, workers):
+    """Run `cmd` with `statement` on its standard input, waiting until monotonic time `end`
+    at most (STO-7 fixture, D-119). Returns the completed process; raises TimeoutExpired.
 
-    Launching a command, and killing and reaping it after its own timeout, happen on the
-    worker, so the caller's wait ends at `seconds` however long they take. A result that
-    arrives later is discarded with the worker.
+    The wait joins its worker for the time left before `end`, measured after the worker has
+    started, so starting it counts. The worker launches the child, but the child gets its
+    statement only under `gate`, and only before `end` while the wait still waits, so no
+    statement starts after `end`: a child launched too late is killed without it. When `end`
+    passes, the wait stops waiting and kills any child under the gate. The worker reaps its
+    child; it is kept in `workers`, which teardown joins before it stops anything.
     """
+    data = statement.encode()
+    assert len(data) <= select.PIPE_BUF  # a write this short to an empty pipe never blocks
+    gate = threading.Lock()
+    shared = dict(child=None, waiting=True)
     outcome = {}
+    def open_gate():
+        return shared['waiting'] and time.monotonic() < end
     def run():
         try:
-            outcome['result'] = work()
+            with gate:
+                if not open_gate():
+                    return
+            read, write = os.pipe()
+            try:
+                try:
+                    child = subprocess.Popen(cmd, stdin=read, stdout=subprocess.PIPE,
+                                             stderr=subprocess.PIPE, env=env, text=True)
+                finally:
+                    os.close(read)
+                with gate:
+                    shared['child'] = child
+                    if open_gate():
+                        try:
+                            os.write(write, data)
+                        except BrokenPipeError:
+                            pass
+                    else:
+                        child.kill()
+            finally:
+                os.close(write)
+            stdout, stderr = child.communicate()
+            outcome['result'] = subprocess.CompletedProcess(cmd, child.returncode, stdout, stderr)
         except BaseException as error:
             outcome['error'] = error
     worker = threading.Thread(target=run, daemon=True)
+    workers.append(worker)
     worker.start()
-    worker.join(seconds)
-    if worker.is_alive():
-        raise subprocess.TimeoutExpired('psql', seconds)
+    worker.join(max(0, end - time.monotonic()))
+    if worker.is_alive() or not outcome:
+        with gate:
+            shared['waiting'] = False
+            if shared['child'] is not None:
+                shared['child'].kill()
+        raise subprocess.TimeoutExpired(cmd[0], max(0, end - time.monotonic()))
     if 'error' in outcome:
         raise outcome['error']
     return outcome['result']
+
+
+def reap(workers):
+    """Join every statement worker `within` started: each child has finished, or was killed
+    at its deadline, and is reaped."""
+    while workers:
+        workers.pop().join()
 
 
 class CommandFailure(AssertionError):
@@ -140,6 +185,7 @@ class Harness:
         ROOT.mkdir(parents=True, exist_ok=True)
         self.phase, self.seed = phase, seed
         self.events, self.commands, self.results, self.nodes = [], [], [], {}
+        self.workers = []
         self.retired_authorities = set()
         self.started = time.monotonic()
         self.port_reservations = {}
@@ -223,17 +269,21 @@ class Harness:
         with (self.root / 'events.jsonl').open('a') as f:
             f.write(json.dumps(e, sort_keys=True)+'\n')
 
-    def run(self, cmd, *, sql=None, ok=True, timeout=45):
+    def run(self, cmd, *, sql=None, ok=True, timeout=45, end=None):
         # SQL/passwords are intentionally omitted from command manifests.
+        # With `end`, the command runs under `within`, bounded by that monotonic deadline.
         from runner import reuse_build
         cached = reuse_build(self,cmd) if os.environ.get('PROVISIOND_HARNESS_INVOCATION') else None
         if cached is not None:
             self.commands.append(dict(command=cached.args,exit_status=0))
             return cached
         try:
-            r = subprocess.run(cmd, input=sql, env=self.env, capture_output=True, text=True, timeout=timeout)
+            if end is None:
+                r = subprocess.run(cmd, input=sql, env=self.env, capture_output=True, text=True, timeout=timeout)
+            else:
+                r = within(cmd, sql, self.env, end, self.workers)
         except subprocess.TimeoutExpired:
-            self.commands.append(dict(command=cmd, exit_status=None, result='inconclusive',reason='supervised command timed out; subprocess.run killed and waited for its child'))
+            self.commands.append(dict(command=cmd, exit_status=None, result='inconclusive',reason='supervised command timed out; its child was killed and is reaped' if end is not None else 'supervised command timed out; subprocess.run killed and waited for its child'))
             raise
         self.commands.append(dict(command=cmd, exit_status=r.returncode))
         with (self.root / 'commands.log').open('a') as f:
@@ -242,14 +292,14 @@ class Harness:
             raise CommandFailure(cmd, r)
         return r
 
-    def sql(self, sql, node='primary', role='administrator', ok=True, timeout=12, port=None):
+    def sql(self, sql, node='primary', role='administrator', ok=True, timeout=12, port=None, end=None):
         # pvr-ytnq: a wait under an absolute limit passes the time left to it as `timeout`.
         # `port` is test setup only: it sends the statement through the harness proxy instead,
         # in plaintext as the proxy requires (the components connect with sslmode=disable too).
         database = 'postgres' if port is None else 'dbname=postgres sslmode=disable gssencmode=disable'
         port = self.nodes[node]['port'] if port is None else port
         return self.run(['psql','-XAt','-v','ON_ERROR_STOP=1','-h','127.0.0.1',
-                         '-p',str(port),'-U',role,'-d',database], sql=sql, ok=ok, timeout=timeout).stdout.strip()
+                         '-p',str(port),'-U',role,'-d',database], sql=sql, ok=ok, timeout=timeout, end=end).stdout.strip()
 
     def init(self):
         data = self.root / 'primary'
@@ -395,11 +445,11 @@ tcp_keepalives_count = 2
         short, flush one WAL message once so a record the target cuts can complete.
         One 20-second deadline, started before the target is sampled, covers the
         sample, the first observation, the message and the later polling. Each
-        statement runs on a worker thread (`within`) and the wait stops waiting for it
-        when the time left runs out, so launching psql and killing and reaping it never
-        hold the wait past the deadline. No observation counts once the deadline has
-        passed, and no pause runs past it. A statement that fails or exits nonzero is
-        not an observation, and polling goes on.
+        statement runs under `within` against that deadline: no statement starts after
+        it, and the wait stops waiting at it, however long launching psql and killing
+        and reaping it take. No observation counts once the deadline has passed, and no
+        pause runs past it. A statement that fails or exits nonzero is not an
+        observation, and polling goes on.
         """
         end = time.monotonic() + 20
         def left():
@@ -408,9 +458,9 @@ tcp_keepalives_count = 2
                 raise AssertionError(f'standby flush of {target} not observed within 20s')
             return remaining
         def sql(statement):
-            seconds = left()
+            left()
             try:
-                result = within(lambda: self.sql(statement, node=primary, timeout=seconds), seconds)
+                result = self.sql(statement, node=primary, end=end)
             except subprocess.TimeoutExpired:
                 left()
                 raise
@@ -561,6 +611,8 @@ tcp_keepalives_count = 2
 
     def cleanup(self):
         errors=[]
+        # No fixture statement may outlive its wait into teardown.
+        reap(getattr(self, 'workers', []))
         if hasattr(self,'probes'):
             from scenarios import cleanup_clients
             errors.extend(cleanup_clients(self))
