@@ -700,7 +700,8 @@ impl Session {
                     // of the last whole record until more WAL is flushed (D-119). Flush
                     // one message through it: no transaction ID, no COMMIT, and still
                     // only a later sender observation can satisfy the original target.
-                    self.query("SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)").await?;
+                    (self.trace)(json!({"event":"check_message_started","kind":kind,"session":self.pid}));
+                    self.query(&check_message()).await?;
                     nudged = true;
                     continue;
                 }
@@ -726,6 +727,16 @@ impl Session {
     #[cfg(feature = "store-test-hooks")]
     pub async fn test_check(&mut self) -> Result<()> {
         self.check("test").await
+    }
+}
+/// D-119: one non-transactional WAL message, flushed. The isolated test build can
+/// hold it first, so a test can show what the check observes while it is written.
+fn check_message() -> String {
+    let message = "SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)";
+    if test_defect("slow_check_message") {
+        format!("SELECT pg_catalog.pg_sleep(0.5); {message}")
+    } else {
+        message.to_owned()
     }
 }
 fn lsn(value: &str) -> Result<u64> {

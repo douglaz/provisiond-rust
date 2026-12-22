@@ -62,10 +62,48 @@ def partial_record(h):
         h.sql('SELECT pg_reload_conf()')
 
 
+def lsn(value):
+    high, low = value.split('/')
+    return int(high, 16) << 32 | int(low, 16)
+
+
+def message_ack(h):
+    """STO-7 (D-119): an acknowledgement that arrives while the check's WAL message is
+    still being written admits the connection within the unchanged checkout bound."""
+    from scenarios import pause_standby, resume_standby
+    pause_standby(h)
+    try:
+        lag = h.sql("SELECT pg_logical_emit_message(false,'x','lag',true)")
+        # The test build holds the message 500 ms before writing it, beyond the bound.
+        p = Probe(h, defect='slow_check_message')
+        start = time.monotonic()
+        p.send('tx_begin')
+        while not any(e.get('event') == 'check_observation' for e in p.events):
+            assert p.queue.get(timeout=12) is not None, 'probe output closed before an observation'
+        resume_standby(h, verify=False)
+        result = p.result('tx_begin', ok=None)
+        elapsed = time.monotonic()-start
+    finally:
+        if h.paused:
+            resume_standby(h, verify=False)
+    h.event('message_ack', lag=lag, checkout_seconds=elapsed, result=result)
+    target = next(e['target'] for e in p.events if e.get('event') == 'check_target')
+    first = next(e['observed'][6] for e in p.events if e.get('event') == 'check_observation')
+    # The fault occurred: the standby was short of the target and the message started.
+    assert lsn(first) < lsn(target) and any(e.get('event') == 'check_message_started' for e in p.events), p.events
+    assert result['ok'], (target, first, elapsed, result)
+    p.command('rollback')
+    p.finish()
+    h.identity()
+    h.results.append(dict(test='message-ack', result='pass', target=target, first=first, elapsed=elapsed))
+
+
 def corrections(h, case=None, defect=None):
     prepare(h)
     if case in (None, 'partial_record'):
         partial_record(h)
+    if case in (None, 'message_ack'):
+        message_ack(h)
     if case in (None, 'admission_latency'):
         # Controlled comparison: same cold client/session/settings/admission path;
         # only both proxy socket TCP_NODELAY values change. Retain every sample.
