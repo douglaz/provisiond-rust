@@ -160,6 +160,11 @@ def lossless(w):
     b,_,running=admit(w,'recovery-running-null')
     c,_,queued=admit(w,'recovery-queued')
     h.sql(f"UPDATE provisiond.operations SET available_at=clock_timestamp()+interval '1 hour' WHERE id='{queued}'")
+    # SEC-39/STO-54 (pvr-v7fn): the recovery reseed counts surviving creates from
+    # the start of its own ceiling interval, which can begin after these
+    # admissions. One interval later they fall in it whenever recovery runs.
+    ceiling=json.loads(w.parameters.read_text())['ceiling_seconds']
+    h.sql(f"UPDATE provisiond.operations SET created_at=created_at+{ceiling}*interval '1 second' WHERE id IN ('{ordered}','{running}','{queued}')")
     # OPS-32: the sweep's held read of the lost create can time out and record an unresolved search,
     # so the sweep waits until the rows below have been compared.
     sweep=w.control/'hold-resolution-sweep';sweep.touch()
