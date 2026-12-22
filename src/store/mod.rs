@@ -7,6 +7,7 @@ mod commit;
 mod component;
 mod customer;
 mod deletion;
+mod message;
 mod reconciliation;
 pub(crate) use business::validate_charge;
 pub use business::{Claim, CreateRequest, Payment};
@@ -704,29 +705,20 @@ impl Session {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             };
-            // D-119: the message is written on its own connection while this session
-            // keeps observing, so a slow local flush delays no acknowledgement. It runs
-            // on a blocking-pool thread: authentication is CPU work that must not hold
-            // the worker driving this check's timers. It is cancelled with the check.
+            // D-119: the message is written on its own connection while this session keeps
+            // observing, so a slow local flush delays no acknowledgement. The check does not
+            // wait for it; its end only stops a message not yet sent.
             let message = async {
                 wanted.notified().await;
-                let (_cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
-                let writer = write_check_message(
+                let (_ended, ended) = tokio::sync::oneshot::channel::<()>();
+                message::spawn(
                     self.settings.clone(),
                     self.trace.clone(),
                     self.message_slot.clone(),
                     self.pid,
                     kind.to_owned(),
+                    ended,
                 );
-                let runtime = tokio::runtime::Handle::current();
-                drop(tokio::task::spawn_blocking(move || {
-                    runtime.block_on(async {
-                        tokio::select! {
-                            _ = cancelled => {}
-                            () = writer => {}
-                        }
-                    })
-                }));
                 std::future::pending::<()>().await
             };
             tokio::select! {
@@ -754,54 +746,6 @@ impl Session {
     pub async fn test_check(&mut self) -> Result<()> {
         self.check("test").await
     }
-}
-/// D-119: one non-transactional WAL message, flushed, on a connection of its own that writes
-/// nothing else. It is never evidence. A store opens one such connection at a time; a failure
-/// is traced, and the check still waits only for the designated sender's report.
-async fn write_check_message(
-    settings: Settings,
-    trace: Trace,
-    slot: Arc<Semaphore>,
-    session: i32,
-    kind: String,
-) {
-    let started = std::time::Instant::now();
-    let outcome = async {
-        let _slot = slot.acquire().await?;
-        trace(json!({"event":"check_message_started","kind":kind,"session":session}));
-        let (host, port) = endpoint(&settings.connection)?;
-        let socket = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
-        socket.set_nodelay(true)?;
-        let (client, connection) = settings
-            .connection
-            .connect_raw(socket, NoTls)
-            .await
-            .context("check message connection")?;
-        trace(json!({"event":"check_message_connected","kind":kind,"session":session,"elapsed_ms":started.elapsed().as_millis()}));
-        let sql = check_message(&settings);
-        tokio::select! {
-            result = client.simple_query(&sql) => result.map(drop).context("check message"),
-            ended = connection => Err(anyhow::anyhow!("check message connection ended: {ended:?}")),
-        }
-    }
-    .await;
-    trace(
-        json!({"event":"check_message_finished","kind":kind,"session":session,"elapsed_ms":started.elapsed().as_millis(),"error":outcome.err().map(|e| format!("{e:#}"))}),
-    );
-}
-/// D-119: one non-transactional WAL message, flushed, under the store's statement timeout
-/// and read-only default. The isolated test build can hold it first, so a test can show
-/// what the check observes while it is written.
-fn check_message(settings: &Settings) -> String {
-    let hold = if test_defect("slow_check_message") {
-        "SELECT pg_catalog.pg_sleep(0.5); "
-    } else {
-        ""
-    };
-    format!(
-        "SET statement_timeout={}; SET default_transaction_read_only=on; {hold}SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)",
-        settings.statement_ms
-    )
 }
 /// This prototype supports one explicit TCP endpoint with TLS disabled.
 fn endpoint(config: &Config) -> Result<(String, u16)> {

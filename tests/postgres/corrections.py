@@ -32,17 +32,47 @@ def place_partial_record(h):
     return None
 
 
+MESSAGE = "SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)"
+
+
+def message_events(p, kind, name):
+    return [e for e in p.events if e.get('event') == name and e.get('kind') == kind]
+
+
+def message_written(h, p, kind, mark, start):
+    """STO-7 (D-119): the check's message was sent and closed, took no transaction ID, wrote
+    no COMMIT, and its connection sent no statement but the message and left no backend."""
+    eventually(lambda: message_events(p, kind, 'check_message_finished'), seconds=5)
+    sent = [e for e in h.events[mark:] if e.get('event') == 'send_requested']
+    helpers = {e['session'] for e in sent if 'pg_logical_emit_message' in e['query']}
+    assert len(helpers) == 1 and [e['query'] for e in sent if e['session'] in helpers] == [MESSAGE], sent
+    end = h.sql('SELECT pg_current_wal_flush_lsn()')
+    records = [r.split('|') for r in h.sql(f"""SELECT resource_manager, xid, description
+        FROM pg_get_wal_records_info('{start}', '{end}')""").splitlines()]
+    messages = [r for r in records if r[0] == 'LogicalMessage' and 'prefix "provisiond";' in r[2]]
+    assert [r[1] for r in messages] == ['0'], records
+    assert not [r for r in records if r[0] == 'Transaction'], records
+    finished = message_events(p, kind, 'check_message_finished')
+    assert [(e.get('sent'), e['error']) for e in finished] == [(True, None)], finished
+    eventually(lambda: h.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name='provisiond-check-message'") == '0', seconds=2)
+    return dict(wal=records, statements=[MESSAGE])
+
+
+def cut_record(h):
+    for _ in range(3):
+        before = place_partial_record(h)
+        if before:
+            return before
+    raise AssertionError('fixture could not place a partial record at a page boundary')
+
+
 def partial_record(h):
     """STO-7/STO-55: admission completes when the flush position ends inside a record."""
     h.sql("ALTER SYSTEM SET wal_writer_delay = '1s'")
     h.sql('SELECT pg_reload_conf()')
     try:
-        for _ in range(3):
-            before = place_partial_record(h)
-            if before:
-                break
-        else:
-            raise AssertionError('fixture could not place a partial record at a page boundary')
+        before = cut_record(h)
+        mark = len(h.events)
         p = Probe(h)
         start = time.monotonic()
         result = p.command('tx_begin', ok=None)
@@ -54,12 +84,67 @@ def partial_record(h):
         first = next(e['observed'][6] for e in p.events if e.get('event') == 'check_observation')
         assert (target, first) == (before['target'], before['flush']), (before, target, first)
         assert result['ok'], (before, elapsed, result)
+        written = message_written(h, p, 'admission', mark, before['flush'])
         p.command('rollback')
         p.finish()
-        h.results.append(dict(test='partial-record', result='pass', before=before, elapsed=elapsed))
+        h.results.append(dict(test='partial-record', result='pass', before=before, elapsed=elapsed, **written))
     finally:
         h.sql('ALTER SYSTEM RESET wal_writer_delay')
         h.sql('SELECT pg_reload_conf()')
+
+
+def deposit_cut(h):
+    """STO-7: the deposit-read check completes a record its target cuts. The read reuses a
+    session already admitted, so the read's own check is the one that meets the cut."""
+    h.sql("INSERT INTO fixture.destinations VALUES (1902,'deposit-cut')", role='app')
+    p = Probe(h)
+    assert p.command('read 1902')['value']['value'] == 'deposit-cut'
+    h.sql("ALTER SYSTEM SET wal_writer_delay = '1s'")
+    h.sql('SELECT pg_reload_conf()')
+    try:
+        before = cut_record(h)
+        mark, seen = len(h.events), len(p.events)
+        result = p.command('read 1902', ok=None)
+        h.event('deposit_cut', before=before, result=result)
+        read = p.events[seen:]
+        assert not [e for e in read if e.get('event') == 'check_target' and e['kind'] == 'admission'], read
+        target = next(e['target'] for e in read if e.get('event') == 'check_target' and e['kind'] == 'post_read')
+        first = next(e['observed'][6] for e in read if e.get('event') == 'check_observation' and e['kind'] == 'post_read')
+        assert (target, first) == (before['target'], before['flush']), (before, target, first)
+        assert result['ok'] and result['value']['value'] == 'deposit-cut', result
+        written = message_written(h, p, 'post_read', mark, before['flush'])
+        p.finish()
+        h.results.append(dict(test='deposit-cut', result='pass', before=before, **written))
+    finally:
+        h.sql('ALTER SYSTEM RESET wal_writer_delay')
+        h.sql('SELECT pg_reload_conf()')
+
+
+def message_paused(h):
+    """STO-7 (D-119): with the receiver paused, the deposit-read check writes its message and
+    still fails closed at its bound; the message is never evidence."""
+    from scenarios import pause_standby, resume_standby
+    h.sql("INSERT INTO fixture.destinations VALUES (1901,'message-paused')", role='app')
+    p = Probe(h)
+    p.command('read 1901')
+    seen = len(p.events)
+    pause_standby(h)
+    try:
+        h.sql("SELECT pg_logical_emit_message(false,'x','lag',true)")
+        result = p.command('read 1901', ok=False)
+    finally:
+        resume_standby(h, verify=False)
+    h.identity()
+    read = p.events[seen:]
+    h.event('message_paused', result=result)
+    index = {id(e): n for n, e in enumerate(read)}
+    finished = [e for e in read if e.get('event') == 'check_message_finished' and e['kind'] == 'post_read']
+    discarded = [e for e in read if e.get('event') == 'destination_discarded' and e['attempt'] == 1]
+    assert [(e.get('sent'), e['error']) for e in finished] == [(True, None)], read
+    assert discarded and index[id(finished[0])] < index[id(discarded[0])], read
+    assert not [e for e in read if e.get('event') == 'destination_exposed'], read
+    p.finish()
+    h.results.append(dict(test='message-paused', result='pass', error=result['error']))
 
 
 def lsn(value):
@@ -78,8 +163,14 @@ def message_ack(h):
         p = Probe(h, defect='slow_check_message')
         start = time.monotonic()
         p.send('tx_begin')
-        while not any(e.get('event') == 'check_observation' for e in p.events):
-            assert p.queue.get(timeout=12) is not None, 'probe output closed before an observation'
+        # Resume only once the held statement reports itself, so the acknowledgement can
+        # arrive only while the message is held.
+        while True:
+            e = p.queue.get(timeout=12)
+            assert e is not None, 'probe output closed before the message was held'
+            assert e.get('event') != 'result', ('checkout ended before the message was held', e)
+            if e.get('event') == 'check_message_notice':
+                break
         resume_standby(h, verify=False)
         result = p.result('tx_begin', ok=None)
         elapsed = time.monotonic()-start
@@ -92,6 +183,15 @@ def message_ack(h):
     # The fault occurred: the standby was short of the target and the message started.
     assert lsn(first) < lsn(target) and any(e.get('event') == 'check_message_started' for e in p.events), p.events
     assert result['ok'], (target, first, elapsed, result)
+    # The message was held when the connection was admitted: the held statement reported
+    # itself before admission, and the message finished after it.
+    eventually(lambda: message_events(p, 'admission', 'check_message_finished'), seconds=5)
+    order = [e.get('event') for e in p.events if e.get('event') in
+             ('check_message_notice', 'session_admitted', 'check_message_finished')]
+    assert order == ['check_message_notice', 'session_admitted', 'check_message_finished'], p.events
+    assert [e['message'] for e in p.events if e.get('event') == 'check_message_notice'] == ['check message held']
+    finished = message_events(p, 'admission', 'check_message_finished')
+    assert [(e.get('sent'), e['error']) for e in finished] == [(True, None)], finished
     p.command('rollback')
     p.finish()
     h.identity()
@@ -100,10 +200,16 @@ def message_ack(h):
 
 def corrections(h, case=None, defect=None):
     prepare(h)
-    if case in (None, 'partial_record'):
+    if case in (None, 'partial_record', 'check_message'):
+        h.sql('CREATE EXTENSION IF NOT EXISTS pg_walinspect')
+    if case in (None, 'partial_record', 'check_message'):
         partial_record(h)
-    if case in (None, 'message_ack'):
+    if case in (None, 'check_message'):
+        deposit_cut(h)
+    if case in (None, 'message_ack', 'check_message'):
         message_ack(h)
+    if case in (None, 'check_message'):
+        message_paused(h)
     if case in (None, 'admission_latency'):
         # Controlled comparison: same cold client/session/settings/admission path;
         # only both proxy socket TCP_NODELAY values change. Retain every sample.
