@@ -261,7 +261,7 @@ impl StartupKeepalives {
 /// check and the deployment budget both count: the startup lock (OPS-47), the commit observer
 /// and the transient startup advance (OPS-49), and its store's one check-message connection
 /// (STO-7, D-119).
-const ENGINE_FIXED_CONNECTIONS: usize = 4;
+const ENGINE_FIXED_CONNECTIONS: usize = 3 + super::MESSAGE_CONNECTIONS;
 impl EngineDatabase {
     pub async fn start(store: Store, wait_ms: u32) -> Result<Self> {
         Self::start_with_retry_bound(store, wait_ms, Duration::from_secs(2)).await

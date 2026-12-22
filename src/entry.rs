@@ -524,6 +524,11 @@ mod tests {
         let (read, write) = pool_sizes(API_READ_REQUESTS, API_WRITE_REQUESTS, API_PERIODIC);
         assert_eq!((read, write), (PoolSize::new(1, 2), PoolSize::new(1, 3)));
         assert_eq!((read.checkouts(), write.checkouts()), (3, 4));
+        // STO-55 (D-119): with its store's check-message connection, a replica's budget is eight.
+        assert_eq!(
+            read.checkouts() + write.checkouts() + crate::store::MESSAGE_CONNECTIONS,
+            8
+        );
         // A process with no periodic component keeps one and one.
         assert_eq!(
             pool_sizes(1, 1, &[]),

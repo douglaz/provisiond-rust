@@ -97,6 +97,10 @@ impl Settings {
     }
 }
 
+/// STO-55 (D-119): the ordinary connections a store holds beside its pools for STO-7's check
+/// message. Each process's budget counts them; a backend that outlives its client is residual.
+pub const MESSAGE_CONNECTIONS: usize = 1;
+
 #[derive(Clone)]
 pub struct Manager {
     settings: Settings,
@@ -296,7 +300,7 @@ impl Store {
             settings: settings.clone(),
             process: process.clone(),
             trace: trace.clone(),
-            message_slot: Arc::new(Semaphore::new(1)),
+            message_slot: Arc::new(Semaphore::new(MESSAGE_CONNECTIONS)),
         };
         let read = Partition::new(&manager, read, settings.checkout_bound)?;
         let write = Partition::new(&manager, write, settings.checkout_bound)?;
