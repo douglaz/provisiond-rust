@@ -369,14 +369,23 @@ tcp_keepalives_count = 2
 
         The same rule as Session::check (D-119): if the first observation falls
         short, flush one WAL message once so a record the target cuts can complete.
+        One 20-second budget covers the first observation, the message and the
+        later polling; each statement gets only the time left in it.
         """
         if target is None:
             target = self.sql('SELECT pg_current_wal_flush_lsn()', node=primary)
+        end = time.monotonic() + 20
+        def left():
+            return max(.01, end - time.monotonic())
         def reached():
-            return self.sql(f"SELECT count(*)=1 FROM pg_stat_replication WHERE application_name='provisiond_sync' AND usename='replicator' AND client_addr='{LOOPBACK}' AND sync_state='sync' AND flush_lsn >= '{target}'::pg_lsn", node=primary)=='t'
-        if not reached():
-            self.sql("SELECT pg_logical_emit_message(false,'provisiond-fixture',''::text,true)", node=primary)
-            eventually(reached)
+            return self.sql(f"SELECT count(*)=1 FROM pg_stat_replication WHERE application_name='provisiond_sync' AND usename='replicator' AND client_addr='{LOOPBACK}' AND sync_state='sync' AND flush_lsn >= '{target}'::pg_lsn", node=primary, timeout=left())=='t'
+        try:
+            first = reached()
+        except (subprocess.SubprocessError, OSError):
+            first = False
+        if not first:
+            self.sql("SELECT pg_logical_emit_message(false,'provisiond-fixture',''::text,true)", node=primary, timeout=left())
+            eventually(reached, seconds=end - time.monotonic())
         return target
 
     def identity(self, primary='primary', standby='standby'):
