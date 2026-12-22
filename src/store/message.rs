@@ -53,6 +53,10 @@ impl Drop for End {
 /// client is closed; the client is closed after the server's reply to what it sent, or at
 /// the call bound. Authentication is CPU work, so the writer runs on a blocking-pool thread
 /// rather than on the worker that drives the check's timers.
+///
+/// The writer never enters the trace sink, which is a lock (stdout's, for the shipped
+/// binaries): it hands its events to a task on the check's runtime, which traces them. A writer
+/// stalled on its own thread therefore holds nothing the check's traces wait for.
 pub(super) fn spawn(
     settings: Settings,
     trace: Trace,
@@ -60,6 +64,13 @@ pub(super) fn spawn(
     session: i32,
     kind: String,
 ) -> End {
+    let (events, mut handed) = tokio::sync::mpsc::unbounded_channel();
+    drop(tokio::spawn(async move {
+        while let Some(event) = handed.recv().await {
+            trace(event);
+        }
+    }));
+    let trace: Trace = Arc::new(move |event| drop(events.send(event)));
     let decided = Arc::new(AtomicBool::new(false));
     let (wake, woken) = oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
@@ -282,6 +293,92 @@ mod tests {
         assert!(
             elapsed >= bound && elapsed < Duration::from_millis(700),
             "{elapsed:?}"
+        );
+    }
+
+    /// STO-7 (D-119): the check never waits on anything the message connection holds. A trace
+    /// sink is a lock (stdout's, for the shipped binaries); the writer's events reach it on the
+    /// check's runtime, so a writer stalled while holding it cannot exist and the check's own
+    /// trace returns within the checkout bound.
+    #[tokio::test]
+    async fn the_writer_never_holds_the_trace_sink() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _held = listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let check = std::thread::current().id();
+        let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (entered, started) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let trace: Trace = {
+            let (sink, entered, started) = (sink.clone(), entered.clone(), started.clone());
+            Arc::new(move |event: Value| {
+                let mut sink = sink.lock().unwrap();
+                // Any other thread is held inside the sink for 1 s.
+                let here = std::thread::current().id() == check;
+                if !here {
+                    entered.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(1000));
+                }
+                started.fetch_or(event["event"] == "check_message_started", Ordering::SeqCst);
+                sink.push((event["event"].as_str().unwrap_or_default().to_owned(), here));
+            })
+        };
+        let bound = Duration::from_millis(250);
+        let _end = spawn(
+            settings(address, Duration::from_millis(300)),
+            trace.clone(),
+            Arc::new(Semaphore::new(1)),
+            1,
+            "admission".into(),
+        );
+        // Wait until the writer has traced its start, wherever that happens.
+        let waited = Instant::now();
+        while !entered.load(Ordering::SeqCst) && !started.load(Ordering::SeqCst) {
+            assert!(
+                waited.elapsed() < Duration::from_secs(2),
+                "the writer never started"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The check's next observation trace.
+        let traced = Instant::now();
+        trace(json!({"event":"check_observation"}));
+        let took = traced.elapsed();
+        assert!(
+            took < bound,
+            "the check's trace waited {took:?} for the sink"
+        );
+        while !sink
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(event, _)| event == "check_message_finished")
+        {
+            assert!(
+                waited.elapsed() < Duration::from_secs(2),
+                "the writer never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The writer's events are unchanged, and none was traced off the check's runtime.
+        let events = sink.lock().unwrap().clone();
+        let writer: Vec<_> = events
+            .iter()
+            .filter(|(event, _)| event.starts_with("check_message"))
+            .collect();
+        assert_eq!(
+            writer,
+            [
+                &("check_message_started".to_owned(), true),
+                &("check_message_finished".to_owned(), true)
+            ]
         );
     }
 
