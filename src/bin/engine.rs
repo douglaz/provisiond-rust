@@ -13,12 +13,14 @@ async fn main() {
     let result = async {
         let store = entry::local_engine_store(process.clone(), trace.clone())?;
         if std::env::args().any(|a| a == "--check-schema") {
+            provisiond_guard_ffi::ensure_started()?;
             return store.compatible_schema_for("engine").await;
         }
         let wait = startup_milliseconds(&std::env::var("PROVISIOND_STARTUP_WAIT_MS")?)?;
         // OVR-19, OPS-51 (D-94): the profile's offer-listing refresh interval is validated with
         // the rest of the profile before the startup lock, the generation advance or any claim.
         let (refresh, sweep_interval, held_sats) = entry::local_engine_intervals()?;
+        provisiond_guard_ffi::ensure_started()?;
         entry::continue_pre_lock(&store, trace).await?;
         let engine = Engine::start(
             store,

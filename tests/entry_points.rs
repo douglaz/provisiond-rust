@@ -356,3 +356,54 @@ fn launch_gate_rows_link_their_evidence_or_say_open() {
         );
     }
 }
+
+/// Guard FFI startup refuses missing or non-1 `LEAN_ABORT_ON_PANIC` before opening PostgreSQL.
+#[test]
+fn api_and_engine_refuse_missing_lean_abort_on_panic_before_postgres() {
+    let profile = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("guard-panic-setting-{}.json", std::process::id()));
+    let settings = serde_json::json!({
+        "activation_sats": 100, "deposit_seconds": 3600, "finality_seconds": 600,
+        "tenant_seconds": 10800, "pending_limit": 64, "admission_delay_ms": 50,
+        "admission_validity_seconds": 60, "admission_capacity": 256, "source_concurrency": 2,
+        "rate_interval_ms": 1000, "read_limit": 1000, "write_limit": 1000,
+        "created_limit": 100, "spend_limit": 1000000, "ceiling_seconds": 3600,
+        "retention_seconds": 86400, "receipt_seconds": 86400, "listing_age_seconds": 3600,
+        "listing_refresh_seconds": 1800, "account_sweep_seconds": 300, "lightning_floor_sats": 1,
+        "onchain_floor_sats": 20, "confirmation_depth": 2
+    });
+    std::fs::write(&profile, settings.to_string()).expect("write profile fixture");
+    let loopback = std::net::Ipv4Addr::LOCALHOST;
+    let database = std::net::TcpListener::bind((loopback, 0)).expect("reserve fixture port");
+    let port = database.local_addr().expect("fixture address").port();
+    let database_url =
+        format!("host={loopback} port={port} user=app dbname=postgres sslmode=disable");
+
+    for (name, path) in [
+        ("api", env!("CARGO_BIN_EXE_api")),
+        ("engine", env!("CARGO_BIN_EXE_engine")),
+    ] {
+        for setting in [None, Some("0")] {
+            let mut cmd = Command::new(path);
+            cmd.env_clear()
+                .env("PROVISIOND_PROFILE", "local-simulator")
+                .env("PROVISIOND_LOCAL_PARAMETERS", &profile)
+                .env("PROVISIOND_STARTUP_WAIT_MS", "500")
+                .env("PROVISIOND_DATABASE_URL", &database_url)
+                .env("PROVISIOND_STANDBY_NAME", "provisiond_sync")
+                .env("PROVISIOND_STANDBY_ROLE", "replicator")
+                .env("PROVISIOND_STANDBY_ADDRESS", loopback.to_string());
+            if let Some(value) = setting {
+                cmd.env("LEAN_ABORT_ON_PANIC", value);
+            }
+            let output = cmd.output().expect("spawn binary");
+            assert_eq!(output.status.code(), Some(1), "{name} setting={setting:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("guard runtime startup failed with status 3"),
+                "{name} setting={setting:?} stderr={stderr}"
+            );
+        }
+    }
+    std::fs::remove_file(&profile).expect("remove profile fixture");
+}

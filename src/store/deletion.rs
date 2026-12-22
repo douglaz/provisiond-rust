@@ -142,7 +142,45 @@ impl Transaction {
             &rate,
             pricing::wind_seconds(&descriptor)?,
         )?;
-        let funded=self.rows("UPDATE provisiond.machines m SET customer_rate_num=$2::bigint,customer_rate_den=$3::bigint,protected_sats=$4::bigint,runway_until=greatest(transaction_timestamp(),COALESCE((SELECT max(high_water_mark) FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=m.id),transaction_timestamp()))+CASE WHEN $2::bigint>0 THEN floor(greatest(0,COALESCE((SELECT reserved_sats FROM provisiond.commitments WHERE machine_id=m.id AND state='open'),0)-$4::bigint)::numeric*$3::bigint/$2::bigint)::bigint ELSE 0 END*interval '1 second' WHERE m.id=$1::text::uuid RETURNING runway_until>transaction_timestamp()",&[&machine,&price.per_second_num,&price.per_second_den,&price.wind_sats]).await?[0].get(0);
+        // LDG-33, LDG-16, OPS-41, ADR-0033: derive runway_until and abort_date via the compiled
+        // Lean guard inside the advisory-locked transaction using exact UTC transaction_timestamp().
+        let runway_row = self
+            .rows(
+                r#"SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),(SELECT to_char(max(high_water_mark) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=m.id),COALESCE((SELECT reserved_sats FROM provisiond.commitments WHERE machine_id=m.id AND state='open'),0) FROM provisiond.machines m WHERE m.id=$1::text::uuid"#,
+                &[&machine],
+            )
+            .await?
+            .into_iter()
+            .next()
+            .context("machine missing during runway derivation")?;
+        let now = parse_pg_time(&runway_row.get::<_, String>(0))?;
+        let mark = runway_row
+            .get::<_, Option<String>>(1)
+            .map(|s| parse_pg_time(&s))
+            .transpose()?;
+        let reserved: i64 = runway_row.get(2);
+        let (runway_until, funded) = derive_runway_guard(
+            now,
+            mark,
+            reserved,
+            price.wind_sats,
+            price.per_second_num,
+            price.per_second_den,
+        )
+        .await?;
+        let updated = self
+            .rows(
+                "UPDATE provisiond.machines SET customer_rate_num=$2::bigint,customer_rate_den=$3::bigint,protected_sats=$4::bigint,runway_until=$5::text::timestamptz WHERE id=$1::text::uuid RETURNING id",
+                &[
+                    &machine,
+                    &price.per_second_num,
+                    &price.per_second_den,
+                    &price.wind_sats,
+                    &runway_until,
+                ],
+            )
+            .await?;
+        ensure!(updated.len() == 1, "machine missing during runway update");
         Ok(Some(funded))
     }
     /// OPS-45: acknowledge this write-once marker before dispatch; no null guard.
@@ -380,16 +418,25 @@ impl Transaction {
                     &rate,
                     pricing::wind_seconds(&descriptor)?,
                 )?;
-                let exact_num = (i128::from(micros) * i128::from(price.per_second_num)).to_string();
-                let exact_den = (i128::from(price.per_second_den) * 1_000_000).to_string();
-                // Integer division/modulo avoids finite decimal division changing ceil.
-                let arithmetic=self.rows("WITH credit AS (SELECT COALESCE((SELECT credit_num FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=$1::text::uuid AND billing_period=$2),0) n,COALESCE((SELECT credit_den FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=$1::text::uuid AND billing_period=$2),1) d), fraction AS (SELECT n,d,$3::text::numeric*d-n*$4::text::numeric AS n1,$4::text::numeric*d AS d1 FROM credit), debit AS (SELECT *,div(n1,d1)+CASE WHEN mod(n1,d1)>0 THEN 1 ELSE 0 END AS posted FROM fraction) SELECT posted::bigint,(provisiond.reduced_credit(n*$4::text::numeric+posted*d1-$3::text::numeric*d,d1))[1],(provisiond.reduced_credit(n*$4::text::numeric+posted*d1-$3::text::numeric*d,d1))[2],(n>=0 AND n<d) FROM debit",&[&machine,&period,&exact_num,&exact_den]).await?.remove(0);
-                ensure!(
-                    arithmetic.get::<_, bool>(3),
-                    "meter rounding credit out of range"
-                );
-                let computed: i64 = arithmetic.get(0);
-                ensure!(computed >= 0, "negative usage magnitude");
+                // LDG-38: evaluate posted_debit and reduced rounding credit in [0, 1) via the
+                // compiled Lean guard inside the advisory-locked transaction.
+                let credit_row = self
+                    .rows(
+                        "SELECT COALESCE((SELECT credit_num::text FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=$1::text::uuid AND billing_period=$2),'0'),COALESCE((SELECT credit_den::text FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=$1::text::uuid AND billing_period=$2),'1')",
+                        &[&machine, &period],
+                    )
+                    .await?
+                    .remove(0);
+                let credit_num_text: String = credit_row.get(0);
+                let credit_den_text: String = credit_row.get(1);
+                let (computed, next_credit_num, next_credit_den) = meter_step_guard(
+                    micros,
+                    price.per_second_num,
+                    price.per_second_den,
+                    &credit_num_text,
+                    &credit_den_text,
+                )
+                .await?;
                 let commitment=self.rows("SELECT id::text,reserved_sats,version FROM provisiond.commitments WHERE machine_id=$1::text::uuid AND state='open'",&[&machine]).await?;
                 let reserved = commitment.first().map(|r| r.get::<_, i64>(1)).unwrap_or(0);
                 let debit = computed.min(reserved);
@@ -434,7 +481,7 @@ impl Transaction {
                     )
                     .await?;
                 }
-                self.rows("INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark,credit_num,credit_den) VALUES('machine',$1::text::uuid,$2,$3::text::timestamptz,$4::text::numeric,$5::text::numeric) ON CONFLICT(subject_kind,subject_id,billing_period) DO UPDATE SET high_water_mark=EXCLUDED.high_water_mark,credit_num=EXCLUDED.credit_num,credit_den=EXCLUDED.credit_den RETURNING subject_id",&[&machine,&period,&end.to_rfc3339(),&arithmetic.get::<_,String>(1),&arithmetic.get::<_,String>(2)]).await?;
+                self.rows("INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark,credit_num,credit_den) VALUES('machine',$1::text::uuid,$2,$3::text::timestamptz,$4::text::numeric,$5::text::numeric) ON CONFLICT(subject_kind,subject_id,billing_period) DO UPDATE SET high_water_mark=EXCLUDED.high_water_mark,credit_num=EXCLUDED.credit_num,credit_den=EXCLUDED.credit_den RETURNING subject_id",&[&machine,&period,&end.to_rfc3339(),&next_credit_num,&next_credit_den]).await?;
             } else {
                 let window = outage_window.context("retained maximal outage")?;
                 let key = format!("rate_outage:{machine}:{}", window.0.to_rfc3339());
@@ -486,6 +533,91 @@ fn exit_boundary(
     }
 }
 
+/// LDG-33 / LDG-16 / OPS-41 / ADR-0033: compute `runway_until` (UTC RFC3339 microseconds) and
+/// `abort_date` via the compiled Lean `Provisiond.Runway` guard.
+pub(super) async fn derive_runway_guard(
+    now: DateTime<Utc>,
+    mark: Option<DateTime<Utc>>,
+    reserved_sats: i64,
+    protected_sats: i64,
+    rate_num: i64,
+    rate_den: i64,
+) -> Result<(String, bool)> {
+    let now_us =
+        u64::try_from(now.timestamp_micros()).context("transaction timestamp before Unix epoch")?;
+    let mark_us = mark
+        .map(|dt| u64::try_from(dt.timestamp_micros()).context("high-water mark before Unix epoch"))
+        .transpose()?;
+    let reserved = u64::try_from(reserved_sats).context("negative commitment reserved_sats")?;
+    let protected = u64::try_from(protected_sats).context("negative protected_sats")?;
+    let rate_num = u64::try_from(rate_num).context("negative customer_rate_num")?;
+    let rate_den = u64::try_from(rate_den).context("negative customer_rate_den")?;
+    let req = provisiond_guard_ffi::RunwayDeriveRequest::new(
+        now_us, mark_us, reserved, protected, rate_num, rate_den,
+    );
+    let resp = provisiond_guard_ffi::derive_runway_async(&req).await?;
+    let runway_until_us = resp
+        .runway_until_us
+        .to_i64()
+        .context("derived runway_until_us overflowed i64")?;
+    let runway_until = DateTime::<Utc>::from_timestamp_micros(runway_until_us)
+        .context("derived runway_until outside timestamptz range")?;
+    Ok((
+        runway_until.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        resp.abort_date,
+    ))
+}
+
+/// LDG-38: compute `(posted_debit, next_credit_num, next_credit_den)` via the compiled Lean
+/// `Provisiond.Meter` guard with exact reduced rational credit in `[0, 1)`.
+async fn meter_step_guard(
+    micros: i64,
+    rate_num: i64,
+    rate_den: i64,
+    credit_num_text: &str,
+    credit_den_text: &str,
+) -> Result<(i64, String, String)> {
+    ensure!(micros >= 0, "negative elapsed microseconds");
+    ensure!(rate_num >= 0 && rate_den > 0, "invalid customer meter rate");
+    let exact_num = provisiond_guard_ffi::BigNat::from_u128(
+        u128::try_from(micros)? * u128::try_from(rate_num)?,
+    );
+    let exact_den =
+        provisiond_guard_ffi::BigNat::from_u128(u128::try_from(rate_den)? * 1_000_000u128);
+    let credit_num = provisiond_guard_ffi::BigNat::from_decimal(credit_num_text)
+        .map_err(|_| anyhow::anyhow!("meter rounding credit out of range"))?;
+    let credit_den = provisiond_guard_ffi::BigNat::from_decimal(credit_den_text)
+        .map_err(|_| anyhow::anyhow!("meter rounding credit out of range"))?;
+    let req = provisiond_guard_ffi::MeterStepRequest {
+        exact_num,
+        exact_den,
+        credit_num,
+        credit_den,
+    };
+    let resp = provisiond_guard_ffi::meter_step_async(&req)
+        .await
+        .map_err(|err| match err {
+            provisiond_guard_ffi::Error::Domain => {
+                anyhow::anyhow!("meter rounding credit out of range")
+            }
+            other => anyhow::Error::new(other),
+        })?;
+    let computed = resp
+        .posted_debit
+        .to_i64()
+        .context("posted usage debit range")?;
+    ensure!(computed >= 0, "negative usage magnitude");
+    ensure!(
+        computed <= crate::wire::SAFE_INTEGER,
+        "posted usage debit outside wire monetary range"
+    );
+    Ok((
+        computed,
+        resp.next_credit_num.to_decimal(),
+        resp.next_credit_den.to_decimal(),
+    ))
+}
+
 pub(super) fn parse_pg_time(s: &str) -> Result<DateTime<Utc>> {
     let mut s = s.replace(' ', "T");
     if s.ends_with("+00") {
@@ -516,6 +648,50 @@ mod tests {
         assert_eq!(
             exit_boundary("running", Some(expiry), after_grace),
             after_grace
+        );
+    }
+
+    #[tokio::test]
+    async fn ldg33_ops41_derive_runway_guard_handles_subsecond_mark_and_loop_boundary() {
+        let now = DateTime::from_timestamp_micros(1_700_000_000_000_000).unwrap();
+        let mark = DateTime::from_timestamp_micros(1_700_000_000_500_000).unwrap();
+        let (until, abort) = derive_runway_guard(now, Some(mark), 100, 100, 2, 1)
+            .await
+            .unwrap();
+        assert_eq!(parse_pg_time(&until).unwrap(), mark);
+        assert!(abort);
+
+        // OPS-41 loop boundary: reserved=1, prot=0, rate=2/1 -> runway=0, abort=false.
+        let (until, abort) = derive_runway_guard(now, None, 1, 0, 2, 1).await.unwrap();
+        assert_eq!(parse_pg_time(&until).unwrap(), now);
+        assert!(!abort);
+    }
+
+    #[tokio::test]
+    async fn ldg38_meter_step_guard_reduces_credit_and_rejects_out_of_range_credit() {
+        let (posted, cn, cd) = meter_step_guard(500_000, 1, 1, "0", "1").await.unwrap();
+        assert_eq!(posted, 1);
+        assert_eq!(cn, "1");
+        assert_eq!(cd, "2");
+
+        // Second 0.5s consumes the 1/2 credit cleanly -> posted 0, credit 0/1.
+        let (posted, cn, cd) = meter_step_guard(500_000, 1, 1, &cn, &cd).await.unwrap();
+        assert_eq!(posted, 0);
+        assert_eq!(cn, "0");
+        assert_eq!(cd, "1");
+
+        // Out-of-range credit is rejected fail-closed.
+        let err = meter_step_guard(500_000, 1, 1, "1", "1").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("meter rounding credit out of range")
+        );
+        let err = meter_step_guard(500_000, 1, 1, "-1", "2")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("meter rounding credit out of range")
         );
     }
 }
