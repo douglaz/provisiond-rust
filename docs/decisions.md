@@ -7918,6 +7918,15 @@ waiting for the slot when its check ends returns without connecting. The check d
 each other, and the check's end never waits for the writer: both set one atomic flag, the
 writer by a swap, so whichever comes first decides. Dispatch is the writer's claim: a claimed
 message counts as dispatched, and a message not claimed when the check ends is never sent.
+The writer's call bound stops it the same way. Tokio 1.54.1's `Timeout` polls the inner future
+before its timer, so a writer resumed past its bound would claim, queue and write the message in
+the one poll that resumes it. The writer therefore reads the clock before and after the swap and
+refuses at or after its bound, dropping its socket without sending anything, so a claim that goes
+on was made before the bound. The unit test
+`store::message::tests::an_expired_call_claims_and_sends_nothing` holds the writer after a fake
+server's authentication past a 300 ms bound and asserts that nothing was claimed and nothing but
+at most the termination message reached the server; against the earlier writer it failed with
+the claim made and the message's query received after the bound.
 After the claim, `simple_query_raw(...).now_or_never()` encodes the request and the client's
 unbounded channel to its connection accepts it, without waiting for the network. Dispatch
 promises nothing about the wire: the writer polls the connection afterwards, so the request can
@@ -7942,7 +7951,15 @@ or a peer not streaming synchronously fails the check at once (the `ensure!`s in
 `Session::check`), as it did before the message. An acknowledgement that arrives while the
 message is being written admits as soon as it is observed. The writer runs
 on a blocking-pool thread, because authenticating a connection is CPU work that would
-otherwise hold the runtime worker driving the check's timers. The engine's startup fit check
+otherwise hold the runtime worker driving the check's timers. It never enters the trace sink.
+The shipped binaries trace with `println!`, so a writer stalled inside a trace would hold
+stdout's lock while the check's next observation trace waited on it, in a poll the checkout's
+timer cannot interrupt. The writer sends its events through an unbounded channel to a task on
+the check's runtime, which traces them unchanged; that task contends for the sink as any other
+task's trace does. The unit test `the_writer_never_holds_the_trace_sink` holds any trace made
+off the check's runtime thread inside the sink for 1 s and asserts that the check's own trace
+returns within 250 ms and that the writer's events all arrive on the check's runtime; against
+the earlier writer the check's trace waited 994 ms. The engine's startup fit check
 counts the message connection with the lock, observer and startup advance
 (`ENGINE_FIXED_CONNECTIONS`, four), and refuses with "engine pools plus lock, observer,
 startup advance and check message exceed ordinary PostgreSQL capacity". Each API replica's
@@ -7950,12 +7967,13 @@ budget is eight: its three read and four write checkouts and the message connect
 (`store::MESSAGE_CONNECTIONS`, asserted in `entry`'s pool-size test). No deadline, pool
 bound or `synchronous_commit` setting changes.
 
-`STO-7` calls this check "the read-only flush-position check" and `ADR-0045` says "The check
-is a read, not a write". Whether one non-evidence WAL message fits that wording is an open
-specification question; an amendment that would allow it is drafted on the specification's
-`m16a-standby-core-spec` branch and is not pinned here. That draft makes the message
+At the pin, `STO-7` calls this check "the read-only flush-position check" and `ADR-0045` says
+"The check is a read, not a write". The specification amendment that allows the message was
+accepted on 2026-12-22: it amends `STO-7`, `STO-55` and `ADR-0045` so the check may write one
+non-transactional, non-evidence WAL message on a separate, budgeted connection, makes that
 connection the new-connection rule's one exception, with the limits above, and counts it in
-`STO-55`'s budget and the engine's fit check.
+`STO-55`'s budget and the engine's fit check. It is on the specification's
+`m16a-standby-core-spec` branch and is not pinned here yet; the pin follows its merge.
 
 The corrections case `partial_record` places the primary's flush position on a page
 boundary inside a logical message whose tail is unflushed, waits until the walsender has
@@ -8071,7 +8089,9 @@ one-minute load about 30 and 10-second full I/O pressure of 2.6% and 2.8% were r
 `partial_record` at 256 and 252 ms: in one the checked session's own connection took 141 ms of
 the bound, and in the other the standby still reported the last whole record 50 ms after the
 message's 69 ms flushed reply (pvr-erey). A run started under 1% full I/O pressure passed every
-arm, `partial_record` in 89 ms and `message_decided` in 117 ms.
+arm, `partial_record` in 89 ms and `message_decided` in 117 ms. After the deadline claim and the
+trace hand-off, a run under 0.5% full I/O pressure passed every arm, `partial_record` in 116 ms
+and `message_decided` in 107 ms.
 
 The fixture's own standby flush wait (`Harness.wait_for_standby_flush`) follows the same rule
 under one 20 s deadline. Each statement runs under `harness.within`, which takes that absolute
@@ -8081,14 +8101,17 @@ and while the wait still waits; the wait marks itself gone under the same lock a
 The lock is held only to decide, never across a launch, a write or a wait, so a write decided in
 time can happen after the deadline but never holds the wait, and whatever is decided after it is
 never sent. A result that arrives at or after the deadline is discarded. No worker starts once
-no time is left; starting one is scheduler latency, and the wait joins it only for the time left
+no time is left, checked immediately before its start, since building the worker takes time
+too; starting one is scheduler latency, and the wait joins it only for the time left
 after that. At the deadline the wait kills the child if the worker has registered it; a worker
 whose launch returns later kills its child itself without the statement, and reaps it.
 `Harness.cleanup` joins the workers under one 5 s bound (`reap`), records any still launching
 (`statement_workers_unreaped`, which fails the cleanup) and stops the servers anyway. Against
 the earlier `within`, unit tests of the real one failed: a write paused after its decision held
 the wait 0.70 s past the deadline, a worker started with no time left, and teardown with a launch
-stuck past its deadline blocked 9.8 s before stopping anything.
+stuck past its deadline blocked 9.8 s before stopping anything. A later test slows the worker's
+construction past the deadline; against the `within` that checked the clock only before building
+the worker, the worker was still started.
 
 The core case `generation` starts the engine with 15 workers, whose pools (15 workers, one
 read and two periodic checkouts) with the lock, observer and startup advance fill all 21
