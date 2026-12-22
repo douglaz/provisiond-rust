@@ -118,6 +118,9 @@ async fn write(
             .await
             .context("check message connection")?;
         trace(json!({"event":"check_message_connected","kind":kind,"session":session,"elapsed_ms":started.elapsed().as_millis()}));
+        // The isolated test build can hold the writer before it decides
+        // (`check_message_dispatch_gap`), or after it decides and before it queues, under the
+        // lock (`check_message_queue_gap`).
         #[cfg(feature = "store-test-hooks")]
         if super::test_defect("check_message_dispatch_gap") {
             trace(json!({"event":"check_message_dispatch_held","kind":kind,"session":session}));
@@ -127,7 +130,21 @@ async fn write(
         // the request to be encoded and accepted into the connection's queue.
         let queued = {
             let ended = ended.lock().unwrap_or_else(PoisonError::into_inner);
-            (!*ended).then(|| client.simple_query_raw(statement()).now_or_never())
+            (!*ended).then(|| {
+                #[cfg(feature = "store-test-hooks")]
+                let gap = super::test_defect("check_message_queue_gap");
+                #[cfg(feature = "store-test-hooks")]
+                if gap {
+                    trace(json!({"event":"check_message_queue_held","kind":kind,"session":session}));
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                let queued = client.simple_query_raw(statement()).now_or_never();
+                #[cfg(feature = "store-test-hooks")]
+                if gap {
+                    trace(json!({"event":"check_message_queued","kind":kind,"session":session}));
+                }
+                queued
+            })
         };
         let Some(queued) = queued else {
             // The check has ended: close without dispatching the message.

@@ -223,6 +223,16 @@ def message_ack(h):
     h.results.append(dict(test='message-ack', result='pass', target=target, first=first, elapsed=elapsed))
 
 
+def held(p, name):
+    """Wait for the probe to report `name`; its checkout must not end first."""
+    while True:
+        e = p.queue.get(timeout=12)
+        assert e is not None, f'probe output closed before {name}'
+        assert e.get('event') != 'result', (f'checkout ended before {name}', e)
+        if e.get('event') == name:
+            return
+
+
 def message_cancelled(h):
     """STO-7 (D-119): a check that ends while its message connection is between connecting
     and sending stops the message. The test build holds the writer there for 500 ms."""
@@ -233,12 +243,7 @@ def message_cancelled(h):
         mark = len(h.events)
         p = Probe(h, defect='check_message_dispatch_gap')
         p.send('tx_begin')
-        while True:
-            e = p.queue.get(timeout=12)
-            assert e is not None, 'probe output closed before the writer was held'
-            assert e.get('event') != 'result', ('checkout ended before the writer was held', e)
-            if e.get('event') == 'check_message_dispatch_held':
-                break
+        held(p, 'check_message_dispatch_held')
         resume_standby(h, verify=False)
         result = p.result('tx_begin', ok=None)
     finally:
@@ -266,6 +271,42 @@ def message_cancelled(h):
     h.results.append(dict(test='message-cancelled', result='pass'))
 
 
+def message_decided(h):
+    """STO-7 (D-119): the check's end and the dispatch exclude each other. The test build
+    holds the writer for 500 ms after it has decided to dispatch, under the end lock, and
+    before it queues; the check passes during the hold, and its end waits for the dispatch."""
+    from scenarios import pause_standby, resume_standby
+    pause_standby(h)
+    try:
+        h.sql("SELECT pg_logical_emit_message(false,'x','lag',true)")
+        p = Probe(h, defect='check_message_queue_gap')
+        p.send('tx_begin')
+        held(p, 'check_message_queue_held')
+        resume_standby(h, verify=False)
+        result = p.result('tx_begin', ok=None)
+    finally:
+        if h.paused:
+            resume_standby(h, verify=False)
+    h.event('message_decided', result=result)
+    assert result['ok'], result
+    eventually(lambda: message_events(p, 'admission', 'check_message_finished'), seconds=5)
+    events = [e for e in p.events if e.get('event') in ('check_message_queue_held', 'check_observation',
+              'check_message_queued', 'session_admitted', 'check_message_finished')]
+    names = [e['event'] for e in events]
+    passing = [n for n, e in enumerate(events) if e['event'] == 'check_observation' and lsn(e['observed'][6]) >= lsn(e['target'])]
+    # The check passed while the writer was held, and the message was queued before the
+    # check's end let the connection be admitted.
+    assert passing and names.index('check_message_queue_held') < passing[0] < names.index('check_message_queued') \
+        < names.index('session_admitted') < names.index('check_message_finished'), names
+    finished = message_events(p, 'admission', 'check_message_finished')
+    assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
+    eventually(lambda: h.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name='provisiond-check-message'") == '0', seconds=2)
+    p.command('rollback')
+    p.finish()
+    h.identity()
+    h.results.append(dict(test='message-decided', result='pass'))
+
+
 def corrections(h, case=None, defect=None):
     prepare(h)
     if case in (None, 'partial_record', 'check_message', 'deposit_cut', 'message_cancelled'):
@@ -280,6 +321,8 @@ def corrections(h, case=None, defect=None):
         message_paused(h)
     if case in (None, 'message_cancelled', 'check_message'):
         message_cancelled(h)
+    if case in (None, 'message_decided', 'check_message'):
+        message_decided(h)
     if case in (None, 'admission_latency'):
         # Controlled comparison: same cold client/session/settings/admission path;
         # only both proxy socket TCP_NODELAY values change. Retain every sample.
