@@ -35,6 +35,9 @@ def place_partial_record(h):
 MESSAGE = "SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)"
 HELPER = 'provisiond-check-message'
 CHECKOUT_MS = 250  # the fixture's pool checkout bound (STO-55), unchanged
+# STO-55: the probe's `tx_begin` error when the whole checkout reaches its bound.
+CHECKOUT_DEADLINE = ('pool checkout refused before BEGIN: whole pool checkout deadline '
+                     '(waiting/create/admission): deadline has elapsed')
 
 
 def timing(p):
@@ -302,6 +305,29 @@ def hold_before_queue(p):
     assert all(len(e) == 1 for e in events) and ordered(*(e[0] for e in events)), p.events
 
 
+def decided_in_hold(p, result):
+    """CNF-389 (D-119): the checkout returned within its bound, and passed or reached its bound
+    while the writer was held after it claimed the message and before it queued it. A refusal
+    counts only as the checkout deadline's own, stamped (`at_ns`) inside the hold."""
+    # The bound plus the timer's granularity and the session's close or BEGIN after it.
+    assert result['elapsed_ms'] <= CHECKOUT_MS + 50, result
+    hold_before_queue(p)
+    if not result['ok']:
+        assert result['error'] == CHECKOUT_DEADLINE and result['elapsed_ms'] >= CHECKOUT_MS, result
+        [held] = message_events(p, 'admission', 'check_message_queue_held')
+        [queued] = message_events(p, 'admission', 'check_message_queued')
+        assert ordered(held, result, queued), (result, p.events)
+    else:
+        events = by_time(p.events, 'check_message_queue_held', 'check_observation', 'check_message_queued',
+                         'session_admitted')
+        names = [e['event'] for e in events]
+        passing = [n for n, e in enumerate(events) if e['event'] == 'check_observation' and lsn(e['observed'][6]) >= lsn(e['target'])]
+        # The check passed after the writer had claimed the message, and the connection was
+        # admitted while the writer was still held: the check's end did not wait for it.
+        assert passing and names.index('check_message_queue_held') < passing[0] < names.index('session_admitted') \
+            < names.index('check_message_queued'), names
+
+
 def message_cancelled(h):
     """STO-7 (D-119): a check that ends while its message connection is between connecting
     and sending stops the message. The test build holds the writer there for 500 ms."""
@@ -359,23 +385,13 @@ def message_decided(h):
         if h.paused:
             resume_standby(h, verify=False)
     h.event('message_decided', result=result)
-    # The bound plus the timer's granularity and the session's close or BEGIN after it.
-    assert result['elapsed_ms'] <= CHECKOUT_MS + 50, result
     eventually(lambda: message_events(p, 'admission', 'check_message_queue_held')
                and message_events(p, 'admission', 'check_message_finished'), seconds=5)
     finished = message_events(p, 'admission', 'check_message_finished')
     assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
-    hold_before_queue(p)
+    decided_in_hold(p, result)
     assert len(only_message(h, mark)) == 1
     if result['ok']:
-        events = by_time(p.events, 'check_message_queue_held', 'check_observation', 'check_message_queued',
-                         'session_admitted')
-        names = [e['event'] for e in events]
-        passing = [n for n, e in enumerate(events) if e['event'] == 'check_observation' and lsn(e['observed'][6]) >= lsn(e['target'])]
-        # The check passed after the writer had claimed the message, and the connection was
-        # admitted while the writer was still held: the check's end did not wait for it.
-        assert passing and names.index('check_message_queue_held') < passing[0] < names.index('session_admitted') \
-            < names.index('check_message_queued'), names
         p.command('rollback')
     eventually(lambda: h.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name='provisiond-check-message'") == '0', seconds=2)
     p.finish()

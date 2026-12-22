@@ -21,6 +21,12 @@ mod pay_first;
 mod process;
 mod trace;
 use trace::at_ns;
+/// D-119: the process-wide time the store's events carry as `at_ns`, so the test build's probe
+/// can stamp when its own commands end on the same clock.
+#[cfg(feature = "store-test-hooks")]
+pub fn test_at_ns() -> u64 {
+    at_ns()
+}
 mod transport;
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(feature = "store-test-hooks")]

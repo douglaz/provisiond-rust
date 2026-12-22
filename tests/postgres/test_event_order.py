@@ -65,5 +65,36 @@ class Hold(unittest.TestCase):
             corrections.hold_before_queue(Printed(*(writer(n, t) for n, t in inverted.items())))
 
 
+class Decided(unittest.TestCase):
+    """CNF-389: a refused checkout counts only when it reached its bound during the hold."""
+    names = ('check_message_started', 'check_message_queue_held', 'check_message_queued', 'check_message_finished')
+
+    def decided(self, *results):
+        return Printed(*results, *(writer(n, t) for n, t in zip(self.names, (10, 20, 30, 40))))
+
+    @staticmethod
+    def refusal(error, elapsed_ms, at_ns):
+        return {'event': 'result', 'command': 'tx_begin', 'ok': False, 'error': error, 'elapsed_ms': elapsed_ms,
+                'at_ns': at_ns}
+
+    def test_an_unrelated_checkout_error_is_refused(self):
+        refused = self.refusal('driver failed', 42, 25)
+        with self.assertRaises(AssertionError):
+            corrections.decided_in_hold(self.decided(refused), refused)
+
+    def test_a_deadline_refusal_outside_the_hold_is_refused(self):
+        for at_ns in (15, 35):
+            refused = self.refusal(corrections.CHECKOUT_DEADLINE, corrections.CHECKOUT_MS, at_ns)
+            with self.subTest(at_ns=at_ns), self.assertRaises(AssertionError):
+                corrections.decided_in_hold(self.decided(refused), refused)
+
+    def test_a_deadline_refusal_during_the_hold_printed_first_is_kept(self):
+        refused = self.refusal(corrections.CHECKOUT_DEADLINE, corrections.CHECKOUT_MS, 25)
+        p = self.decided(refused)
+        early = corrections.held(p, 'check_message_queue_held')
+        self.assertEqual(early, refused)
+        corrections.decided_in_hold(p, early)
+
+
 if __name__ == '__main__':
     unittest.main()

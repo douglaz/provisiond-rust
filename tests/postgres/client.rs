@@ -293,13 +293,17 @@ fn main() -> anyhow::Result<()> {
                 _ => anyhow::bail!("unknown command"),
             }
         });
-        let elapsed_ms = started.elapsed().as_millis();
+        // D-119: when the command ended, on the clock the store's events carry.
+        let (elapsed_ms, at_ns) = (
+            started.elapsed().as_millis(),
+            provisiond::store::test_at_ns(),
+        );
         match result {
             Ok(value) => emit(
-                json!({"event":"result","command":command,"ok":true,"value":value,"elapsed_ms":elapsed_ms}),
+                json!({"event":"result","command":command,"ok":true,"value":value,"elapsed_ms":elapsed_ms,"at_ns":at_ns}),
             ),
             Err(e) => emit(
-                json!({"event":"result","command":command,"ok":false,"error":format!("{e:#}"),"elapsed_ms":elapsed_ms}),
+                json!({"event":"result","command":command,"ok":false,"error":format!("{e:#}"),"elapsed_ms":elapsed_ms,"at_ns":at_ns}),
             ),
         }
     }
