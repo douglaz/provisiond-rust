@@ -8171,7 +8171,11 @@ arm, `partial_record` in 89 ms and `message_decided` in 117 ms. After the deadli
 trace hand-off, a run under 0.5% full I/O pressure passed every arm, `partial_record` in 116 ms
 and `message_decided` in 107 ms. With the trace writer thread, the deadline guard and the
 `at_ns` ordering, a run passed every arm, `partial_record` in 81 ms, `message_ack` in 90 ms and
-`message_decided` admitted in 75 ms.
+`message_decided` admitted in 75 ms. With the socket's deadline checks, the store writers'
+flush, the failed append, `at_ns` on every check event and the early refusal kept, a run at 33%
+full I/O pressure passed every arm, `partial_record` in 94 ms, `message_ack` in 82 ms and
+`message_decided` admitted in 103 ms, so the early refusal did not occur in it. A store writer
+registered with its process lives until the process stops (pvr-bvfy).
 
 The fixture's own standby flush wait (`Harness.wait_for_standby_flush`) follows the same rule
 under one 20 s deadline. Each statement runs under `harness.within`, which takes that absolute
