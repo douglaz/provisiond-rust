@@ -94,6 +94,10 @@ def eventually(check, seconds=20):
     raise AssertionError(f'condition did not activate within {seconds}s; last={last!r}')
 
 
+# Reserved from a deadline for launching one psql and, after its timeout, killing and reaping it.
+STEP_MARGIN = .5
+
+
 class CommandFailure(AssertionError):
     """A supervised fixture command that exited nonzero (pvr-6qvp).
 
@@ -371,30 +375,36 @@ tcp_keepalives_count = 2
         short, flush one WAL message once so a record the target cuts can complete.
         One 20-second deadline, started before the target is sampled, covers the
         sample, the first observation, the message and the later polling. Each
-        statement gets only the time left; none starts, and no observation counts,
-        once the deadline has passed, and no pause runs past it.
+        statement's timeout is the time left less STEP_MARGIN, which is reserved for
+        launching psql and, after a timeout, killing and reaping it, both outside the
+        timeout; a statement that the margin leaves no time for is not started. A launch
+        or reap slower than the margin can still end a statement late, and then the wait
+        fails rather than counting it: no observation counts once the deadline has
+        passed, and no pause runs past it. A statement that fails or exits nonzero is
+        not an observation, and polling goes on.
         """
         end = time.monotonic() + 20
-        def left():
-            remaining = end - time.monotonic()
+        def left(margin=0):
+            remaining = end - time.monotonic() - margin
             if remaining <= 0:
                 raise AssertionError(f'standby flush of {target} not observed within 20s')
             return remaining
         def sql(statement):
-            result = self.sql(statement, node=primary, timeout=left())
+            result = self.sql(statement, node=primary, timeout=left(STEP_MARGIN))
             left()
             return result
+        failed = (subprocess.SubprocessError, OSError, CommandFailure)
         def reached():
             try:
                 return sql(f"SELECT count(*)=1 FROM pg_stat_replication WHERE application_name='provisiond_sync' AND usename='replicator' AND client_addr='{LOOPBACK}' AND sync_state='sync' AND flush_lsn >= '{target}'::pg_lsn")=='t'
-            except (subprocess.SubprocessError, OSError):
+            except failed:
                 return False
         if target is None:
             target = sql('SELECT pg_current_wal_flush_lsn()')
         if not reached():
             try:
                 sql("SELECT pg_logical_emit_message(false,'provisiond-fixture',''::text,true)")
-            except (subprocess.SubprocessError, OSError):
+            except failed:
                 pass
             while not reached():
                 time.sleep(min(.05, left()))

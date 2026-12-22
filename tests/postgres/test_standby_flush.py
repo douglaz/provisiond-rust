@@ -17,18 +17,23 @@ class Clock:
     def sleep(self,seconds):self.now+=seconds
 
 
-def wait(costs,caught_up_at,target='0/1',later=0.0):
+def wait(costs,caught_up_at,target='0/1',later=0.0,launch=0.0,reap=0.0,refused=()):
     """Statement n takes costs[n] seconds of fixture time, later ones `later`. A statement given
-    less time than it needs times out, as psql under subprocess.run does. Returns the result or
-    the AssertionError, the start time of every statement, and the time at return."""
+    less time than it needs times out, as psql under subprocess.run does: `launch` seconds pass
+    before its timeout starts and `reap` after it kills the child. Statements whose index is in
+    `refused` exit nonzero. Returns the result or the AssertionError, the start time of every
+    statement, and the time at return."""
     clock=Clock();started=[]
     def sql(statement,node='primary',timeout=12):
         cost=costs[len(started)] if len(started)<len(costs) else later
         started.append(clock.now)
+        clock.now+=launch
         if cost>timeout:
-            clock.now+=timeout
+            clock.now+=timeout+reap
             raise subprocess.TimeoutExpired('psql',timeout)
         clock.now+=cost
+        if len(started)-1 in refused:
+            raise harness.CommandFailure(['psql','-p','5432'],SimpleNamespace(returncode=2,stderr='connection to server refused'))
         if 'pg_current_wal_flush_lsn' in statement:return '0/2'
         return 't' if clock.now>=caught_up_at else 'f'
     with patch.object(harness,'time',clock):
@@ -67,6 +72,14 @@ class StandbyFlush(unittest.TestCase):
 
     def test_polling_stops_at_the_deadline(self):
         self.outcome(None,[12,1],caught_up_at=25,later=.01)
+
+    def test_launch_and_reap_stay_inside_the_deadline(self):
+        # Launching a psql and reaping it after its timeout take time outside that timeout.
+        self.outcome(None,[12,12],caught_up_at=25,launch=.01,reap=.01)
+
+    def test_a_refused_message_and_observation_keep_polling(self):
+        # The first observation and the message exit nonzero; the standby then catches up.
+        self.outcome('0/1',[1,1],caught_up_at=3,later=.5,refused=(0,1))
 
 
 if __name__=='__main__':unittest.main()
