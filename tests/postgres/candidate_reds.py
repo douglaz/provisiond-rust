@@ -48,6 +48,7 @@ def controls(root,seed):
                and failures[0].get('message')==assertion and cleanup and cleanup[-1]['result']=='pass')
         records.append(dict(case=case,baseline=BASE,intended_assertion=assertion,**record,
                             result='expected negative demonstration' if valid else 'fail'))
+        if not valid:records[-1]['reason']=[f.get('message') for f in failures]
     return records
 
 

@@ -32,7 +32,7 @@ def lnvps_arguments():
 
 LNVPS_ARGS = lnvps_arguments() if __name__ == '__main__' else None
 
-from harness import Harness, ROOT, source_digest
+from harness import CommandFailure, Harness, ROOT, source_digest
 from runner import BLOCKING_CLEANUP_SECONDS, invocation, invocation_leftovers, worker_slot
 from w5 import snapshot
 from w6 import create, deletion, lost, purchase_counts
@@ -177,6 +177,12 @@ class Journey:
                       file=Path(position.filename).name, line=position.lineno)
         if named:
             record['message'] = str(error)
+        # pvr-6qvp: name the fixture step and command behind a harness failure.
+        caller = next((f for f in reversed(traceback.extract_tb(error.__traceback__))
+                       if Path(f.filename).name != 'harness.py'), position)
+        record['caller'] = f'{Path(caller.filename).name}:{caller.lineno}'
+        if isinstance(error, CommandFailure):
+            record['command'] = error.summary
         self.failures.append(record)
         self.h.event('failure', **record)
 

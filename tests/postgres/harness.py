@@ -92,6 +92,20 @@ def eventually(check, seconds=20):
     raise AssertionError(f'condition did not activate within {seconds}s; last={last!r}')
 
 
+class CommandFailure(AssertionError):
+    """A supervised fixture command that exited nonzero (pvr-6qvp).
+
+    `summary` names the program, its port and whether the client failed to
+    connect, without statement text or values, so sanitized evidence keeps it.
+    """
+    def __init__(self, cmd, result):
+        super().__init__(f'{cmd[0]} exited {result.returncode}: {result.stderr}')
+        port = cmd[cmd.index('-p') + 1] if '-p' in cmd else None
+        self.summary = dict(program=Path(cmd[0]).name, exit_status=result.returncode, port=port,
+                            connection_failure='connection to server' in result.stderr,
+                            connection_timeout='timeout expired' in result.stderr)
+
+
 class Harness:
     def __init__(self, phase, seed):
         cap_check()
@@ -198,8 +212,8 @@ class Harness:
         self.commands.append(dict(command=cmd, exit_status=r.returncode))
         with (self.root / 'commands.log').open('a') as f:
             f.write(json.dumps(cmd)+'\n'+r.stdout+r.stderr+f'\nstatus={r.returncode}\n')
-        if ok:
-            assert r.returncode == 0, f'{cmd[0]} exited {r.returncode}: {r.stderr}'
+        if ok and r.returncode != 0:
+            raise CommandFailure(cmd, r)
         return r
 
     def sql(self, sql, node='primary', role='administrator', ok=True, timeout=12, port=None):
@@ -634,6 +648,25 @@ def main():
         return dispatch(args)
 
 
+def failure_summary(path):
+    """The failed entries a failed child phase recorded, for the parent manifest.
+
+    A phase records scenarios that pass; the controls aggregate records controls
+    and candidate regressions that are expected negative demonstrations.
+    """
+    try:
+        data = json.loads(path.read_text())
+        if 'scenarios' in data:
+            entries, ok = data['scenarios'], 'pass'
+        else:
+            entries, ok = data['controls'] + data.get('candidate_regressions', []), 'expected negative demonstration'
+        if not isinstance(entries, list):
+            raise TypeError('entries are not a list')
+        return [e for e in entries if e.get('result') != ok]
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+        return f'child evidence unreadable: {type(e).__name__}'
+
+
 def dispatch(args):
     if args.phase=='controls':
         from controls import controls
@@ -663,13 +696,7 @@ def dispatch(args):
         # A failed child's reason must survive with the manifest, not only in its own streams.
         for record in results.values():
             if record['exit_status'] != 0:
-                try:
-                    scenarios = json.loads(Path(record['path']).read_text())['scenarios']
-                    if not isinstance(scenarios, list):
-                        raise TypeError('scenarios is not a list')
-                    record['failed_scenarios'] = [s for s in scenarios if s.get('result') != 'pass']
-                except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
-                    record['failed_scenarios'] = f'child evidence unreadable: {type(e).__name__}'
+                record['failed_scenarios'] = failure_summary(Path(record['path']))
         records=[]
         for phase in phases:
             record = results[phase]
