@@ -534,7 +534,7 @@ impl Engine {
             let result = engine.claim_owned(component, slot).await;
             // A missing caller leaves the registered worker and its capacity owned.
             if sender.send(result).is_err() && engine.is_fatal() {
-                std::process::exit(71);
+                engine.process.exit(71);
             }
         })?;
         receiver.await.context("claim owner disappeared")?
@@ -835,7 +835,7 @@ impl Engine {
             // OPS-49/50: delivery is not observation; even a successful send
             // can race cancellation before the waiter polls its fatal result.
             if engine.is_fatal() {
-                std::process::exit(71);
+                engine.process.exit(71);
             }
         })?;
         receiver.await.context("defer owner disappeared")?
@@ -985,7 +985,7 @@ impl Engine {
             ids.join(",")
         ));
         // STO-7: process exit, never dropping a sent COMMIT in a surviving process.
-        std::process::exit(71)
+        self.process.exit(71)
     }
     fn finish_record(
         &self,

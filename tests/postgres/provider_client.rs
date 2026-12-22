@@ -1,17 +1,13 @@
 //! PRV-13b: stop-cost adapter probe on an independently created test-only resource.
 use anyhow::{Context, Result, ensure};
-use provisiond::{
-    engine, entry,
-    store::{Process, Trace},
-    wire,
-};
+use provisiond::{engine, entry, store::Process, wire};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() -> Result<()> {
-    let trace: Trace = Arc::new(|e| println!("{e}"));
-    let mut process = Process::new(trace.clone());
-    let store = entry::local_store(process.clone(), trace)?;
+    // D-119: the process's one trace writer thread prints every event.
+    let mut process = Process::new(Arc::new(|e| println!("{e}")));
+    let store = entry::local_store(process.clone(), process.trace())?;
     store.compatible_schema().await?;
     let args: Vec<_> = std::env::args().collect();
     let result = engine::test_simulator_stop_cost(
@@ -29,7 +25,7 @@ async fn main() -> Result<()> {
                 json!({"confirmed":false,"error":error.downcast_ref::<wire::Error>().context("typed provider failure")?.0})
             }
         };
-        println!("{}", json!({"event":"stop_cost_result","value":value}));
+        process.trace()(json!({"event":"stop_cost_result","value":value}));
     } else {
         ensure!(result?, "stop-cost adapter did not confirm absence");
     }

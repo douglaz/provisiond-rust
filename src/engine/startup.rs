@@ -225,7 +225,7 @@ async fn append(log: Component, event: Value) -> Result<()> {
                 }
             }
         }
-        log.trace(event);
+        log.trace_written(event);
         let _ = written.send(());
     });
     let (finished, ended) = tokio::sync::oneshot::channel();

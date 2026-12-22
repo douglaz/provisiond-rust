@@ -3,10 +3,16 @@ use provisiond::store::{Process, Settings, Store, Trace};
 use serde_json::json;
 use std::{
     io::{self, BufRead, Write},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
+/// The process's trace. The probe's own events and the store's share its one writer thread,
+/// so they reach stdout in the order they were traced (D-119).
+static TRACE: OnceLock<Trace> = OnceLock::new();
 fn emit(value: serde_json::Value) {
+    TRACE.get().expect("process trace")(value);
+}
+fn print(value: serde_json::Value) {
     println!("{value}");
     io::stdout().flush().unwrap();
 }
@@ -19,8 +25,9 @@ fn request_runtime() -> tokio::runtime::Runtime {
 }
 fn main() -> anyhow::Result<()> {
     let mut runtime = Some(request_runtime());
-    let trace: Trace = Arc::new(emit);
-    let mut process = Process::new(trace.clone());
+    let mut process = Process::new(Arc::new(print));
+    let trace = process.trace();
+    TRACE.set(trace.clone()).ok().expect("one process");
     let mut config: tokio_postgres::Config = std::env::var("STORE_CONNECTION")?.parse()?;
     config.application_name("store_probe");
     let settings = Settings {
@@ -57,7 +64,7 @@ fn main() -> anyhow::Result<()> {
         }
         if command == "process_exit" {
             emit(json!({"event":"process_exit_requested","unresolved":true}));
-            std::process::exit(74);
+            process.exit(74);
         }
         // STO-7: keep the process, Store and observer alive while destroying
         // every request-runtime resource, including its reactor.
@@ -95,7 +102,7 @@ fn main() -> anyhow::Result<()> {
                     let outcome=receipt.take().unwrap().wait().await?;
                     if command=="assert_unacknowledged" && outcome==provisiond::store::CommitOutcome::Acknowledged {
                         emit(json!({"event":"assertion_failure","assertion":"replication warning must not acknowledge"}));
-                        std::process::exit(43);
+                        process.exit(43);
                     }
                     Ok(json!({"outcome":outcome.label(),"detail":format!("{outcome:?}")}))
                 }
@@ -114,7 +121,7 @@ fn main() -> anyhow::Result<()> {
                 "assert_retained" => {
                     if store.write_checked_out()!=1 {
                         emit(json!({"event":"assertion_failure","assertion":"original write checkout retained","checked_out":store.write_checked_out()}));
-                        std::process::exit(42);
+                        process.exit(42);
                     }
                     let error=store.write_session().await.err().expect("write must be refused at checkout");
                     anyhow::ensure!(error.to_string().contains("waiting"),"refusal was not pool capacity: {error}");
@@ -314,7 +321,7 @@ fn main() -> anyhow::Result<()> {
         };
         if let Err(error) = p.shutdown(bound).await {
             emit(json!({"event":"stop_bound_expired","unresolved":true,"error":error.to_string()}));
-            std::process::exit(75);
+            p.exit(75);
         }
         Ok(())
     })

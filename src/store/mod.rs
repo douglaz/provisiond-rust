@@ -19,6 +19,7 @@ pub(crate) use reconciliation::Resolution;
 pub mod migration;
 mod pay_first;
 mod process;
+mod trace;
 mod transport;
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(feature = "store-test-hooks")]
@@ -38,7 +39,8 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::{AsyncMessage, Client, Config, NoTls, SimpleQueryMessage};
 
-/// Structured observations. Callbacks must not block or panic; never log credentials.
+/// Structured observations. Callbacks must not panic; never log credentials. A store calls its
+/// sink only from its trace writer's thread (D-119).
 pub type Trace = Arc<dyn Fn(Value) + Send + Sync>;
 
 /// Provisional OVR-19 values; deployment parameter selection remains D-6/W8.
@@ -258,6 +260,7 @@ pub struct Store {
     consumer: Consumer,
     settings: Settings,
     trace: Trace,
+    writer: trace::Writer,
     process: Arc<Process>,
     manager: Manager,
     accounting: Option<Arc<accounting::Accounting>>,
@@ -287,6 +290,9 @@ impl Store {
     /// STO-55: pools sized from the stated concurrency plus one checkout per periodic
     /// component, each share reserved. This handle checks out for the ordinary consumers;
     /// `periodic` gives the handle that checks out from the reservation.
+    ///
+    /// D-119: `trace` is the process's (`Process::trace`), or a sink this store then gives its
+    /// own trace writer thread. Either way no check calls a sink on its own thread.
     pub fn sized(
         settings: Settings,
         process: Arc<Process>,
@@ -296,6 +302,12 @@ impl Store {
     ) -> Result<Self> {
         settings.validate()?;
         ensure!(read.stated > 0 && write.stated > 0, "empty pool budget");
+        let writer = if std::ptr::addr_eq(Arc::as_ptr(&trace), Arc::as_ptr(&process.trace())) {
+            process.writer().clone()
+        } else {
+            trace::Writer::new(trace)
+        };
+        let trace = writer.trace();
         let manager = Manager {
             settings: settings.clone(),
             process: process.clone(),
@@ -311,6 +323,7 @@ impl Store {
             manager,
             settings,
             trace,
+            writer,
             process,
             accounting: None,
             read_failure: Arc::new(Mutex::new(Streak::default())),
@@ -333,6 +346,7 @@ impl Store {
             consumer,
             settings: self.settings.clone(),
             trace: self.trace.clone(),
+            writer: self.writer.clone(),
             process: self.process.clone(),
             manager: self.manager.clone(),
             accounting: self.accounting.clone(),

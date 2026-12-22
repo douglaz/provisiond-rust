@@ -51,12 +51,13 @@ impl Drop for End {
 /// `End`, when the check ends, stops the message unless it has already been dispatched. A store
 /// holds at most one message connection, through `slot`, from before it connects until its
 /// client is closed; the client is closed after the server's reply to what it sent, or at
-/// the call bound. Authentication is CPU work, so the writer runs on a blocking-pool thread
-/// rather than on the worker that drives the check's timers.
+/// the call bound.
 ///
-/// The writer never enters the trace sink, which is a lock (stdout's, for the shipped
-/// binaries): it hands its events to a task on the check's runtime, which traces them. A writer
-/// stalled on its own thread therefore holds nothing the check's traces wait for.
+/// The writer runs on its own thread and runtime, so authentication's CPU work and the
+/// writer's I/O never run on the check's runtime, and dropping that runtime neither stops the
+/// writer nor waits for it. `trace` is the store's, which hands each event to the trace
+/// writer thread (D-119): the writer never enters the sink, so it holds nothing the check's
+/// traces wait for.
 pub(super) fn spawn(
     settings: Settings,
     trace: Trace,
@@ -64,24 +65,37 @@ pub(super) fn spawn(
     session: i32,
     kind: String,
 ) -> End {
-    let (events, mut handed) = tokio::sync::mpsc::unbounded_channel();
-    drop(tokio::spawn(async move {
-        while let Some(event) = handed.recv().await {
-            trace(event);
-        }
-    }));
-    let trace: Trace = Arc::new(move |event| drop(events.send(event)));
     let decided = Arc::new(AtomicBool::new(false));
     let (wake, woken) = oneshot::channel();
-    let runtime = tokio::runtime::Handle::current();
     let claim = decided.clone();
-    drop(tokio::task::spawn_blocking(move || {
-        runtime.block_on(write(settings, trace, slot, session, kind, claim, woken))
-    }));
+    let (failed, label) = (trace.clone(), kind.clone());
+    let started = std::thread::Builder::new()
+        .name("check-message".into())
+        .spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => {
+                    runtime.block_on(write(settings, trace, slot, session, kind, claim, woken));
+                }
+                Err(error) => unstarted(&trace, session, &kind, &error),
+            }
+        });
+    if let Err(error) = started {
+        unstarted(&failed, session, &label, &error);
+    }
     End {
         decided,
         _wake: wake,
     }
+}
+
+/// A writer that could not start sends nothing and reports it as a finished message.
+fn unstarted(trace: &Trace, session: i32, kind: &str, error: &std::io::Error) {
+    trace(
+        json!({"event":"check_message_finished","kind":kind,"session":session,"dispatched":false,"error":format!("check message writer not started: {error}")}),
+    );
 }
 
 async fn write(
@@ -296,41 +310,56 @@ mod tests {
         );
     }
 
-    /// STO-7 (D-119): the check never waits on anything the message connection holds. A trace
-    /// sink is a lock (stdout's, for the shipped binaries); the writer's events reach it on the
-    /// check's runtime, so a writer stalled while holding it cannot exist and the check's own
-    /// trace returns within the checkout bound.
-    #[tokio::test]
-    async fn the_writer_never_holds_the_trace_sink() {
+    /// The trace a store gives its checks and their message writer.
+    fn store_trace(sink: Trace) -> Trace {
+        super::super::trace::Writer::new(sink).trace()
+    }
+
+    /// A sink that takes one lock for every event and, whichever thread calls it, holds it for
+    /// 1 s on each `check_message_*` event. It records every event.
+    fn stalling_sink(log: &Arc<std::sync::Mutex<Vec<Value>>>) -> Trace {
+        let log = log.clone();
+        Arc::new(move |event: Value| {
+            let mut log = log.lock().unwrap();
+            if event["event"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("check_message"))
+            {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            log.push(event);
+        })
+    }
+
+    /// A server that accepts one connection and never answers: only the deadline ends a call.
+    async fn silent_server() -> SocketAddr {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let address = listener.local_addr().unwrap();
-        let _server = tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let _held = listener.accept().await;
             std::future::pending::<()>().await;
-        });
-        let check = std::thread::current().id();
-        let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (entered, started) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let trace: Trace = {
-            let (sink, entered, started) = (sink.clone(), entered.clone(), started.clone());
-            Arc::new(move |event: Value| {
-                let mut sink = sink.lock().unwrap();
-                // Any other thread is held inside the sink for 1 s.
-                let here = std::thread::current().id() == check;
-                if !here {
-                    entered.store(true, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(1000));
-                }
-                started.fetch_or(event["event"] == "check_message_started", Ordering::SeqCst);
-                sink.push((event["event"].as_str().unwrap_or_default().to_owned(), here));
-            })
-        };
-        let bound = Duration::from_millis(250);
+        }));
+        address
+    }
+
+    /// The writer's events as (event, error), in the order the sink received them.
+    fn writer_events(log: &[Value]) -> Vec<(Value, Value)> {
+        log.iter()
+            .filter(|e| e["event"].as_str().unwrap().starts_with("check_message"))
+            .map(|e| (e["event"].clone(), e["error"].clone()))
+            .collect()
+    }
+
+    /// STO-7 (D-119): the check never waits on a sink the message writer's diagnostics hold.
+    /// While the writer reports into a sink that stalls 1 s on each of its events, each check
+    /// step (a 20 ms timer and one observation trace) stays within the 250 ms checkout bound,
+    /// and every event still arrives, unchanged and in order.
+    async fn the_check_never_waits_for_the_writers_sink() {
+        let log = Arc::default();
+        let trace = store_trace(stalling_sink(&log));
+        let address = silent_server().await;
         let _end = spawn(
             settings(address, Duration::from_millis(300)),
             trace.clone(),
@@ -338,47 +367,95 @@ mod tests {
             1,
             "admission".into(),
         );
-        // Wait until the writer has traced its start, wherever that happens.
-        let waited = Instant::now();
-        while !entered.load(Ordering::SeqCst) && !started.load(Ordering::SeqCst) {
-            assert!(
-                waited.elapsed() < Duration::from_secs(2),
-                "the writer never started"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut longest = Duration::ZERO;
+        for n in 0..30 {
+            let step = Instant::now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trace(json!({"event":"check_observation","n":n}));
+            longest = longest.max(step.elapsed());
         }
-        // The check's next observation trace.
-        let traced = Instant::now();
-        trace(json!({"event":"check_observation"}));
-        let took = traced.elapsed();
         assert!(
-            took < bound,
-            "the check's trace waited {took:?} for the sink"
+            longest < Duration::from_millis(250),
+            "a check step took {longest:?}"
         );
-        while !sink
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(event, _)| event == "check_message_finished")
-        {
+        let waited = Instant::now();
+        while log.lock().unwrap().len() < 32 {
             assert!(
-                waited.elapsed() < Duration::from_secs(2),
-                "the writer never finished"
+                waited.elapsed() < Duration::from_secs(5),
+                "events lost: {:?}",
+                log.lock().unwrap()
             );
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // The writer's events are unchanged, and none was traced off the check's runtime.
-        let events = sink.lock().unwrap().clone();
-        let writer: Vec<_> = events
+        let log = log.lock().unwrap().clone();
+        let observed: Vec<_> = log
             .iter()
-            .filter(|(event, _)| event.starts_with("check_message"))
+            .filter(|e| e["event"] == "check_observation")
+            .map(|e| e["n"].clone())
             .collect();
+        assert_eq!(observed, (0..30).map(Value::from).collect::<Vec<_>>());
         assert_eq!(
-            writer,
+            writer_events(&log),
             [
-                &("check_message_started".to_owned(), true),
-                &("check_message_finished".to_owned(), true)
+                (json!("check_message_started"), Value::Null),
+                (
+                    json!("check_message_finished"),
+                    json!("check message call deadline")
+                )
             ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_current_thread_check_never_waits_for_the_writers_sink() {
+        the_check_never_waits_for_the_writers_sink().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_multithreaded_check_never_waits_for_the_writers_sink() {
+        the_check_never_waits_for_the_writers_sink().await;
+    }
+
+    /// STO-7 (D-119): dropping the check's runtime discards none of the writer's events and
+    /// does not wait for the sink. The runtime never yields after the writer starts, so
+    /// nothing on it can have delivered an event before it is dropped.
+    #[test]
+    fn dropping_the_runtime_keeps_every_writer_event() {
+        let log = Arc::default();
+        let trace = store_trace(stalling_sink(&log));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let end = runtime.block_on(async {
+            let address = silent_server().await;
+            let end = spawn(
+                settings(address, Duration::from_millis(300)),
+                trace,
+                Arc::new(Semaphore::new(1)),
+                1,
+                "admission".into(),
+            );
+            std::thread::sleep(Duration::from_millis(200));
+            end
+        });
+        drop(end);
+        let dropping = Instant::now();
+        drop(runtime);
+        let took = dropping.elapsed();
+        let waited = Instant::now();
+        while writer_events(&log.lock().unwrap()).len() < 2 {
+            assert!(
+                waited.elapsed() < Duration::from_secs(5),
+                "events lost: {:?}",
+                log.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(took < Duration::from_millis(250), "the drop took {took:?}");
+        assert_eq!(
+            writer_events(&log.lock().unwrap())[0],
+            (json!("check_message_started"), Value::Null)
         );
     }
 

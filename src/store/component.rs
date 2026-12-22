@@ -163,6 +163,12 @@ impl Component {
     pub(crate) fn trace(&self, value: serde_json::Value) {
         (self.store.trace)(value);
     }
+    /// Traces `value` and returns once the sink has taken it, however long that takes: the
+    /// caller bounds the wait (OPS-15's startup append).
+    pub(crate) fn trace_written(&self, value: serde_json::Value) {
+        (self.store.trace)(value);
+        self.store.writer.flush_blocking(None);
+    }
     /// How long the server lets a transaction sit between statements before it ends it.
     pub(crate) fn idle_transaction(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.store.settings.idle_transaction_ms.into())

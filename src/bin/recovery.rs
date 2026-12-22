@@ -1,9 +1,6 @@
 //! STO-13/54/56: separate operator entry; deployment owns stop/fence prerequisites.
 use anyhow::{Context, Result, ensure};
-use provisiond::{
-    entry, recovery,
-    store::{Process, Trace},
-};
+use provisiond::{entry, recovery, store::Process};
 use std::{
     fs::OpenOptions,
     io::Write,
@@ -40,7 +37,8 @@ async fn main() {
         });
     }
     // STO-54/56: the supervised pre-lock actor publishes into the engine's log.
-    let trace: Trace = Arc::new(move |v| {
+    // D-119: the process's one trace writer thread runs this sink.
+    let mut process = Process::new(Arc::new(move |v| {
         if supervised {
             println!("{v}");
         }
@@ -50,15 +48,14 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-    });
+    }));
     let print_result = |row: serde_json::Value| {
         if !supervised {
             println!("{row}");
         }
     };
-    let mut process = Process::new(trace.clone());
     let result: Result<()> = async {
-        let store = entry::local_store(process.clone(), trace)?;
+        let store = entry::local_store(process.clone(), process.trace())?;
         store.compatible_schema_for("recovery").await?;
         let args = std::env::args().skip(1).collect::<Vec<_>>();
         match args.first().map(String::as_str) {
@@ -117,11 +114,12 @@ async fn main() {
         entry::alarm("recovery", &format!("recovery unavailable: {error:#}"), 0);
         eprintln!("provisiond recovery: {error:#}");
     }
-    let Some(owner) = Arc::get_mut(&mut process) else {
-        std::process::exit(1);
-    };
+    if Arc::strong_count(&process) > 1 {
+        process.exit(1);
+    }
+    let owner = Arc::get_mut(&mut process).expect("sole process owner");
     let shutdown = owner.shutdown(Duration::from_secs(1)).await;
     if result.is_err() || shutdown.is_err() {
-        std::process::exit(1);
+        process.exit(1);
     }
 }

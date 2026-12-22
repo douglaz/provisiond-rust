@@ -1,5 +1,5 @@
 //! STO-7: connection drivers have an explicitly retained process lifetime.
-use super::Trace;
+use super::{Trace, trace::Writer};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
     future::Future,
@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -26,7 +26,11 @@ pub struct Process {
     thread: Option<thread::JoinHandle<()>>,
     done: Arc<AtomicBool>,
     pub(crate) accepting: Arc<AtomicBool>,
+    writer: Writer,
 }
+
+/// How long `exit` lets the trace writer take the events already handed to it.
+const EXIT_FLUSH_BOUND: Duration = Duration::from_millis(500);
 
 /// Abort before unwinding can discard any other supervised owner/checkout.
 pub(super) struct AbortOnPanic;
@@ -39,7 +43,11 @@ impl Drop for AbortOnPanic {
 }
 
 impl Process {
-    pub fn new(trace: Trace) -> Arc<Self> {
+    /// `sink` receives every event traced through `trace()`, on the process's one trace writer
+    /// thread and never on a caller's thread (D-119).
+    pub fn new(sink: Trace) -> Arc<Self> {
+        let writer = Writer::new(sink);
+        let trace = writer.trace();
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let done = Arc::new(AtomicBool::new(false));
         let finished = done.clone();
@@ -77,7 +85,25 @@ impl Process {
             thread: Some(handle),
             done,
             accepting: Arc::new(AtomicBool::new(true)),
+            writer,
         })
+    }
+
+    /// The process's trace: it hands each event to the trace writer and never blocks. A store
+    /// given this trace shares the writer, so one process's events keep one order (D-119).
+    pub fn trace(&self) -> Trace {
+        self.writer.trace()
+    }
+
+    pub(super) fn writer(&self) -> &Writer {
+        &self.writer
+    }
+
+    /// Exits the process once the sink has taken the events already traced, or after a short
+    /// bound if it has not. Live work is not unwound.
+    pub fn exit(&self, code: i32) -> ! {
+        self.writer.flush_blocking(Some(EXIT_FLUSH_BOUND));
+        std::process::exit(code)
     }
 
     pub(crate) fn submit(
@@ -110,8 +136,11 @@ impl Process {
     }
 
     /// OPS-21 lifecycle fixture support. Drop stores first. Expiry does not abort
-    /// tasks or release ownership: the process owner must then exit the process.
+    /// tasks or release ownership: the process owner must then exit the process. Within the
+    /// same bound the sink then takes every event traced before; a stalled sink holds the
+    /// stop no longer than the bound (D-119).
     pub async fn shutdown(&mut self, bound: Duration) -> anyhow::Result<()> {
+        let started = Instant::now();
         self.accepting.store(false, Ordering::Release);
         let _ = self.sender.send(Job::Stop);
         tokio::time::timeout(bound, async {
@@ -126,6 +155,11 @@ impl Process {
         if self.thread.take().expect("shutdown once").join().is_err() {
             std::process::abort();
         }
+        let left = bound.saturating_sub(started.elapsed());
+        anyhow::ensure!(
+            self.writer.flush(left).await,
+            "trace output not written at process stop bound"
+        );
         Ok(())
     }
 }
@@ -135,5 +169,60 @@ impl Drop for Process {
         if self.thread.is_some() {
             std::process::abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+
+    fn recording(stall: Duration) -> (Trace, Arc<Mutex<Vec<Value>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        let sink: Trace = Arc::new(move |event| {
+            std::thread::sleep(stall);
+            seen.lock().unwrap().push(event);
+        });
+        (sink, log)
+    }
+
+    /// D-119: a clean stop writes every event traced before it, in order.
+    #[tokio::test]
+    async fn shutdown_writes_every_traced_event() {
+        let (sink, log) = recording(Duration::ZERO);
+        let mut process = Process::new(sink);
+        let trace = process.trace();
+        for n in 0..100 {
+            trace(json!({ "n": n }));
+        }
+        Arc::get_mut(&mut process)
+            .unwrap()
+            .shutdown(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let log = log.lock().unwrap().clone();
+        let mut expected: Vec<_> = (0..100).map(|n| json!({ "n": n })).collect();
+        expected.push(json!({"event":"supervisor_drained"}));
+        assert_eq!(log, expected);
+    }
+
+    /// D-119: a stalled sink holds the stop no longer than its bound.
+    #[tokio::test]
+    async fn shutdown_keeps_its_bound_on_a_stalled_sink() {
+        let (sink, _log) = recording(Duration::from_secs(1));
+        let mut process = Process::new(sink);
+        let trace = process.trace();
+        trace(json!({}));
+        trace(json!({}));
+        let stopping = Instant::now();
+        let stopped = Arc::get_mut(&mut process)
+            .unwrap()
+            .shutdown(Duration::from_millis(200))
+            .await;
+        let took = stopping.elapsed();
+        assert!(stopped.is_err());
+        assert!(took < Duration::from_millis(300), "{took:?}");
     }
 }
