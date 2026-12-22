@@ -77,8 +77,15 @@ class Decided(unittest.TestCase):
         return {'event': 'result', 'command': 'tx_begin', 'ok': False, 'error': error, 'elapsed_ms': elapsed_ms,
                 'at_ns': at_ns}
 
-    def test_an_unrelated_checkout_error_is_refused(self):
-        refused = self.refusal('driver failed', 42, 25)
+    def test_an_unrelated_error_at_the_bound_during_the_hold_is_refused(self):
+        # Only the error is wrong: the time and the stamp would pass.
+        refused = self.refusal('driver failed', corrections.CHECKOUT_MS, 25)
+        with self.assertRaises(AssertionError):
+            corrections.decided_in_hold(self.decided(refused), refused)
+
+    def test_a_deadline_refusal_before_the_bound_during_the_hold_is_refused(self):
+        # Only the time is wrong: the error and the stamp would pass.
+        refused = self.refusal(corrections.CHECKOUT_DEADLINE, corrections.CHECKOUT_MS - 1, 25)
         with self.assertRaises(AssertionError):
             corrections.decided_in_hold(self.decided(refused), refused)
 
