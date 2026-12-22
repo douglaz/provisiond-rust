@@ -109,7 +109,7 @@ pub struct Manager {
     process: Arc<Process>,
     trace: Trace,
     /// D-119: at most one check message connection per store at a time.
-    message_slot: Arc<Semaphore>,
+    message_slot: Arc<message::Slot>,
 }
 type Pool = managed::Pool<Manager>;
 
@@ -312,7 +312,7 @@ impl Store {
             settings: settings.clone(),
             process: process.clone(),
             trace: trace.clone(),
-            message_slot: Arc::new(Semaphore::new(MESSAGE_CONNECTIONS)),
+            message_slot: Arc::default(),
         };
         let read = Partition::new(&manager, read, settings.checkout_bound)?;
         let write = Partition::new(&manager, write, settings.checkout_bound)?;
@@ -487,7 +487,7 @@ pub struct Session {
     notices: Arc<Mutex<Diagnostics>>,
     close_driver: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     tainted: AtomicBool,
-    message_slot: Arc<Semaphore>,
+    message_slot: Arc<message::Slot>,
 }
 impl managed::Manager for Manager {
     type Type = Session;
