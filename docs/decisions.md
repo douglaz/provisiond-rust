@@ -5804,10 +5804,16 @@ receipt can be lost at expiry. Retained history remains available to incident re
 Each local API replica now has three read and four write checkouts. The stated request
 concurrency stays one on each pool. The third periodic write checkout is for the settlement
 sighting retry under [STO-55](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L291).
-With three workers, the engine's D-94 budget is eight steady and nine at startup. The API
-uses seven. The conservative total of eighteen includes two for an offline migrator and its
-waiting runner. This leaves three of the local profile's twenty-one ordinary slots for operator,
-fixture and replication-test headroom.
+With its store's check-message connection (D-119), each API replica uses eight ordinary
+connections: three read and four write checkouts and the message connection. With three workers,
+the engine's D-94 budget is nine steady (six pool checkouts, the lock, the observer and the
+message connection) and ten at startup, with the transient startup advance. Running components
+therefore use eighteen of the local profile's twenty-one ordinary slots, leaving three for
+operator, fixture and replication-test headroom. The offline migrator and its waiting runner
+count four, one session and one message connection each; the offline release procedure stops
+every component before they run, so they are budgeted against the same twenty-one with no
+component running rather than added to the eighteen. A message connection's backend that
+outlives its client is a residual backend outside these counts (D-119).
 
 Exclude zero-confirmation broadcasts from durable capture. A mint or an unmined broadcast
 allocates no follow row. Each row represents one mined output, including when a single transaction
@@ -7903,12 +7909,15 @@ outside the module reaches its client, it sends no statement but that one messag
 takes the store's statement timeout, `default_transaction_read_only = on` and the
 application name `provisiond-check-message` as connection parameters. A store holds at most
 one, through a one-permit slot taken before it connects and released after its client is
-closed. The check does not wait for it. When the check ends first, the connection stops only
-before it sends the message: a connection still authenticating finishes, then closes without
-sending, and a message already sent is let finish. The client then terminates an idle
-backend, so successive message connections do not overlap; only a connection attempt or
-message that the store's call bound cuts off can leave a backend after its client, which
-STO-55's residual-backend rule covers. The message is non-transactional,
+closed. The check does not wait for it. The check's end and the message's dispatch exclude
+each other: the writer queues the message under a lock that the check's end also takes, so the
+message is either queued before the check ends or never sent. A connection still
+authenticating when the check ends finishes, then closes without sending, and a message already
+queued is let finish. Closing the client sends the termination message and does not wait for
+the backend to exit, so a backend can outlive its client after any close, briefly after a reply
+and longer when the store's call bound cuts off a connection attempt or message, and can
+overlap the next message connection; STO-55's residual-backend rule covers it, outside the
+budget's one message connection per store. The message is non-transactional,
 assigns no transaction ID, writes no COMMIT record and changes no table; PostgreSQL 18.7
 accepts it with `default_transaction_read_only = on` and `wal_level = replica`, and
 `PUBLIC` may execute it. Its flush completes every record before it, including one the
@@ -7920,7 +7929,9 @@ on a blocking-pool thread, because authenticating a connection is CPU work that 
 otherwise hold the runtime worker driving the check's timers. The engine's startup fit check
 counts the message connection with the lock, observer and startup advance
 (`ENGINE_FIXED_CONNECTIONS`, four), and refuses with "engine pools plus lock, observer,
-startup advance and check message exceed ordinary PostgreSQL capacity". No deadline, pool
+startup advance and check message exceed ordinary PostgreSQL capacity". Each API replica's
+budget is eight: its three read and four write checkouts and the message connection
+(`store::MESSAGE_CONNECTIONS`, asserted in `entry`'s pool-size test). No deadline, pool
 bound or `synchronous_commit` setting changes.
 
 `STO-7` calls this check "the read-only flush-position check" and `ADR-0045` says "The check
@@ -7968,7 +7979,7 @@ checked session made no observation while that authentication ran, and three of 
 creation of the checked connection itself. On the blocking-pool thread polling continued about every 22 ms during
 the connection, and three of three runs passed in 85, 112 and 126 ms.
 
-The corrections case `check_message` runs four arms. `partial_record` and `deposit_cut`
+The corrections case `check_message` runs five arms. `partial_record` and `deposit_cut`
 place a cut record before the admission check and before a deposit read's check, the read
 reusing an admitted session so its own check meets the cut. Each asserts, through the
 harness proxy, that the message connection sent exactly one statement, the message; through
@@ -7986,6 +7997,27 @@ pg_catalog.pg_logical_emit_message(...)`) and `message_ack` at "checkout ended b
 message was held", the checkout refused at the whole pool checkout deadline. With it,
 `python3 tests/postgres/harness.py --phase corrections --case check_message --jobs 1 --seed 20261124`
 exited 0: the admission checkout passed in 86 ms and the held-message checkout in 80 ms.
+
+The cut arms also assert that the check passed on a later observation of the designated
+synchronous walsender at or beyond the original target, never on the first, short one. A
+failed check traces `check_failed` with its kind, session, elapsed time and whether its bound
+expired, and `message_paused` asserts from it that the first attempt was refused by its own
+check at the 3 s check bound, after its message finished, and that every message connection
+in the arm sent only the message. Two demonstration faults, never committed, show what the
+earlier assertions missed: an admission check that passed 150 ms after its message without
+observing again let `partial_record` pass the earlier assertions and fail the later-observation
+one, and a deposit-read check that failed with an unrelated error 300 ms after its message let
+`message_paused` pass the earlier assertions and fail at `deadline: false`, 302 ms.
+
+The fifth arm, `message_cancelled`, uses a test build that holds the writer for 500 ms after it
+connects and before it decides whether to send. It pauses the receiver, starts a checkout, and
+resumes the receiver once the writer reports the hold, so the check passes while the writer is
+held. It asserts that the checkout succeeded, that the writer then finished without sending
+(`sent: false`), that no message statement reached the harness proxy and no `provisiond`
+message reached the WAL, and that no message backend remains. With the same hold placed in
+the earlier writer's gap between its test for the check's end and its dispatch, the arm
+exited 1: the writer sent the message after admission (`sent: true`, 560 ms). With the lock,
+`--case check_message` exited 0 with all five arms; the paused arm's check failed at 3001 ms.
 
 The core case `generation` starts the engine with 15 workers, whose pools (15 workers, one
 read and two periodic checkouts) with the lock, observer and startup advance fill all 21

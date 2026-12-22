@@ -195,7 +195,9 @@ The startup-lock keepalives explicitly share the local pooled values (idle 2 s, 
 count 2), validated and observed on the dedicated session; D-6 remains Open for production.
 Engine startup also requires `PROVISIOND_STARTUP_WAIT_MS`, an integer in 1..2147483647;
 its local worker count is `PROVISIOND_WORKERS` (default 3). Startup budgets its pools, lock,
-dedicated observer, transient generation session and check-message connection (D-119).
+dedicated observer, transient generation session and check-message connection (D-119). Each API
+replica uses eight ordinary connections: three read and four write checkouts and its
+check-message connection.
 These are local fixture values,
 not a production deployment configuration.
 
