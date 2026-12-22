@@ -742,6 +742,7 @@ class StartupTests(unittest.TestCase):
                         ADD COLUMN rejected_lnvps_credentials text[] NOT NULL DEFAULT '{}';
                     DROP TRIGGER recovery_attestations_guarded ON provisiond.recovery_incidents;
                     DROP FUNCTION provisiond.guard_recovery_attestations();
+                    DROP FUNCTION provisiond.recovery_attestation_has_reference(jsonb);
                     DELETE FROM provisiond.schema_migrations WHERE version>=14""")
                 h.sql(f"""DELETE FROM provisiond.offer_listings;
                     DELETE FROM provisiond.provider_account_status; DELETE FROM provisiond.provider_accounts;
