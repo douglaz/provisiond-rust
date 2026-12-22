@@ -100,25 +100,32 @@ def within(cmd, statement, env, end, workers):
     """Run `cmd` with `statement` on its standard input, waiting until monotonic time `end`
     at most (STO-7 fixture, D-119). Returns the completed process; raises TimeoutExpired.
 
-    The wait joins its worker for the time left before `end`, measured after the worker has
-    started, so starting it counts. The worker launches the child, but the child gets its
-    statement only under `gate`, and only before `end` while the wait still waits, so no
-    statement starts after `end`: a child launched too late is killed without it. When `end`
-    passes, the wait stops waiting and kills any child under the gate. The worker reaps its
-    child; it is kept in `workers`, which teardown joins before it stops anything.
+    No user-space code can promise that nothing happens after a deadline under arbitrary
+    descheduling, so the deadline is a decision point, as for `Session::check`'s message:
+
+    - The statement is written only if the worker decided to write it before `end`, under
+      `gate`, the lock under which the wait marks itself gone at `end`. Whatever is decided
+      after that is never sent. A write decided in time can still happen after `end`.
+    - Late results are never counted: a result that arrives at or after `end` is discarded,
+      and the wait raises TimeoutExpired.
+    - No unbounded wait: `gate` is held only to decide, never across a launch, a write or a
+      wait. The wait refuses to start a worker when no time is left, and joins it only for
+      the time left after starting it; starting a thread is scheduler latency. Teardown joins
+      workers under a bound (`reap`).
+
+    At `end` the wait kills the child if the worker has registered it. The worker registers
+    its child under `gate` as soon as the launch returns and kills it itself if the wait is
+    gone, so a child launched late is killed without its statement; the worker reaps it.
     """
     data = statement.encode()
     assert len(data) <= select.PIPE_BUF  # a write this short to an empty pipe never blocks
+    if end - time.monotonic() <= 0:
+        raise subprocess.TimeoutExpired(cmd[0], 0)
     gate = threading.Lock()
-    shared = dict(child=None, waiting=True)
+    shared = dict(state='open', child=None)  # 'open', then 'written' or 'gone', once
     outcome = {}
-    def open_gate():
-        return shared['waiting'] and time.monotonic() < end
     def run():
         try:
-            with gate:
-                if not open_gate():
-                    return
             read, write = os.pipe()
             try:
                 try:
@@ -128,39 +135,55 @@ def within(cmd, statement, env, end, workers):
                     os.close(read)
                 with gate:
                     shared['child'] = child
-                    if open_gate():
-                        try:
-                            os.write(write, data)
-                        except BrokenPipeError:
-                            pass
-                    else:
-                        child.kill()
+                    if shared['state'] == 'open' and time.monotonic() < end:
+                        shared['state'] = 'written'
+                    written = shared['state'] == 'written'
+                if written:
+                    try:
+                        os.write(write, data)
+                    except BrokenPipeError:
+                        pass
+                else:
+                    child.kill()
             finally:
                 os.close(write)
             stdout, stderr = child.communicate()
             outcome['result'] = subprocess.CompletedProcess(cmd, child.returncode, stdout, stderr)
         except BaseException as error:
             outcome['error'] = error
+        outcome['at'] = time.monotonic()
     worker = threading.Thread(target=run, daemon=True)
     workers.append(worker)
     worker.start()
     worker.join(max(0, end - time.monotonic()))
-    if worker.is_alive() or not outcome:
+    if worker.is_alive() or outcome.get('at', end) >= end:
         with gate:
-            shared['waiting'] = False
-            if shared['child'] is not None:
-                shared['child'].kill()
+            if shared['state'] == 'open':
+                shared['state'] = 'gone'
+            child = shared['child']
+        if child is not None:
+            child.kill()
         raise subprocess.TimeoutExpired(cmd[0], max(0, end - time.monotonic()))
     if 'error' in outcome:
         raise outcome['error']
     return outcome['result']
 
 
+REAP_SECONDS = 5
+
+
 def reap(workers):
-    """Join every statement worker `within` started: each child has finished, or was killed
-    at its deadline, and is reaped."""
+    """Join the statement workers `within` started, all within REAP_SECONDS; return those
+    still running. Each child has finished or was killed at its deadline, so only a worker
+    whose launch has not returned can still run; it kills and reaps its child itself."""
+    end = time.monotonic() + REAP_SECONDS
+    stuck = []
     while workers:
-        workers.pop().join()
+        worker = workers.pop()
+        worker.join(max(0, end - time.monotonic()))
+        if worker.is_alive():
+            stuck.append(worker)
+    return stuck
 
 
 class CommandFailure(AssertionError):
@@ -611,8 +634,12 @@ tcp_keepalives_count = 2
 
     def cleanup(self):
         errors=[]
-        # No fixture statement may outlive its wait into teardown.
-        reap(getattr(self, 'workers', []))
+        # No fixture statement may outlive its wait into teardown. A worker still launching psql
+        # does not hold up server shutdown; it is recorded, and kills its child itself.
+        stuck = reap(getattr(self, 'workers', []))
+        if stuck:
+            self.event('statement_workers_unreaped', count=len(stuck))
+            errors.append(f'{len(stuck)} statement worker(s) still launching at teardown')
         if hasattr(self,'probes'):
             from scenarios import cleanup_clients
             errors.extend(cleanup_clients(self))
