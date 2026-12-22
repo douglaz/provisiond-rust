@@ -7910,17 +7910,18 @@ takes the store's statement timeout, `default_transaction_read_only = on` and th
 application name `provisiond-check-message` as connection parameters. A store holds at most
 one, through a one-permit slot taken before it connects and released after its client is
 closed. The writer's own call bound (`call_bound`, 2 s in the fixture, against the 250 ms
-checkout and 3 s check bounds) starts once it holds the slot and does not end with the check,
+checkout and 3 s check bounds) starts the moment it takes the slot, before it traces or does
+anything else, and does not end with the check,
 so a message connection can outlive the check and the checkout or read that started it by up
 to that bound, holding the store's one budgeted message connection meanwhile. A writer still
 waiting for the slot when its check ends returns without connecting. The check does not wait for it. The check's end and the message's dispatch exclude
-each other: the writer dispatches the message under a lock that the check's end also takes, so
-the message is either dispatched before the check ends or never sent. Dispatch is queue
-acceptance: the client has encoded the message and handed it, whole, to its connection's queue
-for writing, without waiting for the network. Under the lock,
-`simple_query_raw(...).now_or_never()` encodes the request and the client's unbounded channel to
-its connection accepts it. Dispatch promises nothing about the wire: the writer polls the connection outside the lock, so the request can reach the socket
-after the check has ended, and never if the connection fails first. A connection still
+each other, and the check's end never waits for the writer: both set one atomic flag, the
+writer by a swap, so whichever comes first decides. Dispatch is the writer's claim: a claimed
+message counts as dispatched, and a message not claimed when the check ends is never sent.
+After the claim, `simple_query_raw(...).now_or_never()` encodes the request and the client's
+unbounded channel to its connection accepts it, without waiting for the network. Dispatch
+promises nothing about the wire: the writer polls the connection afterwards, so the request can
+reach the socket after the check has ended, and never if the connection fails first. A connection still
 authenticating when the check ends finishes, then closes without dispatching, and a message
 already dispatched is let finish. Closing never waits for the backend to exit, and not every
 close sends PostgreSQL's termination message. After a reply, or with nothing dispatched, the
@@ -8047,37 +8048,47 @@ the earlier writer's gap between its test for the check's end and its dispatch, 
 exited 1: the writer sent the message after admission (`sent: true`, 560 ms). With the lock,
 `--case check_message` exited 0 with all five arms; the paused arm's check failed at 3001 ms.
 
-That hold came before the writer reads the check's end, so a writer that read the end under
-the lock and queued after releasing it would still pass: the check had already ended when it
-read the flag. The sixth arm, `message_decided`, uses a second test-build hold, under the lock,
-after the writer has decided to dispatch and before it queues, and the build then traces
-`check_message_queued`, still under the lock. The arm lets the check pass during the hold and
-asserts that a passing observation came after the hold began and before the message was
-queued, that the message was queued before the connection was admitted, and that the writer
-dispatched only the message. It does not order the writer's finish against the admission:
-once the writer releases the lock it can get its reply and finish while the checkout has not yet
-traced the admission. A demonstration that stalled the checkout 300 ms before that trace made the
-earlier version of the arm, which required admission before the finish, fail on that correct run
-(finished, then admitted); the arm now passes it. With the queue moved out of the lock after the
-decision (a demonstration never committed), `message_cancelled` still passed and `message_decided`
-exited 1 at that order: admitted before queued, with the current arm too. With the lock, `--case check_message` exited 0 with all
-six arms. Two other runs of it, at one-minute loads of 24 to 28 with high I/O pressure, were
+That hold came before the writer reads the check's end. The sixth arm, `message_decided`, uses
+a second test-build hold that blocks the writer's thread for 500 ms after it has claimed the
+message and before it queues it, and the build then traces `check_message_queued`. The arm lets
+the check pass during the hold. It asserts that the checkout returned within its bound, whether
+it passed or was refused: the store probe's `elapsed_ms` for `tx_begin` is at most 250 ms plus
+50 ms for the timer and the session's close or `BEGIN` after it. It asserts that the claimed
+message was dispatched and that its connection sent only the message, and, when the checkout
+passed, that a passing observation came after the hold began and that the connection was
+admitted before the message was queued. An earlier writer queued the message under a mutex that
+the check's end also took, so a writer descheduled while holding it kept the checkout from
+yielding to its timeout: under this hold the arm exited 1 with `tx_begin` passing after 602 ms.
+With the atomic claim, `--case check_message` exited 0 with all six arms, `message_decided`
+admitted in 78 ms, and the writer queued after the admission. Two other runs of it, at one-minute loads of 24 to 28 with high I/O pressure, were
 refused in `partial_record` because the primary took 798 ms and 251 ms to answer the flushed
 message (pvr-erey). To tell the next such refusal apart, `check_target` and each
 `check_observation` carry `elapsed_ms` since the check began, each observation its statement's
 `statement_ms`, and `check_message_finished` its `dispatched_ms` and `reply_ms`, the time from
 dispatch to the server's reply, which includes the primary's flush of the message. The cut arms
-keep these timings in their evidence and in a refused checkout's failure.
+keep these timings in their evidence and in a refused checkout's failure. Two later runs at
+one-minute load about 30 and 10-second full I/O pressure of 2.6% and 2.8% were refused in
+`partial_record` at 256 and 252 ms: in one the checked session's own connection took 141 ms of
+the bound, and in the other the standby still reported the last whole record 50 ms after the
+message's 69 ms flushed reply (pvr-erey). A run started under 1% full I/O pressure passed every
+arm, `partial_record` in 89 ms and `message_decided` in 117 ms.
 
 The fixture's own standby flush wait (`Harness.wait_for_standby_flush`) follows the same rule
 under one 20 s deadline. Each statement runs under `harness.within`, which takes that absolute
-deadline: its worker thread's start counts against it, the statement reaches psql's standard
-input only under a lock, before the deadline and while the wait still waits, so no statement
-starts after the deadline, and a psql launched too late is killed without one. At the deadline
-the wait kills any child under that lock and returns; the worker reaps it, and `Harness.cleanup`
-joins every worker before it stops a server. A demonstration against the earlier `within`
-showed a 0.2 s worker start followed by a full 0.1 s join, and a launch stalled 0.5 s past a
-0.2 s budget that then gave psql its statement; unit tests of the real `within` cover both.
+deadline and treats it as the store treats the check's end, as a decision point. The worker
+decides to write the statement to psql's standard input under a lock, only before the deadline
+and while the wait still waits; the wait marks itself gone under the same lock at the deadline.
+The lock is held only to decide, never across a launch, a write or a wait, so a write decided in
+time can happen after the deadline but never holds the wait, and whatever is decided after it is
+never sent. A result that arrives at or after the deadline is discarded. No worker starts once
+no time is left; starting one is scheduler latency, and the wait joins it only for the time left
+after that. At the deadline the wait kills the child if the worker has registered it; a worker
+whose launch returns later kills its child itself without the statement, and reaps it.
+`Harness.cleanup` joins the workers under one 5 s bound (`reap`), records any still launching
+(`statement_workers_unreaped`, which fails the cleanup) and stops the servers anyway. Against
+the earlier `within`, unit tests of the real one failed: a write paused after its decision held
+the wait 0.70 s past the deadline, a worker started with no time left, and teardown with a launch
+stuck past its deadline blocked 9.8 s before stopping anything.
 
 The core case `generation` starts the engine with 15 workers, whose pools (15 workers, one
 read and two periodic checkouts) with the lock, observer and startup advance fill all 21
