@@ -7945,11 +7945,13 @@ swap, the server received the query.
 `a_deadline_passing_across_the_swap_sends_nothing` stalls it between the swap and the second
 read; with that read removed, the server received the query.
 `a_queued_message_is_never_written_past_the_deadline` stalls it inside the connection's first
-poll after the message is queued, after the read and before the write, and
+poll after the message is queued, after the socket's deadline check for the read and before the
+delegated read, so the query is still unwritten, and
 `authentication_never_answers_past_the_deadline` stalls it right after authentication has read
 a password request; with the socket's checks disabled the server received the query and the
 password, and with them it receives nothing. A test-only pause, compiled only into unit tests,
-makes these stalls.
+makes these stalls, and each test fails unless the writer reached the end of its pause's path
+and stalled there: a call that expires before that point does not pass.
 After the claim, `simple_query_raw(...).now_or_never()` encodes the request and the client's
 unbounded channel to its connection accepts it, without waiting for the network. Dispatch
 promises nothing about the wire: the writer polls the connection afterwards, so the request can

@@ -409,6 +409,23 @@ mod tests {
         /// the path, once it has passed the points before it in order.
         static PAUSE: std::cell::Cell<Option<(&'static [&'static str], Duration)>> =
             const { std::cell::Cell::new(None) };
+        /// Whether the writer on this thread stalled at the end of its path.
+        static STALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Asks the writer on this thread to stall for `stall` at the end of `path`.
+    fn stall_at(path: &'static [&'static str], stall: Duration) {
+        STALLED.set(false);
+        PAUSE.set(Some((path, stall)));
+    }
+
+    /// Fails unless the writer reached the end of `path` and stalled there.
+    fn assert_stalled(path: &[&str]) {
+        PAUSE.set(None);
+        assert!(
+            STALLED.take(),
+            "the writer never stalled at the end of {path:?}"
+        );
     }
 
     /// Blocks the writer's thread at `point` when a test on this thread asked for it, as a
@@ -420,6 +437,7 @@ mod tests {
         {
             if rest.is_empty() {
                 PAUSE.set(None);
+                STALLED.set(true);
                 std::thread::sleep(stall);
             } else {
                 PAUSE.set(Some((rest, stall)));
@@ -686,7 +704,7 @@ mod tests {
         let (_wake, woken) = oneshot::channel();
         let mut settings = settings(address, Duration::from_millis(300));
         settings.connection.password("check");
-        PAUSE.set(Some((path, Duration::from_millis(500))));
+        stall_at(path, Duration::from_millis(500));
         write(
             settings,
             recording("", &errors),
@@ -697,7 +715,7 @@ mod tests {
             woken,
         )
         .await;
-        PAUSE.set(None);
+        assert_stalled(path);
         let errors = errors.lock().unwrap().clone();
         (
             errors,
@@ -784,7 +802,7 @@ mod tests {
         let errors = Arc::default();
         let (_wake, woken) = oneshot::channel();
         let bound = Duration::from_millis(400);
-        PAUSE.set(Some((&["slot_taken"], Duration::from_millis(500))));
+        stall_at(&["slot_taken"], Duration::from_millis(500));
         let started = Instant::now();
         write(
             settings(address, bound),
@@ -796,8 +814,8 @@ mod tests {
             woken,
         )
         .await;
-        PAUSE.set(None);
         let elapsed = started.elapsed();
+        assert_stalled(&["slot_taken"]);
         assert_eq!(*errors.lock().unwrap(), ["check message call deadline"]);
         // The stall, then at once the deadline: not the stall plus a fresh bound (900 ms).
         assert!(elapsed < Duration::from_millis(700), "{elapsed:?}");
