@@ -23,7 +23,7 @@ from journey import LNVPS_INVOICE_QUERY, Journey, LnvpsJourney, LnvpsWorkflow, a
 from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
 from w5 import snapshot
 from w6 import deletion, operation_state, operator
-from w7 import bootstrap, establish, promote, wait_for_recovery_checkout
+from w7 import bootstrap, establish, promote
 from workflow import PARAMETERS, Workflow
 
 
@@ -956,7 +956,6 @@ class PilotSpendTests(unittest.TestCase):
             promote(w)
             self.assertEqual(spend.evidence(first), retained)
             bootstrap(w)
-            wait_for_recovery_checkout(h)
             incident, _ = establish(w)
             self.assertEqual(h.sql("SELECT id FROM provisiond.recovery_incidents WHERE closed_at IS NULL"), incident)
             self.assertFalse(spend.decide(second))

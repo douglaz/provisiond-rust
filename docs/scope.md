@@ -434,17 +434,13 @@ The separate startup target is registered before building. Cleanup explicitly ch
 default API was used and that both build directories were removed after child completion. Earlier
 cleanup results covered registered resources only and did not cover the unregistered startup target.
 
-The local fixtures have observed cold API/engine setup refusals at the unchanged 250 ms checkout
-bound. Their underlying cause is not established. The application process exits on that refusal.
-For ordinary API setup, the fixture may make at most three separate deployment attempts after
-recording a failed process that never opened its listener or began business/funding/external work.
-An empty read-only rail-history replay is permitted by shape; any credit or other business/external
-work excludes the retry. Engine deployment may retry only a cold whole-checkout refusal before
-session admission, including while awaiting the admission standby check. Each failed start, exit
-and both log hashes are recorded before port reservation or another attempt. Fault-armed, defect
-and negative startup cases remain single invocations. D-68 amends D-20's historical engine rule;
-the 250 ms product checkout bound is unchanged. These are fixture deployment attempts, not runtime recovery or a production availability
-claim; failed or unactivated fault scenarios remain failures or inconclusive observations.
+The local fixtures observed cold API/engine setup refusals at the unchanged 250 ms checkout bound.
+D-119 established the cause: an admission target that ends inside a record whose tail is not yet
+flushed, which the connection check now completes itself. Fixture deployment starts are single
+attempts (D-120): a startup checkout refusal fails the case, after the failed process, its exit and
+both log hashes are recorded. D-68's repeated deployment attempts are withdrawn. These are fixture
+rules, not runtime recovery or a production availability claim; failed or unactivated fault
+scenarios remain failures or inconclusive observations.
 
 Physical database fixture setup has explicit 180 s command bounds for initdb, offline replication-role
 creation, pg_basebackup and pg_verifybackup; server readiness is bounded at 60 s. Backup verification,

@@ -349,10 +349,18 @@ tcp_keepalives_count = 2
                    elapsed_seconds=time.monotonic()-started)
 
     def wait_for_standby_flush(self, primary='primary', *, target=None):
-        """Wait for the designated standby to report a specified or sampled WAL position (STO-7)."""
+        """Wait for the designated standby to report a specified or sampled WAL position (STO-7).
+
+        The same rule as Session::check (D-119): if the first observation falls
+        short, flush one WAL message once so a record the target cuts can complete.
+        """
         if target is None:
             target = self.sql('SELECT pg_current_wal_flush_lsn()', node=primary)
-        eventually(lambda: self.sql(f"SELECT count(*)=1 FROM pg_stat_replication WHERE application_name='provisiond_sync' AND usename='replicator' AND client_addr='127.0.0.1' AND sync_state='sync' AND flush_lsn >= '{target}'::pg_lsn", node=primary)=='t')
+        def reached():
+            return self.sql(f"SELECT count(*)=1 FROM pg_stat_replication WHERE application_name='provisiond_sync' AND usename='replicator' AND client_addr='127.0.0.1' AND sync_state='sync' AND flush_lsn >= '{target}'::pg_lsn", node=primary)=='t'
+        if not reached():
+            self.sql("SELECT pg_logical_emit_message(false,'provisiond-fixture',''::text,true)", node=primary)
+            eventually(reached)
         return target
 
     def identity(self, primary='primary', standby='standby'):

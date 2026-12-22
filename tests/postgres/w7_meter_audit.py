@@ -95,9 +95,8 @@ def lose_commit_reply(h, name, args, env, committed):
 
 
 def prepare_audit(w, predecessor=None, *, lose_reply=False):
-    from w7 import establish, wait_for_recovery_checkout
+    from w7 import establish
 
-    wait_for_recovery_checkout(w.h)
     incident, _ = establish(w, predecessor=predecessor)
     return incident, prepare_incident(w, incident, lose_reply=lose_reply)
 
@@ -230,7 +229,7 @@ def meter_audit_alarms(w):
 
 
 def meter_audit_startup(w):
-    from w7 import bootstrap, establish, operator, promote, record, wait_for_recovery_checkout
+    from w7 import bootstrap, establish, operator, promote, record
 
     h = w.h
     healthy, corrupted = [create(w, 'startup-'+kind)[2] for kind in ('healthy', 'corrupted')]
@@ -240,7 +239,6 @@ def meter_audit_startup(w):
 
     def prepare_and_start(predecessor, failure=None):
         reasons = {failure: RANGE} if failure else {}
-        wait_for_recovery_checkout(h)
         incident, _ = establish(w, predecessor=predecessor)
         operator(w, 'prepare', expected_alarms=expected_alarms('recovery', reasons))
         assert record(w)['steps_completed'] == 1

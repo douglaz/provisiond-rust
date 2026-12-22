@@ -7922,3 +7922,27 @@ with the message, at one-minute load 20.7, exited 1: one observation, then the m
 was still running when the 250 ms checkout deadline closed the session. Its WAL had been
 inserted but the primary's flush position had not moved when sampled, so the time went to
 the flush itself; that run kept no statement timings to show more.
+
+### D-120. Fixture starts are single attempts
+
+This withdraws D-68's repeated fixture deployment attempts and the fixture catch-up waits
+that worked around the same refusal. D-119 removes the startup checkout refusal's cause in
+the product, so a fixture that repeated a refused start, or wrote a standby snapshot and
+waited for its flush report before a component started, would now hide a regression of
+[STO-7](https://github.com/douglaz/provisiond/blob/78fad27300ca2493804faa717ccc86c1f8c7c9a3/05-persistence.md#L215)
+rather than tolerate a known defect.
+
+`Workflow.launch_api` and `Workflow.start_engine` start the component once. If it exits
+before readiness, the fixture records the failed process, its exit status and both stream
+hashes, re-reserves the listener ports, and fails the case with the component's error. The
+catch-up waits before the W4 read-deadline successor, the W5 settlement successor, defect
+control enrolment and every W7 recovery establishment are removed; those components'
+connection checks complete a cut record themselves. The shared fixture helper
+`wait_for_standby_flush` follows the same rule as `Session::check`: when its first
+observation falls short of the target it flushes one WAL message, then waits for the
+original target without changing its bound. No product bound or assertion changes.
+
+`python3 -m unittest discover -s tests/postgres -p test_startup_failure.py` fails
+`test_checkout_refusal_is_not_repeated` against the previous fixture, whose API and engine
+helpers each started the component a second time after a checkout refusal, and passes with
+single attempts.

@@ -133,7 +133,7 @@ def pacing(w):
     w.h.event('polling_budget_validation_observed',read_limit=3,rate_interval_ms=10000,rejected=rejected,exit_status=w.api.poll())
     if rejected:
         from workflow import deployment_exit
-        deployment_exit(w.h,'api',w.api,case='polling-budget',retry_eligible=False)
+        deployment_exit(w.h,'api',w.api,case='polling-budget')
         w.reserve_api_ports()
     assert rejected,'incoherent polling budget must be rejected'
     for interval,limit,cycles in [(1000,3,4),(1500,6,5)]:
