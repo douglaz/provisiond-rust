@@ -7909,7 +7909,11 @@ outside the module reaches its client, it sends no statement but that one messag
 takes the store's statement timeout, `default_transaction_read_only = on` and the
 application name `provisiond-check-message` as connection parameters. A store holds at most
 one, through a one-permit slot taken before it connects and released after its client is
-closed. The check does not wait for it. The check's end and the message's dispatch exclude
+closed. The writer's own call bound (`call_bound`, 2 s in the fixture, against the 250 ms
+checkout and 3 s check bounds) starts once it holds the slot and does not end with the check,
+so a message connection can outlive the check and the checkout or read that started it by up
+to that bound, holding the store's one budgeted message connection meanwhile. A writer still
+waiting for the slot when its check ends returns without connecting. The check does not wait for it. The check's end and the message's dispatch exclude
 each other: the writer dispatches the message under a lock that the check's end also takes, so
 the message is either dispatched before the check ends or never sent. Dispatch is queue
 acceptance: the client has encoded the message and handed it, whole, to its connection's queue
@@ -7930,9 +7934,12 @@ assigns no transaction ID, writes no COMMIT record and changes no table; Postgre
 accepts it with `default_transaction_read_only = on` and `wal_level = replica`, and
 `PUBLIC` may execute it. Its flush completes every record before it, including one the
 target cut. It is never evidence: only a later walsender observation on the checked session
-at or beyond the original target admits the connection, so a paused or absent standby still
-holds admission and destination exposure until the check bound, and an acknowledgement that
-arrives while the message is being written admits as soon as it is observed. The writer runs
+at or beyond the original target admits the connection. Valid observations that stay below
+the target, as a paused standby's do, hold admission and destination exposure until the check
+bound; an observation that finds no designated walsender or more than one, the wrong identity,
+or a peer not streaming synchronously fails the check at once (the `ensure!`s in
+`Session::check`), as it did before the message. An acknowledgement that arrives while the
+message is being written admits as soon as it is observed. The writer runs
 on a blocking-pool thread, because authenticating a connection is CPU work that would
 otherwise hold the runtime worker driving the check's timers. The engine's startup fit check
 counts the message connection with the lock, observer and startup advance
@@ -8001,7 +8008,13 @@ lag with a fully flushed target, has the proxy hold the message before it reache
 resumes the receiver only once the message is held, releases it after the checkout and at
 least 300 ms after the hold began, and asserts that the connection was admitted, on a later
 designated walsender observation at or beyond the target, before the message finished, and
-that its message connection sent only the message. The arm used to hold the message with a
+that its message connection sent only the message. The proxy's gate for it matches only a
+connection whose startup packet names `provisiond-check-message`, and only the exact message,
+so another statement that carries the message's text cannot take the hold; the arm asserts
+that the gate held the one message connection and that the proxy passed its message to the
+server only after the checkout had returned. With the earlier substring gate, a synthetic
+decoy connection sending the message text in a comment took the hold and the message
+connection's message passed at once, before admission (a demonstration never committed). The arm used to hold the message with a
 test-build statement that reported itself and slept before the message; that statement is
 gone, so every arm's message connection sends only the message. `message_paused` pauses the receiver before a deposit read and asserts
 that the read's check sent its message and finished it, and was still discarded without
@@ -8041,19 +8054,30 @@ after the writer has decided to dispatch and before it queues, and the build the
 `check_message_queued`, still under the lock. The arm lets the check pass during the hold and
 asserts that a passing observation came after the hold began and before the message was
 queued, that the message was queued before the connection was admitted, and that the writer
-dispatched only the message. With the queue moved out of the lock after the decision (a
-demonstration never committed), `message_cancelled` still passed and `message_decided` exited 1
-at that order: admitted before queued. With the lock, `--case check_message` exited 0 with all
+dispatched only the message. It does not order the writer's finish against the admission:
+once the writer releases the lock it can get its reply and finish while the checkout has not yet
+traced the admission. A demonstration that stalled the checkout 300 ms before that trace made the
+earlier version of the arm, which required admission before the finish, fail on that correct run
+(finished, then admitted); the arm now passes it. With the queue moved out of the lock after the
+decision (a demonstration never committed), `message_cancelled` still passed and `message_decided`
+exited 1 at that order: admitted before queued, with the current arm too. With the lock, `--case check_message` exited 0 with all
 six arms. Two other runs of it, at one-minute loads of 24 to 28 with high I/O pressure, were
 refused in `partial_record` because the primary took 798 ms and 251 ms to answer the flushed
-message (pvr-erey).
+message (pvr-erey). To tell the next such refusal apart, `check_target` and each
+`check_observation` carry `elapsed_ms` since the check began, each observation its statement's
+`statement_ms`, and `check_message_finished` its `dispatched_ms` and `reply_ms`, the time from
+dispatch to the server's reply, which includes the primary's flush of the message. The cut arms
+keep these timings in their evidence and in a refused checkout's failure.
 
 The fixture's own standby flush wait (`Harness.wait_for_standby_flush`) follows the same rule
-under one 20 s deadline. Each of its statements runs on a worker thread, and the wait stops
-waiting for it when the deadline arrives, so launching psql and killing and reaping it after
-its timeout never hold the wait past the deadline. Its fake-clock unit test with a 100 ms launch
-and a 700 ms reap returned at 20.3 s with the earlier fixed half-second margin, and at the
-deadline now.
+under one 20 s deadline. Each statement runs under `harness.within`, which takes that absolute
+deadline: its worker thread's start counts against it, the statement reaches psql's standard
+input only under a lock, before the deadline and while the wait still waits, so no statement
+starts after the deadline, and a psql launched too late is killed without one. At the deadline
+the wait kills any child under that lock and returns; the worker reaps it, and `Harness.cleanup`
+joins every worker before it stops a server. A demonstration against the earlier `within`
+showed a 0.2 s worker start followed by a full 0.1 s join, and a launch stalled 0.5 s past a
+0.2 s budget that then gave psql its statement; unit tests of the real `within` cover both.
 
 The core case `generation` starts the engine with 15 workers, whose pools (15 workers, one
 read and two periodic checkouts) with the lock, observer and startup advance fill all 21
