@@ -35,8 +35,13 @@ fn statement() -> &'static str {
 }
 
 /// The check's end, held by the check. Dropping it ends the check for the writer: under
-/// the lock that the writer holds while it queues the message, so the message is either
-/// queued before the check ends or never sent.
+/// the lock that the writer holds while it dispatches the message, so the message is either
+/// dispatched before the check ends or never sent.
+///
+/// Dispatch is queue acceptance: the client encodes the request and its connection's queue
+/// accepts it, with no wait. It says nothing about the wire. The connection writes the
+/// request to the socket only when the writer next polls it, which can be after the check
+/// has ended, and never if the connection fails first.
 pub(super) struct End {
     ended: Arc<Mutex<bool>>,
     _wake: oneshot::Sender<()>,
@@ -48,7 +53,7 @@ impl Drop for End {
 }
 
 /// Starts the message for one check. The check does not wait for it: dropping the returned
-/// `End`, when the check ends, stops the message unless it has already been queued. A store
+/// `End`, when the check ends, stops the message unless it has already been dispatched. A store
 /// holds at most one message connection, through `slot`, from before it connects until its
 /// client is closed; the client is closed after the server's reply to what it sent, or at
 /// the call bound. Authentication is CPU work, so the writer runs on a blocking-pool thread
@@ -80,9 +85,9 @@ async fn write(
     mut woken: oneshot::Receiver<()>,
 ) {
     let started = Instant::now();
-    let finished = |sent: bool, error: Option<String>| {
+    let finished = |dispatched: bool, error: Option<String>| {
         trace(
-            json!({"event":"check_message_finished","kind":kind,"session":session,"sent":sent,"elapsed_ms":started.elapsed().as_millis(),"error":error}),
+            json!({"event":"check_message_finished","kind":kind,"session":session,"dispatched":dispatched,"elapsed_ms":started.elapsed().as_millis(),"error":error}),
         );
     };
     let permit = tokio::select! {
@@ -94,7 +99,7 @@ async fn write(
         return finished(false, Some("check message slot closed".into()));
     };
     trace(json!({"event":"check_message_started","kind":kind,"session":session}));
-    let mut sent = false;
+    let mut dispatched = false;
     let outcome = tokio::time::timeout(settings.call_bound, async {
         let mut config = settings.connection.clone();
         let options = format!(
@@ -118,21 +123,21 @@ async fn write(
             trace(json!({"event":"check_message_dispatch_held","kind":kind,"session":session}));
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        // Queue the message under the check's end lock: the request is encoded and handed to
-        // the connection without waiting, so the check's end waits at most for that.
+        // Dispatch under the check's end lock (see `End`): the check's end waits at most for
+        // the request to be encoded and accepted into the connection's queue.
         let queued = {
             let ended = ended.lock().unwrap_or_else(PoisonError::into_inner);
             (!*ended).then(|| client.simple_query_raw(statement()).now_or_never())
         };
         let Some(queued) = queued else {
-            // The check has ended: close without sending the message.
+            // The check has ended: close without dispatching the message.
             drop(client);
             return connection.await.context("check message close");
         };
         let stream = queued.context("check message not queued at once")?;
         let result = {
             let stream = stream.context("check message")?;
-            sent = true;
+            dispatched = true;
             let query = stream.try_collect::<Vec<_>>();
             tokio::pin!(query);
             loop {
@@ -159,5 +164,5 @@ async fn write(
         Ok(Err(error)) => Some(format!("{error:#}")),
         Err(_) => Some("check message call deadline".into()),
     };
-    finished(sent, error);
+    finished(dispatched, error);
 }

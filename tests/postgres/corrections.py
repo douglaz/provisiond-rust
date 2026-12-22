@@ -67,7 +67,7 @@ def message_written(h, p, kind, mark, start):
     assert [r[1] for r in messages] == ['0'], records
     assert not [r for r in records if r[0] == 'Transaction'], records
     finished = message_events(p, kind, 'check_message_finished')
-    assert [(e.get('sent'), e['error']) for e in finished] == [(True, None)], finished
+    assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
     eventually(lambda: h.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name='provisiond-check-message'") == '0', seconds=2)
     return dict(wal=records, statements=[MESSAGE])
 
@@ -160,7 +160,7 @@ def message_paused(h):
     finished = [e for e in read if e.get('event') == 'check_message_finished' and e['kind'] == 'post_read']
     discarded = [e for e in read if e.get('event') == 'destination_discarded' and e['attempt'] == 1]
     failed = [e for e in read if e.get('event') == 'check_failed' and e['kind'] == 'post_read']
-    assert [(e.get('sent'), e['error']) for e in finished] == [(True, None)], read
+    assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], read
     # The first attempt was refused by its own check, at the 3 s check bound, after the
     # message finished; its message connection sent the message and nothing else.
     assert [e['deadline'] for e in failed] == [True] and 3000 <= failed[0]['elapsed_ms'] < 3500, failed
@@ -216,7 +216,7 @@ def message_ack(h):
     assert order == ['check_message_notice', 'session_admitted', 'check_message_finished'], p.events
     assert [e['message'] for e in p.events if e.get('event') == 'check_message_notice'] == ['check message held']
     finished = message_events(p, 'admission', 'check_message_finished')
-    assert [(e.get('sent'), e['error']) for e in finished] == [(True, None)], finished
+    assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
     p.command('rollback')
     p.finish()
     h.identity()
@@ -251,7 +251,7 @@ def message_cancelled(h):
              ('check_message_dispatch_held', 'session_admitted', 'check_message_finished')]
     assert order == ['check_message_dispatch_held', 'session_admitted', 'check_message_finished'], p.events
     finished = message_events(p, 'admission', 'check_message_finished')
-    assert [(e.get('sent'), e['error']) for e in finished] == [(False, None)], finished
+    assert [(e['dispatched'], e['error']) for e in finished] == [(False, None)], finished
     # Nothing reached the server: no statement through the proxy, no message in the WAL.
     sent = [e for e in h.events[mark:] if e.get('event') == 'send_requested']
     assert not [e for e in sent if 'pg_logical_emit_message' in e['query']], sent
