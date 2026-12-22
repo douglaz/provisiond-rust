@@ -56,15 +56,17 @@ impl Writer {
         self.trace.clone()
     }
 
-    /// Waits at most `bound` until the sink has taken every event handed over before this call.
-    pub(crate) async fn flush(&self, bound: Duration) -> bool {
+    /// Waits until `deadline` at the latest for the sink to take every event handed over before
+    /// this call.
+    pub(crate) async fn flush_until(&self, deadline: tokio::time::Instant) -> bool {
         let (done, flushed) = tokio::sync::oneshot::channel();
         self.barrier(move || {
             let _ = done.send(());
-        }) && matches!(tokio::time::timeout(bound, flushed).await, Ok(Ok(())))
+        }) && matches!(tokio::time::timeout_at(deadline, flushed).await, Ok(Ok(())))
     }
 
-    /// `flush` for a plain thread; with no bound it waits as long as the sink takes.
+    /// `flush_until` for a plain thread, with a bound; with none it waits as long as the sink
+    /// takes.
     pub(crate) fn flush_blocking(&self, bound: Option<Duration>) -> bool {
         let (done, flushed) = mpsc::sync_channel(1);
         self.barrier(move || {

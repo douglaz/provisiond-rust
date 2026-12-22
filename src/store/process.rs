@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 
@@ -161,10 +161,11 @@ impl Process {
     /// take every event traced before; a stalled sink holds the stop no longer than the bound
     /// (D-119).
     pub async fn shutdown(&mut self, bound: Duration) -> anyhow::Result<()> {
-        let started = Instant::now();
+        // One deadline for the drain and every flush.
+        let deadline = tokio::time::Instant::now() + bound;
         self.accepting.store(false, Ordering::Release);
         let _ = self.sender.send(Job::Stop);
-        tokio::time::timeout(bound, async {
+        tokio::time::timeout_at(deadline, async {
             while !self.done.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -176,11 +177,12 @@ impl Process {
         if self.thread.take().expect("shutdown once").join().is_err() {
             std::process::abort();
         }
-        let left = bound.saturating_sub(started.elapsed());
         let mut writers = self.writers().clone();
         writers.push(self.writer.clone());
-        let flushed =
-            futures_util::future::join_all(writers.iter().map(|writer| writer.flush(left))).await;
+        let flushed = futures_util::future::join_all(
+            writers.iter().map(|writer| writer.flush_until(deadline)),
+        )
+        .await;
         anyhow::ensure!(
             flushed.into_iter().all(|flushed| flushed),
             "trace output not written at process stop bound"
@@ -205,7 +207,7 @@ mod tests {
     use super::*;
     use crate::store::Store;
     use serde_json::{Value, json};
-    use std::sync::Mutex;
+    use std::{sync::Mutex, time::Instant};
 
     fn recording(stall: Duration) -> (Trace, Arc<Mutex<Vec<Value>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
