@@ -220,7 +220,8 @@ def lossless(w):
     for op in (ordered,running,queued):assert w.status(op)=='needs_reconciliation'
     assert all(h.sql(f"SELECT claim_number FROM provisiond.operations WHERE id='{op}'")==str(before[op]['claim_number']) for op in (running,queued))
     for tenant in (a,b,c):
-        assert h.sql(f"SELECT used FROM provisiond.ceiling_counters WHERE principal='{tenant['tenant_id']}' AND ceiling='machines_created' ORDER BY interval_start DESC LIMIT 1")=='1'
+        # The reseed must count each surviving create in the interval that began at `start`.
+        assert h.sql(f"SELECT used FROM provisiond.ceiling_counters WHERE principal='{tenant['tenant_id']}' AND ceiling='machines_created' AND interval_start={start}")=='1'
         w.request('GET','/v1/balance',tenant=tenant,status=401)
         reissue(w,tenant,'recovery-replace-'+tenant['tenant_id'])
         w.request('GET','/v1/balance',tenant=tenant)
