@@ -321,9 +321,10 @@ def message_decided(h):
     names = [e['event'] for e in events]
     passing = [n for n, e in enumerate(events) if e['event'] == 'check_observation' and lsn(e['observed'][6]) >= lsn(e['target'])]
     # The check passed while the writer was held, and the message was queued before the
-    # check's end let the connection be admitted.
+    # check's end let the connection be admitted. Nothing orders the writer's finish against
+    # the admission once the lock is released, so the arm does not assert one.
     assert passing and names.index('check_message_queue_held') < passing[0] < names.index('check_message_queued') \
-        < names.index('session_admitted') < names.index('check_message_finished'), names
+        < names.index('session_admitted'), names
     finished = message_events(p, 'admission', 'check_message_finished')
     assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
     assert len(only_message(h, mark)) == 1
