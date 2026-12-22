@@ -105,10 +105,7 @@ impl Steps for OperationSteps<'_> {
     ) -> Result<Value> {
         fields["account"] = json!(self.account);
         fields["operation"] = json!(self.id);
-        if matches!(
-            path,
-            "/keys" | "/order" | "/renewal_off" | "/invoice" | "/delete"
-        ) {
+        if mutation_path(path) {
             let (claim, execution) = self.worker.context("pay-first mutation worker")?;
             self.engine
                 .credential_mutation(
@@ -202,12 +199,18 @@ impl Engine {
     }
 }
 
+fn mutation_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/keys" | "/order" | "/renewal_off" | "/invoice" | "/delete"
+    )
+}
+
 async fn record_call(
     steps: &impl Steps,
     step: &str,
     path: &str,
     args: Value,
-    mutation: bool,
     project: impl FnOnce(&Value) -> Option<Value> + Send,
 ) -> Result<Value> {
     match steps.call(path, args, None).await {
@@ -219,16 +222,20 @@ async fn record_call(
             Ok(outcome)
         }
         .await
-        .map_err(|error| retain_acceptance(error, mutation.then_some(json!(true)))),
+        .map_err(|error| {
+            retain_acceptance(error, mutation_path(path).then_some(Value::Bool(true)))
+        }),
         Err(error) if unrecorded(&error) || !error.is::<Error>() => Err(error),
         Err(error) => {
             let error = driver_failure(&error);
+            let accepted = error.0["details"].get("accepted").cloned();
             steps
                 .record(
                     step,
                     json!({"accepted":error.0["details"]["accepted"],"error":error.0}),
                 )
-                .await?;
+                .await
+                .map_err(|error| retain_acceptance(error, accepted))?;
             Err(error.into())
         }
     }
@@ -246,7 +253,6 @@ async fn run(
         "ssh_key",
         "/keys",
         json!({"public_key":terms.public_key}),
-        true,
         |v| Some(json!({"id":v["id"].as_u64()?,"provider_account":v["provider_account"]})),
     )
     .await
@@ -258,7 +264,7 @@ async fn run(
         OrderTemplate::Standard(id) => json!({"template_id":id,"ssh_key_id":key["id"]}),
         OrderTemplate::Custom(id) => json!({"custom_offer_id":id,"ssh_key_id":key["id"]}),
     };
-    let order = match record_call(steps, "order", "/order", args, false, |v| {
+    let order = match record_call(steps, "order", "/order", args, |v| {
         Some(json!({"accepted":true,"vm_id":v["external_id"].as_str()?,
                     "subscription_id":v["subscription_id"].as_u64()?.to_string()}))
     })
@@ -287,23 +293,13 @@ async fn after_order(
     interval: Duration,
 ) -> Result<Outcome> {
     let sub = json!({"subscription":subscription});
-    record_call(
-        steps,
-        "renewal_change",
-        "/renewal_off",
-        sub.clone(),
-        false,
-        |v| Some(json!({"auto_renewal_enabled":v["auto_renewal_enabled"].as_bool()?})),
-    )
+    record_call(steps, "renewal_change", "/renewal_off", sub.clone(), |v| {
+        Some(json!({"auto_renewal_enabled":v["auto_renewal_enabled"].as_bool()?}))
+    })
     .await?;
-    let readback = record_call(
-        steps,
-        "renewal_read",
-        "/subscription",
-        sub.clone(),
-        false,
-        |v| Some(json!({"auto_renewal_enabled":v["auto_renewal_enabled"].as_bool()?})),
-    )
+    let readback = record_call(steps, "renewal_read", "/subscription", sub.clone(), |v| {
+        Some(json!({"auto_renewal_enabled":v["auto_renewal_enabled"].as_bool()?}))
+    })
     .await?;
     if readback["auto_renewal_enabled"] != false {
         return Err(failure("conflict", "LNVPS renewal did not read back off").into());
@@ -314,7 +310,6 @@ async fn after_order(
         "saved_payment_methods",
         "/saved_payment_methods",
         json!({}),
-        false,
         |v| Some(json!({"empty":v["empty"].as_bool()?})),
     )
     .await?;

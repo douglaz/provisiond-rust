@@ -1021,6 +1021,53 @@ class LnvpsJourneyTests(unittest.TestCase):
                 self.assertIs(operation['error']['details']['key_upload_accepted'], True)
 
     @iteration_only
+    def test_accepted_order_survives_recording_rejection(self):
+        # PRV-5/51: a local constraint cannot undo the unpaid order's acceptance.
+        with lnvps_database() as (journey, upstream):
+            w = journey.workflow
+            w.h.sql("""ALTER TABLE provisiond.pay_first_steps ADD CONSTRAINT fixture_no_order
+                       CHECK (step <> 'order')""")
+            op = submit_order(journey, 'unrecorded-order')
+            w.wait_status(op, 'needs_reconciliation')
+            self.assertEqual(upstream.stage, 'unpaid')
+            self.assertEqual(upstream.requests['POST', '/api/v1/vm', 200], 1)
+            self.assertNotIn('order', journey.steps_for(op))
+            self.assertTrue(upstream.renewal)
+            self.assertIsNone(journey.payable_invoice(op))
+            error = operation_state(w, op)['operation']['error']
+            self.assertIs(error['details']['accepted'], True)
+
+    @iteration_only
+    def test_accepted_delete_survives_recording_errors(self):
+        # PRV-5/51, OPS-11: neither recording nor verification can undo a successful DELETE.
+        for error_kind in ('conflict', 'internal'):
+            with self.subTest(error_kind=error_kind), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                create = payable_order(journey, 'delete-record-create')
+                upstream.paid, upstream.stage = True, 'delivered'
+                w.wait_status(create, 'succeeded')
+                machine = operation_state(w, create)['machine']['id']
+                if error_kind == 'conflict':
+                    # A different singleton step outcome makes the store refuse the write.
+                    upstream.after_vm_delete = lambda: w.h.sql("""
+                        INSERT INTO provisiond.pay_first_steps (operation_id, step, outcome)
+                        SELECT id, 'delete_request', '{}'::jsonb FROM provisiond.operations
+                        WHERE kind='delete' AND status='running'""")
+                else:
+                    w.h.sql("""ALTER TABLE provisiond.pay_first_steps ADD CONSTRAINT fixture_no_delete_read
+                               CHECK (step <> 'resolution_read')""")
+                op = deletion(w, journey.tenant, machine, 'delete-record')
+                eventually(lambda: w.status(op) not in ('queued', 'running'))
+                self.assertEqual(upstream.requests['DELETE', '/api/v1/vm/1', 200], 1)
+                history = journey.steps_for(op)
+                self.assertIs(history['delete_request'].get('accepted'), True if error_kind == 'internal' else None)
+                self.assertNotIn('resolution_read', history)
+                operation = operation_state(w, op)['operation']
+                self.assertEqual(operation['error']['kind'], error_kind)
+                self.assertEqual(operation['status'], 'needs_reconciliation')
+                self.assertIs(operation['error']['details']['accepted'], True)
+
+    @iteration_only
     def test_local_admission_failure_leaves_mutation_unsent(self):
         # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence.
         for step, method, path in [('ssh_key', 'POST', '/api/v1/ssh-key'),

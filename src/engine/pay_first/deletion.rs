@@ -79,11 +79,24 @@ pub(super) async fn run_delete(
     interval: Duration,
 ) -> Result<Outcome> {
     let target = json!({"external_id":external});
-    record_call(steps, "delete_request", "/delete", target, false, |v| {
+    record_call(steps, "delete_request", "/delete", target, |v| {
         (v["accepted"] == true).then(|| v.clone())
     })
     .await?;
 
+    // PRV-5/OPS-11: the DELETE was accepted. Verification can fail without
+    // changing that fact.
+    verify_delete(steps, external, bound, interval)
+        .await
+        .map_err(|error| retain_acceptance(error, Some(json!(true))))
+}
+
+async fn verify_delete(
+    steps: &impl Steps,
+    external: &str,
+    bound: Duration,
+    interval: Duration,
+) -> Result<Outcome> {
     let deadline = tokio::time::Instant::now() + bound;
     loop {
         let read = read_delete(steps, external, Some(deadline)).await?;
@@ -109,7 +122,7 @@ pub(super) async fn run_delete(
         "provider",
         "delete outcome requires non-mutating evidence",
         false,
-        json!({"accepted":true,"attempted":"delete_machine"}),
+        json!({"attempted":"delete_machine"}),
     )
     .into())
 }
