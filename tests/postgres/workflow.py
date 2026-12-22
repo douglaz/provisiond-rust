@@ -9,7 +9,7 @@ import subprocess
 import time
 from core import environment, binary
 from scenarios import prepare
-from harness import eventually
+from harness import LOOPBACK, eventually
 
 PARAMETERS=dict(activation_sats=100,deposit_seconds=3600,finality_seconds=600,tenant_seconds=10800,
  pending_limit=64,admission_delay_ms=50,admission_validity_seconds=60,admission_capacity=256,
@@ -199,7 +199,7 @@ class Workflow:
     def launch_api(self):
         # STO-7 (D-119): every start is a single attempt. A startup checkout
         # refusal fails the case; the failed start is recorded first.
-        self.api=self.start('api',dict(**self.operator_env,PROVISIOND_API_LISTEN=f'127.0.0.1:{self.h.ports[4]}',PROVISIOND_RAIL_SIMULATOR=f'127.0.0.1:{self.h.ports[6]}',PROVISIOND_LOCAL_PARAMETERS=str(self.parameters),PROVISIOND_TEST_CONTROL=str(self.control)))
+        self.api=self.start('api',dict(**self.operator_env,PROVISIOND_API_LISTEN=f'{LOOPBACK}:{self.h.ports[4]}',PROVISIOND_RAIL_SIMULATOR=f'{LOOPBACK}:{self.h.ports[6]}',PROVISIOND_LOCAL_PARAMETERS=str(self.parameters),PROVISIOND_TEST_CONTROL=str(self.control)))
         eventually(lambda:'api_listening' in self.api.log.read_text() or self.api.poll() is not None)
         if self.api.poll() is None:return
         deployment_exit(self.h,'api',self.api)

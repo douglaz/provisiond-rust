@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 with patch.dict(os.environ,PROVISIOND_HARNESS_ROOT=str(Path.cwd()/'target/summary-test'),
                 PROVISIOND_HARNESS_UNIT='summary-test.service'):
-    from harness import CommandFailure, failure_summary
+    from harness import LOOPBACK, CommandFailure, failure_summary
 
 
 class FailureSummary(unittest.TestCase):
@@ -35,8 +35,8 @@ class FailureSummary(unittest.TestCase):
 
     def test_command_failure_names_the_connection(self):
         # pvr-6qvp: sanitized evidence keeps the program, port and timeout.
-        result=SimpleNamespace(returncode=2,stderr='psql: error: connection to server at "127.0.0.1", port 25701 failed: timeout expired\n')
-        error=CommandFailure(['psql','-XAt','-h','127.0.0.1','-p','25701','-U','administrator'],result)
+        result=SimpleNamespace(returncode=2,stderr=f'psql: error: connection to server at "{LOOPBACK}", port 25701 failed: timeout expired\n')
+        error=CommandFailure(['psql','-XAt','-h',LOOPBACK,'-p','25701','-U','administrator'],result)
         self.assertIsInstance(error,AssertionError)
         self.assertEqual(error.summary,dict(program='psql',exit_status=2,port='25701',connection_failure=True,connection_timeout=True))
 

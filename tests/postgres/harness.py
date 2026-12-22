@@ -23,6 +23,8 @@ import tomllib
 from runner import BLOCKING_CLEANUP_SECONDS, source_digest
 
 SPEC = '78fad27300ca2493804faa717ccc86c1f8c7c9a3'
+# The loopback address every fixture node, proxy and component listens on.
+LOOPBACK = socket.inet_ntoa(socket.INADDR_LOOPBACK.to_bytes(4, 'big'))
 # The caller's capped unit and its private, owned run directory (outside git and /tmp).
 ROOT = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
 UNIT = os.environ['PROVISIOND_HARNESS_UNIT']
@@ -371,7 +373,7 @@ tcp_keepalives_count = 2
         if target is None:
             target = self.sql('SELECT pg_current_wal_flush_lsn()', node=primary)
         def reached():
-            return self.sql(f"SELECT count(*)=1 FROM pg_stat_replication WHERE application_name='provisiond_sync' AND usename='replicator' AND client_addr='127.0.0.1' AND sync_state='sync' AND flush_lsn >= '{target}'::pg_lsn", node=primary)=='t'
+            return self.sql(f"SELECT count(*)=1 FROM pg_stat_replication WHERE application_name='provisiond_sync' AND usename='replicator' AND client_addr='{LOOPBACK}' AND sync_state='sync' AND flush_lsn >= '{target}'::pg_lsn", node=primary)=='t'
         if not reached():
             self.sql("SELECT pg_logical_emit_message(false,'provisiond-fixture',''::text,true)", node=primary)
             eventually(reached)
