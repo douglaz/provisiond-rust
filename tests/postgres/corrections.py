@@ -278,13 +278,25 @@ def message_ack(h):
 
 
 def held(p, name):
-    """Wait for the probe to report `name`; its checkout must not end first."""
+    """Wait for the probe to report `name`; its checkout must not pass first. A refusal printed
+    first is returned: the writer stamps its event (`at_ns`) before it hands it over, so a
+    refusal at the checkout bound can be printed before a hold that happened earlier (D-119)."""
     while True:
         e = p.queue.get(timeout=12)
         assert e is not None, f'probe output closed before {name}'
-        assert e.get('event') != 'result', (f'checkout ended before {name}', e)
+        if e.get('event') == 'result':
+            assert e.get('command') == 'tx_begin' and e.get('ok') is False, (f'checkout ended before {name}', e)
+            return e
         if e.get('event') == name:
-            return
+            return None
+
+
+def hold_before_queue(p):
+    """STO-7 (D-119): the writer was held after it started and before it queued the message,
+    which then finished, by when each happened (`at_ns`)."""
+    names = ('check_message_started', 'check_message_queue_held', 'check_message_queued', 'check_message_finished')
+    events = [message_events(p, 'admission', n) for n in names]
+    assert all(len(e) == 1 for e in events) and ordered(*(e[0] for e in events)), p.events
 
 
 def message_cancelled(h):
@@ -297,9 +309,9 @@ def message_cancelled(h):
         mark = len(h.events)
         p = Probe(h, defect='check_message_dispatch_gap')
         p.send('tx_begin')
-        held(p, 'check_message_dispatch_held')
+        early = held(p, 'check_message_dispatch_held')
         resume_standby(h, verify=False)
-        result = p.result('tx_begin', ok=None)
+        result = early or p.result('tx_begin', ok=None)
     finally:
         if h.paused:
             resume_standby(h, verify=False)
@@ -328,7 +340,8 @@ def message_decided(h):
     """STO-7/STO-55 (D-119): the check's end never waits for the writer. The test build holds
     the writer for 500 ms after it has claimed the message and before it queues it. The check
     passes during the hold, or is refused at its bound; either way the checkout returns within
-    its bound, and the claimed message counts as dispatched and is sent."""
+    its bound, and the claimed message counts as dispatched and is sent. A refusal can be
+    printed before the hold that came first (`held`)."""
     from scenarios import pause_standby, resume_standby
     pause_standby(h)
     try:
@@ -336,18 +349,20 @@ def message_decided(h):
         mark = len(h.events)
         p = Probe(h, defect='check_message_queue_gap')
         p.send('tx_begin')
-        held(p, 'check_message_queue_held')
+        early = held(p, 'check_message_queue_held')
         resume_standby(h, verify=False)
-        result = p.result('tx_begin', ok=None)
+        result = early or p.result('tx_begin', ok=None)
     finally:
         if h.paused:
             resume_standby(h, verify=False)
     h.event('message_decided', result=result)
     # The bound plus the timer's granularity and the session's close or BEGIN after it.
     assert result['elapsed_ms'] <= CHECKOUT_MS + 50, result
-    eventually(lambda: message_events(p, 'admission', 'check_message_finished'), seconds=5)
+    eventually(lambda: message_events(p, 'admission', 'check_message_queue_held')
+               and message_events(p, 'admission', 'check_message_finished'), seconds=5)
     finished = message_events(p, 'admission', 'check_message_finished')
     assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
+    hold_before_queue(p)
     assert len(only_message(h, mark)) == 1
     if result['ok']:
         events = by_time(p.events, 'check_message_queue_held', 'check_observation', 'check_message_queued',
