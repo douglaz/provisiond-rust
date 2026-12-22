@@ -923,13 +923,19 @@ def close_late_termination(w, account):
          update.replace('jsonb_set(history_evidence,',
                         "jsonb_set(history_evidence-'terminated_at_establishment',")),
     ])
+    # STO-56: the close path must also reject a conflict already in retained evidence.
+    force_incident_evidence(h, update)
+    conflict = operator(w, 'close', incident, ok=False)
+    assert conflict.returncode != 0, 'STO-56 a legacy attestation overrode the establishment snapshot'
+    assert account in conflict.stderr and 'termination was absent from the establishment snapshot' in conflict.stderr
+    force_incident_evidence(h, clear_attestation(incident))
     blocked = operator(w, 'close', incident, ok=False)
     assert blocked.returncode != 0, 'STO-56 a backdated mid-incident termination cannot waive the pass'
     assert record(w)['id'] == incident
 
     assert account in blocked.stderr and 'termination was absent from the establishment snapshot' in blocked.stderr
     h.event('w7_causal_trace', scenario=w.case, incident=incident, provider_account=account,
-            backdated_mid_incident_termination_refused=True)
+            backdated_mid_incident_termination_refused=True, conflicting_attestation_ignored=True)
     return admitted
 
 

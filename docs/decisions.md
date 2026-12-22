@@ -7871,3 +7871,9 @@ history and unchanged incident, followed by a successful upgrade of the clean fi
 The guard and close share the same Unicode whitespace check. The W7 close case
 above exited 1 when a tab-only reference passed both checks and exited 0 when
 both refused it while the valid legacy reference still allowed close.
+
+The W7 close case also checks an existing conflicting attestation alongside
+an establishment snapshot. It exited 1 when a negative control gave the
+attestation precedence. With the original predicate it exited 0 after close
+identified the account absent from the snapshot both with the conflict and
+after its removal.
