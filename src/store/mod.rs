@@ -101,6 +101,8 @@ pub struct Manager {
     settings: Settings,
     process: Arc<Process>,
     trace: Trace,
+    /// D-119: at most one check message connection per store at a time.
+    message_slot: Arc<Semaphore>,
 }
 type Pool = managed::Pool<Manager>;
 
@@ -293,6 +295,7 @@ impl Store {
             settings: settings.clone(),
             process: process.clone(),
             trace: trace.clone(),
+            message_slot: Arc::new(Semaphore::new(1)),
         };
         let read = Partition::new(&manager, read, settings.checkout_bound)?;
         let write = Partition::new(&manager, write, settings.checkout_bound)?;
@@ -465,6 +468,7 @@ pub struct Session {
     notices: Arc<Mutex<Diagnostics>>,
     close_driver: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     tainted: AtomicBool,
+    message_slot: Arc<Semaphore>,
 }
 impl managed::Manager for Manager {
     type Type = Session;
@@ -481,16 +485,7 @@ impl managed::Manager for Manager {
             .keepalives_interval(self.settings.keepalive_interval)
             .keepalives_retries(self.settings.keepalive_count);
         // A thin TCP observer retains command tags without changing the driver.
-        // This prototype supports one explicit TCP endpoint with TLS disabled.
-        ensure!(
-            config.get_hosts().len() == 1
-                && config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable,
-            "store spike requires one direct TCP endpoint with sslmode=disable"
-        );
-        let tokio_postgres::config::Host::Tcp(host) = config.get_hosts()[0].clone() else {
-            bail!("TCP endpoint required");
-        };
-        let port = config.get_ports().first().copied().unwrap_or(5432);
+        let (host, port) = endpoint(&config)?;
         let protocol = Arc::new(transport::Protocol::default());
         let settings = self.settings.clone();
         let trace = self.trace.clone();
@@ -576,6 +571,7 @@ impl managed::Manager for Manager {
             notices,
             close_driver: Mutex::new(Some(close_driver)),
             tainted: AtomicBool::new(false),
+            message_slot: self.message_slot.clone(),
         };
         // STO-7: these apply on every new physical session, before admission.
         let s = &session.settings;
@@ -684,28 +680,58 @@ impl Session {
         let result = tokio::time::timeout(self.settings.check_bound, async {
             let target=self.scalar(&format!("SELECT pg_current_wal_flush_lsn()::text /* store {kind} target */")).await?;
             (self.trace)(json!({"event":"check_target","kind":kind,"session":self.pid,"target":target}));
-            let mut nudged = false;
-            loop {
-                let messages=self.query("SELECT pid::text, usename::text, application_name, host(client_addr), state, sync_state, flush_lsn::text FROM store_guard.sample() /* store poll */").await?;
-                let rows:Vec<_>=messages.into_iter().filter_map(|m|if let SimpleQueryMessage::Row(r)=m {Some(r)} else {None}).collect();
-                ensure!(rows.len()==1,"expected exactly one designated walsender, got {}",rows.len());
-                let values:Vec<_>= (0..7).map(|i|rows[0].get(i).map(str::to_owned).context("unknown replication observation (NULL)")).collect::<Result<_>>()?;
-                (self.trace)(json!({"event":"check_observation","kind":kind,"session":self.pid,"target":target,"observed":values}));
-                ensure!(values[1]==self.settings.designated_role && values[2]==self.settings.designated_name && values[3]==self.settings.designated_address,"wrong designated identity");
-                ensure!(values[4]=="streaming" && values[5]=="sync","not designated synchronous streaming peer");
-                if lsn(&values[6])? >= lsn(&target)? { return Ok(()); }
-                if !nudged {
-                    // The WAL writer flushes whole pages, so the target can end inside a
-                    // record whose tail is not flushed; the standby then reports the end
-                    // of the last whole record until more WAL is flushed (D-119). Flush
-                    // one message through it: no transaction ID, no COMMIT, and still
-                    // only a later sender observation can satisfy the original target.
-                    (self.trace)(json!({"event":"check_message_started","kind":kind,"session":self.pid}));
-                    self.query(&check_message()).await?;
-                    nudged = true;
-                    continue;
+            let wanted = tokio::sync::Notify::new();
+            let observe = async {
+                let mut requested = false;
+                loop {
+                    let messages=self.query("SELECT pid::text, usename::text, application_name, host(client_addr), state, sync_state, flush_lsn::text FROM store_guard.sample() /* store poll */").await?;
+                    let rows:Vec<_>=messages.into_iter().filter_map(|m|if let SimpleQueryMessage::Row(r)=m {Some(r)} else {None}).collect();
+                    ensure!(rows.len()==1,"expected exactly one designated walsender, got {}",rows.len());
+                    let values:Vec<_>= (0..7).map(|i|rows[0].get(i).map(str::to_owned).context("unknown replication observation (NULL)")).collect::<Result<_>>()?;
+                    (self.trace)(json!({"event":"check_observation","kind":kind,"session":self.pid,"target":target,"observed":values}));
+                    ensure!(values[1]==self.settings.designated_role && values[2]==self.settings.designated_name && values[3]==self.settings.designated_address,"wrong designated identity");
+                    ensure!(values[4]=="streaming" && values[5]=="sync","not designated synchronous streaming peer");
+                    if lsn(&values[6])? >= lsn(&target)? { return anyhow::Ok(()); }
+                    if !requested {
+                        // The WAL writer flushes whole pages, so the target can end inside a
+                        // record whose tail is not flushed; the standby then reports the end
+                        // of the last whole record until more WAL is flushed (D-119). Ask for
+                        // one flushed message and keep polling: only a later sender
+                        // observation can satisfy the original target.
+                        wanted.notify_one();
+                        requested = true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            // D-119: the message is written on its own connection while this session
+            // keeps observing, so a slow local flush delays no acknowledgement. It runs
+            // on a blocking-pool thread: authentication is CPU work that must not hold
+            // the worker driving this check's timers. It is cancelled with the check.
+            let message = async {
+                wanted.notified().await;
+                let (_cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+                let writer = write_check_message(
+                    self.settings.clone(),
+                    self.trace.clone(),
+                    self.message_slot.clone(),
+                    self.pid,
+                    kind.to_owned(),
+                );
+                let runtime = tokio::runtime::Handle::current();
+                drop(tokio::task::spawn_blocking(move || {
+                    runtime.block_on(async {
+                        tokio::select! {
+                            _ = cancelled => {}
+                            () = writer => {}
+                        }
+                    })
+                }));
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                result = observe => result,
+                () = message => unreachable!("the check message future never completes"),
             }
         }).await;
         if result.is_err() {
@@ -729,15 +755,65 @@ impl Session {
         self.check("test").await
     }
 }
-/// D-119: one non-transactional WAL message, flushed. The isolated test build can
-/// hold it first, so a test can show what the check observes while it is written.
-fn check_message() -> String {
-    let message = "SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)";
-    if test_defect("slow_check_message") {
-        format!("SELECT pg_catalog.pg_sleep(0.5); {message}")
-    } else {
-        message.to_owned()
+/// D-119: one non-transactional WAL message, flushed, on a connection of its own that writes
+/// nothing else. It is never evidence. A store opens one such connection at a time; a failure
+/// is traced, and the check still waits only for the designated sender's report.
+async fn write_check_message(
+    settings: Settings,
+    trace: Trace,
+    slot: Arc<Semaphore>,
+    session: i32,
+    kind: String,
+) {
+    let started = std::time::Instant::now();
+    let outcome = async {
+        let _slot = slot.acquire().await?;
+        trace(json!({"event":"check_message_started","kind":kind,"session":session}));
+        let (host, port) = endpoint(&settings.connection)?;
+        let socket = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+        socket.set_nodelay(true)?;
+        let (client, connection) = settings
+            .connection
+            .connect_raw(socket, NoTls)
+            .await
+            .context("check message connection")?;
+        trace(json!({"event":"check_message_connected","kind":kind,"session":session,"elapsed_ms":started.elapsed().as_millis()}));
+        let sql = check_message(&settings);
+        tokio::select! {
+            result = client.simple_query(&sql) => result.map(drop).context("check message"),
+            ended = connection => Err(anyhow::anyhow!("check message connection ended: {ended:?}")),
+        }
     }
+    .await;
+    trace(
+        json!({"event":"check_message_finished","kind":kind,"session":session,"elapsed_ms":started.elapsed().as_millis(),"error":outcome.err().map(|e| format!("{e:#}"))}),
+    );
+}
+/// D-119: one non-transactional WAL message, flushed, under the store's statement timeout
+/// and read-only default. The isolated test build can hold it first, so a test can show
+/// what the check observes while it is written.
+fn check_message(settings: &Settings) -> String {
+    let hold = if test_defect("slow_check_message") {
+        "SELECT pg_catalog.pg_sleep(0.5); "
+    } else {
+        ""
+    };
+    format!(
+        "SET statement_timeout={}; SET default_transaction_read_only=on; {hold}SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)",
+        settings.statement_ms
+    )
+}
+/// This prototype supports one explicit TCP endpoint with TLS disabled.
+fn endpoint(config: &Config) -> Result<(String, u16)> {
+    ensure!(
+        config.get_hosts().len() == 1
+            && config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable,
+        "store spike requires one direct TCP endpoint with sslmode=disable"
+    );
+    let tokio_postgres::config::Host::Tcp(host) = config.get_hosts()[0].clone() else {
+        bail!("TCP endpoint required");
+    };
+    Ok((host, config.get_ports().first().copied().unwrap_or(5432)))
 }
 fn lsn(value: &str) -> Result<u64> {
     let (hi, lo) = value.split_once('/').context("invalid pg_lsn")?;
