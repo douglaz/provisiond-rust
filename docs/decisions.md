@@ -7910,27 +7910,43 @@ takes the store's statement timeout, `default_transaction_read_only = on` and th
 application name `provisiond-check-message` as connection parameters. A store holds at most
 one, through a one-permit slot taken before it connects and released after its client is
 closed. The writer's own call bound (`call_bound`, 2 s in the fixture, against the 250 ms
-checkout and 3 s check bounds) starts the moment it takes the slot, before it traces or does
-anything else, and does not end with the check,
+checkout and 3 s check bounds) starts no later than taking the slot, before it traces or does
+anything else, and does not end with the check. The slot (`message::Slot`) holds one writer; a
+waiter reads the clock before it tries to take it, so a writer descheduled after taking it spends
+its own bound and never gains a fresh one. The unit test
+`a_stall_after_taking_the_slot_counts_against_the_deadline` stalls the writer's thread 500 ms
+right after it takes the slot, against a 400 ms bound; with the clock read after taking a
+semaphore permit the call ended after 902 ms, and with the clock read first it ends at the stall,
 so a message connection can outlive the check and the checkout or read that started it by up
 to that bound, holding the store's one budgeted message connection meanwhile. A writer still
 waiting for the slot when its check ends returns without connecting. The check does not wait for it. The check's end and the message's dispatch exclude
 each other, and the check's end never waits for the writer: both set one atomic flag, the
 writer by a swap, so whichever comes first decides. Dispatch is the writer's claim: a claimed
 message counts as dispatched, and a message not claimed when the check ends is never sent.
-The writer's call bound stops it the same way. Tokio 1.54.1's `Timeout` polls the inner future
+The writer's call bound stops it too. Tokio 1.54.1's `Timeout` polls the inner future
 before its timer, so a writer resumed past its bound would claim, queue and write the message in
-the one poll that resumes it. The writer therefore reads the clock before and after the swap and
-refuses at or after its bound, dropping its socket without sending anything, so a claim that goes
-on was made before the bound. The unit test
-`store::message::tests::an_expired_call_claims_and_sends_nothing` holds the writer after a fake
-server's authentication past a 300 ms bound and asserts that nothing was claimed and nothing but
-at most the termination message reached the server; against the earlier writer it failed with
-the claim made and the message's query received after the bound.
+the one poll that resumes it. The call therefore runs under `within`, which reads the bound
+before every poll and polls the call only before it. Inside one poll the writer reads the clock
+before and after the swap and refuses at or after its bound, so a claim that goes on was made
+before the bound, and reads it again before it queues the message and before every poll of the
+connection (`before`), which is all that writes to the socket. At or after the bound the writer
+drops its socket with nothing more sent, not even the termination message, so a claimed message
+is never written after its writer's bound. The unit tests in `store::message::tests` use a fake
+server that trusts the client and keeps every byte. `an_expired_call_claims_and_sends_nothing`
+holds the writer after authentication past a 300 ms bound and asserts that nothing was claimed
+and nothing reached the server; against the writer that read no clock around its claim it
+failed with the claim made and the message's query received after the bound.
+`a_claim_that_resumes_past_the_deadline_sends_nothing` stalls the writer's thread 500 ms after
+the claim and the second clock read; against the writer that read the clock only around the
+swap, the server received the query.
+`a_deadline_passing_across_the_swap_sends_nothing` stalls it between the swap and the second
+read; with that read removed, the server received the query. A test-only pause, compiled only
+into unit tests, makes these stalls.
 After the claim, `simple_query_raw(...).now_or_never()` encodes the request and the client's
 unbounded channel to its connection accepts it, without waiting for the network. Dispatch
 promises nothing about the wire: the writer polls the connection afterwards, so the request can
-reach the socket after the check has ended, and never if the connection fails first. A connection still
+reach the socket after the check has ended, and never if the connection fails, or the writer's
+bound passes, first. A connection still
 authenticating when the check ends finishes, then closes without dispatching, and a message
 already dispatched is let finish. Closing never waits for the backend to exit, and not every
 close sends PostgreSQL's termination message. After a reply, or with nothing dispatched, the
@@ -7950,16 +7966,45 @@ bound; an observation that finds no designated walsender or more than one, the w
 or a peer not streaming synchronously fails the check at once (the `ensure!`s in
 `Session::check`), as it did before the message. An acknowledgement that arrives while the
 message is being written admits as soon as it is observed. The writer runs
-on a blocking-pool thread, because authenticating a connection is CPU work that would
-otherwise hold the runtime worker driving the check's timers. It never enters the trace sink.
-The shipped binaries trace with `println!`, so a writer stalled inside a trace would hold
-stdout's lock while the check's next observation trace waited on it, in a poll the checkout's
-timer cannot interrupt. The writer sends its events through an unbounded channel to a task on
-the check's runtime, which traces them unchanged; that task contends for the sink as any other
-task's trace does. The unit test `the_writer_never_holds_the_trace_sink` holds any trace made
-off the check's runtime thread inside the sink for 1 s and asserts that the check's own trace
-returns within 250 ms and that the writer's events all arrive on the check's runtime; against
-the earlier writer the check's trace waited 994 ms. The engine's startup fit check
+on its own thread with its own current-thread runtime, because authenticating a connection is
+CPU work that would otherwise hold the runtime driving the check's timers, and so that dropping
+the check's runtime neither stops the writer nor waits for it.
+
+No check calls a trace sink. The shipped binaries trace with `println!`, so a caller inside a
+trace holds stdout's lock, and a sink that stalls holds every other caller, in a poll the
+checkout's timer cannot interrupt. Each `Process` therefore owns one trace writer thread
+(`store::trace::Writer`), the only caller of its sink, fed by an unbounded queue whose send
+never blocks; `Process::trace` hands events to it. A store given the process's trace shares
+the writer, and a store given any other sink gives it a writer of its own. The binaries and
+the store probes print every event, their own results included, through the process's trace,
+so one process's events reach stdout in one order. `Process::shutdown` then waits, within the
+rest of its bound, for the writer to take every event traced before it, and fails at the bound
+when the sink stalls; `Process::exit`, which the binaries, probes and engine use to exit,
+waits at most 500 ms for it. OPS-15's startup append waits for its event to be written
+(`Component::trace_written`), so its bound still covers the write. The earlier writer sent its
+events to a task on the check's runtime, which called the sink there. With a sink that takes
+one lock and holds it 1 s on each `check_message_*` event, whichever thread calls it,
+`a_current_thread_check_never_waits_for_the_writers_sink` and
+`a_multithreaded_check_never_waits_for_the_writers_sink` failed with a check step (a 20 ms
+timer and one observation trace) of 1.0 s and 2.0 s; they pass within 250 ms, and every event
+arrives unchanged and in order. `dropping_the_runtime_keeps_every_writer_event` drops a
+current-thread runtime that never yielded after the writer started: the earlier writer's events
+were all lost, and its writer panicked on the dropped runtime's timer; now both arrive. Other
+stdout writers, such as `auth`'s, stay outside this path (pvr-l988). Nothing waits for the
+writer of a store given its own sink at exit, so a direct caller of `Store::new` that exits must
+let it drain; no binary or probe does that. The supervised recovery tool still exits at once
+when its parent's pipe closes, so its last queued lines can be lost (pvr-z7cb).
+
+Because events are written after they happen, the check and message events carry `at_ns`, a
+process-wide monotonic time in nanoseconds taken where the operation happens:
+`check_observation` when its statement returns, `check_message_queued` just before the message
+is queued, and `session_admitted`, `check_failed`, `destination_discarded`,
+`check_message_started`, the two hold events and `check_message_finished` where they are
+traced. The `check_message` arms order events by `at_ns`, never by printed position
+(`corrections.ordered`, `corrections.by_time`; `test_event_order.py`). Against one correct run
+whose message event was printed after the check's, the rule by printed position refused it and
+the `at_ns` rule accepted it, and refused the same events with the times inverted
+(a demonstration never committed). The engine's startup fit check
 counts the message connection with the lock, observer and startup advance
 (`ENGINE_FIXED_CONNECTIONS`, four), and refuses with "engine pools plus lock, observer,
 startup advance and check message exceed ordinary PostgreSQL capacity". Each API replica's
@@ -7973,7 +8018,13 @@ accepted on 2026-12-22: it amends `STO-7`, `STO-55` and `ADR-0045` so the check 
 non-transactional, non-evidence WAL message on a separate, budgeted connection, makes that
 connection the new-connection rule's one exception, with the limits above, and counts it in
 `STO-55`'s budget and the engine's fit check. It is on the specification's
-`m16a-standby-core-spec` branch and is not pinned here yet; the pin follows its merge.
+`m16a-standby-core-spec` branch and is not pinned here yet; the pin follows its merge. On that
+branch `CNF-389`'s arm that holds the message connection after its claim releases the hold
+before the connection's own deadline, since `STO-7` closes the connection there; its expired
+arm holds the connection past that deadline both before and after the claim, and its
+diagnostics arm stalls the output on each of the message connection's diagnostics, whichever
+thread writes it. `STO-7` and `ADR-0045` add that a dispatched message is never sent when that
+deadline closes the connection first.
 
 The corrections case `partial_record` places the primary's flush position on a page
 boundary inside a logical message whose tail is unflushed, waits until the walsender has
@@ -8091,7 +8142,9 @@ the bound, and in the other the standby still reported the last whole record 50 
 message's 69 ms flushed reply (pvr-erey). A run started under 1% full I/O pressure passed every
 arm, `partial_record` in 89 ms and `message_decided` in 117 ms. After the deadline claim and the
 trace hand-off, a run under 0.5% full I/O pressure passed every arm, `partial_record` in 116 ms
-and `message_decided` in 107 ms.
+and `message_decided` in 107 ms. With the trace writer thread, the deadline guard and the
+`at_ns` ordering, a run passed every arm, `partial_record` in 81 ms, `message_ack` in 90 ms and
+`message_decided` admitted in 75 ms.
 
 The fixture's own standby flush wait (`Harness.wait_for_standby_flush`) follows the same rule
 under one 20 s deadline. Each statement runs under `harness.within`, which takes that absolute

@@ -1,9 +1,10 @@
 //! D-119: the STO-7 check message and the one connection a store opens without checking it.
 //!
-//! The draft amendment makes this connection a narrow exception to checking each new
-//! connection: it issues no statement but the message, takes its settings as connection
-//! parameters, and never carries component work, enters a pool or reaches a caller. Nothing
-//! outside this module can reach its client: `spawn` takes no statement and returns nothing.
+//! STO-7, as amended on 2026-12-22 (ADR-0045), makes this connection a narrow exception to
+//! checking each new connection: it issues no statement but the message, takes its settings as
+//! connection parameters, and never carries component work, enters a pool or reaches a caller.
+//! Nothing outside this module can reach its client: `spawn` takes no statement and returns
+//! nothing.
 use super::{Settings, Trace, at_ns, endpoint};
 use anyhow::Context;
 use futures_util::{FutureExt, TryStreamExt, future::poll_fn};
