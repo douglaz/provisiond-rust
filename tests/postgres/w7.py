@@ -742,6 +742,7 @@ def close_terminated(w):
     w.stop_engine()
     tenant, _, create = admit(w, 'close-terminated')
     account = tenant['account']
+    other_account = ({'sim-a', 'sim-b'} - {account}).pop()
     hold = h.root/'provider/hold-reconciliation'
     hold.touch()
     w.provider_control(mode='drop_reply')
@@ -760,8 +761,7 @@ def close_terminated(w):
     h.sql(f"UPDATE provisiond.operations SET status='running', about_to_order_at=NULL, "
           f"mutation_wait_ended_at=NULL, error=NULL WHERE id='{create}'")
     incident = new_incident(w)
-    eventually(lambda: h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents WHERE id='{incident}'") == 't')
-    eventually(lambda: h.sql(f"SELECT provider_account FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND second_completed_at IS NOT NULL") in {'sim-a', 'sim-b'} - {account})
+    wait_for_termination_close(h, incident, other_account)
     assert not any(e.get('event') == 'account_pass_begun' and e['provider_account'] == account
                    for e in trace_events(w.engine.log))
     blocked = operator(w, 'close', incident, ok=False)
@@ -788,6 +788,16 @@ def close_terminated(w):
     settled = snapshot(w, create)
     assert settled['operation']['resolution'] == 'absent'
     assert settled['commitment']['state'] == 'closed'
+    assert account in record(w)['history_evidence']['terminated_at_establishment']
+    operator(w, 'close', incident)
+    assert record(w) is None
+    assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND provider_account='{account}'") == '0'
+    h.event('w7_causal_trace', scenario=w.case, incident=incident, provider_account=account,
+            refused_with_open_commitment=True, refused_after_commitment_release=True,
+            dispatch_marker_missing=True, resolved_by_operator=True, closed_with_establishment_snapshot=True)
+
+    incident = new_incident(w)
+    wait_for_termination_close(h, incident, other_account)
     # Superuser-only setup models an incident created before snapshots existed.
     h.sql(f"""BEGIN; SET LOCAL session_replication_role=replica;
               UPDATE provisiond.recovery_incidents
@@ -795,6 +805,7 @@ def close_terminated(w):
               WHERE id='{incident}'; COMMIT;""")
     older = operator(w, 'close', incident, ok=False)
     assert older.returncode != 0 and account in older.stderr and record(w)['id'] == incident
+    assert 'incident has no establishment termination snapshot' in older.stderr
     admitted = record_legacy_attestation(h, incident, account)
     # STO-56: a legacy attestation still requires current operator provenance.
     h.sql(f"UPDATE provisiond.provider_account_status SET source='driver_observation' WHERE provider_account='{account}'")
@@ -807,11 +818,16 @@ def close_terminated(w):
     assert record(w) is None
     assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND provider_account='{account}'") == '0'
     h.event('w7_causal_trace', scenario=w.case, incident=incident, provider_account=account,
-            refused_with_open_commitment=True, refused_after_commitment_release=True,
-            dispatch_marker_missing=True, resolved_by_operator=True,
-            closed_without_terminated_account_pass=True)
-    admitted += close_late_termination(w, ({'sim-a', 'sim-b'} - {account}).pop())
+            closed_with_legacy_attestation=True)
+    admitted += close_late_termination(w, other_account)
     assert not admitted, f'STO-56 admitted invalid attestation writes: {admitted}'
+
+
+def wait_for_termination_close(h, incident, other_account):
+    eventually(lambda: h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents "
+                             f"WHERE id='{incident}'") == 't')
+    eventually(lambda: h.sql(f"SELECT provider_account FROM provisiond.recovery_account_passes "
+                             f"WHERE incident_id='{incident}' AND second_completed_at IS NOT NULL") == other_account)
 
 
 def attestation_update(incident, account):
