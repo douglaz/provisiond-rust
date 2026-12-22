@@ -1255,11 +1255,16 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        Arc::get_mut(&mut process)
-            .expect("stores dropped")
-            .shutdown(Duration::from_secs(2))
-            .await
-            .expect("shutdown");
+        let stopped = match Arc::get_mut(&mut process) {
+            Some(owner) => owner.shutdown(Duration::from_secs(2)).await,
+            None => Err(anyhow::anyhow!("a store still holds the process")),
+        };
+        if let Err(error) = stopped {
+            // Dropping a live Process aborts the test binary, discarding this
+            // test's captured panic message with it (pvr-qjqw).
+            std::mem::forget(process);
+            panic!("store process shutdown: {error:#}; checks: {checked:?}");
+        }
         checked.expect("pool shares preserve their checkouts");
     }
 }
