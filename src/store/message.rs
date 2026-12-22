@@ -92,17 +92,19 @@ async fn write(
             json!({"event":"check_message_finished","kind":kind,"session":session,"dispatched":dispatched.is_some(),"elapsed_ms":started.elapsed().as_millis(),"dispatched_ms":since(dispatched),"reply_ms":reply_ms,"error":error}),
         );
     };
-    let permit = tokio::select! {
+    // The call deadline starts the moment the slot is taken, before any trace or other work
+    // (STO-7 draft): a stall after it counts against the deadline.
+    let (permit, deadline) = tokio::select! {
         biased;
         _ = &mut woken => return finished(None, None, None),
-        permit = slot.acquire_owned() => permit,
+        permit = slot.acquire_owned() => (permit, tokio::time::Instant::now() + settings.call_bound),
     };
     let Ok(_slot) = permit else {
         return finished(None, None, Some("check message slot closed".into()));
     };
     trace(json!({"event":"check_message_started","kind":kind,"session":session}));
     let (mut dispatched, mut replied) = (None, None);
-    let outcome = tokio::time::timeout(settings.call_bound, async {
+    let outcome = tokio::time::timeout_at(deadline, async {
         let mut config = settings.connection.clone();
         let options = format!(
             "{} -c statement_timeout={} -c default_transaction_read_only=on",
@@ -179,4 +181,76 @@ async fn write(
         Err(_) => Some("check message call deadline".into()),
     };
     finished(dispatched, replied, error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::Ipv4Addr, time::Duration};
+    use tokio_postgres::{Config, config::SslMode};
+
+    /// STO-7 (D-119): the message connection's call deadline starts when it takes the store's
+    /// message slot, before it traces or does anything else, so a stalled trace counts
+    /// against the deadline instead of adding to it.
+    #[tokio::test]
+    async fn the_call_deadline_starts_when_the_slot_is_taken() {
+        // A server that accepts and never answers: only the deadline ends the call.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _held = listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let mut connection = Config::new();
+        connection
+            .host(address.ip().to_string())
+            .port(address.port())
+            .user("check")
+            .ssl_mode(SslMode::Disable);
+        let bound = Duration::from_millis(400);
+        let settings = Settings {
+            connection,
+            designated_name: "standby".into(),
+            designated_role: "replicator".into(),
+            designated_address: "standby".into(),
+            statement_ms: 100,
+            lock_ms: 100,
+            idle_transaction_ms: 100,
+            call_bound: bound,
+            check_bound: bound,
+            checkout_bound: bound,
+            keepalive_idle: Duration::from_secs(1),
+            keepalive_interval: Duration::from_secs(1),
+            keepalive_count: 1,
+        };
+        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = errors.clone();
+        let trace: Trace = Arc::new(move |event| match event["event"].as_str() {
+            // A stdout that stalls on the first trace after the slot is taken.
+            Some("check_message_started") => std::thread::sleep(Duration::from_millis(500)),
+            Some("check_message_finished") => seen.lock().unwrap().push(event["error"].clone()),
+            _ => {}
+        });
+        let (_wake, woken) = oneshot::channel();
+        let started = Instant::now();
+        write(
+            settings,
+            trace,
+            Arc::new(Semaphore::new(1)),
+            1,
+            "admission".into(),
+            Arc::new(AtomicBool::new(false)),
+            woken,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(*errors.lock().unwrap(), ["check message call deadline"]);
+        // From the slot: the deadline, not the stall plus a fresh deadline (900 ms).
+        assert!(
+            elapsed >= bound && elapsed < Duration::from_millis(700),
+            "{elapsed:?}"
+        );
+    }
 }
