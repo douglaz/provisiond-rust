@@ -148,6 +148,10 @@ class Proxy:
                 with self.lock:
                     self.cancel_requests += 1
                 self.h.event('cancel_request_observed')
+            if body[:4] == struct.pack('!I',196608):
+                # Startup parameters: keep only the application name, a connection's identity.
+                fields = body[4:].split(b'\0')
+                c['application'] = dict(zip(fields[0::2],fields[1::2])).get(b'application_name',b'').decode()
             c['server'].sendall(length+body)
             self.spawn(self.back,c)
             while True:
@@ -216,6 +220,7 @@ class Proxy:
                 body = receive(c['server'],struct.unpack('!I',length)[0]-4)
                 if tag==b'K':
                     c['pid']=struct.unpack('!I',body[:4])[0]
+                    self.h.event('session_identified',session=c['pid'],application_name=c.get('application'))
                 self.gate(c,'reply',tag)
                 self.gate(c,'commit_reply',tag)
                 self.gate(c,'execute_reply',tag)

@@ -33,6 +33,7 @@ def place_partial_record(h):
 
 
 MESSAGE = "SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)"
+HELPER = 'provisiond-check-message'
 
 
 def message_events(p, kind, name):
@@ -48,10 +49,17 @@ def passed_later(observations, target):
 
 
 def helper_statements(h, mark):
-    """Every message connection since `mark` sent the message and nothing else (harness proxy)."""
-    sent = [e for e in h.events[mark:] if e.get('event') == 'send_requested']
-    helpers = list(dict.fromkeys(e['session'] for e in sent if 'pg_logical_emit_message' in e['query']))
-    assert helpers and all([e['query'] for e in sent if e['session'] == s] == [MESSAGE] for s in helpers), sent
+    """The statements each message connection since `mark` sent, by proxy session. A message
+    connection is known by the application name in its startup packet, not by its SQL."""
+    events = h.events[mark:]
+    helpers = [e['session'] for e in events if e.get('event') == 'session_identified' and e['application_name'] == HELPER]
+    return {s: [e['query'] for e in events if e.get('event') == 'send_requested' and e['session'] == s] for s in helpers}
+
+
+def only_message(h, mark):
+    """Every message connection since `mark` sent the message and nothing else."""
+    helpers = helper_statements(h, mark)
+    assert helpers and all(q == [MESSAGE] for q in helpers.values()), helpers
     return helpers
 
 
@@ -59,7 +67,7 @@ def message_written(h, p, kind, mark, start):
     """STO-7 (D-119): the check's message was sent and closed, took no transaction ID, wrote
     no COMMIT, and its connection sent no statement but the message and left no backend."""
     eventually(lambda: message_events(p, kind, 'check_message_finished'), seconds=5)
-    assert len(helper_statements(h, mark)) == 1
+    assert len(only_message(h, mark)) == 1
     end = h.sql('SELECT pg_current_wal_flush_lsn()')
     records = [r.split('|') for r in h.sql(f"""SELECT resource_manager, xid, description
         FROM pg_get_wal_records_info('{start}', '{end}')""").splitlines()]
@@ -166,7 +174,7 @@ def message_paused(h):
     assert [e['deadline'] for e in failed] == [True] and 3000 <= failed[0]['elapsed_ms'] < 3500, failed
     assert discarded and failed[0]['session'] == discarded[0]['session'], read
     assert index[id(finished[0])] < index[id(failed[0])] < index[id(discarded[0])], read
-    helper_statements(h, mark)
+    only_message(h, mark)
     assert not [e for e in read if e.get('event') == 'destination_exposed'], read
     p.finish()
     h.results.append(dict(test='message-paused', result='pass', error=result['error']))
@@ -178,45 +186,48 @@ def lsn(value):
 
 
 def message_ack(h):
-    """STO-7 (D-119): an acknowledgement that arrives while the check's WAL message is
-    still being written admits the connection within the unchanged checkout bound."""
+    """STO-7 (D-119): an acknowledgement that arrives while the check's WAL message is held
+    in transport, before it reaches the server, admits the connection within the unchanged
+    checkout bound, on a later qualifying observation."""
     from scenarios import pause_standby, resume_standby
     pause_standby(h)
+    gate = None
     try:
         lag = h.sql("SELECT pg_logical_emit_message(false,'x','lag',true)")
-        # The test build holds the message 500 ms before writing it, beyond the bound.
-        p = Probe(h, defect='slow_check_message')
+        mark = len(h.events)
+        # The harness proxy holds the message until after the checkout and past its bound.
+        gate = h.proxy.arm(MESSAGE, 'send')
+        p = Probe(h)
         start = time.monotonic()
         p.send('tx_begin')
-        # Resume only once the held statement reports itself, so the acknowledgement can
-        # arrive only while the message is held.
-        while True:
-            e = p.queue.get(timeout=12)
-            assert e is not None, 'probe output closed before the message was held'
-            assert e.get('event') != 'result', ('checkout ended before the message was held', e)
-            if e.get('event') == 'check_message_notice':
-                break
+        # Resume only once the message is held, so the acknowledgement can arrive only then.
+        assert gate.wait(interrupted=lambda: any(e.get('event') == 'result' for e in p.events)), \
+            ('checkout ended before the message was held', p.events)
+        held = time.monotonic()
         resume_standby(h, verify=False)
         result = p.result('tx_begin', ok=None)
         elapsed = time.monotonic()-start
+        time.sleep(max(0, .3-(time.monotonic()-held)))
     finally:
+        if gate:
+            gate.release()
         if h.paused:
             resume_standby(h, verify=False)
     h.event('message_ack', lag=lag, checkout_seconds=elapsed, result=result)
     target = next(e['target'] for e in p.events if e.get('event') == 'check_target')
-    first = next(e['observed'][6] for e in p.events if e.get('event') == 'check_observation')
+    observations = [e for e in p.events if e.get('event') == 'check_observation']
+    first = observations[0]['observed'][6]
     # The fault occurred: the standby was short of the target and the message started.
     assert lsn(first) < lsn(target) and any(e.get('event') == 'check_message_started' for e in p.events), p.events
     assert result['ok'], (target, first, elapsed, result)
-    # The message was held when the connection was admitted: the held statement reported
-    # itself before admission, and the message finished after it.
+    passed_later(observations, target)
+    # The connection was admitted while the proxy held the message, which finished after.
     eventually(lambda: message_events(p, 'admission', 'check_message_finished'), seconds=5)
-    order = [e.get('event') for e in p.events if e.get('event') in
-             ('check_message_notice', 'session_admitted', 'check_message_finished')]
-    assert order == ['check_message_notice', 'session_admitted', 'check_message_finished'], p.events
-    assert [e['message'] for e in p.events if e.get('event') == 'check_message_notice'] == ['check message held']
+    order = [e.get('event') for e in p.events if e.get('event') in ('session_admitted', 'check_message_finished')]
+    assert order == ['session_admitted', 'check_message_finished'], p.events
     finished = message_events(p, 'admission', 'check_message_finished')
     assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
+    assert len(only_message(h, mark)) == 1
     p.command('rollback')
     p.finish()
     h.identity()
@@ -257,9 +268,8 @@ def message_cancelled(h):
     assert order == ['check_message_dispatch_held', 'session_admitted', 'check_message_finished'], p.events
     finished = message_events(p, 'admission', 'check_message_finished')
     assert [(e['dispatched'], e['error']) for e in finished] == [(False, None)], finished
-    # Nothing reached the server: no statement through the proxy, no message in the WAL.
-    sent = [e for e in h.events[mark:] if e.get('event') == 'send_requested']
-    assert not [e for e in sent if 'pg_logical_emit_message' in e['query']], sent
+    # Nothing reached the server: no statement from the message connection, no message in the WAL.
+    assert list(helper_statements(h, mark).values()) == [[]], helper_statements(h, mark)
     end = h.sql('SELECT pg_current_wal_flush_lsn()')
     # With nothing flushed after the lag message there is no record to read.
     records = h.sql(f"SELECT description FROM pg_get_wal_records_info('{start}', '{end}')") if lsn(end) > lsn(start) else ''
@@ -279,6 +289,7 @@ def message_decided(h):
     pause_standby(h)
     try:
         h.sql("SELECT pg_logical_emit_message(false,'x','lag',true)")
+        mark = len(h.events)
         p = Probe(h, defect='check_message_queue_gap')
         p.send('tx_begin')
         held(p, 'check_message_queue_held')
@@ -300,6 +311,7 @@ def message_decided(h):
         < names.index('session_admitted') < names.index('check_message_finished'), names
     finished = message_events(p, 'admission', 'check_message_finished')
     assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
+    assert len(only_message(h, mark)) == 1
     eventually(lambda: h.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name='provisiond-check-message'") == '0', seconds=2)
     p.command('rollback')
     p.finish()
