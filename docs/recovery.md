@@ -61,7 +61,7 @@ there is no asynchronous fallback, automatic promotion, connection authority or 
 6. **Close backup sessions; migrate offline if necessary.** Wait for backup and verification to
    finish before component recovery. On the verified replacement topology, run the deployable
    `migrate` binary as the migrator, following [release.md](release.md), including disabled
-   application login and zero old backends. This release requires completed history 1/1 through 5/5. The runner
+   application login and zero old backends. This release requires schema 15 with semantics 5. The runner
    records one acknowledged migration per transaction and never runs in API/engine startup.
    Unsupported schema/semantic history and legacy incident prerequisites refuse startup. There
    is no down-migration or mixed-release service.

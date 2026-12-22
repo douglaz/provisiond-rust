@@ -108,10 +108,43 @@ def fund(h,tenant,key,amount=100,defect=None):
     raise AssertionError('fixture funding never acknowledged after three API requests')
 
 
+def preexisting_recovery_attestation(h):
+    """STO-12/56: an upgrade cannot confer operator provenance on existing JSON."""
+    from w8 import child, history
+
+    # Stop the real runner before it sends schema 15, retaining the exact schema 14 prefix.
+    with offline_migration(h):
+        gate = h.proxy.arm('CREATE FUNCTION provisiond.guard_recovery_attestations', 'send')
+        try:
+            migrator = child(h, 'schema-14-prefix', 'migrate')
+            h.proxy.close_connection(gate.wait(), 'schema-14-prefix')
+        finally:
+            gate.release()
+        assert migrator.wait(timeout=12) == 1
+    before = history(h)
+    assert [row[:2] for row in json.loads(before)] == RELEASE_HISTORY[:-1]
+    incident = h.sql("""INSERT INTO provisiond.recovery_incidents
+        (id,restore_instant,rederivation_seconds,derivation_gap,history_evidence_ref,history_evidence)
+        VALUES (gen_random_uuid(),now(),1,1,'fixture-history','{}') RETURNING id""").splitlines()[0]
+    h.sql(f"""UPDATE provisiond.recovery_incidents
+        SET history_evidence='{{"legacy_termination_evidence":{{"fixture-account":"fixture-reference"}}}}'
+        WHERE id='{incident}'""", role='app')
+    incident_row = f"SELECT to_jsonb(r) FROM provisiond.recovery_incidents r WHERE id='{incident}'"
+    retained = h.sql(incident_row)
+    assert 'legacy_termination_evidence' in retained
+    refused = binary(h, 'migrate', role='migrator', ok=False)
+    assert refused.returncode == 1, 'STO-56 migration accepted preexisting recovery attestation data'
+    assert 'inspect preexisting legacy_termination_evidence' in refused.stderr and incident in refused.stderr
+    assert history(h) == before and h.sql(incident_row) == retained
+    # Restore the fixture's original evidence and let the normal upgrade complete.
+    h.sql(f"UPDATE provisiond.recovery_incidents SET history_evidence='{{}}' WHERE id='{incident}'")
+
+
 def migrations(h):
     for name in ('api','engine'):
         r=binary(h,name,'--check-schema',ok=False)
         assert r.returncode!=0 and 'schema_compatible' not in r.stdout
+    preexisting_recovery_attestation(h)
     binary(h,'migrate',role='migrator')
     assert h.sql('SELECT version||\'/\'||semantics FROM provisiond.schema_migrations ORDER BY version DESC LIMIT 1')==f'{RELEASE_VERSION}/{RELEASE_SEMANTICS}'
     # STO-12: each history row and its DDL belong to one migration transaction.

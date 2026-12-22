@@ -7852,10 +7852,18 @@ the attestation map requires the schema owner's effective role and an open, supp
 incident without a termination snapshot. The trigger permits additive nonblank references,
 preserves the rest of the row, and freezes the establishment termination snapshot.
 The existing recovery retention trigger prevents deletion and truncation. No backfill
-is needed. The procedure uses the same guarded update after the migration. Close also
-requires the current terminated status to have operator provenance.
+is needed. Migration 0015 refuses a preexisting attestation key in any retained incident
+and names an incident for inspection. The scan runs under the trigger installation lock
+in the same transaction as schema completion. The procedure uses the guarded update
+after migration. Close also requires the current terminated status to have operator provenance.
 
 On Rust 1.97.1 and PostgreSQL 18.7, the W7 close case above exited 1 without the guard
 after the test observed six invalid writes in rollback-only transactions. It exited 0
 with schema 15. The successful owner update compares the full incident before and after,
 apart from the new reference. The W7 case manifest records the result.
+
+With Rust 1.97.1 and PostgreSQL 18.7,
+`python3 tests/postgres/harness.py --phase core --case migrations --jobs 1 --seed 20261124`
+exited 1 when the old migration completed on a schema 14 incident with the key.
+With the migration check it exited 0 after verifying the refusal, unchanged schema
+history and unchanged incident, followed by a successful upgrade of the clean fixture.

@@ -253,6 +253,9 @@ Before this procedure, or any start of a component, uses a database that a build
    quarantine alarms, to the journal. Read it with
    `journalctl --user --identifier=provisiond-migrate`.
    The runner accepts exact historical prefixes 0 through 14 and the declared schema 15 history.
+   Migration 0015 refuses to complete if a retained incident already contains
+   `legacy_termination_evidence`. Inspect the incident named in the diagnostic while components
+   remain stopped. The migration preserves the existing evidence and history on refusal.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial
    acquisition or reconnect exits immediately without connection retry. Diagnostics identify

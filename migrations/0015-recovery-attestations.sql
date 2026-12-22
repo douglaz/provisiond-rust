@@ -51,3 +51,17 @@ END $$;
 
 CREATE TRIGGER recovery_attestations_guarded BEFORE INSERT OR UPDATE ON provisiond.recovery_incidents
 FOR EACH ROW EXECUTE FUNCTION provisiond.guard_recovery_attestations();
+
+-- STO-56: no earlier release recorded attestations. Check under the trigger's
+-- table lock so a write cannot slip between validation and guard installation.
+DO $$
+DECLARE
+    incident uuid;
+BEGIN
+    SELECT id INTO incident FROM provisiond.recovery_incidents
+    WHERE history_evidence ? 'legacy_termination_evidence'
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'inspect preexisting legacy_termination_evidence on recovery incident %', incident;
+    END IF;
+END $$;
