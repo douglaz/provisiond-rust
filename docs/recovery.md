@@ -188,7 +188,8 @@ for each qualifying account. Retain evidence that the restored store already hel
 operator-recorded termination when that incident was established, such as the retained
 establishment backup with the termination record. Set the `incident`, `account` and
 `evidence_ref` variables in the operator's PostgreSQL session before applying the guarded
-write. Check that the transaction acknowledged exactly one updated row.
+write. Check that the transaction acknowledged exactly one updated row. The store rejects changes
+to an existing attestation and additions to an incident with an establishment snapshot.
 
 ```sql
 UPDATE provisiond.recovery_incidents

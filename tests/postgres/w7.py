@@ -788,15 +788,14 @@ def close_terminated(w):
     settled = snapshot(w, create)
     assert settled['operation']['resolution'] == 'absent'
     assert settled['commitment']['state'] == 'closed'
-    # STO-56: an incident established before snapshots needs retained, ordered evidence.
-    h.sql(f"UPDATE provisiond.recovery_incidents SET history_evidence=history_evidence-'terminated_at_establishment' "
-          f"WHERE id='{incident}'")
+    # Superuser-only setup models an incident created before snapshots existed.
+    h.sql(f"""BEGIN; SET LOCAL session_replication_role=replica;
+              UPDATE provisiond.recovery_incidents
+              SET history_evidence=history_evidence-'terminated_at_establishment'
+              WHERE id='{incident}'; COMMIT;""")
     older = operator(w, 'close', incident, ok=False)
     assert older.returncode != 0 and account in older.stderr and record(w)['id'] == incident
-    h.sql(f"""UPDATE provisiond.recovery_incidents
-              SET history_evidence=history_evidence||jsonb_build_object(
-                'legacy_termination_evidence', jsonb_build_object('{account}', 'fixture-pre-promotion-receipt'))
-              WHERE id='{incident}'""")
+    admitted = record_legacy_attestation(h, incident, account)
     # STO-56: a legacy attestation still requires current operator provenance.
     h.sql(f"UPDATE provisiond.provider_account_status SET source='driver_observation' WHERE provider_account='{account}'")
     wrong_source = operator(w, 'close', incident, ok=False)
@@ -811,7 +810,47 @@ def close_terminated(w):
             refused_with_open_commitment=True, refused_after_commitment_release=True,
             dispatch_marker_missing=True, resolved_by_operator=True,
             closed_without_terminated_account_pass=True)
-    close_late_termination(w, ({'sim-a', 'sim-b'} - {account}).pop())
+    admitted += close_late_termination(w, ({'sim-a', 'sim-b'} - {account}).pop())
+    assert not admitted, f'STO-56 admitted invalid attestation writes: {admitted}'
+
+
+def attestation_update(incident, account):
+    """STO-56: the recovery procedure's JSONB update for one evidence reference."""
+    return f"""UPDATE provisiond.recovery_incidents
+        SET history_evidence=jsonb_set(history_evidence, '{{legacy_termination_evidence}}',
+            COALESCE(history_evidence->'legacy_termination_evidence', '{{}}'::jsonb) ||
+            jsonb_build_object('{account}', 'fixture-pre-promotion-receipt'))
+        WHERE id='{incident}'"""
+
+
+def admitted_attestation_writes(h, incident, attempts):
+    # A returned ID witnesses the attempted change. Roll it back in every arm.
+    return [name for name, role, sql in attempts if incident in
+            h.sql(f"BEGIN; {sql} RETURNING id; ROLLBACK;", role=role, ok=False).splitlines()]
+
+
+def record_legacy_attestation(h, incident, account):
+    table = 'provisiond.recovery_incidents'
+    update = attestation_update(incident, account)
+    admitted = admitted_attestation_writes(h, incident, [
+        ('application role', 'app', update),
+        ('changed establishment evidence', 'migrator',
+         update.replace('WHERE id=', ", history_evidence_ref='different' WHERE id=")),
+    ])
+    before = json.loads(h.sql(f"SELECT to_jsonb(r) FROM {table} r WHERE id='{incident}'"))
+    h.sql(update + f""" AND closed_at IS NULL
+        AND NOT (history_evidence ? 'terminated_at_establishment')
+        AND NOT (COALESCE(history_evidence->'legacy_termination_evidence', '{{}}'::jsonb) ? '{account}')""",
+          role='migrator')
+    after = json.loads(h.sql(f"SELECT to_jsonb(r) FROM {table} r WHERE id='{incident}'"))
+    assert after['history_evidence'].pop('legacy_termination_evidence') == {
+        account: 'fixture-pre-promotion-receipt'}
+    assert after == before
+    return admitted + admitted_attestation_writes(h, incident, [
+        ('replacement', 'migrator', update.replace('pre-promotion', 'replacement')),
+        ('entry removal', 'migrator',
+         f"UPDATE {table} SET history_evidence=history_evidence-'legacy_termination_evidence' WHERE id='{incident}'"),
+    ])
 
 
 def close_late_termination(w, account):
@@ -841,27 +880,22 @@ def close_late_termination(w, account):
     w.stop_api()
     _, replay = establish(w, incident, extra={'PROVISIOND_RECOVERY_EXPECTED_INSTANT': before['restore_instant']})
     assert json.loads(replay.stdout) == record(w) == before
-    # Even a supplied reference cannot override an establishment snapshot.
-    h.sql(f"""UPDATE provisiond.recovery_incidents
-              SET history_evidence=history_evidence||jsonb_build_object(
-                'legacy_termination_evidence', jsonb_build_object('{account}', 'fixture-inapplicable-attestation'))
-              WHERE id='{incident}'""")
+    # A snapshot cannot be supplemented, including by removing it in the same write.
+    update = attestation_update(incident, account)
+    admitted = admitted_attestation_writes(h, incident, [
+        ('snapshot supplement', 'migrator', update),
+        ('snapshot removal with supplement', 'migrator',
+         update.replace('jsonb_set(history_evidence,',
+                        "jsonb_set(history_evidence-'terminated_at_establishment',")),
+    ])
     blocked = operator(w, 'close', incident, ok=False)
     assert blocked.returncode != 0, 'STO-56 a backdated mid-incident termination cannot waive the pass'
     assert record(w)['id'] == incident
 
-    # Model an older incident without qualifying evidence.
-    h.sql(f"UPDATE provisiond.recovery_incidents "
-          f"SET history_evidence=history_evidence-'terminated_at_establishment'-'legacy_termination_evidence' "
-          f"WHERE id='{incident}'")
-    older = operator(w, 'close', incident, ok=False)
-    assert older.returncode != 0 and record(w)['id'] == incident
-    assert account in older.stderr and account in blocked.stderr
-    expected = ('termination was absent from the establishment snapshot',
-                'incident has no establishment termination snapshot')
-    assert expected[0] in blocked.stderr and expected[1] in older.stderr, (blocked.stderr, older.stderr)
+    assert account in blocked.stderr and 'termination was absent from the establishment snapshot' in blocked.stderr
     h.event('w7_causal_trace', scenario=w.case, incident=incident, provider_account=account,
-            backdated_mid_incident_termination_refused=True, missing_termination_snapshot_refused=True)
+            backdated_mid_incident_termination_refused=True)
+    return admitted
 
 
 def termination_replay(w, account, queued):

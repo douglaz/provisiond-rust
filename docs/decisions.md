@@ -7846,3 +7846,16 @@ exited 1 on the prior close implementation, which refused the attested incident 
 an establishment snapshot. It exited 0 with the new close path. The case also checks that
 close refuses without evidence, that a stored snapshot takes precedence over an attestation,
 and that no second pass is recorded for the terminated account.
+
+Schema 15 adds an invoker trigger on recovery incident inserts and updates. A change to
+the attestation map requires the schema owner's effective role and an open, supported
+incident without a termination snapshot. The trigger permits additive nonblank references,
+preserves the rest of the row, and freezes the establishment termination snapshot.
+The existing recovery retention trigger prevents deletion and truncation. No backfill
+is needed. The procedure uses the same guarded update after the migration. Close also
+requires the current terminated status to have operator provenance.
+
+On Rust 1.97.1 and PostgreSQL 18.7, the W7 close case above exited 1 without the guard
+after the test observed six invalid writes in rollback-only transactions. It exited 0
+with schema 15. The successful owner update compares the full incident before and after,
+apart from the new reference. The W7 case manifest records the result.
