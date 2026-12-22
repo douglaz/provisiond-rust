@@ -20,6 +20,7 @@ pub mod migration;
 mod pay_first;
 mod process;
 mod trace;
+use trace::at_ns;
 mod transport;
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(feature = "store-test-hooks")]
@@ -450,7 +451,7 @@ impl Store {
                 Ok(value) => return Ok(value),
                 Err(error) => {
                     (self.trace)(
-                        json!({"event":"destination_discarded","session":session.pid,"attempt":attempt}),
+                        json!({"event":"destination_discarded","session":session.pid,"attempt":attempt,"at_ns":at_ns()}),
                     );
                     drop(session.take());
                     last = Some(error);
@@ -603,7 +604,7 @@ impl managed::Manager for Manager {
             .scalar("SELECT backend_start::text FROM pg_stat_activity WHERE pid=pg_backend_pid()")
             .await?;
         session.check("admission").await?;
-        (self.trace)(json!({"event":"session_admitted","session":session.pid}));
+        (self.trace)(json!({"event":"session_admitted","session":session.pid,"at_ns":at_ns()}));
         Ok(session)
     }
     async fn recycle(&self, obj: &mut Session, _: &Metrics) -> RecycleResult<anyhow::Error> {
@@ -708,13 +709,13 @@ impl Session {
                 loop {
                     let polled = std::time::Instant::now();
                     let messages=self.query("SELECT pid::text, usename::text, application_name, host(client_addr), state, sync_state, flush_lsn::text FROM store_guard.sample() /* store poll */").await?;
-                    let statement_ms = polled.elapsed().as_millis();
+                    let (statement_ms, observed_at) = (polled.elapsed().as_millis(), at_ns());
                     let rows:Vec<_>=messages.into_iter().filter_map(|m|if let SimpleQueryMessage::Row(r)=m {Some(r)} else {None}).collect();
                     // A missing or invalid observation fails the check at once; only valid
                     // observations below the target keep it polling, until its bound (D-119).
                     ensure!(rows.len()==1,"expected exactly one designated walsender, got {}",rows.len());
                     let values:Vec<_>= (0..7).map(|i|rows[0].get(i).map(str::to_owned).context("unknown replication observation (NULL)")).collect::<Result<_>>()?;
-                    (self.trace)(json!({"event":"check_observation","kind":kind,"session":self.pid,"target":target,"observed":values,"elapsed_ms":started.elapsed().as_millis(),"statement_ms":statement_ms}));
+                    (self.trace)(json!({"event":"check_observation","kind":kind,"session":self.pid,"target":target,"observed":values,"elapsed_ms":started.elapsed().as_millis(),"statement_ms":statement_ms,"at_ns":observed_at}));
                     ensure!(values[1]==self.settings.designated_role && values[2]==self.settings.designated_name && values[3]==self.settings.designated_address,"wrong designated identity");
                     ensure!(values[4]=="streaming" && values[5]=="sync","not designated synchronous streaming peer");
                     if lsn(&values[6])? >= lsn(&target)? { return anyhow::Ok(()); }
@@ -759,7 +760,7 @@ impl Session {
         };
         if let Err(error) = &result {
             (self.trace)(
-                json!({"event":"check_failed","kind":kind,"session":self.pid,"deadline":deadline,"elapsed_ms":started.elapsed().as_millis(),"error":format!("{error:#}")}),
+                json!({"event":"check_failed","kind":kind,"session":self.pid,"deadline":deadline,"elapsed_ms":started.elapsed().as_millis(),"error":format!("{error:#}"),"at_ns":at_ns()}),
             );
         }
         result

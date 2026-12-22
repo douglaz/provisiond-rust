@@ -48,6 +48,18 @@ def message_events(p, kind, name):
     return [e for e in p.events if e.get('event') == name and e.get('kind') == kind]
 
 
+def ordered(*events):
+    """D-119: whether the events happened in this order, by the process-wide time each was
+    stamped with where it happened (`at_ns`), never by the order the probe printed them."""
+    times = [e['at_ns'] for e in events]
+    return all(a < b for a, b in zip(times, times[1:]))
+
+
+def by_time(events, *names):
+    """The events named `names`, in the order they happened (`at_ns`)."""
+    return sorted((e for e in events if e.get('event') in names), key=lambda e: e['at_ns'])
+
+
 def passed_later(observations, target):
     """STO-7: the check passed on a later designated synchronous walsender observation at or
     beyond the original target, never on the first, short one."""
@@ -185,9 +197,10 @@ def message_paused(h):
     finally:
         resume_standby(h, verify=False)
     h.identity()
-    read = p.events[seen:]
     h.event('message_paused', result=result)
-    index = {id(e): n for n, e in enumerate(read)}
+    eventually(lambda: [e for e in p.events[seen:] if e.get('event') == 'check_message_finished'
+                        and e['kind'] == 'post_read'], seconds=5)
+    read = p.events[seen:]
     finished = [e for e in read if e.get('event') == 'check_message_finished' and e['kind'] == 'post_read']
     discarded = [e for e in read if e.get('event') == 'destination_discarded' and e['attempt'] == 1]
     failed = [e for e in read if e.get('event') == 'check_failed' and e['kind'] == 'post_read']
@@ -196,7 +209,7 @@ def message_paused(h):
     # message finished; its message connection sent the message and nothing else.
     assert [e['deadline'] for e in failed] == [True] and 3000 <= failed[0]['elapsed_ms'] < 3500, failed
     assert discarded and failed[0]['session'] == discarded[0]['session'], read
-    assert index[id(finished[0])] < index[id(failed[0])] < index[id(discarded[0])], read
+    assert ordered(finished[0], failed[0], discarded[0]), read
     only_message(h, mark)
     assert not [e for e in read if e.get('event') == 'destination_exposed'], read
     p.finish()
@@ -250,7 +263,7 @@ def message_ack(h):
     passed_later(observations, target)
     # The connection was admitted while the proxy held the message, which finished after.
     eventually(lambda: message_events(p, 'admission', 'check_message_finished'), seconds=5)
-    order = [e.get('event') for e in p.events if e.get('event') in ('session_admitted', 'check_message_finished')]
+    order = [e['event'] for e in by_time(p.events, 'session_admitted', 'check_message_finished')]
     assert order == ['session_admitted', 'check_message_finished'], p.events
     finished = message_events(p, 'admission', 'check_message_finished')
     assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
@@ -293,8 +306,8 @@ def message_cancelled(h):
     h.event('message_cancelled', result=result)
     assert result['ok'], result
     eventually(lambda: message_events(p, 'admission', 'check_message_finished'), seconds=5)
-    order = [e.get('event') for e in p.events if e.get('event') in
-             ('check_message_dispatch_held', 'session_admitted', 'check_message_finished')]
+    order = [e['event'] for e in by_time(p.events, 'check_message_dispatch_held', 'session_admitted',
+                                         'check_message_finished')]
     assert order == ['check_message_dispatch_held', 'session_admitted', 'check_message_finished'], p.events
     finished = message_events(p, 'admission', 'check_message_finished')
     assert [(e['dispatched'], e['error']) for e in finished] == [(False, None)], finished
@@ -337,8 +350,8 @@ def message_decided(h):
     assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
     assert len(only_message(h, mark)) == 1
     if result['ok']:
-        events = [e for e in p.events if e.get('event') in ('check_message_queue_held', 'check_observation',
-                  'check_message_queued', 'session_admitted')]
+        events = by_time(p.events, 'check_message_queue_held', 'check_observation', 'check_message_queued',
+                         'session_admitted')
         names = [e['event'] for e in events]
         passing = [n for n, e in enumerate(events) if e['event'] == 'check_observation' and lsn(e['observed'][6]) >= lsn(e['target'])]
         # The check passed after the writer had claimed the message, and the connection was

@@ -6,10 +6,18 @@
 use super::Trace;
 use serde_json::Value;
 use std::{
-    sync::{Arc, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// D-119: a process-wide monotonic time in nanoseconds, taken where an operation happens and
+/// carried in its event as `at_ns`. Events from one process compare by it, whatever order they
+/// are written in.
+pub(crate) fn at_ns() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 
 enum Item {
     Event(Value),

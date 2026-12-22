@@ -4,7 +4,7 @@
 //! connection: it issues no statement but the message, takes its settings as connection
 //! parameters, and never carries component work, enters a pool or reaches a caller. Nothing
 //! outside this module can reach its client: `spawn` takes no statement and returns nothing.
-use super::{Settings, Trace, endpoint};
+use super::{Settings, Trace, at_ns, endpoint};
 use anyhow::Context;
 use futures_util::{FutureExt, TryStreamExt, future::poll_fn};
 use serde_json::json;
@@ -150,7 +150,7 @@ pub(super) fn spawn(
 /// A writer that could not start sends nothing and reports it as a finished message.
 fn unstarted(trace: &Trace, session: i32, kind: &str, error: &std::io::Error) {
     trace(
-        json!({"event":"check_message_finished","kind":kind,"session":session,"dispatched":false,"error":format!("check message writer not started: {error}")}),
+        json!({"event":"check_message_finished","kind":kind,"session":session,"dispatched":false,"error":format!("check message writer not started: {error}"),"at_ns":at_ns()}),
     );
 }
 
@@ -174,7 +174,7 @@ async fn write(
             .zip(replied)
             .map(|(from, to)| to.duration_since(from).as_millis());
         trace(
-            json!({"event":"check_message_finished","kind":kind,"session":session,"dispatched":dispatched.is_some(),"elapsed_ms":started.elapsed().as_millis(),"dispatched_ms":since(dispatched),"reply_ms":reply_ms,"error":error}),
+            json!({"event":"check_message_finished","kind":kind,"session":session,"dispatched":dispatched.is_some(),"elapsed_ms":started.elapsed().as_millis(),"dispatched_ms":since(dispatched),"reply_ms":reply_ms,"error":error,"at_ns":at_ns()}),
         );
     };
     // STO-7: the call deadline starts no later than taking the slot. The clock is read before
@@ -199,7 +199,7 @@ async fn write(
             () = freed => {}
         }
     };
-    trace(json!({"event":"check_message_started","kind":kind,"session":session}));
+    trace(json!({"event":"check_message_started","kind":kind,"session":session,"at_ns":at_ns()}));
     let (mut dispatched, mut replied) = (None, None);
     let outcome = within(deadline, async {
         let mut config = settings.connection.clone();
@@ -224,7 +224,7 @@ async fn write(
         // thread (`check_message_queue_gap`).
         #[cfg(feature = "store-test-hooks")]
         if super::test_defect("check_message_dispatch_gap") {
-            trace(json!({"event":"check_message_dispatch_held","kind":kind,"session":session}));
+            trace(json!({"event":"check_message_dispatch_held","kind":kind,"session":session,"at_ns":at_ns()}));
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
         // Dispatch is the claim (see `End`), made only before the call deadline. A writer
@@ -259,16 +259,18 @@ async fn write(
         let gap = super::test_defect("check_message_queue_gap");
         #[cfg(feature = "store-test-hooks")]
         if gap {
-            trace(json!({"event":"check_message_queue_held","kind":kind,"session":session}));
+            trace(json!({"event":"check_message_queue_held","kind":kind,"session":session,"at_ns":at_ns()}));
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         if late() {
             anyhow::bail!(CALL_DEADLINE);
         }
+        #[cfg(feature = "store-test-hooks")]
+        let queued_at = at_ns();
         let queued = client.simple_query_raw(MESSAGE).now_or_never();
         #[cfg(feature = "store-test-hooks")]
         if gap {
-            trace(json!({"event":"check_message_queued","kind":kind,"session":session}));
+            trace(json!({"event":"check_message_queued","kind":kind,"session":session,"at_ns":queued_at}));
         }
         let stream = queued.context("check message not queued at once")?;
         let result = {
@@ -454,6 +456,9 @@ mod tests {
             .map(|e| e["n"].clone())
             .collect();
         assert_eq!(observed, (0..30).map(Value::from).collect::<Vec<_>>());
+        // Each writer event carries the time it happened at (D-119).
+        let times: Vec<_> = log.iter().filter_map(|e| e["at_ns"].as_u64()).collect();
+        assert!(times.len() == 2 && times[0] < times[1], "{times:?}");
         assert_eq!(
             writer_events(&log),
             [
