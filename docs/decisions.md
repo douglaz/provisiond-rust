@@ -7895,15 +7895,28 @@ the last whole record, rather than at the received page boundary, is not establi
 
 `Session::check` keeps its single target, sampled before any observation, and its
 designated identity and synchronous streaming checks. When the first valid observation
-falls short of the target it runs
-`pg_logical_emit_message(false, 'provisiond', '', true)` once. The message is
-non-transactional, assigns no transaction ID, writes no COMMIT record, changes no table and
-runs inside the session's read-only transaction; PostgreSQL 18.7 accepts it with
-`default_transaction_read_only = on` and `wal_level = replica`, and `PUBLIC` may execute it.
-Its flush completes every record before it, including one the target cut. It is never
-evidence: only a later walsender observation at or beyond the original target admits the
-connection, so a paused or absent standby still holds admission and destination exposure
-until the check bound. No deadline, pool bound or `synchronous_commit` setting changes.
+falls short of the target it asks once for
+`pg_logical_emit_message(false, 'provisiond', '', true)` and keeps polling. The message is
+written on a separate connection that the store opens for it, one per store at a time, with
+the store's statement timeout and `default_transaction_read_only = on`; that connection
+writes nothing else and is closed when the check ends. The message is non-transactional,
+assigns no transaction ID, writes no COMMIT record and changes no table; PostgreSQL 18.7
+accepts it with `default_transaction_read_only = on` and `wal_level = replica`, and
+`PUBLIC` may execute it. Its flush completes every record before it, including one the
+target cut. It is never evidence: only a later walsender observation on the checked session
+at or beyond the original target admits the connection, so a paused or absent standby still
+holds admission and destination exposure until the check bound, and an acknowledgement that
+arrives while the message is being written admits as soon as it is observed. The writer runs
+on a blocking-pool thread, because authenticating a connection is CPU work that would
+otherwise hold the runtime worker driving the check's timers. No deadline, pool bound or
+`synchronous_commit` setting changes.
+
+`STO-7` calls this check "the read-only flush-position check" and `ADR-0045` says "The check
+is a read, not a write". Whether one non-evidence WAL message fits that wording is an open
+specification question; an amendment that would allow it is drafted on the specification's
+`m16a-standby-core-spec` branch and is not pinned here. The message connection is outside
+`STO-55`'s pool sizing and the engine's `max_connections` fit check, which that question also
+covers.
 
 The corrections case `partial_record` places the primary's flush position on a page
 boundary inside a logical message whose tail is unflushed, waits until the walsender has
@@ -7922,6 +7935,26 @@ with the message, at one-minute load 20.7, exited 1: one observation, then the m
 was still running when the 250 ms checkout deadline closed the session. Its WAL had been
 inserted but the primary's flush position had not moved when sampled, so the time went to
 the flush itself; that run kept no statement timings to show more.
+
+Those runs wrote the message on the checked session, so polling stopped while the primary
+flushed it. The corrections case `message_ack` pauses the standby's WAL receiver, flushes one
+message on the primary so the target is ahead of the standby, and checks out a write session
+from a test build that holds the check's message for 500 ms, longer than the 250 ms checkout
+bound. When the first observation is short it resumes the receiver, and it asserts that the
+fault occurred (first observation below the target, message started) and that the checkout
+succeeded. With the message on the checked session,
+`python3 tests/postgres/harness.py --phase corrections --case message_ack --jobs 1 --seed 20261124`
+exited 1: target `0/3055660`, first observation `0/3055628`, and `tx_begin` refused after
+252 ms with the same deadline error. With the message on its own connection the whole
+corrections phase (`--phase corrections`) exited 0: `message_ack` admitted in 100 ms on an
+acknowledgement observed while the message was still held, and `partial_record` in 151 ms.
+
+The separate connection costs time in the cut case: in these debug test builds its connection
+and authentication took 37 to 63 ms. Before the writer moved to a blocking-pool thread, the
+checked session made no observation while that authentication ran, and three of seven
+`partial_record` runs at one-minute loads of 20 to 36 were refused, one after a 134 ms
+creation of the checked connection itself. On the blocking-pool thread polling continued about every 22 ms during
+the connection, and three of three runs passed in 85, 112 and 126 ms.
 
 ### D-120. Fixture starts are single attempts
 
