@@ -5,7 +5,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -27,6 +27,9 @@ pub struct Process {
     done: Arc<AtomicBool>,
     pub(crate) accepting: Arc<AtomicBool>,
     writer: Writer,
+    /// The writers of stores given a sink of their own, which the stop and the exit also wait
+    /// for (D-119).
+    store_writers: Mutex<Vec<Writer>>,
 }
 
 /// How long `exit` lets the trace writer take the events already handed to it.
@@ -86,6 +89,7 @@ impl Process {
             done,
             accepting: Arc::new(AtomicBool::new(true)),
             writer,
+            store_writers: Mutex::default(),
         })
     }
 
@@ -99,10 +103,21 @@ impl Process {
         &self.writer
     }
 
-    /// Exits the process once the sink has taken the events already traced, or after a short
-    /// bound if it has not. Live work is not unwound.
+    /// Adds the writer of a store given a sink of its own, so the stop and the exit wait for it.
+    pub(super) fn register(&self, writer: Writer) {
+        self.writers().push(writer);
+    }
+
+    fn writers(&self) -> std::sync::MutexGuard<'_, Vec<Writer>> {
+        self.store_writers.lock().expect("store trace writers")
+    }
+
+    /// Exits the process once every sink has taken the events already traced, or after a short
+    /// bound if one has not. Live work is not unwound.
     pub fn exit(&self, code: i32) -> ! {
-        self.writer.flush_blocking(Some(EXIT_FLUSH_BOUND));
+        let mut writers = self.writers().clone();
+        writers.push(self.writer.clone());
+        Writer::flush_all_blocking(&writers, EXIT_FLUSH_BOUND);
         std::process::exit(code)
     }
 
@@ -137,8 +152,9 @@ impl Process {
 
     /// OPS-21 lifecycle fixture support. Drop stores first. Expiry does not abort
     /// tasks or release ownership: the process owner must then exit the process. Within the
-    /// same bound the sink then takes every event traced before; a stalled sink holds the
-    /// stop no longer than the bound (D-119).
+    /// same bound the process's sink, and the sink of every store given one of its own, then
+    /// take every event traced before; a stalled sink holds the stop no longer than the bound
+    /// (D-119).
     pub async fn shutdown(&mut self, bound: Duration) -> anyhow::Result<()> {
         let started = Instant::now();
         self.accepting.store(false, Ordering::Release);
@@ -156,8 +172,13 @@ impl Process {
             std::process::abort();
         }
         let left = bound.saturating_sub(started.elapsed());
+        // The store writers' handles go here, so their threads end once they have written.
+        let mut writers = std::mem::take(&mut *self.writers());
+        writers.push(self.writer.clone());
+        let flushed =
+            futures_util::future::join_all(writers.iter().map(|writer| writer.flush(left))).await;
         anyhow::ensure!(
-            self.writer.flush(left).await,
+            flushed.into_iter().all(|flushed| flushed),
             "trace output not written at process stop bound"
         );
         Ok(())
@@ -175,6 +196,7 @@ impl Drop for Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Store;
     use serde_json::{Value, json};
     use std::sync::Mutex;
 
@@ -206,6 +228,61 @@ mod tests {
         let mut expected: Vec<_> = (0..100).map(|n| json!({ "n": n })).collect();
         expected.push(json!({"event":"supervisor_drained"}));
         assert_eq!(log, expected);
+    }
+
+    /// A store with a sink of its own, which takes `stall` for each event it records.
+    fn own_sink_store(process: &Arc<Process>, stall: Duration) -> (Store, Arc<Mutex<Vec<Value>>>) {
+        let (sink, log) = recording(stall);
+        let settings = super::super::tests::unreachable_settings(Duration::from_millis(250));
+        (
+            Store::new(settings, process.clone(), 1, 1, sink).unwrap(),
+            log,
+        )
+    }
+
+    /// D-119: a clean stop also writes every event a dropped store traced to a sink of its own.
+    #[tokio::test]
+    async fn shutdown_writes_every_event_a_store_traced_to_its_own_sink() {
+        let (sink, _) = recording(Duration::ZERO);
+        let mut process = Process::new(sink);
+        let (store, log) = own_sink_store(&process, Duration::from_millis(20));
+        for n in 0..20 {
+            (store.trace)(json!({ "n": n }));
+        }
+        drop(store);
+        let stopped = Arc::get_mut(&mut process)
+            .unwrap()
+            .shutdown(Duration::from_secs(5))
+            .await;
+        let written = log.lock().unwrap().clone();
+        stopped.unwrap();
+        assert_eq!(
+            written,
+            (0..20).map(|n| json!({ "n": n })).collect::<Vec<_>>()
+        );
+    }
+
+    /// D-119: a store's own sink that stalls holds the stop no longer than its bound, and the
+    /// stop then fails.
+    #[tokio::test]
+    async fn shutdown_keeps_its_bound_on_a_stores_stalled_sink() {
+        let (sink, _) = recording(Duration::ZERO);
+        let mut process = Process::new(sink);
+        let (store, _log) = own_sink_store(&process, Duration::from_secs(1));
+        (store.trace)(json!({}));
+        (store.trace)(json!({}));
+        drop(store);
+        let stopping = Instant::now();
+        let stopped = Arc::get_mut(&mut process)
+            .unwrap()
+            .shutdown(Duration::from_millis(200))
+            .await;
+        let took = stopping.elapsed();
+        assert!(
+            stopped.is_err(),
+            "the stop passed with a store's events unwritten"
+        );
+        assert!(took < Duration::from_millis(300), "{took:?}");
     }
 
     /// D-119: a stalled sink holds the stop no longer than its bound.

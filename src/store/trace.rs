@@ -75,6 +75,27 @@ impl Writer {
         }
     }
 
+    /// `flush_blocking` for several writers under one bound. Every barrier is queued before
+    /// any wait, so one stalled sink does not keep the others from being waited for.
+    pub(crate) fn flush_all_blocking(writers: &[Writer], bound: Duration) -> bool {
+        let until = Instant::now() + bound;
+        let waits: Vec<_> = writers
+            .iter()
+            .map(|writer| {
+                let (done, flushed) = mpsc::sync_channel(1);
+                writer
+                    .barrier(move || {
+                        let _ = done.send(());
+                    })
+                    .then_some(flushed)
+            })
+            .collect();
+        waits.into_iter().fold(true, |all, wait| {
+            let left = until.saturating_duration_since(Instant::now());
+            wait.is_some_and(|flushed| flushed.recv_timeout(left).is_ok()) && all
+        })
+    }
+
     /// Queues `done` behind every event handed over so far.
     fn barrier(&self, done: impl FnOnce() + Send + 'static) -> bool {
         self.items.send(Item::Flush(Box::new(done))).is_ok()
@@ -103,6 +124,24 @@ mod tests {
         assert!(writer.flush_blocking(Some(Duration::from_secs(5))));
         let log = log.lock().unwrap().clone();
         assert_eq!(log, (0..50).map(|n| json!({ "n": n })).collect::<Vec<_>>());
+    }
+
+    /// `Process::exit`'s flush: one bound for every writer, not one each.
+    #[test]
+    fn a_flush_of_several_writers_shares_one_bound() {
+        let writers: Vec<_> = (0..2)
+            .map(|_| Writer::new(Arc::new(|_| std::thread::sleep(Duration::from_secs(1)))))
+            .collect();
+        for writer in &writers {
+            writer.trace()(json!({}));
+        }
+        let flushing = Instant::now();
+        assert!(!Writer::flush_all_blocking(
+            &writers,
+            Duration::from_millis(200)
+        ));
+        let took = flushing.elapsed();
+        assert!(took < Duration::from_millis(350), "{took:?}");
     }
 
     #[test]

@@ -293,7 +293,8 @@ impl Store {
     /// `periodic` gives the handle that checks out from the reservation.
     ///
     /// D-119: `trace` is the process's (`Process::trace`), or a sink this store then gives its
-    /// own trace writer thread. Either way no check calls a sink on its own thread.
+    /// own trace writer thread, which the process's stop and exit wait for. Either way no check
+    /// calls a sink on its own thread.
     pub fn sized(
         settings: Settings,
         process: Arc<Process>,
@@ -306,7 +307,9 @@ impl Store {
         let writer = if std::ptr::addr_eq(Arc::as_ptr(&trace), Arc::as_ptr(&process.trace())) {
             process.writer().clone()
         } else {
-            trace::Writer::new(trace)
+            let writer = trace::Writer::new(trace);
+            process.register(writer.clone());
+            writer
         };
         let trace = writer.trace();
         let manager = Manager {
