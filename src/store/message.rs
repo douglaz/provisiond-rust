@@ -9,7 +9,10 @@ use anyhow::Context;
 use futures_util::{FutureExt, TryStreamExt, future::poll_fn};
 use serde_json::json;
 use std::{
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 use tokio::sync::{Semaphore, oneshot};
@@ -19,22 +22,24 @@ use tokio_postgres::NoTls;
 const MESSAGE: &str =
     "SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)";
 
-/// The check's end, held by the check. Dropping it ends the check for the writer: under
-/// the lock that the writer holds while it dispatches the message, so the message is either
-/// dispatched before the check ends or never sent.
+/// The check's end, held by the check. The message is decided once, by whichever comes first:
+/// the writer's claim, which dispatches it, or dropping this end when the check ends, which
+/// stops it. Both set one flag, the writer by an atomic swap, so they exclude each other and
+/// neither waits for the other: the message is either dispatched before the check ends or never
+/// sent, and the check's end never waits for the writer.
 ///
-/// Dispatch is queue acceptance: the client has encoded the message and handed it, whole, to
+/// Dispatch is the claim. The writer then encodes the claimed message and hands it, whole, to
 /// its connection's queue for writing, without waiting for the network. Dispatch promises
 /// nothing about the wire: the connection writes the request to the socket only when the
 /// writer next polls it, which can be after the check has ended, and never if the connection
 /// fails first.
 pub(super) struct End {
-    ended: Arc<Mutex<bool>>,
+    decided: Arc<AtomicBool>,
     _wake: oneshot::Sender<()>,
 }
 impl Drop for End {
     fn drop(&mut self) {
-        *self.ended.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.decided.store(true, Ordering::SeqCst);
     }
 }
 
@@ -51,14 +56,17 @@ pub(super) fn spawn(
     session: i32,
     kind: String,
 ) -> End {
-    let ended = Arc::new(Mutex::new(false));
+    let decided = Arc::new(AtomicBool::new(false));
     let (wake, woken) = oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
-    let gate = ended.clone();
+    let claim = decided.clone();
     drop(tokio::task::spawn_blocking(move || {
-        runtime.block_on(write(settings, trace, slot, session, kind, gate, woken))
+        runtime.block_on(write(settings, trace, slot, session, kind, claim, woken))
     }));
-    End { ended, _wake: wake }
+    End {
+        decided,
+        _wake: wake,
+    }
 }
 
 async fn write(
@@ -67,7 +75,7 @@ async fn write(
     slot: Arc<Semaphore>,
     session: i32,
     kind: String,
-    ended: Arc<Mutex<bool>>,
+    decided: Arc<AtomicBool>,
     mut woken: oneshot::Receiver<()>,
 ) {
     let started = Instant::now();
@@ -112,43 +120,36 @@ async fn write(
             .await
             .context("check message connection")?;
         trace(json!({"event":"check_message_connected","kind":kind,"session":session,"elapsed_ms":started.elapsed().as_millis()}));
-        // The isolated test build can hold the writer before it decides
-        // (`check_message_dispatch_gap`), or after it decides and before it queues, under the
-        // lock (`check_message_queue_gap`).
+        // The isolated test build can hold the writer before it claims the message
+        // (`check_message_dispatch_gap`), or after it claims and before it queues, blocking its
+        // thread (`check_message_queue_gap`).
         #[cfg(feature = "store-test-hooks")]
         if super::test_defect("check_message_dispatch_gap") {
             trace(json!({"event":"check_message_dispatch_held","kind":kind,"session":session}));
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        // Dispatch under the check's end lock (see `End`): the check's end waits at most for
-        // the request to be encoded and accepted into the connection's queue.
-        let queued = {
-            let ended = ended.lock().unwrap_or_else(PoisonError::into_inner);
-            (!*ended).then(|| {
-                #[cfg(feature = "store-test-hooks")]
-                let gap = super::test_defect("check_message_queue_gap");
-                #[cfg(feature = "store-test-hooks")]
-                if gap {
-                    trace(json!({"event":"check_message_queue_held","kind":kind,"session":session}));
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                }
-                let queued = client.simple_query_raw(MESSAGE).now_or_never();
-                #[cfg(feature = "store-test-hooks")]
-                if gap {
-                    trace(json!({"event":"check_message_queued","kind":kind,"session":session}));
-                }
-                queued
-            })
-        };
-        let Some(queued) = queued else {
+        // Dispatch is the claim (see `End`).
+        if decided.swap(true, Ordering::SeqCst) {
             // The check has ended: close without dispatching the message.
             drop(client);
             return connection.await.context("check message close");
-        };
+        }
+        dispatched = Some(Instant::now());
+        #[cfg(feature = "store-test-hooks")]
+        let gap = super::test_defect("check_message_queue_gap");
+        #[cfg(feature = "store-test-hooks")]
+        if gap {
+            trace(json!({"event":"check_message_queue_held","kind":kind,"session":session}));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let queued = client.simple_query_raw(MESSAGE).now_or_never();
+        #[cfg(feature = "store-test-hooks")]
+        if gap {
+            trace(json!({"event":"check_message_queued","kind":kind,"session":session}));
+        }
         let stream = queued.context("check message not queued at once")?;
         let result = {
             let stream = stream.context("check message")?;
-            dispatched = Some(Instant::now());
             let query = stream.try_collect::<Vec<_>>();
             tokio::pin!(query);
             loop {

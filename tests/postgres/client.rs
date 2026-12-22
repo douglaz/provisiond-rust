@@ -68,6 +68,9 @@ fn main() -> anyhow::Result<()> {
             emit(json!({"event":"result","command":command,"ok":true,"value":{}}));
             continue;
         }
+        // STO-55: each result carries the command's own time, so an arm can hold a checkout
+        // to its bound whether it passes or is refused.
+        let started = std::time::Instant::now();
         let result: anyhow::Result<_> = runtime.as_ref().unwrap().block_on(async {
             match command {
                 "prepare" => {
@@ -283,10 +286,13 @@ fn main() -> anyhow::Result<()> {
                 _ => anyhow::bail!("unknown command"),
             }
         });
+        let elapsed_ms = started.elapsed().as_millis();
         match result {
-            Ok(value) => emit(json!({"event":"result","command":command,"ok":true,"value":value})),
+            Ok(value) => emit(
+                json!({"event":"result","command":command,"ok":true,"value":value,"elapsed_ms":elapsed_ms}),
+            ),
             Err(e) => emit(
-                json!({"event":"result","command":command,"ok":false,"error":format!("{e:#}")}),
+                json!({"event":"result","command":command,"ok":false,"error":format!("{e:#}"),"elapsed_ms":elapsed_ms}),
             ),
         }
     }
