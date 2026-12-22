@@ -71,21 +71,29 @@ async fn write(
     mut woken: oneshot::Receiver<()>,
 ) {
     let started = Instant::now();
-    let finished = |dispatched: bool, error: Option<String>| {
+    // pvr-erey: `reply_ms` runs from dispatch to the server's reply, which includes the
+    // primary's flush of the message.
+    let finished = |dispatched: Option<Instant>,
+                    replied: Option<Instant>,
+                    error: Option<String>| {
+        let since = |at: Option<Instant>| at.map(|at| at.duration_since(started).as_millis());
+        let reply_ms = dispatched
+            .zip(replied)
+            .map(|(from, to)| to.duration_since(from).as_millis());
         trace(
-            json!({"event":"check_message_finished","kind":kind,"session":session,"dispatched":dispatched,"elapsed_ms":started.elapsed().as_millis(),"error":error}),
+            json!({"event":"check_message_finished","kind":kind,"session":session,"dispatched":dispatched.is_some(),"elapsed_ms":started.elapsed().as_millis(),"dispatched_ms":since(dispatched),"reply_ms":reply_ms,"error":error}),
         );
     };
     let permit = tokio::select! {
         biased;
-        _ = &mut woken => return finished(false, None),
+        _ = &mut woken => return finished(None, None, None),
         permit = slot.acquire_owned() => permit,
     };
     let Ok(_slot) = permit else {
-        return finished(false, Some("check message slot closed".into()));
+        return finished(None, None, Some("check message slot closed".into()));
     };
     trace(json!({"event":"check_message_started","kind":kind,"session":session}));
-    let mut dispatched = false;
+    let (mut dispatched, mut replied) = (None, None);
     let outcome = tokio::time::timeout(settings.call_bound, async {
         let mut config = settings.connection.clone();
         let options = format!(
@@ -140,13 +148,16 @@ async fn write(
         let stream = queued.context("check message not queued at once")?;
         let result = {
             let stream = stream.context("check message")?;
-            dispatched = true;
+            dispatched = Some(Instant::now());
             let query = stream.try_collect::<Vec<_>>();
             tokio::pin!(query);
             loop {
                 tokio::select! {
                     biased;
-                    result = &mut query => break result.map(drop).context("check message"),
+                    result = &mut query => {
+                        replied = Some(Instant::now());
+                        break result.map(drop).context("check message");
+                    }
                     message = poll_fn(|cx| connection.poll_message(cx)) => match message {
                         Some(Ok(_)) => {}
                         Some(Err(error)) => break Err(error).context("check message connection"),
@@ -166,5 +177,5 @@ async fn write(
         Ok(Err(error)) => Some(format!("{error:#}")),
         Err(_) => Some("check message call deadline".into()),
     };
-    finished(dispatched, error);
+    finished(dispatched, replied, error);
 }

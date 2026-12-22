@@ -685,16 +685,22 @@ impl Session {
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(self.settings.check_bound, async {
             let target=self.scalar(&format!("SELECT pg_current_wal_flush_lsn()::text /* store {kind} target */")).await?;
-            (self.trace)(json!({"event":"check_target","kind":kind,"session":self.pid,"target":target}));
+            // pvr-erey: each statement's timing tells a slow session statement from a slow
+            // primary flush (the message's reply) or a slow standby (short observations).
+            (self.trace)(json!({"event":"check_target","kind":kind,"session":self.pid,"target":target,"elapsed_ms":started.elapsed().as_millis()}));
             let wanted = tokio::sync::Notify::new();
             let observe = async {
                 let mut requested = false;
                 loop {
+                    let polled = std::time::Instant::now();
                     let messages=self.query("SELECT pid::text, usename::text, application_name, host(client_addr), state, sync_state, flush_lsn::text FROM store_guard.sample() /* store poll */").await?;
+                    let statement_ms = polled.elapsed().as_millis();
                     let rows:Vec<_>=messages.into_iter().filter_map(|m|if let SimpleQueryMessage::Row(r)=m {Some(r)} else {None}).collect();
+                    // A missing or invalid observation fails the check at once; only valid
+                    // observations below the target keep it polling, until its bound (D-119).
                     ensure!(rows.len()==1,"expected exactly one designated walsender, got {}",rows.len());
                     let values:Vec<_>= (0..7).map(|i|rows[0].get(i).map(str::to_owned).context("unknown replication observation (NULL)")).collect::<Result<_>>()?;
-                    (self.trace)(json!({"event":"check_observation","kind":kind,"session":self.pid,"target":target,"observed":values}));
+                    (self.trace)(json!({"event":"check_observation","kind":kind,"session":self.pid,"target":target,"observed":values,"elapsed_ms":started.elapsed().as_millis(),"statement_ms":statement_ms}));
                     ensure!(values[1]==self.settings.designated_role && values[2]==self.settings.designated_name && values[3]==self.settings.designated_address,"wrong designated identity");
                     ensure!(values[4]=="streaming" && values[5]=="sync","not designated synchronous streaming peer");
                     if lsn(&values[6])? >= lsn(&target)? { return anyhow::Ok(()); }

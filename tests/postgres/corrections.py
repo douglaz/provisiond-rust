@@ -36,6 +36,13 @@ MESSAGE = "SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::te
 HELPER = 'provisiond-check-message'
 
 
+def timing(p):
+    """pvr-erey: the check's statement and message timings, which tell a slow session
+    statement, a slow primary flush (the message's reply) and a slow standby apart."""
+    keys = ('event', 'kind', 'elapsed_ms', 'statement_ms', 'dispatched_ms', 'reply_ms', 'error')
+    return [{k: e[k] for k in keys if k in e} for e in p.events if e.get('event', '').startswith('check_')]
+
+
 def message_events(p, kind, name):
     return [e for e in p.events if e.get('event') == name and e.get('kind') == kind]
 
@@ -84,8 +91,9 @@ def message_written(h, p, kind, mark, start):
     assert not [r for r in records if r[0] == 'Transaction'], records
     finished = message_events(p, kind, 'check_message_finished')
     assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
+    assert all(isinstance(e[k], int) for e in finished for k in ('dispatched_ms', 'reply_ms')), finished
     eventually(lambda: h.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name='provisiond-check-message'") == '0', seconds=2)
-    return dict(wal=records, statements=[MESSAGE])
+    return dict(wal=records, statements=[MESSAGE], timing=timing(p))
 
 
 def cut_record(h):
@@ -107,14 +115,20 @@ def partial_record(h):
         start = time.monotonic()
         result = p.command('tx_begin', ok=None)
         elapsed = time.monotonic()-start
-        h.event('partial_record', before=before, checkout_seconds=elapsed, result=result)
+        if not result['ok'] and any(e.get('event') == 'check_message_started' for e in p.events):
+            # A refused checkout's message finishes on its own; keep its timing for the record.
+            try:
+                eventually(lambda: message_events(p, 'admission', 'check_message_finished'), seconds=5)
+            except AssertionError:
+                pass
+        h.event('partial_record', before=before, checkout_seconds=elapsed, result=result, timing=timing(p))
         # The fault occurred: admission sampled the boundary and first saw the
         # standby at the end of the last whole record.
         target = next(e['target'] for e in p.events if e.get('event') == 'check_target')
         observations = [e for e in p.events if e.get('event') == 'check_observation']
         first = observations[0]['observed'][6]
         assert (target, first) == (before['target'], before['flush']), (before, target, first)
-        assert result['ok'], (before, elapsed, result)
+        assert result['ok'], (before, elapsed, result, timing(p))
         passed_later(observations, target)
         written = message_written(h, p, 'admission', mark, before['flush'])
         p.command('rollback')
@@ -137,14 +151,14 @@ def deposit_cut(h):
         before = cut_record(h)
         mark, seen = len(h.events), len(p.events)
         result = p.command('read 1902', ok=None)
-        h.event('deposit_cut', before=before, result=result)
+        h.event('deposit_cut', before=before, result=result, timing=timing(p))
         read = p.events[seen:]
         assert not [e for e in read if e.get('event') == 'check_target' and e['kind'] == 'admission'], read
         target = next(e['target'] for e in read if e.get('event') == 'check_target' and e['kind'] == 'post_read')
         observations = [e for e in read if e.get('event') == 'check_observation' and e['kind'] == 'post_read']
         first = observations[0]['observed'][6]
         assert (target, first) == (before['target'], before['flush']), (before, target, first)
-        assert result['ok'] and result['value']['value'] == 'deposit-cut', result
+        assert result['ok'] and result['value']['value'] == 'deposit-cut', (result, timing(p))
         passed_later(observations, target)
         written = message_written(h, p, 'post_read', mark, before['flush'])
         p.finish()
