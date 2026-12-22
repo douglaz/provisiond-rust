@@ -797,6 +797,13 @@ def close_terminated(w):
               SET history_evidence=history_evidence||jsonb_build_object(
                 'legacy_termination_evidence', jsonb_build_object('{account}', 'fixture-pre-promotion-receipt'))
               WHERE id='{incident}'""")
+    # STO-56: a legacy attestation still requires current operator provenance.
+    h.sql(f"UPDATE provisiond.provider_account_status SET source='driver_observation' WHERE provider_account='{account}'")
+    wrong_source = operator(w, 'close', incident, ok=False)
+    assert wrong_source.returncode != 0, 'STO-56 attestation waived the pass without current operator provenance'
+    assert account in wrong_source.stderr and 'current termination lacks operator provenance' in wrong_source.stderr
+    assert record(w)['id'] == incident
+    h.sql(f"UPDATE provisiond.provider_account_status SET source='operator_record' WHERE provider_account='{account}'")
     operator(w, 'close', incident)
     assert record(w) is None
     assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND provider_account='{account}'") == '0'
