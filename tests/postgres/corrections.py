@@ -105,6 +105,9 @@ def message_written(h, p, kind, mark, start):
     finished = message_events(p, kind, 'check_message_finished')
     assert [(e['dispatched'], e['error']) for e in finished] == [(True, None)], finished
     assert all(isinstance(e[k], int) for e in finished for k in ('dispatched_ms', 'reply_ms')), finished
+    # D-119: every check and message event carries the time it happened at.
+    checks = [e for e in p.events if e.get('event', '').startswith('check_') and e.get('kind') == kind]
+    assert all(isinstance(e.get('at_ns'), int) for e in checks), checks
     eventually(lambda: h.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name='provisiond-check-message'") == '0', seconds=2)
     return dict(wal=records, statements=[MESSAGE], timing=timing(p))
 

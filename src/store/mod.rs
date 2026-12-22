@@ -705,7 +705,7 @@ impl Session {
             let target=self.scalar(&format!("SELECT pg_current_wal_flush_lsn()::text /* store {kind} target */")).await?;
             // pvr-erey: each statement's timing tells a slow session statement from a slow
             // primary flush (the message's reply) or a slow standby (short observations).
-            (self.trace)(json!({"event":"check_target","kind":kind,"session":self.pid,"target":target,"elapsed_ms":started.elapsed().as_millis()}));
+            (self.trace)(json!({"event":"check_target","kind":kind,"session":self.pid,"target":target,"elapsed_ms":started.elapsed().as_millis(),"at_ns":at_ns()}));
             let wanted = tokio::sync::Notify::new();
             let observe = async {
                 let mut requested = false;

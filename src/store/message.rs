@@ -290,7 +290,7 @@ async fn write(
             .connect_raw(socket, NoTls)
             .await
             .context("check message connection")?;
-        trace(json!({"event":"check_message_connected","kind":kind,"session":session,"elapsed_ms":started.elapsed().as_millis()}));
+        trace(json!({"event":"check_message_connected","kind":kind,"session":session,"elapsed_ms":started.elapsed().as_millis(),"at_ns":at_ns()}));
         // The isolated test build can hold the writer before it claims the message
         // (`check_message_dispatch_gap`), or after it claims and before it queues, blocking its
         // thread (`check_message_queue_gap`).
@@ -571,6 +571,36 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_multithreaded_check_never_waits_for_the_writers_sink() {
         the_check_never_waits_for_the_writers_sink().await;
+    }
+
+    /// D-119: each of the writer's events carries the time it happened at.
+    #[tokio::test]
+    async fn every_writer_event_carries_its_time() {
+        let (address, _server) = answering_server(TRUST).await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = log.clone();
+        let (_wake, woken) = oneshot::channel();
+        write(
+            settings(address, Duration::from_millis(300)),
+            Arc::new(move |event| seen.lock().unwrap().push(event)),
+            Arc::default(),
+            1,
+            "admission".into(),
+            Arc::new(AtomicBool::new(false)),
+            woken,
+        )
+        .await;
+        let log = log.lock().unwrap();
+        let names: Vec<_> = log.iter().map(|e| e["event"].clone()).collect();
+        assert_eq!(
+            names,
+            [
+                "check_message_started",
+                "check_message_connected",
+                "check_message_finished"
+            ]
+        );
+        assert!(log.iter().all(|e| e["at_ns"].is_u64()), "{log:?}");
     }
 
     /// STO-7 (D-119): dropping the check's runtime discards none of the writer's events and
