@@ -7910,14 +7910,22 @@ takes the store's statement timeout, `default_transaction_read_only = on` and th
 application name `provisiond-check-message` as connection parameters. A store holds at most
 one, through a one-permit slot taken before it connects and released after its client is
 closed. The check does not wait for it. The check's end and the message's dispatch exclude
-each other: the writer queues the message under a lock that the check's end also takes, so the
-message is either queued before the check ends or never sent. A connection still
-authenticating when the check ends finishes, then closes without sending, and a message already
-queued is let finish. Closing the client sends the termination message and does not wait for
-the backend to exit, so a backend can outlive its client after any close, briefly after a reply
-and longer when the store's call bound cuts off a connection attempt or message, and can
-overlap the next message connection; STO-55's residual-backend rule covers it, outside the
-budget's one message connection per store. The message is non-transactional,
+each other: the writer dispatches the message under a lock that the check's end also takes, so
+the message is either dispatched before the check ends or never sent. Dispatch is queue
+acceptance: the client has encoded the message and handed it, whole, to its connection's queue
+for writing, without waiting for the network. Under the lock,
+`simple_query_raw(...).now_or_never()` encodes the request and the client's unbounded channel to
+its connection accepts it. Dispatch promises nothing about the wire: the writer polls the connection outside the lock, so the request can reach the socket
+after the check has ended, and never if the connection fails first. A connection still
+authenticating when the check ends finishes, then closes without dispatching, and a message
+already dispatched is let finish. Closing never waits for the backend to exit, and not every
+close sends PostgreSQL's termination message. After a reply, or with nothing dispatched, the
+writer drops its client and drives the connection to its end, which sends it (tokio-postgres
+0.7.18, `Connection::poll_write`); a failed dispatch or an error reply returns before that, and
+the store's call bound drops the connection and its socket mid-attempt, so neither sends it.
+So a backend can outlive its client after any close, longest when the call bound cuts off a
+connection attempt or message, and can overlap the next message connection; STO-55's
+residual-backend rule covers it, outside the budget's one message connection per store. The message is non-transactional,
 assigns no transaction ID, writes no COMMIT record and changes no table; PostgreSQL 18.7
 accepts it with `default_transaction_read_only = on` and `wal_level = replica`, and
 `PUBLIC` may execute it. Its flush completes every record before it, including one the
@@ -7962,7 +7970,7 @@ the flush itself; that run kept no statement timings to show more.
 Those runs wrote the message on the checked session, so polling stopped while the primary
 flushed it. The corrections case `message_ack` pauses the standby's WAL receiver, flushes one
 message on the primary so the target is ahead of the standby, and checks out a write session
-from a test build that holds the check's message for 500 ms, longer than the 250 ms checkout
+from a test build that then held the check's message for 500 ms, longer than the 250 ms checkout
 bound. When the first observation is short it resumes the receiver, and it asserts that the
 fault occurred (first observation below the target, message started) and that the checkout
 succeeded. With the message on the checked session,
@@ -7979,16 +7987,23 @@ checked session made no observation while that authentication ran, and three of 
 creation of the checked connection itself. On the blocking-pool thread polling continued about every 22 ms during
 the connection, and three of three runs passed in 85, 112 and 126 ms.
 
-The corrections case `check_message` runs five arms. `partial_record` and `deposit_cut`
+The corrections case `check_message` runs six arms. `partial_record` and `deposit_cut`
 place a cut record before the admission check and before a deposit read's check, the read
 reusing an admitted session so its own check meets the cut. Each asserts, through the
-harness proxy, that the message connection sent exactly one statement, the message; through
+harness proxy, that there was one message connection and it sent exactly one statement, the
+message; through
 `pg_walinspect`, that the `provisiond` message record has transaction ID 0 and that no
 `Transaction` record lies between the start of the cut record and the flush position after
-the check; and that no `provisiond-check-message` backend remains. `message_ack` uses ordinary
-lag with a fully flushed target, resumes the receiver only after the held statement has
-reported itself, and asserts that the connection was admitted after that report and before
-the message finished. `message_paused` pauses the receiver before a deposit read and asserts
+the check; and that no `provisiond-check-message` backend remains. The proxy knows a message
+connection by the application name in its startup packet (`session_identified`), not by what
+it sends, so a message connection that sent anything else is seen. `message_ack` uses ordinary
+lag with a fully flushed target, has the proxy hold the message before it reaches the server,
+resumes the receiver only once the message is held, releases it after the checkout and at
+least 300 ms after the hold began, and asserts that the connection was admitted, on a later
+designated walsender observation at or beyond the target, before the message finished, and
+that its message connection sent only the message. The arm used to hold the message with a
+test-build statement that reported itself and slept before the message; that statement is
+gone, so every arm's message connection sends only the message. `message_paused` pauses the receiver before a deposit read and asserts
 that the read's check sent its message and finished it, and was still discarded without
 exposing the destination. Against the store before this change, the same tests failed
 `partial_record` at the statement assertion (the message connection sent
@@ -8013,11 +8028,32 @@ The fifth arm, `message_cancelled`, uses a test build that holds the writer for 
 connects and before it decides whether to send. It pauses the receiver, starts a checkout, and
 resumes the receiver once the writer reports the hold, so the check passes while the writer is
 held. It asserts that the checkout succeeded, that the writer then finished without sending
-(`sent: false`), that no message statement reached the harness proxy and no `provisiond`
+(`sent: false`; the trace field is now `dispatched`), that no message statement reached the harness proxy and no `provisiond`
 message reached the WAL, and that no message backend remains. With the same hold placed in
 the earlier writer's gap between its test for the check's end and its dispatch, the arm
 exited 1: the writer sent the message after admission (`sent: true`, 560 ms). With the lock,
 `--case check_message` exited 0 with all five arms; the paused arm's check failed at 3001 ms.
+
+That hold came before the writer reads the check's end, so a writer that read the end under
+the lock and queued after releasing it would still pass: the check had already ended when it
+read the flag. The sixth arm, `message_decided`, uses a second test-build hold, under the lock,
+after the writer has decided to dispatch and before it queues, and the build then traces
+`check_message_queued`, still under the lock. The arm lets the check pass during the hold and
+asserts that a passing observation came after the hold began and before the message was
+queued, that the message was queued before the connection was admitted, and that the writer
+dispatched only the message. With the queue moved out of the lock after the decision (a
+demonstration never committed), `message_cancelled` still passed and `message_decided` exited 1
+at that order: admitted before queued. With the lock, `--case check_message` exited 0 with all
+six arms. Two other runs of it, at one-minute loads of 24 to 28 with high I/O pressure, were
+refused in `partial_record` because the primary took 798 ms and 251 ms to answer the flushed
+message (pvr-erey).
+
+The fixture's own standby flush wait (`Harness.wait_for_standby_flush`) follows the same rule
+under one 20 s deadline. Each of its statements runs on a worker thread, and the wait stops
+waiting for it when the deadline arrives, so launching psql and killing and reaping it after
+its timeout never hold the wait past the deadline. Its fake-clock unit test with a 100 ms launch
+and a 700 ms reap returned at 20.3 s with the earlier fixed half-second margin, and at the
+deadline now.
 
 The core case `generation` starts the engine with 15 workers, whose pools (15 workers, one
 read and two periodic checkouts) with the lock, observer and startup advance fill all 21
