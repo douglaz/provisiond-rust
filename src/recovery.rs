@@ -282,8 +282,14 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
     let accounts = tx
         .rows(
             "WITH missing_pass AS (
-            SELECT a.account, s.status,
-                   (r.history_evidence->'terminated_at_establishment') ? a.account AS recorded_before,
+            SELECT a.account, s.status, s.source,
+                   CASE
+                       WHEN r.history_evidence ? 'terminated_at_establishment'
+                           THEN (r.history_evidence->'terminated_at_establishment') ? a.account
+                       WHEN provisiond.recovery_attestation_has_reference(
+                           r.history_evidence->'legacy_termination_evidence'->a.account)
+                           THEN true
+                   END AS recorded_before,
                    EXISTS(SELECT 1 FROM provisiond.machines m
                           WHERE m.provider_account=a.account AND m.state<>'deleted')
                    OR EXISTS(SELECT 1 FROM provisiond.commitments c
@@ -305,12 +311,14 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
         )
         SELECT account, CASE
             WHEN status IS DISTINCT FROM 'terminated' THEN 'second account pass missing'
-            WHEN recorded_before IS NULL THEN 'incident has no establishment termination snapshot'
+            WHEN source IS DISTINCT FROM 'operator_record' THEN 'current termination lacks operator provenance'
+            WHEN recorded_before IS NULL THEN 'incident has no establishment termination snapshot or qualifying legacy attestation'
             WHEN NOT recorded_before THEN 'termination was absent from the establishment snapshot'
             ELSE 'terminated account has outstanding recovery work'
         END
         FROM missing_pass
-        WHERE status IS DISTINCT FROM 'terminated' OR recorded_before IS NOT TRUE OR outstanding
+        WHERE status IS DISTINCT FROM 'terminated' OR source IS DISTINCT FROM 'operator_record'
+           OR recorded_before IS NOT TRUE OR outstanding
         ORDER BY account",
             &[&id],
         )

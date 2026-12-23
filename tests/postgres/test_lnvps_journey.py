@@ -23,7 +23,7 @@ from journey import LNVPS_INVOICE_QUERY, Journey, LnvpsJourney, LnvpsWorkflow, a
 from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
 from w5 import snapshot
 from w6 import deletion, operation_state, operator
-from w7 import bootstrap, establish, promote, wait_for_recovery_checkout
+from w7 import bootstrap, establish, promote
 from workflow import PARAMETERS, Workflow
 
 
@@ -284,7 +284,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                after_vm_delete=lambda: None, before_key_list_reply=lambda: None,
                                invoice_issued=True, credential_refused=False, key_data={}, next_key_id=1,
                                attached_key=1 if paid else None, enumeration_blocked=False,
-                               redirect_path=None)
+                               redirect_path=None, malformed_key_reply=False, delete_status=None)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
@@ -438,7 +438,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                 upstream.keys[key] = body['name']
                 upstream.key_data[key] = body['key_data']
                 upstream.after_key_upload()
-                self.reply(303 if self.path == upstream.redirect_path else 200, dict(id=key, name=body['name']))
+                reply = {} if upstream.malformed_key_reply else dict(id=key, name=body['name'])
+                self.reply(303 if self.path == upstream.redirect_path else 200, reply)
             elif custom and self.path == '/api/v1/vm/custom-template' and upstream.stage == 'absent' and (
                     body.get('ssh_key_id') in upstream.keys
                     and body == dict(spec, ip4_count=1, ip6_count=1, image_id=1, ssh_key_id=body['ssh_key_id'])
@@ -468,7 +469,9 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             if self.path == '/api/v1/vm/1':
                 upstream.vm_delete_started = True
                 upstream.after_vm_delete()
-                self.reply(303 if self.path == upstream.redirect_path else 409 if reject_delete else 200, None)
+                status = upstream.delete_status or (303 if self.path == upstream.redirect_path
+                                                    else 409 if reject_delete else 200)
+                self.reply(status, None)
             elif self.path.startswith('/api/v1/ssh-key/'):
                 key = int(self.path.rsplit('/', 1)[1])
                 if key == upstream.attached_key and upstream.stage in ('unpaid', 'delivered'):
@@ -953,7 +956,6 @@ class PilotSpendTests(unittest.TestCase):
             promote(w)
             self.assertEqual(spend.evidence(first), retained)
             bootstrap(w)
-            wait_for_recovery_checkout(h)
             incident, _ = establish(w)
             self.assertEqual(h.sql("SELECT id FROM provisiond.recovery_incidents WHERE closed_at IS NULL"), incident)
             self.assertFalse(spend.decide(second))
@@ -997,41 +999,202 @@ class PilotSpendTests(unittest.TestCase):
 
 class LnvpsJourneyTests(unittest.TestCase):
     @iteration_only
-    def test_local_admission_failure_leaves_mutation_unsent(self):
-        # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence.
-        for step, method, path in [('ssh_key', 'POST', '/api/v1/ssh-key'),
-                                   ('order', 'POST', '/api/v1/vm'),
+    def test_unbound_key_upload_reconciles_without_ordering(self):
+        # PRV-5/9/51, OPS-11: a registered key can remain after an upload that sent no order.
+        for malformed in (False, True):
+            with self.subTest(malformed=malformed), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                upstream.malformed_key_reply = malformed
+                if not malformed:
+                    w.h.sql("""ALTER TABLE provisiond.operations ADD CONSTRAINT fixture_no_key_binding
+                               CHECK (NOT (request_summary ? 'temporary_key_ids'))""")
+                op = submit_order(journey, 'unbound-key')
+                eventually(lambda: w.status(op) not in ('queued', 'running'))
+                state = operation_state(w, op)
+                self.assertEqual(upstream.keys, {1: op})
+                self.assertEqual({(p, s): n for (m, p, s), n in upstream.requests.copy().items() if m == 'POST'},
+                                 {('/api/v1/ssh-key', 200): 1})
+                if not malformed:
+                    self.assertNotIn('ssh_key', journey.steps_for(op))
+                operation = state['operation']
+                self.assertEqual(operation['status'], 'needs_reconciliation')
+                self.assertIs(operation['error']['details']['accepted'], False)
+                self.assertIs(operation['error']['details']['key_upload_accepted'], True)
+
+    @iteration_only
+    def test_order_evidence_survives_recording_rejection(self):
+        # OPS-13, PRV-5/51: keep reply identifiers or the original ambiguous failure.
+        for status in (200, 303):
+            with self.subTest(status=status), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                path = '/api/v1/vm'
+                if status == 303:
+                    upstream.redirect_path = path
+                w.h.sql("""ALTER TABLE provisiond.pay_first_steps ADD CONSTRAINT fixture_no_order
+                           CHECK (step <> 'order')""")
+                op = submit_order(journey, 'unrecorded-order')
+                w.wait_status(op, 'needs_reconciliation')
+                self.assertEqual(upstream.stage, 'unpaid')
+                self.assertEqual(upstream.requests['POST', path, status], 1)
+                self.assertNotIn('order', journey.steps_for(op))
+                self.assertTrue(upstream.renewal)
+                self.assertIsNone(journey.payable_invoice(op))
+                error = operation_state(w, op)['operation']['error']
+                if status == 200:
+                    self.assertIs(error['details']['accepted'], True)
+                    self.assertEqual(error['details'].get('order'), dict(
+                        accepted=True, vm_id='1', subscription_id='1'))
+                    eventually(lambda: 'resolution_read' in journey.steps_for(op))
+                    self.assertGreater(upstream.requests['GET', '/api/v1/subscriptions/1/payments', 200], 0)
+                else:
+                    self.assertEqual(error['kind'], 'provider')
+                    self.assertEqual(error['details']['status'], 303)
+                    self.assertIsNone(error['details']['accepted'])
+
+    @iteration_only
+    def test_conflicting_order_identifiers_withhold_resolution(self):
+        # OPS-13 and PRV-51: preserve both order records and use neither as proof.
+        with lnvps_database() as (journey, upstream):
+            w = journey.workflow
+            upstream.after_order = lambda: w.h.sql("""
+                INSERT INTO provisiond.pay_first_steps(operation_id, step, outcome)
+                SELECT id, 'order', '{"accepted":true,"vm_id":"2","subscription_id":"1"}'
+                FROM provisiond.operations WHERE kind='create' AND status='running'""")
+            op = submit_order(journey, 'conflicting-order')
+            w.wait_status(op, 'needs_reconciliation')
+            error = operation_state(w, op)['operation']['error']
+            self.assertEqual(error['details']['order'], dict(accepted=True, vm_id='1', subscription_id='1'))
+            account_passes(w, count=1)
+            self.assertEqual(upstream.requests['GET', '/api/v1/subscriptions/1/payments', 200], 0,
+                             'PRV-51 reconciliation read a subscription despite conflicting order identifiers')
+            steps = journey.steps_for(op)
+            self.assertEqual(steps['order']['vm_id'], '2')
+            self.assertNotIn('resolution_read', steps)
+            self.assertTrue(any(event['operation'] == op for event in
+                                w.events('engine', 'pay_first_order_identifier_conflict')))
+            operator(w, f'/v1/operations/{op}/actions/resolve',
+                     dict(resolution='abandoned', operator_ref='fixture-order-conflict'), 'conflicting-resolution',
+                     status=409)
+            self.assertEqual(w.status(op), 'needs_reconciliation')
+
+    @iteration_only
+    def test_delete_acceptance_survives_recording_errors(self):
+        # PRV-5/51 and OPS-11: an accepted DELETE and a provider 404 are different facts.
+        cases = [(status, kind) for status in (200, 404) for kind in ('conflict', 'internal')]
+        for status, error_kind in cases:
+            with self.subTest(status=status, error_kind=error_kind), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                create = payable_order(journey, 'delete-record-create')
+                upstream.paid, upstream.stage = True, 'delivered'
+                w.wait_status(create, 'succeeded')
+                machine = operation_state(w, create)['machine']['id']
+                upstream.delete_status = status
+                if status == 404:
+                    # Keep the resolver from settling the conflict before observing the worker error.
+                    upstream.stage = 'outage' if error_kind == 'conflict' else 'gone'
+                if error_kind == 'conflict':
+                    # A different singleton step outcome makes the store refuse the write.
+                    upstream.after_vm_delete = lambda: w.h.sql("""
+                        INSERT INTO provisiond.pay_first_steps (operation_id, step, outcome)
+                        SELECT id, 'delete_request', '{}'::jsonb FROM provisiond.operations
+                        WHERE kind='delete' AND status='running'""")
+                else:
+                    w.h.sql("""ALTER TABLE provisiond.pay_first_steps ADD CONSTRAINT fixture_no_delete_read
+                               CHECK (step <> 'resolution_read')""")
+                op = deletion(w, journey.tenant, machine, 'delete-record')
+                eventually(lambda: w.status(op) not in ('queued', 'running'))
+                self.assertEqual(upstream.requests['DELETE', '/api/v1/vm/1', status], 1)
+                history = journey.steps_for(op)
+                if error_kind == 'internal':
+                    self.assertNotIn('resolution_read', history)
+                else:
+                    self.assertNotIn('accepted', history['delete_request'])
+                operation = operation_state(w, op)['operation']
+                self.assertEqual(operation['error']['kind'], error_kind)
+                if status == 200:
+                    self.assertEqual(operation['status'], 'needs_reconciliation')
+                self.assertIs(operation['error']['details']['accepted'], status == 200)
+                if status == 404:
+                    self.assertIs(operation['error']['details']['already_absent'], True)
+                if error_kind == 'internal':
+                    self.assertIs(history['delete_request']['accepted'], status == 200)
+                    self.assertIs(history['delete_request']['already_absent'], status == 404)
+
+    @iteration_only
+    def test_stop_preserves_accepted_unrecorded_mutation(self):
+        # OPS-21, PRV-5: lose the startup lock after a 2xx and before its step commits.
+        for step, method, path in [('order', 'POST', '/api/v1/vm'),
                                    ('delete_request', 'DELETE', '/api/v1/vm/1')]:
             with self.subTest(step=step), lnvps_database() as (journey, upstream):
                 w = journey.workflow
-                proxy = w.h.proxy
-                if step == 'delete_request':
-                    create = payable_order(journey, 'local-delete-create')
-                    tenant = journey.tenant['tenant_id']
-                    w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant}'")
-                    license = proxy.arm("SET write_started_at=COALESCE(write_started_at", 'send')
-                    try:
-                        upstream.paid, upstream.stage = True, 'delivered'
-                        license.wait()
-                        proxy.reject_credential_admission = True
-                    finally:
-                        license.release()
-                    (episode,) = operation_state(w, create)['episodes']
-                    op = episode['current_operation_id']
+                gates = []
+
+                def hold_record():
+                    gates.append(w.h.proxy.arm('INSERT INTO provisiond.pay_first_steps', 'send'))
+
+                if step == 'order':
+                    upstream.after_order = hold_record
+                    op = submit_order(journey, 'stop-before-order-record')
                 else:
-                    if step == 'ssh_key':
-                        license = proxy.arm("about_to_order_at=COALESCE(about_to_order_at", 'send')
-                        try:
-                            op = submit_order(journey, 'local-create')
-                            license.wait()
-                            proxy.reject_credential_admission = True
-                        finally:
-                            license.release()
-                    else:
-                        upstream.after_key_upload = lambda: setattr(proxy, 'reject_credential_admission', True)
-                        op = submit_order(journey, 'local-create')
+                    create = payable_order(journey, 'stop-before-delete-record-create')
+                    upstream.paid, upstream.stage = True, 'delivered'
+                    w.wait_status(create, 'succeeded')
+                    machine = operation_state(w, create)['machine']['id']
+                    upstream.after_vm_delete = hold_record
+                    op = deletion(w, journey.tenant, machine, 'stop-before-delete-record')
+
+                gate = eventually(lambda: gates and gates[0])
+                try:
+                    gate.wait()
+                    self.assertEqual(upstream.requests[method, path, 200], 1)
+                    lock = w.events('engine', 'startup_lock_acquired')[-1]['session']
+                    self.assertEqual(w.h.sql(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                                             f"WHERE pid={lock} AND state='idle'"), 't')
+                    eventually(lambda: any(e.get('operation') == op
+                                           for e in w.events('engine', 'stop_record_started')), seconds=2)
+                finally:
+                    gate.release()
+                self.assertEqual(w.engine.wait(timeout=5), 1)
+                self.assertNotIn(step, journey.steps_for(op))
+                operation = operation_state(w, op)['operation']
+                self.assertEqual(operation['status'], 'needs_reconciliation')
+                details = operation['error']['details']
+                self.assertEqual(details['reason'], 'cut_off')
+                self.assertIs(details.get('accepted'), True)
+                if step == 'order':
+                    self.assertEqual(details['order'], dict(accepted=True, vm_id='1', subscription_id='1'))
+
+    @iteration_only
+    def test_local_admission_failure_leaves_mutation_unsent(self):
+        # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence.
+        for action, method, path in [('/keys', 'POST', '/api/v1/ssh-key'),
+                                     ('/order', 'POST', '/api/v1/vm'),
+                                     ('/delete', 'DELETE', '/api/v1/vm/1')]:
+            with self.subTest(action=action), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                if action == '/delete':
+                    create = payable_order(journey, 'local-delete-create')
+                    upstream.paid, upstream.stage = True, 'delivered'
+                    w.wait_status(create, 'succeeded')
+                    machine = operation_state(w, create)['machine']['id']
+                    rejected = w.h.proxy.reject_credential_admission(action)
+                    op = deletion(w, journey.tenant, machine, 'local-delete')
+                else:
+                    rejected = w.h.proxy.reject_credential_admission(action)
+                    if action == '/keys':
+                        # The same account's unrelated status transaction keeps its COMMIT.
+                        w.h.sql(r"""BEGIN READ ONLY;
+SELECT status FROM provisiond.provider_account_status WHERE provider_account=$1
+\bind lab
+\g
+SHOW synchronous_commit /* precommit verify */;
+COMMIT /* store COMMIT */;
+""", port=w.h.ports[3])
+                        self.assertFalse(rejected.is_set())
+                    op = submit_order(journey, 'local-create')
 
                 eventually(lambda: w.status(op) not in ('queued', 'running'))
+                self.assertTrue(rejected.is_set())
                 state = operation_state(w, op)
                 error = state['operation']['error']
                 self.assertEqual(error['kind'], 'internal')
@@ -1103,7 +1266,7 @@ class LnvpsJourneyTests(unittest.TestCase):
                 self.assertEqual(error['kind'], 'provider')
                 self.assertFalse(error['retryable'])
                 self.assertEqual(error['details']['status'], 303)
-                self.assertIsNone(error['details']['accepted'])
+                self.assertIs(error['details']['accepted'], False if step == 'ssh_key' else None)
                 self.assertEqual(journey.steps_for(op)[step]['error']['details'],
                                  {'status': 303, 'accepted': None})
                 self.assertEqual([c['state'] for c in state['commitments']], ['open'])

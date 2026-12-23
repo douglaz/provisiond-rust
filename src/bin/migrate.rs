@@ -1,15 +1,12 @@
-//! STO-12/13: forward-only offline migration entry point, input schemas 0..=13, output schema/semantics 13/5.
-use provisiond::{
-    entry,
-    store::{Process, Trace},
-};
+//! STO-12/13: forward-only offline migration from exact supported history prefixes.
+use provisiond::{entry, store::Process};
 use std::{sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() {
-    let trace: Trace = Arc::new(|event| println!("{event}"));
-    let mut process = Process::new(trace.clone());
+    // D-119: one trace writer thread prints every event this process traces.
+    let mut process = Process::new(Arc::new(|event| println!("{event}")));
     let result = async {
-        let store = entry::local_store(process.clone(), trace)?;
+        let store = entry::local_store(process.clone(), process.trace())?;
         entry::migrate(&store).await
     }
     .await;
@@ -21,6 +18,6 @@ async fn main() {
         .shutdown(Duration::from_secs(1))
         .await;
     if result.is_err() || shutdown.is_err() {
-        std::process::exit(1);
+        process.exit(1);
     }
 }

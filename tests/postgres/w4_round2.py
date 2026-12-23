@@ -134,7 +134,7 @@ def startup(w):
         if p.poll() is not None:
             if p.returncode!=0:
                 from workflow import deployment_exit
-                deployment_exit(w.h,'api',p,case=name,retry_eligible=False)
+                deployment_exit(w.h,'api',p,case=name)
             w.reserve_api_ports()
         return p
     for var in ['PROVISIOND_RAIL_SIMULATOR','PROVISIOND_API_LISTEN']:

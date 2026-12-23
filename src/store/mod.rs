@@ -7,6 +7,7 @@ mod commit;
 mod component;
 mod customer;
 mod deletion;
+mod message;
 mod reconciliation;
 pub(crate) use business::validate_charge;
 pub use business::{Claim, CreateRequest, Payment};
@@ -18,6 +19,14 @@ pub(crate) use reconciliation::Resolution;
 pub mod migration;
 mod pay_first;
 mod process;
+mod trace;
+use trace::at_ns;
+/// D-119: the process-wide time the store's events carry as `at_ns`, so the test build's probe
+/// can stamp when its own commands end on the same clock.
+#[cfg(feature = "store-test-hooks")]
+pub fn test_at_ns() -> u64 {
+    at_ns()
+}
 mod transport;
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(feature = "store-test-hooks")]
@@ -37,7 +46,8 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::{AsyncMessage, Client, Config, NoTls, SimpleQueryMessage};
 
-/// Structured observations. Callbacks must not block or panic; never log credentials.
+/// Structured observations. Callbacks must not panic; never log credentials. A store calls its
+/// sink only from its trace writer's thread (D-119).
 pub type Trace = Arc<dyn Fn(Value) + Send + Sync>;
 
 /// Provisional OVR-19 values; deployment parameter selection remains D-6/W8.
@@ -96,11 +106,17 @@ impl Settings {
     }
 }
 
+/// STO-55 (D-119): the ordinary connections a store holds beside its pools for STO-7's check
+/// message. Each process's budget counts them; a backend that outlives its client is residual.
+pub const MESSAGE_CONNECTIONS: usize = 1;
+
 #[derive(Clone)]
 pub struct Manager {
     settings: Settings,
     process: Arc<Process>,
     trace: Trace,
+    /// D-119: at most one check message connection per store at a time.
+    message_slot: Arc<message::Slot>,
 }
 type Pool = managed::Pool<Manager>;
 
@@ -251,6 +267,7 @@ pub struct Store {
     consumer: Consumer,
     settings: Settings,
     trace: Trace,
+    writer: trace::Writer,
     process: Arc<Process>,
     manager: Manager,
     accounting: Option<Arc<accounting::Accounting>>,
@@ -280,6 +297,10 @@ impl Store {
     /// STO-55: pools sized from the stated concurrency plus one checkout per periodic
     /// component, each share reserved. This handle checks out for the ordinary consumers;
     /// `periodic` gives the handle that checks out from the reservation.
+    ///
+    /// D-119: `trace` is the process's (`Process::trace`), or a sink this store then gives its
+    /// own trace writer thread, which the process's stop and exit wait for. Either way no check
+    /// calls a sink on its own thread.
     pub fn sized(
         settings: Settings,
         process: Arc<Process>,
@@ -289,10 +310,19 @@ impl Store {
     ) -> Result<Self> {
         settings.validate()?;
         ensure!(read.stated > 0 && write.stated > 0, "empty pool budget");
+        let writer = if std::ptr::addr_eq(Arc::as_ptr(&trace), Arc::as_ptr(&process.trace())) {
+            process.writer().clone()
+        } else {
+            let writer = trace::Writer::new(trace);
+            process.register(writer.clone());
+            writer
+        };
+        let trace = writer.trace();
         let manager = Manager {
             settings: settings.clone(),
             process: process.clone(),
             trace: trace.clone(),
+            message_slot: Arc::default(),
         };
         let read = Partition::new(&manager, read, settings.checkout_bound)?;
         let write = Partition::new(&manager, write, settings.checkout_bound)?;
@@ -303,6 +333,7 @@ impl Store {
             manager,
             settings,
             trace,
+            writer,
             process,
             accounting: None,
             read_failure: Arc::new(Mutex::new(Streak::default())),
@@ -325,12 +356,18 @@ impl Store {
             consumer,
             settings: self.settings.clone(),
             trace: self.trace.clone(),
+            writer: self.writer.clone(),
             process: self.process.clone(),
             manager: self.manager.clone(),
             accounting: self.accounting.clone(),
             read_failure: self.read_failure.clone(),
             write_failure: self.write_failure.clone(),
         }
+    }
+    /// D-119: waits until `deadline` at the latest for this store's trace writer to write every
+    /// event traced before this call. It holds no checkout and blocks no thread.
+    pub(crate) async fn flush_trace_until(&self, deadline: tokio::time::Instant) -> bool {
+        self.writer.flush_until(deadline).await
     }
     /// STO-55: the read and write pool sizes, stated concurrency and reservation.
     pub fn pool_sizes(&self) -> (PoolSize, PoolSize) {
@@ -428,7 +465,7 @@ impl Store {
                 Ok(value) => return Ok(value),
                 Err(error) => {
                     (self.trace)(
-                        json!({"event":"destination_discarded","session":session.pid,"attempt":attempt}),
+                        json!({"event":"destination_discarded","session":session.pid,"attempt":attempt,"at_ns":at_ns()}),
                     );
                     drop(session.take());
                     last = Some(error);
@@ -465,6 +502,7 @@ pub struct Session {
     notices: Arc<Mutex<Diagnostics>>,
     close_driver: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     tainted: AtomicBool,
+    message_slot: Arc<message::Slot>,
 }
 impl managed::Manager for Manager {
     type Type = Session;
@@ -481,16 +519,7 @@ impl managed::Manager for Manager {
             .keepalives_interval(self.settings.keepalive_interval)
             .keepalives_retries(self.settings.keepalive_count);
         // A thin TCP observer retains command tags without changing the driver.
-        // This prototype supports one explicit TCP endpoint with TLS disabled.
-        ensure!(
-            config.get_hosts().len() == 1
-                && config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable,
-            "store spike requires one direct TCP endpoint with sslmode=disable"
-        );
-        let tokio_postgres::config::Host::Tcp(host) = config.get_hosts()[0].clone() else {
-            bail!("TCP endpoint required");
-        };
-        let port = config.get_ports().first().copied().unwrap_or(5432);
+        let (host, port) = endpoint(&config)?;
         let protocol = Arc::new(transport::Protocol::default());
         let settings = self.settings.clone();
         let trace = self.trace.clone();
@@ -576,6 +605,7 @@ impl managed::Manager for Manager {
             notices,
             close_driver: Mutex::new(Some(close_driver)),
             tainted: AtomicBool::new(false),
+            message_slot: self.message_slot.clone(),
         };
         // STO-7: these apply on every new physical session, before admission.
         let s = &session.settings;
@@ -588,7 +618,7 @@ impl managed::Manager for Manager {
             .scalar("SELECT backend_start::text FROM pg_stat_activity WHERE pid=pg_backend_pid()")
             .await?;
         session.check("admission").await?;
-        (self.trace)(json!({"event":"session_admitted","session":session.pid}));
+        (self.trace)(json!({"event":"session_admitted","session":session.pid,"at_ns":at_ns()}));
         Ok(session)
     }
     async fn recycle(&self, obj: &mut Session, _: &Metrics) -> RecycleResult<anyhow::Error> {
@@ -668,7 +698,9 @@ impl Session {
         Ok(result)
     }
     /// STO-7: one fixed primary FLUSH target, refreshed implicit statement snapshots.
-    /// Never executes state-changing SQL or uses insertion position.
+    /// Only the designated walsender's flush position is evidence, never a commit
+    /// or the insertion position. When the first observation falls short, one
+    /// flushed WAL message completes any record the target cuts (D-119).
     async fn check(&self, kind: &str) -> Result<()> {
         // STO-54 sensitivity control: an isolated test build admits the engine
         // without its replacement peer. The fixture must observe real startup
@@ -679,25 +711,73 @@ impl Session {
             );
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let result = tokio::time::timeout(self.settings.check_bound, async {
             let target=self.scalar(&format!("SELECT pg_current_wal_flush_lsn()::text /* store {kind} target */")).await?;
-            (self.trace)(json!({"event":"check_target","kind":kind,"session":self.pid,"target":target}));
-            loop {
-                let messages=self.query("SELECT pid::text, usename::text, application_name, host(client_addr), state, sync_state, flush_lsn::text FROM store_guard.sample() /* store poll */").await?;
-                let rows:Vec<_>=messages.into_iter().filter_map(|m|if let SimpleQueryMessage::Row(r)=m {Some(r)} else {None}).collect();
-                ensure!(rows.len()==1,"expected exactly one designated walsender, got {}",rows.len());
-                let values:Vec<_>= (0..7).map(|i|rows[0].get(i).map(str::to_owned).context("unknown replication observation (NULL)")).collect::<Result<_>>()?;
-                (self.trace)(json!({"event":"check_observation","kind":kind,"session":self.pid,"target":target,"observed":values}));
-                ensure!(values[1]==self.settings.designated_role && values[2]==self.settings.designated_name && values[3]==self.settings.designated_address,"wrong designated identity");
-                ensure!(values[4]=="streaming" && values[5]=="sync","not designated synchronous streaming peer");
-                if lsn(&values[6])? >= lsn(&target)? { return Ok(()); }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            // pvr-erey: each statement's timing tells a slow session statement from a slow
+            // primary flush (the message's reply) or a slow standby (short observations).
+            (self.trace)(json!({"event":"check_target","kind":kind,"session":self.pid,"target":target,"elapsed_ms":started.elapsed().as_millis(),"at_ns":at_ns()}));
+            let wanted = tokio::sync::Notify::new();
+            let observe = async {
+                let mut requested = false;
+                loop {
+                    let polled = std::time::Instant::now();
+                    let messages=self.query("SELECT pid::text, usename::text, application_name, host(client_addr), state, sync_state, flush_lsn::text FROM store_guard.sample() /* store poll */").await?;
+                    let (statement_ms, observed_at) = (polled.elapsed().as_millis(), at_ns());
+                    let rows:Vec<_>=messages.into_iter().filter_map(|m|if let SimpleQueryMessage::Row(r)=m {Some(r)} else {None}).collect();
+                    // A missing or invalid observation fails the check at once; only valid
+                    // observations below the target keep it polling, until its bound (D-119).
+                    ensure!(rows.len()==1,"expected exactly one designated walsender, got {}",rows.len());
+                    let values:Vec<_>= (0..7).map(|i|rows[0].get(i).map(str::to_owned).context("unknown replication observation (NULL)")).collect::<Result<_>>()?;
+                    (self.trace)(json!({"event":"check_observation","kind":kind,"session":self.pid,"target":target,"observed":values,"elapsed_ms":started.elapsed().as_millis(),"statement_ms":statement_ms,"at_ns":observed_at}));
+                    ensure!(values[1]==self.settings.designated_role && values[2]==self.settings.designated_name && values[3]==self.settings.designated_address,"wrong designated identity");
+                    ensure!(values[4]=="streaming" && values[5]=="sync","not designated synchronous streaming peer");
+                    if lsn(&values[6])? >= lsn(&target)? { return anyhow::Ok(()); }
+                    if !requested {
+                        // The WAL writer flushes whole pages, so the target can end inside a
+                        // record whose tail is not flushed; the standby then reports the end
+                        // of the last whole record until more WAL is flushed (D-119). Ask for
+                        // one flushed message and keep polling: only a later sender
+                        // observation can satisfy the original target.
+                        wanted.notify_one();
+                        requested = true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            // D-119: the message is written on its own connection while this session keeps
+            // observing, so a slow local flush delays no acknowledgement. The check does not
+            // wait for it; its end only stops a message not yet sent.
+            let message = async {
+                wanted.notified().await;
+                let _end = message::spawn(
+                    self.settings.clone(),
+                    self.trace.clone(),
+                    self.message_slot.clone(),
+                    self.pid,
+                    kind.to_owned(),
+                );
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                result = observe => result,
+                () = message => unreachable!("the check message future never completes"),
             }
         }).await;
-        if result.is_err() {
+        let deadline = result.is_err();
+        if deadline {
             self.close();
         }
-        result.context("read-only check deadline")?
+        let result = match result.context("read-only check deadline") {
+            Ok(inner) => inner,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &result {
+            (self.trace)(
+                json!({"event":"check_failed","kind":kind,"session":self.pid,"deadline":deadline,"elapsed_ms":started.elapsed().as_millis(),"error":format!("{error:#}"),"at_ns":at_ns()}),
+            );
+        }
+        result
     }
     async fn destination(&self, id: i32, attempt: u32) -> Result<String> {
         let value=self.scalar(&format!("SELECT destination FROM fixture.destinations WHERE id={id} /* destination SELECT */")).await?;
@@ -714,6 +794,18 @@ impl Session {
     pub async fn test_check(&mut self) -> Result<()> {
         self.check("test").await
     }
+}
+/// This prototype supports one explicit TCP endpoint with TLS disabled.
+fn endpoint(config: &Config) -> Result<(String, u16)> {
+    ensure!(
+        config.get_hosts().len() == 1
+            && config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable,
+        "store spike requires one direct TCP endpoint with sslmode=disable"
+    );
+    let tokio_postgres::config::Host::Tcp(host) = config.get_hosts()[0].clone() else {
+        bail!("TCP endpoint required");
+    };
+    Ok((host, config.get_ports().first().copied().unwrap_or(5432)))
 }
 fn lsn(value: &str) -> Result<u64> {
     let (hi, lo) = value.split_once('/').context("invalid pg_lsn")?;
@@ -1075,7 +1167,7 @@ impl Transaction {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// STO-55 (pvr-x13z): an ordinary consumer refused at the checkout bound starts a streak.
@@ -1145,7 +1237,7 @@ mod tests {
         assert!(quiet.alarms(started, free) && quiet.alarms(started, exhausted));
     }
 
-    fn unreachable_settings(checkout_bound: Duration) -> Settings {
+    pub(crate) fn unreachable_settings(checkout_bound: Duration) -> Settings {
         Settings {
             // Nothing listens on port 1: a checkout that passes its share fails to connect.
             connection: "host=127.0.0.1 port=1 user=nobody dbname=none sslmode=disable"
@@ -1242,11 +1334,16 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        Arc::get_mut(&mut process)
-            .expect("stores dropped")
-            .shutdown(Duration::from_secs(2))
-            .await
-            .expect("shutdown");
+        let stopped = match Arc::get_mut(&mut process) {
+            Some(owner) => owner.shutdown(Duration::from_secs(2)).await,
+            None => Err(anyhow::anyhow!("a store still holds the process")),
+        };
+        if let Err(error) = stopped {
+            // Dropping a live Process aborts the test binary, discarding this
+            // test's captured panic message with it (pvr-qjqw).
+            std::mem::forget(process);
+            panic!("store process shutdown: {error:#}; checks: {checked:?}");
+        }
         checked.expect("pool shares preserve their checkouts");
     }
 }

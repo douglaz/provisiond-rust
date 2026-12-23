@@ -9,7 +9,7 @@ import subprocess
 import time
 from core import environment, binary
 from scenarios import prepare
-from harness import eventually
+from harness import LOOPBACK, eventually
 
 PARAMETERS=dict(activation_sats=100,deposit_seconds=3600,finality_seconds=600,tenant_seconds=10800,
  pending_limit=64,admission_delay_ms=50,admission_validity_seconds=60,admission_capacity=256,
@@ -39,38 +39,6 @@ def exit_evidence(process):
 def deployment_exit(h,component,process,**data):
     """STO-7: retain the true failed invocation before any fixture cleanup."""
     h.event(component+'_fixture_deployment_exit',result='fail',**exit_evidence(process),**data)
-
-
-def empty_recovery_replay(events):
-    """STO-7/54, D-68: prove the failed write constructor preceded any business work.
-
-    One admitted session served startup reads. The second constructor closed
-    unused, before its backend pid (session=0) or while its STO-7 admission
-    check still waited for the standby; either way it never reached BEGIN.
-    The derived watch set may name deposits; the replay itself is the one rail
-    GET, and any credit or observation it processed is an event outside this
-    list. A closed session's driver ends by its close signal
-    (driver_closed_unused) or with its stream (driver_closed); the driver's
-    tokio::select! takes either when both are ready (src/store/mod.rs).
-    Unknown events fail closed, as do any admitted write session or step mark.
-    """
-    allowed={'client_keepalives_observed','check_target','check_observation','session_admitted',
-             'schema_compatible','recovery_startup_decision','recovery_watch_set_derived',
-             'external_entry','call_cancelled_session_closed','driver_closed_unused','driver_closed',
-             'supervisor_drained'}
-    external=[e for e in events if e.get('event')=='external_entry']
-    decisions=[e for e in events if e.get('event')=='recovery_startup_decision']
-    watches=[e for e in events if e.get('event')=='recovery_watch_set_derived']
-    # Every event is in the allowed set, so only session admission ends with '_admitted'.
-    admitted={e.get('session') for e in events if e.get('event','').endswith('_admitted')}
-    checking={e.get('session') for e in events if e.get('event')=='check_target'}-admitted
-    return (all(e.get('event') in allowed for e in events)
-        and len(external)==1 and external[0].get('kind')=='Rail' and external[0].get('simulator') is True
-        and len(decisions)==1 and decisions[0].get('incident',{}).get('steps_completed')==2
-        and len(watches)==1 and isinstance(watches[0].get('deposits'),list)
-        and sum(e.get('event')=='session_admitted' for e in events)==1
-        and any(e.get('event')=='call_cancelled_session_closed' and (e.get('session')==0 or e.get('session') in checking) for e in events)
-        and any(e.get('event') in ('driver_closed_unused','driver_closed') for e in events))
 
 
 def http(port,method,path,body=None,token=None,key=None,raw=None,headers=None):
@@ -229,55 +197,23 @@ class Workflow:
         self.h.event('api_parameters_applied',parameters=parameters or PARAMETERS)
         self.launch_api()
     def launch_api(self):
-        # Each binary immediately fails a cold checkout refusal. Only fixture
-        # deployment may make another recorded, read-only pre-listener attempt.
-        for attempt in range(1,4):
-            self.api=self.start('api',dict(**self.operator_env,PROVISIOND_API_LISTEN=f'127.0.0.1:{self.h.ports[4]}',PROVISIOND_RAIL_SIMULATOR=f'127.0.0.1:{self.h.ports[6]}',PROVISIOND_LOCAL_PARAMETERS=str(self.parameters),PROVISIOND_TEST_CONTROL=str(self.control)))
-            eventually(lambda:'api_listening' in self.api.log.read_text() or self.api.poll() is not None)
-            if self.api.poll() is None:return
-            events=[json.loads(line) for line in self.api.log.read_text().splitlines() if line.startswith('{')]
-            forbidden=any(e.get('event') in ['api_listening','external_entry'] or e.get('event','').startswith(('http_','rail_','funding_','invoice_')) for e in events)
-            armed=any(not g.released.is_set() for g in self.h.proxy.gates)
-            checkout_refusal='whole pool checkout deadline' in self.api.error.read_text()
-            replay=False
-            if (checkout_refusal and not armed
-                    and self.defect is None and empty_recovery_replay(events)):
-                code,settlements,_=http(self.h.ports[6],'GET','/settlements')
-                replay=code==200 and settlements==[]
-            eligible=(self.api.returncode!=0 and checkout_refusal and (not forbidden or replay) and not armed and self.defect is None)
-            deployment_exit(self.h,'api',self.api,attempt=attempt,pre_listener=not any(e.get('event')=='api_listening' for e in events),business_begin_count=sum(e.get('event')=='http_business_begin' for e in events),funding_or_external_events=sum(e.get('event')=='external_entry' or e.get('event','').startswith(('rail_','funding_','invoice_')) for e in events),armed_transport_fault=armed,checkout_refusal=checkout_refusal,retry_eligible=eligible,empty_read_only_recovery_replay=replay)
-            try:self.reserve_api_ports()
-            except OSError as error:
-                raise AssertionError('current API startup failed before readiness: '+self.api.error.read_text()) from error
-            assert eligible and attempt<3,'current API startup failed before readiness: '+self.api.error.read_text()
-            self.h.event('api_fixture_deployment_repeated',failed_attempt=attempt,previous_process_exited=True,read_only_before_listener=True,checkout_ms=250)
+        # STO-7 (D-119): every start is a single attempt. A startup checkout
+        # refusal fails the case; the failed start is recorded first.
+        self.api=self.start('api',dict(**self.operator_env,PROVISIOND_API_LISTEN=f'{LOOPBACK}:{self.h.ports[4]}',PROVISIOND_RAIL_SIMULATOR=f'{LOOPBACK}:{self.h.ports[6]}',PROVISIOND_LOCAL_PARAMETERS=str(self.parameters),PROVISIOND_TEST_CONTROL=str(self.control)))
+        eventually(lambda:'api_listening' in self.api.log.read_text() or self.api.poll() is not None)
+        if self.api.poll() is None:return
+        deployment_exit(self.h,'api',self.api)
+        try:self.reserve_api_ports()
+        except OSError as error:
+            raise AssertionError('current API startup failed before readiness: '+self.api.error.read_text()) from error
+        raise AssertionError('current API startup failed before readiness: '+self.api.error.read_text())
     def start_engine(self,extra=None):
-        # STO-7: each failed constructor still exits closed and unused. Only
-        # fixture deployment may repeat a proven pre-admission checkout refusal;
-        # negative/control starts use start directly and remain single attempts.
-        # Manager::create/Session::check emit target and peer observations before
-        # session_admitted (src/store/mod.rs). entry::continue_pre_lock cannot
-        # finish compatibility reads or reach recovery until that admission.
-        allowed={'client_keepalives_observed','check_target','check_observation','call_cancelled_session_closed',
-                 'driver_closed_unused','supervisor_drained'}
-        for attempt in range(1,4):
-            self.engine=self.start('engine',dict(PROVISIOND_TEST_CONTROL=str(self.control),**(extra or {})))
-            eventually(lambda:'restart_pass_complete' in self.engine.log.read_text() or self.engine.poll() is not None)
-            if self.engine.poll() is None:return self.engine
-            events=trace_events(self.engine.log)
-            shape=[e.get('event') for e in events]
-            pre_admission=(all(e in allowed for e in shape) and all(
-                e.get('kind')=='admission' for e in events if e.get('event') in ('check_target','check_observation')))
-            armed=any(not g.released.is_set() for g in self.h.proxy.gates)
-            checkout_refusal='whole pool checkout deadline' in self.engine.error.read_text()
-            eligible=(self.engine.returncode!=0 and checkout_refusal and pre_admission
-                and not armed and self.defect is None)
-            deployment_exit(self.h,'engine',self.engine,attempt=attempt,
-                events=shape,pre_admission=pre_admission,
-                armed_transport_fault=armed,checkout_refusal=checkout_refusal,retry_eligible=eligible)
-            assert eligible and attempt<3,'current engine startup failed before readiness: '+self.engine.error.read_text()
-            self.h.event('engine_fixture_deployment_repeated',failed_attempt=attempt,
-                previous_process_exited=True,pre_admission=True,events=shape,checkout_ms=250)
+        # STO-7 (D-119): every start is a single attempt; see launch_api.
+        self.engine=self.start('engine',dict(PROVISIOND_TEST_CONTROL=str(self.control),**(extra or {})))
+        eventually(lambda:'restart_pass_complete' in self.engine.log.read_text() or self.engine.poll() is not None)
+        if self.engine.poll() is None:return self.engine
+        deployment_exit(self.h,'engine',self.engine,events=[e.get('event') for e in trace_events(self.engine.log)])
+        raise AssertionError('current engine startup failed before readiness: '+self.engine.error.read_text())
     def converged(self,account):
         # OPS-15: creates naming the account are claimable once this engine's first complete pass ends.
         eventually(lambda:any(e.get('event')=='startup_wait_ended' and e['provider_account']==account
@@ -326,15 +262,6 @@ class Workflow:
         assert code==status,(method,path,code,value)
         return value
     def enrol(self):
-        if self.defect is not None:
-            # STO-7/55, D-71: a defect control observes its first enrolment
-            # response directly, without the ordinary client resend. API
-            # startup reads can prune pages on access, leaving WAL inserted but
-            # not yet flushed, which that one write checkout's admission target
-            # can then include (pvr-nepn: two PRUNE_ON_ACCESS records). As in
-            # the W7 recovery setup, log a standby snapshot after it and wait
-            # for the standby's flush report before the checkout starts.
-            self.h.wait_for_standby_flush(target=self.h.sql('SELECT pg_log_standby_snapshot()'))
         token=self.request('POST','/v1/enrol/token',{})
         tenant=self.request('POST','/v1/enrol',{'admission_token':token['admission_token']},key='ignored-header')
         self.private.extend([token['admission_token'],tenant['spending_token'],tenant['recovery_credential']])

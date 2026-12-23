@@ -3,12 +3,34 @@ use provisiond::store::{Process, Settings, Store, Trace};
 use serde_json::json;
 use std::{
     io::{self, BufRead, Write},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+/// The process's trace. The probe's own events and the store's share its one writer thread,
+/// so they reach stdout in the order they were traced (D-119).
+static TRACE: OnceLock<Trace> = OnceLock::new();
 fn emit(value: serde_json::Value) {
+    TRACE.get().expect("process trace")(value);
+}
+fn print(value: serde_json::Value) {
     println!("{value}");
     io::stdout().flush().unwrap();
+}
+/// CNF-389 (D-119), test defect `check_message_trace_stall`: the output stalls 350 ms, past the
+/// 250 ms checkout bound, before it writes each diagnostic the message connection reports,
+/// holding the sink's one lock meanwhile, so any other caller of the sink waits too. A
+/// `sink_stalled` line, written after the stall and before the diagnostic, shows it fired.
+fn stalling_print(value: serde_json::Value) {
+    static SINK: Mutex<()> = Mutex::new(());
+    let _sink = SINK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(name) = value["event"]
+        .as_str()
+        .filter(|name| name.starts_with("check_message_"))
+    {
+        std::thread::sleep(Duration::from_millis(350));
+        print(json!({"event":"sink_stalled","stalled":name,"stall_ms":350}));
+    }
+    print(value);
 }
 fn request_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -19,8 +41,11 @@ fn request_runtime() -> tokio::runtime::Runtime {
 }
 fn main() -> anyhow::Result<()> {
     let mut runtime = Some(request_runtime());
-    let trace: Trace = Arc::new(emit);
-    let mut process = Process::new(trace.clone());
+    let stall = std::env::var("STORE_TEST_DEFECT").as_deref() == Ok("check_message_trace_stall");
+    let sink: fn(serde_json::Value) = if stall { stalling_print } else { print };
+    let mut process = Process::new(Arc::new(sink));
+    let trace = process.trace();
+    TRACE.set(trace.clone()).ok().expect("one process");
     let mut config: tokio_postgres::Config = std::env::var("STORE_CONNECTION")?.parse()?;
     config.application_name("store_probe");
     let settings = Settings {
@@ -57,7 +82,7 @@ fn main() -> anyhow::Result<()> {
         }
         if command == "process_exit" {
             emit(json!({"event":"process_exit_requested","unresolved":true}));
-            std::process::exit(74);
+            process.exit(74);
         }
         // STO-7: keep the process, Store and observer alive while destroying
         // every request-runtime resource, including its reactor.
@@ -68,6 +93,10 @@ fn main() -> anyhow::Result<()> {
             emit(json!({"event":"result","command":command,"ok":true,"value":{}}));
             continue;
         }
+        // STO-55: each result carries the command's own time, so an arm can hold a checkout
+        // to its bound whether it passes or is refused. It is read when the command returns,
+        // before the result is handed to the trace, so it never includes the output's time.
+        let started = std::time::Instant::now();
         let result: anyhow::Result<_> = runtime.as_ref().unwrap().block_on(async {
             match command {
                 "prepare" => {
@@ -92,7 +121,7 @@ fn main() -> anyhow::Result<()> {
                     let outcome=receipt.take().unwrap().wait().await?;
                     if command=="assert_unacknowledged" && outcome==provisiond::store::CommitOutcome::Acknowledged {
                         emit(json!({"event":"assertion_failure","assertion":"replication warning must not acknowledge"}));
-                        std::process::exit(43);
+                        process.exit(43);
                     }
                     Ok(json!({"outcome":outcome.label(),"detail":format!("{outcome:?}")}))
                 }
@@ -111,7 +140,7 @@ fn main() -> anyhow::Result<()> {
                 "assert_retained" => {
                     if store.write_checked_out()!=1 {
                         emit(json!({"event":"assertion_failure","assertion":"original write checkout retained","checked_out":store.write_checked_out()}));
-                        std::process::exit(42);
+                        process.exit(42);
                     }
                     let error=store.write_session().await.err().expect("write must be refused at checkout");
                     anyhow::ensure!(error.to_string().contains("waiting"),"refusal was not pool capacity: {error}");
@@ -283,10 +312,17 @@ fn main() -> anyhow::Result<()> {
                 _ => anyhow::bail!("unknown command"),
             }
         });
+        // D-119: when the command ended, on the clock the store's events carry.
+        let (elapsed_ms, at_ns) = (
+            started.elapsed().as_millis(),
+            provisiond::store::test_at_ns(),
+        );
         match result {
-            Ok(value) => emit(json!({"event":"result","command":command,"ok":true,"value":value})),
+            Ok(value) => emit(
+                json!({"event":"result","command":command,"ok":true,"value":value,"elapsed_ms":elapsed_ms,"at_ns":at_ns}),
+            ),
             Err(e) => emit(
-                json!({"event":"result","command":command,"ok":false,"error":format!("{e:#}")}),
+                json!({"event":"result","command":command,"ok":false,"error":format!("{e:#}"),"elapsed_ms":elapsed_ms,"at_ns":at_ns}),
             ),
         }
     }
@@ -308,7 +344,7 @@ fn main() -> anyhow::Result<()> {
         };
         if let Err(error) = p.shutdown(bound).await {
             emit(json!({"event":"stop_bound_expired","unresolved":true,"error":error.to_string()}));
-            std::process::exit(75);
+            p.exit(75);
         }
         Ok(())
     })

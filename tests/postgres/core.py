@@ -12,8 +12,12 @@ from scenarios import prepare, Probe
 from harness import eventually
 
 
-# STO-12/13: expected history for the offline schema-13 release.
-RELEASE_HISTORY = [[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 5], [7, 5], [8, 5], [9, 5], [10, 5], [11, 5], [12, 5], [13, 5], [14, 5]]
+# STO-12/13: expected history for the offline release.
+RELEASE_HISTORY = [
+    [1, 1], [2, 2], [3, 3], [4, 4], [5, 5],
+    [6, 5], [7, 5], [8, 5], [9, 5], [10, 5],
+    [11, 5], [12, 5], [13, 5], [14, 5], [15, 5],
+]
 RELEASE_VERSION, RELEASE_SEMANTICS = RELEASE_HISTORY[-1]
 
 
@@ -104,10 +108,43 @@ def fund(h,tenant,key,amount=100,defect=None):
     raise AssertionError('fixture funding never acknowledged after three API requests')
 
 
+def preexisting_recovery_attestation(h):
+    """STO-12/56: an upgrade cannot confer operator provenance on existing JSON."""
+    from w8 import child, history
+
+    # Stop the real runner before it sends schema 15, retaining the exact schema 14 prefix.
+    with offline_migration(h):
+        gate = h.proxy.arm('CREATE FUNCTION provisiond.guard_recovery_attestations', 'send')
+        try:
+            migrator = child(h, 'schema-14-prefix', 'migrate')
+            h.proxy.close_connection(gate.wait(), 'schema-14-prefix')
+        finally:
+            gate.release()
+        assert migrator.wait(timeout=12) == 1
+    before = history(h)
+    assert [row[:2] for row in json.loads(before)] == RELEASE_HISTORY[:-1]
+    incident = h.sql("""INSERT INTO provisiond.recovery_incidents
+        (id,restore_instant,rederivation_seconds,derivation_gap,history_evidence_ref,history_evidence)
+        VALUES (gen_random_uuid(),now(),1,1,'fixture-history','{}') RETURNING id""").splitlines()[0]
+    h.sql(f"""UPDATE provisiond.recovery_incidents
+        SET history_evidence='{{"legacy_termination_evidence":{{"fixture-account":"fixture-reference"}}}}'
+        WHERE id='{incident}'""", role='app')
+    incident_row = f"SELECT to_jsonb(r) FROM provisiond.recovery_incidents r WHERE id='{incident}'"
+    retained = h.sql(incident_row)
+    assert 'legacy_termination_evidence' in retained
+    refused = binary(h, 'migrate', role='migrator', ok=False)
+    assert refused.returncode == 1, 'STO-56 migration accepted preexisting recovery attestation data'
+    assert 'inspect preexisting legacy_termination_evidence' in refused.stderr and incident in refused.stderr
+    assert history(h) == before and h.sql(incident_row) == retained
+    # Restore the fixture's original evidence and let the normal upgrade complete.
+    h.sql(f"UPDATE provisiond.recovery_incidents SET history_evidence='{{}}' WHERE id='{incident}'")
+
+
 def migrations(h):
     for name in ('api','engine'):
         r=binary(h,name,'--check-schema',ok=False)
         assert r.returncode!=0 and 'schema_compatible' not in r.stdout
+    preexisting_recovery_attestation(h)
     binary(h,'migrate',role='migrator')
     assert h.sql('SELECT version||\'/\'||semantics FROM provisiond.schema_migrations ORDER BY version DESC LIMIT 1')==f'{RELEASE_VERSION}/{RELEASE_SEMANTICS}'
     # STO-12: each history row and its DDL belong to one migration transaction.
@@ -704,13 +741,18 @@ def startup_contracts(h):
     r=subprocess.run([str(h.target/'debug/engine')],env=dict(h.env,**env),capture_output=True,text=True,timeout=8)
     assert r.returncode==1 and 'generation_advanced' not in r.stdout
     h.commands.append(dict(command=[str(h.target/'debug/engine')],configuration='missing startup wait bound',exit_status=r.returncode))
-    # STO-55/OPS-49: 18 workers fit the former pool+lock budget (20),
-    # but pool+lock+observer+transient generation session need 22 ordinary slots.
-    for workers in (18,25):
-        r=subprocess.run([str(h.target/'debug/engine')],env=dict(h.env,**environment(h),**engine_profile(h),PROVISIOND_WORKERS=str(workers)),capture_output=True,text=True,timeout=8)
-        assert r.returncode==1 and 'engine pools plus lock, observer and startup advance exceed ordinary PostgreSQL capacity' in r.stderr
+    # STO-55/OPS-49/STO-7 (D-119): the engine's pools are its workers, one read and two
+    # periodic checkouts; with the lock, observer, startup advance and check-message
+    # connection, 15 workers need 22 of the 21 ordinary slots and would fit without the
+    # message connection; 18 and 25 workers exceed the capacity either way.
+    for workers in (15,18,25):
+        try:
+            r=subprocess.run([str(h.target/'debug/engine')],env=dict(h.env,**environment(h),**engine_profile(h),PROVISIOND_WORKERS=str(workers)),capture_output=True,text=True,timeout=8)
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError(f'engine with {workers} workers ran past its startup fit check') from error
+        assert r.returncode==1 and 'engine pools plus lock, observer, startup advance and check message exceed ordinary PostgreSQL capacity' in r.stderr,(workers,r.returncode,r.stderr[-400:])
         assert 'startup_lock_acquired' not in r.stdout and 'generation_advanced' not in r.stdout
-        h.commands.append(dict(command=[str(h.target/'debug/engine')],configuration='oversized engine startup budget',workers=workers,required_ordinary_slots=workers+4,available_ordinary_slots=21,exit_status=r.returncode))
+        h.commands.append(dict(command=[str(h.target/'debug/engine')],configuration='oversized engine startup budget',workers=workers,required_ordinary_slots=workers+7,available_ordinary_slots=21,exit_status=r.returncode))
     h.results.append(dict(test='observer-in-startup-capacity',result='pass',arms='dedicated observer and transient advance included before lock/work'))
     r=h.run(['psql','-XAt','-v','ON_ERROR_STOP=1','-h','127.0.0.1','-p',str(h.ports[0]),'-U','app','-d','postgres'],sql='BEGIN READ ONLY; SELECT generation FROM provisiond.startup_generation FOR SHARE;',ok=False)
     assert r.returncode!=0 and 'read-only transaction' in r.stderr

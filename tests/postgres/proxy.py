@@ -70,7 +70,7 @@ class Proxy:
         self.refuse_after = None
         # Focused worker preflight regression: kill only matching read transports.
         self.fail_query = None
-        self.reject_credential_admission = False
+        self.admission_rejection = None
         self.observer_identity_mismatch = False
         # Opt-in F1 evidence: only the named machine's gone-write timestamp,
         # never general parameters or authentication payloads.
@@ -82,13 +82,24 @@ class Proxy:
         self.threads.append(t)
         t.start()
 
-    def arm(self, pattern, direction='reply', session=None):
+    def arm(self, pattern, direction='reply', session=None, application=None):
+        """Hold the first matching connection. With `application`, only a connection whose
+        startup packet names that application matches, and its query must equal `pattern`
+        exactly; otherwise `pattern` is a substring of the query."""
         gate = Gate(pattern,direction)
         gate.session_filter=session
+        gate.application=application
         gate.on_release=lambda:self.h.event('fault_released',fault='transport_gate',pattern=pattern,direction=direction,activated=gate.activated.is_set())
         self.gates.append(gate)
         self.h.event('fault_requested', fault='transport_gate', pattern=pattern,direction=direction)
         return gate
+
+    def reject_credential_admission(self, path):
+        rejected = threading.Event()
+        with self.lock:
+            assert self.admission_rejection is None
+            self.admission_rejection = (f'/* mutation admission {path} */', rejected)
+        return rejected
 
     def accept(self):
         while not self.closed.is_set():
@@ -122,7 +133,9 @@ class Proxy:
 
     def gate(self,c,direction,tag=None):
         for g in self.gates:
-            if (not g.released.is_set() and (g.session_filter is None or g.session_filter==c['pid']) and g.direction==direction and g.pattern in c['query'] and
+            if (not g.released.is_set() and (g.session_filter is None or g.session_filter==c['pid']) and g.direction==direction and
+                (g.pattern in c['query'] if g.application is None else
+                 c.get('application')==g.application and c['query']==g.pattern) and
                 (not g.activated.is_set() or g.connection is c) and
                 (direction not in ('commit_reply','execute_reply') or tag==b'C')):
                 if not g.activated.is_set():
@@ -141,6 +154,10 @@ class Proxy:
                 with self.lock:
                     self.cancel_requests += 1
                 self.h.event('cancel_request_observed')
+            if body[:4] == struct.pack('!I',196608):
+                # Startup parameters: keep only the application name, a connection's identity.
+                fields = body[4:].split(b'\0')
+                c['application'] = dict(zip(fields[0::2],fields[1::2])).get(b'application_name',b'').decode()
             c['server'].sendall(length+body)
             self.spawn(self.back,c)
             while True:
@@ -149,11 +166,12 @@ class Proxy:
                 body = receive(c['client'],struct.unpack('!I',length)[0]-4)
                 if tag in (b'Q',b'P'):
                     c['query']=(body.rstrip(b'\0') if tag==b'Q' else body.split(b'\0',2)[1]).decode()
-                    if 'precommit verify' in c['query']:
-                        c['reject_commit'] = c.get('reject_after_statement', False)
-                    elif 'store COMMIT' not in c['query']:
-                        c['reject_after_statement'] = self.reject_credential_admission and (
-                            c['query'] == 'SELECT status FROM provisiond.provider_account_status WHERE provider_account=$1')
+                    if tag == b'P' and '/* mutation admission ' in c['query']:
+                        with self.lock:
+                            fault = self.admission_rejection
+                            if fault and c['query'].endswith(fault[0]):
+                                c['reject_admission_commit'] = fault[1]
+                                self.admission_rejection = None
                     self.h.event('send_requested',query=c['query'],session=c['pid'],protocol=tag.decode())
                     self.gate(c,'send')
                     if self.fail_query and self.fail_query in c['query']:
@@ -208,16 +226,21 @@ class Proxy:
                 body = receive(c['server'],struct.unpack('!I',length)[0]-4)
                 if tag==b'K':
                     c['pid']=struct.unpack('!I',body[:4])[0]
+                    self.h.event('session_identified',session=c['pid'],application_name=c.get('application'))
                 self.gate(c,'reply',tag)
                 self.gate(c,'commit_reply',tag)
                 self.gate(c,'execute_reply',tag)
-                if tag == b'C' and 'store COMMIT' in c['query'] and c.pop('reject_commit', False):
+                if (tag == b'C' and body == b'COMMIT\0'
+                    and (rejected := c.pop('reject_admission_commit', None)) is not None):
                     # Report rejection of the fixture's read-only COMMIT. The real ReadyForQuery
                     # still ends the transaction; no application write was part of this read.
                     tag = b'E'
                     body = b'SERROR\0VERROR\0C23514\0Mfixture admission commit rejected\0\0'
                     length = struct.pack('!I', len(body) + 4)
                     self.h.event('fault_activated', fault='admission_commit_rejected', session=c['pid'])
+                    rejected.set()
+                if tag == b'Z' and body == b'I':
+                    c.pop('reject_admission_commit', None)
                 if tag==b'D' and self.observer_identity_mismatch and 'OPS-49 observer' in c['query']:
                     # OPS-49 exact identity sensitivity: alter only backend_start
                     # in an actual observer DataRow, preserving all protocol types.

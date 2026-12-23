@@ -357,7 +357,7 @@ impl Engine {
         let status = self
             .transaction(&component, move |tx| {
                 let account = owned.clone();
-                Box::pin(async move { crate::provider::account_status(tx, &account).await })
+                Box::pin(async move { crate::provider::account_status(tx, &account, "").await })
             })
             .await?;
         let end = match status.as_deref() {

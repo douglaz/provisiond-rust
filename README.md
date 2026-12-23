@@ -195,7 +195,10 @@ The startup-lock keepalives explicitly share the local pooled values (idle 2 s, 
 count 2), validated and observed on the dedicated session; D-6 remains Open for production.
 Engine startup also requires `PROVISIOND_STARTUP_WAIT_MS`, an integer in 1..2147483647;
 its local worker count is `PROVISIOND_WORKERS` (default 3). Startup budgets its pools, lock,
-dedicated observer and transient generation session. These are local fixture values,
+dedicated observer, transient generation session and check-message connection (D-119). Each API
+replica uses eight ordinary connections: three read and four write checkouts and its
+check-message connection.
+These are local fixture values,
 not a production deployment configuration.
 
 Bootstrap roles and the narrow observer before migration. The isolated harness creates roles
@@ -208,7 +211,7 @@ Follow the numbered [offline release procedure](docs/release.md) to stop/mask al
 disable every application login and drain its PostgreSQL sessions before running the installed
 `migrate`. `PROVISIOND_APPLICATION_ROLES` must name all application login roles; migration refuses
 LOGIN roles or any residual backend before DDL. Only acknowledged migration completion permits
-new components to start. This release requires schema 14 and shared-row semantics 5 with the
+new components to start. This release requires schema 15 and shared-row semantics 5 with the
 declared contract and rollback guards. The runner accepts exact historical prefixes for upgrade. No down-migration
 or CONCURRENTLY statement is used. Lock retries are bounded; failed acquisition exits immediately
 with release/stage/reason/SQLSTATE. For connection exhaustion, including loss of observer access,

@@ -136,13 +136,6 @@ def bootstrap(w):
     assert h.sql("SHOW synchronous_standby_names")=='FIRST 1 (provisiond_sync)'
     h.event('replacement_standby_verified',maintenance_mode_exception=False,prior_incident_required=False)
 
-def wait_for_recovery_checkout(h):
-    # STO-7/54: the backup can leave the receiver at a WAL segment boundary.
-    # Give it a record in the next segment and wait for its flush report
-    # before either recovery session starts.
-    target = h.sql('SELECT pg_log_standby_snapshot()')
-    h.wait_for_standby_flush(target=target)
-
 def continue_recovery(w):
     operator(w,'prepare')
     w.quiesced=False
@@ -159,6 +152,13 @@ def reissue(w,tenant,key):
 
 def lossless(w):
     h=w.h
+    # SEC-39/STO-54 (pvr-v7fn): the recovery reseed counts surviving creates in its
+    # own ceiling interval. Intervals are whole multiples of ceiling_seconds, so a
+    # length equal to the fixture's clock in whole seconds gives one interval that
+    # starts now and runs as long again: the admissions below and the reseed fall
+    # inside it, whenever an hour boundary passes.
+    start=int(h.sql("SELECT floor(extract(epoch FROM clock_timestamp()))"))
+    w.restart_api(dict(json.loads(w.parameters.read_text()),ceiling_seconds=start))
     # Dispatched effect survives independently. Hold only automatic evidence;
     # a second running create is observed before its about-to-order marker.
     barrier=h.root/'provider/hold-reconciliation';barrier.touch()
@@ -220,7 +220,8 @@ def lossless(w):
     for op in (ordered,running,queued):assert w.status(op)=='needs_reconciliation'
     assert all(h.sql(f"SELECT claim_number FROM provisiond.operations WHERE id='{op}'")==str(before[op]['claim_number']) for op in (running,queued))
     for tenant in (a,b,c):
-        assert h.sql(f"SELECT used FROM provisiond.ceiling_counters WHERE principal='{tenant['tenant_id']}' AND ceiling='machines_created' ORDER BY interval_start DESC LIMIT 1")=='1'
+        # The reseed must count each surviving create in the interval that began at `start`.
+        assert h.sql(f"SELECT used FROM provisiond.ceiling_counters WHERE principal='{tenant['tenant_id']}' AND ceiling='machines_created' AND interval_start={start}")=='1'
         w.request('GET','/v1/balance',tenant=tenant,status=401)
         reissue(w,tenant,'recovery-replace-'+tenant['tenant_id'])
         w.request('GET','/v1/balance',tenant=tenant)
@@ -271,7 +272,6 @@ def continuation(w):
     tenant=w.enrol();w.fund(tenant,'continuation-funding')
     predecessor=record(w)
     promote(w);bootstrap(w)
-    wait_for_recovery_checkout(h)
     id,_=establish(w,predecessor=predecessor['id'] if predecessor else None)
     operator(w,'prepare');w.quiesced=False
     w.start_engine();eventually(lambda:record(w)['steps_completed']==2);w.stop_engine()
@@ -318,7 +318,6 @@ def supersession(w):
     before=record(w);assert before['steps_completed']==3
     promote(w);bootstrap(w)
     h=w.h
-    wait_for_recovery_checkout(h)
     id,_=establish(w,predecessor=before['id'])
     after=record(w)
     h.event('w7_supersession_observed',before=before,after=after)
@@ -558,7 +557,7 @@ def lossy(w,widen=False,late=False):
 
 def new_incident(w,api=True):
     predecessor=record(w)
-    promote(w);bootstrap(w);wait_for_recovery_checkout(w.h)
+    promote(w);bootstrap(w)
     id,_=establish(w,predecessor=predecessor['id'] if predecessor else None)
     operator(w,'prepare');w.quiesced=False
     w.start_engine();eventually(lambda:record(w)['steps_completed']==2)
@@ -593,7 +592,6 @@ def markers(w):
     assert h.sql(f"SELECT disposition FROM provisiond.recovery_waiting_parents WHERE incident_id='{id}' AND operation_id='{parents[0]}'")=='confirmed'
     assert operator(w,'parent',id,parents[0],'cancelled',ok=False).returncode!=0
     promote(w);bootstrap(w)
-    wait_for_recovery_checkout(h)
     next_id,_=establish(w,predecessor=id)
     assert h.sql(f"SELECT restore_markers_untrusted FROM provisiond.operations WHERE id='{fresh}'")=='t'
     h.event('w7_causal_trace',scenario=w.case,incident=next_id,seeded_operations=old,waiting_parents=parents,
@@ -742,6 +740,7 @@ def close_terminated(w):
     w.stop_engine()
     tenant, _, create = admit(w, 'close-terminated')
     account = tenant['account']
+    other_account = ({'sim-a', 'sim-b'} - {account}).pop()
     hold = h.root/'provider/hold-reconciliation'
     hold.touch()
     w.provider_control(mode='drop_reply')
@@ -760,8 +759,7 @@ def close_terminated(w):
     h.sql(f"UPDATE provisiond.operations SET status='running', about_to_order_at=NULL, "
           f"mutation_wait_ended_at=NULL, error=NULL WHERE id='{create}'")
     incident = new_incident(w)
-    eventually(lambda: h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents WHERE id='{incident}'") == 't')
-    eventually(lambda: h.sql(f"SELECT provider_account FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND second_completed_at IS NOT NULL") in {'sim-a', 'sim-b'} - {account})
+    wait_for_termination_close(h, incident, other_account)
     assert not any(e.get('event') == 'account_pass_begun' and e['provider_account'] == account
                    for e in trace_events(w.engine.log))
     blocked = operator(w, 'close', incident, ok=False)
@@ -788,14 +786,104 @@ def close_terminated(w):
     settled = snapshot(w, create)
     assert settled['operation']['resolution'] == 'absent'
     assert settled['commitment']['state'] == 'closed'
+    assert account in record(w)['history_evidence']['terminated_at_establishment']
     operator(w, 'close', incident)
     assert record(w) is None
     assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND provider_account='{account}'") == '0'
     h.event('w7_causal_trace', scenario=w.case, incident=incident, provider_account=account,
             refused_with_open_commitment=True, refused_after_commitment_release=True,
-            dispatch_marker_missing=True, resolved_by_operator=True,
-            closed_without_terminated_account_pass=True)
-    close_late_termination(w, ({'sim-a', 'sim-b'} - {account}).pop())
+            dispatch_marker_missing=True, resolved_by_operator=True, closed_with_establishment_snapshot=True)
+
+    incident = new_incident(w)
+    wait_for_termination_close(h, incident, other_account)
+    # Model an incident created before snapshots existed.
+    force_incident_evidence(h, f"""UPDATE provisiond.recovery_incidents
+              SET history_evidence=history_evidence-'terminated_at_establishment'
+              WHERE id='{incident}'""")
+    older = operator(w, 'close', incident, ok=False)
+    assert older.returncode != 0 and account in older.stderr and record(w)['id'] == incident
+    assert 'incident has no establishment termination snapshot' in older.stderr
+    blank = attestation_update(incident, account, 'chr(9)')
+    admitted_blank = admitted_attestation_writes(h, incident, [('tab-only', 'migrator', blank)])
+    force_incident_evidence(h, blank)
+    rejected_blank = operator(w, 'close', incident, ok=False)
+    assert not admitted_blank and rejected_blank.returncode != 0, (
+        f'STO-56 blank reference accepted: guard={admitted_blank}, close exit={rejected_blank.returncode}')
+    assert account in rejected_blank.stderr and 'no establishment termination snapshot' in rejected_blank.stderr
+    force_incident_evidence(h, clear_attestation(incident))
+    admitted = record_legacy_attestation(h, incident, account)
+    # STO-56: a legacy attestation still requires current operator provenance.
+    h.sql(f"UPDATE provisiond.provider_account_status SET source='driver_observation' WHERE provider_account='{account}'")
+    wrong_source = operator(w, 'close', incident, ok=False)
+    assert wrong_source.returncode != 0, 'STO-56 attestation waived the pass without current operator provenance'
+    assert account in wrong_source.stderr and 'current termination lacks operator provenance' in wrong_source.stderr
+    assert record(w)['id'] == incident
+    h.sql(f"UPDATE provisiond.provider_account_status SET source='operator_record' WHERE provider_account='{account}'")
+    operator(w, 'close', incident)
+    assert record(w) is None
+    assert h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{incident}' AND provider_account='{account}'") == '0'
+    h.event('w7_causal_trace', scenario=w.case, incident=incident, provider_account=account,
+            closed_with_legacy_attestation=True)
+    admitted += close_late_termination(w, other_account)
+    assert not admitted, f'STO-56 admitted invalid attestation writes: {admitted}'
+
+
+def wait_for_termination_close(h, incident, other_account):
+    eventually(lambda: h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents "
+                             f"WHERE id='{incident}'") == 't')
+    eventually(lambda: h.sql(f"SELECT provider_account FROM provisiond.recovery_account_passes "
+                             f"WHERE incident_id='{incident}' AND second_completed_at IS NOT NULL") == other_account)
+
+
+def force_incident_evidence(h, update):
+    """Prepare retained evidence states that the live guard will not write."""
+    table = 'provisiond.recovery_incidents'
+    trigger = 'recovery_attestations_guarded'
+    h.sql(f"""BEGIN; ALTER TABLE {table} DISABLE TRIGGER {trigger};
+        {update}; ALTER TABLE {table} ENABLE TRIGGER {trigger}; COMMIT;""", role='migrator')
+
+
+def clear_attestation(incident):
+    return f"""UPDATE provisiond.recovery_incidents
+        SET history_evidence=history_evidence-'legacy_termination_evidence' WHERE id='{incident}'"""
+
+
+def attestation_update(incident, account, reference="'fixture-pre-promotion-receipt'"):
+    """STO-56: the recovery procedure's JSONB update for one evidence reference."""
+    return f"""UPDATE provisiond.recovery_incidents
+        SET history_evidence=jsonb_set(history_evidence, '{{legacy_termination_evidence}}',
+            COALESCE(history_evidence->'legacy_termination_evidence', '{{}}'::jsonb) ||
+            jsonb_build_object('{account}', {reference}))
+        WHERE id='{incident}'"""
+
+
+def admitted_attestation_writes(h, incident, attempts):
+    # A returned ID witnesses the attempted change. Roll it back in every arm.
+    return [name for name, role, sql in attempts if incident in
+            h.sql(f"BEGIN; {sql} RETURNING id; ROLLBACK;", role=role, ok=False).splitlines()]
+
+
+def record_legacy_attestation(h, incident, account):
+    table = 'provisiond.recovery_incidents'
+    update = attestation_update(incident, account)
+    admitted = admitted_attestation_writes(h, incident, [
+        ('application role', 'app', update),
+        ('changed establishment evidence', 'migrator',
+         update.replace('WHERE id=', ", history_evidence_ref='different' WHERE id=")),
+    ])
+    before = json.loads(h.sql(f"SELECT to_jsonb(r) FROM {table} r WHERE id='{incident}'"))
+    h.sql(update + f""" AND closed_at IS NULL
+        AND NOT (history_evidence ? 'terminated_at_establishment')
+        AND NOT (COALESCE(history_evidence->'legacy_termination_evidence', '{{}}'::jsonb) ? '{account}')""",
+          role='migrator')
+    after = json.loads(h.sql(f"SELECT to_jsonb(r) FROM {table} r WHERE id='{incident}'"))
+    assert after['history_evidence'].pop('legacy_termination_evidence') == {
+        account: 'fixture-pre-promotion-receipt'}
+    assert after == before
+    return admitted + admitted_attestation_writes(h, incident, [
+        ('replacement', 'migrator', update.replace('pre-promotion', 'replacement')),
+        ('entry removal', 'migrator', clear_attestation(incident)),
+    ])
 
 
 def close_late_termination(w, account):
@@ -825,21 +913,28 @@ def close_late_termination(w, account):
     w.stop_api()
     _, replay = establish(w, incident, extra={'PROVISIOND_RECOVERY_EXPECTED_INSTANT': before['restore_instant']})
     assert json.loads(replay.stdout) == record(w) == before
+    # A snapshot cannot be supplemented, including by removing it in the same write.
+    update = attestation_update(incident, account)
+    admitted = admitted_attestation_writes(h, incident, [
+        ('snapshot supplement', 'migrator', update),
+        ('snapshot removal with supplement', 'migrator',
+         update.replace('jsonb_set(history_evidence,',
+                        "jsonb_set(history_evidence-'terminated_at_establishment',")),
+    ])
+    # STO-56: the close path must also reject a conflict already in retained evidence.
+    force_incident_evidence(h, update)
+    conflict = operator(w, 'close', incident, ok=False)
+    assert conflict.returncode != 0, 'STO-56 a legacy attestation overrode the establishment snapshot'
+    assert account in conflict.stderr and 'termination was absent from the establishment snapshot' in conflict.stderr
+    force_incident_evidence(h, clear_attestation(incident))
     blocked = operator(w, 'close', incident, ok=False)
     assert blocked.returncode != 0, 'STO-56 a backdated mid-incident termination cannot waive the pass'
     assert record(w)['id'] == incident
 
-    # Model an older incident by removing only the snapshot introduced for STO-56.
-    h.sql(f"UPDATE provisiond.recovery_incidents SET history_evidence=history_evidence-'terminated_at_establishment' "
-          f"WHERE id='{incident}'")
-    older = operator(w, 'close', incident, ok=False)
-    assert older.returncode != 0 and record(w)['id'] == incident
-    assert account in older.stderr and account in blocked.stderr
-    expected = ('termination was absent from the establishment snapshot',
-                'incident has no establishment termination snapshot')
-    assert expected[0] in blocked.stderr and expected[1] in older.stderr, (blocked.stderr, older.stderr)
+    assert account in blocked.stderr and 'termination was absent from the establishment snapshot' in blocked.stderr
     h.event('w7_causal_trace', scenario=w.case, incident=incident, provider_account=account,
-            backdated_mid_incident_termination_refused=True, missing_termination_snapshot_refused=True)
+            backdated_mid_incident_termination_refused=True, conflicting_attestation_ignored=True)
+    return admitted
 
 
 def termination_replay(w, account, queued):

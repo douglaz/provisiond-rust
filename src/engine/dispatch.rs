@@ -411,8 +411,7 @@ impl Engine {
         component.trace(json!({"event":"dispatch_license_acknowledged","operation":c.id,"claim_number":c.number}));
         self.order_step(c, component, e, 9).await?;
         if let Some(terms) = template {
-            return self
-                .run_pay_first(c, component, e, d, account, terms)
+            return Box::pin(self.run_pay_first(c, component, e, d, account, terms))
                 .await
                 .map(Some);
         }

@@ -167,6 +167,7 @@ def controls(seed,evidence,case=None):
         if defect=='replacement_outcome':valid=valid and observed[-1].get('simulator_calls_before_release')==1 and observed[-1].get('replacement_settlement_reply',{}).get('ok') is True and observed[-1].get('unchanged_after_attempt') is False
         result='expected negative demonstration' if valid else 'fail'
         results.append(dict(defect=defect,result=result,exit_status=child['exit_status'],wall_seconds=child['wall_seconds'],intended_assertion=assertion))
+        if not valid:results[-1]['reason']=[f.get('message') for f in failures]
         if valid:
             manifest.update(result=result,negative_command_exit_status=1,intended_assertion=assertion)
             for scenario in manifest.get('scenarios',[]):

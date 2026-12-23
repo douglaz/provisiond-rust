@@ -278,15 +278,11 @@ class CleanupJourneyTests(unittest.TestCase):
         # OPS-11/PRV-5: a registered key supplies no evidence of order acceptance.
         with cleanup_workflow() as w:
             tenant = funded(w, 'local-order')
-            gate = w.h.proxy.arm("'{temporary_key_ids}'", 'send')
-            try:
-                op = w.request('POST', '/v1/machines', w.create_body(tenant), tenant,
-                               'local-order', status=202)['id']
-                gate.wait()
-                w.h.proxy.reject_credential_admission = True
-            finally:
-                gate.release()
+            rejected = w.h.proxy.reject_credential_admission('/order')
+            op = w.request('POST', '/v1/machines', w.create_body(tenant), tenant,
+                           'local-order', status=202)['id']
             eventually(lambda: w.status(op) not in ('queued', 'running'))
+            self.assertTrue(rejected.is_set())
             (key,) = registrations(w, op)
             self.assertEqual(recorded_keys(w, op), [key])
             self.assertFalse(any(e.get('path') == '/order' and e.get('command') == op

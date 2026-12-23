@@ -5804,10 +5804,16 @@ receipt can be lost at expiry. Retained history remains available to incident re
 Each local API replica now has three read and four write checkouts. The stated request
 concurrency stays one on each pool. The third periodic write checkout is for the settlement
 sighting retry under [STO-55](https://github.com/douglaz/provisiond/blob/948115098169b1c6ca88ce00671d3088d4061d1e/05-persistence.md#L291).
-With three workers, the engine's D-94 budget is eight steady and nine at startup. The API
-uses seven. The conservative total of eighteen includes two for an offline migrator and its
-waiting runner. This leaves three of the local profile's twenty-one ordinary slots for operator,
-fixture and replication-test headroom.
+With its store's check-message connection (D-119), each API replica uses eight ordinary
+connections: three read and four write checkouts and the message connection. With three workers,
+the engine's D-94 budget is nine steady (six pool checkouts, the lock, the observer and the
+message connection) and ten at startup, with the transient startup advance. Running components
+therefore use eighteen of the local profile's twenty-one ordinary slots, leaving three for
+operator, fixture and replication-test headroom. The offline migrator and its waiting runner
+count four, one session and one message connection each; the offline release procedure stops
+every component before they run, so they are budgeted against the same twenty-one with no
+component running rather than added to the eighteen. A message connection's backend that
+outlives its client is a residual backend outside these counts (D-119).
 
 Exclude zero-confirmation broadcasts from durable capture. A mint or an unmined broadcast
 allocates no follow row. Each row represents one mined output, including when a single transaction
@@ -7793,12 +7799,13 @@ Set `PROVISIOND_HARNESS_ROOT` to an absolute private run directory outside `/tmp
 
 ### D-117. Recovery close on an account terminated before the incident
 
-[STO-56](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/05-persistence.md#L1608)
+[STO-56](https://github.com/douglaz/provisiond/blob/78fad27300ca2493804faa717ccc86c1f8c7c9a3/05-persistence.md#L1608)
 allows a missing second pass for an account whose operator-recorded `terminated` status
 was read from the restored store at incident establishment, with no outstanding recovery work.
 Store that account set in `history_evidence.terminated_at_establishment` in the establishing
-insert. A matching retry preserves the stored set. An older incident without the set requires
-the second pass. At close, check for machines that are not gone, open commitments on
+insert. A matching retry preserves the stored set. For an older incident without the set, see
+[D-118](#d-118-attested-termination-evidence-for-incidents-without-a-snapshot).
+At close, check for machines that are not gone, open commitments on
 machines or operations, and unresolved creates that may have been dispatched. A create
 quarantined by recovery remains potentially dispatched until resolved, including
 when its stored dispatch marker is null or its commitment has been released. The prototype
@@ -7827,3 +7834,467 @@ original timestamp comparison also exited 1 when it let a backdated mid-incident
 termination waive the pass. The corrected case exited 0. It compared the original
 receipt and status after restart, and checked that repeating incident establishment
 after the late termination preserved the account set and still blocked close.
+
+### D-118. Attested termination evidence for incidents without a snapshot
+
+[STO-56](https://github.com/douglaz/provisiond/blob/78fad27300ca2493804faa717ccc86c1f8c7c9a3/05-persistence.md#L1613)
+allows an account-specific, operator-attested reference to retained evidence when the
+incident predates establishment snapshots. The schema owner records the reference as a
+string under `history_evidence.legacy_termination_evidence`, keyed by account, using the
+[recovery procedure](recovery.md#grace-and-close). The reference attests that the termination was
+present in the restored store at establishment. The runtime uses an existing snapshot
+exclusively and applies the same current termination and outstanding work checks to a
+legacy attestation.
+
+On Rust 1.97.1 and PostgreSQL 18.7,
+`python3 tests/postgres/harness.py --phase w7 --case w7_close_terminated --jobs 1 --seed 20261124`
+exited 1 on the prior close implementation, which refused the attested incident for lack of
+an establishment snapshot. It exited 0 with the new close path. The case also checks that
+close refuses without evidence, that a stored snapshot takes precedence over an attestation,
+and that no second pass is recorded for the terminated account.
+
+Schema 15 adds an invoker trigger on recovery incident inserts and updates. A change to
+the attestation map requires the schema owner's effective role and an open, supported
+incident without a termination snapshot. The trigger permits additive nonblank references,
+preserves the rest of the row, and freezes the establishment termination snapshot.
+The existing recovery retention trigger prevents deletion and truncation. No backfill
+is needed. Migration 0015 refuses a preexisting attestation key in any retained incident
+and names an incident for inspection. The scan runs under the trigger installation lock
+in the same transaction as schema completion. The procedure uses the guarded update
+after migration. Close also requires the current terminated status to have operator provenance.
+
+On Rust 1.97.1 and PostgreSQL 18.7, the W7 close case above exited 1 without the guard
+after the test observed six invalid writes in rollback-only transactions. It exited 0
+with schema 15. The successful owner update compares the full incident before and after,
+apart from the new reference. The W7 case manifest records the result.
+
+With Rust 1.97.1 and PostgreSQL 18.7,
+`python3 tests/postgres/harness.py --phase core --case migrations --jobs 1 --seed 20261124`
+exited 1 when the old migration completed on a schema 14 incident with the key.
+With the migration check it exited 0 after verifying the refusal, unchanged schema
+history and unchanged incident, followed by a successful upgrade of the clean fixture.
+
+The guard and close share the same Unicode whitespace check. The W7 close case
+above exited 1 when a tab-only reference passed both checks and exited 0 when
+both refused it while the valid legacy reference still allowed close.
+
+The W7 close case also checks an existing conflicting attestation alongside
+an establishment snapshot. It exited 1 when a negative control gave the
+attestation precedence. With the original predicate it exited 0 after close
+identified the account absent from the snapshot both with the conflict and
+after its removal.
+
+### D-119. Connection checks complete a record cut at the flush target
+
+[STO-7](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/05-persistence.md#L215)
+admits a new connection only once the designated walsender reports a flush position at or
+beyond the flush position the primary reports on that connection, and it repeats that check
+after a deposit destination read
+([line 260](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/05-persistence.md#L260)).
+The primary's WAL writer flushes whole pages. When a record crosses a page boundary and its
+tail is inserted but not yet flushed, the primary reports the boundary as its flush
+position, the walsender reports that position as sent, and the designated standby reports
+the end of the last whole record before it. On an otherwise idle primary nothing flushes
+the tail within the 250 ms checkout bound, so the check could never pass and the checkout
+was refused before `BEGIN`. Observed positions are below; why the standby's report stops at
+the last whole record, rather than at the received page boundary, is not established here.
+
+`Session::check` keeps its single target, sampled before any observation, and its
+designated identity and synchronous streaming checks. When the first valid observation
+falls short of the target it asks once for
+`pg_logical_emit_message(false, 'provisiond', '', true)` and keeps polling. The message is
+written on a separate connection that the store opens for it (`store::message`). That
+connection is neither checked nor admitted, so it is kept narrow by construction: nothing
+outside the module reaches its client, it sends no statement but that one message, and it
+takes the store's statement timeout, `default_transaction_read_only = on` and the
+application name `provisiond-check-message` as connection parameters. A store holds at most
+one, through a one-permit slot taken before it connects and released after its client is
+closed. The writer's own call bound (`call_bound`, 2 s in the fixture, against the 250 ms
+checkout and 3 s check bounds) starts no later than taking the slot, before it traces or does
+anything else, and does not end with the check. The slot (`message::Slot`) holds one writer; a
+waiter reads the clock before it tries to take it, so a writer descheduled after taking it spends
+its own bound and never gains a fresh one. The unit test
+`a_stall_after_taking_the_slot_counts_against_the_deadline` stalls the writer's thread 500 ms
+right after it takes the slot, against a 400 ms bound; with the clock read after taking a
+semaphore permit the call ended after 902 ms, and with the clock read first it ends at the stall,
+so a message connection can outlive the check and the checkout or read that started it by up
+to that bound, holding the store's one budgeted message connection meanwhile. A writer still
+waiting for the slot when its check ends returns without connecting. The check does not wait for it. The check's end and the message's dispatch exclude
+each other, and the check's end never waits for the writer: both set one atomic flag, the
+writer by a swap, so whichever comes first decides. Dispatch is the writer's claim: a claimed
+message counts as dispatched, and a message not claimed when the check ends is never sent.
+The writer's call bound stops it too. Tokio 1.54.1's `Timeout` polls the inner future
+before its timer, so a writer resumed past its bound would claim, queue and write the message in
+the one poll that resumes it. The call therefore runs under `within`, which reads the bound
+before every poll and polls the call only before it. Inside one poll the writer reads the clock
+before and after the swap and refuses at or after its bound, so a claim that goes on was made
+before the bound, and reads it again before it queues the message and before every poll of the
+connection (`before`). Inside one poll the connection can read and then write a queued request,
+and authentication can write its answer to what it just read, so the socket itself
+(`message::DeadlineStream`, wrapping the TCP stream given to `connect_raw`) refuses every read,
+write, flush and shutdown at or after the bound, and the writer reports that refusal as the call
+deadline. At or after the bound the writer drops its socket with nothing more sent, not even the
+termination message, so a claimed message is never written after its writer's bound. The unit tests in `store::message::tests` use a fake
+server that trusts the client and keeps every byte. `an_expired_call_claims_and_sends_nothing`
+holds the writer after authentication past a 300 ms bound and asserts that nothing was claimed
+and nothing reached the server; against the writer that read no clock around its claim it
+failed with the claim made and the message's query received after the bound.
+`a_claim_that_resumes_past_the_deadline_sends_nothing` stalls the writer's thread 500 ms after
+the claim and the second clock read; against the writer that read the clock only around the
+swap, the server received the query.
+`a_deadline_passing_across_the_swap_sends_nothing` stalls it between the swap and the second
+read; with that read removed, the server received the query.
+`a_queued_message_is_never_written_past_the_deadline` stalls it inside the connection's first
+poll after the message is queued, after the socket's deadline check for the read and before the
+delegated read, so the query is still unwritten, and
+`authentication_never_answers_past_the_deadline` stalls it right after authentication has read
+a password request; with the socket's checks disabled the server received the query and the
+password, and with them it receives nothing. A test-only pause, compiled only into unit tests,
+makes these stalls, and each test fails unless the writer reached the end of its pause's path
+and stalled there: a call that expires before that point does not pass.
+After the claim, `simple_query_raw(...).now_or_never()` encodes the request and the client's
+unbounded channel to its connection accepts it, without waiting for the network. Dispatch
+promises nothing about the wire: the writer polls the connection afterwards, so the request can
+reach the socket after the check has ended, and never if the connection fails, or the writer's
+bound passes, first. A connection still
+authenticating when the check ends finishes, then closes without dispatching, and a message
+already dispatched is let finish. Closing never waits for the backend to exit, and not every
+close sends PostgreSQL's termination message. After a reply, or with nothing dispatched, the
+writer drops its client and drives the connection to its end, which sends it (tokio-postgres
+0.7.18, `Connection::poll_write`); a failed dispatch or an error reply returns before that, and
+the store's call bound drops the connection and its socket mid-attempt, so neither sends it.
+So a backend can outlive its client after any close, longest when the call bound cuts off a
+connection attempt or message, and can overlap the next message connection; STO-55's
+residual-backend rule covers it, outside the budget's one message connection per store. The message is non-transactional,
+assigns no transaction ID, writes no COMMIT record and changes no table; PostgreSQL 18.7
+accepts it with `default_transaction_read_only = on` and `wal_level = replica`, and
+`PUBLIC` may execute it. Its flush completes every record before it, including one the
+target cut. It is never evidence: only a later walsender observation on the checked session
+at or beyond the original target admits the connection. Valid observations that stay below
+the target, as a paused standby's do, hold admission and destination exposure until the check
+bound; an observation that finds no designated walsender or more than one, the wrong identity,
+or a peer not streaming synchronously fails the check at once (the `ensure!`s in
+`Session::check`), as it did before the message. An acknowledgement that arrives while the
+message is being written admits as soon as it is observed. The writer runs
+on its own thread with its own current-thread runtime, because authenticating a connection is
+CPU work that would otherwise hold the runtime driving the check's timers, and so that dropping
+the check's runtime neither stops the writer nor waits for it.
+
+No check calls a trace sink. The shipped binaries trace with `println!`, so a caller inside a
+trace holds stdout's lock, and a sink that stalls holds every other caller, in a poll the
+checkout's timer cannot interrupt. Each `Process` therefore owns one trace writer thread
+(`store::trace::Writer`), the only caller of its sink, fed by an unbounded queue whose send
+never blocks; `Process::trace` hands events to it. A store given the process's trace shares
+the writer, and a store given any other sink gives it a writer of its own. The binaries and
+the store probes print every event, their own results included, through the process's trace,
+so one process's events reach stdout in one order. `Process::shutdown` takes one deadline when
+it starts, for the supervisor's drain and for every flush (`Writer::flush_until`), waits until
+then for the writer to take every event traced before the stop, and fails at the deadline when
+the sink stalls; `Process::exit`, which the binaries, probes and engine use to exit, waits at
+most 500 ms for it. A store given any other sink registers its writer with its process, so
+`Process::shutdown` waits for that writer too, against the same deadline, and releases its
+handle only once every flush has succeeded. After a failed stop the handle stays registered,
+and `Process::exit` waits for every registered writer within its one 500 ms bound
+(`Process::flush_for_exit`, `Writer::flush_all_blocking`).
+`a_failed_stop_leaves_the_store_writers_to_the_exit` gives a store five events and a sink that
+waits for a gate before it takes 100 ms an event. Once the supervisor has run a task and the
+sink is at its gate, it stops with a 1 s bound, so the empty supervisor's drain has the whole
+bound and the flush always reaches it, and requires the flush's error, "trace output not written
+at process stop bound". It joins a supervisor that a failed stop left in place before it asserts
+anything: with a 1.2 s task on the supervisor the test now fails at that assertion, where without
+the join it aborted the test binary. It then opens the gate and runs the
+exit's flush: when the stop took the writers out of the registry, the flush found none and
+returned with none of the five events written; now all five are written. Its earlier form
+stopped with a 50 ms bound and accepted any error, so a drain slower than the bound returned
+before the supervisor thread was taken and the dropped process aborted the test binary, as it
+did with a 100 ms task on the supervisor. With a store sink that takes 20 ms an event,
+`shutdown_writes_every_event_a_store_traced_to_its_own_sink` drops the store after 20 events
+and stops the process: before the registration the stop returned `Ok` with none of them
+written, and now all 20 are written first. With a store sink that stalls,
+`shutdown_keeps_its_bound_on_a_stores_stalled_sink` stopped without error before the
+registration and now fails at its 200 ms bound. OPS-15's startup append waits for its event to
+be written (`Component::trace_written`), so its bound still covers the write, and it fails when
+the writer never took the event, as when a sink that panics, like `println!` on a closed
+stdout, has stopped it, so the summary is not remembered as logged.
+`an_append_the_log_never_took_fails` appends through a store whose sink panics: before this the
+append returned `Ok`. The earlier writer sent its
+events to a task on the check's runtime, which called the sink there. With a sink that takes
+one lock and holds it 1 s on each `check_message_*` event, whichever thread calls it,
+`a_current_thread_check_never_waits_for_the_writers_sink` and
+`a_multithreaded_check_never_waits_for_the_writers_sink` failed with a check step (a 20 ms
+timer and one observation trace) of 1.0 s and 2.0 s; they pass within 250 ms, and every event
+arrives unchanged and in order. `dropping_the_runtime_keeps_every_writer_event` drops a
+current-thread runtime that never yielded after the writer started: the earlier writer's events
+were all lost, and its writer panicked on the dropped runtime's timer; now both arrive. Other
+stdout writers, such as `auth`'s, stay outside this path (pvr-l988). The supervised recovery
+tool still exits at once when its parent's pipe closes, so its last queued lines can be lost
+(pvr-z7cb).
+
+The API waits for that writer before it is heard from. After `api_listening` and before
+`api::serve` accepts a connection, and after each request's `http_response` line and before its
+reply is sent, it awaits `Store::flush_trace_until` for at most 1 s (`TRACE_FLUSH_BOUND`), so
+whoever has the reply finds the request's audit record (`SEC-32`) and access line already
+written. `api::reply`, the end of `connection`, is the only place that sends a reply, on both
+listeners. The wait is asynchronous and holds no checkout, and checkouts still never wait for
+the output; an output that stalls delays each reply by the bound and does not withhold it.
+Without the wait a reply could overtake its own lines: a `workflow` run failed at "one access
+line and one audit record per request" with the audit record read and the access line not yet
+written. With a sink that takes 50 ms an event,
+`a_reply_follows_every_line_its_request_traced` failed before this change with none of its
+request's three lines written when the reply ended, and
+`a_stalled_output_delays_a_reply_only_by_the_flush_bound` failed because the reply did not wait
+(2.98 ms); with the bound set to 60 s, the second failed at its 5 s limit.
+`a_reply_follows_its_audit_record`, which calls `reply` with an identified caller, failed with
+only the wait removed, with neither the audit record nor the access line written. All three pass
+with the change.
+
+The corrections arm `message_stalled_trace` stalls the real output, as `CNF-389` asks. With the
+test defect `check_message_trace_stall`, the store probe's sink takes one lock and, before it
+writes each `check_message_*` event, sleeps 350 ms, past the 250 ms checkout bound, and prints
+a `sink_stalled` line naming the event. The arm cuts a record so the check must connect and
+send its message, and sends `tx_begin` followed by `tx_drop`, so the transaction ends as soon
+as the checkout returns, not after the stalled output prints its result. It asserts that the
+check met the cut, that the checkout passed with the probe's `elapsed_ms`, read when
+`store.begin()` returned and before the result reached the output, at most 250 ms, that the
+message was written as in the cut arms (`message_written`), that `check_message_started`,
+`check_message_connected` and `check_message_finished` were each written once, each right
+after its stall, and that `check_target`, `check_observation` and `session_admitted` were
+written. With `Writer::new`'s trace calling the sink directly on the caller's thread, a
+temporary change never committed, the arm exited 1: the message connection's thread held the
+sink through the stall on `check_message_started`, the check's next observation, made 33 ms
+into the check, waited for it, and `tx_begin` was refused after 427 ms. With the writer,
+`--case check_message` exited 0 with all seven arms, and the arm's checkout passed in 105 ms.
+An earlier form of the arm rolled back only after the diagnostics were written; its checkout
+passed in 123 ms, but the rollback met the session's 1 s idle-in-transaction timeout.
+
+Because events are written after they happen, the check and message events carry `at_ns`, a
+process-wide monotonic time in nanoseconds taken where the operation happens:
+`check_observation` when its statement returns, `check_message_queued` just before the message
+is queued, and `check_target`, `session_admitted`, `check_failed`, `destination_discarded`,
+`check_message_started`, `check_message_connected`, the two hold events and
+`check_message_finished` where they are traced. `every_writer_event_carries_its_time` requires it
+on each writer event, and the cut arms on each check event of the kind they check; before
+`check_target` and `check_message_connected` carried it, `partial_record` passed admission and
+then failed at that assertion. The `check_message` arms order events by `at_ns`, never by printed position
+(`corrections.ordered`, `corrections.by_time`; `test_event_order.py`). Against one correct run
+whose message event was printed after the check's, the rule by printed position refused it and
+the `at_ns` rule accepted it, and refused the same events with the times inverted
+(a demonstration never committed). The engine's startup fit check
+counts the message connection with the lock, observer and startup advance
+(`ENGINE_FIXED_CONNECTIONS`, four), and refuses with "engine pools plus lock, observer,
+startup advance and check message exceed ordinary PostgreSQL capacity". Each API replica's
+budget is eight: its three read and four write checkouts and the message connection
+(`store::MESSAGE_CONNECTIONS`, asserted in `entry`'s pool-size test). No deadline, pool
+bound or `synchronous_commit` setting changes.
+
+Before the amendment, `STO-7` called this check "the read-only flush-position check" and
+`ADR-0045` said "The check is a read, not a write". The specification amendment that allows the
+message was accepted on 2026-12-22 and landed as `douglaz/provisiond#100` at
+`a0df897f4454f7357db58b19116d7177c866f6ee`, to which `spec-lock.json` is now pinned. It amends
+`STO-7`, `STO-55` and `ADR-0045` so the check may write one non-transactional, non-evidence WAL
+message on a separate, budgeted connection, makes that connection the new-connection rule's one
+exception, with the limits above, and counts it in `STO-55`'s budget and the engine's fit check
+(`05-persistence.md` lines 226 and 236, `ADR-0045` line 111). At the pin `CNF-389`'s arm that holds the message connection after its claim releases the hold
+before the connection's own deadline, since `STO-7` closes the connection there; its expired
+arm holds the connection past that deadline both before and after the claim, and its
+diagnostics arm stalls the output on each of the message connection's diagnostics, whichever
+thread writes it. `STO-7` and `ADR-0045` add that a dispatched message is never sent when that
+deadline closes the connection first.
+
+The corrections case `partial_record` places the primary's flush position on a page
+boundary inside a logical message whose tail is unflushed, waits until the walsender has
+sent the boundary and the standby reports the end of the previous record, then checks out a
+write session. It asserts that admission sampled the boundary as its target and first saw
+the standby short of it, so the fault occurred, and then that the checkout succeeded.
+
+On Rust 1.97.1 and PostgreSQL 18.7,
+`python3 tests/postgres/harness.py --phase corrections --case partial_record --jobs 1 --seed 20261124`
+exited 1 on the prior check: target `0/3056000`, insert position `0/3056040`, sent
+`0/3056000`, standby flush and replay `0/3055FE8`, and `tx_begin` refused after 252 ms with
+`whole pool checkout deadline (waiting/create/admission): deadline has elapsed`. With the
+message it exited 0 twice, the checkout succeeding in 65 ms and 79 ms; after the first, the
+insert, flush, sent, standby flush and replay positions were all `0/30560B8`. An earlier run
+with the message, at one-minute load 20.7, exited 1: one observation, then the message call
+was still running when the 250 ms checkout deadline closed the session. Its WAL had been
+inserted but the primary's flush position had not moved when sampled, so the time went to
+the flush itself; that run kept no statement timings to show more.
+
+Those runs wrote the message on the checked session, so polling stopped while the primary
+flushed it. The corrections case `message_ack` pauses the standby's WAL receiver, flushes one
+message on the primary so the target is ahead of the standby, and checks out a write session
+from a test build that then held the check's message for 500 ms, longer than the 250 ms checkout
+bound. When the first observation is short it resumes the receiver, and it asserts that the
+fault occurred (first observation below the target, message started) and that the checkout
+succeeded. With the message on the checked session,
+`python3 tests/postgres/harness.py --phase corrections --case message_ack --jobs 1 --seed 20261124`
+exited 1: target `0/3055660`, first observation `0/3055628`, and `tx_begin` refused after
+252 ms with the same deadline error. With the message on its own connection the whole
+corrections phase (`--phase corrections`) exited 0: `message_ack` admitted in 100 ms on an
+acknowledgement observed while the message was still held, and `partial_record` in 151 ms.
+
+The separate connection costs time in the cut case: in these debug test builds its connection
+and authentication took 37 to 63 ms. Before the writer moved to a blocking-pool thread, the
+checked session made no observation while that authentication ran, and three of seven
+`partial_record` runs at one-minute loads of 20 to 36 were refused, one after a 134 ms
+creation of the checked connection itself. On the blocking-pool thread polling continued about every 22 ms during
+the connection, and three of three runs passed in 85, 112 and 126 ms.
+
+The corrections case `check_message` runs seven arms. `partial_record` and `deposit_cut`
+place a cut record before the admission check and before a deposit read's check, the read
+reusing an admitted session so its own check meets the cut. Each asserts, through the
+harness proxy, that there was one message connection and it sent exactly one statement, the
+message; through
+`pg_walinspect`, that the `provisiond` message record has transaction ID 0 and that no
+`Transaction` record lies between the start of the cut record and the flush position after
+the check; and that no `provisiond-check-message` backend remains. The proxy knows a message
+connection by the application name in its startup packet (`session_identified`), not by what
+it sends, so a message connection that sent anything else is seen. `message_ack` uses ordinary
+lag with a fully flushed target, has the proxy hold the message before it reaches the server,
+resumes the receiver only once the message is held, releases it after the checkout and at
+least 300 ms after the hold began, and asserts that the connection was admitted, on a later
+designated walsender observation at or beyond the target, before the message finished, and
+that its message connection sent only the message. The proxy's gate for it matches only a
+connection whose startup packet names `provisiond-check-message`, and only the exact message,
+so another statement that carries the message's text cannot take the hold; the arm asserts
+that the gate held the one message connection and that the proxy passed its message to the
+server only after the checkout had returned. With the earlier substring gate, a synthetic
+decoy connection sending the message text in a comment took the hold and the message
+connection's message passed at once, before admission (a demonstration never committed). The arm used to hold the message with a
+test-build statement that reported itself and slept before the message; that statement is
+gone, so every arm's message connection sends only the message. `message_paused` pauses the receiver before a deposit read and asserts
+that the read's check sent its message and finished it, and was still discarded without
+exposing the destination. Against the store before this change, the same tests failed
+`partial_record` at the statement assertion (the message connection sent
+`SET statement_timeout=1000; SET default_transaction_read_only=on; SELECT
+pg_catalog.pg_logical_emit_message(...)`) and `message_ack` at "checkout ended before the
+message was held", the checkout refused at the whole pool checkout deadline. With it,
+`python3 tests/postgres/harness.py --phase corrections --case check_message --jobs 1 --seed 20261124`
+exited 0: the admission checkout passed in 86 ms and the held-message checkout in 80 ms.
+
+The cut arms also assert that the check passed on a later observation of the designated
+synchronous walsender at or beyond the original target, never on the first, short one. A
+failed check traces `check_failed` with its kind, session, elapsed time and whether its bound
+expired, and `message_paused` asserts from it that the first attempt was refused by its own
+check at the 3 s check bound, after its message finished, and that every message connection
+in the arm sent only the message. Two demonstration faults, never committed, show what the
+earlier assertions missed: an admission check that passed 150 ms after its message without
+observing again let `partial_record` pass the earlier assertions and fail the later-observation
+one, and a deposit-read check that failed with an unrelated error 300 ms after its message let
+`message_paused` pass the earlier assertions and fail at `deadline: false`, 302 ms.
+
+The fifth arm, `message_cancelled`, uses a test build that holds the writer for 500 ms after it
+connects and before it decides whether to send. It pauses the receiver, starts a checkout, and
+resumes the receiver once the writer reports the hold, so the check passes while the writer is
+held. It asserts that the checkout succeeded, that the writer then finished without sending
+(`sent: false`; the trace field is now `dispatched`), that no message statement reached the harness proxy and no `provisiond`
+message reached the WAL, and that no message backend remains. With the same hold placed in
+the earlier writer's gap between its test for the check's end and its dispatch, the arm
+exited 1: the writer sent the message after admission (`sent: true`, 560 ms). With the lock,
+`--case check_message` exited 0 with all five arms; the paused arm's check failed at 3001 ms.
+
+That hold came before the writer reads the check's end. The sixth arm, `message_decided`, uses
+a second test-build hold that blocks the writer's thread for 500 ms after it has claimed the
+message and before it queues it, and the build then traces `check_message_queued`. The arm lets
+the check pass during the hold. It asserts that the checkout returned within its bound, whether
+it passed or was refused: the store probe's `elapsed_ms` for `tx_begin` is at most 250 ms plus
+50 ms for the timer and the session's close or `BEGIN` after it. It asserts that the claimed
+message was dispatched and that its connection sent only the message, and, when the checkout
+passed, that a passing observation came after the hold began and that the connection was
+admitted before the message was queued. When it was refused, the refusal counts only as the
+checkout reaching its bound during the hold, as `CNF-389` requires: the error is the checkout
+deadline's own ("pool checkout refused before BEGIN: whole pool checkout deadline
+(waiting/create/admission): deadline has elapsed"), `elapsed_ms` is at least 250, and the
+probe's result, which the store probe stamps with `at_ns` on the store's clock when the command
+ends (`store::test_at_ns`), falls after the hold began and before the message was queued
+(`decided_in_hold`). Before this any refusal within the bound passed: unit tests with an
+unrelated `driver failed` at 250 ms and a deadline refusal at 249 ms, both stamped inside the
+hold, and with deadline refusals stamped before the hold or after the queueing, were all
+accepted. Each of the first two violates only one rule, and removing either the error rule or the
+time rule alone makes its own test fail (`AssertionError not raised`). The writer stamps its hold before it hands the event
+over, so a refusal at the checkout bound can be printed before a hold that happened earlier:
+the arm keeps a refusal printed first (`held`), still fails on a pass printed first, then waits
+for the hold and the finished message and asserts by `at_ns` that the hold came after the writer
+started and before it queued the message (`hold_before_queue`). Before this, `held` failed on
+the refusal (`test_event_order.py`). An earlier writer queued the message under a mutex that
+the check's end also took, so a writer descheduled while holding it kept the checkout from
+yielding to its timeout: under this hold the arm exited 1 with `tx_begin` passing after 602 ms.
+With the atomic claim, `--case check_message` exited 0 with all six arms, `message_decided`
+admitted in 78 ms, and the writer queued after the admission. Two other runs of it, at one-minute loads of 24 to 28 with high I/O pressure, were
+refused in `partial_record` because the primary took 798 ms and 251 ms to answer the flushed
+message (pvr-erey). To tell the next such refusal apart, `check_target` and each
+`check_observation` carry `elapsed_ms` since the check began, each observation its statement's
+`statement_ms`, and `check_message_finished` its `dispatched_ms` and `reply_ms`, the time from
+dispatch to the server's reply, which includes the primary's flush of the message. The cut arms
+keep these timings in their evidence and in a refused checkout's failure. Two later runs at
+one-minute load about 30 and 10-second full I/O pressure of 2.6% and 2.8% were refused in
+`partial_record` at 256 and 252 ms: in one the checked session's own connection took 141 ms of
+the bound, and in the other the standby still reported the last whole record 50 ms after the
+message's 69 ms flushed reply (pvr-erey). A run started under 1% full I/O pressure passed every
+arm, `partial_record` in 89 ms and `message_decided` in 117 ms. After the deadline claim and the
+trace hand-off, a run under 0.5% full I/O pressure passed every arm, `partial_record` in 116 ms
+and `message_decided` in 107 ms. With the trace writer thread, the deadline guard and the
+`at_ns` ordering, a run passed every arm, `partial_record` in 81 ms, `message_ack` in 90 ms and
+`message_decided` admitted in 75 ms. With the socket's deadline checks, the store writers'
+flush, the failed append, `at_ns` on every check event and the early refusal kept, a run at 33%
+full I/O pressure passed every arm, `partial_record` in 94 ms, `message_ack` in 82 ms and
+`message_decided` admitted in 103 ms, so the early refusal did not occur in it. A store writer
+registered with its process lives until the process stops (pvr-bvfy). With the store writers
+kept registered after a failed stop, one deadline for the stop, the refusal required to be the
+checkout deadline's own inside the hold, and every stall test required to stall, a run at 20%
+full I/O pressure passed every arm, `partial_record` in 112 ms, `message_ack` in 86 ms and
+`message_decided` admitted in 82 ms, so the refusal branch did not occur in it either. A
+throwaway unit test, run once and not kept, showed that a store's `begin` refused at its
+250 ms checkout bound by a server that never answers reports exactly the error
+`decided_in_hold` requires. With the failed-stop test gated, the refusal rules tested one at a
+time and the seventh arm, a run under 1% full I/O pressure passed every arm, `partial_record` in
+99 ms, `message_ack` in 90 ms, `message_decided` admitted in 88 ms and `message_stalled_trace`
+in 105 ms.
+
+The fixture's own standby flush wait (`Harness.wait_for_standby_flush`) follows the same rule
+under one 20 s deadline. Each statement runs under `harness.within`, which takes that absolute
+deadline and treats it as the store treats the check's end, as a decision point. The worker
+decides to write the statement to psql's standard input under a lock, only before the deadline
+and while the wait still waits; the wait marks itself gone under the same lock at the deadline.
+The lock is held only to decide, never across a launch, a write or a wait, so a write decided in
+time can happen after the deadline but never holds the wait, and whatever is decided after it is
+never sent. A result that arrives at or after the deadline is discarded. No worker starts once
+no time is left, checked immediately before its start, since building the worker takes time
+too; starting one is scheduler latency, and the wait joins it only for the time left
+after that. At the deadline the wait kills the child if the worker has registered it; a worker
+whose launch returns later kills its child itself without the statement, and reaps it.
+`Harness.cleanup` joins the workers under one 5 s bound (`reap`), records any still launching
+(`statement_workers_unreaped`, which fails the cleanup) and stops the servers anyway. Against
+the earlier `within`, unit tests of the real one failed: a write paused after its decision held
+the wait 0.70 s past the deadline, a worker started with no time left, and teardown with a launch
+stuck past its deadline blocked 9.8 s before stopping anything. A later test slows the worker's
+construction past the deadline; against the `within` that checked the clock only before building
+the worker, the worker was still started.
+
+The core case `generation` starts the engine with 15 workers, whose pools (15 workers, one
+read and two periodic checkouts) with the lock, observer and startup advance fill all 21
+ordinary fixture slots. Before the message connection was counted, that engine ran past its
+fit check; now it is refused, and `--phase core --case generation` exited 0.
+
+### D-120. Fixture starts are single attempts
+
+This withdraws D-68's repeated fixture deployment attempts and the fixture catch-up waits
+that worked around the same refusal. D-119 removes the startup checkout refusal's cause in
+the product, so a fixture that repeated a refused start, or wrote a standby snapshot and
+waited for its flush report before a component started, would now hide a regression of
+[STO-7](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/05-persistence.md#L215)
+rather than tolerate a known defect.
+
+`Workflow.launch_api` and `Workflow.start_engine` start the component once. If it exits
+before readiness, the fixture records the failed process, its exit status and both stream
+hashes, re-reserves the listener ports, and fails the case with the component's error. The
+catch-up waits before the W4 read-deadline successor, the W5 settlement successor, defect
+control enrolment and every W7 recovery establishment are removed; those components'
+connection checks complete a cut record themselves. The shared fixture helper
+`wait_for_standby_flush` follows the same rule as `Session::check`: when its first
+observation falls short of the target it flushes one WAL message, then waits for the
+original target without changing its bound. No product bound or assertion changes.
+
+`python3 -m unittest discover -s tests/postgres -p test_startup_failure.py` fails
+`test_checkout_refusal_is_not_repeated` against the previous fixture, whose API and engine
+helpers each started the component a second time after a checkout refusal, and passes with
+single attempts.

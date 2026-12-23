@@ -10,19 +10,23 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import tomllib
 
 from runner import BLOCKING_CLEANUP_SECONDS, source_digest
 
-SPEC = 'fb29c9a22ec7051646ae1c13ee31f486d730d8dc'
+SPEC = 'a0df897f4454f7357db58b19116d7177c866f6ee'
+# The loopback address every fixture node, proxy and component listens on.
+LOOPBACK = socket.inet_ntoa(socket.INADDR_LOOPBACK.to_bytes(4, 'big'))
 # The caller's capped unit and its private, owned run directory (outside git and /tmp).
 ROOT = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
 UNIT = os.environ['PROVISIOND_HARNESS_UNIT']
@@ -92,6 +96,111 @@ def eventually(check, seconds=20):
     raise AssertionError(f'condition did not activate within {seconds}s; last={last!r}')
 
 
+def within(cmd, statement, env, end, workers):
+    """Run `cmd` with `statement` on its standard input, waiting until monotonic time `end`
+    at most (STO-7 fixture, D-119). Returns the completed process; raises TimeoutExpired.
+
+    No user-space code can promise that nothing happens after a deadline under arbitrary
+    descheduling, so the deadline is a decision point, as for `Session::check`'s message:
+
+    - The statement is written only if the worker decided to write it before `end`, under
+      `gate`, the lock under which the wait marks itself gone at `end`. Whatever is decided
+      after that is never sent. A write decided in time can still happen after `end`.
+    - Late results are never counted: a result that arrives at or after `end` is discarded,
+      and the wait raises TimeoutExpired.
+    - No unbounded wait: `gate` is held only to decide, never across a launch, a write or a
+      wait. Immediately before starting a worker, the wait refuses to start it when no time
+      is left; it joins it only for the time left after starting it, since starting a thread
+      is scheduler latency. Teardown joins workers under a bound (`reap`).
+
+    At `end` the wait kills the child if the worker has registered it. The worker registers
+    its child under `gate` as soon as the launch returns and kills it itself if the wait is
+    gone, so a child launched late is killed without its statement; the worker reaps it.
+    """
+    data = statement.encode()
+    assert len(data) <= select.PIPE_BUF  # a write this short to an empty pipe never blocks
+    gate = threading.Lock()
+    shared = dict(state='open', child=None)  # 'open', then 'written' or 'gone', once
+    outcome = {}
+    def run():
+        try:
+            read, write = os.pipe()
+            try:
+                try:
+                    child = subprocess.Popen(cmd, stdin=read, stdout=subprocess.PIPE,
+                                             stderr=subprocess.PIPE, env=env, text=True)
+                finally:
+                    os.close(read)
+                with gate:
+                    shared['child'] = child
+                    if shared['state'] == 'open' and time.monotonic() < end:
+                        shared['state'] = 'written'
+                    written = shared['state'] == 'written'
+                if written:
+                    try:
+                        os.write(write, data)
+                    except BrokenPipeError:
+                        pass
+                else:
+                    child.kill()
+            finally:
+                os.close(write)
+            stdout, stderr = child.communicate()
+            outcome['result'] = subprocess.CompletedProcess(cmd, child.returncode, stdout, stderr)
+        except BaseException as error:
+            outcome['error'] = error
+        outcome['at'] = time.monotonic()
+    worker = threading.Thread(target=run, daemon=True)
+    # Checked immediately before the start: building the worker takes time too.
+    if end - time.monotonic() <= 0:
+        raise subprocess.TimeoutExpired(cmd[0], 0)
+    workers.append(worker)
+    worker.start()
+    worker.join(max(0, end - time.monotonic()))
+    if worker.is_alive() or outcome.get('at', end) >= end:
+        with gate:
+            if shared['state'] == 'open':
+                shared['state'] = 'gone'
+            child = shared['child']
+        if child is not None:
+            child.kill()
+        raise subprocess.TimeoutExpired(cmd[0], max(0, end - time.monotonic()))
+    if 'error' in outcome:
+        raise outcome['error']
+    return outcome['result']
+
+
+REAP_SECONDS = 5
+
+
+def reap(workers):
+    """Join the statement workers `within` started, all within REAP_SECONDS; return those
+    still running. Each child has finished or was killed at its deadline, so only a worker
+    whose launch has not returned can still run; it kills and reaps its child itself."""
+    end = time.monotonic() + REAP_SECONDS
+    stuck = []
+    while workers:
+        worker = workers.pop()
+        worker.join(max(0, end - time.monotonic()))
+        if worker.is_alive():
+            stuck.append(worker)
+    return stuck
+
+
+class CommandFailure(AssertionError):
+    """A supervised fixture command that exited nonzero (pvr-6qvp).
+
+    `summary` names the program, its port and whether the client failed to
+    connect, without statement text or values, so sanitized evidence keeps it.
+    """
+    def __init__(self, cmd, result):
+        super().__init__(f'{cmd[0]} exited {result.returncode}: {result.stderr}')
+        port = cmd[cmd.index('-p') + 1] if '-p' in cmd else None
+        self.summary = dict(program=Path(cmd[0]).name, exit_status=result.returncode, port=port,
+                            connection_failure='connection to server' in result.stderr,
+                            connection_timeout='timeout expired' in result.stderr)
+
+
 class Harness:
     def __init__(self, phase, seed):
         cap_check()
@@ -100,6 +209,7 @@ class Harness:
         ROOT.mkdir(parents=True, exist_ok=True)
         self.phase, self.seed = phase, seed
         self.events, self.commands, self.results, self.nodes = [], [], [], {}
+        self.workers = []
         self.retired_authorities = set()
         self.started = time.monotonic()
         self.port_reservations = {}
@@ -183,33 +293,37 @@ class Harness:
         with (self.root / 'events.jsonl').open('a') as f:
             f.write(json.dumps(e, sort_keys=True)+'\n')
 
-    def run(self, cmd, *, sql=None, ok=True, timeout=45):
+    def run(self, cmd, *, sql=None, ok=True, timeout=45, end=None):
         # SQL/passwords are intentionally omitted from command manifests.
+        # With `end`, the command runs under `within`, bounded by that monotonic deadline.
         from runner import reuse_build
         cached = reuse_build(self,cmd) if os.environ.get('PROVISIOND_HARNESS_INVOCATION') else None
         if cached is not None:
             self.commands.append(dict(command=cached.args,exit_status=0))
             return cached
         try:
-            r = subprocess.run(cmd, input=sql, env=self.env, capture_output=True, text=True, timeout=timeout)
+            if end is None:
+                r = subprocess.run(cmd, input=sql, env=self.env, capture_output=True, text=True, timeout=timeout)
+            else:
+                r = within(cmd, sql, self.env, end, self.workers)
         except subprocess.TimeoutExpired:
-            self.commands.append(dict(command=cmd, exit_status=None, result='inconclusive',reason='supervised command timed out; subprocess.run killed and waited for its child'))
+            self.commands.append(dict(command=cmd, exit_status=None, result='inconclusive',reason='supervised command timed out; its child was killed and is reaped' if end is not None else 'supervised command timed out; subprocess.run killed and waited for its child'))
             raise
         self.commands.append(dict(command=cmd, exit_status=r.returncode))
         with (self.root / 'commands.log').open('a') as f:
             f.write(json.dumps(cmd)+'\n'+r.stdout+r.stderr+f'\nstatus={r.returncode}\n')
-        if ok:
-            assert r.returncode == 0, f'{cmd[0]} exited {r.returncode}: {r.stderr}'
+        if ok and r.returncode != 0:
+            raise CommandFailure(cmd, r)
         return r
 
-    def sql(self, sql, node='primary', role='administrator', ok=True, timeout=12, port=None):
+    def sql(self, sql, node='primary', role='administrator', ok=True, timeout=12, port=None, end=None):
         # pvr-ytnq: a wait under an absolute limit passes the time left to it as `timeout`.
         # `port` is test setup only: it sends the statement through the harness proxy instead,
         # in plaintext as the proxy requires (the components connect with sslmode=disable too).
         database = 'postgres' if port is None else 'dbname=postgres sslmode=disable gssencmode=disable'
         port = self.nodes[node]['port'] if port is None else port
         return self.run(['psql','-XAt','-v','ON_ERROR_STOP=1','-h','127.0.0.1',
-                         '-p',str(port),'-U',role,'-d',database], sql=sql, ok=ok, timeout=timeout).stdout.strip()
+                         '-p',str(port),'-U',role,'-d',database], sql=sql, ok=ok, timeout=timeout, end=end).stdout.strip()
 
     def init(self):
         data = self.root / 'primary'
@@ -349,10 +463,48 @@ tcp_keepalives_count = 2
                    elapsed_seconds=time.monotonic()-started)
 
     def wait_for_standby_flush(self, primary='primary', *, target=None):
-        """Wait for the designated standby to report a specified or sampled WAL position (STO-7)."""
+        """Wait for the designated standby to report a specified or sampled WAL position (STO-7).
+
+        The same rule as Session::check (D-119): if the first observation falls
+        short, flush one WAL message once so a record the target cuts can complete.
+        One 20-second deadline, started before the target is sampled, covers the
+        sample, the first observation, the message and the later polling. Each
+        statement runs under `within` against that deadline: no statement starts after
+        it, and the wait stops waiting at it, however long launching psql and killing
+        and reaping it take. No observation counts once the deadline has passed, and no
+        pause runs past it. A statement that fails or exits nonzero is not an
+        observation, and polling goes on.
+        """
+        end = time.monotonic() + 20
+        def left():
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f'standby flush of {target} not observed within 20s')
+            return remaining
+        def sql(statement):
+            left()
+            try:
+                result = self.sql(statement, node=primary, end=end)
+            except subprocess.TimeoutExpired:
+                left()
+                raise
+            left()
+            return result
+        failed = (subprocess.SubprocessError, OSError, CommandFailure)
+        def reached():
+            try:
+                return sql(f"SELECT count(*)=1 FROM pg_stat_replication WHERE application_name='provisiond_sync' AND usename='replicator' AND client_addr='{LOOPBACK}' AND sync_state='sync' AND flush_lsn >= '{target}'::pg_lsn")=='t'
+            except failed:
+                return False
         if target is None:
-            target = self.sql('SELECT pg_current_wal_flush_lsn()', node=primary)
-        eventually(lambda: self.sql(f"SELECT count(*)=1 FROM pg_stat_replication WHERE application_name='provisiond_sync' AND usename='replicator' AND client_addr='127.0.0.1' AND sync_state='sync' AND flush_lsn >= '{target}'::pg_lsn", node=primary)=='t')
+            target = sql('SELECT pg_current_wal_flush_lsn()')
+        if not reached():
+            try:
+                sql("SELECT pg_logical_emit_message(false,'provisiond-fixture',''::text,true)")
+            except failed:
+                pass
+            while not reached():
+                time.sleep(min(.05, left()))
         return target
 
     def identity(self, primary='primary', standby='standby'):
@@ -483,6 +635,12 @@ tcp_keepalives_count = 2
 
     def cleanup(self):
         errors=[]
+        # No fixture statement may outlive its wait into teardown. A worker still launching psql
+        # does not hold up server shutdown; it is recorded, and kills its child itself.
+        stuck = reap(getattr(self, 'workers', []))
+        if stuck:
+            self.event('statement_workers_unreaped', count=len(stuck))
+            errors.append(f'{len(stuck)} statement worker(s) still launching at teardown')
         if hasattr(self,'probes'):
             from scenarios import cleanup_clients
             errors.extend(cleanup_clients(self))
@@ -557,7 +715,7 @@ def main():
     from journey import CASES as JOURNEY_CASES, TOOL_DEFECTS as JOURNEY_TOOL_DEFECTS
     ap=argparse.ArgumentParser()
     ap.add_argument('--phase',choices=['w1','checks','commits','regressions','corrections','core','controls','workflow','default-workflow','w5','w6','w7','journey','all','iteration'],default='all')
-    ap.add_argument('--case',choices=list(JOURNEY_CASES)+__import__('w7').CASES+__import__('w6').CASES+__import__('w5').CASES+['journey_controls','w7_controls','w6_controls','w5_controls','w4_controls','session','transaction','runtime','cancelled','execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','admission_latency','receiver_slow_exit','migrations','money','claims','generation','stops','external','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','surface','predispatch','startup','w4_atomic','w4_ack','w4_overload','w4_search_error','w4_verify_stop','w4_search_stop','w4_get_stop','w4_lock_dispatch','w4_query','w4_record','w4_default','w4_redaction','w4_halt','w4_forward','w4_live_stop','w4_price','w4_empty_data','w4_spend','w4_abandon','w4_unauth','w4_pacing','w4_token_pacing','w4_settlement','w4_watch_expiry','w4_enrolment_limits_expiry','w4_guards','w4_suspended_attach','w4_no_rate','w4_no_rate_absent','w4_stop_cost','w4_regressions','w4_reserve_record','w4_rate_record','w4_conversion_record','w4_offer_record','w4_underpayment','w4_overpayment','w4_operator_hiding','w4_api_startup','w4_api_idle','w4_api_checkout','w4_enrolment_retry','w4_api_commit','w4_observation','w4_preflight','w4_restart_error','w4_stop_error','w4_simulator','w4_expiry','w4_provider_refusal','w4_provider_ambiguity','w4_mixed_pacing','w4_read_deadline','w4_retention','w4_retention_scale','w4_retention_reads','w4_balance_snapshot','w4_pools_engine_periodic','w4_pools_engine_workers','w4_pools_api_write','w4_pools_api_read','w4_pools_api_served_write','w4_pools_api_served_read','w4_pools_housekeeping_lock','w4_listing_fresh','w4_listing_publication','w4_listing_stop','w4_listing_setting','w4_listing_pool_workers','w4_listing_pool_held'],help='select one case (required for journey)')
+    ap.add_argument('--case',choices=list(JOURNEY_CASES)+__import__('w7').CASES+__import__('w6').CASES+__import__('w5').CASES+['journey_controls','w7_controls','w6_controls','w5_controls','w4_controls','session','transaction','runtime','cancelled','execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','partial_record','message_ack','check_message','deposit_cut','message_paused','message_cancelled','message_decided','message_stalled_trace','admission_latency','receiver_slow_exit','migrations','money','claims','generation','stops','external','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','surface','predispatch','startup','w4_atomic','w4_ack','w4_overload','w4_search_error','w4_verify_stop','w4_search_stop','w4_get_stop','w4_lock_dispatch','w4_query','w4_record','w4_default','w4_redaction','w4_halt','w4_forward','w4_live_stop','w4_price','w4_empty_data','w4_spend','w4_abandon','w4_unauth','w4_pacing','w4_token_pacing','w4_settlement','w4_watch_expiry','w4_enrolment_limits_expiry','w4_guards','w4_suspended_attach','w4_no_rate','w4_no_rate_absent','w4_stop_cost','w4_regressions','w4_reserve_record','w4_rate_record','w4_conversion_record','w4_offer_record','w4_underpayment','w4_overpayment','w4_operator_hiding','w4_api_startup','w4_api_idle','w4_api_checkout','w4_enrolment_retry','w4_api_commit','w4_observation','w4_preflight','w4_restart_error','w4_stop_error','w4_simulator','w4_expiry','w4_provider_refusal','w4_provider_ambiguity','w4_mixed_pacing','w4_read_deadline','w4_retention','w4_retention_scale','w4_retention_reads','w4_balance_snapshot','w4_pools_engine_periodic','w4_pools_engine_workers','w4_pools_api_write','w4_pools_api_read','w4_pools_api_served_write','w4_pools_api_served_read','w4_pools_housekeeping_lock','w4_listing_fresh','w4_listing_publication','w4_listing_stop','w4_listing_setting','w4_listing_pool_workers','w4_listing_pool_held'],help='select one case (required for journey)')
     ap.add_argument('--defect', choices=[*JOURNEY_TOOL_DEFECTS,'execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','generation','claim_guard','payment_atomic','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','surface','predispatch','startup_order','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','lock_record_reset','w4_atomic','w4_ack','w4_overload','w5_generation','w5_checkout','w5_blind_retry','w5_stop_reset','w5_observer_run','w6_blind_repeat','w6_non_exact','w6_release_timeout','w6_skip_startup','w6_one_channel','w6_incomplete_complete','w7_retry_reset','w7_lossless_restart','w7_no_ack','w7_supersession_inherits','w7_finite_guess'])
     ap.add_argument('--jobs',type=int,default=DEFAULT_JOBS,help='global isolated worker bound (default: 6)')
     ap.add_argument('--seed',type=int,default=20261105)
@@ -573,7 +731,7 @@ def main():
         'workflow':{'w4_atomic','w4_ack','w4_overload','w4_search_error','w4_verify_stop','w4_search_stop','w4_get_stop','w4_lock_dispatch','w4_query','w4_record','w4_default','w4_redaction','w4_halt','w4_forward','w4_live_stop','w4_price','w4_empty_data','w4_spend','w4_abandon','w4_unauth','w4_pacing','w4_token_pacing','w4_settlement','w4_watch_expiry','w4_enrolment_limits_expiry','w4_guards','w4_suspended_attach','w4_no_rate','w4_no_rate_absent','w4_stop_cost','w4_regressions','w4_reserve_record','w4_rate_record','w4_conversion_record','w4_offer_record','w4_underpayment','w4_overpayment','w4_operator_hiding','w4_api_startup','w4_api_idle','w4_api_checkout','w4_enrolment_retry','w4_api_commit','w4_observation','w4_preflight','w4_restart_error','w4_stop_error','w4_simulator','w4_expiry','w4_provider_refusal','w4_provider_ambiguity','w4_mixed_pacing','w4_read_deadline','w4_retention','w4_retention_scale','w4_retention_reads','w4_balance_snapshot','w4_pools_engine_periodic','w4_pools_engine_workers','w4_pools_api_write','w4_pools_api_read','w4_pools_api_served_write','w4_pools_api_served_read','w4_pools_housekeeping_lock','w4_listing_fresh','w4_listing_publication','w4_listing_stop','w4_listing_setting','w4_listing_pool_workers','w4_listing_pool_held'},
         'checks':{'receiver_slow_exit'},
         'regressions':{'session','transaction','runtime','cancelled'},
-        'corrections':{'execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','admission_latency'},
+        'corrections':{'execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','partial_record','message_ack','check_message','deposit_cut','message_paused','message_cancelled','message_decided','message_stalled_trace','admission_latency'},
         'core':{'migrations','money','claims','generation','stops','external','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','surface','predispatch','startup'},
     }
     if args.case and args.case not in cases.get(args.phase,set()):
@@ -626,6 +784,25 @@ def main():
         return dispatch(args)
 
 
+def failure_summary(path):
+    """The failed entries a failed child phase recorded, for the parent manifest.
+
+    A phase records scenarios that pass; the controls aggregate records controls
+    and candidate regressions that are expected negative demonstrations.
+    """
+    try:
+        data = json.loads(path.read_text())
+        if 'scenarios' in data:
+            entries, ok = data['scenarios'], 'pass'
+        else:
+            entries, ok = data['controls'] + data.get('candidate_regressions', []), 'expected negative demonstration'
+        if not isinstance(entries, list):
+            raise TypeError('entries are not a list')
+        return [e for e in entries if e.get('result') != ok]
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+        return f'child evidence unreadable: {type(e).__name__}'
+
+
 def dispatch(args):
     if args.phase=='controls':
         from controls import controls
@@ -655,13 +832,7 @@ def dispatch(args):
         # A failed child's reason must survive with the manifest, not only in its own streams.
         for record in results.values():
             if record['exit_status'] != 0:
-                try:
-                    scenarios = json.loads(Path(record['path']).read_text())['scenarios']
-                    if not isinstance(scenarios, list):
-                        raise TypeError('scenarios is not a list')
-                    record['failed_scenarios'] = [s for s in scenarios if s.get('result') != 'pass']
-                except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
-                    record['failed_scenarios'] = f'child evidence unreadable: {type(e).__name__}'
+                record['failed_scenarios'] = failure_summary(Path(record['path']))
         records=[]
         for phase in phases:
             record = results[phase]

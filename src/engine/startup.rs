@@ -210,7 +210,8 @@ impl Engine {
 
 /// OPS-15: append to the local log within a bound. The server ends an idle transaction, and with it
 /// the lock a successor waits on, so a log that takes no write in half that time ends the process.
-/// Plain threads do both, because a blocked log can hold every runtime thread too.
+/// Plain threads do both, because a blocked log can hold every runtime thread too. An event the
+/// log never took is no append: the call fails, so the summary is not remembered as logged.
 async fn append(log: Component, event: Value) -> Result<()> {
     let bound = log.idle_transaction() / 2;
     let (written, waiting) = std::sync::mpsc::channel();
@@ -225,19 +226,53 @@ async fn append(log: Component, event: Value) -> Result<()> {
                 }
             }
         }
-        log.trace(event);
-        let _ = written.send(());
+        let _ = written.send(log.trace_written(event));
     });
     let (finished, ended) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        if waiting.recv_timeout(bound).is_err() {
+        let Ok(appended) = waiting.recv_timeout(bound) else {
             std::thread::spawn(|| {
                 eprintln!("provisiond engine: startup summary append exceeded its bound")
             });
             std::thread::sleep(Duration::from_millis(20));
             std::process::exit(1);
-        }
-        let _ = finished.send(());
+        };
+        let _ = finished.send(appended);
     });
-    Ok(ended.await?)
+    anyhow::ensure!(ended.await?, "startup summary not written to the local log");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Process, Store, Trace, tests::unreachable_settings};
+
+    /// OPS-15: an append completes only once its event is in the local log. A log whose writer
+    /// died (a sink that panicked, as `println!` does on a closed stdout) never took the event,
+    /// so the append fails, and the summary is not remembered as logged.
+    #[tokio::test]
+    async fn an_append_the_log_never_took_fails() {
+        let process = Process::new(Arc::new(|_| {}));
+        let closed: Trace = Arc::new(|_| panic!("local log closed"));
+        let store = Store::new(
+            unreachable_settings(Duration::from_millis(250)),
+            process.clone(),
+            1,
+            1,
+            closed,
+        )
+        .unwrap();
+        let appended = append(
+            Arc::new(store).component(),
+            json!({"event":"startup_summary"}),
+        )
+        .await;
+        // The process still runs its supervisor; dropping it would abort the test binary.
+        std::mem::forget(process);
+        assert!(
+            appended.is_err(),
+            "an unwritten startup summary was appended"
+        );
+    }
 }

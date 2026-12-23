@@ -109,9 +109,6 @@ def read_deadline(w):
                 assert h.sql(f"SELECT count(*) FROM provisiond.machines WHERE provider_account='{t['account']}' AND external_id='{created}'")=='0'
                 count=h.sql('SELECT count(*) FROM provisiond.operations')
                 effects=w.external()
-                # STO-7: establish fixture catch-up before measuring restart and replay behavior.
-                target=h.sql('SELECT pg_log_standby_snapshot()')
-                h.wait_for_standby_flush(target=target)
                 w.start_engine();assert state(w,op)==stored and w.operation_reads(t,op,'timeout',False)==view
                 w.stop_engine()
                 assert w.external()==effects and h.sql('SELECT count(*) FROM provisiond.operations')==count

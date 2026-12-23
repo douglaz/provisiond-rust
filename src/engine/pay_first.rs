@@ -105,12 +105,10 @@ impl Steps for OperationSteps<'_> {
     ) -> Result<Value> {
         fields["account"] = json!(self.account);
         fields["operation"] = json!(self.id);
-        if matches!(
-            path,
-            "/keys" | "/order" | "/renewal_off" | "/invoice" | "/delete"
-        ) {
+        if mutation_path(path) {
             let (claim, execution) = self.worker.context("pay-first mutation worker")?;
-            self.engine
+            let result = self
+                .engine
                 .credential_mutation(
                     claim,
                     self.component,
@@ -119,7 +117,31 @@ impl Steps for OperationSteps<'_> {
                     &fields,
                     execution,
                 )
-                .await
+                .await;
+            let acceptance = match (path, &result) {
+                ("/order", Ok(reply)) => Some(
+                    order_reply(reply)
+                        .map_or(PayFirstAcceptance::Accepted, PayFirstAcceptance::Order),
+                ),
+                ("/delete", Ok(reply)) if reply["accepted"] == true => {
+                    Some(PayFirstAcceptance::Accepted)
+                }
+                ("/order" | "/delete", Err(error))
+                    if error
+                        .downcast_ref::<Error>()
+                        .is_some_and(|error| error.0["details"]["accepted"] == true) =>
+                {
+                    Some(PayFirstAcceptance::Accepted)
+                }
+                _ => None,
+            };
+            if let Some(acceptance) = acceptance {
+                *execution
+                    .pay_first_acceptance
+                    .lock()
+                    .expect("pay-first acceptance") = Some(acceptance);
+            }
+            result
         } else {
             Ok(self
                 .engine
@@ -202,6 +224,13 @@ impl Engine {
     }
 }
 
+fn mutation_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/keys" | "/order" | "/renewal_off" | "/invoice" | "/delete"
+    )
+}
+
 async fn record_call(
     steps: &impl Steps,
     step: &str,
@@ -211,24 +240,57 @@ async fn record_call(
 ) -> Result<Value> {
     match steps.call(path, args, None).await {
         Ok(value) => {
+            // PRV-5: an already-absent DELETE reply carries a separate acceptance fact.
+            let accepted =
+                mutation_path(path).then(|| json!(value["accepted"].as_bool().unwrap_or(true)));
+            let already_absent = value["already_absent"] == true;
             let outcome = project(&value).ok_or_else(|| {
-                Error::new("provider", "incomplete pay-first reply", false, json!({}))
+                retain_acceptance(
+                    Error::new("provider", "incomplete pay-first reply", false, json!({})).into(),
+                    accepted.clone(),
+                    already_absent,
+                )
             })?;
-            steps.record(step, outcome.clone()).await?;
+            steps.record(step, outcome.clone()).await.map_err(|error| {
+                let mut error = retain_acceptance(error, accepted, already_absent);
+                // OPS-13: settle with the projected identifiers if the step could not land.
+                if step == "order"
+                    && let Some(error) = error.downcast_mut::<Error>()
+                {
+                    error.0["details"]["order"] = outcome.clone();
+                }
+                error
+            })?;
             Ok(outcome)
         }
         Err(error) if unrecorded(&error) || !error.is::<Error>() => Err(error),
         Err(error) => {
             let error = driver_failure(&error);
-            steps
+            let recorded = steps
                 .record(
                     step,
                     json!({"accepted":error.0["details"]["accepted"],"error":error.0}),
                 )
-                .await?;
-            Err(error.into())
+                .await;
+            match recorded {
+                Err(local) if local.is::<ExecutionStopped>() || local.is::<FatalEngine>() => {
+                    Err(local)
+                }
+                // PRV-5: unknown acceptance keeps the original mutation failure.
+                Err(local) if !crate::provider::acceptance_unknown(&error.0) => Err(
+                    retain_acceptance(local, error.0["details"].get("accepted").cloned(), false),
+                ),
+                _ => Err(error.into()),
+            }
         }
     }
+}
+
+fn order_reply(value: &Value) -> Option<Value> {
+    Some(
+        json!({"accepted":true, "vm_id":value["external_id"].as_str()?,
+               "subscription_id":value["subscription_id"].as_u64()?.to_string()}),
+    )
 }
 
 async fn run(
@@ -248,27 +310,13 @@ async fn run(
     .await
     {
         Ok(key) => key,
-        // OPS-11/PRV-5: an unconfirmed step-9 key upload leaves the create ambiguous.
-        // A known key registration never establishes acceptance of the unpaid order.
-        Err(error)
-            if error
-                .downcast_ref::<Error>()
-                .is_some_and(|error| crate::provider::acceptance_unknown(&error.0)) =>
-        {
-            return disposition(error, None);
-        }
-        Err(error) => return disposition(error, Some(false)),
+        Err(error) => return key_upload_failure(error),
     };
     let args = match terms.template {
         OrderTemplate::Standard(id) => json!({"template_id":id,"ssh_key_id":key["id"]}),
         OrderTemplate::Custom(id) => json!({"custom_offer_id":id,"ssh_key_id":key["id"]}),
     };
-    let order = match record_call(steps, "order", "/order", args, |v| {
-        Some(json!({"accepted":true,"vm_id":v["external_id"].as_str()?,
-                    "subscription_id":v["subscription_id"].as_u64()?.to_string()}))
-    })
-    .await
-    {
+    let order = match record_call(steps, "order", "/order", args, order_reply).await {
         Ok(order) => order,
         Err(error) => return disposition(error, None),
     };
@@ -685,6 +733,39 @@ fn driver_failure(error: &anyhow::Error) -> Error {
         .unwrap_or_else(|| failure("internal", "pay-first step failed"))
 }
 
+fn retain_acceptance(
+    error: anyhow::Error,
+    accepted: Option<Value>,
+    already_absent: bool,
+) -> anyhow::Error {
+    if let Some(accepted) = accepted
+        && !error.is::<ExecutionStopped>()
+        && !error.is::<FatalEngine>()
+    {
+        let mut error = driver_failure(&error);
+        error.0["details"]["accepted"] = accepted;
+        if already_absent {
+            error.0["details"]["already_absent"] = json!(true);
+        }
+        return error.into();
+    }
+    error
+}
+
+fn key_upload_failure(error: anyhow::Error) -> Result<Outcome> {
+    if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() {
+        return Err(error);
+    }
+    let mut error = driver_failure(&error);
+    // OPS-11/PRV-5/9: a key may remain registered after step 9. No unpaid order
+    // was attempted. Classify from the upload and record the two facts separately.
+    let upload = error.0["details"]["accepted"].clone();
+    let ambiguous = upload != false;
+    error.0["details"]["key_upload_accepted"] = upload;
+    error.0["details"]["accepted"] = json!(false);
+    Ok(create_failure(error, ambiguous))
+}
+
 fn disposition(error: anyhow::Error, accepted: Option<bool>) -> Result<Outcome> {
     if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() {
         return Err(error);
@@ -694,11 +775,15 @@ fn disposition(error: anyhow::Error, accepted: Option<bool>) -> Result<Outcome> 
         error.0["details"]["accepted"] = json!(accepted);
     }
     let ambiguous = error.0["details"]["accepted"] != false;
+    Ok(create_failure(error, ambiguous))
+}
+
+fn create_failure(mut error: Error, ambiguous: bool) -> Outcome {
     if ambiguous {
         error.0["details"]["attempted"] = json!("create_machine");
         error.0["retryable"] = json!(false);
     }
-    Ok(Outcome::Settled {
+    Outcome::Settled {
         status: if ambiguous {
             "needs_reconciliation"
         } else {
@@ -707,7 +792,7 @@ fn disposition(error: anyhow::Error, accepted: Option<bool>) -> Result<Outcome> 
         .into(),
         result: Value::Null,
         error: error.0,
-    })
+    }
 }
 
 #[cfg(test)]

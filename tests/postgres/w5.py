@@ -390,9 +390,6 @@ def settlement_blocked(w):
         from datetime import datetime
         assert datetime.fromisoformat(after['machines'][0]['state_observed_at'])==datetime.fromisoformat(verified[0]['state_observed_at'])
         assert len(after['ledger'])==2
-        # STO-7: finish fixture catch-up before the successor opens its first checked connection.
-        target=h.sql('SELECT pg_log_standby_snapshot()')
-        h.wait_for_standby_flush(target=target)
         successor(w,op,'succeeded')
         assert snapshot(w,op)==after and external(w,op)==evidence and len(orders(w,op))==1
         trace(w,op,'known outcome; settlement transport fails before COMMIT',whole_transaction_repeat=True,no_provider_or_verification_repeat=True)

@@ -252,11 +252,14 @@ Before this procedure, or any start of a component, uses a database that a build
    This keeps migration progress on the terminal and sends stderr, including LDG-72 meter
    quarantine alarms, to the journal. Read it with
    `journalctl --user --identifier=provisiond-migrate`.
-   The runner accepts exact historical prefixes 0 through 13 and the declared schema 14 history.
+   The runner accepts exact historical prefixes 0 through 14 and the declared schema 15 history.
+   Migration 0015 refuses to complete if a retained incident already contains
+   `legacy_termination_evidence`. Inspect the incident named in the diagnostic while components
+   remain stopped. The migration preserves the existing evidence and history on refusal.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial
    acquisition or reconnect exits immediately without connection retry. Diagnostics identify
-   migrate, schema 14 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
+   migrate, schema 15 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
    Failed acquisition records nothing and retains prior completions. Unacknowledged completion
    is uncertain; inspect history and invoke migrate later, with components still stopped.
    Two migrators can serialize; neither starts components. Do not start components because a
@@ -280,7 +283,7 @@ Before this procedure, or any start of a component, uses a database that a build
    )
    ```
 
-   Require migration records for versions 1 through 14 and exit 0 from every schema check.
+   Require migration records for versions 1 through 15 and exit 0 from every schema check.
    The schema check compares every version's semantics and declarations with the release.
    Then proceed in this order.
 
@@ -323,8 +326,8 @@ Before this procedure, or any start of a component, uses a database that a build
    key after an uncertain reply; after 503 overloaded they obey retry_after_ms and Retry-After
    with bounded attempts. No receipt is created by a checkout refusal.
 
-7. **Apply the rollback rule.** The runtime binaries accept schema range `14..=14`, shared-row
-   semantics 5, contract steps 1–5, 9–11 and 14, and rollback floor 5. The migrator also accepts
+7. **Apply the rollback rule.** The runtime binaries accept schema range `15..=15`, shared-row
+   semantics 5, contract steps 1–5, 9–11 and 14–15, and rollback floor 5. The migrator also accepts
    exact historical prefixes. Versions 1 through 5 are conservatively marked contract with floor
    equal to their semantics. The initial about_to_order_at release prohibits earlier
    claimers; legacy running backfills mean potentially dispatched, never proof of no dispatch.
@@ -341,7 +344,8 @@ Before this procedure, or any start of a component, uses a database that a build
    See the “No `startup_summary` within a minute” check in the [runbook](runbook.md#after-an-engine-start).
    To find all accounts whose recorded stop still needs action, check
    `provisiond.provider_account_status` for `credentials_rejected`. For an account whose credential
-   was never refused, record `healthy`. Rollback uses an older binary against the
+   was never refused, record `healthy`. Schema 15 makes termination attestations write-once and schema-owner only.
+   Rollback uses an older binary against the
    current schema only when it declares support and preserves every guard. Past a contract step
    use STO-54 restore/incident recovery.
    A binary from before pvr-w6nq reads the database address only from the environment and

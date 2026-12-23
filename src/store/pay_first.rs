@@ -24,6 +24,9 @@ pub(super) fn check_resolution<'a>(
     use PayFirstResolution::*;
     let evidence = &history["resolution_read"];
     let refuse = || crate::wire::Error::conflict("state");
+    if history["order_identifier_conflict"] == true {
+        return Err(refuse().into());
+    }
     let paid = evidence["paid_seen"] == true || history["payment"]["status"] == "paid";
     let paid_msat = paid_msat(history);
     let delivery = paid_delivery(history);
@@ -83,10 +86,13 @@ fn instant(value: &Value) -> Option<DateTime<Utc>> {
     )
 }
 
+fn order_identifiers(order: &Value) -> Option<(&str, &str)> {
+    Some((order["vm_id"].as_str()?, order["subscription_id"].as_str()?))
+}
+
 // PRV-51: use the original observation and expiry even after a failed refresh or restart.
 fn paid_delivery(history: &Value) -> Option<(Value, DateTime<Utc>)> {
-    let order = &history["order"];
-    let (vm, subscription) = (order["vm_id"].as_str()?, order["subscription_id"].as_str()?);
+    let (vm, subscription) = order_identifiers(&history["order"])?;
     let delivered_at = |machine: &Value, read_at: &Value| {
         let at = instant(read_at)?;
         (machine["external_id"] == vm
@@ -267,9 +273,12 @@ impl Transaction {
     }
 
     pub(crate) async fn pay_first_history(&mut self, id: &str) -> Result<Value> {
+        // OPS-13: a failed order step write can leave its projected reply in the operation error.
         let rows = self
             .rows(
-                "SELECT COALESCE(jsonb_object_agg(evidence_key,outcome-'encoded_invoice'),'{}')::text
+                "SELECT COALESCE(jsonb_object_agg(evidence_key,outcome-'encoded_invoice'),'{}')::text,
+                       (SELECT (error#>'{details,order}')::text FROM provisiond.operations
+                        WHERE id=$1::text::uuid AND kind='create')
              FROM (SELECT DISTINCT ON(evidence_key) evidence_key,outcome
                    FROM provisiond.pay_first_steps s
                    CROSS JOIN LATERAL (VALUES (s.step),
@@ -286,7 +295,23 @@ impl Transaction {
                 &[&id],
             )
             .await?;
-        Ok(serde_json::from_str(&rows[0].get::<_, String>(0))?)
+        let mut history: Value = serde_json::from_str(&rows[0].get::<_, String>(0))?;
+        if let Some(reply) = rows[0].get::<_, Option<String>>(1) {
+            let reply = serde_json::from_str(&reply)?;
+            match (
+                order_identifiers(&history["order"]),
+                order_identifiers(&reply),
+            ) {
+                (None, Some(_)) => history["order"] = reply,
+                (Some(stored), Some(returned)) if stored != returned => {
+                    // OPS-13/PRV-51: retain both records in the store and use neither as proof.
+                    history["order"] = Value::Null;
+                    history["order_identifier_conflict"] = Value::Bool(true);
+                }
+                _ => {}
+            }
+        }
+        Ok(history)
     }
 
     pub(super) async fn pay_first_expiry_proof(&mut self, id: &str) -> Result<Value> {
@@ -394,6 +419,9 @@ impl Transaction {
             "pay-first exposure requires generation fence"
         );
         let history = self.pay_first_history(id).await?;
+        if history["order_identifier_conflict"] == true {
+            return Ok(false);
+        }
         let reason = if let Some(msat) = paid_msat(&history) {
             let booked = "SELECT 1 FROM provisiond.pay_first_order_costs
                           WHERE operation_id=$1::text::uuid LIMIT 1";

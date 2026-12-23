@@ -61,7 +61,7 @@ there is no asynchronous fallback, automatic promotion, connection authority or 
 6. **Close backup sessions; migrate offline if necessary.** Wait for backup and verification to
    finish before component recovery. On the verified replacement topology, run the deployable
    `migrate` binary as the migrator, following [release.md](release.md), including disabled
-   application login and zero old backends. This release requires completed history 1/1 through 5/5. The runner
+   application login and zero old backends. This release requires schema 15 with semantics 5. The runner
    records one acknowledged migration per transaction and never runs in API/engine startup.
    Unsupported schema/semantic history and legacy incident prerequisites refuse startup. There
    is no down-migration or mixed-release service.
@@ -175,12 +175,35 @@ that sum. Neither the sum nor a moving grace end is persisted. No-rate steps 4â€
 refused under D-46; a fixture must not enable them to complete a rehearsal.
 
 `recovery close INCIDENT_ID` refuses until step 3 is marked, wall grace has passed, every parent
-has a disposition and every configured account has its second complete pass. Each currency must
+has a disposition and every configured account satisfies STO-56's account-pass condition.
+Each currency must
 also have spent its own rate-present interval, or every current machine in it must be gone or
 fenced. An outage bound is no substitute. Close reads current machine disposition under a table
 lock: a pre-close attachment/fence clear can block it again; a post-close attachment does not
-reopen it or obtain restore grace. Unhealthy accounts can conservatively prevent the second-pass
-close condition; do not invent a pass or skip that prerequisite.
+reopen it or obtain restore grace. A currently terminated account with no outstanding recovery
+work can satisfy the account-pass condition through the recorded establishment snapshot.
+
+For an open incident established before snapshots, the schema owner can record an attestation
+for each qualifying account. Retain evidence that the restored store already held the
+operator-recorded termination when that incident was established, such as the retained
+establishment backup with the termination record. Set the `incident`, `account` and
+`evidence_ref` variables in the operator's PostgreSQL session before applying the guarded
+write. Check that the transaction acknowledged exactly one updated row. The store rejects changes
+to an existing attestation and additions to an incident with an establishment snapshot.
+
+```sql
+UPDATE provisiond.recovery_incidents
+SET history_evidence = jsonb_set(history_evidence, '{legacy_termination_evidence}',
+    COALESCE(history_evidence->'legacy_termination_evidence', '{}'::jsonb) ||
+    jsonb_build_object(:'account', :'evidence_ref'))
+WHERE id = :'incident'::uuid AND closed_at IS NULL
+  AND NOT (history_evidence ? 'terminated_at_establishment')
+  AND NOT (COALESCE(history_evidence->'legacy_termination_evidence', '{}'::jsonb) ? :'account')
+  AND provisiond.recovery_attestation_has_reference(to_jsonb(:'evidence_ref'::text));
+```
+
+Retry `recovery close INCIDENT_ID` after recording the evidence. Close checks current status,
+outstanding work and the other incident obligations again. An exception writes no pass mark.
 
 ## Reporting and operational limits
 

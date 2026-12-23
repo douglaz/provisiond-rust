@@ -8,10 +8,16 @@ use provisiond::{
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
+/// The process's trace. The probe's own events and the store's share its one writer thread,
+/// so they reach stdout in the order they were traced (D-119).
+static TRACE: OnceLock<Trace> = OnceLock::new();
 fn emit(v: Value) {
+    TRACE.get().expect("process trace")(v);
+}
+fn print(v: Value) {
     println!("{v}");
     io::stdout().flush().unwrap();
 }
@@ -25,8 +31,9 @@ async fn reconcile(engine: &Engine, dispatcher: &provisiond::engine::Dispatcher)
 }
 #[tokio::main]
 async fn main() -> Result<()> {
-    let trace: Trace = Arc::new(emit);
-    let mut process = Process::new(trace.clone());
+    let mut process = Process::new(Arc::new(print));
+    let trace = process.trace();
+    TRACE.set(trace.clone()).ok().expect("one process");
     let store = Arc::new(entry::local_store(process.clone(), trace.clone())?);
     let api = store.component();
     let mut engine: Option<Arc<Engine>> = None;
@@ -188,7 +195,7 @@ async fn main() -> Result<()> {
         }
         if fatal {
             emit(json!({"event":"fatal_process_exit","new_transaction_permitted":false}));
-            std::process::exit(71);
+            process.exit(71);
         }
     }
     drop(tx);
@@ -209,7 +216,7 @@ async fn main() -> Result<()> {
     let p = Arc::get_mut(&mut process).context("process references retained")?;
     if let Err(e) = p.shutdown(Duration::from_secs(2)).await {
         eprintln!("{e:#}");
-        std::process::exit(75);
+        p.exit(75);
     }
     Ok(())
 }

@@ -79,11 +79,30 @@ pub(super) async fn run_delete(
     interval: Duration,
 ) -> Result<Outcome> {
     let target = json!({"external_id":external});
-    record_call(steps, "delete_request", "/delete", target, |v| {
-        (v["accepted"] == true).then(|| v.clone())
+    let reply = record_call(steps, "delete_request", "/delete", target, |v| {
+        (v["accepted"] == true || v["already_absent"] == true).then(|| v.clone())
     })
     .await?;
 
+    // PRV-5/51: both reply shapes require verification. Its failure preserves
+    // the acceptance fact and the adapter's already-absent result.
+    verify_delete(steps, external, bound, interval)
+        .await
+        .map_err(|error| {
+            retain_acceptance(
+                error,
+                reply.get("accepted").cloned(),
+                reply["already_absent"] == true,
+            )
+        })
+}
+
+async fn verify_delete(
+    steps: &impl Steps,
+    external: &str,
+    bound: Duration,
+    interval: Duration,
+) -> Result<Outcome> {
     let deadline = tokio::time::Instant::now() + bound;
     loop {
         let read = read_delete(steps, external, Some(deadline)).await?;
@@ -109,7 +128,7 @@ pub(super) async fn run_delete(
         "provider",
         "delete outcome requires non-mutating evidence",
         false,
-        json!({"accepted":true,"attempted":"delete_machine"}),
+        json!({"attempted":"delete_machine"}),
     )
     .into())
 }

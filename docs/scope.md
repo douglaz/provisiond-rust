@@ -1,6 +1,6 @@
 # Scope
 
-Specification pin: `douglaz/provisiond@fb29c9a22ec7051646ae1c13ee31f486d730d8dc` (see
+Specification pin: `douglaz/provisiond@a0df897f4454f7357db58b19116d7177c866f6ee` (see
 `spec-lock.json`). The pinned requirement bodies own every behavioural rule. This file records what
 this repository does and does not claim; it adds no requirement of its own.
 
@@ -8,15 +8,15 @@ this repository does and does not claim; it adds no requirement of its own.
 exposed as a public provisiond service, pointed at real provider accounts, or given real funds.
 
 The pinned specification allows one constrained pilot under
-[OVR-20](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/00-overview.md#L368).
-The [dedicated wallet option](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/00-overview.md#L440) and [small-cap profile](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/00-overview.md#L486) require hosted evidence,
+[OVR-20](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/00-overview.md#L368).
+The [dedicated wallet option](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/00-overview.md#L440) and [small-cap profile](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/00-overview.md#L486) require hosted evidence,
 separate approve-and-pay authority, a rehearsed stop and independent reconciliation and cleanup.
-The repository has no admission record or complete [CNF-374](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/10-conformance-checklist.md#L4975) evidence. Real provider access
+The repository has no admission record or complete [CNF-374](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/10-conformance-checklist.md#L5006) evidence. Real provider access
 requires the owner's recorded go-ahead after admission and review.
 
-The API and engine apply [DOM-16](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/01-domain-model.md#L611) to the effective descriptor at startup. With
+The API and engine apply [DOM-16](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/01-domain-model.md#L611) to the effective descriptor at startup. With
 `allow_orders: false`, a new create for a listed offer is refused and a previously queued,
-unclaimed create stops at [OPS-43 step 3](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/03-operation-lifecycle.md#L884) as exercised for [CNF-55](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/10-conformance-checklist.md#L379).
+unclaimed create stops at [OPS-43 step 3](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/03-operation-lifecycle.md#L884) as exercised for [CNF-55](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/10-conformance-checklist.md#L379).
 Read, refresh and delete capabilities remain available for existing machines. Under OVR-20,
 a previously claimed create still counts against the pilot until its outcome is resolved.
 
@@ -26,11 +26,11 @@ transaction's start instant. The record survives retention and restart. An open 
 withholds payer handoff. LNVPS invoices carry a recovered signing key. Confirmed payment of
 a payable invoice establishes account continuity, and the schema owner can record a verified
 key rotation. Invoice lifetime is limited to 24 hours with up to
-five minutes of future clock skew. See [OVR-21](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/00-overview.md#L613)
+five minutes of future clock skew. See [OVR-21](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/00-overview.md#L613)
 and [D-112](decisions.md#d-112-utc-pilot-spend-and-invoice-guards).
 
-The local LNVPS journeys cover selected [CNF-375](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/10-conformance-checklist.md#L5062) pay-first and lifecycle cases.
-The standalone probe and named journey exercise the first-contact request for [CNF-376](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/10-conformance-checklist.md#L5116).
+The local LNVPS journeys cover selected [CNF-375](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/10-conformance-checklist.md#L5093) pay-first and lifecycle cases.
+The standalone probe and named journey exercise the first-contact request for [CNF-376](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/10-conformance-checklist.md#L5147).
 Full checklist evidence for both items remains open.
 
 The M4 loopback rehearsal exercised a fixed simulated wallet cap outside the engine, refused
@@ -67,12 +67,12 @@ the owner's explicit approval and pilot admission.
 After every start the engine begins its first resolution sweep and one pass per provider account at
 once, each in a loop of its own so that none waits for another account's provider. It claims no
 create on an account until a complete pass of its own has run there
-([OPS-15](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/03-operation-lifecycle.md#L379)), and then logs one summary of what needs a
+([OPS-15](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/03-operation-lifecycle.md#L379)), and then logs one summary of what needs a
 person. A provider's refusal of a credential stops it for the whole process and records each account
 that uses it; once that record commits, a restart does not try it again until an operator replaces the
 credential and records the account `healthy`. A process that exits before the record commits lets the
-next start present the credential once more ([PRV-41](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/02-provider-contract.md#L1433),
-[API-63](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/04-api-contract.md#L1512)). The [restart journeys](../evidence/m15b/restart-journey-report.json) run this
+next start present the credential once more ([PRV-41](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/02-provider-contract.md#L1433),
+[API-63](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/04-api-contract.md#L1513)). The [restart journeys](../evidence/m15b/restart-journey-report.json) run this
 against simulators only. Power operations and tenant suspension do not exist here, and the pay-first
 channel has no correlator, so an interrupted pay-first create still needs an operator.
 [D-116](decisions.md#d-116-the-startup-wait-its-summary-and-the-recorded-credential-stop).
@@ -124,7 +124,7 @@ and ADR-0048 at the pin. Implementation work preserves them.
 | Processes | One engine and one API instance in the supported initial profile | Do not build a distributed worker scheduler or add API replicas as an implementation prerequisite. Preserve the existing database concurrency primitives. |
 | Database | One PostgreSQL primary and one designated synchronous physical standby in separate failure domains | The local harness may share a host, but that does not demonstrate failure-domain independence. |
 | Commit durability | State-changing application work, migrations, and incident transactions require synchronous acknowledgment | Standby loss can block these commits. Do not introduce an asynchronous fallback. |
-| Connections | New physical sessions pass a read-only flush-position check | Test the actual client and pool, not only SQL issued manually. |
+| Connections | New physical sessions pass a flush-position check, which commits nothing and may write one non-transactional message that is never evidence (D-119) | Test the actual client and pool, not only SQL issued manually. |
 | Deposit responses | A stored destination receives a post-read check on the same uninterrupted session | A previously checked connection is not sufficient for a later destination read. |
 | Pooling | Ordinary bounded pools, no transaction-mode pooler | Do not rebuild the withdrawn external connection-reservation authority. |
 | Saturation | Connection exhaustion and loss of fresh observer access are accepted outage outcomes | Bound retry behavior and document recovery. Do not claim that local pool limits globally bound residual backends. |
@@ -188,7 +188,7 @@ worker write checkouts before backoff. Blocked settlement runs an actual success
 the same operation, complete durable snapshot and single provider order. D-36 is settled by that
 evidence.
 
-Under [OPS-49](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/03-operation-lifecycle.md#L2075) and [STO-7](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/05-persistence.md#L180), sampled synchronous standby wait is excluded from retry
+Under [OPS-49](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/03-operation-lifecycle.md#L2075) and [STO-7](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/05-persistence.md#L180), sampled synchronous standby wait is excluded from retry
 accounting and unsampled wait may count. After a retryable failure this can cause one ordinary
 alarmed retry-budget exit, with a single purchase and at-most-once money posting through restart.
 A live transport that answers keepalives but withholds the COMMIT reply indefinitely triggers no
@@ -434,17 +434,13 @@ The separate startup target is registered before building. Cleanup explicitly ch
 default API was used and that both build directories were removed after child completion. Earlier
 cleanup results covered registered resources only and did not cover the unregistered startup target.
 
-The local fixtures have observed cold API/engine setup refusals at the unchanged 250 ms checkout
-bound. Their underlying cause is not established. The application process exits on that refusal.
-For ordinary API setup, the fixture may make at most three separate deployment attempts after
-recording a failed process that never opened its listener or began business/funding/external work.
-An empty read-only rail-history replay is permitted by shape; any credit or other business/external
-work excludes the retry. Engine deployment may retry only a cold whole-checkout refusal before
-session admission, including while awaiting the admission standby check. Each failed start, exit
-and both log hashes are recorded before port reservation or another attempt. Fault-armed, defect
-and negative startup cases remain single invocations. D-68 amends D-20's historical engine rule;
-the 250 ms product checkout bound is unchanged. These are fixture deployment attempts, not runtime recovery or a production availability
-claim; failed or unactivated fault scenarios remain failures or inconclusive observations.
+The local fixtures observed cold API/engine setup refusals at the unchanged 250 ms checkout bound.
+D-119 established the cause: an admission target that ends inside a record whose tail is not yet
+flushed, which the connection check now completes itself. Fixture deployment starts are single
+attempts (D-120): a startup checkout refusal fails the case, after the failed process, its exit and
+both log hashes are recorded. D-68's repeated deployment attempts are withdrawn. These are fixture
+rules, not runtime recovery or a production availability claim; failed or unactivated fault
+scenarios remain failures or inconclusive observations.
 
 Physical database fixture setup has explicit 180 s command bounds for initdb, offline replication-role
 creation, pg_basebackup and pg_verifybackup; server readiness is bounded at 60 s. Backup verification,
@@ -829,7 +825,7 @@ decision and the runs. What a reader of the service's output can rely on:
 - **Where the record goes.** One JSON line on the API process's standard output, which the shipped
   unit appends to its events file (`deploy/systemd/provisiond-api@.service`). It is outside the
   database, so a compromise of the database alone does not erase it, which is what
-  [SEC-33](https://github.com/douglaz/provisiond/blob/fb29c9a22ec7051646ae1c13ee31f486d730d8dc/07-security-requirements.md#L296)
+  [SEC-33](https://github.com/douglaz/provisiond/blob/a0df897f4454f7357db58b19116d7177c866f6ee/07-security-requirements.md#L296)
   asks. It is not further protected: the file is on the same host and owned by the service's own
   account, so a compromise of that account or of the host can rewrite it, and how long it is kept is
   the deployment's choice. Nothing in this prototype ships it elsewhere.
