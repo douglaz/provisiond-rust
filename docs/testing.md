@@ -1,0 +1,275 @@
+# Local tests against PostgreSQL
+
+How to run the harness that starts real PostgreSQL servers, from one drill to the full suite. The
+quick repository gate, `nix develop --command bash tools/check.sh`, needs none of this setup.
+Everything here runs against simulators on loopback.
+
+Some paragraphs describe one stage's recorded run and its limits at that time. [Scope](scope.md) and
+the [conformance map](conformance-map.md) hold the current status.
+
+## Before you start
+
+Run inside a systemd unit capped with `MemoryMax=16G`, `MemorySwapMax=0` and
+`OOMPolicy=continue`. Export `PROVISIOND_HARNESS_UNIT` with that unit's name and
+`PROVISIOND_HARNESS_ROOT` with a private absolute directory outside `/tmp`; [the
+harness](../tests/postgres/harness.py) checks both before it starts anything. Export `TMPDIR` with
+the path of an existing private directory outside `/tmp` as well. Choose a free port allocation and keep new evidence
+under the private harness root so a drill does not overwrite the recorded acceptance manifests.
+
+Every journey also checks the host before it boots. This covers the smoke journey in the
+[blocking tier](#blocking-tier) and the multi-provider journey in the iteration check and the full
+suite:
+
+- `ss` (from iproute2) must be on `PATH`. The development shell does not supply it, so the host must;
+  without it the journey fails before it starts anything.
+- `/` must have at least 60 GiB free, wherever the harness root lives. With less, the journey refuses
+  to start.
+
+### Where the harness root lives
+
+The project runs both the per-iteration check and the full suite with the private harness root on
+memory-backed storage (for example a tmpfs). The harness does not enforce this: it accepts any
+absolute private directory outside `/tmp`, so the storage is the caller's choice of
+`PROVISIOND_HARNESS_ROOT`.
+
+- **Per-iteration check:** memory-backed at three workers is the standing way to run it
+  ([D-85](decisions.md#d-85-the-per-iteration-check-runs-on-memory-backed-storage-at-three-workers)).
+  The recorded runs (seed 20261124) took 388.3 and 463.5 seconds. D-85 has the figures, including
+  the slower runs on a disk, and what is lost.
+- **Full suite before each pull request:** also memory-backed
+  ([D-86](decisions.md#d-86-the-full-suite-before-each-pull-request-also-runs-on-memory-backed-storage)).
+  Its three recorded runs at `--jobs 1` passed all twelve phases in 1530.2, 1413.0 and 1420.2
+  seconds, where two runs with the root on a disk the same day failed. D-86 has the figures and
+  what is given up.
+
+Neither check now meets a real disk's flush latency before anything is published. Memory-backed
+storage does not survive a restart: copy the evidence to durable storage before removing such a
+root.
+
+## Bootstrap and restore drill
+
+```sh
+PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command python3 tests/postgres/harness.py --phase w1 --seed 20261105 --evidence "$PROVISIOND_HARNESS_ROOT/w1.json"
+```
+
+This single foreground command creates fresh private directories under the owned harness
+root, checks its entire ten-port slot before starting any server, bootstraps one primary and one authenticated
+synchronous standby, rebuilds the standby, verifies a physical backup, restores a post-backup
+fixture from archived WAL, explicitly promotes with components stopped, and tears down.
+Its exit status includes assertions and cleanup. Raw logs remain outside git; the optional
+`--evidence` path receives a sanitized manifest, with the harness root and checkout written as
+`<run-dir>` and `<repo>`. The cgroup, cap and required port-allocation checks refuse execution outside an
+isolated test allocation. See [scope](scope.md) for limits.
+
+## Connection checks
+
+The store connection/destination spike is exercised with:
+
+```sh
+PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command python3 tests/postgres/harness.py --phase checks --seed 20261105 --evidence "$PROVISIOND_HARNESS_ROOT/checks.json"
+```
+
+It uses the actual Rust client and ordinary bounded pools. The opt-in `store-probe` example is
+an orchestration fixture; the default gate compiles it without starting PostgreSQL. Credentials
+are generated per invocation and stay outside git. [Recorded results](../evidence/r2-final-checks.json)
+separate real server faults from focused identity-predicate fixtures.
+
+## Blocking tier
+
+Start the non-blocking warm-up in a capped unit when the packet begins. Run it again when
+the checkout or its build outputs change. Use the same private `CARGO_TARGET_DIR` for both
+commands:
+
+```sh
+nix develop --command bash tools/warm.sh
+PROVISIOND_HARNESS_PORT_BASE=25500 bash tools/blocking.sh
+```
+
+The blocking tier runs the complete Rust gate, the Python unit tests and `journey_smoke`
+with prepared artifacts. Missing or stale outputs produce an immediate error naming the
+warm-up command. A compiler attempt also fails the check. Run the blocking script in the
+capped unit with Bash, Python 3, and Nix available. It starts the offline Nix development
+shell under the same 120-second deadline as the checks and reports from script entry. When
+launching through a queue, pass the first request's Unix timestamp in
+`PROVISIOND_BLOCKING_REQUESTED` so queue time counts too.
+In the recorded development runs, cold warm-up took 137.9 seconds and warm blocking took
+36.3 seconds end to end.
+
+## Journeys
+
+Smoke boots the default binaries, enrols and funds a simulated tenant, settles one order,
+deletes it and verifies cleanup. The full journey
+adds a lost order reply followed by engine reconciliation, an API restart and ledger and
+commitment checks. It runs separately against the committed candidate:
+
+```sh
+PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command python3 tests/postgres/harness.py --phase journey --case journey_full --jobs 1
+```
+
+Use `--phase controls --case journey_controls --jobs 1` to check the journey's sensitivity.
+Each journey writes a manifest under its private root. An optional `--evidence` path should be
+fresh and outside the checkout.
+
+## Iteration check
+
+Run `tools/iteration.sh` and `tools/postgres.sh` detached against the exact candidate. Both
+remain required before merge. The iteration check runs the quick checks, Python units, W7,
+controls and the `journey_multi_provider` journey:
+
+```sh
+PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/iteration.sh --jobs 3 --seed 20261113 --evidence "$PROVISIOND_HARNESS_ROOT/iteration.json"
+```
+
+`--phase iteration` selects W7, controls and the journey phase in one harness invocation. W7 and
+controls share the workers; `journey_multi_provider` runs by itself after them. `tools/iteration.sh`
+adds the quick checks and Python units, reports every exit and elapsed time, and returns the
+first nonzero exit. It performs no automatic rerun.
+
+Keep the harness root on [memory-backed storage](#where-the-harness-root-lives), the project's
+standing way to run this check at three workers (D-85).
+
+A known
+checkout-deadline or timing-window failure gets one explicitly recorded rerun. The full suite
+still runs once before the PR, with the recorded rerun rule if needed, and may take longer than
+20 minutes. Both commands require the capped unit, private root and TMPDIR described above; use
+a private `CARGO_TARGET_DIR`.
+
+## Full suite
+
+Run the complete database, transactional-core and defect-control inventory before publication from fresh private directories:
+
+```sh
+PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/postgres.sh --jobs 1 --seed 20261113 --evidence "$PROVISIOND_HARNESS_ROOT/acceptance.json"
+```
+
+The full suite uses `--jobs N` (default 6, accepted range 1–50), with a single global worker
+bound across phases, W7 children and controls. Choose a ten-port-aligned base in 25500–25990
+that leaves room for all workers below 26000; base 25500 supports up to 50 workers. Every
+allocation checks all ten ports. The harness refuses if 25500–25999 overlaps the kernel's
+configured ephemeral range; it does not change that range. Mutable resources are isolated and
+selected timing-sensitive histories run exclusively. Before publication use 2–3 workers or
+serial execution; the final recorded run used `--jobs 1`.
+
+The aggregate manifest retains absolute paths in its child-command records. Redact identifying
+paths before sharing or committing it.
+
+The full suite performs bootstrap, replication loss/rebuild, physical backup/archive restore, connection and
+destination checks, sent-COMMIT cancellation/retention, warnings, lost replies, backend crash,
+primary restart, residual-backend and bounded-process-stop fixtures, retained-object deadline
+closure, caller-runtime shutdown, constructor cancellation/deadlines, the transactional core,
+the complete HTTP funding/create workflow, a default-feature workflow, W5 interruption scenarios,
+W7 recovery scenarios, forty-four defect controls, the `journey_multi_provider` journey (run by itself
+after the other phases), and cleanup. The parent accepts a failing control only with its
+exact exit code and intended assertion after observed fault activation. A scenario/setup/cleanup failure makes the command
+non-zero. The aggregate manifest requires all twelve phases (W1, checks, commits, regressions, corrections,
+core, workflow, W5, W6, W7, controls, journey). The default-feature check, `default-workflow`, is not
+a phase of its own there: its result is recorded under `workflow` as `default_workflow`, and its failure
+fails that phase. Each phase, and `default-workflow`, writes its own sanitized manifest and retains raw
+evidence under the private harness root.
+
+## Focused phases and cases
+
+### Commits, regressions and W5
+
+The `commits` and `regressions` phases can also run alone with the same harness options.
+`--phase w5` runs the complete interruption inventory; `--phase w5 --case w5_claim_reply`
+selects one boundary with the same allocation options. `--phase controls --case w5_controls`
+runs the five W5 sensitivity controls and the direct release-assertion probe. Focused manifests
+do not satisfy the complete 26-selector W5 inventory. The [W5 report](../evidence/w5/report.md)
+records the final ten-phase run, protected
+unchanged-runtime regressions, and completion-only COMMIT accounting. One checked, dedicated
+read-only engine observer attributes actual SyncRep spans; missing evidence stays charged.
+Observer loss can cause a conservative exhaustion exit, while a live transport withholding a
+COMMIT reply forever causes no accounting exit. Original stop bounds remain independent.
+This is selected historical W5 coverage, with the known limits in D-37–D-39.
+[W6](../evidence/w6/report.md) adds simulator reconciliation and deletion; deployment-wide saturation
+remains deferred to W8; local recovery incidents are described in
+[recovery](recovery.md).
+The protected unchanged-runtime comparisons are reproducible in the same private allocation with
+`nix develop --command python3 tests/postgres/w5_baseline.py --evidence <private-baseline-manifest>`.
+The runner exports the fixed base, overlays fixtures only and verifies runtime/dependency hashes
+before and after; it creates no branch or tag and leaves this checkout untouched.
+For a focused regression, use `--phase regressions --case session`, `--case transaction`,
+`--case runtime`, or `--case cancelled` (a read call or destination attempt dropped mid-flight). [Fresh acceptance and red/green results](../evidence/r2.md) distinguish the
+historical suites from coverage of both corrected lifetime defects. This local TCP spike disables
+TLS and runs no product components on a promoted/restored history. It demonstrates only the
+implemented subset. DB-10 saturation remains not run (W8).
+
+### Corrections and transactional core
+
+Focused commands use `--phase corrections --case verify_cancel`, `--phase core --case migrations`,
+`--case money`, `--case claims`, `--case generation`, `--case stops` or `--case external`.
+The additional core cases are `claim_cancel`, `defer_cancel`, `licensing_stop`, `outcome_stop`, `replacement_outcome`, `deadline`,
+`lock_observers`, `terminal_zero`, `terminal_capacity`, `loss_stop`, `queued_claim`, `displaced_record`, `surface`, `predispatch` and `startup`. They exercise caller cancellation,
+licensing SQL/retry/COMMIT stops, returned outcomes, actual autonomous deadline exits, concurrent
+lock observers, terminal guard refusals and capacity reuse, user stops after detected loss,
+engine-only methods, live dispatch position and real engine startup. Queued-entry checks hold the
+component mutex and pool separately across detection. Displaced-record checks withhold the
+original COMMIT reply past its deadline, including a later observer and lock loss. The concurrent
+observer check compares the earlier exact deadline/identity after fan-out registration.
+The replacement-outcome case holds A's verified return across B's claim, verifies A's own
+zero-row record and B's refusal without its own result, then settles B's distinct result once.
+Queued waits require one pending attempt with no precommit retry and actual checked-entry
+refusal. `--case queued_claim_pool --defect queued_claim_pool` isolates the pool defect;
+the canonical controls include both queued entry and pool windows.
+`--phase controls` runs all forty-four required defects. Each defect requires its exact phase/case;
+unknown or mismatched selectors exit nonzero before setup. The canonical command includes every
+control and accepts only its intended assertion failure after activation and successful cleanup.
+ENG-05 simulator reconciliation is recorded in W6. DB-10 deployment-wide saturation remains
+`not run` for W8. W5 demonstrates ENG-07's named create-record replication-freeze arm.
+[Historical W3 acceptance](../evidence/w3.md) retains its original tested source. The
+[defer cancellation supplement](../evidence/defer/report.md) records its seven-phase run,
+27 negative controls, original-runtime reproduction and claim-specific capacity return.
+
+### Customer workflow
+
+The focused keyed-retention regression is `--phase workflow --case w4_retention`; its four
+checks also run in the complete workflow phase. The [retention supplement](../evidence/retention-horizon/report.md)
+records the unchanged-baseline failure, fixed outcomes and tested limits.
+
+[W4 local workflow evidence](../evidence/w4/report.md) records the nine-phase acceptance run,
+30 activated sensitivity controls, 32 original-runtime regression arms and three tooling regressions
+(startup cleanup, concurrent simulator resource retention and search during creation). The focused preflight case is
+`--phase workflow --case w4_preflight`; its
+`w4_restart_error` and `w4_stop_error` selectors isolate the existing restart and survived-stop arms.
+These cases check complete operation errors through authenticated detail and list HTTP reads.
+The restart selector also interrupts a create after acknowledged licensing and checks that
+its reconciliation-pending error and operation view both return `retryable: false`.
+The `--phase workflow --case w4_simulator` selector forces two separate-process HTTP orders through
+overlapping acceptance/allocation, checks their four effect stages, and retains both resources through
+simulator restart and durable replay. It also holds an active search iterator while another order
+creates its resource, then checks both HTTP responses and live/replayed search/get associations.
+Search filters a snapshot copied under the existing simulator lock. The complete runner includes both cases.
+This is a simulator-only pre-conformance subset; the report identifies the tested source and limits.
+
+The focused `--phase workflow --case w4_expiry` selector uses default-feature binaries to
+exercise deletion of a pending tenant after successful authentication and before request
+serialization. It checks the exact 401 refusal, service and periodic-task liveness, session/lock
+release, no invented business effects, valid deposits and replay/suspension ordering. The same
+case runs in the complete workflow. [Expiry evidence](../evidence/expiry/report.md) records the
+original-runtime red and fixed-runtime green.
+
+The focused `--phase workflow --case w4_lock_dispatch` selector runs the real executable with an
+active worker and a claim held in PostgreSQL `SyncRep`, then loses only the lifetime-lock session.
+It also checks late and empty claim replies during the original record drain. Lock observation
+continues independently of dispatch, with sent transactions retained until their reply, transport
+death or process exit. The `--case w4_search_error` selector checks seven accepted verification
+failures, retained provider identifiers in stored errors and authenticated detail/list reads,
+open reserves and unchanged evidence across ordinary restart. Identifiers remain evidence for an
+unresolved outcome. Both selectors run in the complete canonical workflow.
+
+The `--phase workflow --case w4_verify_stop` selector checks survived cancellation during an
+accepted create's pending search and confirming get. Use `w4_search_stop` or `w4_get_stop` to
+isolate either window. Only the exact idle lifetime-lock session is terminated; the provider
+request stays held through acknowledged cut-off recording and autonomous engine exit. Stored
+errors and authenticated detail/list reads retain learned identifiers, accepted knowledge,
+frozen terms and the open reserve across ordinary successor startup, with no second purchase.
+Both windows also run in the complete canonical workflow. These are additional checks of the
+existing identifier correction, with no new runtime defect established.
+
+### Reconciliation and deletion (W6)
+
+`--phase w6` runs all 40 required groups; a focused `--case` cannot satisfy aggregate acceptance.
+`--phase controls --case w6_controls` runs the four new exact-assertion controls. The
+[W6 report](../evidence/w6/report.md) records the final eleven-phase command, unchanged-base
+regressions, source protection and explicit limits.

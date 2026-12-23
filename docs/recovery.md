@@ -9,7 +9,8 @@ source, commands, results and untested arms. The final serial committed-source v
 ## Prerequisites and event classification
 
 Use the required capped foreground unit, a fresh private harness root, fresh credentials and an
-exclusive free ten-port slot, as described in [README](../README.md). Keep all raw logs, databases,
+exclusive free ten-port slot, as described in
+[local tests](testing.md#before-you-start). Keep all raw logs, databases,
 WAL, backups and builds under that invocation's root. Credentials never enter git. Only owned
 process IDs and exact owned directories may be stopped or removed. Keep a complete component
 inventory and exclusive control of their launch/data paths throughout the event.
@@ -226,6 +227,31 @@ Different-person and before-first-customer-payment rehearsal, production fencing
 domains, production recovery bounds/alarms and general billing/provider conformance remain `not
 run`, owned by the deployment operator or deferred work. Never use this local automated rehearsal
 as their discharge. W8 adds the saturation procedure below; W9–W11 remain outside this procedure.
+
+## Implemented scope and evidence
+
+This procedure covers the exercised local stop/fence, physical backup,
+replacement-standby, incident-entry and continuation sequence (STO-54/56). Every promotion enters
+this procedure, including lossless promotion. Ordinary process or intact-primary restart without
+an open incident remains ordinary; rebuilding only the standby creates no incident.
+
+The separate `recovery` binary establishes a retained event ID with an acknowledged transaction,
+reports possible-loss unknowns, prepares the pre-lock phase, records parent dispositions and closes
+only when every current prerequisite holds. The engine keeps its generation-only first write.
+The API replays both simulated rails before marking step 3 and opening its listener, invalidates
+spending credentials, and skips deposit derivation forward. Recovery credentials can issue a fresh
+token; a repeated key returns `409 credential_already_replaced` and never a stored bearer response.
+
+Wall-clock grace selectively defers system cancellations, TTL and operation retention; it does not
+block caller deletion, reconciliation or payments. Funding-only grace additionally counts retained
+rate-present time, independently per currency. The controlled rate input and historical readers use
+one stamped fixture history. General rate estimation and periodic billing remain deferred.
+
+[W7 evidence](../evidence/w7/report.md) separates tested arms, sensitivity controls and
+remaining operator prerequisites. The final serial run exited 0 for the fast gate,
+units and all twelve phases; the earlier three-worker failure remains recorded. Neither finite
+loss-bound certificates nor address non-reuse under unbounded rollback are demonstrated. Different-person/before-first-payment rehearsal and production fencing remain
+operator-owned. No real providers or funds are authorized.
 
 ## Saturation recovery on unchanged history
 
