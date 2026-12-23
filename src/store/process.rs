@@ -297,8 +297,9 @@ mod tests {
 
     /// D-119: a stop that fails at its bound leaves the store writers registered, so the exit
     /// that must follow still waits for their events. The store's sink waits for a gate the
-    /// test opens only after the stop, so the stop's flush always reaches the bound, while the
-    /// empty supervisor's drain has the whole bound; it then takes 100 ms an event.
+    /// test opens only after the stop, so the stop's flush always reaches the bound; it then
+    /// takes 100 ms an event. The stop begins only once the supervisor has run a task and the
+    /// sink is at its gate, so the empty supervisor's drain has the whole bound.
     #[tokio::test]
     async fn a_failed_stop_leaves_the_store_writers_to_the_exit() {
         let (sink, _) = recording(Duration::ZERO);
@@ -306,10 +307,12 @@ mod tests {
         // Dropping the sender opens the gate: every wait on it then returns at once.
         let (gate, opened) = std::sync::mpsc::channel::<()>();
         let opened = Mutex::new(opened);
+        let (entering, entered) = std::sync::mpsc::channel();
         let (record, log) = recording(Duration::from_millis(100));
         let store = sink_store(
             &process,
             Arc::new(move |event| {
+                let _ = entering.send(());
                 let _ = opened.lock().unwrap().recv();
                 record(event)
             }),
@@ -319,7 +322,16 @@ mod tests {
         }
         drop(store);
         let process = Arc::get_mut(&mut process).unwrap();
+        let ran = process.run(async {}).await;
+        let entered = entered.recv_timeout(Duration::from_secs(5));
         let stopped = process.shutdown(Duration::from_secs(1)).await;
+        // A drain that missed the bound leaves the supervisor thread in place, told to stop.
+        // Join it before any assertion: dropping the process with it aborts the test binary.
+        if let Some(supervisor) = process.thread.take() {
+            supervisor.join().unwrap();
+        }
+        ran.unwrap();
+        entered.unwrap();
         assert_eq!(
             stopped.map_err(|e| e.to_string()),
             Err("trace output not written at process stop bound".into())

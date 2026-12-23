@@ -7997,9 +7997,12 @@ handle only once every flush has succeeded. After a failed stop the handle stays
 and `Process::exit` waits for every registered writer within its one 500 ms bound
 (`Process::flush_for_exit`, `Writer::flush_all_blocking`).
 `a_failed_stop_leaves_the_store_writers_to_the_exit` gives a store five events and a sink that
-waits for a gate before it takes 100 ms an event, stops with a 1 s bound, so the empty
-supervisor's drain always fits and the flush always reaches the bound, and requires the flush's
-error, "trace output not written at process stop bound". It then opens the gate and runs the
+waits for a gate before it takes 100 ms an event. Once the supervisor has run a task and the
+sink is at its gate, it stops with a 1 s bound, so the empty supervisor's drain has the whole
+bound and the flush always reaches it, and requires the flush's error, "trace output not written
+at process stop bound". It joins a supervisor that a failed stop left in place before it asserts
+anything: with a 1.2 s task on the supervisor the test now fails at that assertion, where without
+the join it aborted the test binary. It then opens the gate and runs the
 exit's flush: when the stop took the writers out of the registry, the flush found none and
 returned with none of the five events written; now all five are written. Its earlier form
 stopped with a 50 ms bound and accepted any error, so a drain slower than the bound returned
