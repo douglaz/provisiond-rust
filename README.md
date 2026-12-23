@@ -15,8 +15,10 @@ history and one place to stop spending. This is the Rust implementation of the
 
 - **Paid provisioning from start to finish.** Enrol, fund a balance through a deposit, order a machine
   and delete it over HTTP. Deposits credit the amount that actually settled.
-- **Safe retries.** Repeat a request with the same idempotency key after a lost reply and you get
-  the same operation back, not a second machine.
+- **Safe retries.** After a lost reply, repeat the same create or delete with the same idempotency
+  key and you get the original operation back, not a second machine. A settled operation stays
+  replayable for its [retention horizon](docs/local-prototype.md#operation-replay-and-retention);
+  after that, the same request returns `410 gone` and still buys nothing.
 
 **For operators**
 
@@ -63,7 +65,9 @@ The gate is the same script CI runs on every pull request. It ends with
 
 To watch an order go through (enrol, fund, order, delete, clean up) against real PostgreSQL, set up
 the private directories and capped unit in [local tests](docs/testing.md#before-you-start), then run
-the [blocking tier](docs/testing.md#blocking-tier).
+the [blocking tier](docs/testing.md#blocking-tier). Its smoke journey also needs two things from the
+host: `ss` (from iproute2) on `PATH`, which the development shell does not supply, and at least
+60 GiB free on `/`.
 
 ### Entry points
 
@@ -84,10 +88,11 @@ needs.
 |---|---|
 | `bash tools/check.sh` | Every change; needs no database |
 | `bash tools/warm.sh`, then `bash tools/blocking.sh` | A quick order journey on real PostgreSQL |
-| `bash tools/iteration.sh` | Recovery and defect-control checks while you iterate |
+| `bash tools/iteration.sh --jobs 3` | Recovery, defect controls and the multi-provider journey while you iterate |
 | `bash tools/postgres.sh` | The full suite, before each pull request |
 
-All but the first need the setup in [local tests](docs/testing.md).
+All but the first need the setup in [local tests](docs/testing.md). Run the last two with the harness
+root on [memory-backed storage](docs/testing.md#where-the-harness-root-lives).
 
 ## Documentation
 

@@ -16,6 +16,15 @@ harness](../tests/postgres/harness.py) checks both before it starts anything. Ex
 the path of an existing private directory outside `/tmp` as well. Choose a free port allocation and keep new evidence
 under the private harness root so a drill does not overwrite the recorded acceptance manifests.
 
+Every journey also checks the host before it boots. This covers the smoke journey in the
+[blocking tier](#blocking-tier) and the multi-provider journey in the iteration check and the full
+suite:
+
+- `ss` (from iproute2) must be on `PATH`. The development shell does not supply it, so the host must;
+  without it the journey fails before it starts anything.
+- `/` must have at least 60 GiB free, wherever the harness root lives. With less, the journey refuses
+  to start.
+
 ### Where the harness root lives
 
 The project runs both the per-iteration check and the full suite with the private harness root on
@@ -104,14 +113,15 @@ fresh and outside the checkout.
 ## Iteration check
 
 Run `tools/iteration.sh` and `tools/postgres.sh` detached against the exact candidate. Both
-remain required before merge. The iteration check runs the quick checks, Python units, W7
-and controls together:
+remain required before merge. The iteration check runs the quick checks, Python units, W7,
+controls and the `journey_multi_provider` journey:
 
 ```sh
 PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/iteration.sh --jobs 3 --seed 20261113 --evidence "$PROVISIOND_HARNESS_ROOT/iteration.json"
 ```
 
-`--phase iteration` selects W7 and controls in one harness invocation. `tools/iteration.sh`
+`--phase iteration` selects W7, controls and the journey phase in one harness invocation. W7 and
+controls share the workers; `journey_multi_provider` runs by itself after them. `tools/iteration.sh`
 adds the quick checks and Python units, reports every exit and elapsed time, and returns the
 first nonzero exit. It performs no automatic rerun.
 
@@ -148,11 +158,14 @@ destination checks, sent-COMMIT cancellation/retention, warnings, lost replies, 
 primary restart, residual-backend and bounded-process-stop fixtures, retained-object deadline
 closure, caller-runtime shutdown, constructor cancellation/deadlines, the transactional core,
 the complete HTTP funding/create workflow, a default-feature workflow, W5 interruption scenarios,
-W7 recovery scenarios, forty-four defect controls, and cleanup. The parent accepts a failing control only with its
+W7 recovery scenarios, forty-four defect controls, the `journey_multi_provider` journey (run by itself
+after the other phases), and cleanup. The parent accepts a failing control only with its
 exact exit code and intended assertion after observed fault activation. A scenario/setup/cleanup failure makes the command
 non-zero. The aggregate manifest requires all twelve phases (W1, checks, commits, regressions, corrections,
-core, workflow, default-workflow, W5, W6, W7, controls);
-each writes its own sanitized manifest and retains raw evidence under the private harness root.
+core, workflow, W5, W6, W7, controls, journey). The default-feature check, `default-workflow`, is not
+a phase of its own there: its result is recorded under `workflow` as `default_workflow`, and its failure
+fails that phase. Each phase, and `default-workflow`, writes its own sanitized manifest and retains raw
+evidence under the private harness root.
 
 ## Focused phases and cases
 

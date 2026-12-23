@@ -37,7 +37,9 @@ not a production deployment configuration.
 only for a supported database. Ordinary `api` also requires a local parameter file
 (`PROVISIOND_LOCAL_PARAMETERS`), an explicit loopback listener (`PROVISIOND_API_LISTEN`) and
 the independent rail simulator (`PROVISIOND_RAIL_SIMULATOR`). Ordinary `engine` requires the
-independent provider simulator (`PROVISIOND_PROVIDER_SIMULATOR`), advances the generation,
+independent provider simulator (`PROVISIOND_PROVIDER_SIMULATOR`) and also loads the local parameter
+file (`PROVISIOND_LOCAL_PARAMETERS`), refusing a missing or invalid one before it takes its startup
+lock. It then advances the generation,
 performs the ordinary restart pass, dispatches queued creates/deletes, reconciles evidence and
 monitors its lifetime lock.
 Missing local configuration refuses startup. Only the isolated test profile is supported.
@@ -66,7 +68,9 @@ The customer subset supports enrolment token issuance, enrolment and status; dep
 detail; assigned providers and offers; create and acknowledged delete; machine and operation list/detail;
 balance and optional commitments; and customer OPTIONS. Recovery-token replacement is supported by `POST /v1/recovery/revoke`; other customer
 mutations remain unsupported. Operator-only routes stay hidden on this listener, including preflight. Fleet callers should poll `GET /v1/operations?terminal=false`, plus balance and machines,
-at the server's advertised cadence. Use the same idempotency key after a lost reply. A fresh key
+at the server's advertised cadence. Use the same idempotency key after a lost reply, within the
+[retention horizon](#operation-replay-and-retention): once a settled operation expires, a matching
+replay returns `410 gone`. A fresh key
 creates a fresh operation and can buy a second machine; `needs_reconciliation` is never an invitation
 to buy again. Reconciliation searches exact retained evidence and never repeats the purchase.
 

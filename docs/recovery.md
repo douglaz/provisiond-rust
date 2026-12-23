@@ -248,7 +248,7 @@ rate-present time, independently per currency. The controlled rate input and his
 one stamped fixture history. General rate estimation and periodic billing remain deferred.
 
 [W7 evidence](../evidence/w7/report.md) separates tested arms, sensitivity controls and
-remaining operator prerequisites. The final serial run on `f302686` exited 0 for the fast gate,
+remaining operator prerequisites. The final serial run exited 0 for the fast gate,
 units and all twelve phases; the earlier three-worker failure remains recorded. Neither finite
 loss-bound certificates nor address non-reuse under unbounded rollback are demonstrated. Different-person/before-first-payment rehearsal and production fencing remain
 operator-owned. No real providers or funds are authorized.
