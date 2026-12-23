@@ -1,0 +1,1708 @@
+{
+  "schema_version": 3,
+  "description": "Simulator scenarios by lifecycle class. Each claim names the one conformance-map row it rests on and the exact passing witnesses a recorded run must contain, and shows an arm of the item, never the whole. whole_items lists the items whose every map row has its own scenario and witnesses here; none has yet. A scenario also declares the records other than passes, the non-zero exits, the timeouts and the quoted failing states that its command always makes, each by child scenario, and by event and field or by command, arguments and number. A command listed without a max_count may fail once; in its arguments a * stands for any text. The polls of a server that is still starting need no entry.",
+  "lifecycle_classes": [
+    "payment_and_funding",
+    "provisioning",
+    "crash_and_failover",
+    "billing_quarantine_and_solvency",
+    "termination",
+    "orphan_cleanup",
+    "ledger_audit"
+  ],
+  "owner_gated_real_account_items": [
+    {
+      "id": "CNF-147",
+      "reason": "ADR-0049 / OVR-20(c): requires a real provider machine end-to-end; cannot be demonstrated on a simulator."
+    },
+    {
+      "id": "CNF-180",
+      "reason": "ADR-0049 / PRV-34 / OVR-20(c): correlator round-trip requires a real provider order; test mode does not populate transaction listings."
+    },
+    {
+      "id": "CNF-181",
+      "reason": "ADR-0049 / OVR-20(c): auction-channel automatic resolution depends on CNF-180's real-order path."
+    },
+    {
+      "id": "CNF-182",
+      "reason": "ADR-0049 / PRV-34 / OVR-20(c): live provider API test-mode order refusal check requires the live provider API."
+    },
+    {
+      "id": "CNF-321",
+      "reason": "ADR-0049 / OVR-20(c): 61-minute hourly machine run and provider invoice rounding check requires a real provider invoice."
+    }
+  ],
+  "whole_items": [],
+  "scenarios": [
+    {
+      "id": "pay_first_and_spend_ceilings",
+      "lifecycle_class": "payment_and_funding",
+      "title": "Pay-first invoice ceilings, throttle terms, single-source EUR basis, UTC day and month ceilings, and the stop lever",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_lnvps_journey.py",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_stop_lever_refuses_queued_simulator_order",
+        "test_internal_pilot_custom_eur_order",
+        "test_internal_pilot_eur_keep_retains_runway",
+        "test_throttle_terms_change_before_claim_refuses_before_key_upload",
+        "test_internal_pilot_custom_eur_refuses_invoice_above_either_cap",
+        "test_internal_pilot_eur_late_delivery_deficiency",
+        "test_internal_pilot_paid_loss_without_invoice_reply",
+        "test_cnf381_startup_validates_both_ceilings",
+        "test_cnf381_day_boundary_and_concurrent_decisions",
+        "test_cnf381_gross_survives_unpaid_expiry_and_absent",
+        "test_cnf381_gross_survives_payment_debit_refund_and_delete_credit",
+        "test_cnf382_month_boundary_retention_and_restart",
+        "test_cnf382_lossless_promotion_refuses_while_incident_open",
+        "test_cnf382_disabling_after_claim_records_refused"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-55",
+          "map_arm": "`test_stop_lever_refuses_queued_simulator_order`",
+          "witnesses": [
+            "test_stop_lever_refuses_queued_simulator_order"
+          ]
+        },
+        {
+          "id": "CNF-377",
+          "map_arm": "`test_internal_pilot_custom_eur_order` checks the listed bound",
+          "witnesses": [
+            "test_internal_pilot_custom_eur_order"
+          ]
+        },
+        {
+          "id": "CNF-378",
+          "map_arm": "`test_throttle_terms_change_before_claim_refuses_before_key_upload`",
+          "witnesses": [
+            "test_internal_pilot_custom_eur_order",
+            "test_internal_pilot_eur_keep_retains_runway",
+            "test_throttle_terms_change_before_claim_refuses_before_key_upload"
+          ]
+        },
+        {
+          "id": "CNF-379",
+          "map_arm": "`test_internal_pilot_custom_eur_refuses_invoice_above_either_cap`",
+          "witnesses": [
+            "test_internal_pilot_custom_eur_refuses_invoice_above_either_cap"
+          ]
+        },
+        {
+          "id": "CNF-380",
+          "map_arm": "journeys replace the provider rate before claim and before recovery",
+          "witnesses": [
+            "test_internal_pilot_custom_eur_order",
+            "test_internal_pilot_eur_late_delivery_deficiency",
+            "test_internal_pilot_paid_loss_without_invoice_reply"
+          ]
+        },
+        {
+          "id": "CNF-381",
+          "map_arm": "`PilotSpendTests.test_cnf381_*`",
+          "witnesses": [
+            "test_cnf381_startup_validates_both_ceilings",
+            "test_cnf381_day_boundary_and_concurrent_decisions",
+            "test_cnf381_gross_survives_unpaid_expiry_and_absent",
+            "test_cnf381_gross_survives_payment_debit_refund_and_delete_credit"
+          ]
+        },
+        {
+          "id": "CNF-382",
+          "map_arm": "`PilotSpendTests.test_cnf382_*`",
+          "witnesses": [
+            "test_cnf382_month_boundary_retention_and_restart",
+            "test_cnf382_lossless_promotion_refuses_while_incident_open",
+            "test_cnf382_disabling_after_claim_records_refused"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "overload_and_lost_reply_replay",
+      "lifecycle_class": "payment_and_funding",
+      "title": "A held COMMIT refuses a new key at checkout and lets the old key recover its lost reply",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_overload --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-overload-new-and-lost-reply-old-key"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-299",
+          "map_arm": "held sent-COMMIT new-key refusal before BEGIN",
+          "witnesses": [
+            "W4-overload-new-and-lost-reply-old-key"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "multi_provider_selection",
+      "lifecycle_class": "payment_and_funding",
+      "title": "Merged catalogue and create admission over two provider accounts (CNF-383 and CNF-384 do not apply to a single-account pilot)",
+      "command": "python3 tests/postgres/harness.py --phase journey --case journey_multi_provider --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "none",
+      "default_evidence": null,
+      "witnesses": [
+        "journey_multi_provider"
+      ],
+      "partial_claims": [],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "create_interruptions",
+      "lifecycle_class": "provisioning",
+      "title": "Create interruption inventory: retained checkouts, process death, connection check, generation refusal and COMMIT accounting",
+      "command": "python3 tests/postgres/harness.py --phase w5 --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w5_accounting_reply",
+        "w5_accounting_syncrep",
+        "w5_accounting_mixed",
+        "w5_accounting_unavailable",
+        "w5_accounting_mismatch",
+        "w5_accounting_reconnect",
+        "w5_accounting_stop",
+        "w5_accounting_failure_run",
+        "w5_retained_checkouts",
+        "w5_connection_check",
+        "w5_generation_record",
+        "w5_process_death"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-294",
+          "map_arm": "`w5_accounting_reply`, `w5_accounting_syncrep`",
+          "witnesses": [
+            "w5_accounting_reply",
+            "w5_accounting_syncrep",
+            "w5_accounting_mixed",
+            "w5_accounting_unavailable",
+            "w5_accounting_mismatch",
+            "w5_accounting_reconnect",
+            "w5_accounting_stop",
+            "w5_accounting_failure_run"
+          ]
+        },
+        {
+          "id": "CNF-299",
+          "map_arm": "`w5_retained_checkouts`",
+          "witnesses": [
+            "w5_retained_checkouts"
+          ]
+        },
+        {
+          "id": "CNF-365",
+          "map_arm": "`w5_connection_check`",
+          "witnesses": [
+            "w5_connection_check"
+          ]
+        },
+        {
+          "id": "CNF-367",
+          "map_arm": "`w5_generation_record`",
+          "witnesses": [
+            "w5_generation_record"
+          ]
+        },
+        {
+          "id": "CNF-373",
+          "map_arm": "`w5_process_death`",
+          "witnesses": [
+            "w5_process_death"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {"command": "core-probe", "arguments": "", "exit_status": 71},
+          {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U observer -d postgres", "exit_status": 2}
+        ],
+        "events": [
+          {"event": "verification_stop_handoff_observed", "field": "engine_exit", "exit_status": 1},
+          {"event": "w5_accounting_activated", "field": "engine_exit", "exit_status": 1},
+          {"event": "w5_accounting_activated", "field": "engine_exit", "exit_status": 71},
+          {"event": "w5_backoff_budget_observed", "field": "probe_exit", "exit_status": 71},
+          {"event": "w5_causal_trace", "field": "replacement_attempts[].exit_status", "exit_status": 1},
+          {"event": "w5_connection_check_activated", "field": "exit_status", "exit_status": 1},
+          {"event": "w5_contention_activated", "field": "engine_exit", "exit_status": 1},
+          {"event": "w5_engine_crash", "field": "exit_status", "exit_status": -9},
+          {"event": "w5_first_stop_after_return", "field": "engine_exit", "exit_status": 1},
+          {"event": "w5_generation_after_lost_commit", "field": "engine_exit", "exit_status": 1},
+          {"event": "w5_generation_observed", "field": "engine_exit", "exit_status": 1},
+          {"event": "w5_later_stop_activated", "field": "engine_exit", "exit_status": 1},
+          {"event": "w5_lock_loss_activated", "field": "engine_exit", "exit_status": 1},
+          {"event": "w5_lock_loss_activated", "field": "engine_exit", "exit_status": 71},
+          {"event": "w5_process_death_activated", "field": "replacements[].exit_status", "exit_status": 1},
+          {"event": "w5_process_exit", "field": "exit_status", "exit_status": 1},
+          {"event": "w5_process_exit", "field": "exit_status", "exit_status": 71},
+          {"event": "w5_remote_pending_after_exit", "field": "engine_exit", "exit_status": 1},
+          {"event": "w8_fresh_observer_refused", "field": "exit_status", "exit_status": 2},
+          {"event": "w8_saturation_quiesced", "field": "api_exit", "exit_status": -15}
+        ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "client_observation", "field": "message.ok", "value": "false"},
+        {"event": "operation_http_error_observed", "field": "views.detail.status", "value": "failed"},
+        {"event": "operation_http_error_observed", "field": "views.list.status", "value": "failed"},
+        {"event": "w5_causal_trace", "field": "predecessor_status", "value": "failed"},
+        {"event": "w5_causal_trace", "field": "replacement_attempts[].connection_check_passed", "value": "false"},
+        {"event": "w5_causal_trace", "field": "snapshot.operation.status", "value": "failed"},
+        {"event": "w5_generation_after_lost_commit", "field": "unchanged_rows.operation.status", "value": "failed"},
+        {"event": "w5_lock_record_retry", "field": "returned_outcome", "value": "false"},
+        {"event": "w5_process_death_activated", "field": "replacements[].connection_check_passed", "value": "false"},
+        {"event": "w5_settlement_reply_loss_activated", "field": "original.operation.status", "value": "failed"},
+        {"event": "w5_stop_record_committed_unobserved", "field": "state.operation.status", "value": "failed"},
+        {"event": "w5_successor", "field": "snapshot.operation.status", "value": "failed"},
+        {"event": "w5_successor", "field": "status", "value": "failed"}
+      ]
+    },
+    {
+      "id": "channel_search_reconciliation",
+      "lifecycle_class": "provisioning",
+      "title": "An ambiguous create is searched over both channels before any match or absence is accepted",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_channels --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_channels"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-84",
+          "map_arm": "both channels and exact local attribution",
+          "witnesses": [
+            "w6_channels"
+          ]
+        },
+        {
+          "id": "CNF-85",
+          "map_arm": "both channels and exact local attribution",
+          "witnesses": [
+            "w6_channels"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "provisioning_full_journey",
+      "lifecycle_class": "provisioning",
+      "title": "One order through a lost reply, engine restart, API restart and delete (the map binds no CNF item to it)",
+      "command": "python3 tests/postgres/harness.py --phase journey --case journey_full --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "none",
+      "default_evidence": null,
+      "witnesses": [
+        "journey_full"
+      ],
+      "partial_claims": [],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "commit_lifecycle",
+      "lifecycle_class": "crash_and_failover",
+      "title": "State-changing COMMITs wait for the designated standby through cancellation, process death and crashes",
+      "command": "python3 tests/postgres/harness.py --phase commits --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "DB-01",
+        "DB-01-independent-client-pools",
+        "DB-04-backend",
+        "DB-04-primary",
+        "DB-03",
+        "DB-02-timeout_request",
+        "DB-02-drop_request",
+        "DB-02-cancel_worker"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-296",
+          "map_arm": "DB-01: Designated standby unavailable",
+          "witnesses": [
+            "DB-01",
+            "DB-01-independent-client-pools"
+          ]
+        },
+        {
+          "id": "CNF-365",
+          "map_arm": "DB-04: Backend crash and automatic primary reinitialization",
+          "witnesses": [
+            "DB-04-backend",
+            "DB-04-primary"
+          ]
+        },
+        {
+          "id": "CNF-373",
+          "map_arm": "DB-03: Client process exits during `SyncRep`",
+          "witnesses": [
+            "DB-03"
+          ]
+        }
+      ],
+      "expected_negative_controls": [
+        {
+          "test": "retention-defect-control",
+          "exit_status": 42
+        },
+        {
+          "test": "warning-defect-control",
+          "exit_status": 43
+        }
+      ],
+      "allowed_non_target_not_run": [
+        {
+          "test": "DB-10",
+          "reason": "full capacity, saturation, retry and recovery belong to W8; no claim here rests on it"
+        }
+      ],
+      "expected_nonzero_exits": {
+        "commands": [
+          {"command": "store-probe", "arguments": "", "exit_status": 42},
+          {"command": "store-probe", "arguments": "", "exit_status": 43},
+          {"command": "store-probe", "arguments": "", "exit_status": 74},
+          {"command": "store-probe", "arguments": "", "exit_status": 75},
+          {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U administrator -d postgres", "exit_status": 2, "until_success": true}
+        ],
+        "events": [
+          {"event": "residual_backend_observed", "field": "client_exit_status", "exit_status": 74}
+        ],
+        "timeouts": [],
+        "records": {
+          "bounded-process-stop": 75
+        }
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "client_observation", "field": "message.ok", "value": "false"}
+      ]
+    },
+    {
+      "id": "connection_checks",
+      "lifecycle_class": "crash_and_failover",
+      "title": "Connection checks refuse a missing, duplicate, non-designated or misidentified standby and re-check destinations",
+      "command": "python3 tests/postgres/harness.py --phase checks --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "fresh-pooled-settings-and-idle-check",
+        "DB-05-zero",
+        "DB-05-duplicate",
+        "DB-05-non-designated",
+        "DB-05-wrong-identity",
+        "DB-06",
+        "DB-07",
+        "DB-09"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-56",
+          "map_arm": "DB-05: Fresh settings/designated-name negatives",
+          "witnesses": [
+            "fresh-pooled-settings-and-idle-check",
+            "DB-05-zero",
+            "DB-05-duplicate",
+            "DB-05-non-designated",
+            "DB-05-wrong-identity"
+          ]
+        },
+        {
+          "id": "CNF-365",
+          "map_arm": "DB-06: Destination read follows the connection check's old target",
+          "witnesses": [
+            "DB-06",
+            "DB-07",
+            "DB-09"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U app -d postgres", "exit_status": 3, "max_count": 4},
+          {"command": "pg_receivewal", "arguments": "--no-loop --synchronous -D * -d 'host=127.0.0.1 port=* user=observer application_name=provisiond_sync'", "exit_status": 1}
+        ],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "client_observation", "field": "message.ok", "value": "false"}
+      ]
+    },
+    {
+      "id": "connection_check_message",
+      "lifecycle_class": "crash_and_failover",
+      "title": "The connection check completes a record cut at its flush target with one message, in all seven arms",
+      "command": "python3 tests/postgres/harness.py --phase corrections --case check_message --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "partial-record",
+        "deposit-cut",
+        "message-ack",
+        "message-paused",
+        "message-cancelled",
+        "message-decided",
+        "message-stalled-trace"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-389",
+          "map_arm": "Corrections `check_message`, all seven arms",
+          "witnesses": [
+            "partial-record",
+            "deposit-cut",
+            "message-ack",
+            "message-paused",
+            "message-cancelled",
+            "message-decided",
+            "message-stalled-trace"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "client_observation", "field": "message.ok", "value": "false"}
+      ]
+    },
+    {
+      "id": "startup_generation_fence",
+      "lifecycle_class": "crash_and_failover",
+      "title": "An engine from an older startup generation cannot write, and an advance waits for held work",
+      "command": "python3 tests/postgres/harness.py --phase core --case generation --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "ENG-01"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-367",
+          "map_arm": "ENG-01: Old engine attempts a write after generation advance",
+          "witnesses": [
+            "ENG-01"
+          ]
+        },
+        {
+          "id": "CNF-368",
+          "map_arm": "ENG-01: Old engine attempts a write after generation advance",
+          "witnesses": [
+            "ENG-01"
+          ]
+        },
+        {
+          "id": "CNF-369",
+          "map_arm": "ENG-01: Old engine attempts a write after generation advance",
+          "witnesses": [
+            "ENG-01"
+          ]
+        },
+        {
+          "id": "CNF-370",
+          "map_arm": "ENG-01: Old engine attempts a write after generation advance",
+          "witnesses": [
+            "ENG-01"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {"command": "core-probe", "arguments": "", "exit_status": 71, "max_count": 21},
+          {"command": "engine", "arguments": "", "exit_status": 1, "max_count": 4},
+          {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U app -d postgres", "exit_status": 3}
+        ],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "client_observation", "field": "message.ok", "value": "false"}
+      ]
+    },
+    {
+      "id": "startup_lock_loss",
+      "lifecycle_class": "crash_and_failover",
+      "title": "Losing the startup lock cancels execution and leaves a pending stop record at its own bound",
+      "command": "python3 tests/postgres/harness.py --phase core --case stops --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "ENG-02",
+        "stop-record-exits"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-366",
+          "map_arm": "ENG-02: Startup-lock session lost",
+          "witnesses": [
+            "ENG-02"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {"command": "core-probe", "arguments": "", "exit_status": 71, "max_count": 4}
+        ],
+        "events": [
+          {"event": "lock_loss_records_observed", "field": "exit_status", "exit_status": 71},
+          {"event": "stop_record_exit_observed", "field": "exit_status", "exit_status": 71},
+          {"event": "store_retry_bound_observed", "field": "exit_status", "exit_status": 71}
+        ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "client_observation", "field": "message.ok", "value": "false"}
+      ]
+    },
+    {
+      "id": "external_call_isolation",
+      "lifecycle_class": "crash_and_failover",
+      "title": "No provider or rail call runs while a store transaction is open",
+      "command": "python3 tests/postgres/harness.py --phase core --case external --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "ENG-08"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-298",
+          "map_arm": "ENG-08: External call while a store transaction is open",
+          "witnesses": [
+            "ENG-08"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "client_observation", "field": "message.ok", "value": "false"}
+      ]
+    },
+    {
+      "id": "offline_release_and_migrations",
+      "lifecycle_class": "crash_and_failover",
+      "title": "Schema migration, reconnect refusal and binary compatibility arms of the offline release",
+      "command": "python3 tests/postgres/harness.py --phase core --case migrations --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "REL-02",
+        "schema-retention-constraints"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-57",
+          "map_arm": "REL-02: Old binary does not support current schema/semantics",
+          "witnesses": [
+            "REL-02"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {"command": "api", "arguments": "--check-schema", "exit_status": 1, "max_count": 9},
+          {"command": "api", "arguments": "", "exit_status": 1},
+          {"command": "engine", "arguments": "--check-schema", "exit_status": 1, "max_count": 9},
+          {"command": "migrate", "arguments": "", "exit_status": 1, "max_count": 9},
+          {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U migrator -d postgres", "exit_status": 3, "max_count": 6}
+        ],
+        "events": [
+          {"event": "migration_connection_failure_observed", "field": "exit_status", "exit_status": 1},
+          {"event": "migration_failure_atomicity_observed", "field": "exit_status", "exit_status": 1},
+          {"event": "migration_uncertain_observed", "field": "exit_status", "exit_status": 1},
+          {"event": "w8_ddl_transport_failure_observed", "field": "exit_status", "exit_status": 1}
+        ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "startup_wait_and_restart_journeys",
+      "lifecycle_class": "crash_and_failover",
+      "title": "Kill points, the startup wait per provider account and the startup summary",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_restart_journey.py",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_only_the_accounts_own_creates_wait",
+        "test_kill_after_the_order",
+        "test_kill_after_the_invoice",
+        "test_kill_after_the_payment_evidence",
+        "test_kill_mid_delete",
+        "test_kill_mid_sweep",
+        "test_a_slow_account_delays_no_other",
+        "test_a_direct_read_without_an_answer_completes_no_pass",
+        "test_a_window_widened_during_a_pass_records_no_absence",
+        "test_a_window_widened_during_a_sweep_settles_nothing",
+        "test_no_account_still_logs_one_summary",
+        "test_summary_names_what_needs_a_person"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-188",
+          "map_arm": "`test_only_the_accounts_own_creates_wait`",
+          "witnesses": [
+            "test_only_the_accounts_own_creates_wait"
+          ]
+        },
+        {
+          "id": "CNF-245",
+          "map_arm": "a `rate_limited` listing ends the pass",
+          "witnesses": [
+            "test_only_the_accounts_own_creates_wait"
+          ]
+        },
+        {
+          "id": "CNF-388",
+          "map_arm": "`test_restart_journey.py`: five kill points with the probe",
+          "witnesses": [
+            "test_kill_after_the_order",
+            "test_kill_after_the_invoice",
+            "test_kill_after_the_payment_evidence",
+            "test_kill_mid_delete",
+            "test_kill_mid_sweep",
+            "test_only_the_accounts_own_creates_wait",
+            "test_a_slow_account_delays_no_other",
+            "test_a_direct_read_without_an_answer_completes_no_pass",
+            "test_a_window_widened_during_a_pass_records_no_absence",
+            "test_a_window_widened_during_a_sweep_settles_nothing",
+            "test_no_account_still_logs_one_summary",
+            "test_summary_names_what_needs_a_person"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "credential_stop",
+      "lifecycle_class": "crash_and_failover",
+      "title": "A refused credential stops every account that shares it, once, across restart",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_credential_stop --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_credential_stop"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-278",
+          "map_arm": "`w6_credential_stop` and the restart journeys drive the four statuses",
+          "witnesses": [
+            "w6_credential_stop"
+          ]
+        },
+        {
+          "id": "CNF-284",
+          "map_arm": "`w6_credential_stop`, `w6_prevented_search`",
+          "witnesses": [
+            "w6_credential_stop"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "recovery_promotion_and_close",
+      "lifecycle_class": "crash_and_failover",
+      "title": "Promotion recovery incidents: lossless and lossy histories, interrupted continuation, grace, reporting and close",
+      "command": "python3 tests/postgres/harness.py --phase w7 --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w7_grace",
+        "w7_paused",
+        "w7_credentials",
+        "w7_close",
+        "w7_lossy",
+        "w7_reporting",
+        "w7_markers",
+        "w7_legacy_upgrade",
+        "w7_lossless",
+        "w7_rebuild",
+        "w7_continuation",
+        "w7_supersession",
+        "w7_interruptions",
+        "w7_expired_replay",
+        "w7_reporting_progress",
+        "w7_ordinary"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-99",
+          "map_arm": "Null/future system deferral before suspension/retry exemptions",
+          "witnesses": [
+            "w7_grace"
+          ]
+        },
+        {
+          "id": "CNF-218",
+          "map_arm": "Null/future system deferral before suspension/retry exemptions",
+          "witnesses": [
+            "w7_grace",
+            "w7_paused"
+          ]
+        },
+        {
+          "id": "CNF-271",
+          "map_arm": "Null/future system deferral before suspension/retry exemptions",
+          "witnesses": [
+            "w7_grace"
+          ]
+        },
+        {
+          "id": "CNF-290",
+          "map_arm": "Recovery-only maintenance, auth before body",
+          "witnesses": [
+            "w7_credentials"
+          ]
+        },
+        {
+          "id": "CNF-295",
+          "map_arm": "All close prerequisites, independent currency dispositions/fence clear",
+          "witnesses": [
+            "w7_close",
+            "w7_lossy",
+            "w7_reporting"
+          ]
+        },
+        {
+          "id": "CNF-297",
+          "map_arm": "REC-07: actual backup rollback removes allocations",
+          "witnesses": [
+            "w7_lossy"
+          ]
+        },
+        {
+          "id": "CNF-302",
+          "map_arm": "Seeded historical marker provenance",
+          "witnesses": [
+            "w7_markers",
+            "w7_legacy_upgrade"
+          ]
+        },
+        {
+          "id": "CNF-308",
+          "map_arm": "Null/future system deferral before suspension/retry exemptions",
+          "witnesses": [
+            "w7_grace",
+            "w7_paused"
+          ]
+        },
+        {
+          "id": "CNF-312",
+          "map_arm": "Null/future system deferral before suspension/retry exemptions",
+          "witnesses": [
+            "w7_grace",
+            "w7_paused"
+          ]
+        },
+        {
+          "id": "CNF-365",
+          "map_arm": "REC-01/02/03: lossless incident",
+          "witnesses": [
+            "w7_lossless",
+            "w7_rebuild",
+            "w7_continuation",
+            "w7_supersession",
+            "w7_interruptions",
+            "w7_expired_replay",
+            "w7_reporting_progress"
+          ]
+        },
+        {
+          "id": "CNF-370",
+          "map_arm": "Ordinary process/intact-primary and closed-incident restarts",
+          "witnesses": [
+            "w7_ordinary"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {"child": "w7_lossless", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_lossless", "command": "recovery", "arguments": "establish * *", "exit_status": 1},
+          {"child": "w7_continuation", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_continuation", "command": "recovery", "arguments": "establish * *", "exit_status": 1, "max_count": 2},
+          {"child": "w7_supersession", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 2},
+          {"child": "w7_supersession", "command": "recovery", "arguments": "establish * *", "exit_status": 1, "max_count": 2},
+          {"child": "w7_lossy", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 2},
+          {"child": "w7_markers", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 2},
+          {"child": "w7_markers", "command": "recovery", "arguments": "parent * * cancelled", "exit_status": 1},
+          {"child": "w7_grace", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_paused", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_close", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_close", "command": "recovery", "arguments": "close *", "exit_status": 1, "max_count": 6},
+          {"child": "w7_reporting", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 7},
+          {"child": "w7_default_hooks", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 5},
+          {"child": "w7_default_hooks", "command": "recovery", "arguments": "establish * *", "exit_status": 1, "max_count": 3},
+          {"child": "w7_interruptions", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_legacy_upgrade", "command": "api", "arguments": "", "exit_status": 1},
+          {"child": "w7_legacy_upgrade", "command": "engine", "arguments": "", "exit_status": 1},
+          {"child": "w7_parent_retirement", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_caller_grace", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_attachment_order", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_attachment_order", "command": "recovery", "arguments": "close *", "exit_status": 1},
+          {"child": "w7_expired_replay", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_reporting_progress", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_lossy_widened", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 2},
+          {"child": "w7_lossy_late_poll", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 2},
+          {"child": "w7_meter_audit_alarms", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_meter_audit_startup", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_close_terminated", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 3},
+          {"child": "w7_close_terminated", "command": "recovery", "arguments": "close *", "exit_status": 1, "max_count": 7},
+          {"child": "w7_close_terminated", "command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U app -d postgres", "exit_status": 3},
+          {"child": "w7_close_terminated", "command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U migrator -d postgres", "exit_status": 3, "max_count": 6}
+        ],
+        "events": [
+          {"child": "w7_lossless", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_lossless", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_lossless", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_lossless", "event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1},
+          {"child": "w7_lossless", "event": "w7_no_ack_observed", "field": "establishment_exit", "exit_status": 1},
+          {"child": "w7_continuation", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_continuation", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_continuation", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_continuation", "event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1},
+          {"child": "w7_supersession", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_supersession", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_supersession", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_supersession", "event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1},
+          {"child": "w7_lossy", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_lossy", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_lossy", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_markers", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_markers", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_markers", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_markers", "event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1},
+          {"child": "w7_grace", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_grace", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_grace", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_paused", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_paused", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_paused", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_close", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_close", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_close", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_close", "event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1},
+          {"child": "w7_reporting", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_reporting", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_reporting", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_default_hooks", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_default_hooks", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_default_hooks", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_default_hooks", "event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1},
+          {"child": "w7_interruptions", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_interruptions", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_interruptions", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_interruptions", "event": "w7_establishment_reply_lost", "field": "exit_status", "exit_status": -15},
+          {"child": "w7_parent_retirement", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_parent_retirement", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_parent_retirement", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_caller_grace", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_caller_grace", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_caller_grace", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_attachment_order", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_attachment_order", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_attachment_order", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_attachment_order", "event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1},
+          {"child": "w7_expired_replay", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_expired_replay", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_expired_replay", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_reporting_progress", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_reporting_progress", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_reporting_progress", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_lossy_widened", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_lossy_widened", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_lossy_widened", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_lossy_late_poll", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_lossy_late_poll", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_lossy_late_poll", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_meter_audit_alarms", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_meter_audit_alarms", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_meter_audit_alarms", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_meter_audit_alarms", "event": "meter_audit_commit_reply_lost", "field": "exit_status", "exit_status": 1},
+          {"child": "w7_meter_audit_startup", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_meter_audit_startup", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_meter_audit_startup", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_close_terminated", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_close_terminated", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_close_terminated", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_close_terminated", "event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1},
+          {"child": "w7_close_terminated", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -9}
+        ],
+        "timeouts": [
+          {"child": "w7_lossy_late_poll", "command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U administrator -d 'dbname=postgres sslmode=disable gssencmode=disable'"}
+        ],
+        "records": {}
+      },
+      "child_scenarios": [
+        "w7_ordinary",
+        "w7_rebuild",
+        "w7_lossless",
+        "w7_continuation",
+        "w7_supersession",
+        "w7_lossy",
+        "w7_markers",
+        "w7_grace",
+        "w7_paused",
+        "w7_close",
+        "w7_reporting",
+        "w7_default_hooks",
+        "w7_interruptions",
+        "w7_credentials",
+        "w7_legacy_upgrade",
+        "w7_parent_retirement",
+        "w7_caller_grace",
+        "w7_coherent_rates",
+        "w7_attachment_order",
+        "w7_expired_replay",
+        "w7_reporting_progress",
+        "w7_lossy_widened",
+        "w7_lossy_late_poll",
+        "w7_meter_audit_alarms",
+        "w7_meter_audit_startup",
+        "w7_close_terminated"
+      ],
+      "expected_failures": []
+    },
+    {
+      "id": "credential_faults_by_call",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "An authentication fault on an order stops the account with its money held and no second purchase",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_e2_order --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_e2_order"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-284",
+          "map_arm": "E2: independently attributed offers/key/order/key-cleanup/delete authentication faults",
+          "witnesses": [
+            "w6_e2_order"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "w6_terminal_credential", "field": "queued_state.operation.status", "value": "failed"},
+        {"event": "w6_terminal_credential", "field": "state.operation.status", "value": "failed"}
+      ]
+    },
+    {
+      "id": "charged_absence_deficiency",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "A charged but absent machine records native costs once across a lost COMMIT reply",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_e3_reply --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_e3_reply"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-162",
+          "map_arm": "E3: native costs with null non-clamp satoshis on charged absence",
+          "witnesses": [
+            "w6_e3_reply"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "w6_deficiency_reply_repeat", "field": "after.operation.status", "value": "failed"},
+        {"event": "w6_deficiency_reply_repeat", "field": "before.operation.status", "value": "failed"}
+      ]
+    },
+    {
+      "id": "exit_with_changed_opening_rate",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "A machine exit keeps its historical usage price while the current opening rate is unavailable",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_f1_null --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_f1_null"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-160",
+          "map_arm": "F1: unavailable/different current opening rate",
+          "witnesses": [
+            "w6_f1_null"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "meter_edges",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "Meter range, clamp and rate-split edges (the map binds no CNF item to it)",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_meter_edges --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "none",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_meter_edges"
+      ],
+      "partial_claims": [],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "meter_quarantine_reporting",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "Meter-audit quarantines are reported by restore preparation and by the offline migration, also after a lost reply (the map binds no CNF item to it)",
+      "command": "python3 tests/postgres/harness.py --phase w7 --case w7_meter_audit_alarms --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "none",
+      "default_evidence": null,
+      "witnesses": [
+        "w7_meter_audit_alarms"
+      ],
+      "partial_claims": [],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {"command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2}
+        ],
+        "events": [
+          {"event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"event": "meter_audit_commit_reply_lost", "field": "exit_status", "exit_status": 1}
+        ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "billing_payables_and_alarms",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "Operator billing reads and records, month accruals, voids and reconciliation alarms",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_billing_journey.py",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_cnf385_billing_record_and_read_in_a_clean_journey",
+        "test_ldg75_wir54_only_the_invoice_payment_discharges",
+        "test_reconciliation_alarms_fire_once_for_each_planted_condition"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-309",
+          "map_arm": "journey arms for idempotency and void refusals",
+          "witnesses": [
+            "test_cnf385_billing_record_and_read_in_a_clean_journey"
+          ]
+        },
+        {
+          "id": "CNF-310",
+          "map_arm": "journey arms for idempotency and void refusals",
+          "witnesses": [
+            "test_cnf385_billing_record_and_read_in_a_clean_journey"
+          ]
+        },
+        {
+          "id": "CNF-385",
+          "map_arm": "`test_cnf385_billing_record_and_read_in_a_clean_journey`",
+          "witnesses": [
+            "test_cnf385_billing_record_and_read_in_a_clean_journey"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "paused_and_funded_cancellation",
+      "lifecycle_class": "termination",
+      "title": "A system cancellation keeps its rate-present time through an outage and aborts when funded",
+      "command": "python3 tests/postgres/harness.py --phase w7 --case w7_paused --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w7_paused"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-218",
+          "map_arm": "Null/future system deferral before suspension/retry exemptions",
+          "witnesses": [
+            "w7_paused"
+          ]
+        },
+        {
+          "id": "CNF-308",
+          "map_arm": "Null/future system deferral before suspension/retry exemptions",
+          "witnesses": [
+            "w7_paused"
+          ]
+        },
+        {
+          "id": "CNF-312",
+          "map_arm": "Null/future system deferral before suspension/retry exemptions",
+          "witnesses": [
+            "w7_paused"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {"command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2}
+        ],
+        "events": [
+          {"event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15}
+        ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "caller_deletion",
+      "lifecycle_class": "termination",
+      "title": "Caller deletion and cancellation before the fence (the map binds no CNF item to it)",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_delete --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "none",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_delete"
+      ],
+      "partial_claims": [],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "termination_episodes",
+      "lifecycle_class": "termination",
+      "title": "Deletion episodes stay unique through retry and keep (the map binds no CNF item to it)",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_episodes --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "none",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_episodes"
+      ],
+      "partial_claims": [],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "w6_causal_trace", "field": "prior.operation.status", "value": "failed"},
+        {"event": "w6_causal_trace", "field": "snapshot.operation.status", "value": "failed"}
+      ]
+    },
+    {
+      "id": "recovery_close_terminated_account",
+      "lifecycle_class": "termination",
+      "title": "Recovery close on an account recorded terminated before the incident, and attested termination evidence",
+      "command": "python3 tests/postgres/harness.py --phase w7 --case w7_close_terminated --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w7_close_terminated"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-295",
+          "map_arm": "A quarantined create blocks close on an account recorded terminated at establishment",
+          "witnesses": [
+            "w7_close_terminated"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {"command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 3},
+          {"command": "recovery", "arguments": "close *", "exit_status": 1, "max_count": 7},
+          {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U app -d postgres", "exit_status": 3},
+          {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U migrator -d postgres", "exit_status": 3, "max_count": 6}
+        ],
+        "events": [
+          {"event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1},
+          {"event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -9}
+        ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "offline_canary_drill_five_paths",
+      "lifecycle_class": "orphan_cleanup",
+      "title": "Offline canary drill: clean, kill after order, kill after invoice, orders disabled while queued, duplicate payer",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_canary_drill.py",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_clean_path",
+        "test_kill_after_order_acceptance",
+        "test_kill_after_invoice_marker",
+        "test_orders_disabled_while_queued",
+        "test_duplicate_payer_invocation_submits_once"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-386",
+          "map_arm": "`test_canary_drill.py`: clean, kill after order",
+          "witnesses": [
+            "test_clean_path",
+            "test_kill_after_order_acceptance",
+            "test_kill_after_invoice_marker",
+            "test_orders_disabled_while_queued",
+            "test_duplicate_payer_invocation_submits_once"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "orphan_key_cleanup_and_binding",
+      "lifecycle_class": "orphan_cleanup",
+      "title": "One complete pass deletes owned settled keys, and keeps and reports keys no record owns",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_cleanup_journey.py",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_cnf303_fingerprint_provider_never_binds",
+        "test_cnf303_unbound_registrations_are_kept_and_reported",
+        "test_cnf303_kill_before_key_binding",
+        "test_cnf387_complete_pass_deletes_owned_keys_and_reports_the_rest",
+        "test_cnf387_lost_delete_reply_and_stale_listing"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-303",
+          "map_arm": "`test_cnf303_fingerprint_provider_never_binds`",
+          "witnesses": [
+            "test_cnf303_fingerprint_provider_never_binds",
+            "test_cnf303_unbound_registrations_are_kept_and_reported",
+            "test_cnf303_kill_before_key_binding"
+          ]
+        },
+        {
+          "id": "CNF-387",
+          "map_arm": "`test_cnf387_complete_pass_deletes_owned_keys_and_reports_the_rest`",
+          "witnesses": [
+            "test_cnf387_complete_pass_deletes_owned_keys_and_reports_the_rest",
+            "test_cnf387_lost_delete_reply_and_stale_listing"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "operator_attachment_order",
+      "lifecycle_class": "orphan_cleanup",
+      "title": "An operator attaches a surviving resource before and after the incident closes",
+      "command": "python3 tests/postgres/harness.py --phase w7 --case w7_attachment_order --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w7_attachment_order"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-218",
+          "map_arm": "actual operator attach before/after close",
+          "witnesses": [
+            "w7_attachment_order"
+          ]
+        },
+        {
+          "id": "CNF-295",
+          "map_arm": "actual operator attach before/after close",
+          "witnesses": [
+            "w7_attachment_order"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {"command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"command": "recovery", "arguments": "close *", "exit_status": 1}
+        ],
+        "events": [
+          {"event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1}
+        ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "operation_retention",
+      "lifecycle_class": "ledger_audit",
+      "title": "A settled operation replays inside its horizon and is gone after it, with the ledger unchanged",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_retention --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-retention-live-receipt-replay",
+        "W4-retention-max-stored-deadline-and-permanent-refusal",
+        "W4-retention-unsettled-restart-and-late-settlement",
+        "W4-retention-logical-cutoff-detail-list-replay"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-158",
+          "map_arm": "Logical gone and list omission at E",
+          "witnesses": [
+            "W4-retention-live-receipt-replay",
+            "W4-retention-max-stored-deadline-and-permanent-refusal",
+            "W4-retention-unsettled-restart-and-late-settlement",
+            "W4-retention-logical-cutoff-detail-list-replay"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "operator_replay_after_retirement",
+      "lifecycle_class": "ledger_audit",
+      "title": "An operator resolution keeps its permanent receipt through real retirement",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_f2 --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_f2"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-21",
+          "map_arm": "F2: real operator resolution and permanent receipt",
+          "witnesses": [
+            "w6_f2"
+          ]
+        },
+        {
+          "id": "CNF-158",
+          "map_arm": "F2: real operator resolution and permanent receipt",
+          "witnesses": [
+            "w6_f2"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "w6_operator_maximum_horizon", "field": "reply.status", "value": "failed"},
+        {"event": "w6_operator_maximum_horizon", "field": "state.idempotency_records.selected_rows[].response_body.status", "value": "failed"},
+        {"event": "w6_operator_maximum_horizon", "field": "state.operations.selected_rows[].status", "value": "failed"},
+        {"event": "w6_retired_operator_replay", "field": "responses[].body.status", "value": "failed"},
+        {"event": "w6_retired_operator_replay", "field": "retained.idempotency_records.selected_rows[].response_body.status", "value": "failed"},
+        {"event": "w6_retired_operator_replay_complete", "field": "after.idempotency_records.selected_rows[].response_body.status", "value": "failed"},
+        {"event": "w6_retired_operator_replay_complete", "field": "before.idempotency_records.selected_rows[].response_body.status", "value": "failed"},
+        {"event": "w6_retired_operator_replay_complete", "field": "responses[].body.status", "value": "failed"}
+      ]
+    },
+    {
+      "id": "late_payment_attribution",
+      "lifecycle_class": "ledger_audit",
+      "title": "A late payment after an uncertain abandonment stays one order cost after retention",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_lnvps_journey.py -k test_late_payment_after_uncertain_abandonment_is_one_order_cost",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_late_payment_after_uncertain_abandonment_is_one_order_cost"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-385",
+          "map_arm": "`test_late_payment_after_uncertain_abandonment_is_one_order_cost`",
+          "witnesses": [
+            "test_late_payment_after_uncertain_abandonment_is_one_order_cost"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    }
+  ]
+}
