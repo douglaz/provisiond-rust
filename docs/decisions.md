@@ -8188,8 +8188,8 @@ ends (`store::test_at_ns`), falls after the hold began and before the message wa
 (`decided_in_hold`). Before this any refusal within the bound passed: unit tests with an
 unrelated `driver failed` at 250 ms and a deadline refusal at 249 ms, both stamped inside the
 hold, and with deadline refusals stamped before the hold or after the queueing, were all
-accepted. Each of the first two fails only one rule, and removing either the error rule or the
-time rule alone lets its own test pass. The writer stamps its hold before it hands the event
+accepted. Each of the first two violates only one rule, and removing either the error rule or the
+time rule alone makes its own test fail (`AssertionError not raised`). The writer stamps its hold before it hands the event
 over, so a refusal at the checkout bound can be printed before a hold that happened earlier:
 the arm keeps a refusal printed first (`held`), still fails on a pass printed first, then waits
 for the hold and the finished message and asserts by `at_ns` that the hold came after the writer
