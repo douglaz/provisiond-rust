@@ -364,6 +364,11 @@ impl Store {
             write_failure: self.write_failure.clone(),
         }
     }
+    /// D-119: waits until `deadline` at the latest for this store's trace writer to write every
+    /// event traced before this call. It holds no checkout and blocks no thread.
+    pub(crate) async fn flush_trace_until(&self, deadline: tokio::time::Instant) -> bool {
+        self.writer.flush_until(deadline).await
+    }
     /// STO-55: the read and write pool sizes, stated concurrency and reservation.
     pub fn pool_sizes(&self) -> (PoolSize, PoolSize) {
         (self.read.size, self.write.size)

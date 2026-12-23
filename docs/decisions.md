@@ -8027,6 +8027,24 @@ stdout writers, such as `auth`'s, stay outside this path (pvr-l988). The supervi
 tool still exits at once when its parent's pipe closes, so its last queued lines can be lost
 (pvr-z7cb).
 
+The API waits for that writer before it is heard from. After `api_listening` and before
+`api::serve` accepts a connection, and after each request's `http_response` line and before its
+reply is sent, it awaits `Store::flush_trace_until` for at most 1 s (`TRACE_FLUSH_BOUND`), so
+whoever has the reply finds the request's audit record (`SEC-32`) and access line already
+written. `api::reply`, the end of `connection`, is the only place that sends a reply, on both
+listeners. The wait is asynchronous and holds no checkout, and checkouts still never wait for
+the output; an output that stalls delays each reply by the bound and does not withhold it.
+Without the wait a reply could overtake its own lines: a `workflow` run failed at "one access
+line and one audit record per request" with the audit record read and the access line not yet
+written. With a sink that takes 50 ms an event,
+`a_reply_follows_every_line_its_request_traced` failed before this change with none of its
+request's three lines written when the reply ended, and
+`a_stalled_output_delays_a_reply_only_by_the_flush_bound` failed because the reply did not wait
+(2.98 ms); with the bound set to 60 s, the second failed at its 5 s limit.
+`a_reply_follows_its_audit_record`, which calls `reply` with an identified caller, failed with
+only the wait removed, with neither the audit record nor the access line written. All three pass
+with the change.
+
 The corrections arm `message_stalled_trace` stalls the real output, as `CNF-389` asks. With the
 test defect `check_message_trace_stall`, the store probe's sink takes one lock and, before it
 writes each `check_message_*` event, sleeps 350 ms, past the 250 ms checkout bound, and prints

@@ -1,6 +1,6 @@
 //! SEC-32/33/34 (pvr-jehj, D-83): one audit record per changing customer request.
 //!
-//! The record is printed from one place only, `connection` in `src/api/mod.rs`, which every
+//! The record is printed from one place only, `connection` in `src/api/mod.rs` with its `reply`, which every
 //! customer request passes through and which also prints the generic `http_response` line. The
 //! handler never prints it: it only fills this per-request context as it learns who asked and how
 //! far the write went, so a route added later reaches the same emission point. The context holds

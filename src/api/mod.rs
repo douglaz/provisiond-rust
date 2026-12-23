@@ -1358,6 +1358,18 @@ fn decode_query(s: &str) -> Option<String> {
     }
     String::from_utf8(value).ok()
 }
+/// D-119: how long the API waits for its traced lines to be written before it accepts a
+/// connection or sends a reply. An output that stalls delays each by this much and no longer.
+const TRACE_FLUSH_BOUND: Duration = Duration::from_secs(1);
+
+impl State {
+    async fn flush_trace(&self) {
+        let deadline = tokio::time::Instant::now() + TRACE_FLUSH_BOUND;
+        // A stalled output withholds no reply, so a flush that reached its bound is not an error.
+        let _ = self.store.flush_trace_until(deadline).await;
+    }
+}
+
 pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     store.compatible_schema().await?;
     let store = Arc::new(store);
@@ -1446,6 +1458,7 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     trace(
         json!({"event":"api_listening","address":address.to_string(),"parameters":state.p.value}),
     );
+    state.flush_trace().await;
     let result: Result<()> = async {
         loop {
             tokio::select! {
@@ -1649,13 +1662,39 @@ async fn connection(
             json!({"event":"test_strict_parses","correlation_id":correlation,"count":count}),
         );
     }
+    let answer = (status, body);
+    reply(
+        &mut socket,
+        &state,
+        &r,
+        &correlation,
+        &audit,
+        answer,
+        &headers,
+    )
+    .await
+}
+
+/// The end of `connection`, and the only place that sends a reply: it traces the request's
+/// audit record and access line, waits for them to be written, then answers.
+async fn reply(
+    socket: &mut TcpStream,
+    state: &State,
+    r: &Request,
+    correlation: &str,
+    audit: &Audit,
+    (status, body): (u16, Value),
+    headers: &[(String, String)],
+) -> Result<()> {
     // SEC-32 (D-83): at most one audit record per request, beside its generic access line.
-    if let Some(event) = audit.event(&correlation, Some(status), &body) {
+    if let Some(event) = audit.event(correlation, Some(status), &body) {
         (state.trace)(event);
     }
     (state.trace)(
         json!({"event":"http_response","method":r.method,"path":r.target.split('?').next(),"status":status,"correlation_id":correlation}),
     );
+    // SEC-32 (D-119): a client that has its reply finds the request's lines written.
+    state.flush_trace().await;
     // API-11: lose delivery only after the actual transaction acknowledged.
     #[cfg(feature = "store-test-hooks")]
     if let Ok(root) = std::env::var("PROVISIOND_TEST_CONTROL") {
@@ -1674,7 +1713,7 @@ async fn connection(
             }
         }
     }
-    http::respond(&mut socket, status, &body, &headers).await
+    http::respond(socket, status, &body, headers).await
 }
 
 /// STO-55 (D-93): a statement of housekeeping's transaction refused on a lock wait or deadlock.
@@ -1792,5 +1831,162 @@ mod query_tests {
         for target in ["/v1/machines?state=%", "/v1/machines?state=&state=%"] {
             assert!(query(target, "state").is_err(), "{target}");
         }
+    }
+}
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+    use crate::store::Process;
+    use std::{sync::mpsc, thread};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// What one request's client saw: its reply, how long the exchange took, and the events the
+    /// sink had taken when the reply ended.
+    struct Seen {
+        reply: String,
+        took: Duration,
+        written: Vec<Value>,
+    }
+
+    fn state(process: &Arc<Process>) -> Result<Arc<State>> {
+        let settings = crate::store::tests::unreachable_settings(Duration::from_millis(250));
+        Ok(Arc::new(State {
+            store: Arc::new(Store::new(
+                settings,
+                process.clone(),
+                1,
+                1,
+                process.trace(),
+            )?),
+            p: Parameters {
+                value: json!({"source_concurrency":2}),
+            },
+            admission: Admission::new(1, 60, 16)?,
+            catalog: BTreeMap::new(),
+            queue: Box::new(Queue),
+            sources: Mutex::default(),
+            rates: Mutex::default(),
+            trace: process.trace(),
+            operators: None,
+        }))
+    }
+
+    /// Serves one `POST /v1/enrol/token`, which needs no database, with `serve`. The process's
+    /// sink calls `stall` before it takes each event. `release` then lets a stalled sink go, and
+    /// the process stops before the caller asserts, so a failed assertion cannot abort the tests.
+    async fn exchange(
+        stall: impl Fn() + Send + Sync + 'static,
+        release: impl FnOnce(),
+        serve: impl AsyncFnOnce(TcpStream, SocketAddr, Arc<State>) -> Result<()>,
+    ) -> Seen {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let taken = log.clone();
+        let mut process = Process::new(Arc::new(move |event| {
+            stall();
+            taken.lock().unwrap().push(event);
+        }));
+        let seen = async {
+            let state = state(&process)?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let started = Instant::now();
+            let mut client = TcpStream::connect(listener.local_addr()?).await?;
+            let (socket, peer) = listener.accept().await?;
+            let read = async {
+                client
+                    .write_all(b"POST /v1/enrol/token HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+                    .await?;
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).await?;
+                Ok(Seen {
+                    reply,
+                    took: started.elapsed(),
+                    written: log.lock().unwrap().clone(),
+                })
+            };
+            let both = async { tokio::try_join!(serve(socket, peer, state), read) };
+            Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_secs(5), both).await??.1)
+        }
+        .await;
+        release();
+        let stopped = Arc::get_mut(&mut process)
+            .expect("sole process owner")
+            .shutdown(Duration::from_secs(5))
+            .await;
+        stopped.unwrap();
+        seen.unwrap()
+    }
+
+    fn names(events: &[Value]) -> Vec<&str> {
+        events.iter().filter_map(|e| e["event"].as_str()).collect()
+    }
+
+    fn slow() {
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    /// D-119: a client that has its reply finds every line of its request already written.
+    #[tokio::test]
+    async fn a_reply_follows_every_line_its_request_traced() {
+        let seen = exchange(
+            slow,
+            || (),
+            async |socket, peer, state| connection(socket, peer, state, false).await,
+        )
+        .await;
+        assert!(seen.reply.starts_with("HTTP/1.1 200 "), "{}", seen.reply);
+        assert_eq!(
+            names(&seen.written),
+            ["token_request_held", "token_issued", "http_response"],
+            "the reply arrived before its request's lines were written"
+        );
+    }
+
+    /// SEC-32, D-119: the audit record of an identified caller's request is written, beside the
+    /// access line and everything traced earlier, before the reply ends.
+    #[tokio::test]
+    async fn a_reply_follows_its_audit_record() {
+        let seen = exchange(
+            slow,
+            || (),
+            async |mut socket, _, state| {
+                let r = http::read(&mut socket).await?;
+                (state.trace)(json!({"event":"earlier"}));
+                let audit = Audit::new("POST", "/v1/machines");
+                audit.identify("t", "spending", Some(1));
+                let answer = (503, json!({"error":overload().0}));
+                reply(&mut socket, &state, &r, "c", &audit, answer, &[]).await
+            },
+        )
+        .await;
+        assert!(seen.reply.starts_with("HTTP/1.1 503 "), "{}", seen.reply);
+        assert_eq!(
+            names(&seen.written),
+            ["earlier", "customer_audit", "http_response"],
+            "the reply arrived before its request's lines were written"
+        );
+    }
+
+    /// D-119: an output that takes nothing delays a reply by the flush's bound, and no longer.
+    #[tokio::test]
+    async fn a_stalled_output_delays_a_reply_only_by_the_flush_bound() {
+        // Dropping the sender opens the gate: every wait on it then returns at once.
+        let (gate, opened) = mpsc::channel::<()>();
+        let opened = Mutex::new(opened);
+        let stall = move || {
+            let _ = opened.lock().unwrap().recv();
+        };
+        let seen = exchange(
+            stall,
+            || drop(gate),
+            async |socket, peer, state| connection(socket, peer, state, false).await,
+        )
+        .await;
+        assert!(seen.reply.starts_with("HTTP/1.1 200 "), "{}", seen.reply);
+        assert!(seen.written.is_empty(), "the output did not stall");
+        assert!(
+            seen.took >= Duration::from_secs(1) && seen.took < Duration::from_secs(3),
+            "{:?}",
+            seen.took
+        );
     }
 }
