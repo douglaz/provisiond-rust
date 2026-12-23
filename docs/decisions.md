@@ -7996,10 +7996,15 @@ most 500 ms for it. A store given any other sink registers its writer with its p
 handle only once every flush has succeeded. After a failed stop the handle stays registered,
 and `Process::exit` waits for every registered writer within its one 500 ms bound
 (`Process::flush_for_exit`, `Writer::flush_all_blocking`).
-`a_failed_stop_leaves_the_store_writers_to_the_exit` stops with a 50 ms bound while a store
-sink takes 100 ms an event, then runs the exit's flush: when the stop took the writers out of
-the registry, the flush found none and returned with none of the five events written; now all
-five are written. With a store sink that takes 20 ms an event,
+`a_failed_stop_leaves_the_store_writers_to_the_exit` gives a store five events and a sink that
+waits for a gate before it takes 100 ms an event, stops with a 1 s bound, so the empty
+supervisor's drain always fits and the flush always reaches the bound, and requires the flush's
+error, "trace output not written at process stop bound". It then opens the gate and runs the
+exit's flush: when the stop took the writers out of the registry, the flush found none and
+returned with none of the five events written; now all five are written. Its earlier form
+stopped with a 50 ms bound and accepted any error, so a drain slower than the bound returned
+before the supervisor thread was taken and the dropped process aborted the test binary, as it
+did with a 100 ms task on the supervisor. With a store sink that takes 20 ms an event,
 `shutdown_writes_every_event_a_store_traced_to_its_own_sink` drops the store after 20 events
 and stops the process: before the registration the stop returned `Ok` with none of them
 written, and now all 20 are written first. With a store sink that stalls,
@@ -8021,6 +8026,25 @@ were all lost, and its writer panicked on the dropped runtime's timer; now both 
 stdout writers, such as `auth`'s, stay outside this path (pvr-l988). The supervised recovery
 tool still exits at once when its parent's pipe closes, so its last queued lines can be lost
 (pvr-z7cb).
+
+The corrections arm `message_stalled_trace` stalls the real output, as `CNF-389` asks. With the
+test defect `check_message_trace_stall`, the store probe's sink takes one lock and, before it
+writes each `check_message_*` event, sleeps 350 ms, past the 250 ms checkout bound, and prints
+a `sink_stalled` line naming the event. The arm cuts a record so the check must connect and
+send its message, and sends `tx_begin` followed by `tx_drop`, so the transaction ends as soon
+as the checkout returns, not after the stalled output prints its result. It asserts that the
+check met the cut, that the checkout passed with the probe's `elapsed_ms`, read when
+`store.begin()` returned and before the result reached the output, at most 250 ms, that the
+message was written as in the cut arms (`message_written`), that `check_message_started`,
+`check_message_connected` and `check_message_finished` were each written once, each right
+after its stall, and that `check_target`, `check_observation` and `session_admitted` were
+written. With `Writer::new`'s trace calling the sink directly on the caller's thread, a
+temporary change never committed, the arm exited 1: the message connection's thread held the
+sink through the stall on `check_message_started`, the check's next observation, made 33 ms
+into the check, waited for it, and `tx_begin` was refused after 427 ms. With the writer,
+`--case check_message` exited 0 with all seven arms, and the arm's checkout passed in 105 ms.
+An earlier form of the arm rolled back only after the diagnostics were written; its checkout
+passed in 123 ms, but the rollback met the session's 1 s idle-in-transaction timeout.
 
 Because events are written after they happen, the check and message events carry `at_ns`, a
 process-wide monotonic time in nanoseconds taken where the operation happens:
@@ -8094,7 +8118,7 @@ checked session made no observation while that authentication ran, and three of 
 creation of the checked connection itself. On the blocking-pool thread polling continued about every 22 ms during
 the connection, and three of three runs passed in 85, 112 and 126 ms.
 
-The corrections case `check_message` runs six arms. `partial_record` and `deposit_cut`
+The corrections case `check_message` runs seven arms. `partial_record` and `deposit_cut`
 place a cut record before the admission check and before a deposit read's check, the read
 reusing an admitted session so its own check meets the cut. Each asserts, through the
 harness proxy, that there was one message connection and it sent exactly one statement, the
@@ -8162,8 +8186,10 @@ deadline's own ("pool checkout refused before BEGIN: whole pool checkout deadlin
 probe's result, which the store probe stamps with `at_ns` on the store's clock when the command
 ends (`store::test_at_ns`), falls after the hold began and before the message was queued
 (`decided_in_hold`). Before this any refusal within the bound passed: unit tests with an
-unrelated `driver failed` at 42 ms, and with deadline refusals stamped before the hold or after
-the queueing, were all accepted. The writer stamps its hold before it hands the event
+unrelated `driver failed` at 250 ms and a deadline refusal at 249 ms, both stamped inside the
+hold, and with deadline refusals stamped before the hold or after the queueing, were all
+accepted. Each of the first two fails only one rule, and removing either the error rule or the
+time rule alone lets its own test pass. The writer stamps its hold before it hands the event
 over, so a refusal at the checkout bound can be printed before a hold that happened earlier:
 the arm keeps a refusal printed first (`held`), still fails on a pass printed first, then waits
 for the hold and the finished message and asserts by `at_ns` that the hold came after the writer
@@ -8198,7 +8224,10 @@ full I/O pressure passed every arm, `partial_record` in 112 ms, `message_ack` in
 `message_decided` admitted in 82 ms, so the refusal branch did not occur in it either. A
 throwaway unit test, run once and not kept, showed that a store's `begin` refused at its
 250 ms checkout bound by a server that never answers reports exactly the error
-`decided_in_hold` requires.
+`decided_in_hold` requires. With the failed-stop test gated, the refusal rules tested one at a
+time and the seventh arm, a run under 1% full I/O pressure passed every arm, `partial_record` in
+99 ms, `message_ack` in 90 ms, `message_decided` admitted in 88 ms and `message_stalled_trace`
+in 105 ms.
 
 The fixture's own standby flush wait (`Harness.wait_for_standby_flush`) follows the same rule
 under one 20 s deadline. Each statement runs under `harness.within`, which takes that absolute
