@@ -3,7 +3,7 @@ use provisiond::store::{Process, Settings, Store, Trace};
 use serde_json::json;
 use std::{
     io::{self, BufRead, Write},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 /// The process's trace. The probe's own events and the store's share its one writer thread,
@@ -16,6 +16,22 @@ fn print(value: serde_json::Value) {
     println!("{value}");
     io::stdout().flush().unwrap();
 }
+/// CNF-389 (D-119), test defect `check_message_trace_stall`: the output stalls 350 ms, past the
+/// 250 ms checkout bound, before it writes each diagnostic the message connection reports,
+/// holding the sink's one lock meanwhile, so any other caller of the sink waits too. A
+/// `sink_stalled` line, written after the stall and before the diagnostic, shows it fired.
+fn stalling_print(value: serde_json::Value) {
+    static SINK: Mutex<()> = Mutex::new(());
+    let _sink = SINK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(name) = value["event"]
+        .as_str()
+        .filter(|name| name.starts_with("check_message_"))
+    {
+        std::thread::sleep(Duration::from_millis(350));
+        print(json!({"event":"sink_stalled","stalled":name,"stall_ms":350}));
+    }
+    print(value);
+}
 fn request_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -25,7 +41,9 @@ fn request_runtime() -> tokio::runtime::Runtime {
 }
 fn main() -> anyhow::Result<()> {
     let mut runtime = Some(request_runtime());
-    let mut process = Process::new(Arc::new(print));
+    let stall = std::env::var("STORE_TEST_DEFECT").as_deref() == Ok("check_message_trace_stall");
+    let sink: fn(serde_json::Value) = if stall { stalling_print } else { print };
+    let mut process = Process::new(Arc::new(sink));
     let trace = process.trace();
     TRACE.set(trace.clone()).ok().expect("one process");
     let mut config: tokio_postgres::Config = std::env::var("STORE_CONNECTION")?.parse()?;
@@ -76,7 +94,8 @@ fn main() -> anyhow::Result<()> {
             continue;
         }
         // STO-55: each result carries the command's own time, so an arm can hold a checkout
-        // to its bound whether it passes or is refused.
+        // to its bound whether it passes or is refused. It is read when the command returns,
+        // before the result is handed to the trace, so it never includes the output's time.
         let started = std::time::Instant::now();
         let result: anyhow::Result<_> = runtime.as_ref().unwrap().block_on(async {
             match command {

@@ -399,9 +399,48 @@ def message_decided(h):
     h.results.append(dict(test='message-decided', result='pass', admitted=result['ok'], elapsed_ms=result['elapsed_ms']))
 
 
+STALLED = ('check_message_started', 'check_message_connected', 'check_message_finished')
+
+
+def message_stalled_trace(h):
+    """CNF-389 (D-119): the output stalls 350 ms, past the checkout bound, on each diagnostic
+    the message connection reports (test defect `check_message_trace_stall`). A cut record
+    makes the check connect and send its message, so every message diagnostic stalls the
+    output. The checkout still returns within its bound, and every diagnostic is still written."""
+    h.sql("ALTER SYSTEM SET wal_writer_delay = '1s'")
+    h.sql('SELECT pg_reload_conf()')
+    try:
+        before = cut_record(h)
+        mark = len(h.events)
+        p = Probe(h, defect='check_message_trace_stall')
+        result = p.command('tx_begin', ok=None)
+        h.event('message_stalled_trace', before=before, result=result, timing=timing(p))
+        # The fault occurred: the check met the cut and needed its message.
+        target = next(e['target'] for e in p.events if e.get('event') == 'check_target')
+        observations = [e for e in p.events if e.get('event') == 'check_observation']
+        assert observations, ('no observation before the checkout ended', result, timing(p))
+        assert (target, observations[0]['observed'][6]) == (before['target'], before['flush']), (before, observations)
+        # Measured when `store.begin()` returned, before the result reached the output.
+        assert result['ok'] and result['elapsed_ms'] <= CHECKOUT_MS, (result, timing(p))
+        written = message_written(h, p, 'admission', mark, before['flush'])
+        # Every message diagnostic was written once, each right after a stall of the output.
+        lines = [e for e in p.events if e.get('event') in STALLED or e.get('event') == 'sink_stalled']
+        assert [(e['event'], e.get('stalled')) for e in lines] == \
+            [x for name in STALLED for x in (('sink_stalled', name), (name, None))], lines
+        assert all(e['kind'] == 'admission' for e in lines if e['event'] in STALLED), lines
+        for name in ('check_target', 'check_observation', 'session_admitted'):
+            assert any(e.get('event') == name for e in p.events), (name, p.events)
+        p.command('rollback')
+        p.finish()
+        h.results.append(dict(test='message-stalled-trace', result='pass', elapsed_ms=result['elapsed_ms'], **written))
+    finally:
+        h.sql('ALTER SYSTEM RESET wal_writer_delay')
+        h.sql('SELECT pg_reload_conf()')
+
+
 def corrections(h, case=None, defect=None):
     prepare(h)
-    if case in (None, 'partial_record', 'check_message', 'deposit_cut', 'message_cancelled'):
+    if case in (None, 'partial_record', 'check_message', 'deposit_cut', 'message_cancelled', 'message_stalled_trace'):
         h.sql('CREATE EXTENSION IF NOT EXISTS pg_walinspect')
     if case in (None, 'partial_record', 'check_message'):
         partial_record(h)
@@ -415,6 +454,8 @@ def corrections(h, case=None, defect=None):
         message_cancelled(h)
     if case in (None, 'message_decided', 'check_message'):
         message_decided(h)
+    if case in (None, 'message_stalled_trace', 'check_message'):
+        message_stalled_trace(h)
     if case in (None, 'admission_latency'):
         # Controlled comparison: same cold client/session/settings/admission path;
         # only both proxy socket TCP_NODELAY values change. Retain every sample.
