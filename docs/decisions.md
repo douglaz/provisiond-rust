@@ -8090,7 +8090,7 @@ bound or `synchronous_commit` setting changes.
 Before the amendment, `STO-7` called this check "the read-only flush-position check" and
 `ADR-0045` said "The check is a read, not a write". The specification amendment that allows the
 message was accepted on 2026-12-22 and landed as `douglaz/provisiond#100` at
-`a0df897f4454f7357db58b19116d7177c866f6ee`, to which `spec-lock.json` is now pinned. It amends
+`a0df897f4454f7357db58b19116d7177c866f6ee`, the pin when this was recorded. It amends
 `STO-7`, `STO-55` and `ADR-0045` so the check may write one non-transactional, non-evidence WAL
 message on a separate, budgeted connection, makes that connection the new-connection rule's one
 exception, with the limits above, and counts it in `STO-55`'s budget and the engine's fit check

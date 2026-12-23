@@ -33,6 +33,11 @@ check-message connection.
 These are local fixture values,
 not a production deployment configuration.
 
+`api` and `engine`, `--check-schema` included, also require `LEAN_ABORT_ON_PANIC=1` in their
+environment and refuse to start without it, before they open PostgreSQL. It makes a panic in the
+compiled Lean guard end the process instead of returning a default value. The development shell
+sets it; [release step 1](release.md) covers installed units.
+
 `api --check-schema` and `engine --check-schema` perform the real compatibility check and exit 0
 only for a supported database. Ordinary `api` also requires a local parameter file
 (`PROVISIOND_LOCAL_PARAMETERS`), an explicit loopback listener (`PROVISIOND_API_LISTEN`) and

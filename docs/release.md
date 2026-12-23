@@ -53,6 +53,10 @@ Before this procedure, or any start of a component, uses a database that a build
    OPS-32, LDG-74). Use `1` for the existing local profile. The engine refuses
    startup before acquiring its lock if the value is missing or invalid.
 
+   Set `LEAN_ABORT_ON_PANIC=1` in `local-engine.env`, `local-api.env` and `APP_ENV`. The engine and
+   API, and their `--check-schema` runs in step 6 and in [recovery](recovery.md), refuse to start
+   unless it is exactly `1`, before they open PostgreSQL. It is not a secret.
+
    The units take the database address (`PROVISIOND_DATABASE_URL`, which can carry the password)
    only as a systemd credential, never from those files (SEC-3, pvr-w6nq). Put each component's
    address alone in `%h/.config/provisiond/local-engine-database-url` and
