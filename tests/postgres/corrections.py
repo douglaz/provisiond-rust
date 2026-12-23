@@ -413,7 +413,11 @@ def message_stalled_trace(h):
         before = cut_record(h)
         mark = len(h.events)
         p = Probe(h, defect='check_message_trace_stall')
-        result = p.command('tx_begin', ok=None)
+        # The probe ends the transaction as soon as the checkout returns, before the stalled
+        # output prints the result, so its session never meets the idle-in-transaction timeout.
+        p.send('tx_begin')
+        p.send('tx_drop')
+        result = p.result('tx_begin', ok=None)
         h.event('message_stalled_trace', before=before, result=result, timing=timing(p))
         # The fault occurred: the check met the cut and needed its message.
         target = next(e['target'] for e in p.events if e.get('event') == 'check_target')
@@ -430,7 +434,7 @@ def message_stalled_trace(h):
         assert all(e['kind'] == 'admission' for e in lines if e['event'] in STALLED), lines
         for name in ('check_target', 'check_observation', 'session_admitted'):
             assert any(e.get('event') == name for e in p.events), (name, p.events)
-        p.command('rollback')
+        p.result('tx_drop')
         p.finish()
         h.results.append(dict(test='message-stalled-trace', result='pass', elapsed_ms=result['elapsed_ms'], **written))
     finally:
