@@ -246,7 +246,7 @@ CODE_NAMES = frozenset({
     "fixture.destinations", "provisiond.commitments", "provisiond.enrolments", "provisiond.machines",
     "provisiond.operations", "provisiond.tenants",
     "subprocess.run",
-    "message.ok", "reply.status", "views.detail.status", "views.list.status",
+    "message.ok", "reply.status", "result.ok", "views.detail.status", "views.list.status",
     "after.operation.status", "before.operation.status", "original.operation.status", "prior.operation.status",
     "snapshot.operation.status", "state.operation.status",
 })
@@ -406,15 +406,27 @@ def redact_private(obj: Any) -> Any:
 # The only words that are a pass. Whatever else a verdict says, known or not, is refused.
 PASS_WORDS = frozenset({"pass", "passed", "ok"})
 PRODUCT_FINAL_STATES = frozenset({"succeeded", "failed"})
+# The field in which the record of a test quotes such a state.
+PRODUCT_STATE_KEYS = frozenset({"operation_status"})
+# The only fields of a test's record that end like a verdict and are none.
+RECORD_STATE_KEYS = PRODUCT_STATE_KEYS | {"state"}
 NEGATIVE = "expected negative demonstration"
 NOT_RUN = "not run"
 # Words only a test harness uses. The product's own records say failed, cancelled or pending.
 HARNESS_BAD_WORDS = frozenset({
     "fail", "error", "errored", "skip", "skipped", "inconclusive", NOT_RUN, "not_run", "crashed", "timed out", NEGATIVE,
+    "false",
 })
 BAD_WORDS = HARNESS_BAD_WORDS | {
-    "failed", "failure", "aborted", "cancelled", "canceled", "timeout", "unknown", "incomplete", "pending", "false",
+    "failed", "failure", "aborted", "cancelled", "canceled", "timeout", "unknown", "incomplete", "pending",
 }
+# The only names of tests that are texts of several words: those that committed evidence lists, each as a whole.
+TEST_TITLES = frozenset({
+    "clippy all targets/features", "Rust all targets/features", "spec-lock shape", "invalid and missing slot values",
+    "all slot endpoints", "busy listener refusal at every offset of the allocated slot",
+})
+# The event in which the harness records the exception that ended a run.
+FAILURE_EVENT = frozenset({"failure"})
 VERDICT_KEY_RE = re.compile(r"(?:^|_)(?:results?|outcomes?|verdicts?|conclusions?|status(?:es)?|states?)$")
 # Text that says a failure or that nothing ran, inside a longer text too: "fail or not run", "test_error".
 FAILURE_RE = re.compile(
@@ -428,6 +440,13 @@ ZERO_KEYS = frozenset({
     "failed_scenarios",
 })
 COLLECTION_KEYS = frozenset({"tests", "cases", "paths", "checks", "scenarios", "phases", "witnesses", "controls"})
+# The fields that name the test of a record that stands in no such collection.
+RECORD_NAME_KEYS = frozenset({"test", "phase", "check"})
+# The fields in which the record of one test says how it went.
+RECORD_VERDICT_KEYS = frozenset({"outcome", "verdict", "result", "status"})
+# The fields that say it instead of such a word: true, or the exit status 0 of the command that was the test.
+RECORD_FLAG_KEYS = frozenset({"passed", "success", "ok"})
+RECORD_EXIT_KEY = "exit_status"
 CLEAN_KEYS = {"clean_tree": True, "git_clean": True, "tree_clean": True,
               "dirty": False, "source_dirty": False, "git_dirty": False, "untracked": False}
 COMMIT_KEYS = frozenset({
@@ -461,14 +480,101 @@ def is_word(value: Any, words: frozenset[str]) -> bool:
     return isinstance(value, str) and value.strip().lower() in words
 
 
+def is_final_state(value: Any) -> bool:
+    """Whether the product wrote it as a final state: exactly one of its words, in no other case or padding."""
+    return isinstance(value, str) and value in PRODUCT_FINAL_STATES
+
+
+def has_rule(name: str) -> bool:
+    """Whether a field of this name has a rule of its own. A test under such a name in a collection is no such field."""
+    return name in ZERO_KEYS or any(key.search(name) for key in (EXIT_KEY_RE, VERDICT_KEY_RE, TRUE_KEY_RE))
+
+
+def is_true(value: Any) -> bool:
+    """Whether a field such as `passed` says so. It may also be a count; zero passed tests is no pass."""
+    return value is True or is_pass(value) or type(value) is int and value > 0
+
+
+def is_zero(value: Any) -> bool:
+    return type(value) is int and value == 0
+
+
+def has_verdict(record: Mapping[str, Any]) -> bool:
+    """Whether the record of one test says how it went: in a word, checked for itself, or else as a true or exit 0."""
+    flags = [is_true(value) for key, value in record.items() if key_name(key) in RECORD_FLAG_KEYS]
+    exits = [is_zero(value) for key, value in record.items() if key_name(key) == RECORD_EXIT_KEY]
+    return any(key_name(key) in RECORD_VERDICT_KEYS for key in record) or bool(flags or exits) and all(flags + exits)
+
+
 def says_failure(value: Any) -> bool:
     """Whether the value of a verdict field is, or in a longer text names, anything but a pass."""
     return value is False or isinstance(value, str) and (
         value.strip().lower() in HARNESS_BAD_WORDS or bool(FAILURE_RE.search(value)))
 
 
+def is_note(value: Any) -> bool:
+    """Whether it is a text of several words that names no failure."""
+    return isinstance(value, str) and len(value.split()) > 1 and not says_failure(value)
+
+
+def is_failed_entry(value: Any) -> bool:
+    """Whether an entry of a collection is no name of a test: false, null, a failing word or a text of several words.
+
+    The name of a test may contain a failing word, as in "test_failure_recovery", but it is one word itself. A text
+    of several words is refused whatever it says, as no list of words finds every failure, unless it is in TEST_TITLES.
+    """
+    return value is False or value is None or is_word(value, BAD_WORDS) or (
+        isinstance(value, str) and len(value.split()) > 1 and not is_pass(value) and value not in TEST_TITLES)
+
+
 def shown(value: Any) -> str:
     return json.dumps(value)[:80]
+
+
+def rule_issues(where: str, name: str, value: Any) -> list[Issue]:
+    """What is wrong with a field whose name has a rule: an exit status, a verdict, a true or no failures."""
+    if EXIT_KEY_RE.search(name):
+        return [] if is_zero(value) else [issue("nonzero_exit", f"{where}: exit status {shown(value)} is not 0")]
+    if VERDICT_KEY_RE.search(name):
+        good = is_pass(value)
+    elif TRUE_KEY_RE.search(name):
+        good = is_true(value)
+    else:
+        good = value in (0, False, None) or value == [] or value == {}
+    return [] if good else [issue("failed_verdict", f"{where}: {shown(value)} is not a pass")]
+
+
+def record_issues(where: str, record: Mapping[str, Any]) -> list[Issue]:
+    """Why the record of one test is no pass: it does not say so, or a field of its own contradicts it.
+
+    Every field with a rule must keep it, so a cleanup_status is a pass like the result. Only the fields in
+    RECORD_STATE_KEYS may hold a state of the product, so they are no verdict of the test here.
+    """
+    found = [] if has_verdict(record) else [issue("failed_verdict", f"{where}: {shown(record)} is not a pass")]
+    for key, value in record.items():
+        name = key_name(key)
+        if has_rule(name) and name not in RECORD_STATE_KEYS:
+            found += rule_issues(f"{where}.{key}", name, value)
+    return found
+
+
+def collection_entries(where: str, value: Any, named: bool = False) -> Iterator[tuple[str, Any, bool]]:
+    """Every (location, entry, named) of a collection of tests, through lists at any depth.
+
+    `named`: the entry stands under the name of its test, {test: verdict}, or in a list there, so a string is its
+    verdict. In any other list a string may be the name of a test. An object in a list or under a name is one
+    record, and is not opened.
+    """
+    if not isinstance(value, (dict, list)):
+        yield where, value, named
+        return
+    keyed = isinstance(value, dict)
+    for key, entry in value.items() if keyed else enumerate(value):
+        at = f"{where}.{key}" if keyed else f"{where}[{key}]"
+        if isinstance(entry, list):
+            yield from collection_entries(at, entry, named or keyed)
+        else:
+            yield at, entry, named or keyed
 
 
 def verdict_issues(obj: Any, label: str, *, product: frozenset[str] = frozenset()) -> list[Issue]:
@@ -477,40 +583,50 @@ def verdict_issues(obj: Any, label: str, *, product: frozenset[str] = frozenset(
     A verdict is a passing string: an object, a list, a boolean or a number in its place is refused,
     and so is a failing word anywhere, under any key or bare in a list. The fields in `product` hold the
     final state of an operation of the product, which a passing test may have made fail on purpose.
+    A key of a collection, {test: verdict}, is the name of a test, whatever a field of that name would hold;
+    only a count of no failures, {"errors": 0}, may stand there too. A record in a collection must say it passed.
+    The product's replies in REPLIES_EVENT are no tests.
     """
     found: list[Issue] = []
 
     def bad(where: str, value: Any) -> None:
         found.append(issue("failed_verdict", f"{where}: {shown(value)} is not a pass"))
 
-    def visit(where: str, name: str, value: Any, verdicts: bool) -> None:
-        """`verdicts`: the value sits directly in a collection of tests, so a scalar is its verdict."""
+    def visit(where: str, name: str, value: Any, verdicts: bool, named: bool = False) -> None:
+        """`verdicts`: the value sits in a collection of tests, or a list in one, so a scalar is a verdict.
+
+        `named`: it stands under the name of its test, so a string in a list there is a verdict too.
+        """
         if name in product:
-            if not is_word(value, PRODUCT_FINAL_STATES):
+            if not is_final_state(value):
                 bad(where, value)
-        elif EXIT_KEY_RE.search(name):
-            if type(value) is not int or value != 0:
-                found.append(issue("nonzero_exit", f"{where}: exit status {shown(value)} is not 0"))
-        elif VERDICT_KEY_RE.search(name):
-            if not is_pass(value):
-                bad(where, value)
-        elif TRUE_KEY_RE.search(name):
-            # `passed` may also be a count; zero passed tests is no pass.
-            if value is not True and not is_pass(value) and not (type(value) is int and value > 0):
-                bad(where, value)
-        elif name in ZERO_KEYS:
-            if value not in (0, False, None) and value != [] and value != {}:
-                bad(where, value)
-        elif is_word(value, BAD_WORDS) or verdicts and not is_pass(value) and (
-                not value or not isinstance(value, (dict, list))):
+        elif has_rule(name):
+            found.extend(rule_issues(where, name, value))
+        elif is_word(value, BAD_WORDS) or name in COLLECTION_KEYS and is_failed_entry(value) or (
+                verdicts and not is_pass(value) and (not value or not isinstance(value, (dict, list)))):
             bad(where, value)
         elif isinstance(value, dict):
+            if verdicts and not has_verdict(value):
+                bad(where, value)
             for key, child in value.items():
-                visit(f"{where}.{key}", key_name(key), child, name in COLLECTION_KEYS)
+                at, entry = f"{where}.{key}", key_name(key)
+                if are_replies(value, key):
+                    continue
+                if name not in COLLECTION_KEYS:
+                    visit(at, entry, child, False)
+                elif is_pass(child) or isinstance(child, dict) or not (has_rule(entry) or entry in product) or (
+                        isinstance(child, list) and entry not in ZERO_KEYS and not EXIT_KEY_RE.search(entry)):
+                    visit(at, "", child, True, True)
+                elif entry not in ZERO_KEYS or not is_zero(child):
+                    bad(at, child)
         elif isinstance(value, list):
+            listed = verdicts or name in COLLECTION_KEYS
             for index, child in enumerate(value):
-                # A list may hold the names of tests, but never a bare true, false, null or number.
-                visit(f"{where}[{index}]", "", child, name in COLLECTION_KEYS and not isinstance(child, str))
+                # A list under no name may hold the names of tests, but no failure and no bare true, null or number.
+                if listed and is_failed_entry(child):
+                    bad(f"{where}[{index}]", child)
+                else:
+                    visit(f"{where}[{index}]", "", child, listed and (named or not isinstance(child, str)), named)
 
     visit(label, "", obj, False)
     return found
@@ -654,6 +770,33 @@ def excused_commands(
 CHILD_EVENT = "w7_child_result"
 INVENTORY_EVENT = "w7_inventory_complete"
 TRACE_EVENT = "w7_causal_trace"
+# The one event whose `cases` are no tests: the product's replies by name, each with its HTTP status and what the
+# harness asserts of the correlation id in it.
+REPLIES_EVENT = "w7_correlation_secrets_observed"
+REPLY_FACTS = {"adopted": False, "generated": True, "in_reply": False, "printed": False, "stored": False,
+               "body_id_matches": True}
+
+
+def are_replies(event: Mapping[str, Any], key: str) -> bool:
+    """Whether a field of an event holds the replies of REPLIES_EVENT, whole and each as the harness asserts."""
+    replies = event[key]
+    return event.get("event") == REPLIES_EVENT and key == "cases" and isinstance(replies, dict) and all(
+        isinstance(reply, dict) and reply.keys() == {"status", *REPLY_FACTS} and type(reply["status"]) is int
+        and all(reply[fact] is said for fact, said in REPLY_FACTS.items()) for reply in replies.values())
+
+
+def is_facts(value: Any) -> bool:
+    """Whether it is what an allowance may bind: an object with at least one text, integer or such object."""
+    return isinstance(value, dict) and bool(value) and all(
+        key.strip() and (type(fact) is int or isinstance(fact, str) and bool(fact.strip()) or is_facts(fact))
+        for key, fact in value.items())
+
+
+def holds(value: Any, facts: Any) -> bool:
+    """Whether a value is that fact, or an object with each of the facts, exactly: true is no 1, a text is whole."""
+    if not isinstance(facts, dict):
+        return type(value) is type(facts) and value == facts
+    return isinstance(value, dict) and all(key in value and holds(value[key], fact) for key, fact in facts.items())
 
 
 def harness_issues(
@@ -663,22 +806,41 @@ def harness_issues(
 
     The harness's own verdicts, in the root, in phase, test and child records and in event results,
     must be passes with exit status 0. Events also quote the product's rows and replies, which hold
-    other states and may hold an object as their result. A non-zero exit, a timeout or a failing word
-    is refused there too, unless the scenario declares it for this child, event and field, or as one of a
-    limited number of failures of one command. `used` counts those over the whole run.
+    other states and may hold an object as their result. A non-zero exit, a timeout, a failing word or an `ok`,
+    `passed` or `success` that is not true is refused there too, unless the scenario declares it for this child,
+    event and field, or as one of a limited number of failures of one command. `used` counts those over the
+    whole run. The harness's own failure event is refused at any depth, and nothing can declare it. The same
+    holds for an entry of a collection of tests, quoted or not, that is no pass: only a name, a count or a true
+    may stand in for one, but no count of failures, and no field of a record may contradict its pass, be it in a
+    collection or alone under the name of its test, phase or check. A key of a collection is the name of a test,
+    never a field. The operation_status of a passing record is the final state of an operation of the product,
+    which the test may have made fail on purpose; no other word may stand there. That of a manifest itself must
+    be "succeeded".
     """
     found: list[Issue] = []
+    records: set[int] = set()  # the id() of every record of a collection of tests, all of them objects inside `raw`
+    # child_issues checks the manifests of these, each with the allowances of its child. A child result
+    # anywhere else, or in a scenario that declares no children, is checked here like any other record.
+    children = manifest_events(raw, CHILD_EVENT) if child is None and scenario.children else []
 
     def bad(where: str, value: Any) -> None:
         found.append(issue("failed_verdict", f"{where}: {shown(value)} is not a pass"))
 
-    def permitted(event: str | None, field: str, value: Any) -> bool:
-        return type(value) in (int, str, bool) and (
-            child, event, field, "false" if value is False else value) in scenario.allowed
+    def permitted(event: str | None, field: str, value: Any, holder: dict[str, Any]) -> bool:
+        """`holder`: the object that the field is in, which must also hold the siblings of one declaration, all of them.
 
-    def verdict(where: str, event: str | None, field: str, value: Any, own: bool) -> None:
+        The catalog writes the boolean false as "false", so that text itself is never permitted, in any case.
+        """
+        if value is False:
+            value = "false"
+        elif type(value) not in (int, str) or is_word(value, frozenset({"false"})):
+            return False
+        return any(holds(holder, siblings) for siblings in scenario.allowed.get((child, event, field, value), ()))
+
+    def verdict(where: str, event: str | None, field: str, value: Any, own: bool, holder: dict[str, Any]) -> None:
         """One scalar under a verdict key. `own`: the harness's own word, so nothing but a pass will do."""
-        if own and not is_pass(value) or not own and says_failure(value) and not permitted(event, field, value):
+        if own and not is_pass(value) or not own and says_failure(value) and not permitted(
+                event, field, value, holder):
             bad(where, value)
 
     def visit(where: str, value: Any, mode: str, event: str | None, field: str) -> None:
@@ -687,24 +849,55 @@ def harness_issues(
                 visit(f"{where}[{index}]", item, mode, event, field + "[]")
         if not isinstance(value, dict):
             return
-        if mode == "quoted" and value.keys() & {"test", "phase"}:
+        if is_word(value.get("event"), FAILURE_EVENT):
+            bad(f"{where}.event", value["event"])
+        if mode == "quoted" and value.keys() & RECORD_NAME_KEYS:
             mode = "judged"
         elif mode == "quoted" and "event" in value:
             mode = "event"
             if event is None:
                 event, field = str(value["event"]), ""
+        is_record = id(value) in records or bool(value.keys() & RECORD_NAME_KEYS)
+        alone = is_record and id(value) not in records  # record_issues has checked the fields of the others
         for key, item in value.items():
             name, here, path = key_name(key), f"{where}.{key}", f"{field}.{key}" if field else key
-            if event == CHILD_EVENT and field == "" and key == "manifest":
-                # child_issues checks it, with the allowances of that child.
+            if are_replies(value, key):
                 continue
-            if EXIT_KEY_RE.search(name):
+            if name in PRODUCT_STATE_KEYS and (is_record or mode == "judged"):
+                if not is_final_state(item) or not (has_verdict(value) if is_record else item == "succeeded"):
+                    bad(here, item)
+                continue
+            if name in COLLECTION_KEYS:
+                # The names of tests, their verdicts, records or a count, but never a bare false, null or failure.
+                for at, entry, named in collection_entries(here, item):
+                    if isinstance(entry, dict):
+                        records.add(id(entry))
+                        found.extend(record_issues(at, entry))
+                    elif is_failed_entry(entry) or named and isinstance(entry, str) and not is_pass(entry):
+                        bad(at, entry)
+                if isinstance(item, dict):
+                    for test, entry in item.items():
+                        # A test may have the name of any field. Only a count under such a name is still held to it.
+                        at, rule = f"{here}.{test}", key_name(test)
+                        if not (is_pass(entry) or isinstance(entry, dict) or is_zero(entry)):
+                            if rule in ZERO_KEYS:
+                                bad(at, entry)
+                            elif EXIT_KEY_RE.search(rule) and entry is not True:
+                                found.append(issue("nonzero_exit", f"{at}: unexpected exit status {shown(entry)}"))
+                        visit(at, entry, "quoted", event, f"{path}.{test}")
+                    continue
+            if key == "manifest" and any(value is result for result in children):
+                continue
+            if TRUE_KEY_RE.search(name) or alone and name in ZERO_KEYS:
+                if not permitted(event, path, item, value):
+                    found.extend(rule_issues(here, name, item))
+            elif EXIT_KEY_RE.search(name):
                 # In an event that names a scenario, exit_status is that child's own; engine_exit is the product's.
                 judged = mode == "judged" or mode == "event" and "scenario" in value and name == "exit_status"
                 # An event may quote a process still running, or say whether something outlived an exit.
                 quoted = (item is None or type(item) is bool) and mode in ("event", "quoted")
                 if not quoted and not (type(item) is int and (
-                        item == 0 or not judged and mode != "command" and permitted(event, path, item))):
+                        item == 0 or not judged and mode != "command" and permitted(event, path, item, value))):
                     found.append(issue("nonzero_exit", f"{here}: unexpected exit status {shown(item)}"))
             elif VERDICT_KEY_RE.search(name):
                 own = mode in ("judged", "command") and name != "state" or mode == "event" and name == "result"
@@ -713,12 +906,10 @@ def harness_issues(
                         bad(here, item)
                     for index, entry in enumerate(item if isinstance(item, list) else []):
                         if not isinstance(entry, (dict, list)):
-                            verdict(f"{here}[{index}]", event, path + "[]", entry, own)
+                            verdict(f"{here}[{index}]", event, path + "[]", entry, own, value)
                     visit(here, item, "quoted", event, path)
                 elif item is not None or mode == "judged":
-                    verdict(here, event, path, item, own)
-            elif TRUE_KEY_RE.search(name) and not isinstance(item, (dict, list)):
-                verdict(here, event, path, item, False)
+                    verdict(here, event, path, item, own, value)
             elif name in ("failures", "failed_scenarios") and item:
                 bad(here, item)
             elif name == "commands":
@@ -732,17 +923,6 @@ def harness_issues(
             elif name in ("scenarios", "phases", "manifest", "manifests"):
                 visit(here, item, "judged", event, path)
             else:
-                if name in COLLECTION_KEYS:
-                    # {test: verdict}, or a list of bare verdicts.
-                    pairs = item.items() if isinstance(item, dict) else enumerate(
-                        item if isinstance(item, list) else [item])
-                    for test, entry in pairs:
-                        if says_failure(entry) or is_word(entry, BAD_WORDS) if isinstance(item, dict) else is_word(
-                                entry, HARNESS_BAD_WORDS):
-                            bad(f"{here}.{test}", entry)
-                        for word in ("outcome", "verdict", "result") if isinstance(entry, dict) else ():
-                            if isinstance(entry.get(word), str) and not is_pass(entry[word]):
-                                bad(f"{here}.{test}.{word}", entry[word])
                 visit(here, item, "quoted", event, path)
 
     visit(label, {key: value for key, value in raw.items() if key != "scenarios"}, "judged", None, "")
@@ -1423,11 +1603,14 @@ class Scenario:
     # Records other than a pass that the command always makes: {control: exit status}, and tests not run.
     negative_controls: dict[str, int]
     not_run: tuple[str, ...]
-    # What a run may hold beside passes: states and exits, each bound to its child, event and field; commands that
-    # fail, each bound to its child, arguments and number; and the exit status of a named passing test.
-    allowed: frozenset[Allowance]
+    # What a run may hold beside passes: states and exits, each bound to its child, event and field, and a state also
+    # to one of the sets of facts that the catalog declares for the rest of the same object; commands that fail, each
+    # bound to its child, arguments and number; the exit status of a named passing test; and the error that the
+    # record of a named witness quotes, because the test made the product fail with it on purpose.
+    allowed: dict[Allowance, list[dict[str, Any]]]
     command_rules: tuple[CommandRule, ...]
     record_exits: dict[str, int]
+    record_errors: dict[str, str]
     # The scenarios that the command runs as children, in order, each with a manifest of its own.
     children: tuple[str, ...]
     # The line of the one map row that each claim rests on.
@@ -1564,7 +1747,7 @@ def load_scenario(raw: Any, label: str, universe: ChecklistUniverse) -> Scenario
     check_keys(exits, {"commands", "events", "timeouts", "records"}, set(), f"{label} expected_nonzero_exits")
     if not isinstance(exits["records"], dict):
         raise fail("invalid_schema", f"{label}: the records of expected_nonzero_exits must be an object")
-    allowed: set[Allowance] = set()
+    allowed: dict[Allowance, list[dict[str, Any]]] = {}
     rules: list[CommandRule] = []
 
     def child_of(field_name: str, record: dict[str, Any]) -> str | None:
@@ -1596,34 +1779,57 @@ def load_scenario(raw: Any, label: str, universe: ChecklistUniverse) -> Scenario
                 raise fail("invalid_schema", f"{label}: {field_name} repeats {record}")
             rules.append(rule)
 
-    def allow(field_name: str, records: Any, keys: tuple[str, ...], key_of: Callable[[dict[str, Any]], tuple]) -> None:
+    def allow(field_name: str, records: Any, keys: tuple[str, ...], key_of: Callable[[dict[str, Any]], tuple],
+              optional: frozenset[str] = frozenset()) -> None:
         if not isinstance(records, list):
             raise fail("invalid_schema", f"{label}: {field_name} must be a list")
         for record in records:
-            check_keys(record, set(keys), {"child"}, f"{label} {field_name}")
+            check_keys(record, set(keys), {"child", *optional}, f"{label} {field_name}")
             names = [record[key] for key in keys if key != "exit_status"]
             if not all(isinstance(name, str) and name.strip() for name in names):
                 raise fail("invalid_schema", f"{label}: {field_name} needs a name for each of {names}")
             if "exit_status" in record:
                 nonzero_exit(record["exit_status"], f"{label} {field_name}")
-            key = (child_of(field_name, record), *key_of(record))
-            if key in allowed:
+            # A refused reply or a failed state is one that the test provokes only with its error or other facts beside
+            # it. Only a false that is no such verdict, as in {"returned_outcome": false}, may stand without them.
+            last = key_name(record["field"].replace("[]", "").rpartition(".")[2])
+            bound = "value" in record and (record["value"] != "false" or bool(TRUE_KEY_RE.search(last)))
+            if (bound or "siblings" in record) and not is_facts(record.get("siblings")):
+                raise fail("invalid_schema", f"{label}: {field_name} needs the facts beside {names}")
+            siblings = record.get("siblings", {})
+            if any(key_name(key) == last for key in siblings):
+                raise fail("invalid_schema", f"{label}: {field_name} names the field itself beside {names}")
+            known = allowed.setdefault((child_of(field_name, record), *key_of(record)), [])
+            if siblings in known or known and not (siblings and all(known)):
                 raise fail("invalid_schema", f"{label}: {field_name} repeats {record}")
-            allowed.add(key)
+            known.append(siblings)
 
     declare("commands", exits["commands"], {"exit_status"})
     declare("timeouts", exits["timeouts"], set())
     allow("events", exits["events"], ("event", "field", "exit_status"),
           lambda r: (r["event"], r["field"], r["exit_status"]))
-    allow("expected_failures", raw["expected_failures"], ("event", "field", "value"),
-          lambda r: (r["event"], r["field"], r["value"]))
+    failures = raw["expected_failures"]
+    if not isinstance(failures, list):
+        raise fail("invalid_schema", f"{label}: expected_failures must be a list")
+    # One that names a test is the whole error in the record of that witness. The others are fields of events.
+    quoted = [record for record in failures if isinstance(record, dict) and "test" in record]
+    allow("expected_failures", [record for record in failures if record not in quoted], ("event", "field", "value"),
+          lambda r: (r["event"], r["field"], r["value"]), frozenset({"siblings"}))
+    record_errors: dict[str, str] = {}
+    for record in quoted:
+        check_keys(record, {"test", "error"}, set(), f"{label} expected_failures")
+        test, error = record["test"], record["error"]
+        if test not in witnesses or test in record_errors or not isinstance(error, str) or not error.strip():
+            raise fail("invalid_schema", f"{label}: expected_failures needs one error for a witness, not {record}")
+        record_errors[test] = error
     record_exits = {test: nonzero_exit(value, f"{label} {test}") for test, value in exits["records"].items()}
     if record_exits.keys() & {*witnesses, *controls, *not_run}:
         raise fail("invalid_schema", f"{label}: expected_nonzero_exits names a witness or control")
     scenario = Scenario(name, raw["lifecycle_class"], raw["title"], command, tuple(witnesses), partial,
-                        raw["default_evidence"], controls, tuple(not_run), frozenset(allowed), tuple(rules),
-                        record_exits, children, claim_lines, raw)
-    if scenario.is_unittest and (controls or not_run or allowed or rules or record_exits or children):
+                        raw["default_evidence"], controls, tuple(not_run), allowed, tuple(rules),
+                        record_exits, record_errors, children, claim_lines, raw)
+    if scenario.is_unittest and (
+            controls or not_run or allowed or rules or record_exits or record_errors or children):
         raise fail("invalid_schema", f"{label}: a unittest run has no records other than passing tests")
     return scenario
 
@@ -1890,7 +2096,7 @@ def report_issues(report: Any, journey: JourneyReport, head: Any, spec_commit: A
     """The report a journey wrote about itself must be there, whole, of this run, and pass throughout."""
     if not isinstance(report, dict) or not report:
         return [issue("missing_report", f"{label}: the journey's report is missing or empty")]
-    found = verdict_issues(report, label, product=frozenset({"operation_status"})) + cleanliness(report, label)[1]
+    found = verdict_issues(report, label, product=PRODUCT_STATE_KEYS) + cleanliness(report, label)[1]
     if not is_pass(report.get("result")):
         found.append(issue("scenario_failed", f"{label}: its result is not a pass"))
     if report.get("implementation_commit") != head:
@@ -2557,6 +2763,31 @@ def manifest_events(raw: Mapping[str, Any], kind: str) -> list[dict[str, Any]]:
     return [e for e in events if isinstance(e, dict) and e.get("event") == kind] if isinstance(events, list) else []
 
 
+def unexcused_fields(record: Mapping[str, Any], expected: int, error: str | None = None) -> dict[str, Any]:
+    """The fields of a scenario's record that no exception covers.
+
+    Only its declared exit status may be non-zero, its not_run may say in words what the test does not cover, and
+    its error may be exactly the declared `error`.
+    """
+    return {key: value for key, value in record.items() if not (
+        key == "exit_status" and type(value) is int and value == expected or key == "not_run" and is_note(value)
+        or key == "error" and error is not None and value == error)}
+
+
+def passing_record_issues(
+    record: Mapping[str, Any], expected: int, where: str, error: str | None = None,
+) -> list[Issue]:
+    """Why one of a manifest's own scenarios, a child's too, is no pass with its `expected` exit status.
+
+    `error`: what the catalog declares that this record quotes, if anything.
+    """
+    issues = []
+    if record.get("result") != "pass" or record.get("exit_status", 0) != expected:
+        issues.append(issue("scenario_failed", f"{where} is not a pass with its expected exit status"))
+    # No other field may contradict that pass, as in any collection.
+    return issues + record_issues(where, unexcused_fields(record, expected, error))
+
+
 def child_issues(
     raw: Mapping[str, Any], scenario: Scenario, head: Any, spec_commit: Any, label: str, used: Counter[CommandRule],
 ) -> list[Issue]:
@@ -2586,8 +2817,14 @@ def child_issues(
         issues += manifest_issues(manifest, head, spec_commit, where)
         issues += harness_issues(manifest, scenario, where, child=child, used=used)
         # A child runs one case, so its manifest holds that one passing record.
-        issues += harness_issues({"nested": manifest.get("scenarios")}, scenario, where, child=child, used=used)
         own = manifest.get("scenarios")
+        expected_exit = scenario.record_exits.get(child, 0)
+        for index, record in enumerate(own if isinstance(own, list) else []):
+            if isinstance(record, dict):
+                at = f"{where}: scenarios[{index}]"
+                issues += passing_record_issues(record, expected_exit, at)
+                issues += harness_issues({"nested": unexcused_fields(record, expected_exit)}, scenario, at,
+                                         child=child, used=used)
         if not isinstance(own, list) or [r.get("test") if isinstance(r, dict) else None for r in own] != [name]:
             issues.append(issue("child_inventory", f"{where} does not record its own scenario, alone"))
         if not any(trace.get("scenario") == name for trace in manifest_events(manifest, TRACE_EVENT)):
@@ -2621,15 +2858,23 @@ def harness_records(
         if not isinstance(name, str):
             issues.append(issue("scenario_failed", f"{where} names no test"))
             continue
-        nested = {key: value for key, value in record.items() if key not in ("test", "result", "exit_status")}
+        # Without its verdict, checked below, the rest is no record of a test, so its operation_status is checked here.
+        states = {key: value for key, value in record.items() if key_name(key) in PRODUCT_STATE_KEYS}
+        issues += [issue("failed_verdict", f"{where} ({name}).{key}: {shown(value)} is not a pass")
+                   for key, value in states.items() if not is_final_state(value)]
+        nested = {key: value for key, value in record.items()
+                  if key not in ("test", "result", "exit_status") and key not in states}
         issues += harness_issues({"nested": nested}, scenario, f"{where} ({name})", used=used)
         if name in declared:
             if {key: record[key] for key in ("test", "result", "exit_status") if key in record} != declared[name]:
                 issues.append(issue("undeclared_record", f"{where} ({name}) is not the record the catalog declares"))
+            # The declared result stands in for a pass. No other field may contradict that, as in any record.
+            rest = unexcused_fields(record, declared[name].get("exit_status", 0))
+            issues += record_issues(f"{where} ({name})", {**rest, "result": "pass"})
             other.append(name)
             continue
-        if record.get("result") != "pass" or record.get("exit_status", 0) != scenario.record_exits.get(name, 0):
-            issues.append(issue("scenario_failed", f"{where} ({name}) is not a pass with its expected exit status"))
+        issues += passing_record_issues(
+            record, scenario.record_exits.get(name, 0), f"{where} ({name})", scenario.record_errors.get(name))
         passed.append({"test": name, "result": "pass"})
     if not passed:
         issues.append(issue("scenario_failed", f"{label}: no recorded scenarios"))

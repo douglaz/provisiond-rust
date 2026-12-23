@@ -287,19 +287,45 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "client_observation", "field": "message.ok", "value": "false"},
-        {"event": "operation_http_error_observed", "field": "views.detail.status", "value": "failed"},
-        {"event": "operation_http_error_observed", "field": "views.list.status", "value": "failed"},
-        {"event": "w5_causal_trace", "field": "predecessor_status", "value": "failed"},
-        {"event": "w5_causal_trace", "field": "replacement_attempts[].connection_check_passed", "value": "false"},
-        {"event": "w5_causal_trace", "field": "snapshot.operation.status", "value": "failed"},
-        {"event": "w5_generation_after_lost_commit", "field": "unchanged_rows.operation.status", "value": "failed"},
+        {"event": "operation_http_error_observed", "field": "views.detail.status", "value": "failed", "siblings": {
+          "kind": "create_machine", "error": {"kind": "conflict", "message": "operation execution was cut off by a stop"}}},
+        {"event": "operation_http_error_observed", "field": "views.detail.status", "value": "failed", "siblings": {
+          "kind": "create_machine", "error": {"kind": "network", "message": "controlled worker failure"}}},
+        {"event": "operation_http_error_observed", "field": "views.list.status", "value": "failed", "siblings": {
+          "kind": "create_machine", "error": {"kind": "conflict", "message": "operation execution was cut off by a stop"}}},
+        {"event": "operation_http_error_observed", "field": "views.list.status", "value": "failed", "siblings": {
+          "kind": "create_machine", "error": {"kind": "network", "message": "controlled worker failure"}}},
+        {"event": "w5_causal_trace", "field": "predecessor_status", "value": "failed", "siblings": {
+          "scenario": "w5_lock_loss", "boundary": "lock loss while recording"}},
+        {"event": "w5_causal_trace", "field": "replacement_attempts[].connection_check_passed", "value": "false", "siblings": {
+          "exit_status": 1}},
+        {"event": "w5_causal_trace", "field": "snapshot.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "conflict", "message": "operation execution was cut off by a stop"}}},
+        {"event": "w5_causal_trace", "field": "snapshot.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "network", "message": "controlled worker failure"}}},
+        {"event": "w5_causal_trace", "field": "snapshot.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "internal", "message": "interrupted by ordinary restart"}}},
+        {"event": "w5_generation_after_lost_commit", "field": "unchanged_rows.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "conflict", "message": "operation execution was cut off by a stop"}}},
         {"event": "w5_lock_record_retry", "field": "returned_outcome", "value": "false"},
-        {"event": "w5_process_death_activated", "field": "replacements[].connection_check_passed", "value": "false"},
-        {"event": "w5_settlement_reply_loss_activated", "field": "original.operation.status", "value": "failed"},
-        {"event": "w5_stop_record_committed_unobserved", "field": "state.operation.status", "value": "failed"},
-        {"event": "w5_successor", "field": "snapshot.operation.status", "value": "failed"},
-        {"event": "w5_successor", "field": "status", "value": "failed"}
+        {"event": "w5_process_death_activated", "field": "replacements[].connection_check_passed", "value": "false", "siblings": {
+          "exit_status": 1}},
+        {"event": "w5_settlement_reply_loss_activated", "field": "original.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "network", "message": "controlled worker failure"}}},
+        {"event": "w5_stop_record_committed_unobserved", "field": "state.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "conflict", "message": "operation execution was cut off by a stop"}}},
+        {"event": "w5_successor", "field": "snapshot.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "conflict", "message": "operation execution was cut off by a stop"}}},
+        {"event": "w5_successor", "field": "snapshot.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "network", "message": "controlled worker failure"}}},
+        {"event": "w5_successor", "field": "snapshot.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "internal", "message": "interrupted by ordinary restart"}}},
+        {"event": "w5_successor", "field": "status", "value": "failed", "siblings": {
+          "snapshot": {"operation": {"kind": "create", "status": "failed", "error": {"kind": "conflict", "message": "operation execution was cut off by a stop"}}}}},
+        {"event": "w5_successor", "field": "status", "value": "failed", "siblings": {
+          "snapshot": {"operation": {"kind": "create", "status": "failed", "error": {"kind": "network", "message": "controlled worker failure"}}}}},
+        {"event": "w5_successor", "field": "status", "value": "failed", "siblings": {
+          "snapshot": {"operation": {"kind": "create", "status": "failed", "error": {"kind": "internal", "message": "interrupted by ordinary restart"}}}}}
       ]
     },
     {
@@ -443,7 +469,10 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "client_observation", "field": "message.ok", "value": "false"}
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "pool checkout/create/check: expected exactly one designated walsender, got 0"}}
       ]
     },
     {
@@ -500,7 +529,22 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "client_observation", "field": "message.ok", "value": "false"}
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "pool checkout/create/check: expected exactly one designated walsender, got 0"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "pool checkout/create/check: expected exactly one designated walsender, got 2"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "pool checkout/create/check: unknown replication observation (NULL)"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "pool checkout/create/check: wrong designated identity"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "pool checkout/create/check: store query: db error: ERROR: permission denied for schema store_guard"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "pool checkout/create/check: connect authentication: SQLSTATE 28P01: password authentication failed for user \"app\": db error: FATAL: password authentication failed for user \"app\""}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "check", "error": "read-only check deadline: deadline has elapsed"}}
       ]
     },
     {
@@ -546,7 +590,15 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "client_observation", "field": "message.ok", "value": "false"}
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "read", "error": "whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "tx_begin", "error": "pool checkout refused before BEGIN: whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
+        {"event": "message_decided", "field": "result.ok", "value": "false", "siblings": {
+          "command": "tx_begin", "error": "pool checkout refused before BEGIN: whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
+        {"event": "message_paused", "field": "result.ok", "value": "false", "siblings": {
+          "command": "read", "error": "whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
+        {"test": "message-paused", "error": "whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}
       ]
     },
     {
@@ -605,7 +657,34 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "client_observation", "field": "message.ok", "value": "false"}
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "payment", "error": "pool checkout refused before BEGIN: whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "pool checkout refused before BEGIN: whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "begin", "error": "engine superseded; no further transaction permitted"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "engine superseded; no further transaction permitted"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "payment", "error": "engine superseded; no further transaction permitted"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "claim", "error": "engine superseded; no further transaction permitted"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "settle", "error": "engine superseded; no further transaction permitted"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "verified", "error": "engine superseded; no further transaction permitted"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "license", "error": "engine superseded; no further transaction permitted"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "wait_records", "error": "stop record failed; exit without classification"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "engine_start", "error": "transaction statement: db error: ERROR: canceling statement due to statement timeout"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "engine_start", "error": "startup bound must be positive whole milliseconds"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "engine_start", "error": "startup bound outside PostgreSQL milliseconds range"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "engine_start", "error": "fatal startup: generation advance unacknowledged; no claims"}}
       ]
     },
     {
@@ -646,7 +725,16 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "client_observation", "field": "message.ok", "value": "false"}
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "payment", "error": "pool checkout refused before BEGIN: whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "admit", "error": "pool checkout refused before BEGIN: whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "poll_lock", "error": "startup lock lost; bounded records completed; exit nonzero: startup lock lost; bounded records completed; exit nonzero"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "later_stop", "error": "later stop: exit without repeating pending records: later stop: exit without repeating pending records"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "settle", "error": "store retry exhausted; outcome retained until process exit: transaction statement: db error: ERROR: canceling statement due to lock timeout: store retry exhausted; outcome retained until process exit"}}
       ]
     },
     {
@@ -680,7 +768,10 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "client_observation", "field": "message.ok", "value": "false"}
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "begin", "error": "component already owns transaction or external call"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
+          "command": "external", "error": "external call forbidden while component owns transaction"}}
       ]
     },
     {
@@ -1133,8 +1224,10 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "w6_terminal_credential", "field": "queued_state.operation.status", "value": "failed"},
-        {"event": "w6_terminal_credential", "field": "state.operation.status", "value": "failed"}
+        {"event": "w6_terminal_credential", "field": "queued_state.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "conflict", "message": "provider account unavailable"}}},
+        {"event": "w6_terminal_credential", "field": "state.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "authentication", "message": "simulator request refused"}}}
       ]
     },
     {
@@ -1168,8 +1261,10 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "w6_deficiency_reply_repeat", "field": "after.operation.status", "value": "failed"},
-        {"event": "w6_deficiency_reply_repeat", "field": "before.operation.status", "value": "failed"}
+        {"event": "w6_deficiency_reply_repeat", "field": "after.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_deficiency_reply_repeat", "field": "before.operation.status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}}
       ]
     },
     {
@@ -1406,8 +1501,10 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "w6_causal_trace", "field": "prior.operation.status", "value": "failed"},
-        {"event": "w6_causal_trace", "field": "snapshot.operation.status", "value": "failed"}
+        {"event": "w6_causal_trace", "field": "prior.operation.status", "value": "failed", "siblings": {
+          "kind": "delete", "error": {"kind": "provider", "message": "simulator request refused"}}},
+        {"event": "w6_causal_trace", "field": "snapshot.operation.status", "value": "failed", "siblings": {
+          "kind": "delete", "error": {"kind": "provider", "message": "simulator request refused"}}}
       ]
     },
     {
@@ -1662,14 +1759,22 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "w6_operator_maximum_horizon", "field": "reply.status", "value": "failed"},
-        {"event": "w6_operator_maximum_horizon", "field": "state.idempotency_records.selected_rows[].response_body.status", "value": "failed"},
-        {"event": "w6_operator_maximum_horizon", "field": "state.operations.selected_rows[].status", "value": "failed"},
-        {"event": "w6_retired_operator_replay", "field": "responses[].body.status", "value": "failed"},
-        {"event": "w6_retired_operator_replay", "field": "retained.idempotency_records.selected_rows[].response_body.status", "value": "failed"},
-        {"event": "w6_retired_operator_replay_complete", "field": "after.idempotency_records.selected_rows[].response_body.status", "value": "failed"},
-        {"event": "w6_retired_operator_replay_complete", "field": "before.idempotency_records.selected_rows[].response_body.status", "value": "failed"},
-        {"event": "w6_retired_operator_replay_complete", "field": "responses[].body.status", "value": "failed"}
+        {"event": "w6_operator_maximum_horizon", "field": "reply.status", "value": "failed", "siblings": {
+          "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_operator_maximum_horizon", "field": "state.idempotency_records.selected_rows[].response_body.status", "value": "failed", "siblings": {
+          "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_operator_maximum_horizon", "field": "state.operations.selected_rows[].status", "value": "failed", "siblings": {
+          "kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_operator_replay", "field": "responses[].body.status", "value": "failed", "siblings": {
+          "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_operator_replay", "field": "retained.idempotency_records.selected_rows[].response_body.status", "value": "failed", "siblings": {
+          "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_operator_replay_complete", "field": "after.idempotency_records.selected_rows[].response_body.status", "value": "failed", "siblings": {
+          "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_operator_replay_complete", "field": "before.idempotency_records.selected_rows[].response_body.status", "value": "failed", "siblings": {
+          "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_operator_replay_complete", "field": "responses[].body.status", "value": "failed", "siblings": {
+          "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}}
       ]
     },
     {

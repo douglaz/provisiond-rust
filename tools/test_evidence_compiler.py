@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from collections.abc import Iterator
 import contextlib
 import copy
+import dataclasses
 import functools
 import hashlib
 import io
@@ -35,6 +37,8 @@ COMMITS = "commit_lifecycle"
 BILLING = "billing_payables_and_alarms"  # claims CNF-309, CNF-310 and CNF-385, all `implemented` in the map
 RESTART = "startup_wait_and_restart_journeys"
 CHECKS = "connection_checks"  # claims CNF-56 and CNF-365
+MESSAGE = "connection_check_message"  # claims CNF-389 on the seven arms of check_message
+CHECKOUT_DEADLINE = "whole pool checkout deadline (waiting/create/admission): deadline has elapsed"
 EPISODES = "termination_episodes"
 PROMOTION = "recovery_promotion_and_close"  # all of W7: one child for each case
 LATE_POLL = "w7_lossy_late_poll"  # the child that holds a poll until its time limit
@@ -59,9 +63,12 @@ def edit(path: Path, old: str, new: str) -> None:
     path.write_text(text.replace(old, new))
 
 
-def nested(field: str, value) -> dict:
-    """The smallest object with `value` at a field path of the catalog, where [] stands for one list item."""
-    for part in reversed(field.replace("[]", ".[]").split(".")):
+def nested(field: str, value, siblings: dict | None = None) -> dict:
+    """The smallest object with `value`, and `siblings` beside it, at a field path of the catalog, where [] stands
+    for one list item."""
+    *path, last = field.replace("[]", ".[]").split(".")
+    value = [value] if last == "[]" else {**(siblings or {}), last: value}
+    for part in reversed(path):
         value = [value] if part == "[]" else {part: value}
     return value
 
@@ -384,7 +391,10 @@ class RepoCase(unittest.TestCase):
                     **changes) -> dict:
         """A harness manifest with everything the catalog declares. `children` changes the manifests of those named."""
         scenario = self.scenario(name)
-        exits, failures = scenario["expected_nonzero_exits"], scenario["expected_failures"]
+        exits = scenario["expected_nonzero_exits"]
+        failures = [failure for failure in scenario["expected_failures"] if "event" in failure]
+        errors = {failure["test"]: {"error": failure["error"]}
+                  for failure in scenario["expected_failures"] if "test" in failure}
 
         def manifest(child: str | None, records: list, events: list, **fields) -> dict:
             def mine(rules: list) -> list:
@@ -403,7 +413,7 @@ class RepoCase(unittest.TestCase):
                 "events": [{"event": "observed", "outcome": "unresolved", "engine_exit": None, "result": None,
                             "state": {"operation": {"status": "pending", "result": {"machine_id": "x"}}}}, *(
                     {"event": r["event"], **nested(r["field"], r["exit_status"])} for r in mine(exits["events"])), *(
-                    {"event": r["event"], **nested(r["field"], r["value"] != "false" and r["value"])}
+                    {"event": r["event"], **nested(r["field"], r["value"] != "false" and r["value"], r.get("siblings"))}
                     for r in mine(failures)), *events, {"event": "cleanup_complete", "result": "pass"}],
                 "scenarios": records, **fields}
 
@@ -414,7 +424,7 @@ class RepoCase(unittest.TestCase):
         if names:
             events.append({"event": ec.INVENTORY_EVENT, "required": names, "observed": names})
         records = [
-            *({"test": test, "result": "pass"} for test in names or scenario["witnesses"]),
+            *({"test": test, "result": "pass", **errors.get(test, {})} for test in names or scenario["witnesses"]),
             *({"test": c["test"], "result": ec.NEGATIVE, "exit_status": c["exit_status"], "establishes": "x"}
               for c in scenario["expected_negative_controls"]),
             *({"test": test, "result": "pass", "exit_status": status} for test, status in exits["records"].items()),
@@ -468,6 +478,12 @@ class RepoCase(unittest.TestCase):
             action(*args, **options)
         self.assertIn(code, [i["code"] for i in caught.exception.issues], caught.exception.issues)
         return str(caught.exception)
+
+    def compile_raw(self, name: str, raw: dict) -> dict:
+        """Compiles the run with `raw` as its raw run file."""
+        data = self.artifact(name)
+        data["raw_record"] = self.raw_record(name, data, raw)
+        return self.compile(self.manifest(self.entry(name, data)))
 
     def refused_raw(self, code: str, name: str, raw=None, **changes) -> str:
         """The unchanged run compiles. With the raw run file or the record of it changed, it is refused."""
@@ -881,7 +897,39 @@ class RunValidation(RepoCase):
                            {"timeouts": [{"child": "w7_lossy", "command": "psql", "arguments": ""}]},
                            {"timeouts": [{"command": "psql", "arguments": "", "exit_status": 2}]},
                            {"records": {"DB-01": 1}})),
-                       {"expected_failures": [{"event": "x", "value": "failed"}]}, {"expected_failures": None}):
+                       {"expected_failures": [{"event": "x", "value": "failed"}]}, {"expected_failures": None},
+                       # An error is declared for one witness, once, as a whole text, and excuses no other field.
+                       *({"expected_failures": failures} for failures in (
+                           [{"test": "DB-01"}], [{"test": "DB-01", "error": ""}], [{"test": "DB-01", "error": True}],
+                           [{"test": "unknown", "error": "x"}], [{"test": ["DB-01"], "error": "x"}],
+                           [{"test": "bounded-process-stop", "error": "x"}],
+                           [{"test": "DB-01", "error": "x"}, {"test": "DB-01", "error": "y"}],
+                           [{"test": "DB-01", "field": "result", "value": "fail"}],
+                           [{"test": "DB-01", "error": "x", "child": "w7_lossy"}],
+                           [{"test": "DB-01", "error": "x", "event": "x"}],
+                           [{"test": "DB-01", "error": "x", "siblings": {"command": "read"}}],
+                           # What an allowance binds beside its field are facts, at least one.
+                           *([{"event": "x", "field": "result.ok", "value": "false", "siblings": siblings}]
+                             for siblings in ({}, None, [], ["error"], "error", {"error": ""}, {"error": None},
+                                              {"error": False}, {"error": ["x"]}, {"": "x"}, {"error": {}},
+                                              {"error": {"kind": ""}}, {"command": "read", "error": None})),
+                           # The field itself is no fact beside it.
+                           *([{"event": "x", "field": field, "value": value, "siblings": siblings}]
+                             for field, value, siblings in (
+                                 ("snapshot.operation.status", "failed", {"status": "failed"}),
+                                 ("snapshot.operation.status", "failed", {"kind": "create", "Status": "failed"}),
+                                 ("result.ok", "false", {"ok": "false"}), ("result.ok", "false", {"ok": False}),
+                                 ("result.ok", "false", {"error": "x", "ok": 0}),
+                                 ("replies[].ok[]", "false", {"ok": "x"}))),
+                           # Neither a refused reply nor a failed state may be declared without them.
+                           *([{"event": "x", "field": field, "value": value}] for field, value in (
+                               ("message.ok", "false"), ("ok", "false"), ("replies[].Ok", "false"), ("ok[]", "false"),
+                               ("check_passed", "false"), ("success", "false"), ("status", "failed"),
+                               ("returned_outcome", "failed"))),
+                           [{"event": "x", "field": "result.ok", "value": "false", "siblings": {"error": "x"}}] * 2,
+                           [{"event": "x", "field": "outcome", "value": "false"}] * 2,
+                           [{"event": "x", "field": "outcome", "value": "false"},
+                            {"event": "x", "field": "outcome", "value": "false", "siblings": {"error": "x"}}]))):
             self.edit_scenario(COMMITS, **change)
             self.refused("invalid_schema", self.compile)
             shutil.copy(ROOT / "tools/evidence_scenarios.json", self.catalog)
@@ -1901,6 +1949,671 @@ class RecordedRuns(RepoCase):
                 self.refused_run(code, FakeExecutor(self, **change), ISOLATION,
                                  output_dir=Path(f"evidence/runs/{number}"))
 
+    def test_a_failure_event_is_refused_beside_passing_records(self) -> None:
+        failure = {"event": "failure", "type": "AssertionError", "message": "boom"}
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+        cleanup = run["events"][-1]
+        self.assertEqual((run["result"], cleanup), ("pass", {"event": "cleanup_complete", "result": "pass"}))
+        self.assertEqual({record["result"] for record in run["scenarios"]}, {"pass"})
+        witness = run["scenarios"][0]
+        for change in (
+                *({"events": [*run["events"][:-1], event, cleanup]} for event in (
+                    failure, {**failure, "event": " Failure "}, {**failure, "result": "pass"},
+                    {**failure, "test": "ENG-08", "result": "pass"}, {**failure, "phase": "core", "result": "pass"},
+                    {"event": "observed", "seen": [failure]})),
+                {"phases": [{"phase": "core", "result": "pass", **failure}]},
+                {"scenarios": [{**witness, "events": [failure]}]}):
+            with self.subTest(change):
+                raw = {**good, "record": {**run, **change}}
+                refusal = self.refused_raw("failed_verdict", ISOLATION, raw)
+                self.assertRegex(refusal, r'\.event: " ?[Ff]ailure ?" is not a pass')
+        self.refused_artifact("failed_verdict", events=[failure])
+        self.refused_run("failed_verdict", FakeExecutor(self, events=[failure, cleanup]), ISOLATION)
+        # Other events may speak of a failure that a passing test provoked.
+        for event in ({"event": "listing_failed_read_unchanged", "failure": "provider"},
+                      {"event": "observed", "operation_status": "succeeded"}):
+            self.compile_raw(ISOLATION, {**good, "record": {**run, "events": [event, cleanup]}})
+
+    def test_a_bare_false_or_null_is_refused_in_a_raw_list_of_tests(self) -> None:
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+        for change in ({"checks": [False]}, {"checks": [None]}, {"tests": [False]}, {"tests": [None]},
+                       {"checks": ["test_one", False]}, {"checks": False}, {"checks": None}, {"checks": ["fail"]},
+                       {"phases": [False]}, {"phases": [None]}, {"phases": ["fail"]},
+                       {"build": {"cases": [False]}}, {"scenarios": [{**run["scenarios"][0], "checks": [False]}]}):
+            with self.subTest(change):
+                self.refused_raw("failed_verdict", ISOLATION, {**good, "record": {**run, **change}})
+        for change in ({"checks": [False]}, {"checks": [None]}, {"tests": [False]}, {"checks": False},
+                       {"checks": None}):
+            with self.subTest(change):
+                self.refused_artifact("failed_verdict", **change)
+        self.refused_run("failed_verdict", FakeExecutor(self, checks=[False]), ISOLATION)
+        for change in ({"tests": ["test_one", "test_failure_recovery"]}, {"checks": ["test_failure_recovery"]},
+                       {"checks": [{"check": "cleanup", "result": "pass"}]}, {"checks": []}, {"cases": 13}):
+            with self.subTest(change):
+                self.compile_raw(ISOLATION, {**good, "record": {**run, **change}})
+
+    def test_a_text_of_several_words_is_no_name_of_a_test(self) -> None:
+        good = self.raw_run(ISOLATION)
+        for change, said in (
+                ({"checks": [["pass", "fail or not run"]]}, 'checks[0][1]: "fail or not run"'),
+                ({"checks": ["fail or not run"]}, 'checks[0]: "fail or not run"'),
+                ({"checks": "fail or not run"}, 'checks: "fail or not run"'),
+                ({"checks": "cancelled or pending"}, 'checks: "cancelled or pending"'),
+                ({"checks": [["pass", "2 tests incomplete"]]}, 'checks[0][1]: "2 tests incomplete"'),
+                ({"checks": ["still waiting"]}, 'checks[0]: "still waiting"'),
+                ({"checks": ["reads after a restart"]}, 'checks[0]: "reads after a restart"'),
+                ({"checks": ["all slot endpoints pending"]}, 'checks[0]: "all slot endpoints pending"'),
+                ({"checks": {"smoke": ["all slot endpoints"]}}, 'checks.smoke[0]: "all slot endpoints"'),
+                ({"checks": ["pass\tpartial"]}, 'checks[0]: "pass\\tpartial"'),
+                ({"checks": [["timed out"]]}, 'checks[0][0]: "timed out"'),
+                ({"tests": ["test_one", [["not passed"]]]}, 'tests[1][0][0]: "not passed"'),
+                ({"build": {"cases": ["2 tests failed"]}}, 'build.cases[0]: "2 tests failed"'),
+                ({"checks": ["False"]}, 'checks[0]: "False"'), ({"checks": [["error"]]}, 'checks[0][0]: "error"')):
+            with self.subTest(change):
+                raw = {**good, "record": {**good["record"], **change}}
+                self.assertIn(f".{said} is not a pass", self.refused("failed_verdict", self.records_of, ISOLATION, raw))
+                self.assertEqual([i["detail"] for i in ec.verdict_issues(change, "x")], [f"x.{said} is not a pass"])
+        names = ["test_failure_recovery", "W4-accepted-verification-error", *sorted(ec.TEST_TITLES)]
+        for change in ({"checks": names}, {"checks": [names]}, {"checks": names[0]}):
+            with self.subTest(change):
+                self.records_of(ISOLATION, {**good, "record": {**good["record"], **change}})
+                self.assertEqual(ec.verdict_issues(change, "x"), [])
+
+    def test_the_text_false_is_a_failure_and_never_the_declared_boolean(self) -> None:
+        name = "create_interruptions"
+        run = self.harness_run(name)
+
+        def raw(event: dict) -> dict:
+            return self.raw_run(name, record={**run, "events": [event, *run["events"]]})
+
+        self.records_of(name, raw({"event": "w5_lock_record_retry", "returned_outcome": False}))
+        for value in ("false", "FALSE", " False "):
+            for event in ({"event": "w5_lock_record_retry", "returned_outcome": value},
+                          {"event": "observed", "status": value}, {"event": "observed", "state": value}):
+                with self.subTest(event):
+                    self.refused("failed_verdict", self.records_of, name, raw(event))
+
+    def test_a_collection_is_checked_under_names_and_in_nested_lists(self) -> None:
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+        for change, said in (
+                ({"checks": {"smoke": None}}, "checks.smoke: null"),
+                ({"checks": {"smoke": False}}, "checks.smoke: false"),
+                ({"checks": {"smoke": "failed"}}, 'checks.smoke: "failed"'),
+                ({"checks": {"smoke": [False]}}, "checks.smoke[0]: false"),
+                ({"checks": {"smoke": [["test_one", None]]}}, "checks.smoke[0][1]: null"),
+                ({"checks": {"smoke": ["failed"]}}, 'checks.smoke[0]: "failed"'),
+                ({"checks": {"smoke": ["fail or not run"]}}, 'checks.smoke[0]: "fail or not run"'),
+                ({"checks": {"smoke": [["fail or not run"]]}}, 'checks.smoke[0][0]: "fail or not run"'),
+                ({"checks": {"smoke": ["pass", ["running"]]}}, 'checks.smoke[1][0]: "running"'),
+                ({"checks": {"smoke": ["test_failure_recovery"]}}, 'checks.smoke[0]: "test_failure_recovery"'),
+                ({"phases": {"core": [[["pass", ""]]]}}, 'phases.core[0][0][1]: ""'),
+                ({"checks": [[False]]}, "checks[0][0]: false"),
+                ({"checks": [[None]]}, "checks[0][0]: null"),
+                ({"checks": [["fail"]]}, 'checks[0][0]: "fail"'),
+                ({"checks": ["test_one", [[["test_two", False]]]]}, "checks[1][0][0][1]: false"),
+                ({"checks": [[{"check": "cleanup", "result": "unknown"}]]}, 'checks[0][0].result: "unknown"'),
+                ({"checks": {"failures": None}}, "checks.failures: null"),
+                ({"phases": {"error": False}}, "phases.error: false"),
+                ({"checks": [[{"check": "smoke", "result": None}]]}, "checks[0][0].result: null"),
+                ({"checks": [[{"check": "smoke", "status": "pending"}]]}, 'checks[0][0].status: "pending"'),
+                ({"phases": {"core": False}}, "phases.core: false"),
+                ({"phases": {"core": None}}, "phases.core: null"),
+                ({"phases": {"core": "fail"}}, 'phases.core: "fail"'),
+                ({"phases": {"core": [None]}}, "phases.core[0]: null"),
+                ({"phases": [[False]]}, "phases[0][0]: false"),
+                ({"phases": [["fail"]]}, 'phases[0][0]: "fail"'),
+                ({"build": {"tests": [[None]]}}, "build.tests[0][0]: null")):
+            with self.subTest(change):
+                raw = {**good, "record": {**run, **change}}
+                self.assertIn(f".{said} is not a pass", self.refused("failed_verdict", self.records_of, ISOLATION, raw))
+                self.assertIn(f".{said} is not a pass", self.refused_artifact("failed_verdict", **change))
+        # A list under a name that is also a field's says its verdict all the same.
+        for change in ({"checks": {name: entry}} for name in ("result", "status", "checks", "smoke")
+                       for entry in (["fail or not run"], [["fail or not run"]], ["pass", ["fail or not run"]])):
+            with self.subTest(change):
+                self.refused("failed_verdict", self.records_of, ISOLATION, {**good, "record": {**run, **change}})
+                self.refused_artifact("failed_verdict", **change)
+        self.refused_raw("failed_verdict", ISOLATION, {**good, "record": {
+            **run, "checks": {"result": ["fail or not run"]}}})
+        self.refused_raw("failed_verdict", ISOLATION, {**good, "record": {**run, "checks": [[False]]}})
+        self.refused_run("failed_verdict", FakeExecutor(self, checks={"smoke": None}), ISOLATION)
+        for change in ({"checks": {"smoke": "pass"}}, {"checks": {"smoke": ["pass", ["ok"]]}},
+                       {"checks": [["test_failure_recovery"]]}, {"checks": []}, {"cases": 13},
+                       {"checks": [{"check": "cleanup", "result": "pass", "order": None}]},
+                       {"checks": {"cleanup": {"result": "pass", "order": None}}}, {"phases": {"core": "pass"}}):
+            with self.subTest(change):
+                self.compile_raw(ISOLATION, {**good, "record": {**run, **change}})
+                self.compile(self.manifest(self.entry(ISOLATION, self.artifact(ISOLATION, **change))))
+
+    def test_the_name_of_a_test_is_no_field_of_that_name(self) -> None:
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+        names = ("error", "failures", "failed_scenarios", "result", "provider_state", "exit_status", "clean_exit", "ok")
+        for key in ("checks", "phases"):
+            for name in names:
+                record = {"check": "smoke", "result": "pass"}
+                for entry in ("pass", record, {"exit_status": 0}, {"passed": True}, {"ok": True, "errors": 0}):
+                    with self.subTest(key, name=name, entry=entry):
+                        change = {key: {name: entry}}
+                        self.records_of(ISOLATION, {**good, "record": {**run, **change}})
+                        self.assertEqual(ec.verdict_issues(change, "x"), [])
+                for entry in (None, False, "pending", "running", ["fail"], {}, {"check": "smoke"}, {"result": None},
+                              {"result": "pending"}, {"exit_status": 1}, {"exit_status": None}, {"passed": 0},
+                              {"passed": True, "exit_status": 1}, {"exit_status": 0, "errors": True},
+                              {**record, "exit_status": 2}, {**record, "status": "pending"}):
+                    with self.subTest(key, name=name, entry=entry):
+                        change = {key: {name: entry}}
+                        with self.assertRaises(ec.CompilerError):
+                            self.records_of(ISOLATION, {**good, "record": {**run, **change}})
+                        self.assertTrue(ec.verdict_issues(change, "x"))
+        # Nor is it a collection, a list of commands, a manifest or an event.
+        for key in ("checks", "phases", "cases"):
+            for name in (*sorted(ec.COLLECTION_KEYS), "commands", "manifest", "manifests", "events", "event", "test",
+                         "phase", "operation_status"):
+                for entry in ("pass", {"result": "pass"}, {"exit_status": 0},
+                              {"test": "smoke", "result": "pass", "operation_status": "succeeded"},
+                              {"result": "pass", "checks": {"checks": {"result": "pass"}}}):
+                    with self.subTest(key, name=name, entry=entry):
+                        change = {key: {name: entry}}
+                        self.records_of(ISOLATION, {**good, "record": {**run, **change}})
+                        self.assertEqual(ec.verdict_issues(change, "x", product=ec.PRODUCT_STATE_KEYS), [])
+                for entry in (None, False, "fail", "smoke", {}, {"test": "smoke"}, {"result": "fail"},
+                              {"result": "pass", "errors": 1}, {"result": "pass", "exit_status": 1}, ["fail"],
+                              {"result": "pass", "checks": {"checks": {"result": "fail"}}},
+                              {"result": "pass", "events": [{"event": "failure"}]}):
+                    with self.subTest(key, name=name, entry=entry):
+                        change = {key: {name: entry}}
+                        with self.assertRaises(ec.CompilerError):
+                            self.records_of(ISOLATION, {**good, "record": {**run, **change}})
+                        if "events" not in (entry or ()):  # Only a raw run holds the events of the harness.
+                            self.assertTrue(ec.verdict_issues(change, "x", product=ec.PRODUCT_STATE_KEYS))
+        # A list there holds verdicts, whatever a field of that name would hold.
+        for name in ("result", "status", "outcome", "cleanup_status", "operation_status", "ok", "smoke"):
+            for entry, good_one in ((["pass"], True), (["pass", ["ok"]], True), (["fail"], False), ([False], False),
+                                    ([None], False), (["pass", "pending"], False)):
+                with self.subTest("list", name=name, entry=entry):
+                    change = {"checks": {name: entry}}
+                    raw = {**good, "record": {**run, **change}}
+                    self.assertEqual(not ec.verdict_issues(change, "x", product=ec.PRODUCT_STATE_KEYS), good_one)
+                    if good_one:
+                        self.records_of(ISOLATION, raw)
+                        self.compile(self.manifest(self.entry(ISOLATION, self.artifact(ISOLATION, **change))))
+                    else:
+                        self.refused("failed_verdict", self.records_of, ISOLATION, raw)
+                        self.refused_artifact("failed_verdict", **change)
+        for name in ("checks", "phases", "commands", "scenarios"):
+            with self.subTest("whole validator", name=name):
+                change = {"checks": {name: {"result": "pass"}}}
+                self.compile_raw(ISOLATION, {**good, "record": {**run, **change}})
+                self.compile(self.manifest(self.entry(ISOLATION, self.artifact(ISOLATION, **change))))
+                change = {"checks": {name: {"result": "fail"}}}
+                self.refused_raw("failed_verdict", ISOLATION, {**good, "record": {**run, **change}})
+                self.refused_artifact("failed_verdict", **change)
+        # Such a name excuses no summary of failures.
+        for change in ({"checks": {"failures": 1}}, {"checks": {"failures": ["smoke"]}}, {"checks": {"exit_status": 1}},
+                       {"checks": {"exit_status": {"code": 1}}}, {"checks": {"failures": {"smoke": "boom"}}}):
+            with self.subTest(change):
+                with self.assertRaises(ec.CompilerError):
+                    self.records_of(ISOLATION, {**good, "record": {**run, **change}})
+                self.assertTrue(ec.verdict_issues(change, "x"))
+        for entry in ("pass", {"exit_status": 0}, {"passed": True}):
+            with self.subTest("whole validator", entry=entry):
+                change = {"checks": {"error": entry}}
+                self.compile_raw(ISOLATION, {**good, "record": {**run, **change}})
+                self.compile(self.manifest(self.entry(ISOLATION, self.artifact(ISOLATION, **change))))
+        for value in (1, None):
+            with self.subTest("whole validator", exit_status=value):
+                change = {"checks": {"error": {"exit_status": value}}}
+                self.refused_raw("nonzero_exit", ISOLATION, {**good, "record": {**run, **change}})
+                self.refused_artifact("nonzero_exit", **change)
+
+    def test_a_record_in_a_collection_must_pass_in_every_verdict(self) -> None:
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+        for key in ("outcome", "verdict", "result", "status"):
+            for value in (None, False, True, 0, "pending", "cancelled", "running", "", ["pass"], {"status": "pass"}):
+                record = {"check": "smoke", "result": "pass", key: value}
+                for checks in ([record], [[record]], {"smoke": record}, {"smoke": [record]}):
+                    with self.subTest(key, value=value, checks=checks):
+                        with self.assertRaises(ec.CompilerError):
+                            self.records_of(ISOLATION, {**good, "record": {**run, "checks": checks}})
+                        self.assertTrue(ec.verdict_issues({"checks": checks}, "x"))
+        # A record of the product that stands in no collection of tests may hold any state.
+        event = {"event": "observed", "order": {"status": "pending", "result": None}}
+        self.compile_raw(ISOLATION, {**good, "record": {**run, "events": [event, *run["events"]]}})
+
+    def test_no_field_of_a_record_in_a_collection_may_contradict_its_pass(self) -> None:
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+
+        def raw(change: dict) -> dict:
+            return {**good, "record": {**run, **change}}
+
+        def places(record: dict) -> tuple[dict, ...]:
+            return ({"checks": [record]}, {"checks": [[record]]}, {"checks": {"smoke": record}},
+                    {"checks": {"error": record}}, {"phases": [record]}, {"build": {"cases": {"smoke": [record]}}},
+                    {"events": [{"event": "observed", "checks": [record]}, run["events"][-1]]})
+
+        smoke = {"check": "smoke", "result": "pass"}
+        for code, names, wrong, right in (
+                ("failed_verdict", ("passed", "ok", "success", "tests_passed", "cleanup_ok", "Tests-Passed"),
+                 (0, -1, False, None, "fail", "", [], {}, ["pass"]), (True, 13, "pass")),
+                ("nonzero_exit", ("exit_status", "exit_code", "returncode", "engine_exit", "child_exit_status"),
+                 (None, True, False, 1, -9, "0", [], {}), (0,)),
+                ("failed_verdict", sorted(ec.ZERO_KEYS), (True, 1, -1, "boom", "pass", ["x"], {"x": 1}),
+                 (0, False, None, [], {}))):
+            for name in names:
+                for value in wrong:
+                    for change in places({**smoke, name: value}):
+                        with self.subTest(change):
+                            self.refused(code, self.records_of, ISOLATION, raw(change))
+                            self.assertIn(code, [i["code"] for i in ec.verdict_issues(change, "x")])
+                for value in right:
+                    for change in places({**smoke, name: value}):
+                        with self.subTest(change):
+                            self.records_of(ISOLATION, raw(change))
+                            self.assertEqual(ec.verdict_issues(change, "x"), [])
+        for code, field in (("failed_verdict", {"passed": 0}), ("nonzero_exit", {"exit_status": None}),
+                            ("failed_verdict", {"errors": True})):
+            with self.subTest("whole validator", field=field):
+                change = {"checks": [{**smoke, **field}]}
+                self.refused_raw(code, ISOLATION, raw(change))
+                self.refused_artifact(code, **change)
+
+    def test_no_field_of_a_record_that_stands_alone_may_contradict_its_pass(self) -> None:
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+
+        def places(record: dict) -> tuple[dict, ...]:
+            return ({"observed": record}, {"observed": [record]}, {"observed": {"nested": record}},
+                    {"events": [{"event": "observed", "detail": record}, run["events"][-1]]},
+                    {"events": [{"event": "observed", **record}, run["events"][-1]]})
+
+        for name in ({"check": "smoke"}, {"test": "smoke"}, {"phase": "core"}):
+            smoke = {**name, "result": "pass"}
+            for code, field in (
+                    *(("failed_verdict", {key: value}) for key in ("passed", "ok", "success", "cleanup_ok")
+                      for value in (0, -1, False, None, "", [], {})),
+                    *(("failed_verdict", {key: value}) for key in sorted(ec.ZERO_KEYS)
+                      for value in (True, 1, "boom", ["x"])),
+                    ("failed_verdict", {"passed": 0, "errors": True}), ("failed_verdict", {"status": "pending"}),
+                    *(("nonzero_exit", {"exit_status": value}) for value in (None, False, 1, "0"))):
+                for change in places({**smoke, **field}):
+                    with self.subTest(change):
+                        self.refused(code, self.records_of, ISOLATION, {**good, "record": {**run, **change}})
+            for field in ({"passed": True}, {"passed": 13}, {"ok": "pass"}, {"errors": 0}, {"errors": []},
+                          {"skipped": False}, {"error": None}, {"exit_status": 0}, {"reads": [{"error": "busy"}]}):
+                for change in places({**smoke, **field}):
+                    with self.subTest(change):
+                        self.records_of(ISOLATION, {**good, "record": {**run, **change}})
+            with self.subTest("whole validator", name=name):
+                change = {"observed": {**smoke, "passed": 0, "errors": True}}
+                self.refused_raw("failed_verdict", ISOLATION, {**good, "record": {**run, **change}})
+        # An event that names no test may still quote the product's errors and counts, but no "passed" that is not true.
+        event = {"event": "observed", "error": "busy", "skipped": 3, "passed": 2}
+        self.records_of(ISOLATION, {**good, "record": {**run, "events": [event, *run["events"]]}})
+        for key in ("passed", "ok", "success", "cleanup_ok"):
+            for value in (0, False, None, "false", "", [], {}):
+                with self.subTest("no record", key=key, value=value):
+                    self.refused("failed_verdict", self.records_of, ISOLATION, {
+                        **good, "record": {**run, "events": [{**event, key: value}, *run["events"]]}})
+
+    def test_a_passing_record_may_quote_the_final_state_of_an_operation(self) -> None:
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+
+        def raw(change: dict) -> dict:
+            return {**good, "record": {**run, **change}}
+
+        def places(record: dict) -> tuple[dict, ...]:
+            return ({"checks": [record]}, {"checks": [[record]]}, {"checks": {"smoke": record}}, {"phases": [record]},
+                    {"events": [{"event": "observed", "checks": [record]}, run["events"][-1]]})
+
+        for name in ({"test": "smoke"}, {"phase": "core"}, {"check": "smoke"}):
+            passing = {**name, "result": "pass"}
+            for state in ("succeeded", "failed"):
+                for change in places({**passing, "operation_status": state}):
+                    with self.subTest(change):
+                        self.records_of(ISOLATION, raw(change))
+                        self.assertEqual(ec.verdict_issues(change, "x", product=ec.PRODUCT_STATE_KEYS), [])
+            # Neither a failure of the harness nor a record that is no pass hides behind such a state.
+            for record in ({**passing, "cleanup_status": "failed"},
+                           *({**passing, "operation_status": state} for state in (
+                               "pass", "ok", "pending", "running", "cancelled", "error", "", None, False, True, 0,
+                               " SUCCEEDED ", "SUCCEEDED", "Succeeded", "succeeded ", "Failed", "FAILED", "\tfailed",
+                               ["failed"], ["pass"], {}, {"result": "pass"})),
+                           {**passing, "operation_status": "failed", "cleanup_status": "failed"},
+                           {**name, "result": "fail", "operation_status": "failed"},
+                           {**name, "operation_status": "succeeded"}, {**name, "operation_status": "pass"}):
+                for change in places(record):
+                    with self.subTest(change):
+                        self.refused("failed_verdict", self.records_of, ISOLATION, raw(change))
+                        self.assertTrue(ec.verdict_issues(change, "x", product=ec.PRODUCT_STATE_KEYS))
+        for record in ({"test": "smoke", "result": "pass", "operation_status": "succeeded"},
+                       {"phase": "core", "result": "pass", "operation_status": "failed"}):
+            with self.subTest("whole validator", record=record):
+                self.compile_raw(ISOLATION, raw({"checks": [record]}))
+        for field in ({"cleanup_status": "failed"}, {"operation_status": "pass"}, {"operation_status": "pending"},
+                      {"operation_status": None}):
+            with self.subTest("whole validator", field=field):
+                self.refused_raw("failed_verdict", ISOLATION, raw(
+                    {"checks": [{"test": "smoke", "result": "pass", **field}]}))
+        # So does a record that stands alone, in no collection, by any of the three names.
+        for name in ({"test": "smoke"}, {"phase": "core"}, {"check": "smoke"}):
+            passing = {**name, "result": "pass"}
+
+            def alone(record: dict) -> tuple[dict, ...]:
+                return ({"observed": record}, {"observed": [record]}, {"observed": {"nested": record}},
+                        {"events": [{"event": "observed", "detail": record}, run["events"][-1]]})
+
+            for state in ("succeeded", "failed"):
+                for change in alone({**passing, "operation_status": state}):
+                    with self.subTest("alone", change=change):
+                        self.records_of(ISOLATION, raw(change))
+            for record in (*({**passing, "operation_status": state} for state in (
+                    " SUCCEEDED ", "SUCCEEDED", "Failed", "pending", "pass", "", None, False, True, 0, ["failed"], {})),
+                           {**name, "operation_status": "succeeded"},
+                           {**name, "result": "fail", "operation_status": "failed"}):
+                for change in alone(record):
+                    with self.subTest("alone", change=change):
+                        self.refused("failed_verdict", self.records_of, ISOLATION, raw(change))
+        check = {"check": "smoke", "result": "pass"}
+        for state in ("succeeded", "failed"):
+            with self.subTest("whole validator, alone", state=state):
+                self.compile_raw(ISOLATION, raw({"observed": {**check, "operation_status": state}}))
+        for state in (" SUCCEEDED ", "pending", "pass", None):
+            with self.subTest("whole validator, alone", state=state):
+                self.refused_raw("failed_verdict", ISOLATION, raw({"observed": {**check, "operation_status": state}}))
+        # A record of the run's own scenarios follows the same rule, beside its verdict and in no other field.
+        witness = run["scenarios"][0]
+        self.assertEqual(witness["result"], "pass")
+        for state in ("succeeded", "failed"):
+            with self.subTest("scenarios", state=state):
+                self.compile_raw(ISOLATION, raw({"scenarios": [{**witness, "operation_status": state}]}))
+        for field in (*({"operation_status": state} for state in (
+                "pass", "ok", "pending", "queued", None, " SUCCEEDED ", "SUCCEEDED", "Failed", "failed ", "", False,
+                True, 0, ["failed"], {}, {"result": "pass"})), {"Operation-Status": "pass"},
+                {"operation_status": "failed", "cleanup_status": "failed"}):
+            with self.subTest("scenarios", field=field):
+                self.refused_raw("failed_verdict", ISOLATION, raw({"scenarios": [{**witness, **field}]}))
+        # So does the manifest itself, except that its own operation may not have failed.
+        self.records_of(ISOLATION, raw({"operation_status": "succeeded"}))
+        for state in ("pass", "pending", None, "SUCCEEDED"):
+            with self.subTest("manifest", state=state):
+                self.refused("failed_verdict", self.records_of, ISOLATION, raw({"operation_status": state}))
+        # Outside the record of a test a failed operation still needs its declaration.
+        for change in ({"operation_status": "failed"},
+                       {"events": [{"event": "observed", "operation_status": "failed"}, run["events"][-1]]}):
+            with self.subTest(change):
+                self.refused("failed_verdict", self.records_of, ISOLATION, raw(change))
+
+    def test_no_field_of_a_scenarios_record_contradicts_its_pass(self) -> None:
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+        witness, *others = run["scenarios"]
+        self.assertEqual(witness["result"], "pass")
+
+        def raw(field: dict) -> dict:
+            return {**good, "record": {**run, "scenarios": [{**witness, **field}, *others]}}
+
+        for field in ({"status": "pass"}, {"outcome": "ok"}, {"verdict": "passed"}, {"passed": True}, {"passed": 3},
+                      {"success": True}, {"ok": True}, {"exit_status": 0}, {"clean_exit": 0}, {"errors": 0},
+                      {"errors": []}, {"skipped": False}, {"operation_status": "failed"},
+                      # The harness's own notes on what DB-01 and bounded-process-stop do not cover.
+                      {"not_run": "engine retry, funding/settlement and production alarm arms"},
+                      {"not_run": "product stop-record/ENG-07 implementation"}):
+            with self.subTest(field):
+                self.records_of(ISOLATION, raw(field))
+        verdicts = ({key: value} for key in ("status", "outcome", "verdict") for value in (
+            "pending", "cancelled", "queued", "fail", "", None, False, True, 0, [], {}, ["pass"], {"result": "pass"}))
+        flags = ({key: value} for key in ("passed", "success", "ok", "cleanup_ok") for value in (
+            0, -1, False, None, "", "fail", [], {}))
+        counts = ({key: value} for key in sorted(ec.ZERO_KEYS) for value in (True, 1, "fail", ["test_a"]))
+        notes = ({"not_run": "test_a"}, {"not_run": "fail or not run"}, {"not_run": "2 tests skipped"},
+                 {"errors": "engine retry and alarm arms"}, {"skipped": "engine retry and alarm arms"})
+        for field in (*verdicts, *flags, *counts, *notes, {"Status": "pending"}):
+            with self.subTest(field):
+                self.refused("failed_verdict", self.records_of, ISOLATION, raw(field))
+        for field in ({"exit_status": None}, {"exit_status": False}, {"exit_status": "0"}, {"exit_status": 1},
+                      {"clean_exit": None}, {"exit_code": 1}):
+            with self.subTest(field):
+                self.refused("nonzero_exit", self.records_of, ISOLATION, raw(field))
+        for code, field in (("failed_verdict", {"status": "pending"}), ("failed_verdict", {"status": None}),
+                            ("failed_verdict", {"outcome": "cancelled"}), ("failed_verdict", {"passed": 0}),
+                            ("nonzero_exit", {"exit_status": None}), ("failed_verdict", {"errors": True})):
+            with self.subTest("whole validator", field=field):
+                self.refused_raw(code, ISOLATION, raw(field))
+
+    def test_every_verdict_field_of_a_passing_record_is_a_pass(self) -> None:
+        good, name = self.raw_run(ISOLATION), "w7_ordinary"
+        run = good["record"]
+        witness, *others = run["scenarios"]
+
+        def raw(change: dict) -> dict:
+            return {**good, "record": {**run, **change}}
+
+        def child(fields: dict) -> dict:
+            return self.raw_run(PROMOTION, record=self.harness_run(PROMOTION, children={
+                name: {"scenarios": [{"test": name, "result": "pass", **fields}]}}))
+
+        def places(fields: dict) -> Iterator[tuple[str, str, dict]]:
+            unnamed = {"result": "pass", **fields}
+            named = {"check": "smoke", **unnamed}
+            for place, change in (
+                    *(("unnamed", {"checks": checks}) for checks in (
+                        [unnamed], [[unnamed]], {"smoke": unnamed}, {"smoke": [unnamed]})),
+                    ("unnamed", {"events": [{"event": "observed", "checks": [unnamed]}, run["events"][-1]]}),
+                    *(("named", {"checks": checks}) for checks in ([named], [[named]], {"smoke": named})),
+                    ("alone", {"observed": named}), ("alone", {"observed": [named]}),
+                    ("alone", {"events": [{"event": "observed", "detail": named}, run["events"][-1]]}),
+                    ("scenarios", {"scenarios": [{**witness, **fields}, *others]})):
+                yield place, ISOLATION, raw(change)
+            yield "child", PROMOTION, child(fields)
+
+        failed = {"operation_status": "failed"}
+        for fields in ({}, failed, {**failed, "cleanup_status": "pass"}, {"cleanup_status": "ok", "state": "pending"}):
+            for place, scenario, change in places(fields):
+                with self.subTest(place, fields=fields):
+                    self.records_of(scenario, change)
+        for fields in (*({**failed, "cleanup_status": value} for value in (
+                "pending", "cancelled", "running", "succeeded", "failed", "", None, False, True, 0, [], ["pass"], {})),
+                       *({**failed, key: "pending"} for key in (
+                           "sweep_result", "retry_outcome", "final_verdict", "conclusion", "statuses", "engine_state",
+                           "Cleanup-Status"))):
+            for place, scenario, change in places(fields):
+                with self.subTest(place, fields=fields):
+                    self.refused("failed_verdict", self.records_of, scenario, change)
+        for place, scenario, change in places({**failed, "cleanup_status": "pending"}):
+            with self.subTest("whole validator", place=place):
+                self.refused_raw("failed_verdict", scenario, change)
+
+    def test_a_declared_exit_status_is_the_only_one_a_scenarios_record_may_hold(self) -> None:
+        name, test, status = "commit_lifecycle", "bounded-process-stop", 75
+        self.assertEqual(self.loaded(name).record_exits, {test: status})
+        good = self.raw_run(name)
+        self.compile_raw(name, good)
+        records = good["record"]["scenarios"]
+        place = next(index for index, record in enumerate(records) if record["test"] == test)
+        for field in ({"exit_status": 0}, {"exit_status": 1}, {"exit_status": None}, {"exit_status": 75.0},
+                      {"exit_code": 75}, {"status": "pending"}, {"passed": 0}):
+            changed = [*records]
+            changed[place] = {**records[place], **field}
+            with self.subTest(field):
+                with self.assertRaises(ec.CompilerError):
+                    self.records_of(name, {**good, "record": {**good["record"], "scenarios": changed}})
+
+    def test_a_count_of_failures_in_a_collection_must_be_zero(self) -> None:
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+
+        def raw(change: dict) -> dict:
+            return {**good, "record": {**run, **change}}
+
+        smoke = {"check": "smoke", "result": "pass"}
+        for name in sorted(ec.ZERO_KEYS):
+            for key in ("checks", "phases"):
+                for change in ({key: {name: 1}}, {key: {name: -1}}, {key: {name: True}},
+                               {key: {"smoke": "pass", name: 2}}, {key: [{**smoke, name: 1}]},
+                               {key: {"smoke": {**smoke, name: 1}}}):
+                    with self.subTest(change):
+                        self.refused("failed_verdict", self.records_of, ISOLATION, raw(change))
+                        self.assertTrue(ec.verdict_issues(change, "x"))
+                for change in ({key: {name: 0}}, {key: {"smoke": "pass", name: 0}}, {key: {name: "pass"}},
+                               {key: [{**smoke, name: 0}]}):
+                    with self.subTest(change):
+                        self.records_of(ISOLATION, raw(change))
+                        self.assertEqual(ec.verdict_issues(change, "x"), [])
+        for change in ({"checks": {"errors": 1}}, {"checks": {"skipped": 1}}, {"checks": {"timed_out": 1}},
+                       {"phases": {"failed": 1}}):
+            with self.subTest("whole validator", change=change):
+                self.refused_raw("failed_verdict", ISOLATION, raw(change))
+                self.refused_artifact("failed_verdict", **change)
+        for change in ({"checks": {"error": "pass"}}, {"checks": {"errors": 0}}):
+            with self.subTest("whole validator", change=change):
+                self.compile_raw(ISOLATION, raw(change))
+                self.compile(self.manifest(self.entry(ISOLATION, self.artifact(ISOLATION, **change))))
+
+    def test_a_record_in_a_collection_needs_a_verdict(self) -> None:
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+
+        def raw(change: dict) -> dict:
+            return {**good, "record": {**run, **change}}
+
+        silent = ({"check": "smoke"}, {}, {"check": "smoke", "note": "pass"}, {"check": "smoke", "passed": 0},
+                  {"check": "smoke", "passed": False}, {"check": "smoke", "exit_status": 1},
+                  {"check": "smoke", "exit_status": None}, {"check": "smoke", "exit_status": False},
+                  {"check": "smoke", "exit_status": 0, "passed": 0}, {"check": "smoke", "engine_exit": 0},
+                  {"check": "smoke", "cleanup_ok": True}, {"check": "smoke", "steps": [{"result": "pass"}]})
+        stated = ({"result": "pass"}, {"outcome": "ok"}, {"verdict": "passed"}, {"status": "pass"}, {"passed": True},
+                  {"ok": True}, {"success": True}, {"exit_status": 0})
+        for key in sorted(ec.COLLECTION_KEYS - {"scenarios"}):
+            for record in silent:
+                for value in ([record], [[record]], [["test_one", [record]]], {"smoke": record}, {"smoke": [record]}):
+                    with self.subTest(key, value=value):
+                        self.refused("failed_verdict", self.records_of, ISOLATION, raw({key: value}))
+                        self.assertTrue(ec.verdict_issues({key: value}, "x"))
+            for said in stated:
+                record = {"check": "smoke", **said}
+                for value in ([record], [[record]], {"smoke": record}):
+                    with self.subTest(key, value=value):
+                        self.records_of(ISOLATION, raw({key: value}))
+                        self.assertEqual(ec.verdict_issues({key: value}, "x"), [])
+        for change in ({"checks": [{"check": "smoke"}]}, {"checks": [[{"check": "smoke"}]]},
+                       {"tests": [[{"test": "smoke"}]]}, {"phases": [{"phase": "core"}]},
+                       {"build": {"scenarios": [{"test": "smoke"}]}}):
+            with self.subTest("whole validator", change=change):
+                self.assertIn("is not a pass", self.refused_raw("failed_verdict", ISOLATION, raw(change)))
+                self.assertIn("is not a pass", self.refused_artifact("failed_verdict", **change))
+        change = {"checks": [[{"check": "smoke", "result": "pass"}]]}
+        self.compile_raw(ISOLATION, raw(change))
+        self.compile(self.manifest(self.entry(ISOLATION, self.artifact(ISOLATION, **change))))
+        # Phase records of a committed run state nothing but the exit status 0 of their command.
+        final = json.loads((ROOT / "evidence/w5/final.json").read_text())
+        self.assertEqual({entry["exit_status"] for entry in final["phases"]}, {0})
+        self.assertEqual(ec.verdict_issues(final, "x"), [])
+
+    def test_the_replies_of_the_product_are_no_tests(self) -> None:
+        good = self.raw_run(ISOLATION)
+        run = good["record"]
+        reply = {"status": 202, "adopted": False, "generated": True, "in_reply": False, "printed": False,
+                 "stored": False, "body_id_matches": True}
+
+        def raw(cases, **changes) -> dict:
+            event = {"event": "w7_correlation_secrets_observed", "cases": cases, **changes}
+            return {**good, "record": {**run, "events": [event, *run["events"]]}}
+
+        def events(cases, **changes) -> dict:
+            return {"events": [raw(cases, **changes)["record"]["events"][0], run["events"][-1]]}
+
+        replies = {"bearer": reply, "admission_token_duplicated": {**reply, "status": 422}}
+        self.compile_raw(ISOLATION, raw(replies))
+        self.assertEqual(ec.verdict_issues(events(replies), "x"), [])
+        self.compile(self.manifest(self.entry(ISOLATION, self.artifact(ISOLATION, **events(replies)))))
+        self.refused_artifact("failed_verdict", **events({"bearer": {**reply, "printed": True}}))
+        # The name of a reply is no field, whatever a field of that name would hold.
+        for name in ("checks", "phases", "commands", "result", "exit_status", "failures"):
+            with self.subTest(name):
+                self.records_of(ISOLATION, raw({name: reply}))
+                self.assertEqual(ec.verdict_issues(events({name: reply}), "x"), [])
+                self.refused("failed_verdict", self.records_of, ISOLATION, raw({name: {**reply, "stored": True}}))
+                self.assertTrue(ec.verdict_issues(events({name: {**reply, "stored": True}}), "x"))
+        self.compile_raw(ISOLATION, raw({"checks": reply}))
+        short = {key: value for key, value in reply.items() if key != "stored"}
+        for cases in ([reply], {"bearer": short}, {"bearer": {**reply, "note": "x"}}, {"bearer": {"check": "smoke"}},
+                      {"bearer": reply, "smoke": False}, {"bearer": {**reply, "status": "pending"}},
+                      {"bearer": {**reply, "status": None}},
+                      *({"bearer": {**reply, fact: not reply[fact]}} for fact in reply if fact != "status")):
+            with self.subTest(cases):
+                self.refused("failed_verdict", self.records_of, ISOLATION, raw(cases))
+                self.assertTrue(ec.verdict_issues(events(cases), "x"))
+        for cases, change in (({"bearer": reply}, {"event": "observed"}), ({}, {"checks": {"bearer": reply}}),
+                              ({"bearer": reply}, {"result": "fail"})):
+            with self.subTest(cases, change=change):
+                self.refused("failed_verdict", self.records_of, ISOLATION, raw(cases, **change))
+                self.assertTrue(ec.verdict_issues(events(cases, **change), "x"))
+
+    def test_a_child_manifest_is_checked_wherever_it_stands(self) -> None:
+        cleanup = {"event": "cleanup_complete", "result": "pass"}
+
+        def child(**changes) -> dict:
+            return {"event": ec.CHILD_EVENT, "scenario": "w7_ordinary", "exit_status": 0,
+                    "manifest": {"result": "pass", "events": [cleanup], **changes}}
+
+        def places(run: dict, result: dict) -> dict:
+            """The manifest `run` with `result` in it, in each place that is no event of its own."""
+            record, *records = run["scenarios"]
+            return {
+                "field": {**run, "observed": result},
+                "field of events": {**run, "observed": {"events": [result]}},
+                "event": {**run, "events": [{"event": "observed", "seen": result}, *run["events"]]},
+                "list in events": {**run, "events": [[result], *run["events"]]},
+                "child result": {**run, "events": [{"event": "observed", "seen": [child(events=[result, cleanup])]},
+                                                   *run["events"]]},
+                "phase": {**run, "phases": [{"phase": "core", "result": "pass", "events": [result]}]},
+                "record": {**run, "scenarios": [{**record, "events": [result]}, *records]}}
+
+        def runs(name: str, result: dict) -> dict:
+            run = self.harness_run(name)
+            found = places(run, result)
+            at = next((i for i, e in enumerate(run["events"]) if e["event"] == ec.CHILD_EVENT), None)
+            if at is not None:
+                first = run["events"][at]
+                own = first["manifest"]
+                inner = {**places(own, result), "own event": {**own, "events": [result, *own["events"]]}}
+                for place, event in ({"beside its manifest": {**first, "seen": result}}
+                                     | {place: {**first, "manifest": m} for place, m in inner.items()}).items():
+                    found[f"child: {place}"] = {**run, "events": [
+                        *run["events"][:at], event, *run["events"][at + 1:]]}
+            return {place: self.raw_run(name, record=record) for place, record in found.items()}
+
+        bad = (({"events": [{"event": "failure", "type": "AssertionError", "message": "boom"}, cleanup]},
+                r'\.manifest\.events\[0\]\.event: "failure" is not a pass'),
+               ({"checks": [False]}, r"\.manifest\.checks\[0\]: false is not a pass"),
+               ({"phases": None}, r"\.manifest\.phases: null is not a pass"))
+        for name, count in ((ISOLATION, 7), (PROMOTION, 16)):
+            # The place alone is no fault: a passing manifest may stand there.
+            clean = runs(name, child())
+            self.assertEqual(len(clean), count)
+            for place, raw in clean.items():
+                with self.subTest(place, scenario=name):
+                    self.records_of(name, raw)
+            for change, said in bad:
+                found = runs(name, child(**change))
+                for place, raw in found.items():
+                    with self.subTest(place, scenario=name, change=change):
+                        self.assertRegex(self.refused("failed_verdict", self.records_of, name, raw), said)
+                self.refused_raw("failed_verdict", name, found["event"])
+        # An event of the run itself: no child result may be there without a declared child, and its manifest counts.
+        run = self.harness_run(ISOLATION)
+        for change, said in bad:
+            raw = self.raw_run(ISOLATION, record={**run, "events": [child(**change), *run["events"]]})
+            for code in ("child_inventory", "failed_verdict"):
+                self.assertRegex(self.refused(code, self.records_of, ISOLATION, raw), said)
+
     def test_provoked_product_exits_need_a_declaration(self) -> None:
         # The product's engine exits when its stop is forced. The harness child's own exit must be 0.
         name, cleanup = "create_interruptions", {"event": "cleanup_complete", "result": "pass"}
@@ -2004,19 +2717,281 @@ class RecordedRuns(RepoCase):
 
     def test_a_product_failure_is_allowed_only_where_it_is_declared(self) -> None:
         name, cleanup = "create_interruptions", {"event": "cleanup_complete", "result": "pass"}
-        failed = {"operation": {"status": "failed"}}
+        cut_off = {"kind": "conflict", "message": "operation execution was cut off by a stop", "retryable": True}
+
+        def failed(**changes) -> dict:
+            return {"operation": {"kind": "create", "status": "failed", "error": cut_off, **changes}}
+
         for number, (event, refused) in enumerate((
-                ({"event": "w5_successor", "snapshot": failed}, False),
-                ({"event": "w5_other", "snapshot": failed}, True),
-                ({"event": "w5_successor", "state": failed}, True),
-                ({"event": "w5_successor", "snapshot": {"operation": {"status": "errored"}}}, True),
-                ({"event": "w5_successor", "snapshot": {"operation": {"status": ["failed"]}}}, True))):
+                ({"event": "w5_successor", "snapshot": failed()}, False),
+                ({"event": "w5_successor", "status": "failed", "snapshot": failed()}, False),
+                ({"event": "w5_other", "snapshot": failed()}, True),
+                ({"event": "w5_successor", "state": failed()}, True),
+                ({"event": "w5_successor", "snapshot": failed(status="errored")}, True),
+                ({"event": "w5_successor", "snapshot": failed(status=["failed"])}, True),
+                # It is that failure only with the error that the test provokes.
+                *(({"event": "w5_successor", "snapshot": failed(**change)}, True) for change in (
+                    {"error": None}, {"error": {}}, {"error": cut_off["message"]}, {"kind": "delete"},
+                    {"error": {**cut_off, "kind": "internal"}}, {"error": {**cut_off, "message": "db error"}})),
+                ({"event": "w5_successor", "status": "failed"}, True),
+                ({"event": "w5_successor", "status": "failed", "snapshot": {
+                    "operation": {"kind": "create", "status": "succeeded"}}}, True))):
             executor, output = FakeExecutor(self, events=[event, cleanup]), Path(f"evidence/runs/{number}")
             with self.subTest(event):
                 if refused:
                     self.refused("failed_verdict", self.run_scenarios, executor, name, output_dir=output)
                 else:
                     self.run_scenarios(executor, name, output_dir=output)
+
+    def test_a_refused_reply_of_the_probe_needs_its_own_command_and_error(self) -> None:
+        def reply(command, error, **more) -> dict:
+            return {"event": "result", "command": command, "ok": False, "error": error, **more}
+
+        scenarios = ec.load_scenarios(self.catalog, ec.load_universe(self.root), self.root)
+        declared = {name: [(facts["command"], facts["error"]) for facts in scenario.allowed.get(
+            (None, "client_observation", "message.ok", "false"), ())] for name, scenario in scenarios.items()}
+        declared = {name: replies for name, replies in declared.items() if replies}
+        # W5 has a probe too, but reads no refusal from it.
+        self.assertEqual({name: len(replies) for name, replies in declared.items()}, {
+            COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 14, "startup_lock_loss": 5, ISOLATION: 2})
+        # Every part of a text is one of the store's or engine's own, or comes from PostgreSQL and its driver.
+        source = "".join(path.read_text() for folder in ("src/store", "src/engine.rs") for path in (
+            sorted((ROOT / folder).glob("*.rs")) or [ROOT / folder]))
+        outside = {"deadline has elapsed", "db error", "ERROR", "FATAL", "SQLSTATE 28P01",
+                   "permission denied for schema store_guard", 'password authentication failed for user "app"',
+                   "canceling statement due to statement timeout", "canceling statement due to lock timeout"}
+        for name, replies in declared.items():
+            for command, error in replies:
+                for part in error.split(": "):
+                    with self.subTest(name, command=command, part=part):
+                        self.assertTrue(part in outside or re.sub(r"got \d$", "got {}", part) in source)
+        every = {pair for replies in declared.values() for pair in replies}
+        for name, replies in declared.items():
+            run = self.harness_run(name)
+
+            def raw(message) -> dict:
+                event = {"event": "client_observation", "probe": 0, "message": message}
+                return self.raw_run(name, record={**run, "events": [event, *run["events"]]})
+
+            for command, error in replies:
+                self.records_of(name, raw(reply(command, error)))
+                self.records_of(name, raw(reply(command, error, elapsed_ms=251, at_ns=9)))
+                whole = reply(command, error)
+                for change in ({"error": ...}, {"command": ...}, {"command": ..., "error": ...}, {"error": None},
+                               {"error": ""}, {"error": True}, {"error": [error]}, {"error": {"text": error}},
+                               {"error": error + " "}, {"error": error[:-1]}, {"error": "boom: " + error},
+                               {"error": "db error: ERROR: relation does not exist"}, {"command": None},
+                               {"command": "rollback"}, {"command": command + " 1"}, {"ok": "false"}, {"ok": None},
+                               {"ok": 0}, {"passed": False}):
+                    message = {key: value for key, value in {**whole, **change}.items() if value is not ...}
+                    with self.subTest(name, command=command, change=change):
+                        self.refused("failed_verdict", self.records_of, name, raw(message))
+            self.refused_raw("failed_verdict", name, raw({"event": "result", "ok": False}))
+            # Nor does one scenario have the replies of another, or a command the error of another command.
+            commands, errors = ({pair[at] for pair in every} for at in (0, 1))
+            for pair in {(command, error) for command in commands for error in errors} - set(replies):
+                self.refused("failed_verdict", self.records_of, name, raw(reply(*pair)))
+        run = self.harness_run("create_interruptions")
+        for pair in every:
+            self.refused("failed_verdict", self.records_of, "create_interruptions", self.raw_run(
+                "create_interruptions", record={**run, "events": [
+                    {"event": "client_observation", "probe": 0, "message": reply(*pair)}, *run["events"]]}))
+
+    def test_every_declared_failure_binds_facts_beside_it(self) -> None:
+        unbound = []
+        for name, scenario in ec.load_scenarios(self.catalog, ec.load_universe(self.root), self.root).items():
+            run = self.harness_run(name)
+            for rule in scenario.source["expected_failures"]:
+                if "event" not in rule:
+                    continue
+                if "siblings" not in rule:
+                    unbound.append((name, rule["event"], rule["field"]))
+                    continue
+                said = rule["value"] != "false" and rule["value"]
+
+                def raw(facts: dict) -> dict:
+                    event = {"event": rule["event"], **nested(rule["field"], said, facts)}
+                    return self.raw_run(name, record={**run, "events": [event, *run["events"]]})
+
+                self.records_of(name, raw(rule["siblings"]))
+                for key, fact in rule["siblings"].items():
+                    rest = {other: value for other, value in rule["siblings"].items() if other != key}
+                    for facts in (rest, *({**rest, key: wrong} for wrong in (None, True, "unrelated", [fact], {}))):
+                        with self.subTest(name, event=rule["event"], field=rule["field"], facts=facts):
+                            with self.assertRaises(ec.CompilerError):
+                                self.records_of(name, raw(facts))
+        # The arm that this event names had no outcome to return: a fact of the event, and no reply with an error.
+        self.assertEqual(unbound, [("create_interruptions", "w5_lock_record_retry", "returned_outcome")])
+
+    @staticmethod
+    def check_message_arms(decided: bool = True) -> dict:
+        """The events and records of all seven arms of check_message, in the shapes corrections.py and its probe write.
+
+        `decided`: whether the checkout of message_decided passed. It may also be refused at its bound.
+        """
+        events, records = [], []
+        before = {"insert": "0/3056040", "target": "0/3056000", "sent": "0/3056000", "flush": "0/3055FE8",
+                  "replay": "0/3055FE8"}
+
+        def result(command: str, error: str | None = None, **value) -> dict:
+            said = {"ok": True, "value": value} if error is None else {"ok": False, "error": error}
+            return {"event": "result", "command": command, **said, "elapsed_ms": 251, "at_ns": 9}
+
+        def check(kind: str, dispatched: bool = True) -> list[dict]:
+            row = ["71", "replicator", "provisiond_sync", "127.0.0.1", "streaming", "sync"]
+            own = {"kind": kind, "session": 70, "at_ns": 5}
+            return [{"event": "check_target", "target": before["target"], "elapsed_ms": 1, **own},
+                    *({"event": "check_observation", "target": before["target"], "observed": [*row, flush],
+                       "elapsed_ms": 2, "statement_ms": 1, **own} for flush in (before["flush"], "0/30560B8")),
+                    {"event": "check_message_started", **own},
+                    {"event": "check_message_finished", "dispatched": dispatched, "elapsed_ms": 9, "dispatched_ms": 4,
+                     "reply_ms": 8, "error": None, **own}]
+
+        def timing(kind: str) -> list[dict]:
+            keys = ("event", "kind", "elapsed_ms", "statement_ms", "dispatched_ms", "reply_ms", "error")
+            return [{key: event[key] for key in keys if key in event} for event in check(kind)]
+
+        def written(kind: str) -> dict:
+            return {"wal": [["LogicalMessage", "0", 'non-transactional, prefix "provisiond"; payload (0 bytes): ']],
+                    "statements": ["SELECT pg_catalog.pg_logical_emit_message(false, 'provisiond', ''::text, true)"],
+                    "timing": timing(kind)}
+
+        def arm(test: str, observed: list[dict], reply: dict, event: dict, **record) -> None:
+            events.append({"event": "client_process_started", "pid": 70, "probe": 0, "test_defect": None})
+            events.extend({"event": "client_observation", "probe": 0, "message": message}
+                          for message in (*observed, reply))
+            events.append({"event": test.replace("-", "_"), "result": reply, **event})
+            records.append({"test": test, "result": "pass", **record})
+
+        begun, read = result("tx_begin", session=70), result("read", value="deposit-cut")
+        arm("partial-record", check("admission"), begun,
+            {"before": before, "checkout_seconds": .08, "timing": timing("admission")},
+            before=before, elapsed=.08, **written("admission"))
+        arm("deposit-cut", check("post_read"), read, {"before": before, "timing": timing("post_read")},
+            before=before, **written("post_read"))
+        arm("message-ack", check("admission"), begun, {"lag": before["target"], "checkout_seconds": .08},
+            target=before["target"], first=before["flush"], elapsed=.08)
+        refused = {"event": "check_failed", "kind": "post_read", "session": 70, "deadline": True, "elapsed_ms": 3001,
+                   "error": "read-only check deadline: deadline has elapsed", "at_ns": 6}
+        arm("message-paused",
+            [*check("post_read"), refused, {"event": "destination_discarded", "session": 70, "attempt": 1, "at_ns": 7}],
+            result("read", CHECKOUT_DEADLINE), {}, error=CHECKOUT_DEADLINE)
+        arm("message-cancelled", check("admission", dispatched=False), begun, {})
+        arm("message-decided", check("admission"),
+            begun if decided else result("tx_begin", "pool checkout refused before BEGIN: " + CHECKOUT_DEADLINE), {},
+            admitted=decided, elapsed_ms=251)
+        arm("message-stalled-trace",
+            [{"event": "sink_stalled", "stalled": "check_message_started", "stall_ms": 350}, *check("admission")],
+            begun, {"before": before, "timing": timing("admission")}, elapsed_ms=90, **written("admission"))
+        return {"events": [*events, {"event": "cleanup_complete", "result": "pass", "errors": []}],
+                "scenarios": records}
+
+    def test_the_seven_arms_of_check_message_are_accepted_with_the_error_one_provokes(self) -> None:
+        # The text is the store's, and the harness asserts it too, with the prefix that only a refused BEGIN adds.
+        context = CHECKOUT_DEADLINE.removesuffix(": deadline has elapsed")
+        self.assertIn(f'.context("{context}")', (ROOT / "src/store/mod.rs").read_text())
+        harness = (ROOT / "tests/postgres/corrections.py").read_text()
+        self.assertIn("dict(test='message-paused', result='pass', error=result['error'])", harness)
+        self.assertEqual(self.loaded(MESSAGE).record_errors, {"message-paused": CHECKOUT_DEADLINE})
+        for number, decided in enumerate((True, False)):
+            arms = self.check_message_arms(decided)
+            with self.subTest(decided=decided):
+                self.assertEqual([record["test"] for record in arms["scenarios"]], self.scenario(MESSAGE)["witnesses"])
+                run = {**self.harness_run(MESSAGE), **arms}
+                self.records_of(MESSAGE, self.raw_run(MESSAGE, record=run))
+                compiled = self.compile_raw(MESSAGE, self.raw_run(MESSAGE, record=run))
+                self.assertIn("CNF-389", compiled["evidence_by_item"])
+                self.run_scenarios(FakeExecutor(self, **arms), MESSAGE, output_dir=Path(f"evidence/runs/{number}"))
+
+    def test_the_error_of_message_paused_excuses_nothing_else(self) -> None:
+        arms = self.check_message_arms()
+
+        def run_of(name: str, test: str, event: dict | None = None, /, **fields) -> dict:
+            """The run of `name` with only the fields of one record changed, or one event added."""
+            run = self.harness_run(name)
+            if name == MESSAGE:
+                run.update(arms)
+            assert [record["test"] for record in run["scenarios"]].count(test) == 1
+            records = [{**record, **fields} if record["test"] == test else record for record in run["scenarios"]]
+            return self.raw_run(name, record={
+                **run, "scenarios": records, "events": [*([event] if event else []), *run["events"]]})
+
+        paused, provoked = "message-paused", {"error": CHECKOUT_DEADLINE}
+        self.records_of(MESSAGE, run_of(MESSAGE, paused))
+        for field in ({"error": "read-only check deadline: deadline has elapsed"}, {"error": CHECKOUT_DEADLINE + " "},
+                      {"error": "pool checkout refused before BEGIN: " + CHECKOUT_DEADLINE}, {"error": "failed"},
+                      {"error": ""}, {"error": True}, {"error": 1}, {"error": [CHECKOUT_DEADLINE]},
+                      {"error": {"text": CHECKOUT_DEADLINE}}, {"errors": CHECKOUT_DEADLINE},
+                      {"failure": CHECKOUT_DEADLINE}, {"Error": CHECKOUT_DEADLINE}, {"status": "fail"}, {"ok": False}):
+            with self.subTest(paused, field=field):
+                self.refused("failed_verdict", self.records_of, MESSAGE, run_of(MESSAGE, paused, **field))
+        for verdict in ("fail", "failed", "error", CHECKOUT_DEADLINE, None):
+            with self.subTest(paused, result=verdict):
+                self.refused("scenario_failed", self.records_of, MESSAGE, run_of(MESSAGE, paused, result=verdict))
+        self.refused("nonzero_exit", self.records_of, MESSAGE, run_of(MESSAGE, paused, exit_status=1))
+        for test in self.scenario(MESSAGE)["witnesses"]:
+            if test != paused:
+                with self.subTest("another witness", test=test):
+                    self.refused("failed_verdict", self.records_of, MESSAGE, run_of(MESSAGE, test, **provoked))
+        # In another scenario the error excuses neither its own witnesses nor a record of the same name.
+        for name, scenario in ec.load_scenarios(self.catalog, ec.load_universe(self.root), self.root).items():
+            if name != MESSAGE:
+                self.assertEqual(scenario.record_errors, {}, name)
+        for name in (CHECKS, COMMITS, ISOLATION):
+            witness = self.scenario(name)["witnesses"][0]
+            for fields in (provoked, {"test": paused, **provoked}):
+                with self.subTest("another scenario", name=name, fields=fields):
+                    self.refused("failed_verdict", self.records_of, name, run_of(name, witness, **fields))
+        # The refused reply is allowed in the events of the two arms that provoke it, and only in this scenario.
+        prefixed = "pool checkout refused before BEGIN: " + CHECKOUT_DEADLINE
+        for event, command, error in (("message_paused", "read", CHECKOUT_DEADLINE),
+                                      ("message_decided", "tx_begin", prefixed)):
+            reply = {"event": "result", "command": command, "ok": False, "error": error}
+            self.records_of(MESSAGE, run_of(MESSAGE, paused, {"event": event, "result": reply}))
+            for name, kind, change in (
+                    *((MESSAGE, arm, {}) for arm in ("partial_record", "deposit_cut", "message_ack",
+                                                     "message_cancelled", "message_stalled_trace")),
+                    (CHECKS, event, {}), (ISOLATION, event, {}), (MESSAGE, event, {"ok": "error"}),
+                    (MESSAGE, event, {"passed": False})):
+                with self.subTest("event", name=name, kind=kind, change=change):
+                    test = paused if name == MESSAGE else self.scenario(name)["witnesses"][0]
+                    self.refused("failed_verdict", self.records_of, name, run_of(
+                        name, test, {"event": kind, "result": {**reply, **change}}))
+            # It is that reply only with the command and the whole error that the harness asserts or records.
+            changes = (
+                *({"command": other} for other in ("read", "tx_begin", "rollback", "read 1901", "", None, ...)
+                  if other != command),
+                *({"error": other} for other in (
+                    CHECKOUT_DEADLINE, prefixed, "db error: ERROR: relation does not exist", "deadline has elapsed",
+                    error + " ", error.upper(), "", None, True, [error], {"text": error}, ...) if other != error),
+                {"command": ..., "error": ...}, {"command": ..., "Command": command},
+                {"error": ..., "detail": {"error": error}},
+                # Only the boolean false is the declared reply, whatever stands beside it.
+                *({"ok": said, **beside} for said in ("false", "False", " false ", None, 0, 0.0, -1, "", "no", [], {},
+                                                      [False], {"ok": True})
+                  for beside in ({}, {"command": "wrong"}, {"error": "boom"}, {"command": "wrong", "error": "boom"})),
+                {"ok": False, "command": "wrong", "error": "boom"}, {"OK": "false"}, {"read_ok": None})
+            for change in changes:
+                changed = {key: value for key, value in {**reply, **change}.items() if value is not ...}
+                with self.subTest("reply", event=event, change=change):
+                    self.refused("failed_verdict", self.records_of, MESSAGE, run_of(
+                        MESSAGE, paused, {"event": event, "result": changed}))
+            # The arm's own event is held to it too, and by the whole validator.
+            for change in ({"command": "rollback"}, {"error": "db error: ERROR: relation does not exist"},
+                           {"ok": "false"}, {"ok": None}, {"ok": 0}):
+                with self.subTest("whole validator", event=event, change=change):
+                    refused = self.check_message_arms(decided=False)
+                    [own] = [e for e in refused["events"] if e["event"] == event]
+                    self.assertEqual({key: own["result"][key] for key in reply}, reply)
+                    own["result"] = {**own["result"], **change}
+                    self.refused_raw("failed_verdict", MESSAGE, self.raw_run(
+                        MESSAGE, record={**self.harness_run(MESSAGE), **refused}))
+        # The whole validator and the artifact, which lists only names and results, refuse the same.
+        self.refused_raw("failed_verdict", MESSAGE, run_of(MESSAGE, "partial-record", **provoked))
+        self.refused_raw("scenario_failed", MESSAGE, run_of(MESSAGE, paused, result="fail"))
+        self.refused_artifact("failed_verdict", MESSAGE, scenarios=[
+            {"test": test, "result": "pass", **(provoked if test == paused else {})}
+            for test in self.scenario(MESSAGE)["witnesses"]])
 
     def test_a_timed_out_command_needs_a_declaration(self) -> None:
         # w7_lossy_late_poll holds a poll until its time limit, so the whole phase always records one there.
@@ -2082,6 +3057,44 @@ class RecordedRuns(RepoCase):
         self.refused_run("child_inventory", FakeExecutor(self, events=[*rest, first]), ISOLATION, ignore=manifest,
                          output_dir=Path("evidence/runs/other"))
 
+    def test_a_childs_own_record_is_held_to_the_rule_of_the_runs_scenarios(self) -> None:
+        name = "w7_ordinary"
+        passing = {"test": name, "result": "pass"}
+
+        def raw(record: dict) -> dict:
+            return self.raw_run(PROMOTION, record=self.harness_run(PROMOTION, children={name: {"scenarios": [record]}}))
+
+        for field in ({}, {"exit_status": 0}, {"passed": True}, {"passed": 3}, {"errors": 0}, {"status": "pass"},
+                      {"operation_status": "failed"}, {"not_run": "engine retry and production alarm arms"}):
+            with self.subTest(field):
+                self.records_of(PROMOTION, raw({**passing, **field}))
+        self.compile_raw(PROMOTION, raw(passing))
+        silent = {"test": name}
+        bad = (("scenario_failed", silent), ("scenario_failed", {**silent, "passed": True}),
+               ("scenario_failed", {**silent, "exit_status": 0}), ("scenario_failed", {**silent, "status": "pass"}),
+               *(("failed_verdict", {**passing, **field}) for field in (
+                   {"passed": 0}, {"passed": False}, {"errors": True}, {"errors": 1}, {"status": "pending"},
+                   {"status": None}, {"outcome": "cancelled"}, {"cleanup_ok": None}, {"engine_state": "failed"},
+                   {"operation_status": "pass"}, {"operation_status": "pending"}, {"operation_status": None},
+                   {"not_run": "test_a"}, {"not_run": "2 tests skipped"}, {"not_run": True})),
+               *(("nonzero_exit", {**passing, "exit_status": status}) for status in (None, False, 1, 75, "0")))
+        for code, record in bad:
+            with self.subTest(code, record=record):
+                self.refused(code, self.records_of, PROMOTION, raw(record))
+        for code, record in (("scenario_failed", silent), ("failed_verdict", {**passing, "passed": 0}),
+                             ("failed_verdict", {**passing, "errors": True}),
+                             ("nonzero_exit", {**passing, "exit_status": None}),
+                             ("failed_verdict", {**passing, "status": "pending"})):
+            with self.subTest("whole validator", record=record):
+                self.assertIn(f"child '{name}': scenarios[0]", self.refused_raw(code, PROMOTION, raw(record)))
+        # An exit status that the catalog declares for the record of a child is the only one it may hold.
+        scenario = dataclasses.replace(self.unchanged(PROMOTION), record_exits={name: 75})
+        for status, accepted in ((75, True), (0, False), (1, False), (None, False), (75.0, False)):
+            with self.subTest("declared", status=status):
+                run = raw({**passing, "exit_status": status})["record"]
+                found = ec.child_issues(run, scenario, self.head, SPEC, "x", Counter())
+                self.assertEqual(not found, accepted, found)
+
     def test_commit_lifecycle_runs_with_its_declared_controls(self) -> None:
         manifest = self.run_scenarios(FakeExecutor(self), COMMITS)
         compiled = self.compile(manifest)
@@ -2106,6 +3119,53 @@ class RecordedRuns(RepoCase):
             with self.subTest(number=number):
                 self.refused_run(code, FakeExecutor(self, scenarios=records), COMMITS,
                                  output_dir=Path(f"evidence/runs/{number}"), ignore=manifest)
+
+    def test_no_other_field_of_a_declared_control_may_contradict_it(self) -> None:
+        control, warning, not_run = self.loaded(COMMITS).non_passing_records
+        # The records as the harness writes them.
+        source = (ROOT / "tests/postgres/scenarios.py").read_text()
+        self.assertIn("dict(test='retention-defect-control',result='expected negative demonstration',exit_status=42,\n"
+                      "                         assertion='original write checkout retained',establishes=", source)
+        self.assertIn("dict(test='DB-10',result='not run',reason='full capacity/saturation/retry/recovery is W8')",
+                      source)
+        real = {
+            "control": {**control, "assertion": "original write checkout retained",
+                        "establishes": "exact same green retention assertion detects original-checkout loss after "
+                                       "observed SyncRep"},
+            "warning": {**warning, "assertion": "replication warning must not acknowledge",
+                        "diagnostic": {"event": "driver_notice", "severity": "WARNING", "sqlstate": "01000",
+                                       "message": "canceling the wait for synchronous replication and terminating "
+                                                  "connection due to administrator command",
+                                       "detail": "The transaction has already committed locally, but might not have "
+                                                 "been replicated to the standby."},
+                        "establishes": "actual driver warning plus COMMIT completion; intentional defect fails exact "
+                                       "assertion"},
+            "not_run": {**not_run, "reason": "full capacity/saturation/retry/recovery is W8"},
+        }
+        run = self.harness_run(COMMITS)
+        passed = [record for record in run["scenarios"] if record["result"] == "pass"]
+
+        def run_of(**changes) -> dict:
+            records = [{**record, **changes.get(name, {})} for name, record in real.items()]
+            return self.raw_run(COMMITS, record={**run, "scenarios": [*passed, *records]})
+
+        self.records_of(COMMITS, run_of())
+        self.compile_raw(COMMITS, run_of())
+        for good in ({"cleanup_status": "pass"}, {"passed": 1}, {"errors": []}, {"operation_status": "failed"},
+                     {"not_run": "product business workflows and alarms"}):
+            for name in real:
+                with self.subTest(name, good=good):
+                    self.records_of(COMMITS, run_of(**{name: good}))
+        for bad in ({"cleanup_status": "pending"}, {"cleanup_status": None}, {"cleanup_status": ec.NEGATIVE},
+                    {"status": "pending"}, {"status": ec.NOT_RUN}, {"outcome": False}, {"passed": 0}, {"passed": None},
+                    {"ok": "false"}, {"success": False}, {"errors": True}, {"error": "boom"}, {"failures": 1},
+                    {"not_run": True}, {"operation_status": "pending"}, {"operation_status": None}):
+            for name in real:
+                with self.subTest(name, bad=bad):
+                    self.refused("failed_verdict", self.records_of, COMMITS, run_of(**{name: bad}))
+        self.refused("nonzero_exit", self.records_of, COMMITS, run_of(control={"cleanup_exit_status": 42}))
+        self.refused("nonzero_exit", self.records_of, COMMITS, run_of(control={"exit_status": 42.0}))
+        self.refused_raw("failed_verdict", COMMITS, run_of(control={"cleanup_status": "pending"}))
 
     def test_inherited_report_paths_never_reach_a_journey(self) -> None:
         kept = self.outside / "kept.json"
