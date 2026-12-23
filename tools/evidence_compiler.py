@@ -1269,35 +1269,73 @@ SCENARIO_FIELDS = {
 class JourneyReport:
     """The report a unittest journey writes about itself: where to, on which item, and what it must hold.
 
-    Every path is an object with at least the `fields`, those of `cleanup` with these exact values. Every
-    case is a bare verdict.
+    Every path is an object of the shape given here, as `has_shape` reads it. Every case is a bare verdict.
     """
 
     variable: str
     name: str
     item: str
-    paths: tuple[str, ...]
-    fields: frozenset[str]
+    paths: dict[str, dict[str, Any]]
     cases: tuple[str, ...] = ()
-    cleanup: tuple[tuple[str, Any], ...] = ()
+
+
+def has_shape(value: Any, shape: Any) -> bool:
+    """Whether a value is whole: a type stands for any value of it but an empty string, a dict for exactly its
+    keys, a list for exactly its items, a tuple for any number of items of its one shape, and the rest for itself.
+    """
+    if isinstance(shape, type):
+        return type(value) is shape and value != ""
+    if isinstance(shape, tuple):
+        return isinstance(value, list) and all(has_shape(item, shape[0]) for item in value)
+    if type(value) is not type(shape):
+        return False
+    if isinstance(shape, dict):
+        return value.keys() == shape.keys() and all(has_shape(value[key], item) for key, item in shape.items())
+    if isinstance(shape, list):
+        return len(value) == len(shape) and all(map(has_shape, value, shape))
+    return value == shape
+
+
+INVOICE_MSAT = 10_000_000  # what the simulated provider asks for one month
+
+
+def restart_path(*, paid: bool = True) -> dict[str, Any]:
+    return {"outcome": str, "operation_status": "succeeded" if paid else "failed", "invoice_requests": int(paid),
+            "costs_msat": [INVOICE_MSAT] * paid, "balance_minor": int, "accrual_minor": int}
+
+
+def drill_path(*, paid: bool = False, ordered: bool = True, invoice_requests: int = 1) -> dict[str, Any]:
+    """What one path of the canary drill records: paid, or ordered and resolved absent, or never ordered."""
+    amount = str(INVOICE_MSAT) if paid else None
+    return {
+        "outcome": str, "operation_status": "succeeded" if paid else "failed",
+        "resolution": "absent" if ordered and not paid else None,
+        "registration": "1" if ordered else None, "sweep_deleted_keys": [1] * ordered,
+        "listings": {"machines": [], "keys": []},
+        "billing": {
+            "currencies": ({"currency": str, "balance_minor": int, "accrual_minor": int,
+                            "accrued_months": ({"billing_period": str, "amount_minor": int},)},),
+            "coverage_complete": bool,
+            "order": {"decoded_invoice_msat": amount, "payment_msat": amount} if ordered else None},
+        "drill_record": {"costs_minor": [INVOICE_MSAT] * paid, "payments_minor": [INVOICE_MSAT] * paid},
+        "invoice_requests": invoice_requests, "provider_orders": int(ordered), "rail_submissions": int(paid),
+        "debits": ["first_unit_debit"] * paid, "deficiencies": []}
 
 
 # By the test file that writes it. Each run gets its own, in its own private directory.
 JOURNEY_REPORTS = {
     "test_restart_journey.py": JourneyReport(
         "PROVISIOND_RESTART_REPORT", "restart-journey-report.json", "CNF-388 (subset)",
-        ("uninterrupted", "after_order", "after_invoice", "after_payment", "mid_delete", "mid_sweep"),
-        frozenset({"outcome", "operation_status", "invoice_requests", "costs_msat", "balance_minor", "accrual_minor"}),
+        {"uninterrupted": restart_path(), "after_order": restart_path(paid=False), "after_invoice": restart_path(),
+         "after_payment": restart_path(), "mid_delete": restart_path(), "mid_sweep": restart_path()},
         ("late_attach_pay_first", "startup_wait", "direct_read", "widened_window", "widened_resolution", "no_account",
          "independent_passes", "late_attach", "upgrade", "startup_summary")),
     "test_canary_drill.py": JourneyReport(
         "PROVISIOND_DRILL_REPORT", "canary-drill-report.json", "CNF-386",
-        ("clean", "kill_after_order", "kill_after_invoice_marker", "orders_disabled_while_queued",
-         "duplicate_payer"),
-        frozenset({"outcome", "operation_status", "resolution", "registration", "sweep_deleted_keys", "listings",
-                   "billing", "drill_record", "invoice_requests", "provider_orders", "rail_submissions", "debits",
-                   "deficiencies"}),
-        cleanup=(("listings", {"machines": [], "keys": []}),)),
+        {"clean": drill_path(paid=True), "kill_after_order": drill_path(invoice_requests=0),
+         "kill_after_invoice_marker": drill_path(),
+         "orders_disabled_while_queued": drill_path(ordered=False, invoice_requests=0),
+         "duplicate_payer": drill_path(paid=True)}),
 }
 
 
@@ -1840,10 +1878,11 @@ def report_issues(report: Any, journey: JourneyReport, head: Any, spec_commit: A
         if not isinstance(entries, dict) or entries.keys() != set(names):
             found.append(issue("incomplete_report", f"{label}: its {key} are not the {len(names)} of the journey"))
     for name, entry in report["paths"].items() if isinstance(report.get("paths"), dict) else ():
-        if not isinstance(entry, dict) or not is_pass(entry.get("outcome")) or not journey.fields <= entry.keys():
-            found.append(issue("incomplete_report", f"{label}: path {name!r} has no passing outcome or lacks a field"))
-        elif any(entry[key] != value for key, value in journey.cleanup):
-            found.append(issue("incomplete_report", f"{label}: path {name!r} left something behind"))
+        shape = journey.paths.get(name, {})
+        if not isinstance(entry, dict) or not is_pass(entry.get("outcome")) or entry.keys() != shape.keys():
+            found.append(issue("incomplete_report", f"{label}: path {name!r} has no passing outcome or not its fields"))
+        elif wrong := [key for key in shape if not has_shape(entry[key], shape[key])]:
+            found.append(issue("incomplete_report", f"{label}: path {name!r} does not hold what it must in {wrong}"))
     for name, verdict in report["cases"].items() if isinstance(report.get("cases"), dict) else ():
         if not is_pass(verdict):
             found.append(issue("incomplete_report", f"{label}: case {name!r} has no passing verdict"))

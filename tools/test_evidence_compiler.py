@@ -988,7 +988,7 @@ class RunValidation(RepoCase):
             lists = {node.targets[0].id: ast.literal_eval(node.value) for node in source.body
                      if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
                      and node.targets[0].id in ("PATHS", "CASES")}
-            self.assertEqual((lists["PATHS"], lists.get("CASES", ())), (journey.paths, journey.cases))
+            self.assertEqual((lists["PATHS"], lists.get("CASES", ())), (tuple(journey.paths), journey.cases))
         # The product's operation fails on purpose in some passing paths.
         self.assertEqual(states, {"succeeded", "failed"})
 
@@ -1025,6 +1025,57 @@ class RunValidation(RepoCase):
             paths = {**report["paths"], "clean": {**report["paths"]["clean"], "listings": left}}
             self.refused("incomplete_report", self.records_of, CANARY,
                          self.raw_run(CANARY, reports={REPORT_FILES[CANARY]: {**report, "paths": paths}}))
+
+    def test_every_field_of_a_path_holds_what_the_journey_writes(self) -> None:
+        def places(value, at=()):
+            """Every place in a path: each field, and each key and item inside it."""
+            if at:
+                yield at
+            for key in value if isinstance(value, dict) else range(len(value)) if isinstance(value, list) else ():
+                yield from places(value[key], (*at, key))
+
+        def codes(name, report):
+            return {i["code"] for i in ec.report_issues(report, self.loaded_report(name), self.head, SPEC, "x")}
+
+        absent = object()
+        for name in REPORT_FILES:
+            whole = self.journey_report(name)
+            self.assertEqual(codes(name, whole), set())
+            for path, entry in whole["paths"].items():
+                for *inside, last in places(entry):
+                    for value in (absent, None, {}, [], "", "x", 7, True, [None], {"x": None}):
+                        report = copy.deepcopy(whole)
+                        holder = functools.reduce(lambda held, key: held[key], inside, report["paths"][path])
+                        old = holder[last]
+                        if value is absent:
+                            del holder[last]
+                        elif (type(value), value) == (type(old), old) or (type(value), last) in (
+                                # Any number, or either answer, is what the journey may write here.
+                                (int, "balance_minor"), (int, "accrual_minor"), (bool, "coverage_complete")):
+                            continue
+                        else:
+                            holder[last] = value
+                        with self.subTest(name, path=path, at=(*inside, last), value=value):
+                            self.assertIn("incomplete_report", codes(name, report))
+        # A balance is whole or refused, and one that is whole passes.
+        month = {"billing_period": "2027-01", "amount_minor": 0}
+        balance = {"currency": "BTC", "balance_minor": 0, "accrual_minor": 0, "accrued_months": [month]}
+        for ok, currencies in ((True, [balance]), (True, [{**balance, "accrued_months": []}]), (False, [None]),
+                               (False, [balance, {}]), (False, [{**balance, "accrued_months": [{}]}]),
+                               *((False, [{**balance, key: None}]) for key in balance)):
+            report = copy.deepcopy(self.journey_report(CANARY))
+            report["paths"]["clean"]["billing"]["currencies"] = currencies
+            with self.subTest(currencies=currencies):
+                self.assertEqual(codes(CANARY, report), set() if ok else {"incomplete_report"})
+        # Through the whole validator: the billing read of one path, then of all five.
+        for value in (None, {}, [], "x"):
+            for paths in (["clean"], [*self.loaded_report(CANARY).paths]):
+                report = copy.deepcopy(self.journey_report(CANARY))
+                for path in paths:
+                    report["paths"][path]["billing"] = value
+                with self.subTest(billing=value, paths=paths):
+                    self.refused_raw("incomplete_report", CANARY, self.raw_run(
+                        CANARY, reports={REPORT_FILES[CANARY]: report}))
 
     def test_every_case_and_path_needs_a_verdict_of_its_own(self) -> None:
         for name, file in REPORT_FILES.items():
