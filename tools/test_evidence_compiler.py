@@ -1049,9 +1049,9 @@ class RunValidation(RepoCase):
                         old = holder[last]
                         if value is absent:
                             del holder[last]
-                        elif (type(value), value) == (type(old), old) or (type(value), last) in (
-                                # Any number, or either answer, is what the journey may write here.
-                                (int, "balance_minor"), (int, "accrual_minor"), (bool, "coverage_complete")):
+                        elif (type(value), value) == (type(old), old) or (
+                                # Either answer is what the journey may write here.
+                                type(value), last) == (bool, "coverage_complete"):
                             continue
                         else:
                             holder[last] = value
@@ -1076,6 +1076,65 @@ class RunValidation(RepoCase):
                 with self.subTest(billing=value, paths=paths):
                     self.refused_raw("incomplete_report", CANARY, self.raw_run(
                         CANARY, reports={REPORT_FILES[CANARY]: report}))
+
+    def test_the_amounts_of_a_path_are_those_the_journey_asserts(self) -> None:
+        """Whole numbers in every place, which only the journey's own arithmetic can refuse."""
+        def check(name: str, ok: bool, change) -> None:
+            report = self.journey_report(name)
+            change(report["paths"])
+            found = ec.report_issues(report, self.loaded_report(name), self.head, SPEC, "x")
+            self.assertEqual({i["code"] for i in found}, set() if ok else {"incomplete_report"})
+
+        fields = ("balance_minor", "accrual_minor")
+        # An unpaid order costs nothing. Every other path reads as the uninterrupted run does.
+        for path in self.loaded_report(RESTART).paths:
+            for changed in (fields[:1], fields[1:], fields):
+                for amount in (1, -1, ec.INVOICE_MSAT):
+                    with self.subTest(RESTART, path=path, changed=changed, amount=amount):
+                        check(RESTART, False, lambda paths: paths[path].update(dict.fromkeys(changed, amount)))
+        # The journey compares the paid paths with each other, not with zero; the unpaid one it holds to zero.
+        paid = [path for path in self.loaded_report(RESTART).paths if path != "after_order"]
+        for ok, alike in ((True, paid), (False, [*paid, "after_order"])):
+            with self.subTest(RESTART, alike=alike):
+                check(RESTART, ok, lambda paths: [
+                    paths[path].update(balance_minor=5, accrual_minor=5) for path in alike])
+
+        def btc(balance: int = 0, accrual: int = 0, *months: int, currency: str = "BTC") -> dict:
+            return {"currency": currency, "balance_minor": balance, "accrual_minor": accrual, "accrued_months": [
+                {"billing_period": f"2027-0{n}", "amount_minor": amount} for n, amount in enumerate(months, 1)]}
+
+        # Each path's costs less its payments are zero, so its BTC balance, accrual and months are too.
+        for path in self.loaded_report(CANARY).paths:
+            for ok, currencies in (
+                    (True, []), (True, [btc()]), (True, [btc(0, 0, 0)]), (True, [btc(0, 0, 4, -4)]),
+                    (True, [btc(), btc(7, 7, 7, currency="EUR")]),  # the drill asserts nothing of another currency
+                    (False, [btc(7)]), (False, [btc(-7)]), (False, [btc(0, 7, 7)]), (False, [btc(7, 7, 7)]),
+                    (False, [btc(ec.INVOICE_MSAT, ec.INVOICE_MSAT, ec.INVOICE_MSAT)]), (False, [btc(0, 0, 7)]),
+                    (False, [btc(7, 7, 7), btc()]), (False, [btc(currency="EUR"), btc(7)])):
+                with self.subTest(CANARY, path=path, currencies=currencies):
+                    check(CANARY, ok, lambda paths: paths[path]["billing"].update(currencies=currencies))
+            # The drill's own record is the other side of that sum.
+            for side in ("costs_minor", "payments_minor"):
+                for amounts in ([1], [ec.INVOICE_MSAT] * 2, [ec.INVOICE_MSAT - 1]):
+                    with self.subTest(CANARY, path=path, side=side, amounts=amounts):
+                        check(CANARY, False, lambda paths: paths[path]["drill_record"].update({side: amounts}))
+        # The rule itself, where a cost is not paid: both amounts are then what is owed.
+        for ok, currencies in ((True, [btc(3, 3, 1, 2)]), (False, []), (False, [btc()]), (False, [btc(3)]),
+                               (False, [btc(0, 3, 3)]), (False, [btc(3, 3)])):
+            entry = {"drill_record": {"costs_minor": [10], "payments_minor": [7]},
+                     "billing": {"currencies": currencies}}
+            with self.subTest(owed=3, currencies=currencies):
+                self.assertEqual(ec.drill_misbilled({"x": entry}), [] if ok else ["x"])
+        # Through the whole validator, one break of each rule.
+        for name, path, change in (
+                (RESTART, "after_order", {"balance_minor": 7}), (RESTART, "after_order", {"accrual_minor": 7}),
+                (RESTART, "mid_sweep", {"balance_minor": 7}), (RESTART, "uninterrupted", {"accrual_minor": 7}),
+                *((CANARY, path, {"billing": {**self.journey_report(CANARY)["paths"][path]["billing"],
+                                              "currencies": [btc(7)]}}) for path in ("clean", "kill_after_order"))):
+            report = self.journey_report(name)
+            report["paths"][path].update(change)
+            with self.subTest("whole validator", path=path, change=change):
+                self.refused_raw("incomplete_report", name, self.raw_run(name, reports={REPORT_FILES[name]: report}))
 
     def test_every_case_and_path_needs_a_verdict_of_its_own(self) -> None:
         for name, file in REPORT_FILES.items():

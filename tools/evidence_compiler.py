@@ -1270,12 +1270,14 @@ class JourneyReport:
     """The report a unittest journey writes about itself: where to, on which item, and what it must hold.
 
     Every path is an object of the shape given here, as `has_shape` reads it. Every case is a bare verdict.
+    `misbilled` names the paths, all of them whole, whose amounts break what the journey asserts of its billing.
     """
 
     variable: str
     name: str
     item: str
     paths: dict[str, dict[str, Any]]
+    misbilled: Callable[[dict[str, Any]], list[str]]
     cases: tuple[str, ...] = ()
 
 
@@ -1301,7 +1303,17 @@ INVOICE_MSAT = 10_000_000  # what the simulated provider asks for one month
 
 def restart_path(*, paid: bool = True) -> dict[str, Any]:
     return {"outcome": str, "operation_status": "succeeded" if paid else "failed", "invoice_requests": int(paid),
-            "costs_msat": [INVOICE_MSAT] * paid, "balance_minor": int, "accrual_minor": int}
+            "costs_msat": [INVOICE_MSAT] * paid,
+            # An unpaid order costs nothing.
+            "balance_minor": int if paid else 0, "accrual_minor": int if paid else 0}
+
+
+def restart_misbilled(paths: dict[str, Any]) -> list[str]:
+    """The paid paths whose billing read is not that of the uninterrupted run."""
+    def read(path: str) -> tuple[int, int]:
+        return paths[path]["balance_minor"], paths[path]["accrual_minor"]
+
+    return [path for path in paths if path != "after_order" and read(path) != read("uninterrupted")]
 
 
 def drill_path(*, paid: bool = False, ordered: bool = True, invoice_requests: int = 1) -> dict[str, Any]:
@@ -1322,12 +1334,27 @@ def drill_path(*, paid: bool = False, ordered: bool = True, invoice_requests: in
         "debits": ["first_unit_debit"] * paid, "deficiencies": []}
 
 
+def drill_misbilled(paths: dict[str, Any]) -> list[str]:
+    """The paths whose BTC balance and accrual are not both the drill's own costs less its payments.
+
+    No BTC entry reads as zero, as in the drill. The months of an entry add up to its accrual.
+    """
+    def misbilled(path: dict[str, Any]) -> bool:
+        unpaid = sum(path["drill_record"]["costs_minor"]) - sum(path["drill_record"]["payments_minor"])
+        reads = [(btc["balance_minor"], btc["accrual_minor"], sum(m["amount_minor"] for m in btc["accrued_months"]))
+                 for btc in path["billing"]["currencies"] if btc["currency"] == "BTC"]
+        return any(read != (unpaid,) * 3 for read in reads or [(0, 0, 0)])
+
+    return [name for name, path in paths.items() if misbilled(path)]
+
+
 # By the test file that writes it. Each run gets its own, in its own private directory.
 JOURNEY_REPORTS = {
     "test_restart_journey.py": JourneyReport(
         "PROVISIOND_RESTART_REPORT", "restart-journey-report.json", "CNF-388 (subset)",
         {"uninterrupted": restart_path(), "after_order": restart_path(paid=False), "after_invoice": restart_path(),
          "after_payment": restart_path(), "mid_delete": restart_path(), "mid_sweep": restart_path()},
+        restart_misbilled,
         ("late_attach_pay_first", "startup_wait", "direct_read", "widened_window", "widened_resolution", "no_account",
          "independent_passes", "late_attach", "upgrade", "startup_summary")),
     "test_canary_drill.py": JourneyReport(
@@ -1335,7 +1362,8 @@ JOURNEY_REPORTS = {
         {"clean": drill_path(paid=True), "kill_after_order": drill_path(invoice_requests=0),
          "kill_after_invoice_marker": drill_path(),
          "orders_disabled_while_queued": drill_path(ordered=False, invoice_requests=0),
-         "duplicate_payer": drill_path(paid=True)}),
+         "duplicate_payer": drill_path(paid=True)},
+        drill_misbilled),
 }
 
 
@@ -1883,6 +1911,9 @@ def report_issues(report: Any, journey: JourneyReport, head: Any, spec_commit: A
             found.append(issue("incomplete_report", f"{label}: path {name!r} has no passing outcome or not its fields"))
         elif wrong := [key for key in shape if not has_shape(entry[key], shape[key])]:
             found.append(issue("incomplete_report", f"{label}: path {name!r} does not hold what it must in {wrong}"))
+    # Amounts are compared across paths, so only once every path is there and whole.
+    if has_shape(report.get("paths"), journey.paths) and (wrong := journey.misbilled(report["paths"])):
+        found.append(issue("incomplete_report", f"{label}: the billing of {wrong} is not what the journey asserts"))
     for name, verdict in report["cases"].items() if isinstance(report.get("cases"), dict) else ():
         if not is_pass(verdict):
             found.append(issue("incomplete_report", f"{label}: case {name!r} has no passing verdict"))
