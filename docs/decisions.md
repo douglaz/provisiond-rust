@@ -7427,7 +7427,7 @@ are millisatoshis under LDG-4.
 - `held_sats` is an optional local-profile parameter read at startup by both services. Absent,
   the read reports `held_sats: 0` and the engine skips the headroom alarm. There is no other
   source of held satoshis in this prototype.
-- The LDG-20 stress leg is not implemented; it contributes 0 to `required_sats`, and the read
+- *Replaced by D-124.* The LDG-20 stress leg is not implemented; it contributes 0 to `required_sats`, and the read
   reports `complete: false` whatever else it could value. LDG-75's right-hand side includes
   `stress_sats`, LDG-40 says the check evaluates "`LDG-20`'s stress" over the legs it can value,
   and WIR-54 makes `required_sats` "the check's right-hand side over valued terms, not assurance
@@ -8302,9 +8302,9 @@ single attempts.
 ### D-121. Metering and runway arithmetic run in the compiled Lean guard
 
 The rounding-credit step of
-[LDG-38](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/12-billing-and-ledger.md#L684)
+[LDG-38](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L684)
 and the runway derivation of
-[LDG-33](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/12-billing-and-ledger.md#L369),
+[LDG-33](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L369),
 with OPS-41's abort date, are evaluated by the specification's own Lean definitions,
 `Provisiond.Meter` and `Provisiond.Runway`, compiled into the service. They replace the same
 arithmetic written in SQL. The specification formalizes both; it does not say how an
@@ -8376,7 +8376,7 @@ clears it. Without stated holdings there is no check. The API reads the
 singleton on mint, deposit read, invoice cancellation and create admission.
 The on-chain rail cannot be halted and incoming credits can increase the float.
 
-The forward stress cost is zero if there is no balance to spend, live machine,
+*Replaced by D-124.* The forward stress cost is zero if there is no balance to spend, live machine,
 unsettled create, retained pay-first exposure, open commitment or reported unrecorded resource. In that
 case every incurred payable still needs valuation at the current conversion,
 including cost finalization after outages. Otherwise this prototype lacks
@@ -8402,7 +8402,7 @@ versions and tested boundaries.
 
 ### D-123. Native usage costs keep their exact partition
 
-[LDG-31](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/12-billing-and-ledger.md#L280)
+[LDG-31](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L280)
 partitions a single increment's native cost in proportion to the satoshi debit actually covered.
 At a small conversion rate the native cost can exceed `bigint` while the satoshi debit fits the
 reservation. Migration 18 widens the internal native amounts in `ledger_entries` and
@@ -8422,3 +8422,66 @@ case and `bash tools/check.sh` also exited 0.
 
 [Maintenance evidence](../evidence/m16-maintenance.md) records the reached failure,
 the corrected native-cost run and the migration case.
+
+### D-124. Allowed repeats and the forward stress term
+
+**OPS-12, ADR-0059 and CNF-32.** The pinned
+[OPS-12](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/03-operation-lifecycle.md#L336)
+lets the system repeat two requests after a lost reply. The mutation paths were read against that
+closed list:
+
+| Request | After a lost reply |
+|---|---|
+| Cancel an unsettled Lightning invoice | The flag stays unset, so the next funding pass, or the next API process, names the same invoice again. Allowed. |
+| Delete a temporary key in the account sweep | Not repeated in that pass. The next complete pass lists the account again and may name the same store-bound registration identifier. Allowed. An account that names keys only by fingerprint gets no sweep deletion. |
+| Delete the create's own key after a known rejection | One request, which may name a fingerprint. Only the sweep can repeat it, by registration identifier. |
+| Order, key registration, pay-first invoice request, renewal change, machine delete | One request. The operation waits in `needs_reconciliation`, and a restart reads only. |
+
+The code already matched the list, so this closes `pvr-a6ct` without a change of behaviour. The new
+journey counts requests as they arrive at the fixtures, by kind and identifier. Counted under the
+earlier rule, the repeated cancellation is a violation. CNF-32 also names an attachment release and
+a power call. This prototype can send neither, so the item stays partial.
+
+**LDG-76, OVR-19, ADR-0060 and CNF-311.** This replaces D-122's rule that only an empty deployment
+can clear a halt. `payables::coverage` adds
+[LDG-76](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L2260)'s
+term for each account whose descriptor holds `bitcoin_direct: true`, from the same snapshot as the
+payables. Amounts are checked 128-bit integers, rounded up once per part. An overflow makes the
+check incomplete and requires more than any held amount.
+
+The specification leaves these open. Each takes the reading that asks for more cover or keeps the
+check incomplete:
+
+- A currency that a stored listing, a machine or an unsettled create names must be valued, even if
+  no customer balance can reach it now.
+- A retired pay-first order whose invoice can still be paid, and a provider machine that no row
+  records, keep the check incomplete, as they did under D-122.
+- A margin or haircut that a record does not state counts as zero and keeps the check incomplete.
+  A setup fee that cannot be read counts as a fee.
+- An open commitment that names no machine or create keeps the check incomplete.
+
+The check runs when it did before: in each reconciliation alarm pass with stated holdings.
+
+**Lean comparison.** `ldg76_stress_mirrors_the_lean_model` holds 16 rows computed on Lean 4.30.0 by
+the pinned text of `ceilDiv`, `stressNum`, `stressDen`, `payableStress` and `balanceStress` in
+`tools/formal/Provisiond/Payables.lean`. They include a zero and a negative payable, BTC prices, a
+zero margin for a setup fee, an amount at the wire's integer limit and LDG-76's worked example.
+
+**Runs.** PostgreSQL 18.6, Rust 1.97.1. On `76d1e20`, before the term existed, each of the three
+journeys, run as `python3 -m unittest -v test_solvency_journey.SolvencyJourneyTests.<name>` with
+`PYTHONPATH=tests/postgres`, exited 1 at its coverage figure: 1,200,000 where 1,253,885 is needed,
+or 160 where 189 is needed. With the term, the same three commands exited 0. The
+[evidence record](../evidence/repeats-and-stress.md) lists the witness of each clause.
+
+On `f59482c`:
+
+| Command | Exit | Result |
+|---|---|---|
+| `bash tools/check.sh`, `bash tools/warm.sh` | 0 | pass |
+| `bash tools/blocking.sh` | 1, then 0 | The smoke journey did not start the first time: its preflight waits for a one-minute load of 24 or less. The repeat passed. |
+| `bash tools/iteration.sh --jobs 3` | 1 | `check.sh` and the iteration phase passed. One of 192 unit and journey tests, `test_kill_after_the_order`, stopped at the 250 ms checkout bound during engine startup. The repeated discovery command exited 0. |
+| `bash tools/postgres.sh --jobs 1` | 1 | 11 of 12 phases passed. W6 stopped in `w6_credential_stop`, which allows 20 s for two more passes of an account; each took 8 to 10 s beside the iteration suite. The W6 phase alone then exited 0. |
+
+Neither failed case states holdings, so neither computes coverage. The evidence compiler removes
+`PROVISIOND_LEAN_TOOLCHAIN` before each scenario, and a rebuild then stops. The recording supplied
+the shell's own value through a Cargo `[env]` table outside the repository.

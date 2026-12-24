@@ -191,7 +191,7 @@ event file. Empty entries always read `"none"`.
 | `closed_ordering_channels` | ordering channels closed by the provider, and until when | Wait, or order on another account. |
 | `accounts_waiting` | accounts still not listed in full, with the error kind | `authentication`: see below. Anything else: check the provider. Creates there keep waiting and each later sweep tries again. |
 | `meter_quarantines` | subjects by kind and identifier | Inspect the meter audit before resuming usage posting. Caller deletion is still possible. |
-| `solvency_halt` | `"solvency"` while halted | Check holdings, missing rates and open outages under [Read provider billing](#read-provider-billing). Only a complete passing check clears the halt. |
+| `solvency_halt` | `"solvency"` while halted | Check holdings, missing rates, open outages, undeclared accounts and missing listings under [Read provider billing](#read-provider-billing). Only a complete passing check clears the halt. |
 
 No `startup_summary` within a minute or so of a start means that a first pass is still running, or that the
 engine stopped. Check the unit before anything else.
@@ -343,9 +343,12 @@ The read (API-67, WIR-54) uses one snapshot and calls no provider:
 - `coverage`: whether the held satoshis cover customer balances plus what is owed. `held_sats`
   is the `held_sats` value stated in the local profile (0 when absent). `required_sats` is the
   right-hand side over the terms it could value; `headroom_sats` is the surplus, never
-  negative. `complete` requires stated holdings, every currency valued and no forward exposure
-  (D-122). The prototype cannot value forward stress on a funded deployment. `omitted_currencies` lists
-  the currencies whose payables could not be valued (no rate, or an open rate outage). Headroom
+  negative. It includes the forward stress term: what customer balances and payables would cost
+  if bitcoin lost 15% of its value. `complete` requires stated holdings, every currency valued,
+  every account [declared as paid directly in bitcoin](#declare-an-account-paid-directly-in-bitcoin)
+  and a stored offer listing for each account a customer balance can buy from (D-124).
+  `omitted_currencies` lists the currencies whose payables could not be valued (no rate, or an
+  open rate outage). It stays empty when only a stress input is missing. Headroom
   is deployment-wide: never add it up across accounts, and never read it as assurance.
   `halt_in_force` reports the stored verdict. With stated holdings, the engine sets it
   on a shortfall even during a rate outage. Only a complete passing check lifts it.
@@ -366,6 +369,35 @@ shows as the order's payment, but it never settles the customer's create, and it
 `provider_payment_unrecorded`. Other payments on the same provider subscription do not discharge
 it and are not shown as its payment; they raise `provider_payment_unrecorded`. An unpaid order in the same month stays
 in `accrued_months` until a provider invoice covers that month.
+
+## Declare an account paid directly in bitcoin
+
+`bitcoin_direct` in a provider account's descriptor is your statement that the held bitcoin pays
+that provider directly, with no exchange in between
+([LDG-76](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L2260)). The software cannot check it.
+
+**A wrong `true` is dangerous.** The solvency check then passes, lifts a halt and takes new
+deposits although the held bitcoin could not pay that provider while an exchange is closed.
+
+- The default is `false`. The deployment starts without the declaration.
+- An account that needs an exchange must stay `false`. The check then stays incomplete: a halt
+  that has started does not lift. A shortfall on the terms that can be valued still starts one.
+- Every configured account counts, including one that takes no orders. One undeclared account keeps
+  the whole deployment's check incomplete.
+- The value must be the JSON boolean `true` or `false`. The API and the engine refuse to start on
+  any other value.
+
+Set it as the database owner, for one account you have confirmed:
+
+```sh
+psql -v ON_ERROR_STOP=1 service=provisiond-owner -c "UPDATE provisiond.provider_accounts
+  SET descriptor = jsonb_set(descriptor, '{bitcoin_direct}', 'true')
+  WHERE account = 'lab'
+  RETURNING account, descriptor->'bitcoin_direct' AS bitcoin_direct"
+```
+
+The next check uses it, with no restart. Set it back to `false` before the account starts to be
+paid through an exchange. A halt that the declaration lifted does not come back by itself.
 
 ## Alarms
 
@@ -391,7 +423,7 @@ the next pass, is a new episode with a new `episode_id`.
 | `provider_payment_unrecorded` | Either of two triggers. (1) The latest provider page that decides, from the worker's own polls or a reconciliation read, lists a paid payment on this order's subscription other than the order's own invoice; a complete page without one clears this trigger, an incomplete one leaves it as it was. (2) The order has paid evidence and no payable decision, for example a refused invoice someone paid; that evidence is history, so no later page clears it. | Pull the lever. Read the order in the billing read and the payer's own record. If our payer paid it, find why the record is missing; if not, treat it as a payment from outside and escalate. |
 | `provider_credit_or_saved_method` | The provider account has a saved payment method, or provider credit set to apply automatically. The worker refused to invoice. | Remove the saved method or turn off automatic credit at the provider. Then resolve the order (usually `absent` or `abandoned`). |
 | `paid_undelivered_past_expiry` | The order's invoice is confirmed paid, the latest paid expiry the provider recorded for its machine (`details.paid_expiry`, even if shorter than an earlier one) has passed, and no delivery was observed while its paid period ran. A delivery counts whether or not the invoice was payable. An expiry that is not an RFC 3339 instant (`infinity`, a bare date) is ignored. | Resolve the create from the provider's record. Reconcile the payment and cost against the retained pay-first order. Record any separate provider credit note under its own reference. |
-| `payables_headroom_shortfall` | Held satoshis are below customer balances plus what is owed to providers. `details` has both numbers and any omitted currencies. The same transaction halts new deposits and creates. Unsettled invoices on unexpired deposits are cancelled. On-chain credits can still increase the float. | Pull the lever on accounts that buy. Check the billing read for unrecorded invoices or payments, then add funds or correct `held_sats`. |
+| `payables_headroom_shortfall` | Held satoshis are below customer balances, what is owed to providers and the forward stress term. `details` has both numbers and any omitted currencies. The same transaction halts new deposits and creates. Unsettled invoices on unexpired deposits are cancelled. On-chain credits can still increase the float. | Pull the lever on accounts that buy. Check the billing read for unrecorded invoices or payments, then add funds or correct `held_sats`. The halt lifts only on a [complete](#read-provider-billing) passing check. |
 | `ledger_audit_mismatch` | The ledger audit found a mismatch and latched new admission off (LDG-70). The latch blocks new admission only: a create admitted before the mismatch can still reach the provider's order call. | Pull the lever on every account that buys before collecting evidence, so a create already queued is refused at its next claim. Do not restart to clear the latch: it persists. Keep the database, collect the audit output, and escalate. Repair is an offline operator task. |
 | `spend_window_ceiling` | A pay-first invoice was refused because it would cross the UTC day or month ceiling (`details.reason`). | Nothing was paid. Decide whether the order should proceed in the next window or be resolved `abandoned`. Change a ceiling only by a reviewed configuration change. |
 | `unowned_provider_key` | A complete account pass found a temporary key the store binds to no operation (`details.provider_account`, `details.registration`, `details.tag`, `details.fingerprint`): a tag alone, a fingerprint-only provider, a lost registration reply or a pruned operation row. The sweep never deletes it. | Check whether the key is still needed, for example by a live machine or an operator. Remove it at the provider by hand if it is not; the episode clears at the next complete pass that no longer lists it. |

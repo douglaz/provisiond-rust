@@ -11,11 +11,11 @@ from workflow import PARAMETERS, http
 from harness import LOOPBACK, eventually
 
 
-def funded(w, suffix):
+def funded(w, suffix, sats=115):
     """Real HTTP enrolment and trusted final adapter observations, no balance edits."""
-    t=w.enrol();d=w.request('POST','/v1/deposits',{'amount_sats':115},t,'regression-fund-'+suffix)
+    t=w.enrol();d=w.request('POST','/v1/deposits',{'amount_sats':sats},t,'regression-fund-'+suffix)
     payment_hash=w.h.sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{d['id']}'")
-    w.settlement(dict(rail='lightning',destination=d['lightning']['invoice'],payment_hash=payment_hash,amount_sats=115,settled=True,preimage_known=True,settled_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())))
+    w.settlement(dict(rail='lightning',destination=d['lightning']['invoice'],payment_hash=payment_hash,amount_sats=sats,settled=True,preimage_known=True,settled_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())))
     eventually(lambda:w.request('GET','/v1/enrol/'+t['handle'])=={'status':'active'})
     t['account']=w.request('GET','/v1/providers',tenant=t)['providers'][0]['account']
     eventually(lambda:any(e.get('deposit')==d['id'] for e in w.events('api','rail_credit_acknowledged')))

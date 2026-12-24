@@ -1,0 +1,320 @@
+"""CNF-311 (LDG-20, LDG-40, LDG-75, LDG-76, OVR-19, WIR-54; ADR-0060): the solvency check with its
+forward stress term, against real PostgreSQL and the loopback provider and rail simulators."""
+from contextlib import contextmanager
+from fractions import Fraction
+from hashlib import sha256
+import json
+from math import ceil
+import time
+import unittest
+
+from harness import eventually
+from test_lnvps_journey import iteration_only, journey_database
+from w4_regressions import funded
+from w5 import events
+from w6 import deletion, operation_state, operator
+from w7 import seed_cleanup
+from workflow import PARAMETERS, Workflow, http
+
+HALT = 'SELECT solvency_halt FROM provisiond.funding_health WHERE singleton'
+
+
+def required(balances, payable, margin=0, haircut=0):
+    """LDG-76's worked calculation with exact fractions, for one EUR account at one sat per cent."""
+    cost = Fraction(balances) / ((1 + Fraction(margin, 10000)) * (1 + Fraction(haircut, 10000)))
+    return balances + payable + ceil(payable * Fraction(3, 17)) + max(0, ceil(cost / Fraction(17, 20)) - balances)
+
+
+@contextmanager
+def solvency_workflow(*, margin=0, haircut=0):
+    """sim-a is declared and EUR-priced; sim-b is declared, BTC-priced and open to no tenant."""
+    with journey_database() as h:
+        w = Workflow(h, default_build=True, operator=True)
+        try:
+            w.stop_api()
+            for currency in ('EUR', 'USD'):
+                rate = dict(w.rate, currency=currency, rate_num=1, rate_den=1, haircut_bps=haircut)
+                h.sql(f"""INSERT INTO provisiond.rates VALUES('{currency}','{json.dumps(rate)}',true)
+                          ON CONFLICT(currency) DO UPDATE SET value=EXCLUDED.value""")
+            for account, currency in (('sim-a', 'EUR'), ('sim-b', 'BTC')):
+                changes = dict(bitcoin_direct=True, currency=currency, margin_bps=margin)
+                h.sql(f"""UPDATE provisiond.provider_accounts SET assignable=(account='sim-a'),
+                          descriptor=descriptor||'{json.dumps(changes)}' WHERE account='{account}'""")
+            store_offers(w, 'sim-a', offer(w, 'test-small', '0.01'))
+            store_offers(w, 'sim-b', offer(w, 'test-btc', '0.00000001', currency='BTC'))
+            w.launch_api()
+            yield w
+        finally:
+            w.close()
+            assert h.cleanup()
+
+
+def offer(w, name, price, currency='EUR', setup_fee='0'):
+    return dict(w.offer, id=name, recurring_price=price, setup_fee=setup_fee, currency=currency)
+
+
+def store_offers(w, account, *offers):
+    """STO-60: the stored listing, and the same offers at the provider."""
+    known = getattr(w, 'solvency_offers', {})
+    w.solvency_offers = dict(known, **{account: offers})
+    w.provider_control(offers=w.solvency_offers)
+    w.h.sql(f"""INSERT INTO provisiond.offer_listings VALUES('{account}','{json.dumps(offers)}',clock_timestamp())
+                ON CONFLICT(provider_account) DO UPDATE SET offers=EXCLUDED.offers,read_at=EXCLUDED.read_at""")
+
+
+def bill(w, key, amount=None, *, account='sim-a', currency='EUR', period='2026-10', kind='invoice', voids=None):
+    body = dict(kind=kind, currency=currency, amount_minor=amount, provider_ref=None if voids else key,
+                billing_period=period if kind == 'invoice' else None, occurred_at='2026-11-01T00:00:00Z',
+                voids_row_id=voids, operator_ref='solvency-fixture')
+    return operator(w, f'/v1/provider-accounts/{account}/actions/record-billing', body, 'solvency-' + key)['row']['id']
+
+
+def read(w, account='sim-a', query=''):
+    return operator(w, f'/v1/provider-accounts/{account}/billing{query}', method='GET')
+
+
+def coverage(w):
+    """WIR-54: every account's read, on any page, reports the same deployment pool."""
+    reads = [read(w, account, query)['coverage'] for account in ('sim-a', 'sim-b') for query in ('', '?limit=1')]
+    assert all(r == reads[0] for r in reads), reads
+    c = reads[0]
+    assert c['headroom_sats'] == max(0, c['held_sats'] - c['required_sats']), c
+    return c['required_sats'], c['complete'], c['omitted_currencies']
+
+
+def hold(w, held):
+    """The operator states a holding; nothing is checked until the engine runs."""
+    w.stop_engine()
+    w.restart_api(dict(PARAMETERS, spend_limit=10_000_000, held_sats=held))
+
+
+def check(w, held):
+    """Run whole solvency checks with this holding. Returns whether a halt is then in force."""
+    hold(w, held)
+    w.start_engine()
+    eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) >= 3)
+    halted = w.h.sql(HALT) == 't'
+    assert read(w)['coverage']['halt_in_force'] is halted
+    return halted
+
+
+def mint(w, tenant, key, status=200):
+    return w.request('POST', '/v1/deposits', dict(amount_sats=60), tenant, 'solvency-' + key, status=status)
+
+
+def buy(w, tenant, name, key, status=202):
+    body = dict(w.create_body(tenant), offer=name, runway_seconds=3603, max_commitment_sats=1_000_000)
+    return w.request('POST', '/v1/machines', body, tenant, 'solvency-' + key, status=status)
+
+
+def settled(rail, **fields):
+    return dict(rail=rail, settled_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), **fields)
+
+
+@iteration_only
+class SolvencyJourneyTests(unittest.TestCase):
+    def assert_halted(self, w, tenant, deposit, key):
+        """LDG-20: the invoice is cancelled, and minting and bill-increasing work are refused."""
+        def view():
+            return w.request('GET', '/v1/deposits/' + deposit['id'], tenant=tenant)
+        eventually(lambda: view()['lightning']['cancelled'])
+        self.assertEqual(view()['gate'], 'solvency')
+        for refused in (mint(w, tenant, 'halted-mint-' + key, 503), buy(w, tenant, 'test-small', 'halted-buy-' + key, 503)):
+            self.assertEqual((refused['error']['kind'], refused['error']['details']['gate']), ('halted', 'solvency'))
+
+    def assert_ending_work_admitted(self, w, tenant, deleted, cancelled):
+        """LDG-20: a caller's deletion and the system's cancellation still run to completion."""
+        def ended(op):
+            w.wait_status(op, 'succeeded')
+            self.assertEqual(operation_state(w, op)['machine']['state'], 'deleted')
+        ended(deletion(w, tenant, deleted, 'solvency-delete'))
+        # OPS-41: a funded tenant's cleanup would close without a cancellation; a suspended tenant's does not.
+        w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant['tenant_id']}'")
+        ended(seed_cleanup(w, tenant, cancelled, 'solvency-cancel')[0])
+        self.assertEqual(w.h.sql(HALT), 't')
+
+    def test_payable_floors_payment_and_omission(self):
+        with solvency_workflow() as w:
+            funded(w, 'floors', 100)
+            # A credit on another account, or in another currency of the same account, pays no debt.
+            bill(w, 'credit', -100, account='sim-b')
+            bill(w, 'debt', 60)
+            hold(w, 200)
+            self.assertEqual(coverage(w), (189, True, []))
+            self.assertEqual(read(w)['coverage']['headroom_sats'], 11)
+            bill(w, 'usd-credit', -100, currency='USD')
+            self.assertEqual(coverage(w), (189, True, []))
+            # Drawing 60 before the payment is recorded fails the check; recording it first passes.
+            self.assertTrue(check(w, 140))
+            self.assertEqual(coverage(w), (189, True, []))
+            paid = bill(w, 'paid', 60, kind='payment')
+            eventually(lambda: w.h.sql(HALT) == 'f')
+            self.assertEqual(coverage(w), (118, True, []))
+            # The same payment, recorded before the draw and with no halt in force.
+            self.assertFalse(check(w, 200))
+            self.assertFalse(check(w, 140))
+            w.stop_engine()
+
+            def balances():
+                return {(account, c['currency']): c['balance_minor'] for account in ('sim-a', 'sim-b')
+                        for c in read(w, account)['currencies']}
+            bill(w, 'unpaid', kind='void', voids=paid)
+            bill(w, 'part-paid', 25, kind='payment')
+            self.assertEqual(balances(), {('sim-a', 'EUR'): 35, ('sim-a', 'USD'): -100, ('sim-b', 'EUR'): -100})
+
+            bill(w, 'usd-debt', 134, currency='USD', period='2026-09')
+            part = required(100, 35)
+            self.assertEqual(coverage(w), (part + 34 + 6, True, []))
+            w.h.sql("UPDATE provisiond.rates SET available=false WHERE currency='USD'")
+            self.assertEqual(coverage(w), (part, False, ['USD']))
+            w.h.sql("UPDATE provisiond.rates SET available=true WHERE currency='USD'")
+            open_outage(w)
+            self.assertEqual(coverage(w), (part, False, ['USD']))
+
+    def test_open_outage_cost_neither_starts_nor_hides_a_halt(self):
+        with solvency_workflow() as w:
+            w.start_engine()
+            w.converged('sim-a')
+            tenant = funded(w, 'outage', 102)
+            machines = []
+            for key in ('delete', 'cancel'):
+                op = buy(w, tenant, 'test-small', 'outage-' + key)['id']
+                w.wait_status(op, 'succeeded')
+                machines.append(operation_state(w, op)['machine']['id'])
+            w.stop_engine()
+            # Two first units left the 102 sats of balances as they entered the payable; 58 more make 60.
+            bill(w, 'debt', 58)
+            row = open_outage(w)
+            deposit, racing = mint(w, tenant, 'existing'), mint(w, tenant, 'racing')
+            self.assertFalse(check(w, 200))
+            self.assertEqual(coverage(w), (189, False, ['USD']))
+            mint(w, tenant, 'fresh')
+            view = w.request('GET', '/v1/deposits/' + deposit['id'], tenant=tenant)
+            self.assertEqual((view['gate'], view['lightning']['cancelled']), (None, False))
+
+            # This payment settles as its invoice's cancellation reaches the rail.
+            payment_hash = w.h.sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{racing['id']}'")
+            http(w.h.ports[6], 'POST', '/control', dict(cancel_fault=dict(settlement=settled(
+                'lightning', destination=racing['lightning']['invoice'], payment_hash=payment_hash, amount_sats=60,
+                settled=True, preimage_known=True))))
+            w.stop_engine()
+            bill(w, 'more-debt', 40, period='2026-09')
+            self.assertEqual(coverage(w), (236, False, ['USD']))
+            self.assertTrue(check(w, 200))
+            self.assert_halted(w, tenant, deposit, 'outage')
+            w.settlement(settled('onchain', destination=deposit['onchain']['address'], confirmations=2, amount_sats=55,
+                                 txid=sha256(b'solvency-onchain').hexdigest(), vout=0))
+            for paid, sats in ((deposit, 55), (racing, 60)):
+                eventually(lambda: w.request('GET', '/v1/deposits/' + paid['id'], tenant=tenant)['credited_sats'] == sats)
+            self.assert_ending_work_admitted(w, tenant, *machines)
+            self.assertEqual(open_outage(w, seed=False), row)
+
+    def test_funded_halt_needs_every_stress_input_to_clear(self):
+        with solvency_workflow(margin=1000, haircut=500) as w:
+            h = w.h
+            def declare(value):
+                h.sql("UPDATE provisiond.provider_accounts SET descriptor=descriptor-'bitcoin_direct'"
+                      + ("||'{\"bitcoin_direct\":true}'" if value else '') + " WHERE account='sim-a'")
+            offers = [offer(w, 'test-small', '0.01'), offer(w, 'part', '1729.20'), offer(w, 'whole', '4323.00')]
+            store_offers(w, 'sim-a', *offers)
+            tenant = funded(w, 'stress', 1_000_000)
+            owed = bill(w, 'debt', 200_000)
+            deposit = mint(w, tenant, 'before')
+            whole = (1_253_885, True, [])
+            self.assertEqual(whole[0], required(1_000_000, 200_000, 1000, 500))
+
+            with self.subTest('funded and one satoshi short'):
+                self.assertTrue(check(w, 1_253_884))
+                self.assertEqual(coverage(w), whole)
+                self.assert_halted(w, tenant, deposit, 'short')
+            with self.subTest('undeclared, with a halt in force'):
+                declare(False)
+                self.assertTrue(check(w, 2_000_000))
+                self.assertEqual(coverage(w), (1_200_000, False, []))
+                mint(w, tenant, 'undeclared', 503)
+                declare(True)
+            with self.subTest('no stored listing, with a halt in force'):
+                # The provider withholds its offers, so the engine cannot store the listing again.
+                w.stop_engine()
+                withheld = h.root / 'provider' / 'hold-offers'
+                withheld.touch()
+                h.sql("DELETE FROM provisiond.offer_listings WHERE provider_account='sim-a'")
+                self.assertTrue(check(w, 2_000_000))
+                self.assertEqual(coverage(w)[1:], (False, []))
+                w.stop_engine()
+                withheld.unlink()
+                store_offers(w, 'sim-a', *offers)
+            with self.subTest('covered'):
+                self.assertFalse(check(w, 1_253_885))
+                self.assertEqual(coverage(w), whole)
+                mint(w, tenant, 'covered')
+            with self.subTest('undeclared, with no halt in force'):
+                declare(False)
+                self.assertFalse(check(w, 2_000_000))
+                self.assertEqual(coverage(w), (1_200_000, False, []))
+                self.assertTrue(check(w, 1_199_999))
+                declare(True)
+
+            self.assertFalse(check(w, 3_000_000))
+            w.stop_engine()
+            with self.subTest('a second account, priced in BTC'):
+                assigned = f"('{tenant['tenant_id']}','sim-b',clock_timestamp(),'fixture')"
+                h.sql(f'INSERT INTO provisiond.tenant_provider_accounts VALUES{assigned}')
+                self.assertEqual(coverage(w), whole)
+                h.sql("DELETE FROM provisiond.tenant_provider_accounts WHERE provider_account='sim-a'")
+                bill(w, 'move-debt', kind='void', voids=owed)
+                owed = bill(w, 'btc-debt', 200_000_000, account='sim-b', currency='BTC')
+                self.assertEqual(coverage(w), (1_200_000, True, []))
+                bill(w, 'move-back', kind='void', voids=owed, account='sim-b', currency='BTC')
+                bill(w, 'debt-again', 200_000)
+                h.sql("UPDATE provisiond.tenant_provider_accounts SET provider_account='sim-a'")
+                self.assertEqual(coverage(w), whole)
+            with self.subTest('an offer with a setup fee'):
+                store_offers(w, 'sim-a', *offers, offer(w, 'fee', '0.01', setup_fee='0.01'))
+                self.assertEqual(coverage(w), (1_200_000 + 35_295 + 120_449, True, []))
+                store_offers(w, 'sim-a', *offers)
+
+            def reserved(op):
+                return h.sql(f"SELECT reserved_sats FROM provisiond.commitments WHERE operation_id='{op}' AND state='open'")
+            with self.subTest('an unsettled create whose offer was withdrawn'):
+                withdrawn = buy(w, tenant, 'whole', 'withdrawn')['id']
+                self.assertEqual(reserved(withdrawn), '1000000')
+                store_offers(w, 'sim-a')
+                self.assertEqual(coverage(w), whole)
+                store_offers(w, 'sim-a', *offers)
+                w.provider_control(mode='reject_order')
+                w.start_engine()
+                w.wait_status(withdrawn, 'failed')
+                w.stop_engine()
+                w.provider_control(mode='normal')
+            with self.subTest('a commitment, then its first debit'):
+                op = buy(w, tenant, 'part', 'part')['id']
+                self.assertEqual(reserved(op), '400000')
+                self.assertEqual(coverage(w), whole)
+                w.start_engine()
+                w.wait_status(op, 'succeeded')
+                spent = ceil(172_920 * Fraction(11, 10) * Fraction(105, 100))
+                self.assertEqual(read(w)['currencies'][0]['balance_minor'], 200_000 + 172_920)
+                self.assertEqual(coverage(w),
+                                 (required(1_000_000 - spent, 200_000 + 172_920, 1000, 500), True, []))
+            with self.subTest('a later halt still admits ending work'):
+                other = buy(w, tenant, 'test-small', 'other')['id']
+                w.wait_status(other, 'succeeded')
+                deposit = mint(w, tenant, 'last')
+                self.assertTrue(check(w, 1))
+                self.assert_halted(w, tenant, deposit, 'last')
+                self.assert_ending_work_admitted(w, tenant, *(operation_state(w, o)['machine']['id'] for o in (op, other)))
+
+
+def open_outage(w, seed=True):
+    """LDG-40: a USD outage cost with no end, beside finalized USD costs. Returns the stored row."""
+    if seed:
+        w.h.sql("""INSERT INTO provisiond.operator_deficiencies(provider_account,subject_kind,subject_id,operation_id,
+            cause,native_minor,currency,idempotency_key,absorbed_from) SELECT 'sim-b','operation',id,id,'rate_outage',
+            0,'USD','solvency-outage',clock_timestamp()-interval '1 minute' FROM gen_random_uuid() id""")
+        bill(w, 'usd-final', 7, currency='USD', period='2026-08')
+    return w.h.sql("SELECT row_to_json(d)::text FROM provisiond.operator_deficiencies d WHERE cause='rate_outage'")
+
+
+if __name__ == '__main__':
+    unittest.main()

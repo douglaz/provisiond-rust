@@ -11,7 +11,7 @@ pub mod store;
 pub mod wire;
 
 /// The specification commit this crate is written against.
-pub const SPEC_COMMIT: &str = "8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc";
+pub const SPEC_COMMIT: &str = "9180ff3eb8d281632e9e8c6c6366c1209203eff8";
 
 /// The refusal every entry point prints until it implements something.
 pub fn not_implemented(entry_point: &str) -> String {

@@ -89,8 +89,8 @@ class BillingJourneyTests(unittest.TestCase):
             self.assertEqual(read['currencies'], [dict(
                 currency='BTC', balance_minor=10000001, accrual_minor=10000001,
                 accrued_months=[dict(billing_period=month, amount_minor=10000001)])])
-            # The float plus 10,000,001 msat payable rounded up to 10,001 sats. LDG-20's stress
-            # leg is unknown with an active machine, so the check is incomplete.
+            # The float plus 10,000,001 msat payable rounded up to 10,001 sats. A BTC price has no
+            # stress (LDG-76); the account is not declared `bitcoin_direct`, so the check is incomplete.
             float_sats = int(h.sql("""SELECT COALESCE(sum(balance_after),0) FROM (SELECT DISTINCT ON (tenant_id)
                 balance_after FROM provisiond.ledger_entries ORDER BY tenant_id, seq DESC) b"""))
             required = float_sats + 10_001

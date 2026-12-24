@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -284,7 +285,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                after_vm_delete=lambda: None, before_key_list_reply=lambda: None,
                                invoice_issued=True, credential_refused=False, key_data={}, next_key_id=1,
                                attached_key=1 if paid else None, enumeration_blocked=False,
-                               redirect_path=None, malformed_key_reply=False, delete_status=None)
+                               redirect_path=None, malformed_key_reply=False, delete_status=None,
+                               drop_reply=None)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     catalogue = dict(templates=[template])
@@ -356,9 +358,18 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             parsed = super().parse_request()
             if parsed:
                 upstream.received[self.command, self.path] += 1
+                if upstream.drop_reply == (self.command, self.path, 'before'):
+                    return self.drop()
             return parsed
 
+        def drop(self):
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return False
+
         def reply(self, status, data):
+            if upstream.drop_reply == (self.command, self.path, 'after'):
+                return self.drop()
             if upstream.credential_refused:
                 status, data = 401, None
             upstream.requests[self.command, self.path, status] += 1

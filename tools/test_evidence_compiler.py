@@ -50,12 +50,14 @@ SECOND_BATCH = {f"CNF-{n}" for n in (
 THIRD_BATCH = {f"CNF-{n}" for n in (
     3, 22, 62, 76, 84, 87, 96, 106, 163, 164, 165, 168, 199, 259, 327, 345, 359, 364, 369,
 )}
-SCENARIO_COUNT = 56
+FORWARD_STRESS = {"CNF-311"}
+SCENARIO_COUNT = 58
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
 def git(root: Path, *args: str) -> str:
-    identity = ["-c", "user.name=Example", "-c", "user.email=example@example.invalid", "-c", "commit.gpgsign=false"]
+    identity = ["-c", "user.name=Example", "-c", "user.email=example@example.invalid", "-c", "commit.gpgsign=false",
+                "-c", "maintenance.auto=false"]  # its background lock file vanishes while a template is copied
     return subprocess.run(["git", "-C", str(root), *identity, *args], check=True, capture_output=True, text=True).stdout
 
 
@@ -582,12 +584,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 213, "simulator_provable_required_first": 213, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 46, "partial": 120, "partial_named": 29,
-            "partial_cited": 91, "unrecorded": 47, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 47, "partial": 119, "partial_named": 29,
+            "partial_cited": 90, "unrecorded": 47, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
             "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 166, "partial_named": 75,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 166, "partial_named": 76,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
 
@@ -676,7 +678,7 @@ class RealRepository(unittest.TestCase):
         self.assertIn("CNF-56", scenarios["connection_checks"].claims)
         self.assertEqual(scenarios["meter_quarantine_reporting"].claims, ())
         self.assertEqual([s.id for s in scenarios.values() if "CNF-386" in s.claims], [CANARY])
-        self.assertEqual(set(scenarios.whole_items), FIRST_BATCH | SECOND_BATCH | THIRD_BATCH)
+        self.assertEqual(set(scenarios.whole_items), FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
@@ -3381,7 +3383,7 @@ class Regeneration(RepoCase):
         gate = self.docs()[ec.LAUNCH_GATE]
         # One open item gets a claim too: the map names it as implemented, and a run shows an arm.
         path = self.root / ec.CONFORMANCE_MAP
-        edit(path, "| CNF-309, CNF-310, CNF-311 (subset) |", "| CNF-1, CNF-309, CNF-310, CNF-311 (subset) |")
+        edit(path, "| CNF-309, CNF-310 (subset) |", "| CNF-1, CNF-309, CNF-310 (subset) |")
         scenario = self.scenario(BILLING)
         claim = next(c for c in scenario["partial_claims"] if c["id"] == "CNF-309")
         self.edit_scenario(BILLING, partial_claims=[*scenario["partial_claims"], {**claim, "id": "CNF-1"}])
