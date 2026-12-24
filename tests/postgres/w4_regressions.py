@@ -221,23 +221,27 @@ def token_pacing(w):
         assert code==200 and 'Retry-After' not in hs and value=={'status':'pending'}
     # CNF-76 / API-33 / WIR-49 / WIR-12: compare the expired, unused token
     # with an actually spent token, an unknown value and an omitted member.
-    w.restart_api(dict(PARAMETERS,admission_validity_seconds=2))
+    unknown=w.request('POST','/v1/enrol/token',{})
+    w.private.append(unknown['admission_token'])
+    w.restart_api(dict(PARAMETERS,admission_validity_seconds=4))
     expired=w.request('POST','/v1/enrol/token',{})
     w.private.append(expired['admission_token'])
     expiry=datetime.fromisoformat(expired['expires_at'])
-    eventually(lambda:datetime.now(timezone.utc)>=expiry,seconds=4)
-    spent=w.request('POST','/v1/enrol/token',{})['admission_token']
-    w.private.append(spent)
-    tenant=w.request('POST','/v1/enrol',{'admission_token':spent})
+    spent=w.request('POST','/v1/enrol/token',{})
+    w.private.append(spent['admission_token'])
+    tenant=w.request('POST','/v1/enrol',{'admission_token':spent['admission_token']})
     w.private.extend([tenant['spending_token'],tenant['recovery_credential']])
     deposit=w.request('POST','/v1/deposits',{'amount_sats':5},tenant,'immediate-enrolment-credential')
     assert deposit['requested_sats']==5, 'CNF-76: returned credential must work on the next authenticated request'
-    bodies=({}, {'admission_token':expired['admission_token']},
-            {'admission_token':'unknown-admission-value'}, {'admission_token':spent})
     refusals=[]
-    for label,body in zip(('missing','expired','unknown','spent'),bodies,strict=True):
+    for label,issued in (('spent',spent),('unknown',unknown),('missing',None),('expired',expired)):
+        if label=='expired':
+            eventually(lambda:datetime.now(timezone.utc)>=expiry,seconds=6)
+        body={} if issued is None else {'admission_token':issued['admission_token']}
         code,value,headers=http(w.h.ports[4],'POST','/v1/enrol',body)
         assert code==400 and value['error']['kind']=='invalid_request', f'CNF-76: {label} token must be refused'
+        if label in ('spent','unknown'):
+            assert datetime.now(timezone.utc)<datetime.fromisoformat(issued['expires_at']), f'CNF-76: {label} probe must complete before token expiry'
         refusals.append((code,{k:v for k,v in value.items() if k!='correlation_id'},
                          {k:v for k,v in headers.items() if k.lower() not in ('date','x-correlation-id')}))
     assert all(refusal==refusals[0] for refusal in refusals), 'CNF-76: refusals must be indistinguishable'

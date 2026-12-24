@@ -697,11 +697,15 @@ def admission_process_death(w):
         (SELECT count(*) FROM provisiond.operations WHERE tenant_id='{tenant}')||':'||
         (SELECT count(*) FROM provisiond.idempotency_records WHERE scope_id='{tenant}' AND key='{key}')"""
     gate=h.proxy.arm('INSERT INTO provisiond.commitments(tenant_id,operation_id','execute_reply')
+    trace_start=len(h.events)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         request=pool.submit(http,h.ports[4],'POST','/v1/machines',body,t['spending_token'],key)
         try:
             pid=gate.wait()['pid']
             assert h.sql(counts)=='0:0:0', 'CNF-96: the insert must be uncommitted when the process is killed'
+            assert not any(e['event']=='bytes_transmitted' and e.get('session')==pid and
+                           e.get('query','').startswith('INSERT INTO provisiond.operations')
+                           for e in h.events[trace_start:]), 'CNF-96: the operation insert must not have started'
             w.api.kill()
             assert w.api.wait(timeout=5)<0, 'CNF-96: the API must die before reaching the operation write'
         finally:

@@ -626,8 +626,9 @@ def late(w):
         current=operation_state(w,cleanup)['operation']
         customer=w.request('GET','/v1/operations/'+cleanup,tenant=t)
         assert machine['tenant_id']==t['tenant_id'] and machine['external_id'] in w.external()['resources'], 'CNF-164: attach to the tenant before provider deletion'
-        assert (current['machine_id'],current['requested_by'],current['system_reason'],customer['id'])==(
-            machine['id'],'system','late_attach_cleanup',cleanup), 'CNF-164: customer must see the routed system cancellation before destruction'
+        assert current['machine_id']==machine['id'] and (
+            customer['id'],customer['requested_by'],customer['system_reason'])==(
+                cleanup,'system','late_attach_cleanup'), 'CNF-164: customer must see the routed system cancellation before destruction'
         assert current['episode_id']==state['episodes'][0]['id'], 'CNF-164: cancellation must belong to the machine episode'
         assert not any(e['stage']=='request_received' and e['path']=='/delete' for e in external(w,cleanup)), 'CNF-164: the cleanup record must precede the provider delete'
         assert state['machine']['first_unit_debit_id'] is None and not state['ledger']

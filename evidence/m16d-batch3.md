@@ -30,7 +30,7 @@ The delete and recovery-revocation bodies each have one valid semantic value. Th
 
 | Clause | Witness |
 |---|---|
-| Missing, expired, unknown and spent admission tokens receive indistinguishable invalid-request responses | `CNF-76-enrolment-token-refusals` waits until an unused token expires and spends a separate issued token. It compares all four observed HTTP statuses, bodies and headers after removing the request correlation and transport date. |
+| Missing, expired, unknown and spent admission tokens receive indistinguishable invalid-request responses | `CNF-76-enrolment-token-refusals` waits until an unused token expires, spends a separate token and uses an unexpired token issued by the preceding API process as the well-formed unknown. It compares all four observed HTTP statuses, bodies and headers after removing the request correlation and transport date, and checks that the spent probe precedes expiry. |
 | Successful enrolment gives an immediately usable credential | The next authenticated request uses the returned spending credential to obtain a deposit. |
 
 ## CNF-84
