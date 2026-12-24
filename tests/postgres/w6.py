@@ -249,24 +249,25 @@ def startup(w):
         restore_resource(w,t)
 
 def human(w):
-    # OPS-26/API-23/WIR-26/36: real unresolved history makes cursor branches mandatory.
+    # CNF-35 (OPS-26/API-23/WIR-26/36): real unresolved history exercises both pages.
     _,_,listing_seed,barrier=lost(w,'operator-list-seed',search='incomplete')
     w.start_engine();barrier.unlink();wait_search(w,listing_seed);w.stop_engine();one_purchase(w,listing_seed)
     for verb in ['absent','abandoned','observed']:
         t,_,op,hold=lost(w,'human-'+verb,search='incomplete')
         w.start_engine();hold.unlink();wait_search(w,op);w.stop_engine()
-        listing='/v1/operations?status=needs_reconciliation&requested_by=caller&terminal=false&limit=1'
+        listing='/v1/operations?status=needs_reconciliation&requested_by=caller&limit=1'
         page=operator(w,listing,method='GET')
         assert page['operations'][0]['id']==op and page['poll_after_ms']==1000
-        selected=operator(w,listing,method='GET',headers={'X-Provisiond-Tenant':t['tenant_id']})
+        selected=operator(w,listing+'&terminal=false',method='GET',headers={'X-Provisiond-Tenant':t['tenant_id']})
         assert selected['operations'][0]['id']==op
         assert page['next_cursor'],'operator pagination fixture must have another unresolved row'
-        if page['next_cursor']:
-            cursor_path=listing+'&cursor='+page['next_cursor']
-            operator(w,cursor_path,method='GET',token=w.operator_tokens[1],status=400)
-            operator(w,cursor_path,method='GET',headers={'X-Provisiond-Tenant':t['tenant_id']},status=400)
-            second=operator(w,cursor_path,method='GET')
-            assert all(row['id']!=op for row in second['operations'])
+        cursor_path=listing+'&cursor='+page['next_cursor']
+        operator(w,cursor_path,method='GET',token=w.operator_tokens[1],status=400)
+        operator(w,cursor_path,method='GET',headers={'X-Provisiond-Tenant':t['tenant_id']},status=400)
+        second=operator(w,cursor_path,method='GET')
+        assert [(row['id'],row['status']) for row in page['operations']+second['operations']]==[
+            (op,'needs_reconciliation'),(listing_seed,'needs_reconciliation')
+        ], 'CNF-35: return both filtered rows on distinct pages'
         operator(w,'/v1/operations?status=invalid',method='GET',status=400)
         intersection=operator(w,'/v1/operations?status=needs_reconciliation&requested_by=caller&system_reason=tenant_suspended',method='GET')
         assert intersection['operations']==[]
@@ -280,7 +281,28 @@ def human(w):
         before=len(orders(w,op))
         first=operator(w,path,body,'operator-resolution-'+verb)
         assert operator(w,path,body,'operator-resolution-'+verb)==first,'same operator key must replay exact decision'
-        operator(w,path,body,'operator-new-key',status=409)
+        # CNF-89 (STO-19): the API and storage independently protect a resolved row.
+        resolved_row=f"SELECT to_jsonb(o) FROM provisiond.operations o WHERE id='{op}'"
+        recorded=w.h.sql(resolved_row)
+        replacement=dict(resolution='abandoned' if verb=='absent' else 'absent',operator_ref='opref-replacement')
+        operator(w,path,replacement,'operator-new-key',status=409)
+        assert w.h.sql(resolved_row)==recorded, 'CNF-89: second resolution must leave the operation unchanged'
+        if verb=='absent':
+            for column,value in (
+                ('resolution', "'abandoned'"),
+                ('resolved_at', "resolved_at + interval '1 second'"),
+                ('resolved_by', "'operator-b'"),
+                ('resolution_evidence', """'{"operator_ref":"opref-replacement"}'::jsonb"""),
+            ):
+                try:
+                    w.h.sql(f"UPDATE provisiond.operations SET {column}={value} WHERE id='{op}'",role='migrator')
+                except AssertionError as error:
+                    assert str(error).startswith('psql exited 3:') and 'resolution evidence is write-once' in str(error), (
+                        f'CNF-89: unexpected refusal of {column}'
+                    )
+                else:
+                    raise AssertionError(f'CNF-89: direct update of {column} must be refused')
+                assert w.h.sql(resolved_row)==recorded, f'CNF-89: {column} update must leave the row unchanged'
         code,_,headers=http(w.h.ports[4],'POST',path+'?ignored=1',body,t['spending_token'],'customer-resolve')
         assert code==404 and not any(k.startswith('Access-Control-') for k in headers)
         operator(w,path,body,'customer-operator',token=t['spending_token'],status=404)
@@ -365,16 +387,22 @@ def caller_delete(w):
 def delete_evidence(w):
     for arm,expected in [('acceptance_applied','applied'),('acceptance_not_applied','not_applied'),('drop_reply','applied')]:
         t,_,machine=create(w,'delete-'+arm)
+        before_delete=mutation_request_count(w,'/delete')
         op=deletion(w,t,machine,'delete-'+arm+'-key')
         proof(w,op,delete=arm)
         hold=w.h.root/'provider/hold-reconciliation';hold.touch()
         w.start_engine();w.wait_status(op,'needs_reconciliation')
+        if arm=='drop_reply':
+            assert any(e['stage']=='delete_reply_dropped' and e['accepted'] is True for e in external(w,op))
         before=operation_state(w,op)
         assert before['machine']['meter_stopped_at'] is None and any(c['state']=='open' for c in before['commitments'])
         w.stop_engine();w.start_engine();hold.unlink()
         w.wait_status(op,'succeeded' if expected=='applied' else 'failed');w.stop_engine()
         final=operation_state(w,op)
         assert final['operation']['resolution']==expected
+        # CNF-32 (OPS-12/SEC-27): count even refused requests or requests under a new operation.
+        requests=mutation_request_count(w,'/delete')-before_delete
+        assert requests==1, f'CNF-32: expected one delete request, got {requests}'
         assert len([e for e in external(w,op) if e['stage']=='delete_accepted'])==1,'delete reconciliation must not repeat mutation'
         assert (final['machine']['meter_stopped_at'] is not None)==(expected=='applied')
         w.h.event('w6_causal_trace',scenario=w.case,operation=op,boundary=arm,before=before,snapshot=final,provider=external(w,op))
@@ -391,9 +419,15 @@ def episodes(w,suffix=''):
     proof(w,cleanup,delete='reject');cut.unlink();w.wait_status(cleanup,'failed');w.stop_engine()
     stalled=operation_state(w,cleanup);assert stalled['episodes'][0]['state']=='stalled' and stalled['machine']['destroy_committed']==episode
     path=f'/v1/episodes/{episode}/actions/'
-    retry=operator(w,path+'retry',{'reason':'opaque fixture decision'},'episode-retry-key'+suffix)
+    retry_body={'reason':'opaque fixture decision'}
+    retry_key='episode-retry-key'+suffix
+    retry=operator(w,path+'retry',retry_body,retry_key)
     fresh=retry['current_operation_id'];assert fresh!=cleanup
     assert operation_state(w,fresh)['operation']['requested_by']=='operator'
+    # CNF-25 (API-64/WIR-24): a live receipt replays its episode view and enqueues once.
+    assert operator(w,path+'retry',retry_body,retry_key)==retry, 'CNF-25: retry must replay the same episode view'
+    attempts=w.h.sql(f"SELECT id FROM provisiond.operations WHERE episode_id='{episode}'")
+    assert set(attempts.splitlines())=={cleanup,fresh}, 'CNF-25: retry must enqueue a single attempt'
     # Current suspension is now false. The inherited fence still licenses this retry.
     w.h.sql(f"UPDATE provisiond.tenants SET status='active' WHERE id='{t['tenant_id']}'")
     proof(w,fresh,delete='reject');w.start_engine();w.wait_status(fresh,'failed');w.stop_engine()
@@ -405,7 +439,7 @@ def episodes(w,suffix=''):
     # pvr-a7dp, WIR-9a/DOM-21: past each receipt's horizon (a different minute each) a replay of
     # either verb is gone and names its own horizon, in the customer receipt path's wire form.
     replays={}
-    for offset,(verb,body,key) in enumerate((('retry',{'reason':'opaque fixture decision'},'episode-retry-key'+suffix),('keep',{'operator_ref':'opref-keep'},'episode-keep-key'+suffix)),1):
+    for offset,(verb,body,key) in enumerate((('retry',retry_body,retry_key),('keep',{'operator_ref':'opref-keep'},'episode-keep-key'+suffix)),1):
         until=w.h.sql(f"UPDATE provisiond.idempotency_records SET expires_at=date_trunc('second',clock_timestamp())-interval '{offset*60} seconds' WHERE scope_kind='operator' AND key='{key}' RETURNING provisiond.wire_time(expires_at)").splitlines()[0]
         replays[verb]=(until,operator(w,path+verb,body,key,status=410)['error'])
     assert all(gone['kind']=='gone' and gone['details']=={'retained_until':until} for until,gone in replays.values()),replays
@@ -738,8 +772,12 @@ def wider_window(w,op,account):
     w.h.event('w6_forced_window',operation=op,account=account,sample_seconds='age since wait end plus 60',basis='one recorded sample widens the account window after the step read it; declaration and ordinary bounds unchanged')
 
 
+def mutation_request_count(w,path):
+    return sum(e['path']==path for e in w.external()['events'] if e['stage']=='request_received')
+
+
 def order_request_count(w):
-    return sum(e['path']=='/order' for e in w.external()['events'] if e['stage']=='request_received')
+    return mutation_request_count(w,'/order')
 
 
 def age_past_search_windows(w,op):
@@ -750,8 +788,10 @@ def age_past_search_windows(w,op):
 
 def channels(w,force=None):
     key='all-channels'
+    # CNF-32 (OPS-12/SEC-27): count every request, including provider refusals.
     before_create=order_request_count(w)
     t,body,op,hold=lost(w,key,search='normal')
+    assert order_request_count(w)==before_create+1,'CNF-32: expected one order request after the dropped reply'
     if force=='aged':
         # pvr-jp4o forcing: the setup since lost() set wait end took past OPS-33's 60 s negative window.
         w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
@@ -821,7 +861,7 @@ def channels(w,force=None):
     hold_step=w.control/'hold-step-101';hold_step.touch();w.start_engine();w.wait_status(op,'succeeded');w.stop_engine();hold_step.unlink()
     assert len(snapshot(w,op)['machines'])==1,'same external identity across channels deduplicates before cardinality'
     one_purchase(w,op)
-    assert order_request_count(w)==before_create+1,'replaying the pending create sends no order request'
+    assert order_request_count(w)==before_create+1,'CNF-32: expected one order request through reconciliation'
     w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(original),t['account']))
 
 
