@@ -25,12 +25,22 @@ Before this procedure, or any start of a component, uses a database that a build
    # Set OPERATOR_SERVICE to the libpq service name of the bootstrap administrator connection,
    # and STANDBY_OPERATOR_SERVICE to the standby administrator connection's service name.
    # Set PRIMARY_DATA, STANDBY_DATA, PRIMARY_LOG, STANDBY_LOG to owned paths.
-   : "${NEW_RELEASE:?}" "${APP_ENV:?}" "${MIGRATOR_ENV:?}"
-   : "${OPERATOR_SERVICE:?}" "${PRIMARY_DATA:?}" "${STANDBY_DATA:?}"
-   : "${PRIMARY_LOG:?}" "${STANDBY_LOG:?}"
+   # One chain: pasted into a shell, it ends in failure if any part of it fails.
+   : "${NEW_RELEASE:?}" "${APP_ENV:?}" "${MIGRATOR_ENV:?}" &&
+   : "${OPERATOR_SERVICE:?}" "${PRIMARY_DATA:?}" "${STANDBY_DATA:?}" &&
+   : "${PRIMARY_LOG:?}" "${STANDBY_LOG:?}" &&
    # Preserve the exact original postmaster options from the owned inventory.
    # Define empty strings only when every setting is already in postgresql.conf.
-   : "${PRIMARY_SERVER_OPTIONS?}" "${STANDBY_SERVER_OPTIONS?}"
+   : "${PRIMARY_SERVER_OPTIONS?}" "${STANDBY_SERVER_OPTIONS?}" &&
+   # Every later step uses the release's own path, never a link that can move to another release.
+   # `$(...)` drops trailing newlines, so a resolved path that contains a newline is refused.
+   release=$(realpath -e -- "$NEW_RELEASE") &&
+   [ -d "$release" ] && [ "$release" -ef "$NEW_RELEASE" ] &&
+   [ "$(realpath -e -- "$release" | wc -l)" -eq 1 ] &&
+   NEW_RELEASE=$release || {
+     echo "NEW_RELEASE is not an existing directory with a one-line path: stop here" >&2
+     false
+   }
    ```
 
    Define each service (host, port, dbname, user) in `~/.pg_service.conf` and keep its password
@@ -52,6 +62,63 @@ Before this procedure, or any start of a component, uses a database that a build
    `account_sweep_seconds` to a positive whole number of seconds (OVR-19,
    OPS-32, LDG-74). Use `1` for the existing local profile. The engine refuses
    startup before acquiring its lock if the value is missing or invalid.
+
+   Set `LEAN_ABORT_ON_PANIC=1` in `local-engine.env`, `local-api.env` and `APP_ENV`. The engine and
+   API, and their `--check-schema` runs in step 6 and in [recovery](recovery.md), refuse to start
+   unless it is exactly `1`, before they open PostgreSQL. It is not a secret.
+
+   **Keep the Nix runtime of every release you may run.** The release's binaries, `migrate` and
+   `recovery` included, load `libleanshared.so` and their other shared libraries from the Nix store
+   paths they were linked against. Installing `bin/` copies none of them, and a Nix garbage
+   collection deletes any that no GC root holds; the binaries then fail to start. Before step 2, on
+   each host, root the exact runtime of the new release:
+
+   ```bash
+   (
+     set -euo pipefail
+     if [ ! -d "$NEW_RELEASE" ] || [ "$(realpath -e -- "$NEW_RELEASE")" != "$NEW_RELEASE" ] ||
+        [ "$(realpath -e -- "$NEW_RELEASE" | wc -l)" -ne 1 ]; then
+       echo "NEW_RELEASE is not a resolved release path: run the first block again" >&2
+       exit 1
+     fi
+     # Keyed by the whole path: no two releases may share a directory.
+     key=$(printf '%s' "$NEW_RELEASE" | sha256sum)
+     release_roots="$HOME/.local/state/provisiond/gcroots/${key%% *}"
+     install -d -m 0700 "$release_roots"
+     for binary in "$NEW_RELEASE"/bin/*; do
+       libraries=$(ldd "$binary")
+       case $libraries in
+         *'not found'*) echo "$binary: copy its runtime closure to this host first" >&2; exit 1 ;;
+       esac
+       # Only the kernel's own linux-vdso, which has no file, may lie outside the Nix store.
+       store='/nix/store/[^ ]+'
+       allowed="linux-vdso\.so\.1|(([^/ ]+|$store) => )?$store"
+       if outside=$(grep -vE "^[[:space:]]*($allowed) \(0x[0-9a-f]+\)\$" <<<"$libraries"); then
+         printf '%s: not from the Nix store, so no root can keep it:\n%s\n' "$binary" "$outside" >&2
+         exit 1
+       fi
+       paths=$(grep -o '/nix/store/[^/ ]*' <<<"$libraries" | sort -u)
+       for path in $paths; do
+         nix-store --realise "$path" --indirect --add-root "$release_roots/${path##*/}" >/dev/null
+       done
+       # Every store path this binary loads must have its own root, naming exactly that path.
+       for path in $paths; do
+         [ "$(readlink "$release_roots/${path##*/}")" = "$path" ] ||
+           { echo "$binary: $path has no root" >&2; exit 1; }
+       done
+       echo "rooted: $binary"
+     done
+     echo "GC roots of $NEW_RELEASE: $release_roots"
+   )
+   ```
+
+   Require exit 0, one `rooted:` line for every binary and the final `GC roots of` line. The block stops at the first failure:
+   copy a missing path from the build host with `nix copy`, then run it again. A binary that loads a
+   library or its loader from outside the Nix store is refused: rebuild it in the development shell.
+   Each root keeps its path's whole closure, and each release has its own directory of roots. Record
+   the final line with the release: the directory's name is a hash of the release's path, so it does
+   not show which release it serves. Keep the roots of the active release and of every release kept
+   for rollback, and remove a release's directory of roots only with that release.
 
    The units take the database address (`PROVISIOND_DATABASE_URL`, which can carry the password)
    only as a systemd credential, never from those files (SEC-3, pvr-w6nq). Put each component's
@@ -252,14 +319,14 @@ Before this procedure, or any start of a component, uses a database that a build
    This keeps migration progress on the terminal and sends stderr, including LDG-72 meter
    quarantine alarms, to the journal. Read it with
    `journalctl --user --identifier=provisiond-migrate`.
-   The runner accepts exact historical prefixes 0 through 14 and the declared schema 15 history.
+   The runner accepts exact historical prefixes 0 through 15 and the declared schema 16 history.
    Migration 0015 refuses to complete if a retained incident already contains
    `legacy_termination_evidence`. Inspect the incident named in the diagnostic while components
    remain stopped. The migration preserves the existing evidence and history on refusal.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial
    acquisition or reconnect exits immediately without connection retry. Diagnostics identify
-   migrate, schema 15 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
+   migrate, schema 16 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
    Failed acquisition records nothing and retains prior completions. Unacknowledged completion
    is uncertain; inspect history and invoke migrate later, with components still stopped.
    Two migrators can serialize; neither starts components. Do not start components because a
@@ -283,7 +350,7 @@ Before this procedure, or any start of a component, uses a database that a build
    )
    ```
 
-   Require migration records for versions 1 through 15 and exit 0 from every schema check.
+   Require migration records for versions 1 through 16 and exit 0 from every schema check.
    The schema check compares every version's semantics and declarations with the release.
    Then proceed in this order.
 
@@ -326,8 +393,8 @@ Before this procedure, or any start of a component, uses a database that a build
    key after an uncertain reply; after 503 overloaded they obey retry_after_ms and Retry-After
    with bounded attempts. No receipt is created by a checkout refusal.
 
-7. **Apply the rollback rule.** The runtime binaries accept schema range `15..=15`, shared-row
-   semantics 5, contract steps 1–5, 9–11 and 14–15, and rollback floor 5. The migrator also accepts
+7. **Apply the rollback rule.** The runtime binaries accept schema range `16..=16`, shared-row
+   semantics 5, contract steps 1–5, 9–11 and 14–16, and rollback floor 5. The migrator also accepts
    exact historical prefixes. Versions 1 through 5 are conservatively marked contract with floor
    equal to their semantics. The initial about_to_order_at release prohibits earlier
    claimers; legacy running backfills mean potentially dispatched, never proof of no dispatch.
@@ -345,6 +412,10 @@ Before this procedure, or any start of a component, uses a database that a build
    To find all accounts whose recorded stop still needs action, check
    `provisiond.provider_account_status` for `credentials_rejected`. For an account whose credential
    was never refused, record `healthy`. Schema 15 makes termination attestations write-once and schema-owner only.
+   Schema 16 widens the clamp remainder `operator_deficiencies.clamped_sats` from `bigint` to
+   `numeric` (D-121), a contract step: earlier binaries refuse it.
+   Before a rollback, check that the older release's runtime is still rooted and present (step 1):
+   `ldd` on its binaries must print no `not found`.
    Rollback uses an older binary against the
    current schema only when it declares support and preserves every guard. Past a contract step
    use STO-54 restore/incident recovery.

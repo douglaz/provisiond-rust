@@ -42,11 +42,11 @@ async fn main() {
         if supervised {
             println!("{v}");
         }
-        if let Some(log) = &log {
-            if let Err(error) = writeln!(log.lock().expect("recovery log mutex poisoned"), "{v}") {
-                eprintln!("provisiond recovery: cannot write PROVISIOND_RECOVERY_LOG: {error}");
-                std::process::exit(1);
-            }
+        if let Some(log) = &log
+            && let Err(error) = writeln!(log.lock().expect("recovery log mutex poisoned"), "{v}")
+        {
+            eprintln!("provisiond recovery: cannot write PROVISIOND_RECOVERY_LOG: {error}");
+            std::process::exit(1);
         }
     }));
     let print_result = |row: serde_json::Value| {

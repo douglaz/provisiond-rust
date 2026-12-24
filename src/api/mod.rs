@@ -739,10 +739,10 @@ impl State {
             self.create(&mut tx, id, key, &fingerprint, &v, correlation)
                 .await?
         };
-        if audit.is_operation() {
-            if let Some(operation) = response.1["id"].as_str() {
-                audit.operation(operation);
-            }
+        if audit.is_operation()
+            && let Some(operation) = response.1["id"].as_str()
+        {
+            audit.operation(operation);
         }
         let receipt = component.commit(tx)?;
         audit.stage(Stage::CommitSent);
@@ -966,10 +966,10 @@ impl State {
             }
         }
         if let Some(price) = &priced {
-            if let Some(cap) = cap {
-                if cap < price.reserve {
-                    refusals.push(Error::new("invalid_request","commitment exceeds supplied cap",false,json!({"field":"/max_commitment_sats","max_commitment_sats":cap,"required_sats":price.reserve})));
-                }
+            if let Some(cap) = cap
+                && cap < price.reserve
+            {
+                refusals.push(Error::new("invalid_request","commitment exceeds supplied cap",false,json!({"field":"/max_commitment_sats","max_commitment_sats":cap,"required_sats":price.reserve})));
             }
             let available = selected.available()?;
             if available < price.reserve {
@@ -1516,12 +1516,12 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     for (name, task, observed) in periodic_tasks {
         if !observed {
             let result = task.await;
-            if !matches!(&result, Err(error) if error.is_cancelled()) {
-                if let Err(error) = task_stopped(name, result) {
-                    trace(
-                        json!({"event":"api_background_task_failed","component":name,"error":format!("{error:#}")}),
-                    );
-                }
+            if !matches!(&result, Err(error) if error.is_cancelled())
+                && let Err(error) = task_stopped(name, result)
+            {
+                trace(
+                    json!({"event":"api_background_task_failed","component":name,"error":format!("{error:#}")}),
+                );
             }
         }
     }

@@ -8,6 +8,7 @@ async fn main() {
     let trace = process.trace();
     let result = async {
         let store = entry::local_api_store(process.clone(), trace.clone())?;
+        provisiond_guard_ffi::ensure_started()?;
         store.compatible_schema_for("api").await?;
         if std::env::args().any(|a| a == "--check-schema") {
             Ok(())

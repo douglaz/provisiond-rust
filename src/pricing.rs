@@ -1,5 +1,6 @@
 //! PRV-13b/13d, LDG-1/2/3/4/23/24/27/28/29: exact local-product pricing.
 use anyhow::{Context, Result, ensure};
+use provisiond_guard_ffi::BigNat;
 use serde_json::{Value, json};
 #[derive(Clone, Copy)]
 struct Q {
@@ -577,7 +578,47 @@ pub fn calculate(o: &Value, d: &Value, r: &Value, runway: i64) -> Result<Price> 
     calculate_at_runway(o, d, r, runway, wind)
 }
 
-fn calculate_at_runway(o: &Value, d: &Value, r: &Value, runway: i64, wind: i64) -> Result<Price> {
+/// The provider's and customer's exact native rates per second, and the conversion to satoshis.
+struct Rates {
+    scale: u32,
+    native: Q,
+    customer: Q,
+    period: i64,
+    margin: i64,
+    haircut: i64,
+    num: i64,
+    den: i64,
+}
+
+impl Rates {
+    /// The customer rate in satoshis per second, as a reduced rational.
+    fn per_second(&self) -> Result<(i64, i64)> {
+        let rate = self
+            .customer
+            .mul(self.num.into(), self.den.into())?
+            .mul((10000 + self.haircut).into(), 10000)?;
+        Ok((i64::try_from(rate.n)?, i64::try_from(rate.d)?))
+    }
+}
+
+/// LDG-38: the customer rate alone, in satoshis per second, for metering elapsed time. Unlike
+/// [`calculate`] it sizes no reservation, so it does not require one at this rate to fit the wire's
+/// monetary range. It is the exact fraction, not necessarily in lowest terms: a valid `bigint` rate
+/// can reduce to a numerator or denominator past `bigint`, and past `i128` for a high price.
+pub(crate) fn customer_rate(o: &Value, d: &Value, r: &Value) -> Result<(BigNat, BigNat)> {
+    let rates = rates(o, d, r)?;
+    let conversion =
+        Q::new(rates.num.into(), rates.den.into())?.mul((10000 + rates.haircut).into(), 10000)?;
+    let product = |a: i128, b: i128| -> Result<BigNat> {
+        Ok(BigNat::from_u128(a.try_into()?).mul(&BigNat::from_u128(b.try_into()?)))
+    };
+    Ok((
+        product(rates.customer.n, conversion.n)?,
+        product(rates.customer.d, conversion.d)?,
+    ))
+}
+
+fn rates(o: &Value, d: &Value, r: &Value) -> Result<Rates> {
     ensure!(o["currency"] == r["currency"], "currency mismatch");
     let scale = r["minor_scale"]
         .as_u64()
@@ -588,20 +629,10 @@ fn calculate_at_runway(o: &Value, d: &Value, r: &Value, runway: i64, wind: i64) 
             .context("missing native price")?,
         scale,
     )?;
-    let setup = minor(o["setup_fee"].as_str().context("missing setup")?, scale)?;
     let period = o["period_seconds"]
         .as_i64()
         .filter(|v| *v > 0)
         .context("invalid period")?;
-    let seconds = o["billing_unit"]["seconds"]
-        .as_i64()
-        .filter(|v| *v >= 0)
-        .context("invalid billing unit")?;
-    let floor = o["billing_unit"]["native_floor"]
-        .as_str()
-        .map(|v| minor(v, scale))
-        .transpose()?
-        .unwrap_or(0);
     let margin = d
         .get("margin_bps")
         .unwrap_or(&r["margin_bps"])
@@ -620,8 +651,42 @@ fn calculate_at_runway(o: &Value, d: &Value, r: &Value, runway: i64, wind: i64) 
         .as_i64()
         .filter(|v| *v > 0)
         .context("invalid rate")?;
-    let native_rate = Q::new(recurring.into(), period.into())?;
-    let customer = native_rate.mul((10000 + margin).into(), 10000)?;
+    let native = Q::new(recurring.into(), period.into())?;
+    Ok(Rates {
+        scale,
+        native,
+        customer: native.mul((10000 + margin).into(), 10000)?,
+        period,
+        margin,
+        haircut,
+        num,
+        den,
+    })
+}
+
+fn calculate_at_runway(o: &Value, d: &Value, r: &Value, runway: i64, wind: i64) -> Result<Price> {
+    let rates = rates(o, d, r)?;
+    let (per_second_num, per_second_den) = rates.per_second()?;
+    let Rates {
+        scale,
+        native: native_rate,
+        customer,
+        period,
+        margin,
+        haircut,
+        num,
+        den,
+    } = rates;
+    let setup = minor(o["setup_fee"].as_str().context("missing setup")?, scale)?;
+    let seconds = o["billing_unit"]["seconds"]
+        .as_i64()
+        .filter(|v| *v >= 0)
+        .context("invalid billing unit")?;
+    let floor = o["billing_unit"]["native_floor"]
+        .as_str()
+        .map(|v| minor(v, scale))
+        .transpose()?
+        .unwrap_or(0);
     let unit_time = native_rate.mul(seconds.into(), 1)?;
     let unit_native = if unit_time.n
         >= i128::from(floor)
@@ -652,17 +717,14 @@ fn calculate_at_runway(o: &Value, d: &Value, r: &Value, runway: i64, wind: i64) 
     let unit_sats = convert(unit)?;
     let mut unit_evidence = evidence(unit_sats, unit_native.ceil()?);
     unit_evidence["seconds"] = json!(seconds);
-    let per_second = customer
-        .mul(num.into(), den.into())?
-        .mul((10000 + haircut).into(), 10000)?;
     Ok(Price {
         reserve,
         setup: evidence(convert(Q::new(setup.into(), 1)?)?, setup),
         unit: (unit_sats > 0).then_some(unit_evidence),
         recurring_sats: convert(customer.mul(period.into(), 1)?)?,
         wind_sats: convert(customer.mul(wind.into(), 1)?)?,
-        per_second_num: i64::try_from(per_second.n)?,
-        per_second_den: i64::try_from(per_second.d)?,
+        per_second_num,
+        per_second_den,
         required_native,
     })
 }

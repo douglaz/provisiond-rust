@@ -15,7 +15,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Toolchain
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Restore Lean build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: lean/.lake
+          key: ${{ runner.os }}-lean-v4.30.0-${{ hashFiles('flake.nix', 'flake.lock', 'lean/lakefile.toml', 'lean/lean-toolchain', 'lean/sources.sha256', 'lean/Provisiond.lean', 'lean/Provisiond/*.lean', 'lean/GuardFfi.lean') }}
+      - name: Verify pinned Lean toolchain
+        run: nix develop --command bash -c 'lean --version | grep -q "4.30.0"'
       - name: Gate
-        run: bash tools/check.sh
+        run: nix develop --command bash tools/check.sh

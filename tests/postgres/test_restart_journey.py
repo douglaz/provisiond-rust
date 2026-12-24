@@ -743,6 +743,9 @@ class StartupTests(unittest.TestCase):
                     DROP TRIGGER recovery_attestations_guarded ON provisiond.recovery_incidents;
                     DROP FUNCTION provisiond.guard_recovery_attestations();
                     DROP FUNCTION provisiond.recovery_attestation_has_reference(jsonb);
+                    ALTER TABLE provisiond.operator_deficiencies
+                        DROP CONSTRAINT operator_deficiencies_clamped_sats_whole,
+                        ALTER COLUMN clamped_sats TYPE bigint;
                     DELETE FROM provisiond.schema_migrations WHERE version>=14""")
                 h.sql(f"""DELETE FROM provisiond.offer_listings;
                     DELETE FROM provisiond.provider_account_status; DELETE FROM provisiond.provider_accounts;

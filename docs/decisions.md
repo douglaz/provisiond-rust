@@ -8090,7 +8090,7 @@ bound or `synchronous_commit` setting changes.
 Before the amendment, `STO-7` called this check "the read-only flush-position check" and
 `ADR-0045` said "The check is a read, not a write". The specification amendment that allows the
 message was accepted on 2026-12-22 and landed as `douglaz/provisiond#100` at
-`a0df897f4454f7357db58b19116d7177c866f6ee`, to which `spec-lock.json` is now pinned. It amends
+`a0df897f4454f7357db58b19116d7177c866f6ee`, the pin when this was recorded. It amends
 `STO-7`, `STO-55` and `ADR-0045` so the check may write one non-transactional, non-evidence WAL
 message on a separate, budgeted connection, makes that connection the new-connection rule's one
 exception, with the limits above, and counts it in `STO-55`'s budget and the engine's fit check
@@ -8298,3 +8298,57 @@ original target without changing its bound. No product bound or assertion change
 `test_checkout_refusal_is_not_repeated` against the previous fixture, whose API and engine
 helpers each started the component a second time after a checkout refusal, and passes with
 single attempts.
+
+### D-121. Metering and runway arithmetic run in the compiled Lean guard
+
+The rounding-credit step of
+[LDG-38](https://github.com/douglaz/provisiond/blob/ad9e337f93bdd1fd4db4649942fc4c2b2f32855d/12-billing-and-ledger.md#L684)
+and the runway derivation of
+[LDG-33](https://github.com/douglaz/provisiond/blob/ad9e337f93bdd1fd4db4649942fc4c2b2f32855d/12-billing-and-ledger.md#L369),
+with OPS-41's abort date, are evaluated by the specification's own Lean definitions,
+`Provisiond.Meter` and `Provisiond.Runway`, compiled into the service. They replace the same
+arithmetic written in SQL. The specification formalizes both; it does not say how an
+implementation evaluates them, so this is an implementation choice.
+
+**Boundary.** `lean/Provisiond` holds the specification's sources unchanged. `lean/sources.sha256`
+pins them, and the build and `tools/check.sh` verify the hashes. The workspace crate
+`provisiond-guard-ffi` exchanges length-checked byte frames with the exported `GuardFfi` entry
+point and holds all `unsafe` code; the `provisiond` crate keeps `unsafe_code = "forbid"`. One
+dedicated thread starts the Lean runtime and makes every call. Async callers never wait for it on a
+Tokio worker, the first call included.
+
+**Failure.** A malformed, out-of-range or oversized frame is an error, and the caller's transaction
+rolls back. `LEAN_ABORT_ON_PANIC=1` is required at start, so a Lean panic ends the process instead
+of returning a default value. PostgreSQL still supplies the transaction time and holds the LDG-35
+serialization and every row; only the arithmetic moved.
+
+**Range.** The guard takes every valid input PostgreSQL can hold:
+- A frame is at most 1 MiB. One `numeric` magnitude needs at most 61,233 bytes, so every storable
+  whole-number rounding credit fits. `numeric` keeps the scale it was stored with, so `1.00/2.00` is
+  read as `1/2`; a component with a nonzero fraction is refused.
+- The result of a step has no such guarantee. Its reduced denominator can be wider than either input
+  and pass the 131,072 digits `numeric` stores before the point: a credit of `1/(10^131072 - 2)` and
+  an increment of 2/3 satoshi leave `1/(10^131072 - 2) + 1/3`, whose denominator has 131,073 digits.
+  The guard returns it exactly, PostgreSQL refuses the write, and the exit's transaction rolls back.
+- Customer rates cross as exact fractions of arbitrary-precision integers. Reducing a `bigint` rate
+  with the price, margin and haircut can pass `bigint`: 8,999,999,999,999,999,999/1 at one cent an
+  hour plus 10% is 98,999,999,999,999,999,989/36,000 satoshis per second. The exit meter keeps it
+  whole. The rate stored on a machine for its runway is still a pair of `bigint`s.
+- Instants are read and written in `timestamptz`'s binary form, exact microseconds from 2000, and
+  cross counted from the earlier of now and the mark because the Lean definitions use natural
+  numbers. BC dates, dates before 1970 and dates to the end of year 294276 are exact. A runway past
+  that end is refused. SQL's `extract(epoch FROM ...)` is not used: PostgreSQL 18.6 returns
+  294277-01-01 for the last microsecond of 294276.
+- A computed debit has no monetary bound. LDG-31's clamp debits what is reserved and records the
+  exact excess, so `operator_deficiencies.clamped_sats` is `numeric` from schema 16. The exit meter
+  reads the customer rate alone, because sizing a reservation at the same rate can leave the wire
+  range.
+
+**Deployment.** The binaries load `libleanshared.so` from its Nix store path.
+[Release step 1](release.md) keeps garbage-collection roots for the exact runtime of the active and
+rollback releases.
+
+Differential tests in `crates/provisiond-guard-ffi/tests/parity.rs` compare the guard with an
+independent arbitrary-precision reference; `safety.rs` and `cold_start.rs` cover refusals, panics,
+concurrency and the cold start. `w6_meter_edges` covers the clamp beyond `bigint` and the timestamp
+range in PostgreSQL.

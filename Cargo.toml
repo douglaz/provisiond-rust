@@ -1,8 +1,12 @@
+[workspace]
+members = [".", "crates/provisiond-guard-ffi"]
+resolver = "3"
+
 [package]
 name = "provisiond"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Rust implementation of the provisiond specification (pre-conformance prototype)"
 repository = "https://github.com/douglaz/provisiond-rust"
 publish = false
@@ -20,6 +24,7 @@ name = "lnvps-probe"
 path = "tests/lnvps/probe.rs"
 
 [dependencies]
+provisiond-guard-ffi = { path = "crates/provisiond-guard-ffi" }
 bech32 = { version = "0.11.1", default-features = false }
 anyhow = "1"
 deadpool = { version = "0.12", features = ["managed", "rt_tokio_1"] }

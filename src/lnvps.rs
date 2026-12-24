@@ -918,7 +918,7 @@ pub enum TrafficBound {
 
 fn decimal_price(amount: u64, scale: usize) -> String {
     let factor = 10_u64.pow(scale as u32);
-    if amount % factor == 0 {
+    if amount.is_multiple_of(factor) {
         return (amount / factor).to_string();
     }
     format!("{}.{:0scale$}", amount / factor, amount % factor)

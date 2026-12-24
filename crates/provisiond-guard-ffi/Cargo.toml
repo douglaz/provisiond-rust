@@ -1,0 +1,21 @@
+[package]
+name = "provisiond-guard-ffi"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Compiled Lean 4 FFI guard for provisiond metering and runway predicates"
+publish = false
+links = "provisiond_guard"
+
+[features]
+default = []
+test-controls = []
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

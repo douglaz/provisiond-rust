@@ -100,6 +100,7 @@ async fn main() -> Result<()> {
                     let (a,b)=tokio::join!(e.test_join_cleanup(arg,"late_attach_cleanup"),e.test_join_cleanup(arg,"tenant_suspended"));
                     Ok(json!({"episodes":[a?,b?]}))
                 }
+                "derive_runway"=>Ok(json!({"funded":engine.as_ref().context("no engine")?.test_derive_runway(arg).await?})),
                 "dispatcher"=> {let e=engine.as_ref().context("no engine")?;dispatcher=Some(Arc::new(provisiond::engine::Dispatcher::load(e).await?));Ok(json!({}))}
                 "reconcile"=> {let e=engine.as_ref().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;reconcile(e,&d).await?;Ok(json!({}))}
                 "reconcile_start"=> {let e=engine.clone().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;pending_reconcile=Some(tokio::spawn(async move {reconcile(&e,&d).await}));Ok(json!({}))}

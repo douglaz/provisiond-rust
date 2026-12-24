@@ -354,21 +354,19 @@ impl State {
                 &mut early_audit,
             )
             .await;
-        if !decision_started {
-            if let (Some(mut audit), Err(error)) = (early_audit, &result) {
-                let reason = match error
-                    .downcast_ref::<Error>()
-                    .and_then(|error| error.0["kind"].as_str())
-                {
-                    Some("invalid_request") => "invalid_request",
-                    Some("not_found") => "not_found",
-                    Some("rate_limited") => "rate_limited",
-                    Some("overloaded") => "overloaded",
-                    _ => "request_refused",
-                };
-                audit["reason"] = json!(reason);
-                (self.trace)(audit);
-            }
+        if !decision_started && let (Some(mut audit), Err(error)) = (early_audit, &result) {
+            let reason = match error
+                .downcast_ref::<Error>()
+                .and_then(|error| error.0["kind"].as_str())
+            {
+                Some("invalid_request") => "invalid_request",
+                Some("not_found") => "not_found",
+                Some("rate_limited") => "rate_limited",
+                Some("overloaded") => "overloaded",
+                _ => "request_refused",
+            };
+            audit["reason"] = json!(reason);
+            (self.trace)(audit);
         }
         result
     }
@@ -387,10 +385,10 @@ impl State {
         } else {
             None
         };
-        if let Some(tenant) = tenant_override {
-            if uuid::Uuid::parse_str(tenant).is_err() {
-                return Err(invalid("/tenant").into());
-            }
+        if let Some(tenant) = tenant_override
+            && uuid::Uuid::parse_str(tenant).is_err()
+        {
+            return Err(invalid("/tenant").into());
         }
         let path = r.target.split('?').next().unwrap_or(&r.target);
         let parts: Vec<_> = path.split('/').collect();
@@ -723,10 +721,10 @@ impl State {
         }.await;
         let mut event = audit;
         event["outcome"] = json!(observed_outcome);
-        if entity == "episode" {
-            if let Ok((_, response)) = &result {
-                event["operation_id"] = response["current_operation_id"].clone();
-            }
+        if entity == "episode"
+            && let Ok((_, response)) = &result
+        {
+            event["operation_id"] = response["current_operation_id"].clone();
         }
         event["error_kind"] = json!(
             result

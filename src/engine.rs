@@ -172,6 +172,16 @@ impl Engine {
         })
         .await
     }
+    /// LDG-33 fixture: re-derive one machine's runway as OPS-41's worker does.
+    #[cfg(feature = "store-test-hooks")]
+    pub async fn test_derive_runway(&self, machine: &str) -> Result<Option<bool>> {
+        let machine = machine.to_owned();
+        self.transaction(&self.component(), move |tx| {
+            let machine = machine.clone();
+            Box::pin(async move { tx.derive_runway(&machine).await })
+        })
+        .await
+    }
     #[cfg(feature = "store-test-hooks")]
     pub fn test_owners(&self) -> Value {
         json!({"workers":self.workers.lock().expect("workers").len(),"available_slots":self.worker_slots.available_permits()})

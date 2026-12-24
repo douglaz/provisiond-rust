@@ -1,5 +1,5 @@
 //! WIR-11/15/16/25/26/27, API-54: read-only customer projections.
-use super::{CloseUnlessFinished, DiscardUnlessFinished, Store};
+use super::{CloseUnlessFinished, DiscardUnlessFinished, Store, deletion::derive_runway_guard};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio_postgres::types::ToSql;
@@ -199,7 +199,36 @@ impl super::Transaction {
         self.rows("UPDATE provisiond.machines SET name=$2,region=$3,public_ips=$4::text::jsonb,state=$5,state_observed_at=$11::text::timestamptz,correlator_kind=CASE WHEN $6::text IS NOT NULL THEN 'operation_uuid' END,correlator_value=$6,customer_rate_num=$7,customer_rate_den=$8,protected_sats=$9,meter_seed_at=transaction_timestamp()+$10::bigint*interval '1 second',effective_cancellation_date=COALESCE($12::text::timestamptz,effective_cancellation_date) WHERE id=$1::text::uuid AND state_observed_at IS NULL RETURNING id",&[&id,&machine["name"].as_str(),&machine["region"].as_str(),&machine["public_ips"].to_string(),&state,&correlator,&customer_num,&customer_den,&protected,&seed_seconds,&observed_at,&paid_expiry]).await?;
         self.rows("INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark) SELECT 'machine',id,to_char(transaction_timestamp() AT TIME ZONE 'UTC','YYYY-MM'),meter_seed_at FROM provisiond.machines WHERE id=$1::text::uuid ON CONFLICT DO NOTHING RETURNING subject_id",&[&id]).await?;
         if price.is_some() {
-            self.rows("UPDATE provisiond.machines m SET runway_until=greatest(transaction_timestamp(),meter_seed_at)+CASE WHEN customer_rate_num>0 THEN floor(greatest(0,c.reserved_sats-protected_sats)::numeric*customer_rate_den/customer_rate_num)::bigint ELSE 0 END*interval '1 second' FROM provisiond.commitments c WHERE m.id=$1::text::uuid AND c.machine_id=m.id AND c.state='open' RETURNING m.id",&[&id]).await?;
+            // LDG-33, ADR-0033: derive initial runway_until via the compiled Lean guard inside
+            // this transaction using Postgres's exact transaction_timestamp().
+            let runway_rows = self
+                .rows(
+                    "SELECT transaction_timestamp(),m.meter_seed_at,c.reserved_sats,m.customer_rate_num,m.customer_rate_den,m.protected_sats FROM provisiond.machines m JOIN provisiond.commitments c ON c.machine_id=m.id AND c.state='open' WHERE m.id=$1::text::uuid",
+                    &[&id],
+                )
+                .await?;
+            if let Some(runway_row) = runway_rows.first()
+                && let (Some(rate_num), Some(rate_den), Some(protected)) = (
+                    runway_row.get::<_, Option<i64>>(3),
+                    runway_row.get::<_, Option<i64>>(4),
+                    runway_row.get::<_, Option<i64>>(5),
+                )
+            {
+                let (runway_until, _) = derive_runway_guard(
+                    runway_row.get(0),
+                    runway_row.get(1),
+                    runway_row.get(2),
+                    protected,
+                    rate_num,
+                    rate_den,
+                )
+                .await?;
+                self.rows(
+                        "UPDATE provisiond.machines SET runway_until=$2 WHERE id=$1::text::uuid RETURNING id",
+                        &[&id, &runway_until],
+                    )
+                    .await?;
+            }
         }
         // OPS-27/API-58/SEC-45: an earlier suspension must also cancel a paid delivery.
         if row.get::<_, String>(4) == "suspended" {
