@@ -584,7 +584,7 @@ class RealRepository(unittest.TestCase):
     def test_known_map_drift_is_exactly_what_the_real_map_has(self) -> None:
         universe = ec.load_universe(ROOT)
         self.assertEqual(sorted((f.subject, f.rows) for f in universe.map_drift), sorted(ec.EXISTING_MAP_DRIFT.items()))
-        self.assertEqual({f.issue["code"] for f in universe.map_drift}, {"unlinked_demonstrated", "status_drift"})
+        self.assertEqual({f.issue["code"] for f in universe.map_drift}, {"unlinked_demonstrated"})
         # Three W5 rows link their evidence in the sentence under their table.
         for cid, arm in (("CNF-299", "w5_retained_checkouts"), ("CNF-365", "w5_connection_check"),
                          ("CNF-367", "w5_generation_record")):
@@ -3322,7 +3322,7 @@ class RecordedRuns(RepoCase):
     def test_dry_run_lists_and_executes_nothing(self) -> None:
         for args in (("run", "--dry-run"), ("--dry-run", "run"), ("plan",), ("--plan",), ("run", "--all", "--dry-run")):
             status, out, _ = self.cli(*args)
-            self.assertEqual((status, out.count("  - Command: ")), (0, 32), args)
+            self.assertEqual((status, out.count("  - Command: ")), (0, SCENARIO_COUNT), args)
         status, out, _ = self.cli("run", "--dry-run", "--class", "termination", "--json")
         plan = json.loads(out)
         self.assertEqual((status, plan["executed"]), (0, False))
