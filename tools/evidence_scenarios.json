@@ -463,6 +463,318 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-3",
+      "arms": [
+        {
+          "requirement": "CNF-3",
+          "map_arm": "`W4-single-commitment-under-load` passes after restoring a deliberately broken assertion",
+          "scenario": "concurrent_customer_admission",
+          "witnesses": [
+            "W4-single-commitment-under-load"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-22",
+      "arms": [
+        {
+          "requirement": "CNF-22",
+          "map_arm": "Changed customer create and deposit conflict without a new operation or destination",
+          "scenario": "create_admission_receipts",
+          "witnesses": [
+            "W4-create-admission-replay",
+            "W4-deposit-changed-amount-conflict"
+          ]
+        },
+        {
+          "requirement": "CNF-22",
+          "map_arm": "Changed resolution, account status and billing conflict without a second effect",
+          "scenario": "operator_replay_after_retirement",
+          "witnesses": [
+            "w6_f2"
+          ]
+        },
+        {
+          "requirement": "CNF-22",
+          "map_arm": "`w6_episodes` refuses changed retry reason and keep reference without new attempts or state changes",
+          "scenario": "termination_episodes",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-62",
+      "arms": [
+        {
+          "requirement": "CNF-62",
+          "map_arm": "`w6_f2` observes customer and operator audit output surviving operation retirement",
+          "scenario": "operator_replay_after_retirement",
+          "witnesses": [
+            "w6_f2"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-76",
+      "arms": [
+        {
+          "requirement": "CNF-76",
+          "map_arm": "Four indistinguishable admission token refusals and immediate spending credential use",
+          "scenario": "enrolment_and_activation",
+          "witnesses": [
+            "CNF-76-enrolment-token-refusals"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-84",
+      "arms": [
+        {
+          "requirement": "OPS-27/28/29/38; CNF-84/85/281",
+          "map_arm": "both channels and exact local attribution",
+          "scenario": "channel_search_reconciliation",
+          "witnesses": [
+            "w6_channels"
+          ]
+        },
+        {
+          "requirement": "CNF-84",
+          "map_arm": "`w6_positive` matches the retained correlator and attaches the exact external identity",
+          "scenario": "exact_correlator_attachment",
+          "witnesses": [
+            "w6_positive"
+          ]
+        },
+        {
+          "requirement": "CNF-84",
+          "map_arm": "`w6_conflicting` leaves a heuristic match without a correlator unresolved",
+          "scenario": "nonmatching_correlator_refusal",
+          "witnesses": [
+            "w6_conflicting"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-87",
+      "arms": [
+        {
+          "requirement": "CNF-87",
+          "map_arm": "`w6_late_attach` returns the full reserve after the negative window and continues searching",
+          "scenario": "late_attach_funding",
+          "witnesses": [
+            "w6_late_attach"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-96",
+      "arms": [
+        {
+          "requirement": "CNF-96",
+          "map_arm": "Death after the commitment insert rolls back the commitment and operation",
+          "scenario": "concurrent_customer_admission",
+          "witnesses": [
+            "CNF-96-admission-atomic-after-process-death"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-106",
+      "arms": [
+        {
+          "requirement": "CNF-106",
+          "map_arm": "Setup at cost, time at customer price and a two-sat shortfall at provider cost",
+          "scenario": "reserve_and_claim_capability",
+          "witnesses": [
+            "W4-native-price-coverage"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-163",
+      "arms": [
+        {
+          "requirement": "CNF-163",
+          "map_arm": "Second create waits on the tenant lock, then one commitment and one insufficient-balance refusal",
+          "scenario": "concurrent_customer_admission",
+          "witnesses": [
+            "W4-single-commitment-under-load"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-164",
+      "arms": [
+        {
+          "requirement": "CNF-164",
+          "map_arm": "`w6_late_attach` records tenant attachment and system cancellation before the provider resource disappears",
+          "scenario": "late_attach_funding",
+          "witnesses": [
+            "w6_late_attach"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-165",
+      "arms": [
+        {
+          "requirement": "CNF-165",
+          "map_arm": "`w6_multiple` exposes all candidates, then records the kept identity and evidence reference",
+          "scenario": "duplicate_resolution_decision",
+          "witnesses": [
+            "w6_multiple"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-168",
+      "arms": [
+        {
+          "requirement": "CNF-168",
+          "map_arm": "`w6_meter_edges` reads the increased and decreased runway after re-derivation",
+          "scenario": "meter_edges",
+          "witnesses": [
+            "w6_meter_edges"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-199",
+      "arms": [
+        {
+          "requirement": "CNF-199",
+          "map_arm": "`w6_late_attach` records the whole wind-down deficiency, cancels and keeps available nonnegative",
+          "scenario": "late_attach_funding",
+          "witnesses": [
+            "w6_late_attach"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-259",
+      "arms": [
+        {
+          "requirement": "CNF-259",
+          "map_arm": "Create returns the settled result after payload purge and rejects the changed request",
+          "scenario": "lost_create_reply_advice",
+          "witnesses": [
+            "CNF-259-settled-create-receipt"
+          ]
+        },
+        {
+          "requirement": "CNF-259",
+          "map_arm": "`w6_delete` returns the settled delete result without a payload and rejects a changed target",
+          "scenario": "caller_deletion",
+          "witnesses": [
+            "w6_delete"
+          ]
+        },
+        {
+          "requirement": "CNF-259",
+          "map_arm": "`w6_f2` replays and conflicts against a settled create resolution with no live payload",
+          "scenario": "operator_replay_after_retirement",
+          "witnesses": [
+            "w6_f2"
+          ]
+        },
+        {
+          "requirement": "CNF-259",
+          "map_arm": "`w6_operator` replays the settled delete resolution and refuses a changed reference",
+          "scenario": "operator_resolution_and_pagination",
+          "witnesses": [
+            "w6_operator"
+          ]
+        },
+        {
+          "requirement": "CNF-259",
+          "map_arm": "`w6_episodes` replays the episode receipt after the retry attempt purges its reason",
+          "scenario": "termination_episodes",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-327",
+      "arms": [
+        {
+          "requirement": "CNF-327",
+          "map_arm": "Verification throttle remains on the nonretryable operation through a separate GET throttle",
+          "scenario": "lost_create_reply_advice",
+          "witnesses": [
+            "CNF-327-operation-and-read-retryability"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-345",
+      "arms": [
+        {
+          "requirement": "CNF-345",
+          "map_arm": "Four invalid minima refuse startup, and a valid minimum activates on cumulative credit during rate outage",
+          "scenario": "enrolment_and_activation",
+          "witnesses": [
+            "CNF-345-activation-minimum-during-outage"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-359",
+      "arms": [
+        {
+          "requirement": "CNF-359",
+          "map_arm": "Acknowledged order marker is unchanged through both payload-purging transitions",
+          "scenario": "lost_create_reply_advice",
+          "witnesses": [
+            "CNF-359-order-marker-survives-purge"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-364",
+      "arms": [
+        {
+          "requirement": "CNF-364",
+          "map_arm": "Removal of list capability before claim refuses at step 4 and releases all authority without provider calls",
+          "scenario": "reserve_and_claim_capability",
+          "witnesses": [
+            "CNF-364-claim-list-offers-capability"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-369",
+      "arms": [
+        {
+          "requirement": "CNF-369",
+          "map_arm": "ENG-01: Held-session timeout, invalid startup bounds and exact one-millisecond settings",
+          "scenario": "startup_generation_fence",
+          "witnesses": [
+            "ENG-01"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -1104,7 +1416,7 @@
         },
         {
           "id": "CNF-369",
-          "map_arm": "ENG-01: Old engine attempts a write after generation advance",
+          "map_arm": "ENG-01: Held-session timeout, invalid startup bounds and exact one-millisecond settings",
           "witnesses": [
             "ENG-01"
           ]
@@ -1121,9 +1433,23 @@
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
         "commands": [
-          {"command": "core-probe", "arguments": "", "exit_status": 71, "max_count": 21},
-          {"command": "engine", "arguments": "", "exit_status": 1, "max_count": 4},
-          {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U app -d postgres", "exit_status": 3}
+          {
+            "command": "core-probe",
+            "arguments": "",
+            "exit_status": 71,
+            "max_count": 21
+          },
+          {
+            "command": "engine",
+            "arguments": "",
+            "exit_status": 1,
+            "max_count": 13
+          },
+          {
+            "command": "psql",
+            "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U app -d postgres",
+            "exit_status": 3
+          }
         ],
         "events": [],
         "timeouts": [],
@@ -1131,34 +1457,105 @@
       },
       "child_scenarios": [],
       "expected_failures": [
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "payment", "error": "pool checkout refused before BEGIN: whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "admit", "error": "pool checkout refused before BEGIN: whole pool checkout deadline (waiting/create/admission): deadline has elapsed"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "begin", "error": "engine superseded; no further transaction permitted"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "admit", "error": "engine superseded; no further transaction permitted"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "payment", "error": "engine superseded; no further transaction permitted"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "claim", "error": "engine superseded; no further transaction permitted"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "settle", "error": "engine superseded; no further transaction permitted"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "verified", "error": "engine superseded; no further transaction permitted"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "license", "error": "engine superseded; no further transaction permitted"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "wait_records", "error": "stop record failed; exit without classification"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "engine_start", "error": "transaction statement: db error: ERROR: canceling statement due to statement timeout"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "engine_start", "error": "startup bound must be positive whole milliseconds"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "engine_start", "error": "startup bound outside PostgreSQL milliseconds range"}},
-        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {
-          "command": "engine_start", "error": "fatal startup: generation advance unacknowledged; no claims"}}
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "payment",
+            "error": "pool checkout refused before BEGIN: whole pool checkout deadline (waiting/create/admission): deadline has elapsed"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "admit",
+            "error": "pool checkout refused before BEGIN: whole pool checkout deadline (waiting/create/admission): deadline has elapsed"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "begin",
+            "error": "engine superseded; no further transaction permitted"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "admit",
+            "error": "engine superseded; no further transaction permitted"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "payment",
+            "error": "engine superseded; no further transaction permitted"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "claim",
+            "error": "engine superseded; no further transaction permitted"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "settle",
+            "error": "engine superseded; no further transaction permitted"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "verified",
+            "error": "engine superseded; no further transaction permitted"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "license",
+            "error": "engine superseded; no further transaction permitted"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "wait_records",
+            "error": "stop record failed; exit without classification"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "engine_start",
+            "error": "fatal startup: generation advance unacknowledged; no claims"
+          }
+        }
       ]
     },
     {
@@ -1842,22 +2239,46 @@
       "command": "python3 tests/postgres/harness.py --phase w6 --case w6_meter_edges --jobs 1",
       "requires_live_provider": false,
       "expected_verdict": "pass",
-      "claim_scope": "none",
+      "claim_scope": "partial",
       "default_evidence": null,
       "witnesses": [
         "w6_meter_edges"
       ],
-      "partial_claims": [],
+      "partial_claims": [
+        {
+          "id": "CNF-168",
+          "map_arm": "`w6_meter_edges` reads the increased and decreased runway after re-derivation",
+          "witnesses": [
+            "w6_meter_edges"
+          ]
+        }
+      ],
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
-        "commands": [],
+        "commands": [
+          {
+            "command": "core-probe",
+            "arguments": "",
+            "exit_status": 71
+          }
+        ],
         "events": [],
         "timeouts": [],
         "records": {}
       },
       "child_scenarios": [],
-      "expected_failures": []
+      "expected_failures": [
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "derive_runway",
+            "error": "store retry exhausted; outcome retained until process exit: derived runway_until outside timestamptz range: store retry exhausted; outcome retained until process exit"
+          }
+        }
+      ]
     },
     {
       "id": "meter_quarantine_reporting",
@@ -2016,6 +2437,13 @@
           "witnesses": [
             "w6_delete"
           ]
+        },
+        {
+          "id": "CNF-259",
+          "map_arm": "`w6_delete` returns the settled delete result without a payload and rejects a changed target",
+          "witnesses": [
+            "w6_delete"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -2059,6 +2487,20 @@
         {
           "id": "CNF-110",
           "map_arm": "Fresh pending retry holds its reason and the complete failed row stays byte-identical",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        },
+        {
+          "id": "CNF-22",
+          "map_arm": "`w6_episodes` refuses changed retry reason and keep reference without new attempts or state changes",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        },
+        {
+          "id": "CNF-259",
+          "map_arm": "`w6_episodes` replays the episode receipt after the retry attempt purges its reason",
           "witnesses": [
             "w6_episodes"
           ]
@@ -2334,7 +2776,7 @@
         },
         {
           "id": "CNF-22",
-          "map_arm": "Changed live receipt body returns mismatch and leaves one operation",
+          "map_arm": "Changed resolution, account status and billing conflict without a second effect",
           "witnesses": [
             "w6_f2"
           ]
@@ -2349,6 +2791,20 @@
         {
           "id": "CNF-7",
           "map_arm": "Non-admin operator override does not change the authorized target",
+          "witnesses": [
+            "w6_f2"
+          ]
+        },
+        {
+          "id": "CNF-62",
+          "map_arm": "`w6_f2` observes customer and operator audit output surviving operation retirement",
+          "witnesses": [
+            "w6_f2"
+          ]
+        },
+        {
+          "id": "CNF-259",
+          "map_arm": "`w6_f2` replays and conflicts against a settled create resolution with no live payload",
           "witnesses": [
             "w6_f2"
           ]
@@ -2564,6 +3020,13 @@
           "witnesses": [
             "w6_operator"
           ]
+        },
+        {
+          "id": "CNF-259",
+          "map_arm": "`w6_operator` replays the settled delete resolution and refuses a changed reference",
+          "witnesses": [
+            "w6_operator"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -2626,7 +3089,8 @@
       "witnesses": [
         "W4-create-admission-replay",
         "W4-wire-auth",
-        "W4-independent-signups"
+        "W4-independent-signups",
+        "W4-deposit-changed-amount-conflict"
       ],
       "partial_claims": [
         {
@@ -2638,9 +3102,10 @@
         },
         {
           "id": "CNF-22",
-          "map_arm": "Changed customer create returns 409 with one operation",
+          "map_arm": "Changed customer create and deposit conflict without a new operation or destination",
           "witnesses": [
-            "W4-create-admission-replay"
+            "W4-create-admission-replay",
+            "W4-deposit-changed-amount-conflict"
           ]
         },
         {
@@ -2958,7 +3423,10 @@
       "claim_scope": "partial",
       "default_evidence": null,
       "witnesses": [
-        "W4-dropped-reply"
+        "W4-dropped-reply",
+        "CNF-259-settled-create-receipt",
+        "CNF-327-operation-and-read-retryability",
+        "CNF-359-order-marker-survives-purge"
       ],
       "partial_claims": [
         {
@@ -2966,6 +3434,27 @@
           "map_arm": "Lost reply produces false retryability and the client guide names the purchase consequence",
           "witnesses": [
             "W4-dropped-reply"
+          ]
+        },
+        {
+          "id": "CNF-259",
+          "map_arm": "Create returns the settled result after payload purge and rejects the changed request",
+          "witnesses": [
+            "CNF-259-settled-create-receipt"
+          ]
+        },
+        {
+          "id": "CNF-327",
+          "map_arm": "Verification throttle remains on the nonretryable operation through a separate GET throttle",
+          "witnesses": [
+            "CNF-327-operation-and-read-retryability"
+          ]
+        },
+        {
+          "id": "CNF-359",
+          "map_arm": "Acknowledged order marker is unchanged through both payload-purging transitions",
+          "witnesses": [
+            "CNF-359-order-marker-survives-purge"
           ]
         }
       ],
@@ -2991,7 +3480,8 @@
       "default_evidence": null,
       "witnesses": [
         "W4-one-satoshi-short",
-        "W4-single-commitment-under-load"
+        "W4-single-commitment-under-load",
+        "CNF-96-admission-atomic-after-process-death"
       ],
       "partial_claims": [
         {
@@ -3003,9 +3493,23 @@
         },
         {
           "id": "CNF-163",
-          "map_arm": "Two concurrent creates yield one commitment and one insufficient-balance refusal",
+          "map_arm": "Second create waits on the tenant lock, then one commitment and one insufficient-balance refusal",
           "witnesses": [
             "W4-single-commitment-under-load"
+          ]
+        },
+        {
+          "id": "CNF-3",
+          "map_arm": "`W4-single-commitment-under-load` passes after restoring a deliberately broken assertion",
+          "witnesses": [
+            "W4-single-commitment-under-load"
+          ]
+        },
+        {
+          "id": "CNF-96",
+          "map_arm": "Death after the commitment insert rolls back the commitment and operation",
+          "witnesses": [
+            "CNF-96-admission-atomic-after-process-death"
           ]
         }
       ],
@@ -3146,6 +3650,277 @@
       ],
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "enrolment_and_activation",
+      "lifecycle_class": "payment_and_funding",
+      "title": "Admission token refusals and cumulative activation through a rate outage",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_token_pacing --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "CNF-76-enrolment-token-refusals",
+        "CNF-345-activation-minimum-during-outage"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-76",
+          "map_arm": "Four indistinguishable admission token refusals and immediate spending credential use",
+          "witnesses": [
+            "CNF-76-enrolment-token-refusals"
+          ]
+        },
+        {
+          "id": "CNF-345",
+          "map_arm": "Four invalid minima refuse startup, and a valid minimum activates on cumulative credit during rate outage",
+          "witnesses": [
+            "CNF-345-activation-minimum-during-outage"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "reserve_and_claim_capability",
+      "lifecycle_class": "provisioning",
+      "title": "Customer-priced reserve and claim-time offer listing capability",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_price --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-native-price-coverage",
+        "CNF-364-claim-list-offers-capability"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-106",
+          "map_arm": "Setup at cost, time at customer price and a two-sat shortfall at provider cost",
+          "witnesses": [
+            "W4-native-price-coverage"
+          ]
+        },
+        {
+          "id": "CNF-364",
+          "map_arm": "Removal of list capability before claim refuses at step 4 and releases all authority without provider calls",
+          "witnesses": [
+            "CNF-364-claim-list-offers-capability"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "native_coverage_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "case": "uncovered",
+            "error": {
+              "kind": "conflict",
+              "details": {
+                "reason": "price_moved",
+                "shortfall_native": 2
+              }
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "unsupported",
+              "details": {
+                "capability": "list_offers"
+              }
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "unsupported",
+              "details": {
+                "capability": "list_offers"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "exact_correlator_attachment",
+      "lifecycle_class": "provisioning",
+      "title": "Exact correlator match attaches its provider resource",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_positive --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_positive"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-84",
+          "map_arm": "`w6_positive` matches the retained correlator and attaches the exact external identity",
+          "witnesses": [
+            "w6_positive"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "nonmatching_correlator_refusal",
+      "lifecycle_class": "provisioning",
+      "title": "Missing correlator and other conflicting reads cannot attach a resource",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_conflicting --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_conflicting"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-84",
+          "map_arm": "`w6_conflicting` leaves a heuristic match without a correlator unresolved",
+          "witnesses": [
+            "w6_conflicting"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "duplicate_resolution_decision",
+      "lifecycle_class": "provisioning",
+      "title": "The operator records a decision for the visible candidate set",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_multiple --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_multiple"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-165",
+          "map_arm": "`w6_multiple` exposes all candidates, then records the kept identity and evidence reference",
+          "witnesses": [
+            "w6_multiple"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "late_attach_funding",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "Negative-window release, late attachment and insufficient wind-down funds",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_late_attach --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_late_attach"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-87",
+          "map_arm": "`w6_late_attach` returns the full reserve after the negative window and continues searching",
+          "witnesses": [
+            "w6_late_attach"
+          ]
+        },
+        {
+          "id": "CNF-164",
+          "map_arm": "`w6_late_attach` records tenant attachment and system cancellation before the provider resource disappears",
+          "witnesses": [
+            "w6_late_attach"
+          ]
+        },
+        {
+          "id": "CNF-199",
+          "map_arm": "`w6_late_attach` records the whole wind-down deficiency, cancels and keeps available nonnegative",
+          "witnesses": [
+            "w6_late_attach"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [
+        {
+          "test": "OPS-41-no-rate-steps-4-5",
+          "reason": "no-rate cleanup stopped before the fence and provider call"
+        }
+      ],
       "expected_nonzero_exits": {
         "commands": [],
         "events": [],

@@ -50,14 +50,13 @@ class Ports(unittest.TestCase):
                 self.assertEqual(allocation(), list(range(base, base+10)))
 
     def test_busy_refused(self):
-        with patch.dict(os.environ, PROVISIOND_HARNESS_PORT_BASE='25500'):
-            for port in allocation():
-                with self.subTest(port=port), socket.socket() as listener:
-                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    listener.bind(('127.0.0.1', port))
-                    listener.listen()
-                    with self.assertRaises(OSError):
-                        preflight_ports()
+        for port in allocation():
+            with self.subTest(port=port), socket.socket() as listener:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind(('127.0.0.1', port))
+                listener.listen()
+                with self.assertRaises(OSError):
+                    preflight_ports()
 
 
 if __name__ == '__main__':

@@ -361,9 +361,27 @@ def runway_over_timestamptz_range(w):
     from core import core_probe
     from w6 import create
     w.h.run(['cargo','build','--example','core-probe','--features','store-test-hooks','--locked'],timeout=120)
-    _,_,machine=create(w,'runway-range')
+    tenant,_,machine=create(w,'runway-range')
     seed=w.h.sql(f"SELECT high_water_mark::text FROM provisiond.meter_totals WHERE subject_id='{machine}'")
     p=core_probe(w.h);p.command('engine_start');observed=[]
+    # CNF-168 / LDG-33 / LDG-15: reprice the same reserved sats below and
+    # above their original rate, and observe each new date on the next GET.
+    path=f'/v1/machines/{machine}'
+    initial=w.request('GET',path,tenant=tenant)['runway_until']
+    rate=w.h.sql("SELECT value::text FROM provisiond.rates WHERE currency='USD'")
+    commitment=f"SELECT to_jsonb(c) FROM provisiond.commitments c WHERE machine_id='{machine}' AND state='open'"
+    reserved=w.h.sql(commitment)
+    dates=[]
+    for numerator in (5,20):
+        w.h.sql(f"UPDATE provisiond.rates SET value=jsonb_set(value,'{{rate_num}}','{numerator}') WHERE currency='USD'")
+        p.command('derive_runway '+machine)
+        actual=w.request('GET',path,tenant=tenant)['runway_until']
+        stored=w.h.sql(f"SELECT provisiond.wire_time(runway_until) FROM provisiond.machines WHERE id='{machine}'")
+        assert actual==stored and w.h.sql(commitment)==reserved, 'CNF-168: the next view must show the stored re-derivation without resizing'
+        dates.append(datetime.fromisoformat(actual))
+    assert dates[0]>datetime.fromisoformat(initial)>dates[1], 'CNF-168: lowering and raising the rate must move the runway in opposite directions'
+    w.h.sql(f"UPDATE provisiond.rates SET value='{rate}' WHERE currency='USD'")
+    w.h.event('runway_rederived_both_directions',machine=machine,dates=[d.isoformat() for d in dates],initial=initial)
     def derive(mark,check):
         w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark='{mark}' WHERE subject_id='{machine}'")
         before=w.h.sql('SELECT clock_timestamp()::text')

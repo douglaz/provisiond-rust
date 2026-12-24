@@ -599,6 +599,14 @@ def wire_auth(w,t,other,op,body):
     w.request('OPTIONS','/v1/machines',status=200)
     first=w.request('POST','/v1/deposits',{'amount_sats':5},t,'principal-collision-key');second=w.request('POST','/v1/deposits',{'amount_sats':6},other,'principal-collision-key')
     assert first['id']!=second['id']
+    # CNF-22 / API-11: a valid amount change must leave the destination and receipt alone.
+    deposits=f"SELECT to_jsonb(d) FROM provisiond.deposits d WHERE tenant_id='{t['tenant_id']}' ORDER BY id"
+    receipts=f"SELECT to_jsonb(r) FROM provisiond.idempotency_records r WHERE scope_id='{t['tenant_id']}' ORDER BY key"
+    before=w.h.sql(deposits),w.h.sql(receipts)
+    refused=w.request('POST','/v1/deposits',{'amount_sats':7},t,'principal-collision-key',status=409)['error']
+    assert refused['details'].get('reason')=='idempotency_mismatch', 'CNF-22: changed deposit amount must conflict at the receipt'
+    assert (w.h.sql(deposits),w.h.sql(receipts))==before, 'CNF-22: changed deposit must leave its destinations and receipts unchanged'
+    w.h.results.append(dict(test='W4-deposit-changed-amount-conflict',result='pass'))
     # Ignore customer tenant override. Assignment remains the bearer principal's.
     assert w.request('GET','/v1/providers',tenant=t,headers={'X-Provisiond-Tenant':other['tenant_id']})['providers'][0]['account']==t['account']
     w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{t['tenant_id']}'")
@@ -615,10 +623,30 @@ def wire_auth(w,t,other,op,body):
     w.h.results.append(dict(test='W4-wire-auth',result='pass'))
 
 
+def admit_before_order(w,t,body,key):
+    """CNF-359 / STO-9 / OPS-43: sample the acknowledged step 8 record."""
+    hold=w.control/'hold-step-9'
+    hold.touch()
+    try:
+        op=w.request('POST','/v1/machines',body,t,key,status=202)['id']
+        eventually(lambda:any(e['operation']==op and e['step']==9 for e in w.events('engine','dispatch_step_held')))
+        marker=w.h.sql(f"SELECT about_to_order_at FROM provisiond.operations WHERE id='{op}' AND status='running' AND request IS NOT NULL")
+        assert marker, 'CNF-359: acknowledged marker and live payload must coexist before dispatch'
+        return op,marker
+    finally:
+        hold.unlink()
+
+
+def assert_purged_order_marker(w,op,marker):
+    observed=w.h.sql(f"SELECT about_to_order_at||':'||(request IS NULL) FROM provisiond.operations WHERE id='{op}'")
+    assert observed==marker+':true', 'CNF-359: payload purge must retain the exact acknowledged marker'
+
+
 def dropped_reply(w,t):
     w.provider_control(mode='drop_reply')
-    op=w.request('POST','/v1/machines',w.create_body(t),t,'dropped-reply-create',status=202)['id']
+    op,marker=admit_before_order(w,t,w.create_body(t),'dropped-reply-create')
     w.wait_status(op,'needs_reconciliation')
+    assert_purged_order_marker(w,op,marker)
     view=w.request('GET','/v1/operations/'+op,tenant=t)
     assert view['retryable'] is False and view['error']['retryable'] is False
     assert w.h.sql(f"SELECT reserved_sats||':'||state FROM provisiond.commitments WHERE operation_id='{op}'")=='43:open'
@@ -632,6 +660,70 @@ def dropped_reply(w,t):
     w.provider_control(mode='normal')
     w.h.event('dropped_reply_observed',operation=op,external_acceptance=True,external_resource=True,response_returned=False,effects_survived_restart=True,second_purchase=False,automatic_reconciliation='not run')
     w.h.results.append(dict(test='W4-dropped-reply',result='pass',limits='automatic reconciliation not run'))
+    if w.case=='w4_drop_reply':
+        body=w.create_body(t)
+        settled,settled_marker=admit_before_order(w,t,body,'settled-order-marker')
+        w.wait_status(settled,'succeeded')
+        w.stop_engine()
+        assert_purged_order_marker(w,settled,settled_marker)
+        w.h.results.append(dict(test='CNF-359-order-marker-survives-purge',result='pass'))
+        # CNF-259 / API-38: the live receipt can compare only the retained
+        # fingerprint because this operation has already purged its request.
+        target=f'/v1/operations/{settled}'
+        expected=w.request('GET',target,tenant=t)
+        key='settled-order-marker'
+        receipt=f"SELECT fingerprint FROM provisiond.idempotency_records WHERE scope_id='{t['tenant_id']}' AND key='{key}'"
+        ids=f"SELECT id FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}' ORDER BY id"
+        before=w.h.sql(receipt),w.h.sql(ids)
+        assert before[0], 'CNF-259: the terminal create must retain its fingerprint'
+        assert w.request('POST','/v1/machines',body,t,key,status=202)==expected, 'CNF-259: byte-equivalent create must return its retained result'
+        canonical=json.dumps(dict(reversed(list(body.items()))),indent=2).encode()
+        assert w.request('POST','/v1/machines',tenant=t,key=key,raw=canonical,status=202)==expected, 'CNF-259: canonical replay must survive payload purge'
+        conflict=w.request('POST','/v1/machines',dict(body,hostname='changed-hostname'),t,key,status=409)['error']
+        assert conflict['details'].get('reason')=='idempotency_mismatch' and (w.h.sql(receipt),w.h.sql(ids))==before, 'CNF-259: changed create must leave the fingerprint and rows intact'
+        w.h.results.append(dict(test='CNF-259-settled-create-receipt',result='pass'))
+        from w4_publication import accepted_identifiers
+        accepted_identifiers(w,only_throttle=True)
+
+
+def admission_process_death(w):
+    """CNF-96 / LDG-11 / STO-23: kill the API after the commitment insert."""
+    h=w.h
+    t=w.enrol();w.fund(t,'admission-process-death')
+    tenant=t['tenant_id']
+    body=w.create_body(t)
+    key='admission-killed-after-reserve'
+    counts=f"""SELECT (SELECT count(*) FROM provisiond.commitments WHERE tenant_id='{tenant}')||':'||
+        (SELECT count(*) FROM provisiond.operations WHERE tenant_id='{tenant}')||':'||
+        (SELECT count(*) FROM provisiond.idempotency_records WHERE scope_id='{tenant}' AND key='{key}')"""
+    gate=h.proxy.arm('INSERT INTO provisiond.commitments(tenant_id,operation_id','execute_reply')
+    trace_start=len(h.events)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        request=pool.submit(http,h.ports[4],'POST','/v1/machines',body,t['spending_token'],key)
+        try:
+            pid=gate.wait()['pid']
+            assert h.sql(counts)=='0:0:0', 'CNF-96: the insert must be uncommitted when the process is killed'
+            assert not any(e['event']=='bytes_transmitted' and e.get('session')==pid and
+                           e.get('query','').startswith('INSERT INTO provisiond.operations')
+                           for e in h.events[trace_start:]), 'CNF-96: the operation insert must not have started'
+            w.api.kill()
+            assert w.api.wait(timeout=5)<0, 'CNF-96: the API must die before reaching the operation write'
+        finally:
+            gate.release()
+        try:
+            request.result(timeout=8)
+        except ConnectionError:
+            pass
+        else:
+            raise AssertionError('CNF-96: the killed API must not return a create response')
+    eventually(lambda:h.sql(f"SELECT count(*) FROM pg_stat_activity WHERE pid={pid}")=='0')
+    assert h.sql(counts)=='0:0:0', 'CNF-96: process death must roll back both records and the receipt'
+    w.restart_api()
+    answer=w.request('POST','/v1/machines',body,t,key,status=202)
+    assert h.sql(counts)=='1:1:1' and answer['status']=='queued', 'CNF-96: the same create after restart must write the pair once'
+    h.event('admission_process_death_observed',commitment_insert_reply_held=True,
+            api_process_killed=True,session_closed=True,rows_after_death='0:0:0',rows_after_retry='1:1:1')
+    h.results.append(dict(test='CNF-96-admission-atomic-after-process-death',result='pass'))
 
 
 def overload(w,t):
@@ -964,15 +1056,49 @@ def temporary_keys(w):
 def concurrency_and_resource(w):
     h=w.h;w.stop_engine();w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]})
     t=w.enrol();w.fund(t,'concurrent-balance');body=w.create_body(t);body['runway_seconds']=16000
+    tenant=t['tenant_id']
+    # Each listener has one write checkout. Give the contender its own pool
+    # so it can reach PostgreSQL while the first transaction is held.
+    contender_port=h.ports[8]
+    h.release_port(contender_port)
+    contender=w.start('api',dict(PROVISIOND_API_LISTEN=f'{LOOPBACK}:{contender_port}',
+        PROVISIOND_RAIL_SIMULATOR=f'{LOOPBACK}:{h.ports[6]}',
+        PROVISIOND_LOCAL_PARAMETERS=str(w.parameters),PROVISIOND_TEST_CONTROL=str(w.control)))
+    eventually(lambda:'api_listening' in contender.log.read_text() or contender.poll() is not None)
+    assert contender.poll() is None, 'CNF-163: contender listener must start before holding the first create'
+    # CNF-163 / LDG-35 / STO-27: hold the first insert's reply before COMMIT.
+    gate=h.proxy.arm('INSERT INTO provisiond.commitments(tenant_id,operation_id', 'execute_reply')
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        requests=[pool.submit(http,h.ports[4],'POST','/v1/machines',body,t['spending_token'],'balance-race-'+str(i)) for i in range(2)]
-        responses=[f.result(timeout=8) for f in requests]
-    assert sorted(r[0] for r in responses)==[202,402],responses
-    op=next(r[1]['id'] for r in responses if r[0]==202)
+        first=pool.submit(http,h.ports[4],'POST','/v1/machines',body,t['spending_token'],'balance-race-0')
+        try:
+            pid=gate.wait()['pid']
+            second=pool.submit(http,contender_port,'POST','/v1/machines',body,t['spending_token'],'balance-race-1')
+            waiting=eventually(lambda:h.sql(f"""
+                SELECT wait_event='advisory' AND query LIKE '%LDG-35%' AND EXISTS (
+                    SELECT 1 FROM pg_locks WHERE pid=a.pid AND locktype='advisory'
+                      AND classid=1347572814 AND objid=hashtext('{tenant}')::oid
+                      AND objsubid=2 AND NOT granted
+                )
+                FROM pg_stat_activity a
+                WHERE wait_event_type='Lock' AND {pid}=ANY(pg_blocking_pids(a.pid))
+            """),seconds=1)
+            assert waiting=='t', "CNF-163: second create must wait on the first create's tenant lock"
+            assert not first.done() and not second.done(), 'CNF-163: both creates must be in flight at the lock witness'
+            h.event('concurrent_create_tenant_lock_observed', first_insert_reply_held=True,
+                    second_waiting_on_same_tenant=True, first_backend=pid)
+        finally:
+            gate.release()
+        admitted,refused=first.result(timeout=8),second.result(timeout=8)
+    contender.terminate()
+    contender.wait(timeout=5)
+    h.reserve_port(contender_port)
+    assert (admitted[0],refused[0])==(202,402), 'CNF-163: first create must succeed and second must be refused'
+    op=admitted[1]['id']
     # CNF-163: the losing request must be refused for balance and reserve nothing.
-    refusal=next(r[1]['error']['kind'] for r in responses if r[0]==402)
-    reserve=h.sql(f"SELECT count(*)||':'||sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id='{t['tenant_id']}'")
-    assert (refusal,reserve)==('insufficient_balance','1:80'), 'CNF-163: expect one commitment and one insufficient balance refusal'
+    reserve=h.sql(f"SELECT count(*)||':'||sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id='{tenant}'")
+    error=refused[1]['error']
+    assert (error['kind'],error['details']['available_sats'],error['details']['required_sats'],reserve)==(
+        'insufficient_balance',35,80,'1:80'), 'CNF-163: expect an 80-sat reserve and only 35 sats left for the second create'
     h.results.append(dict(test='W4-single-commitment-under-load',result='pass'))
     # CNF-95: the first 80-sat reserve leaves 35 sats. This shorter runway costs 36 sats.
     requests_before=sum(e['stage']=='request_received' for e in w.external()['events'])
@@ -983,7 +1109,9 @@ def concurrency_and_resource(w):
     assert (refused['kind'], details['available_sats'], details['required_sats'], remaining_ops, requests_after)==(
         'insufficient_balance',35,36,op,requests_before), 'CNF-95: one satoshi short must enqueue no operation and send no provider request'
     h.results.append(dict(test='W4-one-satoshi-short',result='pass'))
-    if w.case=='w4_concurrent_admission':return
+    if w.case=='w4_concurrent_admission':
+        admission_process_death(w)
+        return
     w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
     # Configure exactly one healthy account, so both new assignments are automatic.
     h.sql("UPDATE provisiond.provider_account_status SET status='account_unreachable' WHERE provider_account='sim-b'")

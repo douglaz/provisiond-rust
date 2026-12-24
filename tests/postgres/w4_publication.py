@@ -5,7 +5,7 @@ import time
 from harness import eventually
 from scenarios import pause_standby, resume_standby
 from w4_regressions import funded
-from workflow import trace_events
+from workflow import PARAMETERS, http, trace_events
 
 
 def state(w,op):
@@ -279,7 +279,8 @@ def lock_dispatch_arm(w,mode):
         h.event('dispatch_lock_fixture_recovered',owned_replication_restored=True,arm=mode)
 
 
-def accepted_identifiers(w):
+def accepted_identifiers(w,only_throttle=False):
+    from w4_read_deadline import assert_only_resolution_reads
     """OPS-13/27, PRV-5, WIR-9b/10b, LDG-39/67: evidence is no debit authority."""
     h=w.h;w.stop_engine();w.provider_control(mode='normal')
     # Retain W4's interrupted verification boundary while W6 read-only evidence
@@ -296,6 +297,11 @@ def accepted_identifiers(w):
     matrix=[('search_throttle','rate_limited'),('search_network','network'),
             ('search_non_authoritative','provider'),('search_many','provider'),
             ('get_error','not_found'),('get_absent','provider'),('search_malformed','internal')]
+    if only_throttle:
+        matrix=matrix[:1]
+    def received():
+        remote=w.external()
+        return dict(remote,events=[e for e in remote['events'] if e['stage']=='request_received'])
     try:
         for mode,kind in matrix:
             t=funded(w,'identifiers-'+mode)
@@ -336,15 +342,33 @@ def accepted_identifiers(w):
             assert stored['reserved']==43 and stored['commitment_state']=='open' and stored['debits']==0
             assert 'request' not in view and 'TEST_ONLY_SECRET_MARKER' not in json.dumps(view)
             count=h.sql('SELECT count(*) FROM provisiond.operations')
+            remote=received()
             w.provider_control(mode='normal');w.start_engine()
             assert state(w,op)==stored
             assert w.operation_reads(t,op,kind,False)==view
+            if mode=='search_throttle':
+                # CNF-327 / API-50/51 / WIR-9a/9b / OPS-12: exhaust the
+                # independent GET budget while the provider outcome is retained.
+                w.restart_api(dict(PARAMETERS,read_limit=3))
+                path='/v1/operations/'+op
+                for _ in range(3):
+                    assert w.request('GET',path,tenant=t)==view, 'CNF-327: the stored nonretryable outcome must retain the provider retry hint'
+                code,body,headers=http(h.ports[4],'GET',path,token=t['spending_token'])
+                error=body['error']
+                assert code==429 and error['kind']=='rate_limited' and error['retryable'] is True, 'CNF-327: read exhaustion must produce its own retryable wire error'
+                assert 'retry_after_ms' in error['details'] and 'Retry-After' in headers and 'status' not in body, 'CNF-327: the 429 must not stand in for an operation view'
+                time.sleep(1.001)
+                assert w.request('GET',path,tenant=t)==view and state(w,op)==stored, 'CNF-327: after both retry windows, the stored outcome must be unchanged'
+                w.restart_api()
+                h.results.append(dict(test='CNF-327-operation-and-read-retryability',result='pass'))
             w.stop_engine()
-            assert operation_events(w,op)==records and h.sql('SELECT count(*) FROM provisiond.operations')==count
+            assert_only_resolution_reads(remote,received())
+            assert h.sql('SELECT count(*) FROM provisiond.operations')==count, 'restarting after verification must leave the operation count unchanged'
             assert created in w.external()['resources'] and seed_id in w.external()['resources']
             h.event('accepted_identifiers_survive_restart',operation=op,mode=mode,state=stored,
                     unchanged_operation_count=int(count),orders=1,created_resources=1,second_purchase=False)
-            h.results.append(dict(test='W4-accepted-verification-error' if mode=='search_throttle' else 'W4-provider-identifiers-'+mode,result='pass'))
+            if not only_throttle:
+                h.results.append(dict(test='W4-accepted-verification-error' if mode=='search_throttle' else 'W4-provider-identifiers-'+mode,result='pass'))
     finally:
         w.stop_engine();resolution.unlink();evidence_hold.unlink();w.provider_control(mode='normal')
         h.event('historical_resolution_barrier_released',scenario='accepted_identifiers')

@@ -47,7 +47,10 @@ FIRST_BATCH = {f"CNF-{n}" for n in (25, 35, 88, 89, 93, 103, 109, 158, 368)}
 SECOND_BATCH = {f"CNF-{n}" for n in (
     7, 9, 21, 24, 26, 30, 33, 59, 74, 95, 107, 110, 150, 154, 178, 190, 196, 203,
 )}
-SCENARIO_COUNT = 50
+THIRD_BATCH = {f"CNF-{n}" for n in (
+    3, 22, 62, 76, 84, 87, 96, 106, 163, 164, 165, 168, 199, 259, 327, 345, 359, 364, 369,
+)}
+SCENARIO_COUNT = 56
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -332,7 +335,7 @@ class RepoCase(unittest.TestCase):
         for link in re.findall(r"\]\(\.\./(evidence/[^)#]+)", (ROOT / ec.CONFORMANCE_MAP).read_text()):
             (cls.template / link).parent.mkdir(parents=True, exist_ok=True)
             tests = {"evidence/w4/final-workflow.json": ["W4-overload-new-and-lost-reply-old-key"],
-                     "evidence/w6/final-w6.json": ["w6_episodes"]}.get(link, [])
+                     "evidence/w6/final-w6.json": ["w6_episodes", "w6_channels"]}.get(link, [])
             (cls.template / link).write_text(json.dumps({"scenarios": [{"test": t, "result": "pass"} for t in tests]}))
         git(cls.template, "init", "-q")
         commit(cls.template)
@@ -579,12 +582,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 213, "simulator_provable_required_first": 213, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 27, "partial": 137, "partial_named": 33,
-            "partial_cited": 104, "unrecorded": 49, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 46, "partial": 120, "partial_named": 29,
+            "partial_cited": 91, "unrecorded": 47, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
             "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 164, "partial_named": 60,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 166, "partial_named": 75,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
 
@@ -673,7 +676,7 @@ class RealRepository(unittest.TestCase):
         self.assertIn("CNF-56", scenarios["connection_checks"].claims)
         self.assertEqual(scenarios["meter_quarantine_reporting"].claims, ())
         self.assertEqual([s.id for s in scenarios.values() if "CNF-386" in s.claims], [CANARY])
-        self.assertEqual(set(scenarios.whole_items), FIRST_BATCH | SECOND_BATCH)
+        self.assertEqual(set(scenarios.whole_items), FIRST_BATCH | SECOND_BATCH | THIRD_BATCH)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
@@ -1667,7 +1670,7 @@ class Accounting(RepoCase):
                  f"a recorded run shows some of it | {named - 1} |"),
                 (ec.OPEN_ITEMS, "the map says that of\nnone.", "the map says that of\n2."),
                 (ec.OPEN_ITEMS, "## The 213 required first", "## The 214 required first"),
-                (ec.OPEN_ITEMS, "CNF-1, CNF-2, CNF-3,", "CNF-1, CNF-2,")):
+                (ec.OPEN_ITEMS, "CNF-1, CNF-2, CNF-10,", "CNF-1, CNF-2,")):
             with self.subTest(new):
                 text = (self.root / name).read_text()
                 edit(self.root / name, old, new)
@@ -2801,8 +2804,8 @@ class RecordedRuns(RepoCase):
         declared = {name: replies for name, replies in declared.items() if replies}
         # W5 has a probe too, but reads no refusal from it.
         self.assertEqual({name: len(replies) for name, replies in declared.items()}, {
-            COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 14, "startup_lock_loss": 5, ISOLATION: 2,
-            "single_row_claim_race": 4})
+            COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 11, "startup_lock_loss": 5, ISOLATION: 2,
+            "single_row_claim_race": 4, "meter_edges": 1})
         # Each fragment comes from the product, its dependencies or PostgreSQL.
         source = "".join(path.read_text() for folder in ("src/store", "src/engine.rs") for path in (
             sorted((ROOT / folder).glob("*.rs")) or [ROOT / folder]))

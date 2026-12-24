@@ -144,8 +144,10 @@ PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/postgres.sh 
 
 The full suite uses `--jobs N` (default 6, accepted range 1–50), with a single global worker
 bound across phases, W7 children and controls. Choose a ten-port-aligned base in 25500–25990
-that leaves room for all workers below 26000; base 25500 supports up to 50 workers. Every
-allocation checks all ten ports. The harness refuses if 25500–25999 overlaps the kernel's
+that leaves room for all workers below the exclusive `PROVISIOND_HARNESS_PORT_LIMIT`, which
+defaults to 26000. Set disjoint ranges for concurrent suites so each can rotate among free
+ten-port slots. Base 25500 supports up to 50 workers at the default limit. Every allocation
+checks all ten ports. The harness refuses if 25500–25999 overlaps the kernel's
 configured ephemeral range; it does not change that range. Mutable resources are isolated and
 selected timing-sensitive histories run exclusively. Before publication use 2–3 workers or
 serial execution; the final recorded run used `--jobs 1`.

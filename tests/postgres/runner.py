@@ -53,12 +53,19 @@ def journey_target(cache):
     return (Path(cache) / 'provisiond-journey' / key).resolve()
 
 
+def port_blocks(base):
+    limit = int(os.environ.get('PROVISIOND_HARNESS_PORT_LIMIT', '26000'))
+    assert 25500 <= base < limit <= 26000 and base % 10 == limit % 10 == 0, (
+        'port bank must start and end on ten-port boundaries inside the allowed range')
+    return range(base, limit, 10)
+
+
 @contextmanager
 def port_pool(root,base):
     """Keep idle allocations out of all workers' outgoing ephemeral-port use."""
     from harness import check_port_range
     check_port_range()
-    blocks=list(range(base,26000,10));reserved={};allocated=set();cursor=0
+    blocks=port_blocks(base);reserved={};allocated=set();cursor=0
     def reserve(candidate):
         sockets=[]
         try:
@@ -233,7 +240,7 @@ def invocation(root, jobs, candidates=False, journey_variant=None, prepared=Fals
         from historical_inputs import BASE,load_w7_inputs
         historical=load_w7_inputs()
     base=int(os.environ['PROVISIOND_HARNESS_PORT_BASE'])
-    assert jobs>=1 and base%10==0 and 25500<=base and base+10*jobs<=26000,'worker slots exceed the allowed port range'
+    assert 1<=jobs<=len(port_blocks(base)), 'worker slots exceed the selected port bank'
     root.mkdir(parents=True,exist_ok=True)
     owned=Path(tempfile.mkdtemp(prefix='invocation-',dir=root))
     previous=dict(os.environ)

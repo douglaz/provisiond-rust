@@ -19,8 +19,8 @@ class RecoveryListenerIsolation(unittest.TestCase):
     def test_rebuild_reserves_stopped_listeners_before_backup(self):
         with tempfile.TemporaryDirectory() as directory,patch.dict(os.environ,
                 PROVISIOND_HARNESS_INVOCATION=directory,PROVISIOND_HARNESS_JOBS='1',
-                PROVISIOND_HARNESS_SLOT_BASE='25880',PROVISIOND_HARNESS_PORT_BASE='25880'):
-            with port_pool(Path(directory),25880),worker_slot():
+                PROVISIOND_HARNESS_SLOT_BASE=os.environ['PROVISIOND_HARNESS_PORT_BASE']):
+            with port_pool(Path(directory),int(os.environ['PROVISIOND_HARNESS_PORT_BASE'])),worker_slot():
                 h=Harness.__new__(Harness)
                 base=int(os.environ['PROVISIOND_HARNESS_PORT_BASE'])
                 h.ports=list(range(base,base+10));h.port_reservations={}
@@ -56,8 +56,8 @@ class RecoveryListenerIsolation(unittest.TestCase):
             for operator in (False,True):
                 with self.subTest(history=history.__name__,operator=operator),tempfile.TemporaryDirectory() as directory,patch.dict(
                         os.environ,PROVISIOND_HARNESS_INVOCATION=directory,PROVISIOND_HARNESS_JOBS='1',
-                        PROVISIOND_HARNESS_SLOT_BASE='25880',PROVISIOND_HARNESS_PORT_BASE='25880'):
-                    with port_pool(Path(directory),25880),worker_slot():
+                        PROVISIOND_HARNESS_SLOT_BASE=os.environ['PROVISIOND_HARNESS_PORT_BASE']):
+                    with port_pool(Path(directory),int(os.environ['PROVISIOND_HARNESS_PORT_BASE'])),worker_slot():
                         h=Harness.__new__(Harness);base=int(os.environ['PROVISIOND_HARNESS_PORT_BASE'])
                         h.ports=list(range(base,base+10));h.port_reservations={};h.proxy=SimpleNamespace(connections=[])
                         generations=iter(('generation-1','generation-2'))

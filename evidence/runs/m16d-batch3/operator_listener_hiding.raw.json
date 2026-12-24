@@ -1,0 +1,5102 @@
+{
+  "clean_tree": true,
+  "command": "python3 tests/postgres/harness.py --phase workflow --case w4_operator_hiding --jobs 1",
+  "exit_status": 0,
+  "implementation_commit": "df312dfffbe1153d5962d30c92b2fe529b8c9ca3",
+  "kind": "evidence-raw-run",
+  "record": {
+    "command": [
+      "nix",
+      "develop",
+      "--command",
+      "python3",
+      "tests/postgres/harness.py",
+      "--phase",
+      "workflow",
+      "--case",
+      "w4_operator_hiding",
+      "--jobs",
+      "1",
+      "--evidence",
+      "<run-dir>/evidence-run-20261224T165938Z-o6f00sgk/operator_listener_hiding/manifest.json"
+    ],
+    "commands": [
+      {
+        "command": [
+          "git",
+          "rev-parse",
+          "HEAD"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "git",
+          "status",
+          "--porcelain",
+          "--",
+          ".",
+          ":(exclude)evidence/**"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "postgres",
+          "--version"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "pg_ctl",
+          "--version"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "pg_basebackup",
+          "--version"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "--version"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "pg_verifybackup",
+          "--version"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "initdb",
+          "--version"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "nix",
+          "--version"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "rustc",
+          "--version"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "cargo",
+          "--version"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "python3",
+          "--version"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "uname",
+          "-sm"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "initdb",
+          "-D",
+          "<run-dir>/workflow-1srfren_/primary",
+          "-U",
+          "administrator",
+          "--pwfile=<run-dir>/workflow-1srfren_/init-password",
+          "--auth=scram-sha-256",
+          "--no-locale",
+          "--encoding=UTF8"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "postgres",
+          "--single",
+          "-D",
+          "<run-dir>/workflow-1srfren_/primary",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "postgres",
+          "-D",
+          "<run-dir>/workflow-1srfren_/primary"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 2
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "pg_basebackup",
+          "-d",
+          "host=<loopback> port=25900 user=replicator dbname=postgres application_name=bootstrap_backup",
+          "-D",
+          "<run-dir>/workflow-1srfren_/standby",
+          "-X",
+          "stream",
+          "--checkpoint=fast",
+          "--no-password"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "pg_verifybackup",
+          "<run-dir>/workflow-1srfren_/standby"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "postgres",
+          "-D",
+          "<run-dir>/workflow-1srfren_/standby"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25901",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 2
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25901",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25901",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25901",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25901",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "migrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "migrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "invocation-build-reuse",
+          "hooks",
+          "api",
+          "engine",
+          "migrate",
+          "recovery"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "<run-dir>/workflow-1srfren_/target/debug/migrate"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "psql",
+          "-XAt",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "<loopback>",
+          "-p",
+          "25900",
+          "-U",
+          "administrator",
+          "-d",
+          "postgres"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "pg_ctl",
+          "-D",
+          "<run-dir>/workflow-1srfren_/primary",
+          "stop",
+          "-m",
+          "fast",
+          "-w",
+          "-t",
+          "60"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "pg_ctl",
+          "-D",
+          "<run-dir>/workflow-1srfren_/standby",
+          "stop",
+          "-m",
+          "fast",
+          "-w",
+          "-t",
+          "60"
+        ],
+        "exit_status": 0
+      }
+    ],
+    "configuration": {
+      "archive_mode": "on",
+      "authentication": "scram-sha-256 loopback only",
+      "bootstrap_command_seconds": 180,
+      "bootstrap_readiness_seconds": 60,
+      "effective_primary": {
+        "archive_command": "<redacted>",
+        "archive_mode": "on",
+        "lc_messages": "C",
+        "listen_addresses": "<loopback>",
+        "max_connections": "24",
+        "port": "25900",
+        "restart_after_crash": "on",
+        "shared_buffers": "4096",
+        "superuser_reserved_connections": "3",
+        "synchronous_commit": "on",
+        "synchronous_standby_names": "FIRST 1 (provisiond_sync)",
+        "tcp_keepalives_count": "2",
+        "tcp_keepalives_idle": "2",
+        "tcp_keepalives_interval": "1",
+        "wal_level": "replica"
+      },
+      "engine": {
+        "compatibility_read_pool": 1,
+        "migration_lock_ms": 500,
+        "migration_lock_retries": 2,
+        "notice_cap": 16,
+        "runtime_build": {
+          "features": [
+            "store-test-hooks"
+          ],
+          "target_directory": "<run-dir>/workflow-1srfren_/target"
+        },
+        "schema_version": 18,
+        "semantic_version": 5,
+        "startup_lock_keepalives": {
+          "count": 2,
+          "idle_seconds": 2,
+          "interval_seconds": 1,
+          "profile_assignment": "shared with pooled local values"
+        },
+        "startup_lock_outside_pool": true,
+        "startup_wait_ms": 500,
+        "stop_record_ms": 1000,
+        "store_retry_ms": 2000,
+        "workers": 3,
+        "write_pool": 3
+      },
+      "max_connections": 24,
+      "ports": [
+        25900,
+        25901,
+        25902,
+        25903
+      ],
+      "postgres_stop_wait_seconds": 60,
+      "restart_after_crash": "on",
+      "shared_buffers": "32MB",
+      "standby_role": "replicator",
+      "store": {
+        "call_ms": 2000,
+        "check_ms": 3000,
+        "checkout_ms": 250,
+        "idle_transaction_ms": 1000,
+        "isolation": "read committed",
+        "keepalive_count": 2,
+        "keepalive_idle_seconds": 2,
+        "keepalive_interval_seconds": 1,
+        "lock_ms": 500,
+        "read_pool": 1,
+        "search_path": "pg_catalog,fixture",
+        "statement_ms": 1000,
+        "stop_fixture_ms": 1000,
+        "transport": "direct TCP; loopback proxy for faults; sslmode=disable",
+        "write_pool": 1
+      },
+      "synchronous_commit": "on",
+      "synchronous_standby_names": "FIRST 1 (provisiond_sync)",
+      "wal_level": "replica",
+      "workflow": {
+        "builds": {
+          "api": {
+            "executable": "<run-dir>/workflow-1srfren_/target/debug/api",
+            "features": [
+              "store-test-hooks"
+            ],
+            "sha256": "3ee2c7c97dd8c75b2ac9551b6d38cd9cff1299da884815e7026307cc3947a213"
+          },
+          "engine": {
+            "executable": "<run-dir>/workflow-1srfren_/target/debug/engine",
+            "features": [
+              "store-test-hooks"
+            ],
+            "sha256": "6926a4adb81852dea47382ca20530c2c183b9a53105bc9351002c9171a8dea3e"
+          },
+          "migrate": {
+            "executable": "<run-dir>/workflow-1srfren_/target/debug/migrate",
+            "features": [
+              "store-test-hooks"
+            ],
+            "sha256": "dd0d761c34c2491b1592351950d31b2cb21b1b8592a7af45eda2848dda217aa2"
+          },
+          "recovery": {
+            "executable": "<run-dir>/workflow-1srfren_/target/debug/recovery",
+            "features": [
+              "store-test-hooks"
+            ],
+            "sha256": "8318f50c5be3272fda0bba30ab8b597d9623a92e38b143a839dea46f010cbe34"
+          }
+        },
+        "descriptor": {
+          "account": "sim-a",
+          "allow_orders": true,
+          "call_seconds": 1,
+          "cancellation_bound": "2026-12-24",
+          "capabilities": [
+            "provision_virtual",
+            "list_offers",
+            "delete_machine"
+          ],
+          "channel": "orders",
+          "channels": [
+            "orders"
+          ],
+          "correlator": "operation_id",
+          "currency": "USD",
+          "delete_shape": "immediate_destroy",
+          "evidence_sources": {
+            "delete": [
+              "write_goal_state",
+              "resource_read"
+            ]
+          },
+          "hold_seconds": 1,
+          "kind": "local_simulator",
+          "margin_bps": 1000,
+          "margin_seconds": 1,
+          "max_correlator_bytes": 128,
+          "max_rate_outage_seconds": 600,
+          "meter_seconds": 1,
+          "negative_seconds": 60,
+          "offer_is_resource": false,
+          "order_budget": {
+            "limit": 20,
+            "per_seconds": 86400
+          },
+          "read_seconds": 1,
+          "resolution_seconds": 1,
+          "stop_cost": true,
+          "surviving_attachments": [],
+          "temporary_keys": false,
+          "visibility_measurement": {
+            "sample_size": 0,
+            "status": "unmeasured"
+          },
+          "visibility_seconds": 1
+        },
+        "listeners": {
+          "api": 25904,
+          "provider": 25905,
+          "rail": 25906
+        },
+        "offer": {
+          "attachments": [],
+          "billing_unit": {
+            "native_floor": null,
+            "seconds": 3600
+          },
+          "cancellation_bound": null,
+          "currency": "USD",
+          "id": "test-small",
+          "install_strategies": [],
+          "kind": "virtual",
+          "name": "Nonpayable simulator virtual machine",
+          "period_seconds": 3600,
+          "recurring_price": "0.01",
+          "regions": [
+            "test"
+          ],
+          "sellable": true,
+          "setup_fee": "0.02",
+          "traffic_bound": "unlimited"
+        },
+        "parameters": {
+          "account_sweep_seconds": 1,
+          "activation_sats": 100,
+          "admission_capacity": 256,
+          "admission_delay_ms": 50,
+          "admission_validity_seconds": 60,
+          "ceiling_seconds": 3600,
+          "confirmation_depth": 2,
+          "created_limit": 100,
+          "deposit_seconds": 3600,
+          "finality_seconds": 600,
+          "lightning_floor_sats": 1,
+          "listing_age_seconds": 3600,
+          "listing_refresh_seconds": 1800,
+          "onchain_floor_sats": 20,
+          "pending_limit": 64,
+          "rate_interval_ms": 1000,
+          "read_limit": 1000,
+          "receipt_seconds": 86400,
+          "retention_seconds": 86400,
+          "source_concurrency": 2,
+          "spend_limit": 1000000,
+          "tenant_seconds": 10800,
+          "write_limit": 1000
+        },
+        "rate": {
+          "currency": "USD",
+          "haircut_bps": 0,
+          "margin_bps": 1000,
+          "minor_scale": 2,
+          "observed_at": "2026-12-24T17:25:34Z",
+          "rate_den": 1,
+          "rate_num": 10,
+          "source": "simulator-fixed-rational"
+        },
+        "test_build_features": [
+          "store-test-hooks"
+        ]
+      }
+    },
+    "configuration_sha256": "3bf19fc0230e53b2bbcba6dadd050bd35e7f09dadeb1a7454b18158d8f252ad1",
+    "events": [
+      {
+        "configuration": {
+          "archive_mode": "on",
+          "authentication": "scram-sha-256 loopback only",
+          "bootstrap_command_seconds": 180,
+          "bootstrap_readiness_seconds": 60,
+          "engine": {
+            "compatibility_read_pool": 1,
+            "migration_lock_ms": 500,
+            "migration_lock_retries": 2,
+            "notice_cap": 16,
+            "runtime_build": {
+              "features": [
+                "store-test-hooks"
+              ],
+              "target_directory": "<run-dir>/workflow-1srfren_/target"
+            },
+            "schema_version": 5,
+            "semantic_version": 5,
+            "startup_lock_keepalives": {
+              "count": 2,
+              "idle_seconds": 2,
+              "interval_seconds": 1,
+              "profile_assignment": "shared with pooled local values"
+            },
+            "startup_lock_outside_pool": true,
+            "startup_wait_ms": 500,
+            "stop_record_ms": 1000,
+            "store_retry_ms": 2000,
+            "workers": 3,
+            "write_pool": 3
+          },
+          "max_connections": 24,
+          "ports": [
+            25900,
+            25901,
+            25902,
+            25903
+          ],
+          "postgres_stop_wait_seconds": 60,
+          "restart_after_crash": "on",
+          "shared_buffers": "32MB",
+          "standby_role": "replicator",
+          "store": {
+            "call_ms": 2000,
+            "check_ms": 3000,
+            "checkout_ms": 250,
+            "idle_transaction_ms": 1000,
+            "isolation": "read committed",
+            "keepalive_count": 2,
+            "keepalive_idle_seconds": 2,
+            "keepalive_interval_seconds": 1,
+            "lock_ms": 500,
+            "read_pool": 1,
+            "search_path": "pg_catalog,fixture",
+            "statement_ms": 1000,
+            "stop_fixture_ms": 1000,
+            "transport": "direct TCP; loopback proxy for faults; sslmode=disable",
+            "write_pool": 1
+          },
+          "synchronous_commit": "on",
+          "synchronous_standby_names": "FIRST 1 (provisiond_sync)",
+          "wal_level": "replica"
+        },
+        "configuration_sha256": "0ad2f1c3088e45a792e33d1bf32f1d27240d94e50d4eb150a06872b416f5c244",
+        "elapsed": 0.0003138909814879298,
+        "event": "invocation",
+        "phase": "workflow",
+        "seed": 20261105,
+        "specification": "8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc",
+        "timestamp": 1798133133.0213125
+      },
+      {
+        "elapsed": 0.08306795201497152,
+        "event": "allocation_reserved",
+        "ports": [
+          25900,
+          25901,
+          25902,
+          25903,
+          25904,
+          25905,
+          25906,
+          25907,
+          25908,
+          25909
+        ],
+        "timestamp": 1798133133.1040664
+      },
+      {
+        "bootstrap_readiness_seconds": 60,
+        "elapsed": 0.37195974902715534,
+        "event": "server_started",
+        "node": "primary",
+        "pid": 1730624,
+        "port": 25900,
+        "readiness_elapsed_seconds": 0.06105711800046265,
+        "timestamp": 1798133133.3929584
+      },
+      {
+        "application_name": "bootstrap_backup",
+        "command_bound_seconds": 180,
+        "destination": "standby",
+        "elapsed": 0.3838084160233848,
+        "event": "backup_requested",
+        "source": "primary",
+        "source_system_identifier": "7722923000683194391",
+        "source_timeline": "1",
+        "timestamp": 1798133133.404807,
+        "wal_mode": "stream"
+      },
+      {
+        "elapsed": 0.4238761310116388,
+        "event": "backup_provenance_retained",
+        "path": "<run-dir>/workflow-1srfren_/standby-backup-manifest.json",
+        "sha256": "97e55be9e9d52fc18da7a3894b2571cb213dfafeca49ee6b87ac76348d5c2fdf",
+        "source": "primary",
+        "system_identifier": "7722923000683194391",
+        "timestamp": 1798133133.4448748,
+        "wal_ranges": [
+          {
+            "End-LSN": "0/2000120",
+            "Start-LSN": "0/2000028",
+            "Timeline": 1
+          }
+        ]
+      },
+      {
+        "destination": "standby",
+        "elapsed": 0.4239734840230085,
+        "elapsed_seconds": 0.04016660002525896,
+        "event": "backup_complete",
+        "maintenance_mode_exception": false,
+        "maintenance_session_closed": true,
+        "source": "primary",
+        "timestamp": 1798133133.4449723,
+        "verified": true
+      },
+      {
+        "bootstrap_readiness_seconds": 60,
+        "elapsed": 0.4889197440352291,
+        "event": "server_started",
+        "node": "standby",
+        "pid": 1730653,
+        "port": 25901,
+        "readiness_elapsed_seconds": 0.06042074103606865,
+        "timestamp": 1798133133.5099185
+      },
+      {
+        "authenticated_role": "replicator",
+        "elapsed": 0.561875443032477,
+        "event": "identity_catchup",
+        "primary": "primary",
+        "primary_checkpoint": "1|0/2000028",
+        "provenance": "verified pg_basebackup from this primary; exclusive run-owned data and credentials",
+        "sampled_primary_flush": "0/3003A90",
+        "standby": "standby",
+        "standby_checkpoint": "1|0/2000028",
+        "standby_system_identifier": "7722923000683194391",
+        "system_identifier": "7722923000683194391",
+        "timestamp": 1798133133.582874
+      },
+      {
+        "configuration": {
+          "archive_command": "<redacted>",
+          "archive_mode": "on",
+          "lc_messages": "C",
+          "listen_addresses": "<loopback>",
+          "max_connections": "24",
+          "port": "25900",
+          "restart_after_crash": "on",
+          "shared_buffers": "4096",
+          "superuser_reserved_connections": "3",
+          "synchronous_commit": "on",
+          "synchronous_standby_names": "FIRST 1 (provisiond_sync)",
+          "tcp_keepalives_count": "2",
+          "tcp_keepalives_idle": "2",
+          "tcp_keepalives_interval": "1",
+          "wal_level": "replica"
+        },
+        "elapsed": 0.5682093119830824,
+        "event": "effective_configuration_observed",
+        "sha256": "498278f2f7666de11cd630ab9ee3ab1eeddd672099eac18c34bf8a5034dc1c08",
+        "timestamp": 1798133133.5892081
+      },
+      {
+        "backup_name": "bootstrap_backup",
+        "bootstrap_role": "initdb administrator; offline replication identity only",
+        "designated_name": "provisiond_sync",
+        "elapsed": 0.5812562120263465,
+        "event": "bootstrap_complete",
+        "maintenance_mode_exception": false,
+        "timestamp": 1798133133.6022549
+      },
+      {
+        "build_record": "<run-dir>/invocation-mqj1d6y_/builds.json",
+        "elapsed": 0.8638497869833373,
+        "event": "invocation_build_reused",
+        "executables": {
+          "api": "3ee2c7c97dd8c75b2ac9551b6d38cd9cff1299da884815e7026307cc3947a213",
+          "engine": "6926a4adb81852dea47382ca20530c2c183b9a53105bc9351002c9171a8dea3e",
+          "migrate": "dd0d761c34c2491b1592351950d31b2cb21b1b8592a7af45eda2848dda217aa2",
+          "recovery": "8318f50c5be3272fda0bba30ab8b597d9623a92e38b143a839dea46f010cbe34"
+        },
+        "requested_command": [
+          "cargo",
+          "build",
+          "--bins",
+          "--features",
+          "store-test-hooks",
+          "--locked"
+        ],
+        "timestamp": 1798133133.884848,
+        "variant": "hooks"
+      },
+      {
+        "application_name": "",
+        "elapsed": 0.9172754760365933,
+        "event": "session_identified",
+        "session": 1730716,
+        "timestamp": 1798133133.9382741
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 0.9356704319943674,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730716,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133133.956669
+      },
+      {
+        "command_tag": null,
+        "elapsed": 0.9357615130138583,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730716,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133133.9567604
+      },
+      {
+        "elapsed": 0.9358580950065516,
+        "event": "transport_closed",
+        "session": 1730716,
+        "source": "client_eof",
+        "timestamp": 1798133133.9568567
+      },
+      {
+        "elapsed": 0.935884534032084,
+        "event": "transport_closed",
+        "session": 1730716,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133133.9568832
+      },
+      {
+        "application_name": "",
+        "elapsed": 0.9637685710331425,
+        "event": "session_identified",
+        "session": 1730720,
+        "timestamp": 1798133133.9847672
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 0.977662354009226,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730720,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133133.998661
+      },
+      {
+        "command_tag": null,
+        "elapsed": 0.9777291489881463,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730720,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133133.998728
+      },
+      {
+        "elapsed": 0.9778107430320233,
+        "event": "transport_closed",
+        "session": 1730720,
+        "source": "client_eof",
+        "timestamp": 1798133133.9988096
+      },
+      {
+        "elapsed": 0.9778328440152109,
+        "event": "transport_closed",
+        "session": 1730720,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133133.9988315
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.0060352300060913,
+        "event": "session_identified",
+        "session": 1730723,
+        "timestamp": 1798133134.0270338
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.021835377032403,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730723,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.0428343
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.0218607950373553,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730723,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.0428596
+      },
+      {
+        "elapsed": 1.0219782760250382,
+        "event": "transport_closed",
+        "session": 1730723,
+        "source": "client_eof",
+        "timestamp": 1798133134.042977
+      },
+      {
+        "elapsed": 1.0220135219860822,
+        "event": "transport_closed",
+        "session": 1730723,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.0430121
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.0513448499841616,
+        "event": "session_identified",
+        "session": 1730728,
+        "timestamp": 1798133134.0723436
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.0648319580359384,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730728,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.0858307
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.064846816007048,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730728,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.0858455
+      },
+      {
+        "elapsed": 1.0649401710252278,
+        "event": "transport_closed",
+        "session": 1730728,
+        "source": "client_eof",
+        "timestamp": 1798133134.085939
+      },
+      {
+        "elapsed": 1.0649687150144018,
+        "event": "transport_closed",
+        "session": 1730728,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.0859673
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.0934667059918866,
+        "event": "session_identified",
+        "session": 1730731,
+        "timestamp": 1798133134.1144652
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.1000088669825345,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730731,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.1210077
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.1000267100171186,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730731,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.1210256
+      },
+      {
+        "elapsed": 1.1000993170309812,
+        "event": "transport_closed",
+        "session": 1730731,
+        "source": "client_eof",
+        "timestamp": 1798133134.121098
+      },
+      {
+        "elapsed": 1.1001187629881315,
+        "event": "transport_closed",
+        "session": 1730731,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.1211174
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.128527777036652,
+        "event": "session_identified",
+        "session": 1730734,
+        "timestamp": 1798133134.1495264
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.1356765780365095,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730734,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.1566753
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.1357062440365553,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730734,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.1567051
+      },
+      {
+        "elapsed": 1.1357909829821438,
+        "event": "transport_closed",
+        "session": 1730734,
+        "source": "client_eof",
+        "timestamp": 1798133134.1567898
+      },
+      {
+        "elapsed": 1.1358169420273043,
+        "event": "transport_closed",
+        "session": 1730734,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.1568155
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.164859657001216,
+        "event": "session_identified",
+        "session": 1730737,
+        "timestamp": 1798133134.185858
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.1728298520320095,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730737,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.1938286
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.1728540580370463,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730737,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.193853
+      },
+      {
+        "elapsed": 1.1729394980357029,
+        "event": "transport_closed",
+        "session": 1730737,
+        "source": "client_eof",
+        "timestamp": 1798133134.1939383
+      },
+      {
+        "elapsed": 1.1729665290331468,
+        "event": "transport_closed",
+        "session": 1730737,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.1939652
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.2016575830057263,
+        "event": "session_identified",
+        "session": 1730740,
+        "timestamp": 1798133134.222656
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.2134556859964505,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730740,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.2344542
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.21348878799472,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730740,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.2344875
+      },
+      {
+        "elapsed": 1.213575131027028,
+        "event": "transport_closed",
+        "session": 1730740,
+        "source": "client_eof",
+        "timestamp": 1798133134.2345738
+      },
+      {
+        "elapsed": 1.2135955190169625,
+        "event": "transport_closed",
+        "session": 1730740,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.234594
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.2456706159864552,
+        "event": "session_identified",
+        "session": 1730743,
+        "timestamp": 1798133134.266669
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.2529359660111368,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730743,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.2739346
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.2530019200057723,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730743,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.2740006
+      },
+      {
+        "elapsed": 1.253116335021332,
+        "event": "transport_closed",
+        "session": 1730743,
+        "source": "client_eof",
+        "timestamp": 1798133134.274115
+      },
+      {
+        "elapsed": 1.2535237310221419,
+        "event": "transport_closed",
+        "session": 1730743,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.2745223
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.2816426790086553,
+        "event": "session_identified",
+        "session": 1730746,
+        "timestamp": 1798133134.3026412
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.2907188340323046,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730746,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.3117168
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.2908657200168818,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730746,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.3118646
+      },
+      {
+        "elapsed": 1.2910332650062628,
+        "event": "transport_closed",
+        "session": 1730746,
+        "source": "client_eof",
+        "timestamp": 1798133134.312032
+      },
+      {
+        "elapsed": 1.291073521017097,
+        "event": "transport_closed",
+        "session": 1730746,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.312072
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.3194247159990482,
+        "event": "session_identified",
+        "session": 1730749,
+        "timestamp": 1798133134.340423
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.3291922110365704,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730749,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.350191
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.3292104849824682,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730749,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.3502092
+      },
+      {
+        "elapsed": 1.3292894740006886,
+        "event": "transport_closed",
+        "session": 1730749,
+        "source": "client_eof",
+        "timestamp": 1798133134.3502882
+      },
+      {
+        "elapsed": 1.3293230769922957,
+        "event": "transport_closed",
+        "session": 1730749,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.350322
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.3574438079958782,
+        "event": "session_identified",
+        "session": 1730752,
+        "timestamp": 1798133134.3784423
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.3729543210356496,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730752,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.393953
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.3730293519911356,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730752,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.394028
+      },
+      {
+        "elapsed": 1.3731328870053403,
+        "event": "transport_closed",
+        "session": 1730752,
+        "source": "client_eof",
+        "timestamp": 1798133134.3941317
+      },
+      {
+        "elapsed": 1.3731635340373032,
+        "event": "transport_closed",
+        "session": 1730752,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.3941622
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.402902728994377,
+        "event": "session_identified",
+        "session": 1730755,
+        "timestamp": 1798133134.4239008
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.4135410410235636,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730755,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.4345398
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.4135741729987785,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730755,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.4345732
+      },
+      {
+        "elapsed": 1.4137142660329118,
+        "event": "transport_closed",
+        "session": 1730755,
+        "source": "client_eof",
+        "timestamp": 1798133134.4347131
+      },
+      {
+        "elapsed": 1.413745675003156,
+        "event": "transport_closed",
+        "session": 1730755,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.4347444
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.44590148399584,
+        "event": "session_identified",
+        "session": 1730758,
+        "timestamp": 1798133134.4668996
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.4519137680181302,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730758,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.4729123
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.4519841599976644,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730758,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.4729831
+      },
+      {
+        "elapsed": 1.4521105180028826,
+        "event": "transport_closed",
+        "session": 1730758,
+        "source": "client_eof",
+        "timestamp": 1798133134.4731092
+      },
+      {
+        "elapsed": 1.4521490809856914,
+        "event": "transport_closed",
+        "session": 1730758,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.4731476
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.4799754190025851,
+        "event": "session_identified",
+        "session": 1730761,
+        "timestamp": 1798133134.5009742
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.4863046089885756,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730761,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.5073035
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.486321491014678,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730761,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.5073204
+      },
+      {
+        "elapsed": 1.4864074119832367,
+        "event": "transport_closed",
+        "session": 1730761,
+        "source": "client_eof",
+        "timestamp": 1798133134.507406
+      },
+      {
+        "elapsed": 1.4865007780026644,
+        "event": "transport_closed",
+        "session": 1730761,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.5074995
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.514563420030754,
+        "event": "session_identified",
+        "session": 1730766,
+        "timestamp": 1798133134.5355616
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.5216662249877118,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730766,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.542665
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.5216824149829336,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730766,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.542681
+      },
+      {
+        "elapsed": 1.521781612013001,
+        "event": "transport_closed",
+        "session": 1730766,
+        "source": "client_eof",
+        "timestamp": 1798133134.5427802
+      },
+      {
+        "elapsed": 1.5218113980372436,
+        "event": "transport_closed",
+        "session": 1730766,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.5428102
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.5502372829942033,
+        "event": "session_identified",
+        "session": 1730769,
+        "timestamp": 1798133134.571236
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.5556658600107767,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730769,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.5766647
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.5556961370166391,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730769,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.576695
+      },
+      {
+        "elapsed": 1.5557681620121002,
+        "event": "transport_closed",
+        "session": 1730769,
+        "source": "client_eof",
+        "timestamp": 1798133134.576767
+      },
+      {
+        "elapsed": 1.5557877590181306,
+        "event": "transport_closed",
+        "session": 1730769,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.5767865
+      },
+      {
+        "application_name": "",
+        "elapsed": 1.5842178420280106,
+        "event": "session_identified",
+        "session": 1730772,
+        "timestamp": 1798133134.605216
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 1.595247580029536,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730772,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133134.6162462
+      },
+      {
+        "command_tag": null,
+        "elapsed": 1.595267837983556,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730772,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133134.6162667
+      },
+      {
+        "elapsed": 1.5953526379889809,
+        "event": "transport_closed",
+        "session": 1730772,
+        "source": "client_eof",
+        "timestamp": 1798133134.6163516
+      },
+      {
+        "elapsed": 1.5953731859917752,
+        "event": "transport_closed",
+        "session": 1730772,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133134.6163719
+      },
+      {
+        "case": "setup",
+        "component": "api",
+        "elapsed": 2.07826683903113,
+        "event": "workflow_binary_started",
+        "executable": "<run-dir>/workflow-1srfren_/target/debug/api",
+        "features": [
+          "store-test-hooks"
+        ],
+        "sha256": "3ee2c7c97dd8c75b2ac9551b6d38cd9cff1299da884815e7026307cc3947a213",
+        "timestamp": 1798133135.0992649
+      },
+      {
+        "application_name": "",
+        "elapsed": 2.1333111120038666,
+        "event": "session_identified",
+        "session": 1730805,
+        "timestamp": 1798133135.1543097
+      },
+      {
+        "application_name": "",
+        "elapsed": 2.283039406989701,
+        "event": "session_identified",
+        "session": 1730810,
+        "timestamp": 1798133135.3040376
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 2.2881756640272215,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133135.3091745
+      },
+      {
+        "command_tag": null,
+        "elapsed": 2.2882001100224443,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133135.3091989
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 2.294655215984676,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133135.3156538
+      },
+      {
+        "command_tag": null,
+        "elapsed": 2.294672399002593,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133135.3156712
+      },
+      {
+        "command_tag": null,
+        "elapsed": 2.2965233490103856,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133135.3175218
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 2.3525028100120835,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133135.3735015
+      },
+      {
+        "command_tag": null,
+        "elapsed": 2.352519972017035,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133135.373519
+      },
+      {
+        "command_tag": null,
+        "elapsed": 2.352593800984323,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133135.3735926
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 2.3567909820121713,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133135.3777897
+      },
+      {
+        "command_tag": null,
+        "elapsed": 2.3568220700253733,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133135.377821
+      },
+      {
+        "command_tag": null,
+        "elapsed": 2.3569060580339283,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133135.377905
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 2.414356514986139,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133135.4353552
+      },
+      {
+        "command_tag": null,
+        "elapsed": 2.4144216480199248,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133135.4354205
+      },
+      {
+        "elapsed": 2.4240288010332733,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/provider-accounts",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4450276
+      },
+      {
+        "elapsed": 2.4243470189976506,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/provider-accounts",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4453459
+      },
+      {
+        "elapsed": 2.424572382995393,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/tenants/id",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4455712
+      },
+      {
+        "elapsed": 2.424817072984297,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/tenants/id",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4458158
+      },
+      {
+        "elapsed": 2.4250468949903734,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/episodes",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4460456
+      },
+      {
+        "elapsed": 2.4252611880074255,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/episodes",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.44626
+      },
+      {
+        "elapsed": 2.42545371002052,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/episodes/id",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4464524
+      },
+      {
+        "elapsed": 2.4256633539916947,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/episodes/id",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4466622
+      },
+      {
+        "elapsed": 2.4258931259973906,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/episodes/id/actions/retry",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4468918
+      },
+      {
+        "elapsed": 2.4261080599972047,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/episodes/id/actions/retry",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4471068
+      },
+      {
+        "elapsed": 2.426370814035181,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/episodes/id/actions/keep",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4473696
+      },
+      {
+        "elapsed": 2.426672301022336,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/episodes/id/actions/keep",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.447671
+      },
+      {
+        "elapsed": 2.426910398993641,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/address-resolution",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.447909
+      },
+      {
+        "elapsed": 2.4271411930094473,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/address-resolution",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4481401
+      },
+      {
+        "elapsed": 2.4273381730308756,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/machines/id/attachments",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4483368
+      },
+      {
+        "elapsed": 2.427539350988809,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/machines/id/attachments",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.448538
+      },
+      {
+        "elapsed": 2.4277483340119943,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/machines/id/attachments/attachment/actions/release",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.448747
+      },
+      {
+        "elapsed": 2.427975922008045,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/machines/id/attachments/attachment/actions/release",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4489746
+      },
+      {
+        "elapsed": 2.428282228007447,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.449281
+      },
+      {
+        "elapsed": 2.4284896579920314,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4494884
+      },
+      {
+        "elapsed": 2.4286880909930915,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/close",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4496868
+      },
+      {
+        "elapsed": 2.4289041270385496,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/close",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4499028
+      },
+      {
+        "elapsed": 2.429194402997382,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/record-transmission",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4501932
+      },
+      {
+        "elapsed": 2.429413755016867,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/record-transmission",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4504125
+      },
+      {
+        "elapsed": 2.429611406987533,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/revise-deadline",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4506102
+      },
+      {
+        "elapsed": 2.42983221198665,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/revise-deadline",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.450831
+      },
+      {
+        "elapsed": 2.4300375980092213,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/machines/id/actions/record-network-restriction",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4510365
+      },
+      {
+        "elapsed": 2.430241261026822,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/machines/id/actions/record-network-restriction",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4512398
+      },
+      {
+        "elapsed": 2.4304360080277547,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/operations/id/actions/resolve",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4514349
+      },
+      {
+        "elapsed": 2.430634911986999,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/operations/id/actions/resolve",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4516337
+      },
+      {
+        "elapsed": 2.430985290033277,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/deposits/id/actions/attribute",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4519842
+      },
+      {
+        "elapsed": 2.431386555021163,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/deposits/id/actions/attribute",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4523852
+      },
+      {
+        "elapsed": 2.4316221980261616,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/suspend",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.452621
+      },
+      {
+        "elapsed": 2.431883289013058,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/suspend",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4528818
+      },
+      {
+        "elapsed": 2.432101609010715,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/resume",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4531002
+      },
+      {
+        "elapsed": 2.4323152510332875,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/resume",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.453314
+      },
+      {
+        "elapsed": 2.432524614036083,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/assign-provider-account",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4535234
+      },
+      {
+        "elapsed": 2.4327466420363635,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/assign-provider-account",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4537454
+      },
+      {
+        "elapsed": 2.4329616260365583,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/provider-accounts/sim-a/actions/record-status",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4539604
+      },
+      {
+        "elapsed": 2.4332364430301823,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/provider-accounts/sim-a/actions/record-status",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.454235
+      },
+      {
+        "elapsed": 2.4335167899844237,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/provider-accounts/sim-a/actions/record-billing",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4545155
+      },
+      {
+        "elapsed": 2.4337704670033418,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/provider-accounts/sim-a/actions/record-billing",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4547691
+      },
+      {
+        "elapsed": 2.4340771730057895,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/provider-accounts/sim-a/billing",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4550757
+      },
+      {
+        "elapsed": 2.4343946499866433,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/provider-accounts/sim-a/billing",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4553933
+      },
+      {
+        "elapsed": 2.4347175270086154,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/provider-accounts",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4557092
+      },
+      {
+        "elapsed": 2.435132518003229,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/provider-accounts",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4561312
+      },
+      {
+        "elapsed": 2.43537267902866,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/tenants/id",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4563715
+      },
+      {
+        "elapsed": 2.4355871620355174,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/tenants/id",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.456586
+      },
+      {
+        "elapsed": 2.4358030880102888,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/episodes",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.456802
+      },
+      {
+        "elapsed": 2.4361265770276077,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/episodes",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4571254
+      },
+      {
+        "elapsed": 2.4363765770103782,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/episodes/id",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4573753
+      },
+      {
+        "elapsed": 2.436614644015208,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/episodes/id",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4576132
+      },
+      {
+        "elapsed": 2.4369977450114675,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/episodes/id/actions/retry",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4579966
+      },
+      {
+        "elapsed": 2.437410701008048,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/episodes/id/actions/retry",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4584095
+      },
+      {
+        "elapsed": 2.4377938710385934,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/episodes/id/actions/keep",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4587927
+      },
+      {
+        "elapsed": 2.438080110005103,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/episodes/id/actions/keep",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.459079
+      },
+      {
+        "elapsed": 2.438352762022987,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/address-resolution",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4593515
+      },
+      {
+        "elapsed": 2.438702529994771,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/address-resolution",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4597013
+      },
+      {
+        "elapsed": 2.438980131992139,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/machines/id/attachments",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4599788
+      },
+      {
+        "elapsed": 2.439219692023471,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/machines/id/attachments",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4602184
+      },
+      {
+        "elapsed": 2.4394889090326615,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/machines/id/attachments/attachment/actions/release",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4604876
+      },
+      {
+        "elapsed": 2.439799052022863,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/machines/id/attachments/attachment/actions/release",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4607978
+      },
+      {
+        "elapsed": 2.440021088987123,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.46102
+      },
+      {
+        "elapsed": 2.440231715037953,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4612303
+      },
+      {
+        "elapsed": 2.4404348169919103,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/close",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4614336
+      },
+      {
+        "elapsed": 2.440773513983004,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/close",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4617722
+      },
+      {
+        "elapsed": 2.441059191012755,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/record-transmission",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.462058
+      },
+      {
+        "elapsed": 2.441301235987339,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/record-transmission",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4622998
+      },
+      {
+        "elapsed": 2.441517723025754,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/revise-deadline",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4625165
+      },
+      {
+        "elapsed": 2.4417459620162845,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/abuse-cases/id/actions/revise-deadline",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4627445
+      },
+      {
+        "elapsed": 2.4420310180285014,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/machines/id/actions/record-network-restriction",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4630299
+      },
+      {
+        "elapsed": 2.442267823033035,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/machines/id/actions/record-network-restriction",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4632666
+      },
+      {
+        "elapsed": 2.4424802730209194,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/operations/id/actions/resolve",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.463479
+      },
+      {
+        "elapsed": 2.4428691639914177,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/operations/id/actions/resolve",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.463868
+      },
+      {
+        "elapsed": 2.443281038023997,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/deposits/id/actions/attribute",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.46428
+      },
+      {
+        "elapsed": 2.44360230199527,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/deposits/id/actions/attribute",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.464601
+      },
+      {
+        "elapsed": 2.4438645049813204,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/suspend",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4648633
+      },
+      {
+        "elapsed": 2.4441105980076827,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/suspend",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4651093
+      },
+      {
+        "elapsed": 2.444346962030977,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/resume",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4653459
+      },
+      {
+        "elapsed": 2.444635966036003,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/resume",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4656346
+      },
+      {
+        "elapsed": 2.4449147499981336,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/assign-provider-account",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4659135
+      },
+      {
+        "elapsed": 2.445145804027561,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/tenants/id/actions/assign-provider-account",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4661446
+      },
+      {
+        "elapsed": 2.4453584339935333,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/provider-accounts/sim-a/actions/record-status",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4663572
+      },
+      {
+        "elapsed": 2.445573859033175,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/provider-accounts/sim-a/actions/record-status",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4665725
+      },
+      {
+        "elapsed": 2.445790667028632,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/provider-accounts/sim-a/actions/record-billing",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4667895
+      },
+      {
+        "elapsed": 2.4460088670020923,
+        "event": "operator_route_hidden_observed",
+        "method": "POST",
+        "path": "/v1/provider-accounts/sim-a/actions/record-billing",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4670076
+      },
+      {
+        "elapsed": 2.4462137420196086,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/provider-accounts/sim-a/billing",
+        "principal_status": "pending",
+        "query_qualified": false,
+        "status": 404,
+        "timestamp": 1798133135.4672124
+      },
+      {
+        "elapsed": 2.446417596016545,
+        "event": "operator_route_hidden_observed",
+        "method": "GET",
+        "path": "/v1/provider-accounts/sim-a/billing",
+        "principal_status": "pending",
+        "query_qualified": true,
+        "status": 404,
+        "timestamp": 1798133135.4674163
+      },
+      {
+        "application_name": "",
+        "elapsed": 2.485067153000273,
+        "event": "session_identified",
+        "session": 1730823,
+        "timestamp": 1798133135.5060658
+      },
+      {
+        "command_tag": "COMMIT",
+        "elapsed": 2.492279614030849,
+        "event": "protocol_response",
+        "ready_status": null,
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "C",
+        "timestamp": 1798133135.5132785
+      },
+      {
+        "command_tag": null,
+        "elapsed": 2.4923035289975815,
+        "event": "protocol_response",
+        "ready_status": "I",
+        "session": 1730810,
+        "statement_kind": "COMMIT",
+        "tag": "Z",
+        "timestamp": 1798133135.5133023
+      },
+      {
+        "elapsed": 2.5030371799948625,
+        "event": "transport_closed",
+        "session": 1730823,
+        "source": "client_eof",
+        "timestamp": 1798133135.524036
+      },
+      {
+        "elapsed": 2.5030917630065233,
+        "event": "transport_closed",
+        "session": 1730823,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133135.5240903
+      },
+      {
+        "elapsed": 2.50328146899119,
+        "event": "transport_closed",
+        "session": 1730805,
+        "source": "client_eof",
+        "timestamp": 1798133135.52428
+      },
+      {
+        "elapsed": 2.5033303709933534,
+        "event": "transport_closed",
+        "session": 1730810,
+        "source": "client_eof",
+        "timestamp": 1798133135.5243287
+      },
+      {
+        "elapsed": 2.503377620014362,
+        "event": "transport_closed",
+        "session": 1730805,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133135.5243762
+      },
+      {
+        "elapsed": 2.5034357190015726,
+        "event": "transport_closed",
+        "session": 1730810,
+        "source": "server_eof_or_error",
+        "timestamp": 1798133135.5244343
+      },
+      {
+        "component": "api",
+        "elapsed": 2.5114892609999515,
+        "event": "application_trace",
+        "events": [
+          {
+            "at_ns": 861109,
+            "event": "session_admitted",
+            "session": 1730805
+          },
+          {
+            "component": "api",
+            "event": "recovery_startup_decision",
+            "incident": null
+          },
+          {
+            "address": "<loopback>:25904",
+            "event": "api_listening",
+            "parameters": {
+              "account_sweep_seconds": 1,
+              "activation_sats": 100,
+              "admission_capacity": 256,
+              "admission_delay_ms": 50,
+              "admission_validity_seconds": 60,
+              "ceiling_seconds": 3600,
+              "confirmation_depth": 2,
+              "created_limit": 100,
+              "deposit_seconds": 3600,
+              "finality_seconds": 600,
+              "lightning_floor_sats": 1,
+              "listing_age_seconds": 3600,
+              "listing_refresh_seconds": 1800,
+              "onchain_floor_sats": 20,
+              "pending_limit": 64,
+              "rate_interval_ms": 1000,
+              "read_limit": 1000,
+              "receipt_seconds": 86400,
+              "retention_seconds": 86400,
+              "source_concurrency": 2,
+              "spend_limit": 1000000,
+              "tenant_seconds": 10800,
+              "write_limit": 1000
+            }
+          },
+          {
+            "event": "external_entry",
+            "kind": "Rail",
+            "simulator": true
+          },
+          {
+            "correlation_id": "dc557f2b-cc9e-4593-8e89-a498490b049f",
+            "event": "token_request_held"
+          },
+          {
+            "event": "external_entry",
+            "kind": "Rail",
+            "simulator": true
+          },
+          {
+            "correlation_id": "dc557f2b-cc9e-4593-8e89-a498490b049f",
+            "event": "token_issued"
+          },
+          {
+            "correlation_id": "dc557f2b-cc9e-4593-8e89-a498490b049f",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/enrol/token",
+            "status": 200
+          },
+          {
+            "at_ns": 150505155,
+            "event": "session_admitted",
+            "session": 1730810
+          },
+          {
+            "event": "commit_possible_dispatch",
+            "owner": 1,
+            "session": 1730810
+          },
+          {
+            "command_tag": "COMMIT",
+            "diagnostics": [],
+            "event": "commit_classified",
+            "outcome": "acknowledged",
+            "owner": 1,
+            "ready_status": 73,
+            "reason": "Acknowledged",
+            "session": 1730810,
+            "transport_dead": false
+          },
+          {
+            "event": "commit_owner_completed",
+            "owner": 1,
+            "session": 1730810
+          },
+          {
+            "correlation_id": "8d43907f-9985-408f-92e7-5f8ef7cf5986",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/enrol",
+            "status": 200
+          },
+          {
+            "correlation_id": "0e453605-b172-4659-a498-9e9e1e409030",
+            "event": "http_business_begin",
+            "key_digest": "bd1eeed7eb92bb97968718de1944363475d5cc8178f8dfce88f941a88a953972",
+            "tenant": "72287cfe-65c7-4d8a-8a04-918fcca5c941"
+          },
+          {
+            "event": "commit_possible_dispatch",
+            "owner": 2,
+            "session": 1730810
+          },
+          {
+            "command_tag": "COMMIT",
+            "diagnostics": [],
+            "event": "commit_classified",
+            "outcome": "acknowledged",
+            "owner": 2,
+            "ready_status": 73,
+            "reason": "Acknowledged",
+            "session": 1730810,
+            "transport_dead": false
+          },
+          {
+            "event": "commit_owner_completed",
+            "owner": 2,
+            "session": 1730810
+          },
+          {
+            "attempt": 1,
+            "event": "destination_read",
+            "session": 1730805
+          },
+          {
+            "attempt": 1,
+            "event": "destination_exposed",
+            "session": 1730805
+          },
+          {
+            "correlation_id": "0e453605-b172-4659-a498-9e9e1e409030",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/deposits",
+            "status": 200
+          },
+          {
+            "correlation_id": "177d4370-d8fc-4824-90d1-1a574195a203",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/enrol/eca52b37-bf09-484f-8737-fe014e44d0b0",
+            "status": 200
+          },
+          {
+            "event": "external_entry",
+            "kind": "Rail",
+            "simulator": true
+          },
+          {
+            "event": "commit_possible_dispatch",
+            "owner": 3,
+            "session": 1730810
+          },
+          {
+            "command_tag": "COMMIT",
+            "diagnostics": [],
+            "event": "commit_classified",
+            "outcome": "acknowledged",
+            "owner": 3,
+            "ready_status": 73,
+            "reason": "Acknowledged",
+            "session": 1730810,
+            "transport_dead": false
+          },
+          {
+            "event": "commit_owner_completed",
+            "owner": 3,
+            "session": 1730810
+          },
+          {
+            "event": "commit_possible_dispatch",
+            "owner": 4,
+            "session": 1730810
+          },
+          {
+            "command_tag": "COMMIT",
+            "diagnostics": [],
+            "event": "commit_classified",
+            "outcome": "acknowledged",
+            "owner": 4,
+            "ready_status": 73,
+            "reason": "Acknowledged",
+            "session": 1730810,
+            "transport_dead": false
+          },
+          {
+            "event": "commit_owner_completed",
+            "owner": 4,
+            "session": 1730810
+          },
+          {
+            "activated": true,
+            "deposit": "51796a8e-9aa5-41cf-a867-b2adecb606ca",
+            "event": "rail_credit_acknowledged",
+            "rail": "lightning"
+          },
+          {
+            "credit_path": true,
+            "event": "rail_observation_processed",
+            "observation_digest": "6b43d49582e0eb2f7e3a8e485fe06a51940de438c6912449614766abdea03f37"
+          },
+          {
+            "correlation_id": "0a8b2392-3e25-4f16-99d1-6e9059999412",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/enrol/eca52b37-bf09-484f-8737-fe014e44d0b0",
+            "status": 200
+          },
+          {
+            "correlation_id": "605af608-8814-4f8b-b4f1-85bab13756a5",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/providers",
+            "status": 200
+          },
+          {
+            "correlation_id": "f2fd3762-bcb8-43b4-9ea1-01d93b3a28a7",
+            "event": "token_request_held"
+          },
+          {
+            "correlation_id": "f2fd3762-bcb8-43b4-9ea1-01d93b3a28a7",
+            "event": "token_issued"
+          },
+          {
+            "correlation_id": "f2fd3762-bcb8-43b4-9ea1-01d93b3a28a7",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/enrol/token",
+            "status": 200
+          },
+          {
+            "event": "commit_possible_dispatch",
+            "owner": 5,
+            "session": 1730810
+          },
+          {
+            "command_tag": "COMMIT",
+            "diagnostics": [],
+            "event": "commit_classified",
+            "outcome": "acknowledged",
+            "owner": 5,
+            "ready_status": 73,
+            "reason": "Acknowledged",
+            "session": 1730810,
+            "transport_dead": false
+          },
+          {
+            "event": "commit_owner_completed",
+            "owner": 5,
+            "session": 1730810
+          },
+          {
+            "correlation_id": "1aff58ce-4510-47b4-8353-77d01ab9476d",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/enrol",
+            "status": 200
+          },
+          {
+            "correlation_id": "fb7d6b6a-2c0c-4a5e-a224-9b76f00c8acf",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/provider-accounts",
+            "status": 404
+          },
+          {
+            "correlation_id": "8658ef42-6fb3-4ac5-a507-ae142ed20540",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/provider-accounts",
+            "status": 404
+          },
+          {
+            "correlation_id": "ae25ea8a-f4db-47cf-abfc-5d88a6b77ce8",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/tenants/id",
+            "status": 404
+          },
+          {
+            "correlation_id": "fef55404-4b93-46a9-8636-3ce1853fe3d8",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/tenants/id",
+            "status": 404
+          },
+          {
+            "correlation_id": "30304d32-f2e0-44b6-8638-e55837509a83",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/episodes",
+            "status": 404
+          },
+          {
+            "correlation_id": "9d614aad-06da-4ea2-9092-203e70201098",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/episodes",
+            "status": 404
+          },
+          {
+            "correlation_id": "3cdc6b0a-6c19-4ad8-ab0c-cd1da7b4a3e7",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/episodes/id",
+            "status": 404
+          },
+          {
+            "correlation_id": "09981ebd-0645-441e-8338-bf3e61676493",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/episodes/id",
+            "status": 404
+          },
+          {
+            "correlation_id": "af6970a6-faa9-49d3-a25a-1df5f7ab6ef9",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/episodes/id/actions/retry",
+            "status": 404
+          },
+          {
+            "correlation_id": "b6122a54-3512-4bd9-b96e-248be23216f9",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/episodes/id/actions/retry",
+            "status": 404
+          },
+          {
+            "correlation_id": "03cef007-3e79-4b6c-bed0-51205ede31bb",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/episodes/id/actions/keep",
+            "status": 404
+          },
+          {
+            "correlation_id": "a57cb2a5-f9d6-4c74-b299-37ab657cd6df",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/episodes/id/actions/keep",
+            "status": 404
+          },
+          {
+            "correlation_id": "badc542a-cd97-4e30-89d6-40de8263e68d",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/address-resolution",
+            "status": 404
+          },
+          {
+            "correlation_id": "1ead2b12-abd4-4627-9fd2-811356a879ef",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/address-resolution",
+            "status": 404
+          },
+          {
+            "correlation_id": "bcfb92ea-bb55-445d-be47-c485e24dcdd7",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/machines/id/attachments",
+            "status": 404
+          },
+          {
+            "correlation_id": "bdc07941-5e77-47c2-8164-7436ce365090",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/machines/id/attachments",
+            "status": 404
+          },
+          {
+            "correlation_id": "c689f0cb-adab-473f-89c8-6ac250353c6a",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/machines/id/attachments/attachment/actions/release",
+            "status": 404
+          },
+          {
+            "correlation_id": "8dee8c7a-dade-478c-bccb-4547a4eb62bf",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/machines/id/attachments/attachment/actions/release",
+            "status": 404
+          },
+          {
+            "correlation_id": "75c74f6d-f9ca-4e1a-b8b2-49931a30eb7d",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases",
+            "status": 404
+          },
+          {
+            "correlation_id": "0c1c2c01-6513-4f9c-8a42-ee3bc7ddad3e",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases",
+            "status": 404
+          },
+          {
+            "correlation_id": "11438e63-e52a-43a7-8ca6-4fc69c06d949",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/close",
+            "status": 404
+          },
+          {
+            "correlation_id": "82a35980-1903-40c4-8236-2d41d61f9f81",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/close",
+            "status": 404
+          },
+          {
+            "correlation_id": "3821b262-a89e-4e68-8b85-bae26df8bb7f",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/record-transmission",
+            "status": 404
+          },
+          {
+            "correlation_id": "df8a371e-dfcb-4cc9-be6b-093ffbafc934",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/record-transmission",
+            "status": 404
+          },
+          {
+            "correlation_id": "36297255-54d7-4bb0-a9d8-b9cfade2e04f",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/revise-deadline",
+            "status": 404
+          },
+          {
+            "correlation_id": "4f2ddae9-4e65-41dd-b4e2-008a72b7c1e2",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/revise-deadline",
+            "status": 404
+          },
+          {
+            "correlation_id": "fd60800d-9b16-4153-ad7c-04dfd74b5104",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/machines/id/actions/record-network-restriction",
+            "status": 404
+          },
+          {
+            "correlation_id": "aac1a9b6-ad19-4612-b497-bcccad11595d",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/machines/id/actions/record-network-restriction",
+            "status": 404
+          },
+          {
+            "correlation_id": "bd1f1bae-a7f9-4374-891d-4c5d68b20973",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/operations/id/actions/resolve",
+            "status": 404
+          },
+          {
+            "correlation_id": "0ed6ba70-2d30-4ce6-9ce3-e8bfc438c4a7",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/operations/id/actions/resolve",
+            "status": 404
+          },
+          {
+            "correlation_id": "084ca4ce-4147-47ed-898c-9c3a6fef9765",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/deposits/id/actions/attribute",
+            "status": 404
+          },
+          {
+            "correlation_id": "eccbd6bd-9a92-4921-89be-057bbfc59a14",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/deposits/id/actions/attribute",
+            "status": 404
+          },
+          {
+            "correlation_id": "ea3b6315-fc2d-4033-8861-a7a43bf4ce53",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/suspend",
+            "status": 404
+          },
+          {
+            "correlation_id": "3a297bf2-d00d-4f94-9248-dd7b1b2abeb2",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/suspend",
+            "status": 404
+          },
+          {
+            "correlation_id": "876191ee-c7c7-4ac1-80d1-656850c92cbe",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/resume",
+            "status": 404
+          },
+          {
+            "correlation_id": "010a0a30-a5df-4b24-9daf-68f3b95b90db",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/resume",
+            "status": 404
+          },
+          {
+            "correlation_id": "1ced3c95-953e-4c2f-80c3-758312bb2a11",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/assign-provider-account",
+            "status": 404
+          },
+          {
+            "correlation_id": "be1a3986-a002-4dfc-987a-231f48b7c775",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/assign-provider-account",
+            "status": 404
+          },
+          {
+            "correlation_id": "25bf7866-0574-4ebb-b79a-5a14d0a8f52a",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/provider-accounts/sim-a/actions/record-status",
+            "status": 404
+          },
+          {
+            "correlation_id": "6e1791b8-e9b9-47bf-8081-7106ea528ff0",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/provider-accounts/sim-a/actions/record-status",
+            "status": 404
+          },
+          {
+            "correlation_id": "48ce5591-c3c0-4ed4-a27a-a7a63a3fd1cd",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/provider-accounts/sim-a/actions/record-billing",
+            "status": 404
+          },
+          {
+            "correlation_id": "09e8df15-7677-49d6-a3e5-73c077cdc148",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/provider-accounts/sim-a/actions/record-billing",
+            "status": 404
+          },
+          {
+            "correlation_id": "e5b7492a-be84-4803-ac88-1d522d8ad149",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/provider-accounts/sim-a/billing",
+            "status": 404
+          },
+          {
+            "correlation_id": "66673e88-d581-4fd2-8a79-d8bfc94135cb",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/provider-accounts/sim-a/billing",
+            "status": 404
+          },
+          {
+            "correlation_id": "eda26971-1d9d-4b9a-8dc0-2bfe89e0c571",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/provider-accounts",
+            "status": 404
+          },
+          {
+            "correlation_id": "264e4e17-8d66-46b2-b967-96f92329e220",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/provider-accounts",
+            "status": 404
+          },
+          {
+            "correlation_id": "59297764-0bd9-4df3-8f39-4f42690e45a3",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/tenants/id",
+            "status": 404
+          },
+          {
+            "correlation_id": "fc8624ee-083c-49fe-9d4a-bec573fd3e2f",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/tenants/id",
+            "status": 404
+          },
+          {
+            "correlation_id": "7c786d77-806f-47d7-8455-7effc7c313dd",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/episodes",
+            "status": 404
+          },
+          {
+            "correlation_id": "35596662-867d-4c90-9cdf-db6cb95fb0d8",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/episodes",
+            "status": 404
+          },
+          {
+            "correlation_id": "a4118481-0a60-4e6f-8fce-d3ae167bb481",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/episodes/id",
+            "status": 404
+          },
+          {
+            "correlation_id": "872170af-dae9-4487-80db-c61dec494a06",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/episodes/id",
+            "status": 404
+          },
+          {
+            "correlation_id": "e1452b36-ebf8-4a5c-afd6-2a2ef4a441b1",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/episodes/id/actions/retry",
+            "status": 404
+          },
+          {
+            "correlation_id": "7b4e9737-33db-46b0-95f3-d04ae4d1d4a5",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/episodes/id/actions/retry",
+            "status": 404
+          },
+          {
+            "correlation_id": "d54989ce-69df-4b1e-b7b9-1a6260e42a73",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/episodes/id/actions/keep",
+            "status": 404
+          },
+          {
+            "correlation_id": "6c44694b-ae91-430e-9ab1-fa354023771e",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/episodes/id/actions/keep",
+            "status": 404
+          },
+          {
+            "correlation_id": "866c4593-59eb-4d8e-8d94-5519fd98c2e8",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/address-resolution",
+            "status": 404
+          },
+          {
+            "correlation_id": "a77949fb-876b-4857-b3a8-dcb53452b68f",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/address-resolution",
+            "status": 404
+          },
+          {
+            "correlation_id": "0c8a1004-ba7d-496a-b7ca-81941254615b",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/machines/id/attachments",
+            "status": 404
+          },
+          {
+            "correlation_id": "db3743f5-a18a-4101-80aa-51e90123d652",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/machines/id/attachments",
+            "status": 404
+          },
+          {
+            "correlation_id": "6b1f530a-e84c-49fa-ad21-9b828271e3b0",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/machines/id/attachments/attachment/actions/release",
+            "status": 404
+          },
+          {
+            "correlation_id": "948ad85b-1e05-4f27-89ae-b47cfca1f4cf",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/machines/id/attachments/attachment/actions/release",
+            "status": 404
+          },
+          {
+            "correlation_id": "5161c385-99e8-4dc6-8175-9b238c5a3e62",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases",
+            "status": 404
+          },
+          {
+            "correlation_id": "32e84347-3ab1-46f1-a415-33fcd65d5547",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases",
+            "status": 404
+          },
+          {
+            "correlation_id": "88f8efc4-aef2-4885-9b1c-a8424d0a2571",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/close",
+            "status": 404
+          },
+          {
+            "correlation_id": "bf154f43-c57c-49a6-a180-b10fcd4c89e6",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/close",
+            "status": 404
+          },
+          {
+            "correlation_id": "6f6e46b9-6a6b-4042-abc2-c1f341328c77",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/record-transmission",
+            "status": 404
+          },
+          {
+            "correlation_id": "695e0339-2015-4726-a0cd-b3e444439210",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/record-transmission",
+            "status": 404
+          },
+          {
+            "correlation_id": "7a4143f4-b659-426d-bdbc-243a052715c8",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/revise-deadline",
+            "status": 404
+          },
+          {
+            "correlation_id": "c979683c-8e14-4990-8d22-244342f41ab5",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/abuse-cases/id/actions/revise-deadline",
+            "status": 404
+          },
+          {
+            "correlation_id": "8b44cda5-5435-4cb7-8ed2-a7b2bcfde5cd",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/machines/id/actions/record-network-restriction",
+            "status": 404
+          },
+          {
+            "correlation_id": "07730efc-81ae-4989-939d-135866f9e00f",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/machines/id/actions/record-network-restriction",
+            "status": 404
+          },
+          {
+            "correlation_id": "3ea9c1b8-eae2-4550-a868-cb231664f3cf",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/operations/id/actions/resolve",
+            "status": 404
+          },
+          {
+            "correlation_id": "49e05565-221c-4194-9731-208502e76f4b",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/operations/id/actions/resolve",
+            "status": 404
+          },
+          {
+            "correlation_id": "7609b3e0-ec71-4310-bc93-e49ae6d3c3ef",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/deposits/id/actions/attribute",
+            "status": 404
+          },
+          {
+            "correlation_id": "e79bd0c0-c58f-4aa7-ae61-b2981eea9a5d",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/deposits/id/actions/attribute",
+            "status": 404
+          },
+          {
+            "correlation_id": "040e14df-45fa-4fda-8ef4-1fc88ed15e5c",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/suspend",
+            "status": 404
+          },
+          {
+            "correlation_id": "0ce7f611-6eb3-4c84-9bc9-1ccf6ca41a5a",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/suspend",
+            "status": 404
+          },
+          {
+            "correlation_id": "0bc1c308-6894-4bc4-b8ab-8c667caeac35",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/resume",
+            "status": 404
+          },
+          {
+            "correlation_id": "6ae2d17a-c0c2-454c-a776-5e153000a8aa",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/resume",
+            "status": 404
+          },
+          {
+            "correlation_id": "2df1199f-c6ef-462f-ad69-7727cbc17015",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/assign-provider-account",
+            "status": 404
+          },
+          {
+            "correlation_id": "03377c4f-8984-400e-9c27-8761604e3ee2",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/tenants/id/actions/assign-provider-account",
+            "status": 404
+          },
+          {
+            "correlation_id": "5b749e15-4ed6-4cb6-a1ce-10df875db5ee",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/provider-accounts/sim-a/actions/record-status",
+            "status": 404
+          },
+          {
+            "correlation_id": "24d4b644-69a8-43e6-a5f4-37fbf776e16e",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/provider-accounts/sim-a/actions/record-status",
+            "status": 404
+          },
+          {
+            "correlation_id": "4721ad57-13a0-47aa-ba20-a7a6aaa7e875",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/provider-accounts/sim-a/actions/record-billing",
+            "status": 404
+          },
+          {
+            "correlation_id": "15ac18e4-d64b-47a4-a6be-a317a09ad69f",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/provider-accounts/sim-a/actions/record-billing",
+            "status": 404
+          },
+          {
+            "correlation_id": "37580011-02f9-4df5-861b-0c938215812c",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/provider-accounts/sim-a/billing",
+            "status": 404
+          },
+          {
+            "correlation_id": "e5532bb0-9474-4d33-adb2-8b2768505f9f",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/provider-accounts/sim-a/billing",
+            "status": 404
+          },
+          {
+            "correlation_id": "8c66665a-4a53-41ec-a192-dab0e225528b",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/providers",
+            "status": 200
+          },
+          {
+            "correlation_id": "28eaa6ae-7a33-418a-9dfc-95d8854a09f6",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/providers/sim-a/offers",
+            "status": 200
+          },
+          {
+            "correlation_id": "c8a3e5cf-bf47-4b92-ae20-69b919d27210",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/balance",
+            "status": 200
+          },
+          {
+            "at_ns": 352772181,
+            "event": "session_admitted",
+            "session": 1730823
+          },
+          {
+            "correlation_id": "bf43caf2-831c-4f4d-a95d-8818c9a928f6",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/machines",
+            "status": 200
+          },
+          {
+            "event": "external_entry",
+            "kind": "Rail",
+            "simulator": true
+          },
+          {
+            "event": "commit_possible_dispatch",
+            "owner": 6,
+            "session": 1730810
+          },
+          {
+            "command_tag": "COMMIT",
+            "diagnostics": [],
+            "event": "commit_classified",
+            "outcome": "acknowledged",
+            "owner": 6,
+            "ready_status": 73,
+            "reason": "Acknowledged",
+            "session": 1730810,
+            "transport_dead": false
+          },
+          {
+            "event": "commit_owner_completed",
+            "owner": 6,
+            "session": 1730810
+          },
+          {
+            "correlation_id": "992ce0f6-0db7-4fb4-a73e-cd1efe5c1489",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/operations",
+            "status": 200
+          },
+          {
+            "correlation_id": "a8a91be5-8124-4292-8500-bfd5aa26b480",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/abuse-cases",
+            "status": 501
+          },
+          {
+            "correlation_id": "5b8320a4-b1b8-4cf4-ba6a-bfb91831e04b",
+            "event": "http_response",
+            "method": "POST",
+            "path": "/v1/machines/id/actions/power",
+            "status": 501
+          },
+          {
+            "correlation_id": "427e19da-41a4-4fa4-9597-a13c5b65610a",
+            "event": "http_response",
+            "method": "GET",
+            "path": "/v1/abuse-cases",
+            "status": 403
+          },
+          {
+            "correlation_id": "a226c6df-3cea-441c-a717-fb6cc194c62c",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/provider-accounts",
+            "status": 404
+          },
+          {
+            "correlation_id": "b71f711c-23a4-4866-96b8-b9aa35cbb8de",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/tenants/id",
+            "status": 404
+          },
+          {
+            "correlation_id": "ebc75eab-daa0-4626-9811-1f3e54924fde",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/episodes",
+            "status": 404
+          },
+          {
+            "correlation_id": "e92a5122-7434-493d-ba34-4a1979e30cdc",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/episodes/id",
+            "status": 404
+          },
+          {
+            "correlation_id": "72f659e8-3db5-425d-a0a6-e319752b3f3f",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/episodes/id/actions/retry",
+            "status": 404
+          },
+          {
+            "correlation_id": "f63e5dcb-1043-40ab-b3bd-2810a906f563",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/episodes/id/actions/keep",
+            "status": 404
+          },
+          {
+            "correlation_id": "84f975c9-6619-48bb-8bf3-272baf2c800d",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/address-resolution",
+            "status": 404
+          },
+          {
+            "correlation_id": "21ebb66c-e202-4bf6-afba-396d970237af",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/machines/id/attachments",
+            "status": 404
+          },
+          {
+            "correlation_id": "0bb92ddc-c321-4e34-a0b9-d3f1c741a826",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/machines/id/attachments/attachment/actions/release",
+            "status": 404
+          },
+          {
+            "correlation_id": "19af29fb-6406-48ce-8bd6-7e3adad224ac",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/abuse-cases",
+            "status": 404
+          },
+          {
+            "correlation_id": "2ee2c9c0-cc20-44f5-8038-3a83d51606bd",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/abuse-cases/id/actions/close",
+            "status": 404
+          },
+          {
+            "correlation_id": "0bdf952a-9f4b-4b7e-aa34-8f7ec9294d02",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/abuse-cases/id/actions/record-transmission",
+            "status": 404
+          },
+          {
+            "correlation_id": "565ea3f0-472c-475c-9ce1-154f516b1d10",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/abuse-cases/id/actions/revise-deadline",
+            "status": 404
+          },
+          {
+            "correlation_id": "633cdd43-7a43-4476-a5a0-2405148bfd40",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/machines/id/actions/record-network-restriction",
+            "status": 404
+          },
+          {
+            "correlation_id": "6281b4b2-31f3-42bb-92ac-e16a97ebff8f",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/operations/id/actions/resolve",
+            "status": 404
+          },
+          {
+            "correlation_id": "fd5e547b-afa6-4515-b0af-dafa036fd17d",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/deposits/id/actions/attribute",
+            "status": 404
+          },
+          {
+            "correlation_id": "1aa0b2df-ee18-45e8-924d-29e4c9d13498",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/tenants/id/actions/suspend",
+            "status": 404
+          },
+          {
+            "correlation_id": "4efaf500-8e45-41fd-990f-b0f1d559cfcf",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/tenants/id/actions/resume",
+            "status": 404
+          },
+          {
+            "correlation_id": "7ad44cb2-088a-4304-a057-15c033569500",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/tenants/id/actions/assign-provider-account",
+            "status": 404
+          },
+          {
+            "correlation_id": "c161051e-3b99-4ee8-ac39-3a0dfcf6148e",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/provider-accounts/sim-a/actions/record-status",
+            "status": 404
+          },
+          {
+            "correlation_id": "e4560ccb-dccf-432a-9a07-ba09d981fc76",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/provider-accounts/sim-a/actions/record-billing",
+            "status": 404
+          },
+          {
+            "correlation_id": "84a6beb9-0b54-4722-98ab-f2803230e20c",
+            "event": "http_response",
+            "method": "OPTIONS",
+            "path": "/v1/provider-accounts/sim-a/billing",
+            "status": 404
+          }
+        ],
+        "path": "<run-dir>/workflow-1srfren_/api-0.stdout",
+        "sha256": "862d2c6f25651008ffa063a87be2ec3bf4d5a5f835eb0328d5de8db2784138fe",
+        "timestamp": 1798133135.5324879
+      },
+      {
+        "elapsed": 2.5117344920290634,
+        "event": "independent_simulator_evidence",
+        "records": [],
+        "sha256": null,
+        "simulator_kind": "provider",
+        "timestamp": 1798133135.5327332
+      },
+      {
+        "elapsed": 2.5118682039901614,
+        "event": "simulator_request_timing",
+        "lines": 3,
+        "path": "<run-dir>/workflow-1srfren_/provider/timing.jsonl",
+        "requests": [],
+        "sha256": "e98c9f9f376f9db74e440583bec4d5194034a67769f9ff3929dbb7f4431a4208",
+        "simulator_kind": "provider",
+        "timestamp": 1798133135.5328667
+      },
+      {
+        "elapsed": 2.5119328150176443,
+        "event": "independent_simulator_evidence",
+        "records": [
+          {
+            "monotonic_ns": 413966220723155,
+            "sequence": 3,
+            "stage": "rail_observation",
+            "timestamp": 1798133135.3264022,
+            "value": {
+              "amount_sats": 115,
+              "destination": "TEST/SIMULATOR/NONPAYABLE/LIGHTNING/51796a8e-9aa5-41cf-a867-b2adecb606ca/EXPIRES/1798136735",
+              "payment_hash": "72ff8ed2b36340a9a1085e1dbe30c1d25d96a53bac20b94345233de6e156f242",
+              "preimage_known": true,
+              "rail": "lightning",
+              "settled": true,
+              "settled_at": "2026-12-24T17:25:35Z"
+            }
+          }
+        ],
+        "sha256": "c80fbcc8797353a42edc5d3e78a50610ca1a52cc8116f6f9a42d0263e43243a9",
+        "simulator_kind": "rail",
+        "timestamp": 1798133135.5329316
+      },
+      {
+        "elapsed": 2.5119920870056376,
+        "event": "simulator_request_timing",
+        "lines": 6,
+        "path": "<run-dir>/workflow-1srfren_/rail/timing.jsonl",
+        "requests": [
+          {
+            "accepted_ns": 413966056521318,
+            "accepted_unix_ns": 1798133135162201743,
+            "closed_ns": 413966057340268,
+            "handler_ns": 413966056985591,
+            "journal": [
+              {
+                "called_ns": 413966057104344,
+                "locked_ns": 413966057107430,
+                "sequence": 1,
+                "stage": "settlements_requested",
+                "synced_ns": 413966057201847,
+                "written_ns": 413966057201847
+              }
+            ],
+            "method": "GET",
+            "path": "/settlements",
+            "reply": [
+              {
+                "after": 1,
+                "delivered": true,
+                "finished_ns": 413966057315150,
+                "http_status": 200,
+                "started_ns": 413966057221785
+              }
+            ]
+          },
+          {
+            "accepted_ns": 413966161264764,
+            "accepted_unix_ns": 1798133135266944798,
+            "closed_ns": 413966161832601,
+            "handler_ns": 413966161597329,
+            "journal": [
+              {
+                "called_ns": 413966161668683,
+                "locked_ns": 413966161670005,
+                "sequence": 2,
+                "stage": "settlements_requested",
+                "synced_ns": 413966161721041,
+                "written_ns": 413966161721041
+              }
+            ],
+            "method": "GET",
+            "path": "/settlements",
+            "reply": [
+              {
+                "after": 1,
+                "delivered": true,
+                "finished_ns": 413966161810710,
+                "http_status": 200,
+                "started_ns": 413966161732563
+              }
+            ]
+          },
+          {
+            "accepted_ns": 413966219265655,
+            "accepted_unix_ns": 1798133135324945529,
+            "closed_ns": 413966220893145,
+            "handler_ns": 413966219482363,
+            "journal": [
+              {
+                "called_ns": 413966220719779,
+                "fsync_started_ns": 413966220805831,
+                "locked_ns": 413966220723155,
+                "sequence": 3,
+                "stage": "rail_observation",
+                "synced_ns": 413966220808376,
+                "written_ns": 413966220789721
+              }
+            ],
+            "method": "POST",
+            "path": "/control",
+            "reply": [
+              {
+                "after": 1,
+                "delivered": true,
+                "finished_ns": 413966220872616,
+                "http_status": 200,
+                "started_ns": 413966220815068
+              }
+            ]
+          },
+          {
+            "accepted_ns": 413966265220739,
+            "accepted_unix_ns": 1798133135370900382,
+            "closed_ns": 413966265708726,
+            "handler_ns": 413966265484985,
+            "journal": [
+              {
+                "called_ns": 413966265549867,
+                "locked_ns": 413966265551170,
+                "sequence": 4,
+                "stage": "settlements_requested",
+                "synced_ns": 413966265605702,
+                "written_ns": 413966265605702
+              }
+            ],
+            "method": "GET",
+            "path": "/settlements",
+            "reply": [
+              {
+                "after": 1,
+                "delivered": true,
+                "finished_ns": 413966265689730,
+                "http_status": 200,
+                "started_ns": 413966265618506
+              }
+            ]
+          },
+          {
+            "accepted_ns": 413966405862359,
+            "accepted_unix_ns": 1798133135511541992,
+            "closed_ns": 413966406381345,
+            "handler_ns": 413966406169015,
+            "journal": [
+              {
+                "called_ns": 413966406248535,
+                "locked_ns": 413966406249677,
+                "sequence": 5,
+                "stage": "settlements_requested",
+                "synced_ns": 413966406294321,
+                "written_ns": 413966406294321
+              }
+            ],
+            "method": "GET",
+            "path": "/settlements",
+            "reply": [
+              {
+                "after": 1,
+                "delivered": true,
+                "finished_ns": 413966406362038,
+                "http_status": 200,
+                "started_ns": 413966406302607
+              }
+            ]
+          }
+        ],
+        "sha256": "7531bca46f6795ec54928236ee68ce8dacf18e19de2a93dd3607932bd0d4e391",
+        "simulator_kind": "rail",
+        "timestamp": 1798133135.532991
+      },
+      {
+        "count": 3,
+        "elapsed": 2.5120242970297113,
+        "event": "workflow_children_reaped",
+        "timestamp": 1798133135.5330229
+      },
+      {
+        "elapsed": 2.5120901410118677,
+        "event": "transport_closed",
+        "session": 1730716,
+        "source": "harness",
+        "timestamp": 1798133135.533089
+      },
+      {
+        "elapsed": 2.5121083650155924,
+        "event": "transport_closed",
+        "session": 1730720,
+        "source": "harness",
+        "timestamp": 1798133135.5331073
+      },
+      {
+        "elapsed": 2.5121216300176457,
+        "event": "transport_closed",
+        "session": 1730723,
+        "source": "harness",
+        "timestamp": 1798133135.5331204
+      },
+      {
+        "elapsed": 2.5121334720170125,
+        "event": "transport_closed",
+        "session": 1730728,
+        "source": "harness",
+        "timestamp": 1798133135.5331323
+      },
+      {
+        "elapsed": 2.5121448340360075,
+        "event": "transport_closed",
+        "session": 1730731,
+        "source": "harness",
+        "timestamp": 1798133135.5331435
+      },
+      {
+        "elapsed": 2.5121558450045995,
+        "event": "transport_closed",
+        "session": 1730734,
+        "source": "harness",
+        "timestamp": 1798133135.5331545
+      },
+      {
+        "elapsed": 2.5121668549836613,
+        "event": "transport_closed",
+        "session": 1730737,
+        "source": "harness",
+        "timestamp": 1798133135.5331655
+      },
+      {
+        "elapsed": 2.5121775650186464,
+        "event": "transport_closed",
+        "session": 1730740,
+        "source": "harness",
+        "timestamp": 1798133135.5331764
+      },
+      {
+        "elapsed": 2.5121885759872384,
+        "event": "transport_closed",
+        "session": 1730743,
+        "source": "harness",
+        "timestamp": 1798133135.5331874
+      },
+      {
+        "elapsed": 2.5121993960347027,
+        "event": "transport_closed",
+        "session": 1730746,
+        "source": "harness",
+        "timestamp": 1798133135.533198
+      },
+      {
+        "elapsed": 2.512209866021294,
+        "event": "transport_closed",
+        "session": 1730749,
+        "source": "harness",
+        "timestamp": 1798133135.5332086
+      },
+      {
+        "elapsed": 2.5122202759957872,
+        "event": "transport_closed",
+        "session": 1730752,
+        "source": "harness",
+        "timestamp": 1798133135.533219
+      },
+      {
+        "elapsed": 2.5122314670006745,
+        "event": "transport_closed",
+        "session": 1730755,
+        "source": "harness",
+        "timestamp": 1798133135.5332303
+      },
+      {
+        "elapsed": 2.5122422170243226,
+        "event": "transport_closed",
+        "session": 1730758,
+        "source": "harness",
+        "timestamp": 1798133135.533241
+      },
+      {
+        "elapsed": 2.51225275703473,
+        "event": "transport_closed",
+        "session": 1730761,
+        "source": "harness",
+        "timestamp": 1798133135.5332515
+      },
+      {
+        "elapsed": 2.5122638079919852,
+        "event": "transport_closed",
+        "session": 1730766,
+        "source": "harness",
+        "timestamp": 1798133135.5332625
+      },
+      {
+        "elapsed": 2.5122741570230573,
+        "event": "transport_closed",
+        "session": 1730769,
+        "source": "harness",
+        "timestamp": 1798133135.533273
+      },
+      {
+        "elapsed": 2.512285457982216,
+        "event": "transport_closed",
+        "session": 1730772,
+        "source": "harness",
+        "timestamp": 1798133135.5332844
+      },
+      {
+        "elapsed": 2.5122960379812866,
+        "event": "transport_closed",
+        "session": 1730805,
+        "source": "harness",
+        "timestamp": 1798133135.533295
+      },
+      {
+        "elapsed": 2.5123063070350327,
+        "event": "transport_closed",
+        "session": 1730810,
+        "source": "harness",
+        "timestamp": 1798133135.5333052
+      },
+      {
+        "elapsed": 2.512316746986471,
+        "event": "transport_closed",
+        "session": 1730823,
+        "source": "harness",
+        "timestamp": 1798133135.5333157
+      },
+      {
+        "cancel_requests": 0,
+        "elapsed": 2.6584235730115324,
+        "event": "proxy_cleanup",
+        "timestamp": 1798133135.679422
+      },
+      {
+        "elapsed": 2.759971870982554,
+        "event": "server_stopped",
+        "exit_status": 0,
+        "mode": "fast",
+        "node": "primary",
+        "timestamp": 1798133135.7809706
+      },
+      {
+        "elapsed": 2.861254249000922,
+        "event": "server_stopped",
+        "exit_status": 0,
+        "mode": "fast",
+        "node": "standby",
+        "timestamp": 1798133135.8822525
+      },
+      {
+        "elapsed": 2.863841033016797,
+        "event": "cleanup_removed",
+        "path": "<run-dir>/workflow-1srfren_/archive",
+        "timestamp": 1798133135.8848395
+      },
+      {
+        "elapsed": 2.8718108980101533,
+        "event": "cleanup_removed",
+        "path": "<run-dir>/workflow-1srfren_/primary",
+        "timestamp": 1798133135.8928096
+      },
+      {
+        "elapsed": 2.8791232359944843,
+        "event": "cleanup_removed",
+        "path": "<run-dir>/workflow-1srfren_/standby",
+        "timestamp": 1798133135.900122
+      },
+      {
+        "elapsed": 2.8792221220210195,
+        "event": "cleanup_removed",
+        "path": "<run-dir>/workflow-1srfren_/target",
+        "timestamp": 1798133135.9002209
+      },
+      {
+        "elapsed": 2.8792974530369975,
+        "event": "allocation_released",
+        "ports": [
+          25900,
+          25901,
+          25902,
+          25903,
+          25904,
+          25905,
+          25906,
+          25907,
+          25908,
+          25909
+        ],
+        "timestamp": 1798133135.9002962
+      },
+      {
+        "elapsed": 2.8793161989888176,
+        "errors": [],
+        "event": "cleanup_complete",
+        "raw_evidence": "<run-dir>/workflow-1srfren_",
+        "result": "pass",
+        "timestamp": 1798133135.9003148
+      }
+    ],
+    "external_provider_rail_evidence": "simulator only; no real effects",
+    "implementation_commit": "df312dfffbe1153d5962d30c92b2fe529b8c9ca3",
+    "limitations": [
+      "local processes only; no separate-host durability or fencing proof",
+      "no product recovery incidents; W6 simulator reconciliation only; no general meter or production alarms",
+      "DB-10 full saturation: not run (W8)"
+    ],
+    "raw_evidence": "<run-dir>/workflow-1srfren_",
+    "result": "pass",
+    "scenarios": [
+      {
+        "customer_requests": 88,
+        "result": "pass",
+        "test": "W4-complete-operator-hiding"
+      }
+    ],
+    "seed": 20261105,
+    "source_dirty": false,
+    "source_files": {
+      ".beads/.gitignore": "221240883b7cbe840d3da253e015f25b0909f2da7847c4cb47e958c31b52045d",
+      ".beads/config.yaml": "d4be24ed70eef0aa79e4fee1f615515602d86dc93789b1abae62bbc8032f1764",
+      ".beads/issues.jsonl": "44590eea0e6459cf387bba9c7bd8d1b922151fe154beb002b6c542546f2a979e",
+      ".beads/metadata.json": "cb62a60cf62c180a3cf6bb59a13f4e3a4ddf63f45a6a4da2befaa0e7c84cd252",
+      ".gitattributes": "4346868f1ec52a094b19a98575a20cf804d7442c68645d13a91f1cacf2eb29a0",
+      ".github/dependabot.yml": "eedbb7665c5d3b0a9a370a02263f0b9679754031e830ed693dc8d09db65f5be9",
+      ".github/workflows/ci.yml": "b52fd700d1508090e95f21d038e8467d797f390cfc22b6c3fb3201d32f563404",
+      ".gitignore": "c7a9d3c4bfb5c24d48c2305b2979bbc587b7bca7fc5645b355a9a853b10e0529",
+      "<redacted> 13": "<redacted>",
+      "<redacted> 38": "<redacted>",
+      "<redacted> 41": "<redacted>",
+      "<redacted> 42": "<redacted>",
+      "<redacted> 43": "<redacted>",
+      "<redacted> 44": "<redacted>",
+      "AGENTS.md": "3d31f1fc55bac309e2fac72b2cbcc67137b3da0353d5e2f39d096bab0e612032",
+      "Cargo.lock": "79b89fe85d2f4e5e9d62b1930ccbdad9cafa14a6f9555bada38c1c6b5d847575",
+      "Cargo.toml": "5a7d2f905ca63d0f2a965e3e689014c81d7623dee13337df9f6d888a4f6e6db0",
+      "README.md": "15221084f5717f90f682471ce844db177b950a3b035dc43f56177a955934572b",
+      "crates/provisiond-guard-ffi/Cargo.toml": "bfe0174351b64187a977ab4a3551d0f59679949aa2fb6074a34a5773f7bfd590",
+      "crates/provisiond-guard-ffi/build.rs": "a1d9c346058e8ff9ee9b1092fa6743591f7f58a6d55f0660eb503b5bb7ec8997",
+      "crates/provisiond-guard-ffi/src/lib.rs": "16ed7826d272b47d4b7b75fc820d24ecd2864328792700f19a6bb8a6d2eaabb3",
+      "crates/provisiond-guard-ffi/src/owner.rs": "c5d198ae9f6f7c4ab4da25ec46bfe6581d9c6e1e0abe63124901793a4d2fce8c",
+      "crates/provisiond-guard-ffi/src/wire.rs": "439356a4c439047a6bad9dfc8a8acfe7fa259751326d1be12283613f630c0884",
+      "crates/provisiond-guard-ffi/tests/cold_start.rs": "76b396520d51d94e121202619239b1dcf0d052cb29acd014060bb9cd8b39c162",
+      "crates/provisiond-guard-ffi/tests/parity.rs": "eb32d6f7c384310cd92e5dd01b3aca2e466fb415881d403c563f1bd56038bedb",
+      "crates/provisiond-guard-ffi/tests/safety.rs": "be87a5b43f4b75111cbbf7c7d7b4263ce3cf5b8cb60471a118d0fdb551eb962f",
+      "deploy/systemd/provisiond-api@.service": "56852583284411733a27a5cb8c124af81415439ec311a16a50b91377bb4d5dc2",
+      "deploy/systemd/provisiond-engine@.service": "889a4a11555184ceab0bc57b29cc3042707cb017cb171bb9b576cf002a567463",
+      "docs/conformance-map.md": "16d462707d43bd3af63a59163f7b54e9316edf2d01a19c4c9f31e2285e383a3f",
+      "docs/decisions.md": "827826f610943a7a6ea4ee98bfc06ea20c43b15eb42c9c5dcdfea4a744f53644",
+      "docs/exposure.md": "d63c0621195777f38d0d8302a9bdc26446d647426d016205299ac5fce319fc37",
+      "docs/launch-gate.md": "c33953bc175809518e3a3e41a2c66867111384cec4c235b51241f905913dc468",
+      "docs/local-prototype.md": "f64e676bade22db11579dba3187743209019978f99970652d7b8789ed2b7c72d",
+      "docs/open-items.md": "4eb8a8504daa3dd2d02a534b18ba99cbc0f58aa96feb8462df5eb2a15565cd34",
+      "docs/rate-feed-proposal.md": "9509829d13e882429a3194f78ac558704b5e1b2f3fca4872dc2361dfdd8de389",
+      "docs/recovery.md": "aeaba766c1bbdc9bc51145768da62fd094fdd5dd271d4f25529a2793efab4d49",
+      "docs/release.md": "c4e48c31c0f0f5c5ab57a04ec2788af7516a5d147f5d33cd0c92797e7514c582",
+      "docs/runbook.md": "af690d93f2cad3884f7a3abf418ec3430b6b7ef385ba9f73a107a4f611fa2e97",
+      "docs/scope.md": "90f9d90cdd493f68fbc51069ccf82fbbc883a59704228f5643c387c8fbed76dd",
+      "docs/testing.md": "dab3b87aaa9d0589ac79d34c30abfa0380a5bea583c031807831e1a1052dffd9",
+      "flake.lock": "859b34962b11f1e85bdb97add8c34f37a74262cb689ff78a9501a0b7d067eb13",
+      "flake.nix": "dca3d4679720b696d3da93faf95ebe5c9495eabf1671586ec25be4cc7b55bd9b",
+      "lean/GuardFfi/provisiond_guard.h": "ef9aafc9eb7842baa39af7e8fc53c33356db6a00b02b9770c1a659a170aec76e",
+      "lean/GuardFfi/shim.c": "6566d51902e8467762ce22a4227479ce3d74370cc4f545eb0481e0b23a1ad660",
+      "lean/lake-manifest.json": "9d3ad8e89ef96d0bbe11406d3a962bf8810d6b946ed7109617c272ab141d51d1",
+      "lean/lakefile.toml": "e2b46ab51807e1fcb98dbbe3524e69cdd86698640fbf2445e9bac81398e4bd96",
+      "lean/lean-toolchain": "54727eec5cba149c18842e6deb5c41b369d66455c93ce135d7d5347c782b2325",
+      "lean/sources.sha256": "dc78dbab33be411861f4bf1d2fe28054481588800086938488a7ba6bc5cdcc35",
+      "migrations/0001-core.sql": "857e69cfe049b230f3441f9b547e8ed3ee0fd65d6ec0b7f58893be097ecbba89",
+      "migrations/0002-local-service.sql": "12895278c7c36936bd9435b390d6e555715c1f9aa4072060be51af790f2c394d",
+      "migrations/0003-reconciliation.sql": "1c2a2ad0105f8923b5e122e6e5f9cd63af055efb3892fd51173f1d14eaa5434f",
+      "migrations/0004-recovery.sql": "5019db427cb7026b907e7ce5d921ff609ad25dfaf5966d048337ee0d98413e0e",
+      "migrations/0005-offline-release.sql": "60d285cea86a849baec5e66912153bfc88ad6a6bfb4cea76886b34e3e8b99d54",
+      "migrations/0006-deposit-expiry-index.sql": "b3c4ac13a630861f12e9e27ed03ec943b6b068f833905cca60ee57bf6467d09e",
+      "migrations/0007-pay-first-steps.sql": "1e8a0a67b959696d331eef090d8e4ee7f66ce58da991abd618c844fa444c4bb2",
+      "migrations/0008-pay-first-attribution.sql": "171eedc6c438820a0e7cbfcb527d9689b3c5283e87be591801d78c322a10bb3c",
+      "migrations/0009-pay-first-evidence.sql": "e19a96477e3a3b6bfe73170a78074f3067d0d53d019a73da75d430a3b3e0f2fa",
+      "migrations/0010-pilot-spend-ceilings.sql": "d358a0fa2a0759fb87b55921edec28fbfdd260fd96836d67b699f66fc2965556",
+      "migrations/0011-confirmed-pay-first-payees.sql": "9a0b637780798646fd008b75fa986a87d583731f98f92aec8906d2f9f51f553e",
+      "migrations/0012-provider-billing.sql": "85ee40d442be2fdc8dd46445d1e9c7862707bedbe04bf50129dd83d1ded42f56",
+      "migrations/0013-store-backed-cleanup.sql": "de010572dc50ba68dbe6cc10eab38fb67c49652b8645fb67bb69832554eaf1d9",
+      "migrations/0014-recorded-authentication-stop.sql": "dfa9a30e40ae4f32bc3aeabc9b85c8e18cca78d50b8e1e741805dea643da15b1",
+      "migrations/0015-recovery-attestations.sql": "84f6cc817ff3f7dadb15388dc2cd6d5477bcaefa6f2c22c9920b8341d0e8f78c",
+      "migrations/0016-exact-clamp-remainder.sql": "36ddd97adc65b05644cb81d653e3facbbc7513ffb2676c3770e460e930546cfb",
+      "migrations/0017-solvency-halt-default.sql": "400622563e56fdb4ed4e09e3e715020560278b92fa59670a744badfdd543f2a8",
+      "migrations/0018-exact-native-cost.sql": "3c51dff485e12203f52bf3f99d343f0140024818579baef04fc4339848a7f6ee",
+      "spec-lock.json": "ee6a61d0eaf8bf214cb29df21bc76a5e2080a1924d0c9c0478af6575c82d00f7",
+      "src/api/accounts.rs": "eb032f3c7391024ea1904a34ab1404f940ae9a9cb74663a9123a0180d8b7dd84",
+      "src/api/audit.rs": "a45362e97ed996f32aa88f4ebd94cad31887d724078816360702bfc4a81e84d7",
+      "src/api/billing.rs": "47634b5314f51994367395f804ffa74409913a1baaa1c8c7cb6a66e360540c5b",
+      "src/api/catalogue.rs": "26afb053c74caf65f6550e5b00866610cb76f112b2f57e7523b03e877b8ff4c7",
+      "src/api/correlation.rs": "480db3fd261b2f32701c2f36a1a39943174aa7552bfa23df2c5e41c2277dc3e5",
+      "src/api/funding.rs": "340636f27aca432ca493b5c684c3d838f1ddf055d000a88d74cd25d441f7eff0",
+      "src/api/mod.rs": "f778ff5f5c6e4050ad874025be53d1e86eee3aca0c777464e435fce07b11b791",
+      "src/api/operator.rs": "0dda4bdf2fe69c5935309859bb5e5b9de6ac182a3ffd61c6947068d673253c42",
+      "src/api/selection.rs": "f4fede48acb78363056d2dc5e8a94b2640003d2567dabd18ffb3afbd1206d898",
+      "src/auth.rs": "59971096fae2538c9bc8c1cae09add47b04cf8844db9208d0631808d6a66f481",
+      "src/bin/api.rs": "03fe39a3a616d55afc1fe3742120a39b2c2b32a49e9dfec85782388bc8e5a57d",
+      "src/bin/engine.rs": "2204bb9d840823ff785042a5c8da477df38ea90ebe6db70eeb3c18255d579e1f",
+      "src/bin/migrate.rs": "9c21afe67b313026a4d0157125b3930eac12db210a90a91e4d9bc6b61c39d203",
+      "src/bin/recovery.rs": "d74035affeb80b87d1b3c9f3dcf708986e6483d1f9794cb9b104c22390e4bf56",
+      "src/engine.rs": "730f40dc4173fc45397f9a2db3e33db130b2a8c71edd898d5faacc022cbee02d",
+      "src/engine/alarms.rs": "f820eaca97885931eb368f266ddae34c408e4629e064424e1f731e391c489b29",
+      "src/engine/credentials.rs": "ce87df59bbdb6f66a47cdeb8b66b9e601bed77b4da5773820e6ece033426568e",
+      "src/engine/deletion.rs": "cac28083f196f48351e5dd652d07de03ad328878e39609b173cd84f4a4d3bec5",
+      "src/engine/dispatch.rs": "bae025dc9d7b8b08bad4d304b276956b0263f17d67e169ef60d2a878d70d72bc",
+      "src/engine/listing.rs": "0d1cc6e4ebc9aa5839ff5ca562b2330e968e51843c66c0d6fabb9952626473ee",
+      "src/engine/pay_first.rs": "6d81e33c509ac39daaa5caf75b961d282e18f67221fc4f5f6fd4f0beaef6b87a",
+      "src/engine/pay_first/deletion.rs": "228877d76dd88d6279fea6e9e193be3f53109ec9ab8d494e12d73425f9e2d617",
+      "src/engine/pay_first/resolution.rs": "0dd7884404d88eb43267a0a1cdb7a3e979bdebf5a20bb854d8e98f34ac0511b0",
+      "src/engine/pay_first/tests.rs": "85c382ebfdd1f4a13e466086835cc53b7bcaf9f96a4457bf86124a4914b89e79",
+      "src/engine/reconciliation.rs": "d71a85e31fc29cc60fdd67d005165c660ce53dfe466c30068f9bed9f59577a86",
+      "src/engine/startup.rs": "f53b43582572de944cc800673db68ba785a23c1d9218229dc628d0ea5d258e80",
+      "src/entry.rs": "04e3d13f0172d6ac2750520789355be0fc3994cc43e9fef29eeb588029cdfdb9",
+      "src/http.rs": "44d868199a5f4ea8cd21f57c6dd31f5e911677402fca90d5b986c8270ffa8bfd",
+      "src/ledger.rs": "5bc4a313fd4b95ddceb21f20bab02991678cfaa6de1746f2e0d0e5664f956f45",
+      "src/lib.rs": "42c059df6413894220e48349c3000879038ed2fea12d96f066098140680f8a39",
+      "src/lnvps.rs": "02aac7fd50f8306e85cc9ce6b46aaf6737225e921eba39329221123caa060c9a",
+      "src/lnvps/adapter.rs": "e9ed0fbac8a34316cc436439892ef87f9fd4a58026c810d6e45f51a595ab4528",
+      "src/lnvps/catalogue.rs": "f7ebbac956e123546d8db37937ec354ea8bb6ec55a2432bd2ba5deedb9c2d0b0",
+      "src/lnvps/invoice.rs": "a00c5fa8783e97898e4bd69198e0f0962f205e4c557c6080d7bb74e91e1f8a39",
+      "src/lnvps/invoice/tests.rs": "e4b67ac024488ae296b19acf5739355706a0f584b2a77691d345083bca77cc32",
+      "src/lnvps/tests.rs": "15cc3cca01734b230cc4ff4f476a4237f0fa535e4bf750262b79cf025eb21119",
+      "src/local.rs": "46abe49c2b963b4be523b8d1ba7e62f4433871acca148bdcbeb021634b8cdf35",
+      "src/payables.rs": "f62c5bb8b9332e37a81fc62919f5437bf95f8d80f68808077cd2619eedcb4c06",
+      "src/pricing.rs": "a3d37ee615ab648c1bdea1319c3dc33a1f5f9a24ff5901bc7384565ba17ad705",
+      "src/provider.rs": "7809a1d3cbc50e3130dc97f06f71e8825402de405cee0277db0261ba9a8f651e",
+      "src/recovery.rs": "ac80c75c297b0743f11889012daf41856d5f110b50a3920c87c549c90fa31feb",
+      "src/store/account.rs": "c2a9ad0c563d1aef9becdba382c21b55ee132ae72d8610593363121b82bd6909",
+      "src/store/accounting.rs": "f4b71c59af00bd7e1b1be04238fc59326e53b01d614662ea9b5baada3ae03635",
+      "src/store/business.rs": "ed77e0bde07fd6b2563ecc9ca9042b8ce42e40a2b28ed035c9ba30c2e66b627f",
+      "src/store/cleanup.rs": "7b2c865af64ec579dc18902fd0eb9755093f776eb1658bef026e254a0a63e8ee",
+      "src/store/commit.rs": "4c1eba4f7928abdfff6c4648603f322c91319d111764f6321da9ae0042a10e17",
+      "src/store/component.rs": "3cd324d1ef33b3feb2614d89e70b01c43be0eaa7fac911e84c8dfef2b6b7d636",
+      "src/store/customer.rs": "d25c779f8ef88a117b6a6da6b72a6ad22bb2b02b5470da8cf19fe1b40ca47c96",
+      "src/store/deletion.rs": "673e61dc9fab022bc4a50b5785e979672aceeebe59673512cf544f162f2d000d",
+      "src/store/message.rs": "d16e247f8b3b09a9e5973e585e68c41291475a8944910b2243af609e853eaad2",
+      "src/store/migration.rs": "d61800a038b91a7c3c247194f8bdaa4012c7e8cedc29ed55626b1ab56f869119",
+      "src/store/mod.rs": "b9010b8065a7d84bce4bef8afcda9e64b09611e1e5a1f202b3028d8cca6945b6",
+      "src/store/pay_first.rs": "3ed7c2e0e57d35ff4f839911626739fb939c097822c0ca5bd4f7bd50a5bec432",
+      "src/store/process.rs": "6c3e8ab80b8bb3ca2a536c0437ab02ba241c547b772aac340aa92b6287aa7340",
+      "src/store/reconciliation.rs": "c6eb3a065a506f851a2bbd51cda58d7bf801306cdb159184a4fbf848e89d6752",
+      "src/store/trace.rs": "6a73c2860898fa0a2a114bb77e80f3894ec5e9f393fa5ee3e73ce52a07a649b4",
+      "src/store/transport.rs": "9b364e704ab09744fa5aaa75373d5e3d01c625d3842defc565c0d1c37fa36e88",
+      "src/wire.rs": "d4baabd3efd90dde5e308155494053fa533df77f5bccebb05ad11d0a2171786e",
+      "tests/entry_points.rs": "c6ec089c3077882263bb01d113ae578014303c68205863711b41db961ccd5a5e",
+      "tests/lnvps/fixtures/loopback-tls.pem": "53addcf3e0b8c19be0a806b23beabe8f4b4f63280ebc1ec07b8973e756a4f267",
+      "tests/lnvps/probe.rs": "fe5aebd2684da1ab005fc9ebf7cdcdef4dcdd1732c35f5da7dc304c290acea25",
+      "tests/postgres/candidate_reds.py": "32463a880fe8ad62d981da5b6ca85c95194bbd844410ea297bde152df1881655",
+      "tests/postgres/client.rs": "b00c4c7c16bd2baabfb2df420fe102e3309435f206aa8541404817c9d172837b",
+      "tests/postgres/controls.py": "9e29554ed36ba537b7fbe5c7cf8bcb7f3654ee6ead2f248f52ed52e189e51aa2",
+      "tests/postgres/core.py": "b575a2fcd47f4fd2e48ad7ddf3cbb6fe2ac3cffe54c19f787244afb1077b5d08",
+      "tests/postgres/core_client.rs": "799bbd2b3131f4873fe1e1a0077a37fde22c3c81240a78c90f128f68d4e3d9bc",
+      "tests/postgres/corrections.py": "6ef9b00f715d43f429381f3e529423ed46f910eb445e6dd8807e0f80477c0179",
+      "tests/postgres/fixtures/w7/README.md": "bb7a4de96c54586aec3358b74e8a85991a0fc423640f2f20e779b7ec22cc242f",
+      "tests/postgres/fixtures/w7/baseline/Cargo.lock": "2591f28e7ee8bf70ad19077bf726aeeec58dadac28f53e5510a75841da01b94d",
+      "tests/postgres/fixtures/w7/baseline/Cargo.toml": "439237dfa99f243dbe8d31edbccca79f0b57afb414ba2b7490950c3b17b91dce",
+      "tests/postgres/fixtures/w7/baseline/migrations/0001-core.sql": "857e69cfe049b230f3441f9b547e8ed3ee0fd65d6ec0b7f58893be097ecbba89",
+      "tests/postgres/fixtures/w7/baseline/migrations/0002-local-service.sql": "12895278c7c36936bd9435b390d6e555715c1f9aa4072060be51af790f2c394d",
+      "tests/postgres/fixtures/w7/baseline/migrations/0003-reconciliation.sql": "1c2a2ad0105f8923b5e122e6e5f9cd63af055efb3892fd51173f1d14eaa5434f",
+      "tests/postgres/fixtures/w7/baseline/migrations/0004-recovery.sql": "c4a03f687d883d86adbf9059f597d140ca9500a891757a2b1b3854331c69e057",
+      "tests/postgres/fixtures/w7/baseline/src/api/funding.rs": "92dad6616c48e54997b0992519ef2eba4c291ea9bdcf3d88a661c7df0e0e5f26",
+      "tests/postgres/fixtures/w7/baseline/src/api/mod.rs": "7e7fa31ed124adbbb7d17d57478b6d856b76b0eecdd7956413ec3a75ee114fc6",
+      "tests/postgres/fixtures/w7/baseline/src/api/operator.rs": "ae5ffc3d1958a1426486feac0a4a3528b3d6c5397b864738bbc96f250b40da2f",
+      "tests/postgres/fixtures/w7/baseline/src/auth.rs": "3b4b8a8337f41c5d12f2ae5a4b7365008b898d4dec3cfafa4a62149f369eb9ef",
+      "tests/postgres/fixtures/w7/baseline/src/bin/api.rs": "22e64e47901fdc6786202c25c164bdd7053cbfdb2b2649c3306f570dfadc7dc0",
+      "tests/postgres/fixtures/w7/baseline/src/bin/engine.rs": "09afd4eeac8c1d369ba1046ae9be335ed891d47c02bf5db30e52e9e82a7da0b7",
+      "tests/postgres/fixtures/w7/baseline/src/bin/migrate.rs": "86cf838f72854c7af2fa34cc28eb7a94634052e88594d84fc5724545fcad9c7f",
+      "tests/postgres/fixtures/w7/baseline/src/bin/recovery.rs": "719bf1ff3a028dd329438af79c43bb2713c7609f47f1da22ab2800ea1be86db3",
+      "tests/postgres/fixtures/w7/baseline/src/engine.rs": "a754da53f1d52cb56424a565dbc65abcd6576e3487ef08d52424443f2734a7e2",
+      "tests/postgres/fixtures/w7/baseline/src/engine/deletion.rs": "9c75bd2f5ecb0d9110b29560711536c2467a308fd1dacdfc90e3838fa78a0eb6",
+      "tests/postgres/fixtures/w7/baseline/src/engine/dispatch.rs": "17fef35cbe9dd0f36ef1b127f538f3d7ad38b78b9e1f958a4534cdfba5aaef92",
+      "tests/postgres/fixtures/w7/baseline/src/engine/reconciliation.rs": "0cf2cc126f652ddd12f4ebad65cda5ebba0e77969c80da4f35cf26387b08cadf",
+      "tests/postgres/fixtures/w7/baseline/src/entry.rs": "0ae44900f726f81ace6a4f6c8b1cca5ed028e6ca85c7ba3a7cd0171c1c78e7a7",
+      "tests/postgres/fixtures/w7/baseline/src/http.rs": "5431cf1682b1feb02ce5e127e523a9cbcaee79bd22a9a1694c01b135e363667f",
+      "tests/postgres/fixtures/w7/baseline/src/ledger.rs": "ef8a0cf1bb7ca63fcb6aee54240694ad22f1426ce57bc8db06cf908b44c64af6",
+      "tests/postgres/fixtures/w7/baseline/src/lib.rs": "bfa0db8b87e171831c2c408c6ede6aa8ac77fcfcb2fc205a08854a8e2b3363cd",
+      "tests/postgres/fixtures/w7/baseline/src/local.rs": "b1f65af586e884ef44dd524a8025bb1bd71700f3ba7da72bb90d119fea6fb90f",
+      "tests/postgres/fixtures/w7/baseline/src/pricing.rs": "b38950fda4d52cd56b02ec1984b56efb5301cf4c5e8f069cf8be08623a789850",
+      "tests/postgres/fixtures/w7/baseline/src/provider.rs": "e292b8c8a7878f3575c853c71d204927d4a64edc0bd0c38d54646f1978888b20",
+      "tests/postgres/fixtures/w7/baseline/src/recovery.rs": "3a14a9af5320f6bd8482bc1550e7e768e2e71ae40f53b9656f5721c9a5aa3978",
+      "tests/postgres/fixtures/w7/baseline/src/store/accounting.rs": "77cb2747dd2ad251287b614bdb09e7e8e462eeacecf4634310a52fd728751327",
+      "tests/postgres/fixtures/w7/baseline/src/store/business.rs": "f3ba9f8033e692f0dcfcfed9a221dbb17940ad93439318aa21a68eebe896325d",
+      "tests/postgres/fixtures/w7/baseline/src/store/commit.rs": "bf5a2598dc4f15d9acc5e56354625a4a0cbfc3431dbc7c55d607ac1a8294bbe6",
+      "tests/postgres/fixtures/w7/baseline/src/store/component.rs": "d34d61da99da2959f2cb079b572e3c8005e46571ba344aa0ac7447196ca2e1fa",
+      "tests/postgres/fixtures/w7/baseline/src/store/customer.rs": "49df5a58a7d732266b8d56343cf6f50c1bad38b4f8f45501c5f6072dc4ab8615",
+      "tests/postgres/fixtures/w7/baseline/src/store/deletion.rs": "f1ec1e63712665ab7a07bae6f38362bcbff2bf53ba3108f55ef31776ab4f77e6",
+      "tests/postgres/fixtures/w7/baseline/src/store/migration.rs": "a8444ff9c1b1b7320c017139ff3b5fdd6d9b34e1a9e872a00a07396a12b30464",
+      "tests/postgres/fixtures/w7/baseline/src/store/mod.rs": "27b21901a58ef087306b4d1311bbb4df19aacbb503028936268f0be476d20b02",
+      "tests/postgres/fixtures/w7/baseline/src/store/process.rs": "88604efc765fd9138e7f9bb674cf627cf30f98942c038e8b7eb962ae38f6c4ee",
+      "tests/postgres/fixtures/w7/baseline/src/store/reconciliation.rs": "6275b74ff483c225818afcd8e91655c1e191d80ad8380df1d1b3212fe061945f",
+      "tests/postgres/fixtures/w7/baseline/src/store/transport.rs": "9b364e704ab09744fa5aaa75373d5e3d01c625d3842defc565c0d1c37fa36e88",
+      "tests/postgres/fixtures/w7/baseline/src/wire.rs": "d653bcd39eac3057b1978e8b18675119a1a5f6654d9d06979d1928ba2ad92a12",
+      "tests/postgres/fixtures/w7/baseline/tests/postgres/client.rs": "4f0c607be19cce1de5f391e924c533bb8b581c9a40766f2594d890d24a5c1723",
+      "tests/postgres/fixtures/w7/baseline/tests/postgres/core_client.rs": "6561a0e0622bcfaed31c34790d2cf541b7a8ebd4c2c36878cb312285b6448e50",
+      "tests/postgres/fixtures/w7/baseline/tests/postgres/provider_client.rs": "559418b43b5476e681a52c3e2eb0b1c99d5b2145734c7bacadc18c1b5da3c72f",
+      "tests/postgres/fixtures/w7/cli/w7.py": "3d15ffc488f74bd68d8b0a4dc4ef29ada2f01e3133f30ff2ed0776a700c4d311",
+      "tests/postgres/fixtures/w7/manifest.json": "9b2d995b3b0233318e6bdf8e2d9e8dd2a320dd5c6405363e6f9be71722887718",
+      "tests/postgres/harness.py": "6f7b0cb92b8fcc506deb6f488a96d97c290cbb1fb6291eb16d796d438a277fb2",
+      "tests/postgres/historical_inputs.py": "162f2870c285856dd85a022192d9c10c79a6f6776e083124e788c4d722c8bb29",
+      "tests/postgres/journey.py": "4a4f8e7bbca2dbeedb84f629a1ff12f517501239fcb1875613560d71c33bbe33",
+      "tests/postgres/multi_provider.py": "7d9c2eb5795b4240f949103444c27f28731023c6ca56fdda820b3b0d3b5ac39a",
+      "tests/postgres/ownership.py": "df450327253f921e50ce35a1b3748970329fb60a1393d75b89d84d82aab8273c",
+      "tests/postgres/privileges.sql": "928d5046e9e8e7f42cb0c339f6624320e2ac73cbf08490de1647ccaf75c14be4",
+      "tests/postgres/provider_client.rs": "3ea6bca05484d7f040d55b135873341097234ec7dcc7b6d4bd0faaaa1bb4e209",
+      "tests/postgres/proxy.py": "c92ef5e97a70b00b6c7a71a4787d403acdec1f1b3cc23e23e55d1eb9725f242e",
+      "tests/postgres/runner.py": "ac7177880e006e7081ad9bd266425e83a3fce5852386123ed37d45dd62faa726",
+      "tests/postgres/scenarios.py": "77e8b5e13e767290d9cc2442b63dffb8814616c4a3c3d580db7f35669718aa29",
+      "tests/postgres/simulator.py": "2974d297c064d4c4cdae9abd2a96ed1eef84f528c5b2009be6424c02047128cc",
+      "tests/postgres/test_billing_journey.py": "74cda9abbf5139c971bde916a26a8a1bfe0bd79b6a688e43b2db0959b7f6ce01",
+      "tests/postgres/test_canary_drill.py": "009d5efbc3a59e3dc45fdd64bca0fa2d7e63fbfcaf696e4ab4f9ac5f5cf74bc3",
+      "tests/postgres/test_cleanup_journey.py": "49455a526e3ddbf7b1478512188f901c23fd570baa345bdf000897b27f948d47",
+      "tests/postgres/test_enrolment_retry.py": "16986834fc1a21db07299d24b9fefc2247f5736c3a1aace2db04f9db49344f39",
+      "tests/postgres/test_event_order.py": "fae9e753265d1bfbf4dc75e9da46bc782d32dd1bce4a8ea7ef71633a748316ce",
+      "tests/postgres/test_failure_summary.py": "01b2dcde987210dc00884b7e273e7b67778ab8a7533536280530a2dce1ba8b4e",
+      "tests/postgres/test_iteration.py": "c56fd5400ee1491a4b9312973f7ce918822717608213e349633d2d9df30a2973",
+      "tests/postgres/test_lnvps_journey.py": "6f3bdbbfc953388267185244a9840b4335ad5f5a41c207e65bb6c579fb63d039",
+      "tests/postgres/test_ports.py": "8d629f49348945554693d56c04e1011c445343d8b167a336be45832cfadf7db5",
+      "tests/postgres/test_recovery_ports.py": "d45f025fcbec81d95939e9bd494cb27f9d04f645256b3c5b61dcf83570f7cfcc",
+      "tests/postgres/test_release_runbook.py": "580d5dcbbf6b2c70d5ac9d0845e6c2c09caf70f1e1eb1f332c4de977eeb38345",
+      "tests/postgres/test_restart_journey.py": "0f16374dd679330889567af0ad87e0a80812ba6415606e3b88c4d448b09ae9d9",
+      "tests/postgres/test_runner.py": "08f47b642acd9cefce8d3dc1cb2f41d21f5b3f55329b790fa2d3ffe6a73f8fd7",
+      "tests/postgres/test_standby_flush.py": "da2530df57d0c0ea84bb230c22077432430880ad6b66152f6a70f70774d488b0",
+      "tests/postgres/test_startup_failure.py": "294c0dcbb908f1e7ed7a317360ed31fbe48fde020defe2f1743670205790fecb",
+      "tests/postgres/test_stored_verdicts.py": "d56bb9e68d78a29bb40c85e1cc60153f8c38bdb201acd17e067d5a5500397b0b",
+      "tests/postgres/test_trace.py": "135c6dbf6b412e7f5d7e895c2231b5eb4fdf0dc77b02663bab7c6ead4eca8af2",
+      "tests/postgres/test_w4_probe.py": "4330ebb5b00cb33221330987f64381d2e81e3a9e1eae60c90b5d9ddd81cc5ed4",
+      "tests/postgres/test_w5_inventory.py": "2776332cb52f9a3f76d70cff4cf6cedcbedbadb3f26a808b227bb7479b0c9a8a",
+      "tests/postgres/test_w5_release.py": "214665bca541e84c65ac4786438d6b5a4bcc61c45320698281ff045fac7c3263",
+      "tests/postgres/test_w6_default_witness.py": "f1b128fb7ff553851ea9be214ab592217f95c0b222a604414e9575917abf0bdc",
+      "tests/postgres/test_w6_inventory.py": "faa1b7f7aa1972248f049f7e0af53a8fd7cf1cf195485e3206fec41f7666327b",
+      "tests/postgres/test_w7_inventory.py": "a73c5cd92bbebfaab1de2fd18c2efc04b29201666603805bf4186a4f5b438651",
+      "tests/postgres/test_w7_operator.py": "fc98be7c450118f8a4ad89c9b9987c9f6ae759dbb23cd1cffdda8c5428b2f2c3",
+      "tests/postgres/w4_expiry.py": "8e8e448b281cf633dcf54450a3f29f656f937fa2bd04b3be17a99338bb3e5510",
+      "tests/postgres/w4_listing.py": "99b27b9389c79f9d8d39b7084c0577aca9ac7d1c3829b587fe88e30128341b77",
+      "tests/postgres/w4_observation.py": "dcfa186712c98aea800956e44f483d12d1b7fed9ba95d82a46b8a4fe9a0f2cfa",
+      "tests/postgres/w4_pools.py": "0f02b03af96822757a8c020812832c8ce044edb41fffb92d99e4e7cfe079c873",
+      "tests/postgres/w4_preflight.py": "9b4f377a2419a412f67d416557f7594246966e42d4ec8a8d34566fe592ac4a49",
+      "tests/postgres/w4_probe.py": "19fd5ebda2147cd2ca1dfba5827a1d55241c180f25f26122f4abfd2921890902",
+      "tests/postgres/w4_publication.py": "102c1d9e6ddfd5a91f36ab8849b3a85af48d724519b03a1bfbc551e3dd3d7405",
+      "tests/postgres/w4_read_deadline.py": "52e1718df789bce85fa3b541e5757e30485e66ef606dd312158d87fc30edf502",
+      "tests/postgres/w4_regressions.py": "2265d836e5797956ffd32c1dde29ca38a5266f19dc54c6354074b68f895c6e35",
+      "tests/postgres/w4_retention.py": "0c821c2abcf441389b938e03a6e1117451992f199111bd47725e7ad864c41c49",
+      "tests/postgres/w4_retention_scale.py": "8224ce88410cf26575aee74ba23e7d46a9232254d1480e59f067ff7026b9a79a",
+      "tests/postgres/w4_round2.py": "50a4e1e32afe495795fc74e43f49f1d8ccc78a37007487f244a0e8961cbcef5f",
+      "tests/postgres/w4_simulator.py": "ccbddd0bba234a09080c543812f4d0214af996025f2af8d91ff98af785c3dee2",
+      "tests/postgres/w4_watch_expiry.py": "0e105a0d22b8d34754e8180cf94f2240061ca5d429ce559cf4c13a812cccfd33",
+      "tests/postgres/w5.py": "bda9d818c5a37796d005a5eceec65a5180e5ba850025eabca2de4e1f4d6165ef",
+      "tests/postgres/w5_accounting.py": "999604d653bfcb4d732f6759d975883de8418a7edad7296ea7f6046a0a615fe9",
+      "tests/postgres/w5_baseline.py": "69d90ebf96204d7545cbd7775d34ffa58aec598667f536ae94d39d10d33c8d92",
+      "tests/postgres/w5_release_control.py": "adc2a25a3d3e7ef5e8f6cf03305706f04adb0371f99de56f2432ed65aedf6708",
+      "tests/postgres/w6.py": "68f09de2e6579c9e41c8f523a2dcad473b760f2a1f1c3271ccaa8f0f158d7576",
+      "tests/postgres/w6_blocking.py": "b3ce9f9e05f7fda787037e1ba5a380044e333afb43ee97fd00a686285a93b791",
+      "tests/postgres/w6_blocking_baseline.py": "605807fa46a72f1f4bae6cca82d611143772b5aacda08e5e954754d18b24c576",
+      "tests/postgres/w6_continuation.py": "d52d49044ee3961c586eeae68b36c9de68038d667d3ee1f749b5b6da6062861c",
+      "tests/postgres/w6_edges.py": "51c4263fa73daea6b8014eb72cef9dd4e13be30771654d3e93714b584dee422c",
+      "tests/postgres/w6_exact.py": "28db3aeef367261cf99a0e7c81c139b68a4012e350702e4a0907bf11e268ba43",
+      "tests/postgres/w6_final_repairs.py": "c014d0658afe2a668bc6560cc77e5ebbd6ac5364eb0d79f387909fb80254d6a8",
+      "tests/postgres/w6_forced_waits.py": "2de295e2651723d9493055bb63bed3c7b795f742456644892400b5ad1191deb6",
+      "tests/postgres/w6_gone_reply.py": "9b03a5c2627b2f2bceffebf7466dc7abf0ea9da249516f06f329d61697b6fe56",
+      "tests/postgres/w6_read_stamps.py": "a2bad1daeda42468fb28fc491a84158894a760a9f21b8e1595ec135a4612a82b",
+      "tests/postgres/w6_repairs.py": "3f31b755f6686c8871574053ad6ba1090a68859208dcc090fa4d8f55f556638d",
+      "tests/postgres/w6_retired_targets.py": "8a919a8c87bef2482c4a32156e96b77fd590c9f0e7c2c40b7f9a9272f5b27f01",
+      "tests/postgres/w6_startup.py": "12aa080c12e4120cb5e356c2949a97ec7a8ca21e14bd3bf29ef84147dafd927f",
+      "tests/postgres/w7.py": "fcadf533eca43faa508d19410c3306376003cfb11ff0163d3de8e946952a7f10",
+      "tests/postgres/w7_meter_audit.py": "d3d2ce24af05261342eb9a98c02d286b5015d4e607634c9b345169120f6e0808",
+      "tests/postgres/w8.py": "70de0fd17e25afeb8f6cc378d55bafc6ba95b9068ad3128f5a06d915eb1d82cd",
+      "tests/postgres/workflow.py": "71ae3af1478acf7c6aede38d0ce1043d23691a426757d466da041e034297af38",
+      "tests/support/pause.py": "12d95b008fb86fd73513bb513a4ecefea0598d0d0ea5a377b48664fefa4700e8",
+      "tools/blocking-rustc.sh": "4491d28ffcc86e5ec1e6dca189b755a221d020c3bca0152c5b3969dbf784d688",
+      "tools/blocking.py": "c12e4accf88ef7a6cb3972e56bcfd12ac12373338fb8288bd2f260014665bd81",
+      "tools/blocking.sh": "62c12a7212723bd235321ec8f8ff8b21154964c2e47762a7017ff17c4de3679c",
+      "tools/check.sh": "d6ea6151bcf2067594571611b77146f6ed2d757bf7c4160aa41ef09d26899e5f",
+      "tools/evidence_compiler.py": "d14a166664145f7b1f7193e98a99bec6b9b9820d5068dc99e195af094920fb17",
+      "tools/evidence_scenarios.json": "eec940f8dae4d39493691c7edbfbc5b94c2a207bb8499bc0509683e081f1b677",
+      "tools/exposure.py": "d1b61b37bad0cbc21a3853e1c49ec7257a49fd0490c56980337faff6eb1fb49f",
+      "tools/iteration.sh": "00de3ec1b7a373e15f7e34cf85456fdbec5c299464b4f63d108193019a2a9349",
+      "tools/postgres.sh": "81820117bb9713547cad20ffc70055954d28acf8d71d8d5002f0efbd597bfd8c",
+      "tools/test_evidence_compiler.py": "c040fc3571682af53c116cb1d5344e82082b3e183ed253db05de5bb7f534315d",
+      "tools/test_exposure.py": "292b4bade6d43a3b45dcca17be9571d0f943fbddf47fa7b96ffbefeaffd830ce",
+      "tools/warm.sh": "74335336f6cfa9c773272d5e95cda6794e3d48a0f8b3a6b9d3d54662761a4a7f"
+    },
+    "specification_commit": "8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc",
+    "tested_source_sha256": "bf905dfad8c5d6c08fe959142ac0b4aab881b483cdd3a9d59ece56a327d8fae3",
+    "trace": {
+      "path": "<run-dir>/workflow-1srfren_/events.jsonl",
+      "sha256": "b3c1033aaffc0b8c9dcd9a28bba9f076008bdeabaddc5560239a9eccbd0604b3"
+    },
+    "versions": {
+      "cargo": "cargo 1.97.0 (c980f4866 2026-06-30)",
+      "crates": {
+        "android_system_properties": "0.1.6",
+        "anyhow": "1.0.104",
+        "arrayvec": "0.7.9",
+        "async-trait": "0.1.92",
+        "autocfg": "1.5.1",
+        "base16ct": "0.2.0",
+        "base58ck": "0.1.101",
+        "base64": "0.22.1",
+        "base64ct": "1.8.3",
+        "bech32": "0.11.1",
+        "bitcoin": "0.32.103",
+        "bitcoin-consensus-encoding": "1.3.0",
+        "bitcoin-internals": "0.7.0",
+        "bitcoin-io": "0.1.101",
+        "bitcoin-units": "0.1.102",
+        "bitcoin_hashes": "0.14.101",
+        "bitflags": "2.13.2",
+        "block-buffer": "0.12.1",
+        "bumpalo": "3.20.3",
+        "byteorder": "1.5.0",
+        "bytes": "1.12.1",
+        "cc": "1.11.1",
+        "cfg-if": "1.0.5",
+        "chacha20": "0.10.2",
+        "chrono": "0.4.45",
+        "cmov": "0.5.4",
+        "const-oid": "0.10.2",
+        "core-foundation-sys": "0.8.7",
+        "cpufeatures": "0.3.1",
+        "crypto-bigint": "0.5.5",
+        "crypto-common": "0.2.2",
+        "ctutils": "0.4.2",
+        "deadpool": "0.12.3",
+        "deadpool-runtime": "0.1.4",
+        "der": "0.7.10",
+        "digest": "0.11.3",
+        "ecdsa": "0.16.9",
+        "elliptic-curve": "0.13.8",
+        "fallible-iterator": "0.2.0",
+        "ff": "0.13.1",
+        "find-msvc-tools": "0.1.15",
+        "futures-channel": "0.3.34",
+        "futures-core": "0.3.34",
+        "futures-macro": "0.3.34",
+        "futures-sink": "0.3.34",
+        "futures-task": "0.3.34",
+        "futures-util": "0.3.34",
+        "generic-array": "0.14.7",
+        "getrandom": "0.4.3",
+        "group": "0.13.0",
+        "hermit-abi": "0.5.3",
+        "hex-conservative": "1.3.0",
+        "hex_lit": "0.1.1",
+        "hmac": "0.13.0",
+        "hybrid-array": "0.4.15",
+        "iana-time-zone": "0.1.65",
+        "iana-time-zone-haiku": "0.1.2",
+        "itoa": "1.0.18",
+        "js-sys": "0.3.107",
+        "k256": "0.13.4",
+        "lazy_static": "1.5.1",
+        "libc": "0.2.191",
+        "libredox": "0.1.25",
+        "lightning-invoice": "0.33.4",
+        "lightning-types": "0.2.12",
+        "lock_api": "0.4.14",
+        "log": "0.4.35",
+        "md-5": "0.11.0",
+        "memchr": "2.8.3",
+        "mio": "1.2.4",
+        "num-traits": "0.2.19",
+        "num_cpus": "1.17.0",
+        "objc2-core-foundation": "0.3.2",
+        "objc2-system-configuration": "0.3.2",
+        "once_cell": "1.21.4",
+        "parking_lot": "0.12.5",
+        "parking_lot_core": "0.9.12",
+        "percent-encoding": "2.3.2",
+        "phf": "0.13.1",
+        "phf_shared": "0.13.1",
+        "pin-project-lite": "0.2.17",
+        "pkcs8": "0.10.2",
+        "postgres-protocol": "0.6.12",
+        "postgres-types": "0.2.14",
+        "proc-macro2": "1.0.107",
+        "provisiond": "0.0.0",
+        "provisiond-guard-ffi": "0.0.0",
+        "quote": "1.0.47",
+        "r-efi": "6.0.0",
+        "rand": "0.10.3",
+        "rand_core": "0.10.1",
+        "redox_syscall": "0.5.18",
+        "rfc6979": "0.4.0",
+        "ring": "0.17.14",
+        "rustls": "0.23.49",
+        "rustls-pki-types": "1.16.0",
+        "rustls-webpki": "0.103.17",
+        "rustversion": "1.0.23",
+        "scopeguard": "1.2.0",
+        "sec1": "0.7.3",
+        "secp256k1": "0.29.100",
+        "secp256k1-sys": "0.10.1",
+        "serde": "1.0.229",
+        "serde_core": "1.0.229",
+        "serde_derive": "1.0.229",
+        "serde_json": "1.0.157",
+        "sha2": "0.11.0",
+        "shlex": "2.0.1",
+        "signature": "2.2.0",
+        "siphasher": "1.0.4",
+        "slab": "0.4.12",
+        "smallvec": "1.16.4",
+        "socket2": "0.6.5",
+        "spki": "0.7.3",
+        "stringprep": "0.1.5",
+        "subtle": "2.6.1",
+        "syn": "3.0.9",
+        "tinyvec": "1.13.3",
+        "tokio": "1.54.1",
+        "tokio-macros": "2.7.2",
+        "tokio-postgres": "0.7.18",
+        "tokio-rustls": "0.26.6",
+        "tokio-util": "0.7.20",
+        "typenum": "1.20.1",
+        "unicode-bidi": "0.3.18",
+        "unicode-ident": "1.0.27",
+        "unicode-normalization": "0.1.26",
+        "unicode-properties": "0.1.5",
+        "untrusted": "0.9.0",
+        "uuid": "1.26.1",
+        "version_check": "0.9.5",
+        "wasi": "0.14.7+wasi-0.2.4",
+        "wasip2": "1.0.1+wasi-0.2.4",
+        "wasite": "1.0.2",
+        "wasm-bindgen": "0.2.130",
+        "wasm-bindgen-macro": "0.2.130",
+        "wasm-bindgen-macro-support": "0.2.130",
+        "wasm-bindgen-shared": "0.2.130",
+        "web-sys": "0.3.107",
+        "webpki-roots": "1.0.12",
+        "whoami": "2.1.3",
+        "windows-core": "0.62.2",
+        "windows-implement": "0.60.2",
+        "windows-interface": "0.59.3",
+        "windows-link": "0.2.1",
+        "windows-result": "0.4.1",
+        "windows-strings": "0.5.1",
+        "windows-sys": "0.61.2",
+        "windows-targets": "0.52.6",
+        "windows_aarch64_gnullvm": "0.52.6",
+        "windows_aarch64_msvc": "0.52.6",
+        "windows_i686_gnu": "0.52.6",
+        "windows_i686_gnullvm": "0.52.6",
+        "windows_i686_msvc": "0.52.6",
+        "windows_x86_64_gnu": "0.52.6",
+        "windows_x86_64_gnullvm": "0.52.6",
+        "windows_x86_64_msvc": "0.52.6",
+        "wit-bindgen": "0.46.0",
+        "zeroize": "1.9.2",
+        "zmij": "1.0.23"
+      },
+      "initdb": "initdb (PostgreSQL) 18.6",
+      "nix": "nix (Nix) 2.35.6",
+      "nixpkgs": "aff8a0b28396750446e5537a96461bc4facdb287:postgresql_18",
+      "os": "Linux x86_64",
+      "pg_basebackup": "pg_basebackup (PostgreSQL) 18.6",
+      "pg_ctl": "pg_ctl (PostgreSQL) 18.6",
+      "pg_verifybackup": "pg_verifybackup (PostgreSQL) 18.6",
+      "postgres": "postgres (PostgreSQL) 18.6",
+      "postgres_path": "<redacted>",
+      "psql": "psql (PostgreSQL) 18.6",
+      "python": "Python 3.14.7",
+      "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14) (built from a source tarball)"
+    }
+  },
+  "reports": {},
+  "scenario_id": "operator_listener_hiding",
+  "schema_version": 3,
+  "source_sha256": "727512eff069a45ad456d6c7e9f8b9f6b536351347905d254813e42c2dddf976",
+  "specification_commit": "8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc"
+}
