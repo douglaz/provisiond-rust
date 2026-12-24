@@ -10,6 +10,7 @@ READ_SECONDS=1
 CALL_SECONDS=5
 DELAY_SECONDS=3
 TOLERANCE_SECONDS=.4
+RESOLUTION_READS=('/search','/get','/enumerate','/keys/list')
 ASSERTION='PRV-13b confirming read wait must not exceed read_seconds plus scheduling tolerance'
 
 
@@ -51,6 +52,19 @@ def descriptor(w,account):
     w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(d),account))
     w.restart_api()  # immutable catalog: admission must freeze these exact terms
     return d
+
+
+def assert_only_resolution_reads(before,after):
+    """An engine sweeps unresolved operations about 0.3 s after every start, so a short restart may
+    journal reconciliation reads. Nothing else may be journaled, and no resource or key may change."""
+    seen=len(before['events'])
+    assert after['events'][:seen]==before['events'],'the restart rewrote the provider journal'
+    other=[e for e in after['events'][seen:]
+           if not (e.get('resolution') is True and e.get('path') in RESOLUTION_READS
+                   and e['stage'] in ('request_received','read_only'))]
+    assert not other,('the restart reached the provider beyond reconciliation reads',other)
+    for key in ('resources','keys'):
+        assert after[key]==before[key],('the restart changed provider '+key,before[key],after[key])
 
 
 def read_deadline(w):
@@ -111,7 +125,9 @@ def read_deadline(w):
                 effects=w.external()
                 w.start_engine();assert state(w,op)==stored and w.operation_reads(t,op,'timeout',False)==view
                 w.stop_engine()
-                assert w.external()==effects and h.sql('SELECT count(*) FROM provisiond.operations')==count
+                assert_only_resolution_reads(effects,w.external())
+                operations=h.sql('SELECT count(*) FROM provisiond.operations')
+                assert operations==count,('the restart added an operation',count,operations)
             elif path=='/constraints':
                 # PRV-13c: failed read after confirmation is absorbed, not retried.
                 assert stored['error'] is None and stored['debits']==2 and stored['reserved']==12
