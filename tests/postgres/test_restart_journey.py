@@ -745,7 +745,9 @@ class StartupTests(unittest.TestCase):
                     DROP FUNCTION provisiond.recovery_attestation_has_reference(jsonb);
                     ALTER TABLE provisiond.operator_deficiencies
                         DROP CONSTRAINT operator_deficiencies_clamped_sats_whole,
+                        DROP CONSTRAINT operator_deficiencies_native_minor_whole,
                         ALTER COLUMN clamped_sats TYPE bigint;
+                    ALTER TABLE provisiond.ledger_entries DROP CONSTRAINT ledger_entries_native_minor_whole;
                     DELETE FROM provisiond.schema_migrations WHERE version>=14""")
                 h.sql(f"""DELETE FROM provisiond.offer_listings;
                     DELETE FROM provisiond.provider_account_status; DELETE FROM provisiond.provider_accounts;

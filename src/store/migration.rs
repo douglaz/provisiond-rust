@@ -82,6 +82,11 @@ const MIGRATIONS: &[(&str, i64, bool)] = &[
         5,
         false,
     ),
+    (
+        include_str!("../../migrations/0018-exact-native-cost.sql"),
+        5,
+        true,
+    ),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub const SEMANTIC_VERSION: i64 = 5;
@@ -242,7 +247,7 @@ impl Store {
     pub async fn compatible_schema_for(&self, binary: &str) -> Result<()> {
         let session = self.read_session().await?;
         let supported = format!(
-            "{binary} supports schema range {MIN_SCHEMA_VERSION}..={SCHEMA_VERSION}, shared-row semantics {SEMANTIC_VERSION}, contract steps 1..=5, 9..=11 and 14..=16, and rollback floor 5"
+            "{binary} supports schema range {MIN_SCHEMA_VERSION}..={SCHEMA_VERSION}, shared-row semantics {SEMANTIC_VERSION}, contract steps 1..=5, 9..=11, 14..=16 and 18, and rollback floor 5"
         );
         ensure!(
             session

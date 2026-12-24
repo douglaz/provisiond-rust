@@ -443,7 +443,7 @@ pub(crate) fn outage_month_shares(
     terms: &Value,
     from: chrono::DateTime<chrono::Utc>,
     until: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<(String, i64)>> {
+) -> Result<Vec<(String, i128)>> {
     use chrono::Datelike;
     let mut shares = Vec::new();
     let mut start = from;
@@ -471,10 +471,10 @@ pub(crate) fn outage_close_minor(
     terms: &Value,
     from: chrono::DateTime<chrono::Utc>,
     until: chrono::DateTime<chrono::Utc>,
-) -> Result<i64> {
+) -> Result<i128> {
     outage_month_shares(terms, from, until)?
         .iter()
-        .try_fold(0_i64, |sum, (_, share)| sum.checked_add(*share))
+        .try_fold(0_i128, |sum, (_, share)| sum.checked_add(*share))
         .context("outage cost range")
 }
 
@@ -484,7 +484,7 @@ pub(crate) fn native_elapsed(
     terms: &Value,
     from: chrono::DateTime<chrono::Utc>,
     until: chrono::DateTime<chrono::Utc>,
-) -> Result<i64> {
+) -> Result<i128> {
     let native = minor(
         terms["offer"]["recurring_price"]
             .as_str()
@@ -500,11 +500,10 @@ pub(crate) fn native_elapsed(
     let denominator = i128::from(
         terms["offer"]["period_seconds"]
             .as_i64()
+            .filter(|&seconds| seconds > 0)
             .context("native period")?,
     ) * 1_000_000;
-    Ok(i64::try_from(
-        (i128::from(native) * i128::from(micros) + denominator - 1) / denominator,
-    )?)
+    Ok((i128::from(native) * i128::from(micros) + denominator - 1) / denominator)
 }
 
 /// LDG-4: BTC amounts are recorded in millisatoshis, 100,000,000,000 to the BTC.

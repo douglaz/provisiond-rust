@@ -521,7 +521,7 @@ impl Transaction {
                         (provider_account,machine_id,subject_kind,subject_id,operation_id,cause,
                          absorbed_seconds,native_minor,currency,rate_num,rate_den,idempotency_key)
                      VALUES($1,$2::text::uuid,CASE WHEN $2 IS NULL THEN 'operation' ELSE 'machine' END,
-                            COALESCE($2,$3)::uuid,$3::text::uuid,$4,0,$5,$6,$7,$8,$9)
+                            COALESCE($2,$3)::uuid,$3::text::uuid,$4,0,$5::bigint,$6,$7,$8,$9)
                      ON CONFLICT(idempotency_key) DO NOTHING RETURNING id",
                     &[&account, &machine, &id, &cause, &native,
                       &basis["currency"].as_str(), &rate_num, &rate_den,

@@ -8399,3 +8399,23 @@ rescue inventory.
 
 [PostgreSQL and simulator evidence](../evidence/m16b.md) records the commands,
 versions and tested boundaries.
+
+### D-123. Native usage costs keep their exact partition
+
+[LDG-31](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/12-billing-and-ledger.md#L280)
+partitions a single increment's native cost in proportion to the satoshi debit actually covered.
+At a small conversion rate the native cost can exceed `bigint` while the satoshi debit fits the
+reservation. Migration 18 widens the internal native amounts in `ledger_entries` and
+`operator_deficiencies` to whole `numeric` values. It retains existing amounts, cost attribution
+and billing-view grants. The exit converts the guard's full computed debit to PostgreSQL `numeric`
+and uses integer division to compute the covered native share before recording the remainder in
+the same transaction. The billing read takes the exact retained cost as input and applies its
+existing WIR-1a limits to the response.
+
+`w6_meter_edges` exercises a four-hour increment at a single rate. An exact native cost of
+12 × 10¹⁸ minor units and a computed debit of 12 × 10⁹ satoshis leave 11 × 10¹⁸ minor units
+and 11 × 10⁹ satoshis in the deficiency when the reservation has 10⁹ satoshis left.
+On PostgreSQL 18.6, Rust 1.97.1 and Lean 4.30.0,
+`python3 tests/postgres/harness.py --phase w6 --case w6_meter_edges --jobs 1` exited 1
+at the old integral conversion and 0 with the exact partition. The `core` phase's `migrations`
+case and `bash tools/check.sh` also exited 0.
