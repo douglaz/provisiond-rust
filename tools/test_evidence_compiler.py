@@ -43,6 +43,8 @@ EPISODES = "termination_episodes"
 PROMOTION = "recovery_promotion_and_close"  # all of W7: one child for each case
 LATE_POLL = "w7_lossy_late_poll"  # the child that holds a poll until its time limit
 MULTI_PROVIDER = "multi_provider_selection"  # a journey of the harness, whose manifest holds its report
+FIRST_BATCH = {f"CNF-{n}" for n in (21, 22, 24, 25, 32, 35, 88, 89, 93, 103, 109, 158, 368)}
+SCENARIO_COUNT = 37
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -306,6 +308,20 @@ class RepoCase(unittest.TestCase):
         for name in (ec.OPEN_ITEMS, ec.LAUNCH_GATE, ec.CONFORMANCE_MAP, ec.SPEC_LOCK, "tools/evidence_scenarios.json"):
             (cls.template / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / name, cls.template / name)
+        # Synthetic runs start with zero whole demonstrations and their own whole claims.
+        catalog = cls.template / ec.CATALOG
+        data = json.loads(catalog.read_text())
+        recorded = {item["id"] for item in data["whole_items"]}
+        data["whole_items"] = []
+        catalog.write_text(json.dumps(data))
+        universe = ec.load_universe(ROOT)
+        required = ec.group({cid: "partial_named" if cid in recorded else state
+                             for state, ids in universe.required.items() for cid in ids}, ec.REQUIRED_STATES)
+        compiled = {"required_first": required, "added_since_sort": ec.group(universe.added_states, ec.ADDED_STATES)}
+        compiled["counts"] = ec.coverage_counts(required, compiled["added_since_sort"])
+        texts = {name: (ROOT / name).read_text() for name in (ec.OPEN_ITEMS, ec.LAUNCH_GATE)}
+        for name, content in ec.regenerate_docs(texts, universe, compiled).items():
+            (cls.template / name).write_text(content)
         for link in re.findall(r"\]\(\.\./(evidence/[^)#]+)", (ROOT / ec.CONFORMANCE_MAP).read_text()):
             (cls.template / link).parent.mkdir(parents=True, exist_ok=True)
             tests = {"evidence/w4/final-workflow.json": ["W4-overload-new-and-lost-reply-old-key"],
@@ -554,12 +570,14 @@ class RepoCase(unittest.TestCase):
 class RealRepository(unittest.TestCase):
     def test_documented_counts(self) -> None:
         compiled = ec.compile_evidence(repo_root=ROOT)
-        self.assertEqual(compiled["counts"], compiled["documented_counts"])
-        self.assertEqual(compiled["counts"], {
+        self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 213, "simulator_provable_required_first": 213, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 0, "partial": 157, "partial_named": 33,
-            "partial_cited": 124, "unrecorded": 56, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 13, "partial": 144, "partial_named": 30,
+            "partial_cited": 114, "unrecorded": 56, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
             "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
+        })
+        self.assertEqual(compiled["counts"], {
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 157, "partial_named": 43,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
 
@@ -581,7 +599,7 @@ class RealRepository(unittest.TestCase):
 
     def test_every_record_is_made_by_the_scenarios_own_command(self) -> None:
         scenarios = ec.load_scenarios(ec.default_scenarios_path(ROOT), ec.load_universe(ROOT), ROOT)
-        self.assertEqual(len(scenarios), 32)
+        self.assertEqual(len(scenarios), SCENARIO_COUNT)
         for scenario in scenarios.values():
             with self.subTest(scenario.id):
                 records = command_records(scenario)
@@ -648,7 +666,7 @@ class RealRepository(unittest.TestCase):
         self.assertIn("CNF-56", scenarios["connection_checks"].claims)
         self.assertEqual(scenarios["meter_quarantine_reporting"].claims, ())
         self.assertEqual([s.id for s in scenarios.values() if "CNF-386" in s.claims], [CANARY])
-        self.assertEqual(scenarios.whole_items, {})
+        self.assertEqual(set(scenarios.whole_items), FIRST_BATCH)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
@@ -1637,7 +1655,7 @@ class Accounting(RepoCase):
                 (ec.LAUNCH_GATE, "213 of the 213 required first", "212 of the 213 required first"),
                 (ec.LAUNCH_GATE, "12 of the 12 added since", "11 of the 12 added since"),
                 (ec.LAUNCH_GATE, "No item is demonstrated as a whole.", "1 item is demonstrated as a whole."),
-                (ec.OPEN_ITEMS, "a recorded run shows some of it | 33 |", "a recorded run shows some of it | 32 |"),
+                (ec.OPEN_ITEMS, "a recorded run shows some of it | 43 |", "a recorded run shows some of it | 42 |"),
                 (ec.OPEN_ITEMS, "the map says that of\nnone.", "the map says that of\n2."),
                 (ec.OPEN_ITEMS, "## The 213 required first", "## The 214 required first"),
                 (ec.OPEN_ITEMS, "CNF-1, CNF-2, CNF-3,", "CNF-1, CNF-2,")):
@@ -1652,7 +1670,7 @@ class Accounting(RepoCase):
         open_items = self.root / ec.OPEN_ITEMS
         text = open_items.read_text()
         # CNF-8, which the map does not name, listed as named; and CNF-55, which it does, listed as open.
-        edit(open_items, "CNF-21, CNF-55, CNF-56, CNF-57, CNF-84,", "CNF-21, CNF-8, CNF-56, CNF-57, CNF-84,")
+        edit(open_items, "CNF-55, CNF-56,", "CNF-8, CNF-56,")
         edit(open_items, "\nCNF-8, CNF-9,", "\nCNF-55, CNF-9,")
         self.assertIn("CNF-8:", self.refused("status_drift", self.compile))
         open_items.write_text(text)
@@ -1687,7 +1705,7 @@ class Accounting(RepoCase):
         self.assertEqual((status, out, err.count("error[unlinked_demonstrated]")), (1, "", 2), err)
         self.assertIn("'CNF-55 (stop lever arms)'", err)
         status, out, _ = self.check()
-        self.assertEqual((status, out.count("tolerated: "), "check: pass" in out), (0, 5, True))
+        self.assertEqual((status, out.count("tolerated: "), "check: pass" in out), (0, 2, True))
         # The option tolerates the known rows only.
         path = self.root / ec.CONFORMANCE_MAP
         text = path.read_text()
@@ -1715,8 +1733,9 @@ class Accounting(RepoCase):
         # So is another row in the place of the tolerated one, and a second row behind a tolerated item.
         path.write_text(text.replace(known, other))
         self.assertEqual(self.check()[2].count("error["), 1)
-        ranged = next(line for line in text.split("\n") if "selected CNF-21\N{EN DASH}24/158" in line)
-        path.write_text(text.replace(ranged, f"{ranged}\n{ranged}"))
+        sample = next(line for line in text.splitlines() if line.startswith("| CNF-22 |"))
+        ranged = sample.replace("| CNF-22 |", "| CNF-8–9/23 |", 1)
+        path.write_text(f"{text.rstrip()}\n{ranged}\n{ranged}\n")
         self.assertEqual(self.check()[2].count("error[status_drift]"), 3)
         path.write_text(text)
         # So does a table whose closing sentence no longer links the evidence.
@@ -1738,13 +1757,16 @@ class Accounting(RepoCase):
         self.assertEqual(ec.map_item_ids("CNF-31a/31b", "cell"), ("CNF-31a", "CNF-31b"))
         for cell in ("CNF-24..CNF-22", "CNF-22..CNF-22", "CNF-31a..CNF-33", "CNF-1..CNF-999"):
             self.refused("parse_error", ec.map_item_ids, cell, "cell")
+        path = self.root / ec.CONFORMANCE_MAP
+        original = path.read_text()
+        sample = next(line for line in original.splitlines() if line.startswith("| CNF-22 |"))
+        ranged = sample.replace("| CNF-22 |", "| CNF-8–9/23 |", 1)
+        path.write_text(f"{original.rstrip()}\n{ranged}\n")
         universe = ec.load_universe(self.root)
-        for cid in ("CNF-21", "CNF-22", "CNF-23", "CNF-24"):
-            self.assertIn("selected CNF-21", universe.rows_for(cid)[-1].text)
-        # Only that range names the three, so without it they are no longer ahead of open-items.
-        edit(self.root / ec.CONFORMANCE_MAP, "selected CNF-21\N{EN DASH}24/158", "selected CNF-21/158")
-        self.assertEqual({finding.subject for finding in ec.load_universe(self.root).map_drift},
-                         ec.EXISTING_MAP_DRIFT.keys() - {"CNF-22", "CNF-23", "CNF-24"})
+        for cid in ("CNF-8", "CNF-9", "CNF-23"):
+            self.assertEqual(universe.rows_for(cid)[-1].requirement, "CNF-8–9/23")
+        self.assertEqual({finding.subject for finding in universe.map_drift},
+                         ec.EXISTING_MAP_DRIFT.keys() | {"CNF-8", "CNF-9", "CNF-23"})
 
     def test_malformed_map_status_and_broken_evidence_link_are_refused(self) -> None:
         path = self.root / ec.CONFORMANCE_MAP
@@ -3286,7 +3308,8 @@ class RecordedRuns(RepoCase):
 
     def test_selection(self) -> None:
         scenarios = ec.load_scenarios(self.catalog, ec.load_universe(self.root), self.root)
-        self.assertEqual((ec.select_scenarios(scenarios, everything=True), len(scenarios)), ([*scenarios.values()], 32))
+        self.assertEqual((ec.select_scenarios(scenarios, everything=True), len(scenarios)),
+                         ([*scenarios.values()], SCENARIO_COUNT))
         self.assertEqual([s.id for s in ec.select_scenarios(scenarios, names=[COMMITS])], [COMMITS])
         self.assertIn(COMMITS, [s.id for s in ec.select_scenarios(scenarios, lifecycle="crash_and_failover")])
         chosen = ec.select_scenarios(scenarios, lifecycle="orphan_cleanup")

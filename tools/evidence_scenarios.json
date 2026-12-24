@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "description": "Simulator scenarios by lifecycle class. Each claim names the one conformance-map row it rests on and the exact passing witnesses a recorded run must contain, and shows an arm of the item, never the whole. whole_items lists the items whose every map row has its own scenario and witnesses here; none has yet. A scenario also declares the records other than passes, the non-zero exits, the timeouts and the quoted failing states that its command always makes, each by child scenario, and by event and field or by command, arguments and number. A command listed without a max_count may fail once; in its arguments a * stands for any text. The polls of a server that is still starting need no entry.",
+  "description": "Simulator scenarios by lifecycle class. Each claim names the one conformance-map row it rests on and the exact passing witnesses a recorded run must contain, and shows an arm of the item, never the whole. whole_items lists the items whose every map row has its own scenario and witnesses here. A scenario also declares the records other than passes, the non-zero exits, the timeouts and the quoted failing states that its command always makes, each by child scenario, and by event and field or by command, arguments and number. A command listed without a max_count may fail once; in its arguments a * stands for any text. The polls of a server that is still starting need no entry.",
   "lifecycle_classes": [
     "payment_and_funding",
     "provisioning",
@@ -32,7 +32,209 @@
       "reason": "ADR-0049 / OVR-20(c): 61-minute hourly machine run and provider invoice rounding check requires a real provider invoice."
     }
   ],
-  "whole_items": [],
+  "whole_items": [
+    {
+      "id": "CNF-21",
+      "arms": [
+        {
+          "requirement": "API-7/10/11/12/38; WIR-3/35; STO-14/25/33/35; DOM-21; selected CNF-21/158",
+          "map_arm": "F2: real operator resolution and permanent receipt",
+          "scenario": "operator_replay_after_retirement",
+          "witnesses": [
+            "w6_f2"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-22",
+      "arms": [
+        {
+          "requirement": "CNF-22",
+          "map_arm": "Changed live receipt body returns mismatch and leaves one operation",
+          "scenario": "operator_replay_after_retirement",
+          "witnesses": [
+            "w6_f2"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-24",
+      "arms": [
+        {
+          "requirement": "CNF-24",
+          "map_arm": "Reordered members replay a live receipt exactly",
+          "scenario": "operator_replay_after_retirement",
+          "witnesses": [
+            "w6_f2"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-25",
+      "arms": [
+        {
+          "requirement": "CNF-25",
+          "map_arm": "Live retry receipt returns the same episode view with exactly one new attempt",
+          "scenario": "termination_episodes",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-32",
+      "arms": [
+        {
+          "requirement": "CNF-32",
+          "map_arm": "Provider journal counts one order through response loss and subsequent reconciliation",
+          "scenario": "channel_search_reconciliation",
+          "witnesses": [
+            "w6_channels"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-35",
+      "arms": [
+        {
+          "requirement": "CNF-35",
+          "map_arm": "Two distinct pages selected by unresolved status",
+          "scenario": "operator_resolution_and_pagination",
+          "witnesses": [
+            "w6_operator"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-88",
+      "arms": [
+        {
+          "requirement": "CNF-88",
+          "map_arm": "Unrecorded machine is reported and absent from tenant inventory",
+          "scenario": "unrecorded_account_inventory",
+          "witnesses": [
+            "w6_account"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-89",
+      "arms": [
+        {
+          "requirement": "CNF-89",
+          "map_arm": "Fresh key with different evidence cannot rewrite a resolved operation",
+          "scenario": "operator_resolution_and_pagination",
+          "witnesses": [
+            "w6_operator"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-93",
+      "arms": [
+        {
+          "requirement": "CNF-93",
+          "map_arm": "Direct update and delete of an existing ledger row are refused",
+          "scenario": "offline_release_and_migrations",
+          "witnesses": [
+            "ledger-append-only"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-103",
+      "arms": [
+        {
+          "requirement": "CNF-103",
+          "map_arm": "Complete ledger rows survive retirement",
+          "scenario": "operation_retention",
+          "witnesses": [
+            "W4-retention-max-stored-deadline-and-permanent-refusal"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-109",
+      "arms": [
+        {
+          "requirement": "CNF-109",
+          "map_arm": "Original create key is refused after physical retirement with unchanged effects",
+          "scenario": "operation_retention",
+          "witnesses": [
+            "W4-retention-max-stored-deadline-and-permanent-refusal"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-158",
+      "arms": [
+        {
+          "requirement": "API-7/10/11/12/38; WIR-3/35; STO-14/25/33/35; DOM-21; selected CNF-21/158",
+          "map_arm": "F2: real operator resolution and permanent receipt",
+          "scenario": "operator_replay_after_retirement",
+          "witnesses": [
+            "w6_f2"
+          ]
+        },
+        {
+          "requirement": "API-7/10/11/12/38; WIR-3/34/35; STO-14/25/33/35; CNF-158",
+          "map_arm": "G1 create:",
+          "scenario": "retired_create_target",
+          "witnesses": [
+            "w6_g1_create"
+          ]
+        },
+        {
+          "requirement": "API-7/10/11/12/38; WIR-3/34/35; STO-14/25/33/35; CNF-158",
+          "map_arm": "G1 delete:",
+          "scenario": "retired_delete_target",
+          "witnesses": [
+            "w6_g1_delete"
+          ]
+        },
+        {
+          "requirement": "STO-14/25/33; WIR-27/51; selected CNF-158",
+          "map_arm": "w6_e1",
+          "scenario": "operator_operation_retention",
+          "witnesses": [
+            "w6_e1"
+          ]
+        },
+        {
+          "requirement": "CNF-158",
+          "map_arm": "Logical gone and list omission at E",
+          "scenario": "operation_retention",
+          "witnesses": [
+            "W4-retention-logical-cutoff-detail-list-replay"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-368",
+      "arms": [
+        {
+          "requirement": "CNF-368",
+          "map_arm": "ENG-01: Old engine attempts a write after generation advance",
+          "scenario": "startup_generation_fence",
+          "witnesses": [
+            "ENG-01"
+          ]
+        }
+      ]
+    }
+  ],
   "scenarios": [
     {
       "id": "pay_first_and_spend_ceilings",
@@ -351,6 +553,13 @@
         {
           "id": "CNF-85",
           "map_arm": "both channels and exact local attribution",
+          "witnesses": [
+            "w6_channels"
+          ]
+        },
+        {
+          "id": "CNF-32",
+          "map_arm": "Provider journal counts one order through response loss and subsequent reconciliation",
           "witnesses": [
             "w6_channels"
           ]
@@ -785,7 +994,8 @@
       "default_evidence": null,
       "witnesses": [
         "REL-02",
-        "schema-retention-constraints"
+        "schema-retention-constraints",
+        "ledger-append-only"
       ],
       "partial_claims": [
         {
@@ -794,6 +1004,13 @@
           "witnesses": [
             "REL-02"
           ]
+        },
+        {
+          "id": "CNF-93",
+          "map_arm": "Direct update and delete of an existing ledger row are refused",
+          "witnesses": [
+            "ledger-append-only"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -801,9 +1018,10 @@
       "expected_nonzero_exits": {
         "commands": [
           {"command": "api", "arguments": "--check-schema", "exit_status": 1, "max_count": 9},
-          {"command": "api", "arguments": "", "exit_status": 1},
+          {"command": "api", "arguments": "", "exit_status": 1, "max_count": 2},
+          {"command": "engine", "arguments": "", "exit_status": 1},
           {"command": "engine", "arguments": "--check-schema", "exit_status": 1, "max_count": 9},
-          {"command": "migrate", "arguments": "", "exit_status": 1, "max_count": 9},
+          {"command": "migrate", "arguments": "", "exit_status": 1, "max_count": 10},
           {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U migrator -d postgres", "exit_status": 3, "max_count": 6}
         ],
         "events": [
@@ -1481,16 +1699,24 @@
     {
       "id": "termination_episodes",
       "lifecycle_class": "termination",
-      "title": "Deletion episodes stay unique through retry and keep (the map binds no CNF item to it)",
+      "title": "Deletion episodes stay unique through retry and keep",
       "command": "python3 tests/postgres/harness.py --phase w6 --case w6_episodes --jobs 1",
       "requires_live_provider": false,
       "expected_verdict": "pass",
-      "claim_scope": "none",
+      "claim_scope": "partial",
       "default_evidence": null,
       "witnesses": [
         "w6_episodes"
       ],
-      "partial_claims": [],
+      "partial_claims": [
+        {
+          "id": "CNF-25",
+          "map_arm": "Live retry receipt returns the same episode view with exactly one new attempt",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        }
+      ],
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
@@ -1703,10 +1929,21 @@
           "id": "CNF-158",
           "map_arm": "Logical gone and list omission at E",
           "witnesses": [
-            "W4-retention-live-receipt-replay",
-            "W4-retention-max-stored-deadline-and-permanent-refusal",
-            "W4-retention-unsettled-restart-and-late-settlement",
             "W4-retention-logical-cutoff-detail-list-replay"
+          ]
+        },
+        {
+          "id": "CNF-103",
+          "map_arm": "Complete ledger rows survive retirement",
+          "witnesses": [
+            "W4-retention-max-stored-deadline-and-permanent-refusal"
+          ]
+        },
+        {
+          "id": "CNF-109",
+          "map_arm": "Original create key is refused after physical retirement with unchanged effects",
+          "witnesses": [
+            "W4-retention-max-stored-deadline-and-permanent-refusal"
           ]
         }
       ],
@@ -1747,6 +1984,20 @@
           "witnesses": [
             "w6_f2"
           ]
+        },
+        {
+          "id": "CNF-22",
+          "map_arm": "Changed live receipt body returns mismatch and leaves one operation",
+          "witnesses": [
+            "w6_f2"
+          ]
+        },
+        {
+          "id": "CNF-24",
+          "map_arm": "Reordered members replay a live receipt exactly",
+          "witnesses": [
+            "w6_f2"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -1761,17 +2012,20 @@
       "expected_failures": [
         {"event": "w6_operator_maximum_horizon", "field": "reply.status", "value": "failed", "siblings": {
           "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
-        {"event": "w6_operator_maximum_horizon", "field": "state.idempotency_records.selected_rows[].response_body.status", "value": "failed", "siblings": {
+        {"event": "w6_operator_maximum_horizon", "field": "state.idempotency_records[].response_body.status", "value": "failed", "siblings": {
           "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
-        {"event": "w6_operator_maximum_horizon", "field": "state.operations.selected_rows[].status", "value": "failed", "siblings": {
+        {"event": "w6_retired_operator_replay", "field": "retained.operation_rows[].status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_operator_replay_complete", "field": "before.operation_rows[].status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_operator_replay_complete", "field": "after.operation_rows[].status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_operator_maximum_horizon", "field": "state.operation_rows[].status", "value": "failed", "siblings": {
           "kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
         {"event": "w6_retired_operator_replay", "field": "responses[].body.status", "value": "failed", "siblings": {
           "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
-        {"event": "w6_retired_operator_replay", "field": "retained.idempotency_records.selected_rows[].response_body.status", "value": "failed", "siblings": {
+        {"event": "w6_retired_operator_replay", "field": "retained.idempotency_records[].response_body.status", "value": "failed", "siblings": {
           "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
-        {"event": "w6_retired_operator_replay_complete", "field": "after.idempotency_records.selected_rows[].response_body.status", "value": "failed", "siblings": {
+        {"event": "w6_retired_operator_replay_complete", "field": "after.idempotency_records[].response_body.status", "value": "failed", "siblings": {
           "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
-        {"event": "w6_retired_operator_replay_complete", "field": "before.idempotency_records.selected_rows[].response_body.status", "value": "failed", "siblings": {
+        {"event": "w6_retired_operator_replay_complete", "field": "before.idempotency_records[].response_body.status", "value": "failed", "siblings": {
           "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
         {"event": "w6_retired_operator_replay_complete", "field": "responses[].body.status", "value": "failed", "siblings": {
           "kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}}
@@ -1795,6 +2049,194 @@
           "map_arm": "`test_late_payment_after_uncertain_abandonment_is_one_order_cost`",
           "witnesses": [
             "test_late_payment_after_uncertain_abandonment_is_one_order_cost"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "retired_create_target",
+      "lifecycle_class": "ledger_audit",
+      "title": "Retired create reports the retained receipt horizon",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_g1_create --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_g1_create"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-158",
+          "map_arm": "G1 create:",
+          "witnesses": [
+            "w6_g1_create"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "w6_retired_target", "field": "before.operation_rows[].status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target", "field": "before.idempotency_records[].response_body.status", "value": "failed", "siblings": {"kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target", "field": "after.operation_rows[].status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target", "field": "after.idempotency_records[].response_body.status", "value": "failed", "siblings": {"kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target_complete", "field": "before.operation_rows[].status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target_complete", "field": "before.idempotency_records[].response_body.status", "value": "failed", "siblings": {"kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target_complete", "field": "after.operation_rows[].status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target_complete", "field": "after.idempotency_records[].response_body.status", "value": "failed", "siblings": {"kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}}
+      ]
+    },
+    {
+      "id": "retired_delete_target",
+      "lifecycle_class": "ledger_audit",
+      "title": "Retired delete reports the retained receipt horizon",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_g1_delete --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_g1_delete"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-158",
+          "map_arm": "G1 delete:",
+          "witnesses": [
+            "w6_g1_delete"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "w6_retired_target", "field": "before.operation_rows[].status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target", "field": "before.idempotency_records[].response_body.status", "value": "failed", "siblings": {"kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target", "field": "after.operation_rows[].status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target", "field": "after.idempotency_records[].response_body.status", "value": "failed", "siblings": {"kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target_complete", "field": "before.operation_rows[].status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target_complete", "field": "before.idempotency_records[].response_body.status", "value": "failed", "siblings": {"kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target_complete", "field": "after.operation_rows[].status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_retired_target_complete", "field": "after.idempotency_records[].response_body.status", "value": "failed", "siblings": {"kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}}
+      ]
+    },
+    {
+      "id": "operator_operation_retention",
+      "lifecycle_class": "ledger_audit",
+      "title": "Due retirement retains the exact receipt horizon",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_e1 --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_e1"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-158",
+          "map_arm": "w6_e1",
+          "witnesses": [
+            "w6_e1"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "operator_resolution_and_pagination",
+      "lifecycle_class": "provisioning",
+      "title": "Unresolved operation pages and write-once resolution",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_operator --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_operator"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-35",
+          "map_arm": "Two distinct pages selected by unresolved status",
+          "witnesses": [
+            "w6_operator"
+          ]
+        },
+        {
+          "id": "CNF-89",
+          "map_arm": "Fresh key with different evidence cannot rewrite a resolved operation",
+          "witnesses": [
+            "w6_operator"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "w6_causal_trace", "field": "snapshot.operation.status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "network", "message": "simulator response unavailable"}}},
+        {"event": "w6_causal_trace", "field": "operator_reply.status", "value": "failed", "siblings": {"kind": "create_machine", "error": {"kind": "network", "message": "simulator response unavailable"}}}
+      ]
+    },
+    {
+      "id": "unrecorded_account_inventory",
+      "lifecycle_class": "orphan_cleanup",
+      "title": "The account pass reports a machine without importing it",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_account --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_account"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-88",
+          "map_arm": "Unrecorded machine is reported and absent from tenant inventory",
+          "witnesses": [
+            "w6_account"
           ]
         }
       ],

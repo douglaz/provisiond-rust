@@ -193,6 +193,17 @@ def migrations(h):
         assert 'startup_lock_acquired' not in r.stdout and 'generation_advanced' not in r.stdout
     binary(h,'migrate',role='migrator')
     assert h.sql(retained)==before_upgrade,'offline upgrade must preserve release-1 records'
+    # CNF-93 (LDG-5/STO-22): exercise the storage guard against the retained row.
+    for verb in ("UPDATE provisiond.ledger_entries SET amount_sats=1", "DELETE FROM provisiond.ledger_entries"):
+        try:
+            h.sql(f"{verb} WHERE idempotency_key='upgrade-credit'",role='migrator')
+        except AssertionError as error:
+            assert str(error).startswith('psql exited 3:') and 'retained state cannot be removed' in str(error), (
+                f'CNF-93: unexpected refusal of {verb}'
+            )
+        else:
+            raise AssertionError(f'CNF-93: {verb} must be refused')
+    h.results.append(dict(test='ledger-append-only',result='pass'))
     assert h.sql("SELECT billing_period IS NULL AND increment_end IS NULL FROM provisiond.ledger_entries WHERE tenant_id='upgrade-tenant'")=='t'
     assert json.loads(h.sql('SELECT json_agg(json_build_array(version,semantics) ORDER BY version) FROM provisiond.schema_migrations'))==RELEASE_HISTORY
     assert h.sql("SELECT to_regclass('provisiond.enrolments') IS NOT NULL")=='t'
@@ -790,8 +801,6 @@ def startup_contracts(h):
 def schema_constraints(h):
     for sql,reason in [
         ('DELETE FROM provisiond.startup_generation','retained state cannot be removed'),
-        ('UPDATE provisiond.ledger_entries SET amount_sats=1','retained state cannot be removed'),
-        ('DELETE FROM provisiond.ledger_entries','retained state cannot be removed'),
         ('DELETE FROM provisiond.deposits','retained state cannot be removed'),
         ("UPDATE provisiond.tenant_identities SET id='reused'",'retained state cannot be removed'),
         ('INSERT INTO provisiond.startup_generation(singleton) VALUES(false)','check constraint'),

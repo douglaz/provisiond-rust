@@ -11,7 +11,7 @@ ASSERTIONS={kind:f'G1 API-11 {kind} cross-target mismatch survives actual retire
 
 
 def retained_target(w,kind):
-    """API-7/10/11/12/38, WIR-3/34/35, STO-14/25/33/35; CNF-21–24/158 subsets."""
+    """API-7/10/11/12/38, WIR-3/34/35, STO-14/25/33/35; CNF-158."""
     from w6 import lost,eligible,operator,create,deletion,one_purchase
     # A genuine decision on a different target supplies this principal's key.
     # Neither the target below nor the other principal has an operator receipt.
@@ -76,9 +76,9 @@ def retained_target(w,kind):
     retained=next(r for r in before['retired_operations'] if r['id']==op)
     assert retained['tenant_id']==t['tenant_id'] and retained['created_at']==live['created_at']
     assert scopes_now()==scopes
-    assert [o for o in due['operations'] if o['id']!=op]==before['operations']
+    assert [o for o in due['operation_rows'] if o['id']!=op]==before['operation_rows']
     assert [r for r in before['retired_operations'] if r['id']!=op]==due['retired_operations']
-    for table in due.keys()-{'operations','retired_operations'}:assert due[table]==before[table],table
+    for table in due.keys()-{'operation_rows','retired_operations'}:assert due[table]==before[table],table
     detail=operator(w,f'/v1/operations/{op}',method='GET',status=410)
     assert detail['error']['details']['retained_until']==until
     request('retired_cross_target',409,reason='idempotency_mismatch')
@@ -111,7 +111,7 @@ def retained_target(w,kind):
         before=before,after=retained_state(w),provider=provider,
         independent_origin=external(w,origin),independent_create=external(w,created),
         independent_target=target_effects,physical_retirement=True,
-        requirement_subset='API-7/10/11/12/38 WIR-3/34/35 STO-14/25/33/35 DOM-21 CNF-21–24/158')
+        requirement_subset='API-7/10/11/12/38 WIR-3/34/35 STO-14/25/33/35 DOM-21 CNF-158')
 
 
 RETAINED_TARGETS={f'w6_g1_{kind}':lambda w,kind=kind:retained_target(w,kind) for kind in ASSERTIONS}

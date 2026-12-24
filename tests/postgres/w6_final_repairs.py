@@ -105,7 +105,9 @@ def retained_state(w):
     tables=['operations','retired_operations','idempotency_records','ledger_entries',
             'commitments','operator_deficiencies','machines','episodes','ceiling_counters','resource_exclusions',
             'meter_totals','meter_alerts']
-    return {name:json.loads(w.h.sql(f"SELECT COALESCE(jsonb_agg(v ORDER BY v::text),'[]') FROM (SELECT to_jsonb(t) v FROM provisiond.{name} t) s")) for name in tables}
+    return {('operation_rows' if name=='operations' else name):json.loads(w.h.sql(
+        f"SELECT COALESCE(jsonb_agg(v ORDER BY v::text),'[]') FROM (SELECT to_jsonb(t) v FROM provisiond.{name} t) s"
+    )) for name in tables}
 
 
 def retained_replay(w):
@@ -139,8 +141,13 @@ def retained_replay(w):
         elif audit:assert audit[-1]['outcome']=='refused' and not any(e['outcome']=='acknowledged' for e in audit)
         return value
     original=request('resolution',200)
+    # CNF-21/22/24 (API-11/12): live receipts preserve exact results and operation identity.
+    operations=f"SELECT id FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}' ORDER BY id"
     assert request('unexpired_identical',200)==original
+    reordered=json.dumps(dict(reversed(list(body.items())))).encode()
+    assert request('unexpired_reordered',200,raw=reordered)==original
     request('unexpired_mismatch',409,body=changed,reason='idempotency_mismatch')
+    assert w.h.sql(operations)==op, 'CNF-21/22: a replay or conflict must leave exactly the original operation'
     # A second principal uses the same key on a separate real unresolved target.
     # It cannot observe this principal's receipt or acquire this target's effects.
     other_t,_,other,other_hold=lost(w,'retained-other-principal',search='incomplete')

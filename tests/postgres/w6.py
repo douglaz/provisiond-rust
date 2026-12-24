@@ -249,24 +249,25 @@ def startup(w):
         restore_resource(w,t)
 
 def human(w):
-    # OPS-26/API-23/WIR-26/36: real unresolved history makes cursor branches mandatory.
+    # CNF-35 (OPS-26/API-23/WIR-26/36): real unresolved history exercises both pages.
     _,_,listing_seed,barrier=lost(w,'operator-list-seed',search='incomplete')
     w.start_engine();barrier.unlink();wait_search(w,listing_seed);w.stop_engine();one_purchase(w,listing_seed)
     for verb in ['absent','abandoned','observed']:
         t,_,op,hold=lost(w,'human-'+verb,search='incomplete')
         w.start_engine();hold.unlink();wait_search(w,op);w.stop_engine()
-        listing='/v1/operations?status=needs_reconciliation&requested_by=caller&terminal=false&limit=1'
+        listing='/v1/operations?status=needs_reconciliation&requested_by=caller&limit=1'
         page=operator(w,listing,method='GET')
         assert page['operations'][0]['id']==op and page['poll_after_ms']==1000
-        selected=operator(w,listing,method='GET',headers={'X-Provisiond-Tenant':t['tenant_id']})
+        selected=operator(w,listing+'&terminal=false',method='GET',headers={'X-Provisiond-Tenant':t['tenant_id']})
         assert selected['operations'][0]['id']==op
         assert page['next_cursor'],'operator pagination fixture must have another unresolved row'
-        if page['next_cursor']:
-            cursor_path=listing+'&cursor='+page['next_cursor']
-            operator(w,cursor_path,method='GET',token=w.operator_tokens[1],status=400)
-            operator(w,cursor_path,method='GET',headers={'X-Provisiond-Tenant':t['tenant_id']},status=400)
-            second=operator(w,cursor_path,method='GET')
-            assert all(row['id']!=op for row in second['operations'])
+        cursor_path=listing+'&cursor='+page['next_cursor']
+        operator(w,cursor_path,method='GET',token=w.operator_tokens[1],status=400)
+        operator(w,cursor_path,method='GET',headers={'X-Provisiond-Tenant':t['tenant_id']},status=400)
+        second=operator(w,cursor_path,method='GET')
+        assert [(row['id'],row['status']) for row in page['operations']+second['operations']]==[
+            (op,'needs_reconciliation'),(listing_seed,'needs_reconciliation')
+        ], 'CNF-35: return both filtered rows on distinct pages'
         operator(w,'/v1/operations?status=invalid',method='GET',status=400)
         intersection=operator(w,'/v1/operations?status=needs_reconciliation&requested_by=caller&system_reason=tenant_suspended',method='GET')
         assert intersection['operations']==[]
@@ -280,7 +281,11 @@ def human(w):
         before=len(orders(w,op))
         first=operator(w,path,body,'operator-resolution-'+verb)
         assert operator(w,path,body,'operator-resolution-'+verb)==first,'same operator key must replay exact decision'
-        operator(w,path,body,'operator-new-key',status=409)
+        # CNF-89 (STO-19): a fresh key with different valid evidence cannot rewrite a resolution.
+        recorded=snapshot(w,op)['operation']
+        replacement=dict(resolution='abandoned' if verb=='absent' else 'absent',operator_ref='opref-replacement')
+        operator(w,path,replacement,'operator-new-key',status=409)
+        assert snapshot(w,op)['operation']==recorded, 'CNF-89: second resolution must leave the operation unchanged'
         code,_,headers=http(w.h.ports[4],'POST',path+'?ignored=1',body,t['spending_token'],'customer-resolve')
         assert code==404 and not any(k.startswith('Access-Control-') for k in headers)
         operator(w,path,body,'customer-operator',token=t['spending_token'],status=404)
@@ -391,9 +396,15 @@ def episodes(w,suffix=''):
     proof(w,cleanup,delete='reject');cut.unlink();w.wait_status(cleanup,'failed');w.stop_engine()
     stalled=operation_state(w,cleanup);assert stalled['episodes'][0]['state']=='stalled' and stalled['machine']['destroy_committed']==episode
     path=f'/v1/episodes/{episode}/actions/'
-    retry=operator(w,path+'retry',{'reason':'opaque fixture decision'},'episode-retry-key'+suffix)
+    retry_body={'reason':'opaque fixture decision'}
+    retry_key='episode-retry-key'+suffix
+    retry=operator(w,path+'retry',retry_body,retry_key)
     fresh=retry['current_operation_id'];assert fresh!=cleanup
     assert operation_state(w,fresh)['operation']['requested_by']=='operator'
+    # CNF-25 (API-64/WIR-24): a live receipt replays its episode view and enqueues once.
+    assert operator(w,path+'retry',retry_body,retry_key)==retry, 'CNF-25: retry must replay the same episode view'
+    attempts=w.h.sql(f"SELECT id FROM provisiond.operations WHERE episode_id='{episode}'")
+    assert set(attempts.splitlines())=={cleanup,fresh}, 'CNF-25: retry must enqueue a single attempt'
     # Current suspension is now false. The inherited fence still licenses this retry.
     w.h.sql(f"UPDATE provisiond.tenants SET status='active' WHERE id='{t['tenant_id']}'")
     proof(w,fresh,delete='reject');w.start_engine();w.wait_status(fresh,'failed');w.stop_engine()
@@ -405,7 +416,7 @@ def episodes(w,suffix=''):
     # pvr-a7dp, WIR-9a/DOM-21: past each receipt's horizon (a different minute each) a replay of
     # either verb is gone and names its own horizon, in the customer receipt path's wire form.
     replays={}
-    for offset,(verb,body,key) in enumerate((('retry',{'reason':'opaque fixture decision'},'episode-retry-key'+suffix),('keep',{'operator_ref':'opref-keep'},'episode-keep-key'+suffix)),1):
+    for offset,(verb,body,key) in enumerate((('retry',retry_body,retry_key),('keep',{'operator_ref':'opref-keep'},'episode-keep-key'+suffix)),1):
         until=w.h.sql(f"UPDATE provisiond.idempotency_records SET expires_at=date_trunc('second',clock_timestamp())-interval '{offset*60} seconds' WHERE scope_kind='operator' AND key='{key}' RETURNING provisiond.wire_time(expires_at)").splitlines()[0]
         replays[verb]=(until,operator(w,path+verb,body,key,status=410)['error'])
     assert all(gone['kind']=='gone' and gone['details']=={'retained_until':until} for until,gone in replays.values()),replays
