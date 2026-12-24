@@ -201,6 +201,10 @@ def conflicting(w):
         assert result['commitment']['state']=='open'
         checkpoint(w,op,'conflicting '+name+' evidence remains unresolved')
         w.stop_engine();one_purchase(w,op)
+        if name=='missing':
+            # Keep the negative evidence on this operation, but restore the
+            # shared provider inventory used by later verification reads.
+            w.provider_control(fixture_resource=resource)
 
 def multiple(w):
     from workflow import http

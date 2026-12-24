@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from runner import children, journey_target, worker_slot, port_pool
+from runner import children, journey_target, worker_slot, port_pool, port_request
 
 
 class JourneyBuildIdentity(unittest.TestCase):
@@ -39,6 +39,21 @@ class JourneyBuildIdentity(unittest.TestCase):
 
 
 class ForegroundWorkers(unittest.TestCase):
+    def test_adjacent_port_banks_can_allocate_independently(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['PROVISIOND_HARNESS_ROOT']) as directory:
+            lower = Path(directory) / 'lower'
+            upper = Path(directory) / 'upper'
+            lower.mkdir()
+            upper.mkdir()
+            with patch.dict(os.environ, PROVISIOND_HARNESS_PORT_LIMIT='25890'), port_pool(lower, 25880):
+                with patch.dict(os.environ, PROVISIOND_HARNESS_PORT_LIMIT='25900'), port_pool(upper, 25890):
+                    self.assertEqual(port_request(upper, 'allocate')['base'], 25890,
+                                     'the lower bank must leave every upper-bank slot available')
+                    self.assertEqual(port_request(lower, 'allocate')['base'], 25880,
+                                     'the lower bank must keep its own slot')
+                    self.assertIsNone(port_request(lower, 'allocate')['base'],
+                                      'the lower bank must refuse a second lease instead of allocating the upper slot')
+
     def test_timed_history_excludes_other_slots_without_releasing_its_ports(self):
         # STO-7: keep a serial phase's live cluster lease while its fixed-window
         # case owns every token; exceptional exit must restore ordinary overlap.
