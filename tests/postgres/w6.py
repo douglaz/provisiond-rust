@@ -281,11 +281,28 @@ def human(w):
         before=len(orders(w,op))
         first=operator(w,path,body,'operator-resolution-'+verb)
         assert operator(w,path,body,'operator-resolution-'+verb)==first,'same operator key must replay exact decision'
-        # CNF-89 (STO-19): a fresh key with different valid evidence cannot rewrite a resolution.
-        recorded=snapshot(w,op)['operation']
+        # CNF-89 (STO-19): the API and storage independently protect a resolved row.
+        resolved_row=f"SELECT to_jsonb(o) FROM provisiond.operations o WHERE id='{op}'"
+        recorded=w.h.sql(resolved_row)
         replacement=dict(resolution='abandoned' if verb=='absent' else 'absent',operator_ref='opref-replacement')
         operator(w,path,replacement,'operator-new-key',status=409)
-        assert snapshot(w,op)['operation']==recorded, 'CNF-89: second resolution must leave the operation unchanged'
+        assert w.h.sql(resolved_row)==recorded, 'CNF-89: second resolution must leave the operation unchanged'
+        if verb=='absent':
+            for column,value in (
+                ('resolution', "'abandoned'"),
+                ('resolved_at', "resolved_at + interval '1 second'"),
+                ('resolved_by', "'operator-b'"),
+                ('resolution_evidence', """'{"operator_ref":"opref-replacement"}'::jsonb"""),
+            ):
+                try:
+                    w.h.sql(f"UPDATE provisiond.operations SET {column}={value} WHERE id='{op}'",role='migrator')
+                except AssertionError as error:
+                    assert str(error).startswith('psql exited 3:') and 'resolution evidence is write-once' in str(error), (
+                        f'CNF-89: unexpected refusal of {column}'
+                    )
+                else:
+                    raise AssertionError(f'CNF-89: direct update of {column} must be refused')
+                assert w.h.sql(resolved_row)==recorded, f'CNF-89: {column} update must leave the row unchanged'
         code,_,headers=http(w.h.ports[4],'POST',path+'?ignored=1',body,t['spending_token'],'customer-resolve')
         assert code==404 and not any(k.startswith('Access-Control-') for k in headers)
         operator(w,path,body,'customer-operator',token=t['spending_token'],status=404)
@@ -370,16 +387,22 @@ def caller_delete(w):
 def delete_evidence(w):
     for arm,expected in [('acceptance_applied','applied'),('acceptance_not_applied','not_applied'),('drop_reply','applied')]:
         t,_,machine=create(w,'delete-'+arm)
+        before_delete=mutation_request_count(w,'/delete')
         op=deletion(w,t,machine,'delete-'+arm+'-key')
         proof(w,op,delete=arm)
         hold=w.h.root/'provider/hold-reconciliation';hold.touch()
         w.start_engine();w.wait_status(op,'needs_reconciliation')
+        if arm=='drop_reply':
+            assert any(e['stage']=='delete_reply_dropped' and e['accepted'] is True for e in external(w,op))
         before=operation_state(w,op)
         assert before['machine']['meter_stopped_at'] is None and any(c['state']=='open' for c in before['commitments'])
         w.stop_engine();w.start_engine();hold.unlink()
         w.wait_status(op,'succeeded' if expected=='applied' else 'failed');w.stop_engine()
         final=operation_state(w,op)
         assert final['operation']['resolution']==expected
+        # CNF-32 (OPS-12/SEC-27): count even refused requests or requests under a new operation.
+        requests=mutation_request_count(w,'/delete')-before_delete
+        assert requests==1, f'CNF-32: expected one delete request, got {requests}'
         assert len([e for e in external(w,op) if e['stage']=='delete_accepted'])==1,'delete reconciliation must not repeat mutation'
         assert (final['machine']['meter_stopped_at'] is not None)==(expected=='applied')
         w.h.event('w6_causal_trace',scenario=w.case,operation=op,boundary=arm,before=before,snapshot=final,provider=external(w,op))
@@ -749,8 +772,12 @@ def wider_window(w,op,account):
     w.h.event('w6_forced_window',operation=op,account=account,sample_seconds='age since wait end plus 60',basis='one recorded sample widens the account window after the step read it; declaration and ordinary bounds unchanged')
 
 
+def mutation_request_count(w,path):
+    return sum(e['path']==path for e in w.external()['events'] if e['stage']=='request_received')
+
+
 def order_request_count(w):
-    return sum(e['path']=='/order' for e in w.external()['events'] if e['stage']=='request_received')
+    return mutation_request_count(w,'/order')
 
 
 def age_past_search_windows(w,op):
@@ -761,8 +788,10 @@ def age_past_search_windows(w,op):
 
 def channels(w,force=None):
     key='all-channels'
+    # CNF-32 (OPS-12/SEC-27): count every request, including provider refusals.
     before_create=order_request_count(w)
     t,body,op,hold=lost(w,key,search='normal')
+    assert order_request_count(w)==before_create+1,'CNF-32: expected one order request after the dropped reply'
     if force=='aged':
         # pvr-jp4o forcing: the setup since lost() set wait end took past OPS-33's 60 s negative window.
         w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
@@ -832,7 +861,7 @@ def channels(w,force=None):
     hold_step=w.control/'hold-step-101';hold_step.touch();w.start_engine();w.wait_status(op,'succeeded');w.stop_engine();hold_step.unlink()
     assert len(snapshot(w,op)['machines'])==1,'same external identity across channels deduplicates before cardinality'
     one_purchase(w,op)
-    assert order_request_count(w)==before_create+1,'replaying the pending create sends no order request'
+    assert order_request_count(w)==before_create+1,'CNF-32: expected one order request through reconciliation'
     w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(original),t['account']))
 
 

@@ -2,30 +2,8 @@
 
 M16d serves the P1 scenario batches. The checklist pin is
 `8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc`.
-The evidence compiler recorded eleven simulator scenarios on clean commit
-`f7204f4e39943e3777f48f5176951ece03720960` using PostgreSQL 18.6 and Rust 1.97.1.
-All eleven exited 0. The run began
-`2026-12-24T09:16:13Z` and finished `2026-12-24T09:33:17Z` in UTC.
-The compiler manifest SHA-256 is
-`0ccc7002d0c13437e580f77d6061e9999d212b01a2c22eb3e5e0dfc742210b39`.
-
-| Compiler scenario | Result | Exit | Wall s |
-|---|---|---:|---:|
-| `channel_search_reconciliation` | pass | 0 | 91.782 |
-| `offline_release_and_migrations` | pass | 0 | 98.762 |
-| `operation_retention` | pass | 0 | 136.419 |
-| `operator_operation_retention` | pass | 0 | 78.222 |
-| `operator_replay_after_retirement` | pass | 0 | 84.341 |
-| `operator_resolution_and_pagination` | pass | 0 | 101.351 |
-| `retired_create_target` | pass | 0 | 77.902 |
-| `retired_delete_target` | pass | 0 | 82.472 |
-| `startup_generation_fence` | pass | 0 | 84.327 |
-| `termination_episodes` | pass | 0 | 91.894 |
-| `unrecorded_account_inventory` | pass | 0 | 96.030 |
-
-The run supports 13 of 213 required items in full. Thirty items remain partial by name,
-114 remain partial through a cited requirement and 56 have no recorded run.
-[Current checklist counts](../docs/open-items.md).
+The clause tables identify the acceptance conditions for the catalog. Recorded results
+require the manifest produced by `tools/evidence_compiler.py run`.
 
 ## CNF-21
 
@@ -56,9 +34,17 @@ The run supports 13 of 213 required items in full. Thirty items remain partial b
 
 ## CNF-32
 
-| Clause | Witness |
+CNF-32 remains partial.
+
+| Mutation | Witness or gap |
 |---|---|
-| Ambiguous mutation is never retried by the system | `w6_channels` loses the reply after external acceptance. Across restart, incomplete and complete correlator searches, commitment release, same-key client replay and eventual attachment, the simulator journal counts exactly one order request and one acceptance. |
+| Simulator create | `w6_channels` loses the reply after external acceptance. The independent simulator journal counts exactly one order request after the loss and again after restart, incomplete and complete correlator searches, commitment release, same-key client replay and attachment. The count includes refused requests and the journal separately records one acceptance. |
+| Simulator machine delete | `w6_delete_evidence` records the dropped reply after acceptance, waits for `needs_reconciliation`, restarts the engine and waits for read-based resolution. Across the isolated arm the provider receives exactly one delete request and accepts exactly one. The request count includes refusals and any request carrying a different operation ID. |
+| Key upload | `W4-temporary-key-ownership` counts the exact request sequence for an upload whose reply is dropped. It sees one `/keys` request and no order. The pay-first `test_unbound_key_upload_reconciles_without_ordering` counts one key POST and no order after a malformed upload reply. |
+| Key delete | `test_cnf387_lost_delete_reply_and_stale_listing` checks one provider deletion outcome and one engine attempt across a dropped reply and a later complete pass. Its provider count uses deletion outcomes. It does not count every received request including refusals. |
+| Pay-first order and machine delete | The client test `prv5_lost_order_reply_is_ambiguous_and_only_sent_once` counts one order through connection loss. `test_delete_acceptance_survives_recording_errors` counts one delete at the injected response status after the worker fails to record evidence. It does not count all delete requests across lost reply and restart. |
+| Pay-first renewal disable and invoice creation | No counted failure scenario was found for a lost reply to the renewal-disable PATCH. `test_internal_pilot_paid_loss_without_invoice_reply` counts one invoice-creation GET at the injected 503 status. It does not count all responses for that mutation. |
+| Simulated rail invoice cancellation | `w4_watch_expiry` covers the settlement winning a cancellation race. The fixture does not drop the cancellation reply or count cancellation requests across that fault. |
 
 ## CNF-35
 
@@ -78,7 +64,7 @@ The run supports 13 of 213 required items in full. Thirty items remain partial b
 
 | Clause | Witness |
 |---|---|
-| Resolution and evidence are write-once | `w6_operator` snapshots the stored operation after a successful resolution and compares it after a second proposed decision. The first resolution, principal, time and evidence are preserved. |
+| Resolution columns are write-once | After the API refusal, `w6_operator` issues four separate SQL updates on the resolved row as the schema-owning migration role. The updates change `resolution`, `resolved_at`, `resolved_by` and `resolution_evidence` individually. Each returns the `resolution evidence is write-once` error and leaves the complete row unchanged. |
 | A second resolution of the same record is refused | The second request uses a new idempotency key, a different valid decision and different evidence. It receives HTTP 409. The fixture includes absent, abandoned and observed first resolutions. |
 
 ## CNF-93
@@ -117,8 +103,8 @@ The run supports 13 of 213 required items in full. Thirty items remain partial b
 
 ## Assertion sensitivity
 
-Each temporary fault was applied to an isolated fixture. The named assertion was reached
-with harness exit 1. The faults were removed for the recorded passing scenarios.
+Each temporary fault was applied to an isolated fixture. Every control reached its named
+assertion and the harness exited 1. The passing scenarios ran with the ordinary fixtures.
 
 | Witness | Deliberate fault | Assertion reached |
 |---|---|---|
@@ -128,4 +114,6 @@ with harness exit 1. The faults were removed for the recorded passing scenarios.
 | `w6_episodes` | Inserted an extra attempt on the episode | Retry enqueues exactly one attempt. |
 | `w6_operator` | Repeated the first page, and separately omitted the status filter | Both selected pages must carry their distinct unresolved rows. |
 | `w6_operator` | Overwrote stored resolution evidence after the second request | The first decision and its evidence stay intact. |
+| `w6_operator` | Disabled `resolution_retained` in the fixture database | The direct update to `resolution` succeeded and the storage refusal assertion failed. |
+| `w6_delete_evidence` | Sent a second delete request after the lost-reply arm restarted. The provider refused it. | The request count was two while the acceptance count was still one. |
 | `ledger-append-only` | Disabled the ledger guard for update, and separately for delete | The attempted mutation of the existing credit must fail. |

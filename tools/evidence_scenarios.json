@@ -86,19 +86,6 @@
       ]
     },
     {
-      "id": "CNF-32",
-      "arms": [
-        {
-          "requirement": "CNF-32",
-          "map_arm": "Provider journal counts one order through response loss and subsequent reconciliation",
-          "scenario": "channel_search_reconciliation",
-          "witnesses": [
-            "w6_channels"
-          ]
-        }
-      ]
-    },
-    {
       "id": "CNF-35",
       "arms": [
         {
@@ -129,7 +116,7 @@
       "arms": [
         {
           "requirement": "CNF-89",
-          "map_arm": "Fresh key with different evidence cannot rewrite a resolved operation",
+          "map_arm": "Fresh key is refused and each resolution column rejects a direct update",
           "scenario": "operator_resolution_and_pagination",
           "witnesses": [
             "w6_operator"
@@ -575,6 +562,41 @@
       },
       "child_scenarios": [],
       "expected_failures": []
+    },
+    {
+      "id": "ambiguous_delete_reconciliation",
+      "lifecycle_class": "termination",
+      "title": "One delete request through response loss and reconciliation after restart",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_delete_evidence --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_delete_evidence"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-32",
+          "map_arm": "Provider journal counts one delete request through response loss and restart",
+          "witnesses": [
+            "w6_delete_evidence"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "w6_causal_trace", "field": "snapshot.operation.status", "value": "failed",
+         "siblings": {"kind": "delete", "resolution": "not_applied", "error": {"kind": "provider", "message": "delete outcome requires non-mutating evidence"}}}
+      ]
     },
     {
       "id": "provisioning_full_journey",
@@ -2199,7 +2221,7 @@
         },
         {
           "id": "CNF-89",
-          "map_arm": "Fresh key with different evidence cannot rewrite a resolved operation",
+          "map_arm": "Fresh key is refused and each resolution column rejects a direct update",
           "witnesses": [
             "w6_operator"
           ]
@@ -2208,7 +2230,9 @@
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
-        "commands": [],
+        "commands": [
+          {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U migrator -d postgres", "exit_status": 3, "max_count": 4}
+        ],
         "events": [],
         "timeouts": [],
         "records": {}
