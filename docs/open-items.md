@@ -11,14 +11,14 @@ and 11 that do not apply to it. The sort was not redone.
 
 | State | Items |
 |---|---:|
-| Demonstrated as a whole | 12 |
-| Partial: the map names the item and a recorded run shows some of it | 31 |
+| Demonstrated as a whole | 9 |
+| Partial: the map names the item and a recorded run shows some of it | 34 |
 | Partial: only a requirement the item cites has a recorded run | 114 |
 | Open: no recorded run for the item or for a requirement it cites | 56 |
-| **Not demonstrated as a whole** | **201** |
+| **Not demonstrated as a whole** | **204** |
 
 An item counts as demonstrated only where the map says the whole item is, and the map says that of
-12. The second kind of partial is weak evidence: the run was made for the requirement, and nobody has
+9. The second kind of partial is weak evidence: the run was made for the requirement, and nobody has
 checked how much of the item it covers.
 
 **Since 2026-12-15.** Against the map at `6957ff0`, no item moved between open and partial.
@@ -33,13 +33,13 @@ CNF-361, CNF-374.
 
 ### Demonstrated as a whole
 
-CNF-21, CNF-22, CNF-24, CNF-25, CNF-35, CNF-88, CNF-89, CNF-93, CNF-103, CNF-109, CNF-158, CNF-368.
+CNF-25, CNF-35, CNF-88, CNF-89, CNF-93, CNF-103, CNF-109, CNF-158, CNF-368.
 
 ### Partial, named by the map
 
-CNF-32, CNF-55, CNF-56, CNF-57, CNF-84, CNF-85, CNF-99, CNF-160, CNF-162, CNF-188, CNF-218,
-CNF-236, CNF-245, CNF-271, CNF-274, CNF-278, CNF-284, CNF-290, CNF-294, CNF-295, CNF-296, CNF-298,
-CNF-299, CNF-308, CNF-312, CNF-362, CNF-365, CNF-366, CNF-367, CNF-369, CNF-373.
+CNF-21, CNF-22, CNF-24, CNF-32, CNF-55, CNF-56, CNF-57, CNF-84, CNF-85, CNF-99, CNF-160, CNF-162,
+CNF-188, CNF-218, CNF-236, CNF-245, CNF-271, CNF-274, CNF-278, CNF-284, CNF-290, CNF-294, CNF-295,
+CNF-296, CNF-298, CNF-299, CNF-308, CNF-312, CNF-362, CNF-365, CNF-366, CNF-367, CNF-369, CNF-373.
 
 ### Partial, through a cited requirement only
 

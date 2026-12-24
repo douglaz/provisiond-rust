@@ -6,7 +6,8 @@ The evidence compiler recorded 12 simulator scenarios on clean commit
 `73452d33bec212fe6ef94ac1f076241b54dcf8f1` using PostgreSQL 18.6 and Rust 1.97.1.
 All 12 exited 0. The run began
 `2026-12-24T09:56:32Z` and finished `2026-12-24T10:20:30Z` in UTC.
-The compiler manifest SHA-256 is
+The [compiler manifest](runs/m16d-batch1/manifest.json) and the record of each scenario are in
+`evidence/runs/m16d-batch1/`. The manifest SHA-256 is
 `de476246594943f4e89c1fe0addecf9a6c2ecc22b8111a6c5ddc5213e55a61ff`.
 
 | Compiler scenario | Result | Exit | Wall s |
@@ -24,11 +25,14 @@ The compiler manifest SHA-256 is
 | `termination_episodes` | pass | 0 | 100.537 |
 | `unrecorded_account_inventory` | pass | 0 | 105.954 |
 
-The run supports 12 of 213 required items in full. Thirty-one items remain partial by name,
+The run supports 9 of 213 required items in full. Thirty-four items remain partial by name,
 114 remain partial through a cited requirement and 56 have no recorded run.
 [Current checklist counts](../docs/open-items.md).
 
 ## CNF-21
+
+CNF-21 remains partial. The recorded witness replays one operator resolution, which creates no new
+operation. The item also holds for a customer's create, which has its own admission path.
 
 | Clause | Witness |
 |---|---|
@@ -37,12 +41,18 @@ The run supports 12 of 213 required items in full. Thirty-one items remain parti
 
 ## CNF-22
 
+CNF-22 remains partial. The witness covers an operator resolution only. On the create path
+`W4-wire-auth` requires the 409, but no recorded assertion there counts the operations afterwards.
+
 | Clause | Witness |
 |---|---|
 | Same key with a different body returns 409 | `w6_f2` changes the evidence reference while keeping the principal, key and target fixed. It requires HTTP 409 with `idempotency_mismatch`. |
 | No second operation | The immediate operation inventory still contains only the original operation. |
 
 ## CNF-24
+
+CNF-24 remains partial. The witness covers an operator resolution only. The create path has a
+reordered replay after settlement in the workflow case, which is not part of this recording.
 
 | Clause | Witness |
 |---|---|
