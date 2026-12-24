@@ -229,6 +229,8 @@ impl Transaction {
                     || crate::provider::acceptance_unknown(error));
         let mut error = error.clone();
         if ambiguous {
+            // OPS-13/21, WIR-9a/10a: include stops classified here from the stored markers.
+            error["details"]["attempted"] = json!("delete_machine");
             error["retryable"] = json!(false);
         }
         self.settle_inner(

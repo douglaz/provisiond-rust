@@ -1189,6 +1189,6 @@ def live_provider_stop(w):
     assert exited is None and observed=='needs_reconciliation','live provider I/O must cancel before the stop-record bound'
     assert h.sql(f"SELECT reserved_sats||':'||state FROM provisiond.commitments WHERE operation_id='{op}'")=='43:open'
     assert h.sql(f"SELECT count(*) FROM provisiond.ledger_entries WHERE operation_id='{op}'")=='0'
-    w.operation_reads(t,op,'conflict',False,{'reason':'cut_off'})
+    w.operation_reads(t,op,'conflict',False,{'reason':'cut_off','attempted':'create_machine'})
     h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(dict(w.descriptor,account=account)),account))
     h.results.append(dict(test='W4-live-provider-stop',result='pass'))

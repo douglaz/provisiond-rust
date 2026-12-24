@@ -124,6 +124,7 @@ def verification_stop(w,only=None):
             assert stored['error']['details'].get('provider_identifiers')==expected, 'OPS-13 survived verification stop must preserve learned provider identifiers in stored error.details'
             assert stored['error']==view['error'] and stored['error']['details']['accepted'] is True
             assert stored['error']['details']['attempted']=='create_machine'
+            assert stored['error']['details']['order']==dict(accepted=True,external_id=created)
             correlator=dict(kind='operation_uuid',value=op,channel=order[2]['value']['channel'])
             assert stored['summary']==dict(admitted['summary'],correlator=correlator)
             assert stored['correlator']==op and stored['summary']['offer']['offer_id']=='test-small'

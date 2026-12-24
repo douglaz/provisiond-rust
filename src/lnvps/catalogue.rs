@@ -253,7 +253,14 @@ impl Client {
     pub async fn list_offers(&self) -> Result<Vec<Offer>> {
         let deadline = Instant::now() + self.bound;
         let (mut offers, templates) = self
-            .exchange_until::<Envelope<Catalogue>>("GET", CATALOGUE_PATH, None, false, deadline)
+            .exchange_until::<Envelope<Catalogue>>(
+                "GET",
+                CATALOGUE_PATH,
+                None,
+                false,
+                deadline,
+                None,
+            )
             .await?
             .unpack()
             .map(Catalogue::split)?;
@@ -313,9 +320,16 @@ impl PublicReads<'_> {
         ));
         let body = body.map(|value| value.to_string().into_bytes());
         let request = provider_request(self.endpoint, method, path, body);
-        let reply =
-            send_request::<Envelope<T>>(self.endpoint, &request, false, deadline, false, None)
-                .await?;
+        let reply = send_request::<Envelope<T>>(
+            self.endpoint,
+            &request,
+            false,
+            deadline,
+            false,
+            None,
+            None,
+        )
+        .await?;
         Ok(reply.unpack())
     }
 

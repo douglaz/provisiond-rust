@@ -359,12 +359,21 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             value = data if self.path.endswith('/payments') else dict(data=data)
             encoded = json.dumps(value).encode()
             try:
+                pause = getattr(upstream, 'pause_reply', None)
+                if pause and pause[:2] == (self.command, self.path) and not pause[2]:
+                    pause[3].set()
+                    pause[4].wait(10)
                 self.send_response(status)
                 self.send_header('Content-Length', str(len(encoded)))
                 self.send_header('Connection', 'close')
                 if status == 303:
                     self.send_header('Location', '/redirect-target')
                 self.end_headers()
+                if pause and pause[:2] == (self.command, self.path) and pause[2]:
+                    self.wfile.write(encoded[:1])
+                    pause[3].set()
+                    pause[4].wait(10)
+                    encoded = encoded[1:]
                 self.wfile.write(encoded)
             except (BrokenPipeError, ConnectionResetError):
                 # CNF-386 drill: the engine was killed while this request was in flight.
@@ -1121,6 +1130,52 @@ class LnvpsJourneyTests(unittest.TestCase):
                     self.assertIs(history['delete_request']['already_absent'], status == 404)
 
     @iteration_only
+    def test_cut_off_mutation_reply(self):
+        # CNF-362, OPS-21, PRV-5, WIR-9a. Stop at a witnessed request or driver status.
+        for step, streaming in [('order', False), ('delete', False),
+                                ('order', True), ('delete', True), ('keys', True)]:
+            with self.subTest(step=step, streaming=streaming), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                if step == 'delete':
+                    create = payable_order(journey, 'cut-off-create')
+                    upstream.paid, upstream.stage = True, 'delivered'
+                    w.wait_status(create, 'succeeded')
+                    machine = operation_state(w, create)['machine']['id']
+                method, path = {'order': ('POST', '/api/v1/vm'), 'keys': ('POST', '/api/v1/ssh-key'),
+                                'delete': ('DELETE', '/api/v1/vm/1')}[step]
+                held, release = Event(), Event()
+                upstream.pause_reply = (method, path, streaming, held, release)
+                try:
+                    op = (deletion(w, journey.tenant, machine, 'cut-off-delete') if step == 'delete'
+                          else submit_order(journey, 'cut-off-order'))
+                    self.assertTrue(held.wait(5))
+                    if streaming:
+                        eventually(lambda: any(e['operation'] == op and e['path'] == '/' + step
+                                               for e in w.events('engine', 'provider_mutation_2xx')), seconds=2)
+                    lock = w.events('engine', 'startup_lock_acquired')[-1]['session']
+                    self.assertEqual(w.h.sql(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                                             f"WHERE pid={lock} AND state='idle'"), 't')
+                    self.assertEqual(w.engine.wait(timeout=5), 1)
+                finally:
+                    release.set()
+                view = w.request('GET', '/v1/operations/' + op, tenant=journey.tenant)
+                self.assertEqual((view['status'], view['retryable'], view['error']['kind'], view['error']['retryable']),
+                                 ('needs_reconciliation', False, 'conflict', False))
+                details = view['error']['details']
+                self.assertEqual(details['reason'], 'cut_off')
+                self.assertNotIn('order', details)
+                if streaming and step != 'keys':
+                    self.assertIs(details.get('accepted'), True)
+                else:
+                    self.assertNotIn('accepted', details)
+                self.assertEqual(view['kind'], 'delete_machine' if step == 'delete' else 'create_machine')
+                self.assertEqual(details.get('attempted'), view['kind'])
+                if step == 'keys':
+                    self.assertFalse(any(m == 'POST' and p == '/api/v1/vm' for m, p, _ in upstream.requests))
+                elif step == 'order':
+                    self.assertEqual(details['temporary_key_ids'], ['1'])
+
+    @iteration_only
     def test_stop_preserves_accepted_unrecorded_mutation(self):
         # OPS-21, PRV-5: lose the startup lock after a 2xx and before its step commits.
         for step, method, path in [('order', 'POST', '/api/v1/vm'),
@@ -1160,6 +1215,7 @@ class LnvpsJourneyTests(unittest.TestCase):
                 self.assertEqual(operation['status'], 'needs_reconciliation')
                 details = operation['error']['details']
                 self.assertEqual(details['reason'], 'cut_off')
+                self.assertEqual(details.get('attempted'), 'create_machine' if step == 'order' else 'delete_machine')
                 self.assertIs(details.get('accepted'), True)
                 if step == 'order':
                     self.assertEqual(details['order'], dict(accepted=True, vm_id='1', subscription_id='1'))

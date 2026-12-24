@@ -415,6 +415,12 @@ def claims(h,defect=None):
     assert not command(p,'reacquire',holder)['value']['affected']
     assert h.sql(f"SELECT status||':'||claim_number FROM provisiond.operations WHERE id='{holder['id']}'")=='queued:1'
     assert h.sql(f"SELECT status FROM provisiond.operations WHERE id='{other['id']}'")=='running'
+    # OPS-21, WIR-9a: power has a stored marker but no driver observing a response.
+    h.sql(f"UPDATE provisiond.operations SET write_started_at=clock_timestamp() WHERE id='{other['id']}'")
+    p.command('record_stop '+other['id'])
+    p.command('wait_records')
+    details=h.sql(f"SELECT error->'details' FROM provisiond.operations WHERE id='{other['id']}' AND status='needs_reconciliation'")
+    assert json.loads(details)==dict(reason='cut_off',attempted='power'),details
     p.finish()
     h.results.append(dict(test='atomic-claim-machine-index',result='pass',arms='two overlapping Rust/PostgreSQL claims and refused yielded reacquire'))
     # STO-55: reserve a worker before awaiting its claim transaction, including

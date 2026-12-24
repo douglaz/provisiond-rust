@@ -198,7 +198,23 @@ impl Engine {
         let mut unpermitted = None;
         let call = async {
             match permit() {
-                Ok(_permit) => Box::pin(driver.call_entered(descriptor, path, body)).await,
+                Ok(_permit) => {
+                    let observed = || {
+                        // PRV-5: a key upload, renewal change or invoice is never the order.
+                        if matches!(path, "/order" | "/delete") {
+                            execution
+                                .evidence
+                                .lock()
+                                .expect("mutation evidence")
+                                .accepted = true;
+                        }
+                        component.trace(
+                            json!({"event":"provider_mutation_2xx","operation":c.id,"path":path}),
+                        );
+                    };
+                    Box::pin(driver.call_entered_observing(descriptor, path, body, Some(&observed)))
+                        .await
+                }
                 Err(error) => {
                     unpermitted = Some(error);
                     Err(provider::not_sent("conflict", "state"))
@@ -211,6 +227,35 @@ impl Engine {
             return Err(mutation_not_sent(error));
         }
         let sent = sent?;
+        // OPS-13: keep only the driver's public identifiers. Never copy a provider
+        // response wholesale into a customer-visible error.
+        if let Ok(reply) = &sent.result {
+            let mut evidence = execution.evidence.lock().expect("mutation evidence");
+            match path {
+                "/keys" => {
+                    evidence.key = crate::store::registration_id(&reply["id"]);
+                    evidence.fingerprint = reply["fingerprint"]
+                        .as_str()
+                        .filter(|value| {
+                            value.strip_prefix("SHA256:").is_some_and(|hex| {
+                                hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                        })
+                        .map(str::to_owned);
+                }
+                "/order" if crate::pricing::pay_first(descriptor) => {
+                    evidence.order = super::pay_first::order_reply(reply);
+                }
+                "/order" if reply["accepted"] == true => {
+                    let mut order = json!({"accepted":true});
+                    if let Some(id) = super::dispatch::external_id(reply) {
+                        order["external_id"] = json!(id);
+                    }
+                    evidence.order = Some(order);
+                }
+                _ => (),
+            }
+        }
         if sent.refusal {
             self.record_refusal(component, credential, account, path)
                 .await?;

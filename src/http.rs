@@ -223,6 +223,10 @@ pub async fn respond(
     stream.shutdown().await?;
     Ok(())
 }
+/// PRV-5/OPS-21: notify the current request synchronously at the status line,
+/// before cancellation can interrupt a header or body read.
+pub(crate) type StatusObserver<'a> = Option<&'a (dyn Fn() + Sync)>;
+
 /// Simulator transport owns no credential or transaction. Callers hold ExternalCall.
 pub(crate) async fn call(
     address: SocketAddr,
@@ -231,14 +235,43 @@ pub(crate) async fn call(
     body: &Value,
     bound: Duration,
 ) -> Result<Value> {
+    call_observing(address, method, path, body, bound, None).await
+}
+
+pub(crate) async fn call_observing(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &Value,
+    bound: Duration,
+    on_accepted: StatusObserver<'_>,
+) -> Result<Value> {
     ensure!(address.ip().is_loopback(), "simulator must use loopback");
-    tokio::time::timeout(bound,async{
-  let mut s=TcpStream::connect(address).await?;let body=body.to_string();s.write_all(format!("{method} {path} HTTP/1.1\r\nHost: simulator\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await?;
-  let mut bytes=Vec::new();s.take(2_097_153).read_to_end(&mut bytes).await?;ensure!(bytes.len()<=2_097_152,"simulator response too large");
-  let at=bytes.windows(4).position(|w|w==b"\r\n\r\n").context("simulator reply absent")?;
-  let header=std::str::from_utf8(&bytes[..at])?;ensure!(header.starts_with("HTTP/1.1 200 ")||header.starts_with("HTTP/1.0 200 "),"simulator refused request");
-  Ok(serde_json::from_slice(&bytes[at+4..])?)
- }).await.context("simulator call deadline")?
+    tokio::time::timeout(bound, async {
+        let mut stream = TcpStream::connect(address).await?;
+        let body = body.to_string();
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: simulator\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        stream.write_all(request.as_bytes()).await?;
+        let mut bytes = Vec::new();
+        let mut reader = BufReader::new(stream.take(2_097_153));
+        reader.read_until(b'\n', &mut bytes).await?;
+        if let Some(observe) = on_accepted
+            && let Some(line) = bytes.strip_suffix(b"\r\n")
+        {
+            let mut fields = line.splitn(3, |b| *b == b' ');
+            if matches!(fields.next(), Some(b"HTTP/1.0" | b"HTTP/1.1"))
+                && matches!(fields.next(), Some([b'2', b'0'..=b'9', b'0'..=b'9']))
+            {
+                observe();
+            }
+        }
+        reader.read_to_end(&mut bytes).await?;
+        ensure!(bytes.len() <= 2_097_152, "simulator response too large");
+        let at = bytes.windows(4).position(|w| w == b"\r\n\r\n").context("simulator reply absent")?;
+        let header = std::str::from_utf8(&bytes[..at])?;
+        ensure!(header.starts_with("HTTP/1.1 200 ") || header.starts_with("HTTP/1.0 200 "), "simulator refused request");
+        Ok(serde_json::from_slice(&bytes[at+4..])?)
+    }).await.context("simulator call deadline")?
 }
 
 pub(crate) struct ProviderReply {
@@ -253,6 +286,7 @@ pub(crate) async fn call_provider(
     request: &Request,
     deadline: Instant,
     confirms_absence: bool,
+    on_accepted: StatusObserver<'_>,
 ) -> ProviderReply {
     let mut status = None;
     let mut sent = false;
@@ -280,6 +314,7 @@ pub(crate) async fn call_provider(
                     confirms_absence,
                     &mut sent,
                     &mut status,
+                    on_accepted,
                 )
                 .await
             }
@@ -304,6 +339,7 @@ pub(crate) async fn call_provider(
                         confirms_absence,
                         &mut sent,
                         &mut status,
+                        on_accepted,
                     )
                     .await
                 })
@@ -330,6 +366,7 @@ async fn exchange(
     confirms_absence: bool,
     sent: &mut bool,
     status: &mut Option<u16>,
+    on_accepted: StatusObserver<'_>,
 ) -> std::io::Result<Vec<u8>> {
     use std::{future::poll_fn, pin::Pin};
 
@@ -354,7 +391,7 @@ async fn exchange(
         Pin::new(&mut stream).poll_flush(cx)
     })
     .await?;
-    read_provider_reply(stream, confirms_absence, status).await
+    read_provider_reply_observing(stream, confirms_absence, status, on_accepted).await
 }
 
 const MAX_HEADERS: u64 = 16_384;
@@ -378,10 +415,20 @@ fn response_field(line: &[u8]) -> std::io::Result<(&str, &str)> {
     Ok((key, value))
 }
 
+#[cfg(test)]
 async fn read_provider_reply(
     stream: impl AsyncRead + Unpin,
     confirms_absence: bool,
     status: &mut Option<u16>,
+) -> std::io::Result<Vec<u8>> {
+    read_provider_reply_observing(stream, confirms_absence, status, None).await
+}
+
+async fn read_provider_reply_observing(
+    stream: impl AsyncRead + Unpin,
+    confirms_absence: bool,
+    status: &mut Option<u16>,
+    on_accepted: StatusObserver<'_>,
 ) -> std::io::Result<Vec<u8>> {
     let invalid = invalid_response;
     let mut stream = BufReader::new(stream).take(MAX_HEADERS);
@@ -405,6 +452,11 @@ async fn read_provider_reply(
         .ok_or_else(invalid)?;
     if code != 404 {
         *status = Some(code);
+        if (200..300).contains(&code)
+            && let Some(accepted) = on_accepted
+        {
+            accepted();
+        }
     } else if confirms_absence {
         // PRV-12: require the status separator and reject controls in the reason phrase.
         let reason = parts.next().ok_or_else(invalid)?;
