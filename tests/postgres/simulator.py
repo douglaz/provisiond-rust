@@ -140,7 +140,7 @@ def main():
         def do_POST(self):self.dispatch()
         def reply(self,value):
             data=json.dumps(value).encode();started=time.monotonic_ns();delivered=None
-            error=value.get('error') if isinstance(value,dict) else None
+            error=value.get('error') if self.path=='/order' and isinstance(value,dict) else None
             status=error.get('details',{}).get('status',400) if isinstance(error,dict) else 200
             try:
                 self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.send_header('Connection','close');self.end_headers()
