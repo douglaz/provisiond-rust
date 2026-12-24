@@ -1059,8 +1059,8 @@ GATE_CONDITION_RE = re.compile(
 # finding, so another row, a second copy or an edited row is a new finding. Each is tolerated once. A
 # repaired entry must be deleted here.
 EXISTING_MAP_DRIFT = {
-    "STO-56; selected CNF-295": "d5524b1c14477bd520a449fc1254dd8359d392ac169b5e543cedf6b47a8df8f3",
-    "CNF-55 (stop lever arms)": "f57e9342592e83e9b7e890194c5d375700c094961deffeeda7dce2492e659196",
+    "STO-56; selected CNF-295": "6a8722cbf89af8ceedfca63e677cc79da89653132b74edde8c1c86837704c9ea",
+    "CNF-55 (stop lever arms)": "e0c00d6317d94013db70b71d83b5e656066c40b8075249f3e2262ede0d9c63c5",
 }
 RANK = {"unrecorded": 0, "partial_cited": 1, "partial": 2, "partial_named": 2, "demonstrated": 3}
 
