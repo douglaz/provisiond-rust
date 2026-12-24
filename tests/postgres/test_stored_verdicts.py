@@ -18,6 +18,31 @@ def summary(w):
 
 @iteration_only
 class StoredVerdicts(unittest.TestCase):
+    def test_retired_invoice_preserves_halt(self):
+        # LDG-20/39/40: the invoice can still settle after the operation was retired.
+        with cleanup_workflow() as w:
+            h, tenant = w.h, w.enrol()
+            w.stop_engine()
+            order = h.sql(f"""WITH retired AS (
+                INSERT INTO provisiond.pay_first_orders(operation_id,tenant_id,provider_account,native_currency)
+                VALUES(gen_random_uuid(),'{tenant['tenant_id']}','sim-b','USD') RETURNING operation_id)
+                INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
+                SELECT operation_id,'invoice_requested','{{}}' FROM retired RETURNING operation_id""").splitlines()[0]
+            self.assertEqual(h.sql(f"SELECT operation_id FROM provisiond.pay_first_open_exposures WHERE operation_id='{order}'"), order)
+            h.sql("UPDATE provisiond.provider_account_status SET status='terminated' WHERE provider_account='sim-b'")
+            halt = 'SELECT solvency_halt FROM provisiond.funding_health WHERE singleton'
+            h.sql('UPDATE provisiond.funding_health SET solvency_halt=true')
+            w.restart_api(dict(PARAMETERS, held_sats=0))
+            coverage = operator(w, '/v1/provider-accounts/sim-a/billing', method='GET')['coverage']
+            self.assertEqual((coverage['required_sats'], coverage['omitted_currencies']), (0, []))
+            self.assertFalse(coverage['complete'])
+            w.start_engine()
+            eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) >= 2)
+            self.assertEqual(h.sql(halt), 't')
+            h.sql(f"""INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
+                VALUES('{order}','exposure_closed','{{"reason":"unpaid_expired"}}')""")
+            eventually(lambda: h.sql(halt) == 'f')
+
     def test_quarantined_exhaustion_and_caller_delete(self):
         # LDG-72, OPS-41. Exercise a real funding decision already queued at restart.
         with cleanup_workflow() as w:

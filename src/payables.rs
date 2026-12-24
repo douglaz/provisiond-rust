@@ -424,6 +424,7 @@ pub(crate) const FACTS: &str = "jsonb_build_object(
     'no_forward_exposure',NOT EXISTS(SELECT FROM provisiond.machines WHERE state<>'deleted')
         AND NOT EXISTS(SELECT FROM provisiond.operations WHERE kind='create'
             AND status IN ('queued','running','needs_reconciliation'))
+        AND NOT EXISTS(SELECT FROM provisiond.pay_first_open_exposures)
         AND NOT EXISTS(SELECT FROM provisiond.commitments WHERE state='open')
         AND NOT EXISTS(SELECT FROM provisiond.cleanup_reports WHERE resource_kind<>'key'),
     'halt',(SELECT solvency_halt FROM provisiond.funding_health WHERE singleton),

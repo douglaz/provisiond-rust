@@ -8377,7 +8377,7 @@ singleton on mint, deposit read, invoice cancellation and create admission.
 The on-chain rail cannot be halted and incoming credits can increase the float.
 
 The forward stress cost is zero if there is no balance to spend, live machine,
-unsettled create, open commitment or reported unrecorded resource. In that
+unsettled create, retained pay-first exposure, open commitment or reported unrecorded resource. In that
 case every incurred payable still needs valuation at the current conversion,
 including cost finalization after outages. Otherwise this prototype lacks
 the cost and asset timing inputs for a full stress calculation (pvr-6x0m).
