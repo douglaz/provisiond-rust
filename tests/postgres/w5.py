@@ -751,6 +751,8 @@ def process_death(w):
         resume_standby(h);paused=False
         eventually(lambda:h.sql(f"SELECT count(*) FROM pg_stat_activity WHERE pid={pid} AND wait_event='SyncRep'")=='0')
         op=original_receipt(w,t,key)
+        assert h.sql(f"SELECT status||':'||claim_number FROM provisiond.operations WHERE id='{op}'")=='queued:0', (
+            'CNF-33: the committed operation must still be unclaimed after the process dies')
         h.event('w5_operator_recovery',step='restore designated standby on unchanged history',complete=True,individual_syncrep_cancelled=False,primary_shutdown_required=False,original_operation=op,application_acknowledgement='not observed: process killed',database_outcome='original admission persisted')
     finally:
         if conn:conn.close()

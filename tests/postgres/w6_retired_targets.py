@@ -61,7 +61,8 @@ def retained_target(w,kind):
 
     scopes=scopes_now();assert scopes=={'tenant':1}
     before_live=retained_state(w);provider=w.external()
-    request('live_cross_target',409,reason='idempotency_mismatch')
+    # CNF-178: change the target alone, so a body-only fingerprint would replay.
+    request('live_cross_target',409,body=origin_body,reason='idempotency_mismatch')
     request('live_wrong_kind',400,body=dict(body,resolution='applied' if kind=='create' else 'absent'))
     assert retained_state(w)==before_live and w.external()==provider
     # The only clock control is the disclosed receipt deadline, with components

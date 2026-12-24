@@ -1239,6 +1239,10 @@ def credentials(w):
     assert replay['error']['details']['reason']=='credential_already_replaced'
     assert h.sql(f"SELECT credential_generation FROM provisiond.tenants WHERE id='{tenant['tenant_id']}'")=='5'
     replacement=reissue(w,tenant,'replace-after-lost-reply');assert replacement['credential_generation']==6
+    # CNF-203: check the whole receipt table for the fixture bearer, returning only a boolean.
+    bearer=replacement['spending_token']
+    assert h.sql(f"SELECT NOT EXISTS(SELECT 1 FROM provisiond.idempotency_records r WHERE strpos(to_jsonb(r)::text,'{bearer}')>0)")=='t', (
+        'CNF-203: no retained idempotency record may contain an issued bearer')
     retained=json.loads(h.sql(f"SELECT jsonb_agg(to_jsonb(r)) FROM provisiond.credential_replacements r WHERE tenant_id='{tenant['tenant_id']}'"))
     assert len(retained)==6 and all(set(r)=={'tenant_id','key','fingerprint','created_at'} for r in retained)
     assert h.sql(f"SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id='{tenant['tenant_id']}' ORDER BY seq DESC LIMIT 1")==before

@@ -233,6 +233,9 @@ def startup(w):
         first=w.start_engine();eventually(lambda:any(e['event']=='dispatch_step_held' and e['operation']==op for e in events(first)))
         w.h.event('w6_interrupted_worker',operation=op,marked=marked,claim=1)
         w.stop_engine();hold.unlink()
+        # CNF-30 (OPS-16): restart classification must retain an existing error in either branch.
+        error=dict(kind='internal',message='prior interruption',retryable=False,details={})
+        w.h.sql(f"UPDATE provisiond.operations SET error='{json.dumps(error)}'::jsonb WHERE id='{op}'")
         w.h.sql(f"INSERT INTO provisiond.recovery_incidents(legacy,id,closed_at) VALUES(true,'{uuid.uuid4()}',clock_timestamp())")
         barrier=w.h.root/'provider/hold-reconciliation';barrier.touch(exist_ok=True)
         second=w.start_engine()
@@ -240,6 +243,7 @@ def startup(w):
         w.h.event('w6_startup_observed',operation=op,found=found,status=w.status(op),closed_marker=True,trace=events(second))
         assert found==1 and w.status(op)==('needs_reconciliation' if marked else 'failed'),'interrupted-running-row classification/count'
         state=snapshot(w,op)
+        assert state['operation']['error']==error, 'CNF-30: startup must preserve the existing error'
         assert state['commitment']['state']==('open' if marked else 'closed')
         assert bool(state['exclusions'])==marked
         assert not orders(w,op),'startup exception must make zero purchases'
