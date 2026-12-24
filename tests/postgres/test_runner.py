@@ -40,16 +40,18 @@ class JourneyBuildIdentity(unittest.TestCase):
 
 class ForegroundWorkers(unittest.TestCase):
     def test_adjacent_port_banks_can_allocate_independently(self):
+        first = int(os.environ['PROVISIOND_HARNESS_PORT_BASE'])
+        second = first + 10
         with tempfile.TemporaryDirectory(dir=os.environ['PROVISIOND_HARNESS_ROOT']) as directory:
             lower = Path(directory) / 'lower'
             upper = Path(directory) / 'upper'
             lower.mkdir()
             upper.mkdir()
-            with patch.dict(os.environ, PROVISIOND_HARNESS_PORT_LIMIT='25890'), port_pool(lower, 25880):
-                with patch.dict(os.environ, PROVISIOND_HARNESS_PORT_LIMIT='25900'), port_pool(upper, 25890):
-                    self.assertEqual(port_request(upper, 'allocate')['base'], 25890,
+            with patch.dict(os.environ, PROVISIOND_HARNESS_PORT_LIMIT=str(second)), port_pool(lower, first):
+                with patch.dict(os.environ, PROVISIOND_HARNESS_PORT_LIMIT=str(second + 10)), port_pool(upper, second):
+                    self.assertEqual(port_request(upper, 'allocate')['base'], second,
                                      'the lower bank must leave every upper-bank slot available')
-                    self.assertEqual(port_request(lower, 'allocate')['base'], 25880,
+                    self.assertEqual(port_request(lower, 'allocate')['base'], first,
                                      'the lower bank must keep its own slot')
                     self.assertIsNone(port_request(lower, 'allocate')['base'],
                                       'the lower bank must refuse a second lease instead of allocating the upper slot')
@@ -59,14 +61,14 @@ class ForegroundWorkers(unittest.TestCase):
         # case owns every token; exceptional exit must restore ordinary overlap.
         with tempfile.TemporaryDirectory() as directory,patch.dict(os.environ,
                 PROVISIOND_HARNESS_INVOCATION=directory,PROVISIOND_HARNESS_JOBS='3',
-                PROVISIOND_HARNESS_SLOT_BASE='25880',PROVISIOND_HARNESS_PORT_BASE='25880'):
+                PROVISIOND_HARNESS_SLOT_BASE=os.environ['PROVISIOND_HARNESS_PORT_BASE']):
             root=Path(directory)
             def available(token):
                 with (root/f'slot-{token}.lock').open('w') as lock:
                     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
                     except BlockingIOError:return False
                     return True
-            with port_pool(root,25880):
+            with port_pool(root,int(os.environ['PROVISIOND_HARNESS_PORT_BASE'])):
                 with worker_slot() as alone:
                     base=os.environ['PROVISIOND_HARNESS_PORT_BASE']
                     self.assertEqual([available(i) for i in range(3)],[False,True,True])
@@ -89,13 +91,14 @@ class ForegroundWorkers(unittest.TestCase):
     def test_completed_worker_does_not_immediately_recycle_ports(self):
         with tempfile.TemporaryDirectory() as directory,patch.dict(os.environ,
                 PROVISIOND_HARNESS_INVOCATION=directory,PROVISIOND_HARNESS_JOBS='1',
-                PROVISIOND_HARNESS_SLOT_BASE='25880',PROVISIOND_HARNESS_PORT_BASE='25880'):
-            with port_pool(Path(directory),25880):
+                PROVISIOND_HARNESS_SLOT_BASE=os.environ['PROVISIOND_HARNESS_PORT_BASE']):
+            configured=os.environ['PROVISIOND_HARNESS_PORT_BASE']
+            with port_pool(Path(directory),int(configured)):
                 with worker_slot():first=int(os.environ['PROVISIOND_HARNESS_PORT_BASE'])
                 with worker_slot():second=int(os.environ['PROVISIOND_HARNESS_PORT_BASE'])
             self.assertNotEqual(first,second)
             self.assertTrue(all(25500<=base<=25990 and base%10==0 for base in (first,second)))
-            self.assertEqual(os.environ['PROVISIOND_HARNESS_PORT_BASE'],'25880')
+            self.assertEqual(os.environ['PROVISIOND_HARNESS_PORT_BASE'],configured)
 
     def test_bounded_children_keep_failure_and_complete_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
