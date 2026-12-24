@@ -288,16 +288,11 @@ impl Transaction {
             .first()
             .map(|row| -> Result<_> {
                 let rate = serde_json::from_str(&row.get::<_, String>(0))?;
-                pricing::calculate(
-                    offer,
-                    &descriptor,
-                    &rate,
-                    pricing::wind_seconds(&descriptor)?,
-                )
+                pricing::wind_down_sats(offer, &descriptor, &rate)
             })
             .transpose()?;
-        if let Some(price) = floor.filter(|p| p.wind_sats <= available) {
-            self.rows("INSERT INTO provisiond.commitments(tenant_id,machine_id,operation_id,reserved_sats,state) VALUES($1,$2::text::uuid,$3::text::uuid,$4,'open') RETURNING id",&[&tenant,&machine,&id,&price.wind_sats]).await?;
+        if let Some(floor) = floor.filter(|&sats| sats <= available) {
+            self.rows("INSERT INTO provisiond.commitments(tenant_id,machine_id,operation_id,reserved_sats,state) VALUES($1,$2::text::uuid,$3::text::uuid,$4,'open') RETURNING id",&[&tenant,&machine,&id,&floor]).await?;
         } else {
             let basis = &summary["offer"]["accepted_terms"]["rate"];
             let native = pricing::minor(

@@ -174,6 +174,27 @@ def episode_order(w,widen=False,suffix=''):
 
 
 
+def cleanup_pricing(w):
+    """OPS-41: an unfunded cleanup at a rate above the recurring quote limit reaches dispatch."""
+    from w5 import external
+    from w6 import create, operation_state
+    from w7 import seed_cleanup
+
+    tenant, _, machine = create(w, 'cleanup-pricing')
+    w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark=clock_timestamp() WHERE subject_id='{machine}'")
+    old_rate = w.h.sql("SELECT value::text FROM provisiond.rates WHERE currency='USD'")
+    w.h.sql("UPDATE provisiond.rates SET value=value||'{\"rate_num\":10000000000000000}' WHERE currency='USD'")
+    op, episode = seed_cleanup(w, tenant, machine, 'cleanup-pricing')
+    w.start_engine()
+    w.wait_status(op, 'succeeded')
+    w.stop_engine()
+    w.h.sql(f"UPDATE provisiond.rates SET value='{old_rate}' WHERE currency='USD'")
+    state = operation_state(w, op)
+    assert state['machine']['state'] == 'deleted'
+    assert any(e['stage'] == 'delete_accepted' for e in external(w, op))
+    assert next(e for e in state['episodes'] if e['id'] == episode)['close_reason'] == 'resource_gone'
+
+
 def meter_edges(w):
     from w6 import create,deletion,operation_state
     # A no-rate span crosses a UTC month and a duplicate unavailable verdict.

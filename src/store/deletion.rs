@@ -146,12 +146,7 @@ impl Transaction {
             return Ok(None);
         };
         let rate = serde_json::from_str(&rate.get::<_, String>(0))?;
-        let price = pricing::calculate(
-            &terms["offer"],
-            &descriptor,
-            &rate,
-            pricing::wind_seconds(&descriptor)?,
-        )?;
+        let price = pricing::runway_price(&terms["offer"], &descriptor, &rate)?;
         // LDG-33, LDG-16, OPS-41, ADR-0033: derive runway_until and abort_date via the compiled
         // Lean guard inside the advisory-locked transaction using exact transaction_timestamp().
         let runway_row = self
