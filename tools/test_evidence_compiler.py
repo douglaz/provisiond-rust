@@ -45,7 +45,7 @@ LATE_POLL = "w7_lossy_late_poll"  # the child that holds a poll until its time l
 MULTI_PROVIDER = "multi_provider_selection"  # a journey of the harness, whose manifest holds its report
 FIRST_BATCH = {f"CNF-{n}" for n in (25, 35, 88, 89, 93, 103, 109, 158, 368)}
 SECOND_BATCH = {f"CNF-{n}" for n in (
-    7, 9, 21, 24, 26, 30, 33, 59, 74, 95, 107, 110, 150, 154, 163, 178, 190, 196, 203,
+    7, 9, 21, 24, 26, 30, 33, 59, 74, 95, 107, 110, 150, 154, 178, 190, 196, 203,
 )}
 SCENARIO_COUNT = 50
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
@@ -579,7 +579,7 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 213, "simulator_provable_required_first": 213, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 28, "partial": 136, "partial_named": 32,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 27, "partial": 137, "partial_named": 33,
             "partial_cited": 104, "unrecorded": 49, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
             "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
         })

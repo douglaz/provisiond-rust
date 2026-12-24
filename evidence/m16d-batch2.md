@@ -166,6 +166,10 @@ CNF-32 remains partial. The [batch 1 table](m16d-batch1.md#cnf-32) describes the
 
 ## CNF-163
 
+CNF-163 remains partial. The two creates are sent together, but nothing holds the first inside its
+transaction while the second arrives, so the case could pass without them overlapping in the store.
+A witness that observes the second waiting on the tenant's lock is still needed.
+
 | Clause | Witness |
 |---|---|
 | Two concurrent creates on one balance get one commitment and one insufficient-balance refusal | `W4-single-commitment-under-load` sends simultaneous HTTP creates under distinct keys. It observes 202 and 402, checks the exact error kind, and reads precisely one commitment of 80 sats. The balance cannot cover two such commitments. |
