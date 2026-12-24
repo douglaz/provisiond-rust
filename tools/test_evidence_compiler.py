@@ -335,7 +335,7 @@ class RepoCase(unittest.TestCase):
         for link in re.findall(r"\]\(\.\./(evidence/[^)#]+)", (ROOT / ec.CONFORMANCE_MAP).read_text()):
             (cls.template / link).parent.mkdir(parents=True, exist_ok=True)
             tests = {"evidence/w4/final-workflow.json": ["W4-overload-new-and-lost-reply-old-key"],
-                     "evidence/w6/final-w6.json": ["w6_episodes"]}.get(link, [])
+                     "evidence/w6/final-w6.json": ["w6_episodes", "w6_channels"]}.get(link, [])
             (cls.template / link).write_text(json.dumps({"scenarios": [{"test": t, "result": "pass"} for t in tests]}))
         git(cls.template, "init", "-q")
         commit(cls.template)
@@ -582,12 +582,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 213, "simulator_provable_required_first": 213, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 46, "partial": 120, "partial_named": 30,
-            "partial_cited": 90, "unrecorded": 47, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 46, "partial": 120, "partial_named": 29,
+            "partial_cited": 91, "unrecorded": 47, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
             "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 166, "partial_named": 76,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 166, "partial_named": 75,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
 
@@ -1670,7 +1670,7 @@ class Accounting(RepoCase):
                  f"a recorded run shows some of it | {named - 1} |"),
                 (ec.OPEN_ITEMS, "the map says that of\nnone.", "the map says that of\n2."),
                 (ec.OPEN_ITEMS, "## The 213 required first", "## The 214 required first"),
-                (ec.OPEN_ITEMS, "CNF-1, CNF-2, CNF-3,", "CNF-1, CNF-2,")):
+                (ec.OPEN_ITEMS, "CNF-1, CNF-2, CNF-10,", "CNF-1, CNF-2,")):
             with self.subTest(new):
                 text = (self.root / name).read_text()
                 edit(self.root / name, old, new)

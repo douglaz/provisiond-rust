@@ -2,6 +2,13 @@
 
 Stage served is M16d of P1. The clause tables refer to the [pinned checklist](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/10-conformance-checklist.md).
 
+The [manifest](runs/m16d-batch3/manifest.json) records 32 passing scenarios, including all 25 from
+batch 2, on clean commit `df312dfffbe1153d5962d30c92b2fe529b8c9ca3`. The run started at
+`2026-12-24T16:59:38Z` and finished at `2026-12-24T17:39:54Z` with PostgreSQL 18.6 and Rust 1.97.1.
+The manifest SHA-256 is `685b9e1e33e3df92aa8203d06ff12f98efc855406fabb7dbadb141e8fca70ccd`.
+
+The 19 additional whole items bring the required-item count to 46 of 213.
+
 ## CNF-3
 
 | Clause | Witness |
