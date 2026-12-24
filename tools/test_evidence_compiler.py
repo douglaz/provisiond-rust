@@ -47,7 +47,7 @@ FIRST_BATCH = {f"CNF-{n}" for n in (25, 35, 88, 89, 93, 103, 109, 158, 368)}
 SECOND_BATCH = {f"CNF-{n}" for n in (
     7, 9, 21, 24, 26, 30, 33, 59, 74, 95, 107, 110, 150, 154, 178, 190, 196, 203,
 )}
-SCENARIO_COUNT = 50
+SCENARIO_COUNT = 56
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -579,12 +579,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 213, "simulator_provable_required_first": 213, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 27, "partial": 137, "partial_named": 33,
-            "partial_cited": 104, "unrecorded": 49, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 46, "partial": 120, "partial_named": 30,
+            "partial_cited": 90, "unrecorded": 47, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
             "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 164, "partial_named": 60,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 166, "partial_named": 76,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
 
@@ -2801,8 +2801,8 @@ class RecordedRuns(RepoCase):
         declared = {name: replies for name, replies in declared.items() if replies}
         # W5 has a probe too, but reads no refusal from it.
         self.assertEqual({name: len(replies) for name, replies in declared.items()}, {
-            COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 14, "startup_lock_loss": 5, ISOLATION: 2,
-            "single_row_claim_race": 4})
+            COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 11, "startup_lock_loss": 5, ISOLATION: 2,
+            "single_row_claim_race": 4, "meter_edges": 1})
         # Each fragment comes from the product, its dependencies or PostgreSQL.
         source = "".join(path.read_text() for folder in ("src/store", "src/engine.rs") for path in (
             sorted((ROOT / folder).glob("*.rs")) or [ROOT / folder]))

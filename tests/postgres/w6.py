@@ -74,6 +74,9 @@ def positive(w):
     result=snapshot(w,op)
     assert result['operation']['resolution']=='observed'
     assert len(result['machines'])==1 and len(result['ledger'])==2
+    resource=next(e['value'] for e in external(w,op) if e['stage']=='resource_created')
+    assert (resource['correlator'],result['machines'][0]['external_id'])==(
+        result['operation']['correlator_value'],resource['external_id']), 'CNF-84 / OPS-29: exact match must attach the corresponding resource'
     assert result['commitment']['reserved_sats']==12
     assert result['machines'][0]['first_unit_debit_id'] is not None
     checkpoint(w,op,'independent exact search and direct present after real successor',resolution=result['operation']['resolution'])
@@ -166,8 +169,17 @@ def delayed(w):
     w.stop_engine();one_purchase(w,other);w.provider_control(mode='normal')
 
 def conflicting(w):
-    for name,config in [('wrong',dict(search='wrong')),('failed',dict(search='normal',direct='failed')),('account',dict(search='normal',direct='wrong_account'))]:
-        _,_,op,hold=lost(w,'reconcile-conflict-'+name,**config)
+    for name,config in [('wrong',dict(search='wrong')),('failed',dict(search='normal',direct='failed')),
+                        ('account',dict(search='normal',direct='wrong_account')),('missing',dict(search='incomplete'))]:
+        _,body,op,hold=lost(w,'reconcile-conflict-'+name,**config)
+        if name=='missing':
+            resource=next(e['value'] for e in external(w,op) if e['stage']=='resource_created')
+            # Same creation, name and offer as the order, but no correlator at all.
+            candidate=dict(resource,offer=body['offer'],created_at=snapshot(w,op)['operation']['about_to_order_at'])
+            del candidate['correlator']
+            assert candidate['name']==body['hostname'] and candidate['created_at'], 'CNF-84 / OPS-29: negative must match the order on heuristic fields'
+            w.provider_control(fixture_resource=candidate)
+            proof(w,op,resources=[candidate])
         previous=snapshot(w,op)['operation']['resolution_attempted_at']
         w.start_engine();hold.unlink();wait_search(w,op)
         # Test observation ordering: the search event precedes final reads and commit.
@@ -182,6 +194,8 @@ def conflicting(w):
             previous_attempted_at=previous,attempted_at=result['operation']['resolution_attempted_at'],
             resolution=result['operation']['resolution'])
         w.h.event('w6_exact_observed',operation=op,search=name,attached=bool(result['machines']),provider=external(w,op),status=result['operation']['status'])
+        if name=='missing':
+            assert any(e.get('resources')==[candidate] for e in external(w,op) if e['stage']=='resolution_evidence_returned'), 'CNF-84: the search must actually return the correlator-free candidate'
         assert not result['machines'],'exact-correlator/no-attachment'
         result=pending(w,op)
         assert result['commitment']['state']=='open'
@@ -189,13 +203,32 @@ def conflicting(w):
         w.stop_engine();one_purchase(w,op)
 
 def multiple(w):
-    _,_,op,hold=lost(w,'reconcile-many',search='many')
+    from workflow import http
+    t,_,op,hold=lost(w,'reconcile-many',search='many')
     w.start_engine();hold.unlink();seen=wait_search(w,op)
-    result=pending(w,op)
     assert seen['evidence']['matches']==2 and len(seen['evidence']['provider_identifiers'])==2
+    target=f'/v1/operations/{op}'
+    shown=eventually(lambda:operator(w,target,method='GET')['error']['details'].get('provider_identifiers',{}).get('reconciliation'))
+    w.stop_engine()
+    result=pending(w,op)
+    # CNF-165 / OPS-38 / OPS-31: the operator sees both IDs and keeps the
+    # independently readable resource. WIR-35 links the external rationale.
+    kept=next(e['resource'] for e in external(w,op) if e['stage']=='resource_created')
+    duplicate=kept+'-duplicate'
+    assert set(shown)=={kept,duplicate}, 'CNF-165: operator view must show every candidate'
     assert result['commitment']['state']=='open'
     checkpoint(w,op,'one accepted purchase, two visible candidates, neither attached',candidates=seen['evidence'])
-    w.stop_engine();one_purchase(w,op)
+    reads=[http(w.h.ports[5],'POST','/get',dict(account=t['account'],external_id=value)) for value in (kept,duplicate)]
+    assert reads[0][0]==reads[1][0]==200 and reads[0][1]['external_id']==kept and reads[1][1] is None, 'CNF-165: direct reads must establish which candidate is spurious'
+    decision=dict(kept=kept,discarded=duplicate,reason='direct read found the first candidate and confirmed the second absent')
+    ref='duplicate-decision-'+op
+    (w.h.root/ref).write_text(json.dumps(decision))
+    body=dict(resolution='observed',external_id=kept,kept_duplicate=kept,operator_ref=ref)
+    operator(w,target+'/actions/resolve',body,'operator-keeps-duplicate')
+    final=operation_state(w,op)
+    assert final['machine']['external_id']==kept and final['operation']['resolution_evidence']==body, 'CNF-165: recorded choice must name the kept candidate and reference the rationale'
+    w.h.event('duplicate_resolution_decision',operation=op,operator_ref=ref,decision=decision)
+    one_purchase(w,op)
 
 def operator(w,path,body=None,key=None,status=200,token=None,method='POST',headers=None):
     from workflow import http
@@ -325,6 +358,26 @@ def human(w):
             after_retention=operator(w,'/v1/operations?limit=200',method='GET')
             assert all(isinstance(row,dict) and row['id']!=op for row in after_retention['operations'])
             w.h.event('w6_operator_retention_listing',operation=op,physically_retired=True,receipt_retained=True,page=after_retention)
+    # CNF-259 / API-38: delete resolution uses the same receipt store but
+    # validates a different body from create resolution.
+    t,_,machine=create(w,'operator-delete-receipt')
+    op=deletion(w,t,machine,'operator-delete-lost-reply')
+    proof(w,op,delete='drop_reply')
+    hold=w.h.root/'provider/hold-reconciliation';hold.touch()
+    try:
+        w.start_engine();w.wait_status(op,'needs_reconciliation');w.stop_engine()
+    finally:
+        hold.unlink()
+    target=f'/v1/operations/{op}/actions/resolve'
+    key='operator-settled-delete-receipt'
+    body=dict(resolution='applied',operator_ref='direct-gone-read')
+    expected=operator(w,target,body,key)
+    assert w.h.sql(f"SELECT status='succeeded' AND request IS NULL FROM provisiond.operations WHERE id='{op}'")=='t', 'CNF-259: resolved delete must be settled with no live payload'
+    operation_ids=f"SELECT id FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}' ORDER BY id"
+    before=w.h.sql(operation_ids),operation_state(w,op)
+    assert operator(w,target,body,key)==expected, 'CNF-259: replay must return the stored delete resolution'
+    conflict=operator(w,target,dict(body,operator_ref='other-gone-read'),key,status=409)['error']
+    assert conflict['details'].get('reason')=='idempotency_mismatch' and (w.h.sql(operation_ids),operation_state(w,op))==before, 'CNF-259: changed delete resolution must leave the rows intact'
 
 
 def caller_delete(w):
@@ -387,6 +440,13 @@ def caller_delete(w):
     assert w.h.sql(f"""UPDATE provisiond.operations SET result='{{"gone":true}}' WHERE id='{op}' AND status='succeeded' AND result='{{}}'::jsonb RETURNING id""").splitlines()[0]==op
     stored=views()
     assert all(v['id']==op and v['status']=='succeeded' and v['result']=={'gone':True} for v in stored.values()),stored
+    # CNF-259 / API-38: the delete body has just one valid meaning, so use
+    # a different raw target for the changed valid request at this receipt.
+    assert w.h.sql(f"SELECT request IS NULL FROM provisiond.operations WHERE id='{op}'")=='t', 'CNF-259: delete result must replay after payload purge'
+    rows_sql=f"SELECT id FROM provisiond.operations WHERE machine_id='{machine}' AND kind='delete' ORDER BY id"
+    before=w.h.sql(rows_sql)
+    refusal=w.request('POST',path+'?changed=1',delete_body,t,'caller-delete-key',status=409)['error']
+    assert refusal['details'].get('reason')=='idempotency_mismatch' and w.h.sql(rows_sql)==before, 'CNF-259: changed delete request must leave its operations unchanged'
     # A matching replay refused as gone still names its operation and machine: the delete's receipt
     # horizon moved into the past in this run's database.
     w.h.sql(f"UPDATE provisiond.idempotency_records SET expires_at=clock_timestamp()-interval '1 second' WHERE scope_id='{tenant}' AND key='caller-delete-key'")
@@ -468,6 +528,12 @@ def episodes(w,suffix=''):
     settled=json.loads(w.h.sql(fresh_sql))
     assert settled['request'] is None, 'ADR-0005: settlement must purge the reason with the request'
     assert w.h.sql(old_sql)==old_row, 'CNF-110: execution must leave the entire failed row byte-identical'
+    # CNF-259 / API-38: the key belongs to the episode receipt, and the
+    # operation holding its original live input no longer has that payload.
+    settled_attempts=w.h.sql(attempts)
+    assert operator(w,path+'retry',retry_body,retry_key)==retry, 'CNF-259: settled retry must replay its original episode result'
+    conflict=operator(w,path+'retry',{'reason':'different after purge'},retry_key,status=409)['error']
+    assert conflict['details'].get('reason')=='idempotency_mismatch' and w.h.sql(attempts)==settled_attempts, 'CNF-259: changed reason after purge must not enqueue another attempt'
     for retained in (pending['request_summary'], settled['request_summary'], retry,
                      operator(w,f'/v1/operations/{fresh}',method='GET'), w.events('api'), w.events('engine')):
         assert retry_body['reason'] not in json.dumps(retained), 'STO-50/ADR-0005: retry prose must stay in the live request'
@@ -498,13 +564,24 @@ def episodes(w,suffix=''):
 def late(w):
     for arm in ['covered','insufficient','no_rate','unsearchable','wide_quote']:
         t,_,op,hold=lost(w,'late-'+arm,resource=True,search='incomplete')
+        def available():
+            return w.request('GET','/v1/balance',tenant=t)['available_sats']
+        if arm=='covered':
+            # CNF-87 / OPS-33: a completed incomplete search inside the
+            # negative window leaves the full hold; expiry releases money only.
+            w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp() WHERE id='{op}'")
+            w.start_engine();hold.unlink()
+            wait_search(w,op)
+            eventually(lambda:snapshot(w,op)['operation']['resolution_attempted_at'])
+            w.stop_engine()
+            assert pending(w,op)['commitment']['reserved_sats']==43 and available()==72, 'CNF-87: in-window incomplete search must leave all 43 sats held'
         w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
         if arm=='unsearchable':
             w.h.sql(f"UPDATE provisiond.provider_account_status SET status='credentials_rejected' WHERE provider_account='{t['account']}'")
             reads=len([e for e in external(w,op) if e['path']=='/search'])
             assert w.h.sql(f"SELECT status FROM provisiond.provider_account_status WHERE provider_account='{t['account']}'")=='credentials_rejected'
             w.h.event('w6_unsearchable_expiry_activated',operation=op,account_state='credentials_rejected',negative_seconds=60,fixture_age_seconds=61,before=snapshot(w,op))
-        w.start_engine();hold.unlink()
+        w.start_engine();hold.unlink(missing_ok=True)
         if arm!='unsearchable':wait_search(w,op)
         try:eventually(lambda:snapshot(w,op)['commitment']['state']=='closed')
         except AssertionError:
@@ -517,6 +594,7 @@ def late(w):
             w.h.sql(f"UPDATE provisiond.provider_account_status SET status='healthy' WHERE provider_account='{t['account']}'")
         released=pending(w,op);assert released['exclusions'],'negative-window release must retain outcome exclusion'
         if arm=='covered':
+            assert released['commitment']['reserved_sats']==0 and available()==115, 'CNF-87: expired unresolved create must return all 43 sats'
             counts=w.h.sql(f"SELECT count(*) FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}'")
             refusal=w.request('POST','/v1/machines',w.create_body(t),t,'late-competing-key',status=409)
             assert refusal['error']['details']['reason']=='state'
@@ -524,21 +602,43 @@ def late(w):
             w.h.event('w6_competing_admission_refused',operation=op,money_released=True,exclusion= released['exclusions'],status=409,no_new_operation=True)
 
         if arm=='insufficient':
-            w.h.sql(f"INSERT INTO provisiond.ledger_entries(tenant_id,seq,kind,amount_sats,balance_after,idempotency_key) SELECT '{t['tenant_id']}',max(seq)+1,'correction',-115,0,'fixture-consumed-available' FROM provisiond.ledger_entries WHERE tenant_id='{t['tenant_id']}'")
+            # CNF-199: 22 available against over two and a half hours of
+            # wind-down at 11 sats/hour. One native minor unit covers the
+            # shortfall, but the full native cost rounds up to three.
+            w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(descriptor,'{{hold_seconds}}','9000') WHERE account='{t['account']}'")
+            w.h.sql(f"INSERT INTO provisiond.ledger_entries(tenant_id,seq,kind,amount_sats,balance_after,idempotency_key) SELECT '{t['tenant_id']}',max(seq)+1,'correction',-93,22,'fixture-consumed-available' FROM provisiond.ledger_entries WHERE tenant_id='{t['tenant_id']}'")
+            assert available()==22, 'CNF-199: insufficient fixture must have a positive balance below the entire wind-down'
         if arm=='no_rate':w.h.sql("UPDATE provisiond.rates SET available=false WHERE currency='USD'")
         if arm=='wide_quote':
             # OPS-36: the wind-down floor fits even when a whole hour cannot be quoted.
             old_rate=w.h.sql("SELECT value::text FROM provisiond.rates WHERE currency='USD'")
             w.h.sql("UPDATE provisiond.rates SET value=value||'{\"rate_num\":10000000000000000}' WHERE currency='USD'")
+        seen=sum(e['stage']=='request_received' and e['path']=='/search' for e in external(w,op))
         cut=w.control/'hold-step-101';cut.touch();proof(w,op,search='normal')
         w.start_engine();w.wait_status(op,'succeeded')
         cleanup=eventually(lambda:w.h.sql(f"SELECT id FROM provisiond.operations WHERE kind='delete' AND tenant_id='{t['tenant_id']}'"))
         state=operation_state(w,op)
+        if arm=='covered':
+            assert sum(e['stage']=='request_received' and e['path']=='/search' for e in external(w,op))>seen, 'CNF-87: the sweep must search again after money is released'
+        # CNF-164 / OPS-36: the customer can see its attached machine and
+        # the ordinary system cancellation record while the resource is present.
+        machine=state['machine']
+        current=operation_state(w,cleanup)['operation']
+        customer=w.request('GET','/v1/operations/'+cleanup,tenant=t)
+        assert machine['tenant_id']==t['tenant_id'] and machine['external_id'] in w.external()['resources'], 'CNF-164: attach to the tenant before provider deletion'
+        assert (current['machine_id'],current['requested_by'],current['system_reason'],customer['id'])==(
+            machine['id'],'system','late_attach_cleanup',cleanup), 'CNF-164: customer must see the routed system cancellation before destruction'
+        assert current['episode_id']==state['episodes'][0]['id'], 'CNF-164: cancellation must belong to the machine episode'
+        assert not any(e['stage']=='request_received' and e['path']=='/delete' for e in external(w,cleanup)), 'CNF-164: the cleanup record must precede the provider delete'
         assert state['machine']['first_unit_debit_id'] is None and not state['ledger']
         assert state['meter'][0]['high_water_mark']==state['machine']['created_at'],'unpaid first seed has no prepaid offset'
         assert len([d for d in state['deficiencies'] if d['cause'].startswith('unrecoverable_')])==2
         assert sum(c['state']=='open' for c in state['commitments'])==(arm in ('covered','unsearchable'))
         assert sum(d['cause']=='late_attach_cleanup' for d in state['deficiencies'])==(arm not in ('covered','unsearchable'))
+        if arm=='insufficient':
+            loss=next(d for d in state['deficiencies'] if d['cause']=='late_attach_cleanup')
+            assert len(state['commitments'])==1 and state['commitments'][0]['id']==released['commitment']['id'] and available()==22, 'CNF-199: only the previously released commitment may exist'
+            assert (loss['native_minor'],loss['currency'],loss['absorbed_seconds'])==(3,'USD',0), 'CNF-199: deficiency must record the full native wind-down cost'
         if arm=='no_rate':assert all(d['rate_num'] is None for d in state['deficiencies'])
         deficiency_fields(w,op,state)
         cut.unlink()
@@ -549,7 +649,12 @@ def late(w):
             assert operation_state(w,cleanup)['machine']['destroy_committed'] is None
             w.h.results.append(dict(test='OPS-41-no-rate-steps-4-5',result='not run',reason='path stopped before fence/provider call; deferred follow-on owner'))
             w.h.sql("UPDATE provisiond.rates SET available=true WHERE currency='USD'")
-        else:w.wait_status(cleanup,'succeeded')
+        else:
+            w.wait_status(cleanup,'succeeded')
+            assert machine['external_id'] not in w.external()['resources'], 'CNF-164: the recorded cancellation must remove the attached resource'
+        if arm=='insufficient':
+            final=operation_state(w,op)
+            assert final['commitments']==state['commitments'] and not final['ledger'] and available()==22, 'CNF-199: cancel must leave no new commitment, customer debit or negative available'
         w.stop_engine();checkpoint(w,op,'late attach '+arm,late_state=state,cleanup=operation_state(w,cleanup),original_release=released)
         if arm=='wide_quote':w.h.sql(f"UPDATE provisiond.rates SET value='{old_rate}' WHERE currency='USD'")
         one_purchase(w,op);restore_resource(w,t)

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from fractions import Fraction
 import json
 import math
+from pathlib import Path
 import uuid
 from harness import eventually
 from workflow import http
@@ -141,6 +142,13 @@ def retained_replay(w):
         elif audit:assert audit[-1]['outcome']=='refused' and not any(e['outcome']=='acknowledged' for e in audit)
         return value
     original=request('resolution',200)
+    # CNF-62 / SEC-33: the shipped service appends its trace to a file,
+    # and both write audiences emit their audit records on that stream.
+    unit=Path('deploy/systemd/provisiond-api@.service').read_text()
+    assert [line for line in unit.splitlines() if line.startswith('StandardOutput=')]==[
+        'StandardOutput=append:%h/.local/state/provisiond/%i-api-events.jsonl'
+    ], 'CNF-62: deployed API must send stdout to an independent file'
+    audit_log=w.api.log
     # CNF-21/22/24 (API-11/12): live receipts preserve exact results and operation identity.
     operations=f"SELECT id FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}' ORDER BY id"
     assert request('unexpired_identical',200)==original
@@ -148,6 +156,7 @@ def retained_replay(w):
     assert request('unexpired_reordered',200,raw=reordered)==original
     request('unexpired_mismatch',409,body=changed,reason='idempotency_mismatch')
     assert w.h.sql(operations)==op, 'CNF-21/22: a replay or conflict must leave exactly the original operation'
+    assert w.h.sql(f"SELECT request IS NULL AND status IN ('failed','succeeded') FROM provisiond.operations WHERE id='{op}'")=='t', 'CNF-259 / API-38: resolve replays must use the retained fingerprint once the payload is purged'
     # A second principal uses the same key on a separate real unresolved target.
     # It cannot observe this principal's receipt or acquire this target's effects.
     other_t,_,other,other_hold=lost(w,'retained-other-principal',search='incomplete')
@@ -167,6 +176,10 @@ def retained_replay(w):
     assert any(r['id']==op and r['tenant_id']==t['tenant_id'] for r in before['retired_operations'])
     expired=request('physically_retired_identical',410)
     assert expired['error']['details']['retained_until']==until
+    from workflow import trace_events
+    audit={e['event'] for e in trace_events(audit_log) if e.get('operation_id')==op}
+    assert {'customer_audit','operator_decision'}<=audit, 'CNF-62: retiring the operation must leave both audit records in the separate stream'
+    assert not any(row.get('event') in audit for rows in before.values() for row in rows), 'CNF-62: the operation store must not double as the audit stream'
     for label,headers,token in [('global',{},None),('effective_tenant',{'X-Provisiond-Tenant':t['tenant_id']},None),('nonadmin_override_ignored',{'X-Provisiond-Tenant':other_t['tenant_id']},w.operator_tokens[1])]:
         if token:
             # The other principal never resolved this target; its key remains

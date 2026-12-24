@@ -594,8 +594,8 @@ def generation(h,defect=None):
         empty_queue(h);op=enqueue(h,'share-'+str(bound),'share-'+str(bound))
         old=h.sql('SELECT generation FROM provisiond.startup_generation')
         p=core_probe(h);held=p.command('generation_holder')['value'];assert held['id']==op
-        n=core_probe(h);n.send('engine_start '+str(bound))
         if bound==500:
+            n=core_probe(h);n.send('engine_start '+str(bound))
             eventually(lambda:h.sql("SELECT count(*) FROM pg_stat_activity WHERE usename='app' AND wait_event_type='Lock' AND query LIKE '%OPS-15 advance%'")=='1',seconds=1)
             assert h.sql('SELECT generation FROM provisiond.startup_generation')==old
             p.command('commit');assert p.command('await')['value']['outcome']=='acknowledged'
@@ -604,21 +604,42 @@ def generation(h,defect=None):
             h.event('generation_share_wait_observed',blocked_before_release=True,advanced_after_release=True,claimed_row_swept=True)
             n.finish()
         else:
-            r=n.result('engine_start',ok=False);n.expected_status=71;n.finish()
-            assert h.sql('SELECT generation FROM provisiond.startup_generation')==old
-            assert not any(e.get('event')=='generation_advanced' for e in n.events)
-            p.command('commit');assert p.command('await')['value']['outcome']=='acknowledged'
-            h.event('generation_share_timeout_observed',wait_ms=80,generation_unchanged=True,holder_commit_acknowledged=True,error=r['error'])
+            env=dict(h.env,**environment(h),**engine_profile(h))
+            env['PROVISIOND_STARTUP_WAIT_MS']=str(bound)
+            argv=[str(h.target/'debug/engine')]
+            r=subprocess.run(argv,env=env,capture_output=True,text=True,timeout=8)
+            h.commands.append(dict(command=argv,configuration='contended startup wait',exit_status=r.returncode))
+            assert r.returncode==1 and 'engine unavailable after fatal startup' in r.stderr and 'timeout' in r.stderr, 'CNF-369: held generation lock must trigger a loud startup timeout'
+            assert h.sql('SELECT generation FROM provisiond.startup_generation')==old, 'CNF-369: contended timeout must leave the generation unchanged'
+            assert h.sql(f"SELECT status||':'||claim_number FROM provisiond.operations WHERE id='{op}'")=='queued:0', 'CNF-369: timed-out engine must not claim the operation'
+            assert not any(event in r.stdout for event in ('generation_advanced','dispatch_step','external_entry')), 'CNF-369: timed-out engine must not advance or dispatch'
+            p.command('commit')
+            assert p.command('await')['value']['outcome']=='acknowledged', 'CNF-369: original session must still commit'
+            h.event('generation_share_timeout_observed',wait_ms=80,generation_unchanged=True,holder_commit_acknowledged=True,alarm=True)
         p.finish()
     # Numeric validation is exercised by real startup entry attempts, before any
     # session is acquired; the minimum also receives actual server SET replies.
-    for value in ('0','-1','NaN','inf','0.4','0.6','1.5','2147483648'):
-        p=core_probe(h);before=len(h.proxy.connections)
-        p.command('engine_start '+value,ok=False);p.expected_status=71;p.finish()
-        assert len(h.proxy.connections)==before
+    invalid=(None,'0','-1','NaN','inf','0.4','0.6','1.5','2147483648')
+    old=h.sql('SELECT generation FROM provisiond.startup_generation')
+    empty_queue(h);unclaimed=enqueue(h,'invalid-start','invalid-start')
+    for value in invalid:
+        env=dict(h.env,**environment(h),**engine_profile(h))
+        if value is None:
+            del env['PROVISIOND_STARTUP_WAIT_MS']
+        else:
+            env['PROVISIOND_STARTUP_WAIT_MS']=value
+        argv=[str(h.target/'debug/engine')]
+        before=len(h.proxy.connections)
+        r=subprocess.run(argv,env=env,capture_output=True,text=True,timeout=8)
+        assert r.returncode==1 and 'engine unavailable after fatal startup' in r.stderr, f'CNF-369: invalid bound {value} must refuse startup'
+        assert len(h.proxy.connections)==before and not any(event in r.stdout for event in (
+            'generation_advanced','dispatch_step','external_entry')), f'CNF-369: invalid bound {value} must refuse before database or provider work'
+        assert h.sql('SELECT generation FROM provisiond.startup_generation')==old and h.sql(
+            f"SELECT status||':'||claim_number FROM provisiond.operations WHERE id='{unclaimed}'")=='queued:0', f'CNF-369: invalid bound {value} must preserve the generation and unclaimed operation'
+        h.commands.append(dict(command=argv,configuration='invalid startup wait',exit_status=r.returncode))
     p=core_probe(h);minimum=p.command('engine_start 1',ok=None)
     applied=[e for e in p.events if e.get('event')=='advance_timeout_settings_applied']
-    assert applied and applied[-1]['statement_ms']==applied[-1]['lock_ms']==1
+    assert applied and applied[-1]['statement_ms']==applied[-1]['lock_ms']==1, 'CNF-369: one millisecond must set both advance timeouts'
     if not minimum['ok']:p.expected_status=71
     p.finish()
     # UUID choices stay fresh even after reinstalling an earlier value in this
@@ -781,10 +802,6 @@ def retry_exhaustion(h):
 
 
 def startup_contracts(h):
-    env=environment(h);env.pop('PROVISIOND_STARTUP_WAIT_MS')
-    r=subprocess.run([str(h.target/'debug/engine')],env=dict(h.env,**env),capture_output=True,text=True,timeout=8)
-    assert r.returncode==1 and 'generation_advanced' not in r.stdout
-    h.commands.append(dict(command=[str(h.target/'debug/engine')],configuration='missing startup wait bound',exit_status=r.returncode))
     # STO-55/OPS-49/STO-7 (D-119): the engine's pools are its workers, one read and two
     # periodic checkouts; with the lock, observer, startup advance and check-message
     # connection, 15 workers need 22 of the 21 ordinary slots and would fit without the

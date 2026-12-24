@@ -1,11 +1,14 @@
 """Focused API-7/13/29/49/50, OPS-43, LDG-31 and WIR-16 regression observations."""
 import concurrent.futures
+from datetime import datetime, timezone
+from fractions import Fraction
 import hashlib
 import json
+import math
 import socket
 import time
 from workflow import PARAMETERS, http
-from harness import eventually
+from harness import LOOPBACK, eventually
 
 
 def funded(w, suffix):
@@ -25,8 +28,26 @@ def price(w):
     w.stop_engine();t=funded(w,'coverage');account=t['account']
     for name,recurring,setup,expected in [('offset','0.00','0.03','succeeded'),('uncovered','0.01','0.04','failed')]:
         current=dict(w.offer,recurring_price=recurring,setup_fee=setup)
-        op=w.request('POST','/v1/machines',w.create_body(t),t,'native-coverage-'+name,status=202)['id']
+        body=w.create_body(t)
+        if name=='offset':
+            # CNF-106 / PRV-13b / LDG-24: 20 at cost, two hours at 11
+            # sats instead of 10, plus the pro-rated wind-down amount.
+            refused=w.request('POST','/v1/machines',dict(body,max_commitment_sats=41),t,'provider-cost-cap',status=400)['error']
+            assert refused['details'].get('required_sats')==43, 'CNF-106: the provider-cost cap must be two sats short'
+        op=w.request('POST','/v1/machines',body,t,'native-coverage-'+name,status=202)['id']
         assert w.h.sql(f"SELECT admitted_sats FROM provisiond.operations WHERE id='{op}'")=='43'
+        if name=='offset':
+            summary=json.loads(w.h.sql(f"SELECT request_summary FROM provisiond.operations WHERE id='{op}'"))
+            terms=summary['offer']['accepted_terms']
+            descriptor=terms['pricing_descriptor']
+            wind=sum(descriptor[k] for k in ('meter_seconds','call_seconds','resolution_seconds','read_seconds','hold_seconds','margin_seconds'))
+            wind+=descriptor.get('effective_visibility_seconds',descriptor['visibility_seconds'])
+            at_cost=math.ceil(20+Fraction(10*(2*3600+wind),3600))
+            expected_reserve=math.ceil(20+Fraction(11*(2*3600+wind),3600))
+            assert (summary['setup_fee']['sats'],summary['first_unit']['sats'],
+                    Fraction(terms['customer_num'],terms['customer_den']))==(20,11,Fraction(11,3600)), 'CNF-106: reserve must use setup at cost and customer-priced machine time'
+            assert (at_cost,expected_reserve,expected_reserve-at_cost)==(41,43,2), 'CNF-106: provider cost must understate the reserve by the margin'
+            w.h.event('customer_reserve_components',setup=20,first_unit=11,runway=11,wind_seconds=wind,reserve=43,provider_cost_reserve=41)
         # Runtime descriptor/rate changes cannot replace the accepted price basis.
         w.provider_control(offers={account:[current]})
         if name=='offset':
@@ -46,6 +67,37 @@ def price(w):
         w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(dict(w.descriptor,account=account)),account))
     w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]})
     w.h.results.append(dict(test='W4-native-price-coverage',result='pass'))
+    list_offers_at_claim(w)
+
+
+def list_offers_at_claim(w):
+    """CNF-364 / DOM-10 / OPS-43 / STO-58 / LDG-39."""
+    from w5 import admit, external, restore_resource, snapshot
+    h=w.h
+    tenant,body,op=admit(w,'claim-list-capability',resource=True)
+    account=tenant['account']
+    descriptor=json.loads(h.sql(f"SELECT descriptor FROM provisiond.provider_accounts WHERE account='{account}'"))
+    queued=snapshot(w,op)
+    assert queued['operation']['status']=='queued' and queued['operation']['claim_number']==0, 'CNF-364: change the declaration before the first claim'
+    assert body['acknowledge_purchase'] and descriptor['allow_orders'] and {'list_offers','provision_virtual'}<=set(descriptor['capabilities']), 'CNF-364: fixture must admit a fully licensed resource create'
+    assert [(e['provider_account'],e['ordering_channel'],e['offer_id']) for e in queued['exclusions']]==[
+        (account,descriptor['channel'],body['offer'])], 'CNF-364: admission must hold the named resource exclusion'
+    descriptor['capabilities'].remove('list_offers')
+    h.sql(f"UPDATE provisiond.provider_accounts SET descriptor='{json.dumps(descriptor)}' WHERE account='{account}'")
+    code,offers,_=http(h.ports[5],'POST','/offers',{'account':account})
+    assert code==200 and any(o['id']==body['offer'] and o['sellable'] for o in offers), 'CNF-364: the underlying List offers handler must still answer'
+    w.start_engine();w.wait_status(op,'failed');w.stop_engine()
+    steps=[e['step'] for e in w.events('engine','dispatch_step') if e['operation']==op]
+    assert steps==[1,2,3,4], 'CNF-364: worker must refuse at step 4'
+    w.operation_reads(tenant,op,'unsupported',False,{'provider_account':account,'capability':'list_offers'})
+    final=snapshot(w,op)
+    assert (queued['commitment']['reserved_sats'],final['commitment']['state'],final['commitment']['reserved_sats'])==(
+        43,'closed',0), 'CNF-364: the full admission reserve must be released'
+    assert not final['ledger'] and not final['exclusions'] and not final['machines'], 'CNF-364: refusal must free the held exclusion without debiting or attaching'
+    assert w.request('GET','/v1/balance',tenant=tenant)['available_sats']==115, 'CNF-364: all of the original balance must be available'
+    assert not [e for e in external(w,op) if e['stage']=='request_received'], 'CNF-364: no List offers, key upload or order may reach the provider'
+    restore_resource(w,tenant)
+    h.results.append(dict(test='CNF-364-claim-list-offers-capability',result='pass'))
 
 
 def empty_data(w):
@@ -167,7 +219,74 @@ def token_pacing(w):
         tenant=w.request('POST','/v1/enrol',{'admission_token':value['admission_token']})
         code,value,hs=http(w.h.ports[4],'GET','/v1/enrol/'+tenant['handle'])
         assert code==200 and 'Retry-After' not in hs and value=={'status':'pending'}
-    w.restart_api();w.h.results.append(dict(test='W4-enrolment-pacing-no-delay-oracle',result='pass'))
+    # CNF-76 / API-33 / WIR-49 / WIR-12: compare the expired, unused token
+    # with an actually spent token, an unknown value and an omitted member.
+    w.restart_api(dict(PARAMETERS,admission_validity_seconds=2))
+    expired=w.request('POST','/v1/enrol/token',{})
+    w.private.append(expired['admission_token'])
+    expiry=datetime.fromisoformat(expired['expires_at'])
+    eventually(lambda:datetime.now(timezone.utc)>=expiry,seconds=4)
+    spent=w.request('POST','/v1/enrol/token',{})['admission_token']
+    w.private.append(spent)
+    tenant=w.request('POST','/v1/enrol',{'admission_token':spent})
+    w.private.extend([tenant['spending_token'],tenant['recovery_credential']])
+    deposit=w.request('POST','/v1/deposits',{'amount_sats':5},tenant,'immediate-enrolment-credential')
+    assert deposit['requested_sats']==5, 'CNF-76: returned credential must work on the next authenticated request'
+    bodies=({}, {'admission_token':expired['admission_token']},
+            {'admission_token':'unknown-admission-value'}, {'admission_token':spent})
+    refusals=[]
+    for label,body in zip(('missing','expired','unknown','spent'),bodies,strict=True):
+        code,value,headers=http(w.h.ports[4],'POST','/v1/enrol',body)
+        assert code==400 and value['error']['kind']=='invalid_request', f'CNF-76: {label} token must be refused'
+        refusals.append((code,{k:v for k,v in value.items() if k!='correlation_id'},
+                         {k:v for k,v in headers.items() if k.lower() not in ('date','x-correlation-id')}))
+    assert all(refusal==refusals[0] for refusal in refusals), 'CNF-76: refusals must be indistinguishable'
+    w.restart_api()
+    w.h.results.extend(dict(test=name,result='pass') for name in (
+        'W4-enrolment-pacing-no-delay-oracle','CNF-76-enrolment-token-refusals'))
+    activation_minimum(w)
+
+
+def activation_minimum(w):
+    """CNF-345 / OVR-19 / API-35 / LDG-44 / LDG-52."""
+    h=w.h
+    w.stop_engine()
+    w.stop_api()
+    baseline=dict(PARAMETERS,activation_sats=115,onchain_floor_sats=70)
+    for label,value in (('missing',None),('zero',0),('negative',-1),('fractional',115.5)):
+        parameters=dict(baseline)
+        if value is None:
+            del parameters['activation_sats']
+        else:
+            parameters['activation_sats']=value
+        w.parameters.write_text(json.dumps(parameters))
+        p=w.start('api',dict(PROVISIOND_API_LISTEN=f'{LOOPBACK}:{h.ports[4]}',
+            PROVISIOND_RAIL_SIMULATOR=f'{LOOPBACK}:{h.ports[6]}',
+            PROVISIOND_LOCAL_PARAMETERS=str(w.parameters)))
+        assert p.wait(timeout=5)==1 and 'activation_sats' in p.error.read_text(), f'CNF-345: {label} minimum must refuse startup'
+        assert 'api_listening' not in p.log.read_text(), f'CNF-345: {label} minimum must refuse before serving'
+        w.reserve_api_ports()
+
+    h.sql('UPDATE provisiond.rates SET available=false')
+    commands=len(h.events)
+    requests=len(w.external()['events'])
+    w.restart_api(baseline)
+    w.restart_api(baseline)
+    assert all('provisiond.rates' not in e.get('query','') for e in h.events[commands:]), 'CNF-345: startup must not fetch a rate to value the minimum'
+    assert all(e.get('path')!='/offers' for e in w.external()['events'][requests:]), 'CNF-345: startup must not fetch offers to value the minimum'
+    tenant=w.enrol()
+    deposit,_,chain=w.fund(tenant,'activation-minimum')
+    assert deposit['activation_minimum_sats']==115 and deposit['onchain']==dict(
+        address=deposit['onchain']['address'],floor_sats=70,enforced=False), 'CNF-345: disclose the minimum separately from the non-enforcing on-chain floor'
+    stamp=f"SELECT activated_at FROM provisiond.tenants WHERE id='{tenant['tenant_id']}' AND status='active'"
+    activated=h.sql(stamp)
+    replay=dict(chain,event_id='activation-minimum-replay')
+    w.settlement(replay)
+    w.processed(replay,True)
+    assert activated and h.sql(stamp)==activated, 'CNF-345: replay must keep the first activation instant'
+    h.sql('UPDATE provisiond.rates SET available=true')
+    w.restart_api()
+    h.results.append(dict(test='CNF-345-activation-minimum-during-outage',result='pass'))
 
 
 CASES={'w4_price':price,'w4_empty_data':empty_data,'w4_spend':spend,'w4_abandon':abandonment,'w4_unauth':unauthenticated,'w4_pacing':pacing,'w4_token_pacing':token_pacing}
