@@ -7427,7 +7427,7 @@ are millisatoshis under LDG-4.
 - `held_sats` is an optional local-profile parameter read at startup by both services. Absent,
   the read reports `held_sats: 0` and the engine skips the headroom alarm. There is no other
   source of held satoshis in this prototype.
-- The LDG-20 stress leg is not implemented; it contributes 0 to `required_sats`, and the read
+- *Replaced by D-124.* The LDG-20 stress leg is not implemented; it contributes 0 to `required_sats`, and the read
   reports `complete: false` whatever else it could value. LDG-75's right-hand side includes
   `stress_sats`, LDG-40 says the check evaluates "`LDG-20`'s stress" over the legs it can value,
   and WIR-54 makes `required_sats` "the check's right-hand side over valued terms, not assurance
@@ -8376,7 +8376,7 @@ clears it. Without stated holdings there is no check. The API reads the
 singleton on mint, deposit read, invoice cancellation and create admission.
 The on-chain rail cannot be halted and incoming credits can increase the float.
 
-The forward stress cost is zero if there is no balance to spend, live machine,
+*Replaced by D-124.* The forward stress cost is zero if there is no balance to spend, live machine,
 unsettled create, retained pay-first exposure, open commitment or reported unrecorded resource. In that
 case every incurred payable still needs valuation at the current conversion,
 including cost finalization after outages. Otherwise this prototype lacks
