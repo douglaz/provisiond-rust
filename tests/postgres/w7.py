@@ -1197,6 +1197,11 @@ def credentials(w):
     code,value,_=http(h.ports[4],'POST','/v1/recovery/revoke',token=token,key='bad-body-auth-first',raw=b'{broken')
     assert code==401,'API-56 spending credential cannot reach recovery validation'
     unaudited(w,value['correlation_id'])
+    # CNF-190: a valid body carried by a spending credential cannot trigger a replacement.
+    unchanged=h.sql(f"SELECT credential_generation FROM provisiond.tenants WHERE id='{id}'")
+    code,_,_=http(h.ports[4],'POST','/v1/recovery/revoke',{},token,'spending-revoke-key')
+    assert code==401 and h.sql(f"SELECT credential_generation FROM provisiond.tenants WHERE id='{id}'")==unchanged, (
+        'CNF-190: a spending bearer must not revoke itself')
     invalid=w.request('POST','/v1/recovery/revoke',{'unknown':True},recovery,'invalid-revoke-body',status=400)
     audited(w,invalid['correlation_id'],principal=id,tenant=id,credential='recovery',credential_generation=None,
         verb='revoke',outcome='refused',error_kind='invalid_request',operation_id=None,machine_id=None)

@@ -346,7 +346,13 @@ def caller_delete(w):
     assert code==404,'delete ownership authorization must precede body parsing'
     audited(w,value['correlation_id'],verb='delete',outcome='refused',error_kind='not_found',machine_id=None,operation_id=None)
 
-    op=deletion(w,t,machine,'caller-delete-key')
+    # CNF-21: while the engine is stopped, a delete replay has the same response and one row.
+    delete_body={'acknowledge_destruction':True}
+    admitted=w.request('POST',path,delete_body,t,'caller-delete-key',status=202)
+    op=admitted['id']
+    replay=w.request('POST',path,delete_body,t,'caller-delete-key',status=202)
+    rows=w.h.sql(f"SELECT id FROM provisiond.operations WHERE machine_id='{machine}' AND kind='delete'")
+    assert replay==admitted and rows==op, 'CNF-21: delete replay must return its unchanged response and one operation'
     w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
     final=operation_state(w,op)
     assert final['machine']['state']=='deleted' and final['machine']['meter_stopped_at'] is not None
@@ -373,7 +379,7 @@ def caller_delete(w):
     assert not [e for e in external(w,other) if e['stage']=='delete_accepted']
     # The delete's record and its replay's under the same key: accepted, then replayed, never succeeded.
     deletes=[(e['outcome'],e['status'],e['operation_id']) for e in records(verb='delete',machine_id=machine) if e['operation_id']]
-    assert deletes==[('accepted',202,op),('replayed',202,op),('accepted',202,other)],deletes
+    assert deletes==[('accepted',202,op),('replayed',202,op),('replayed',202,op),('accepted',202,other)],deletes
     for e in records(verb='delete',machine_id=machine):
         audited(w,e['correlation_id'],principal=tenant,credential='spending',operation_kind='delete')
     # pvr-t5jj (D-84): a succeeded delete stored before that change holds {"gone": true}. Such a row
@@ -428,6 +434,12 @@ def episodes(w,suffix=''):
     assert json.loads(old_row)['error'], 'CNF-110: the failed attempt must have a stored error'
     path=f'/v1/episodes/{episode}/actions/'
     retry_body={'reason':'opaque fixture decision'}
+    # CNF-9: a tenant bearer also gets 404 at the operator listener for all three routes.
+    hidden=[('POST',path+'retry'),('GET',f'/v1/episodes/{episode}'),('GET','/v1/episodes')]
+    for method,target in hidden:
+        refusal=operator(w,target,retry_body if method=='POST' else None,'tenant-episode-probe',
+                         status=404,token=t['spending_token'],method=method)
+        assert refusal['error']['kind']=='not_found', f'CNF-9: operator listener must hide {method} {target}'
     retry_key='episode-retry-key'+suffix
     retry=operator(w,path+'retry',retry_body,retry_key)
     fresh=retry['current_operation_id']

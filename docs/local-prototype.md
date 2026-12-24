@@ -75,9 +75,9 @@ balance and optional commitments; and customer OPTIONS. Recovery-token replaceme
 mutations remain unsupported. Operator-only routes stay hidden on this listener, including preflight. Fleet callers should poll `GET /v1/operations?terminal=false`, plus balance and machines,
 at the server's advertised cadence. Use the same idempotency key after a lost reply, within the
 [retention horizon](#operation-replay-and-retention): once a settled operation expires, a matching
-replay returns `410 gone`. A fresh key
-creates a fresh operation and can buy a second machine; `needs_reconciliation` is never an invitation
-to buy again. Reconciliation searches exact retained evidence and never repeats the purchase.
+replay returns `410 gone`. Reissuing a create under a fresh idempotency key requests a second
+purchase. When the operation is in `needs_reconciliation`, wait for reconciliation to search the
+retained evidence.
 
 ### Simulated deposits
 
