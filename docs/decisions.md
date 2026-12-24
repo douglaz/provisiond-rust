@@ -8322,9 +8322,18 @@ rolls back. `LEAN_ABORT_ON_PANIC=1` is required at start, so a Lean panic ends t
 of returning a default value. PostgreSQL still supplies the transaction time and holds the LDG-35
 serialization and every row; only the arithmetic moved.
 
-**Range.** The guard refuses nothing PostgreSQL can hold:
+**Range.** The guard takes every valid input PostgreSQL can hold:
 - A frame is at most 1 MiB. One `numeric` magnitude needs at most 61,233 bytes, so every storable
-  rounding credit fits.
+  whole-number rounding credit fits. `numeric` keeps the scale it was stored with, so `1.00/2.00` is
+  read as `1/2`; a component with a nonzero fraction is refused.
+- The result of a step has no such guarantee. Its reduced denominator can be wider than either input
+  and pass the 131,072 digits `numeric` stores before the point: a credit of `1/(10^131072 - 2)` and
+  an increment of 2/3 satoshi leave `1/(10^131072 - 2) + 1/3`, whose denominator has 131,073 digits.
+  The guard returns it exactly, PostgreSQL refuses the write, and the exit's transaction rolls back.
+- Customer rates cross as exact fractions of arbitrary-precision integers. Reducing a `bigint` rate
+  with the price, margin and haircut can pass `bigint`: 8,999,999,999,999,999,999/1 at one cent an
+  hour plus 10% is 98,999,999,999,999,999,989/36,000 satoshis per second. The exit meter keeps it
+  whole. The rate stored on a machine for its runway is still a pair of `bigint`s.
 - Instants are read and written in `timestamptz`'s binary form, exact microseconds from 2000, and
   cross counted from the earlier of now and the mark because the Lean definitions use natural
   numbers. BC dates, dates before 1970 and dates to the end of year 294276 are exact. A runway past

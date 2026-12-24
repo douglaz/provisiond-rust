@@ -172,8 +172,7 @@ fn raw_frame_malformed_bounds_version_and_trailing_byte_controls() {
     assert_lean_status(meter_trailing, STATUS_MALFORMED, "meter trailing byte");
 
     // Trailing byte on valid RUNWAY_DERIVE frame
-    let mut runway_trailing =
-        encode_runway_derive(&RunwayDeriveRequest::new(100, None, 10, 0, 1, 1));
+    let mut runway_trailing = encode_runway_derive(&runway(100, None, 10, 0, 1, 1)).unwrap();
     runway_trailing.push(0x00);
     assert_lean_status(runway_trailing, STATUS_MALFORMED, "runway trailing byte");
 
@@ -187,13 +186,24 @@ fn raw_frame_malformed_bounds_version_and_trailing_byte_controls() {
     ];
     assert_lean_status(non_canonical, STATUS_MALFORMED, "non-canonical VarNat");
 
+    // RUNWAY_DERIVE whose last rate byte is missing, then with a non-canonical denominator
+    let valid = encode_runway_derive(&runway(100, None, 10, 0, 1, 1)).unwrap();
+    assert_lean_status(
+        valid[..valid.len() - 1].to_vec(),
+        STATUS_MALFORMED,
+        "runway truncated rate",
+    );
+    let mut wide_den = valid[..valid.len() - 3].to_vec();
+    wide_den.extend_from_slice(&[0, 2, 0x00, 0x01]);
+    assert_lean_status(wide_den, STATUS_MALFORMED, "runway non-canonical rate");
+
     // RUNWAY_DERIVE with reserved flag bit set (bit 2 = 0x04)
-    let mut bad_flags = encode_runway_derive(&RunwayDeriveRequest::new(100, None, 10, 0, 1, 1));
+    let mut bad_flags = encode_runway_derive(&runway(100, None, 10, 0, 1, 1)).unwrap();
     bad_flags[6] |= 0x04;
     assert_lean_status(bad_flags, STATUS_MALFORMED, "runway reserved flag bit");
 
     // RUNWAY_DERIVE with has_mark == 0 but non-zero mark_us
-    let mut bad_mark = encode_runway_derive(&RunwayDeriveRequest::new(100, None, 10, 0, 1, 1));
+    let mut bad_mark = encode_runway_derive(&runway(100, None, 10, 0, 1, 1)).unwrap();
     bad_mark[15..23].copy_from_slice(&42u64.to_be_bytes());
     assert_lean_status(
         bad_mark,
@@ -233,10 +243,8 @@ fn concurrency_stress_16_threads_x_2000_calls() {
                         let mark = Some(now + 500_000);
                         let reserved = 100 + iter;
                         let prot = 50;
-                        let resp = derive_runway(&RunwayDeriveRequest::new(
-                            now, mark, reserved, prot, 2, 1,
-                        ))
-                        .expect("derive_runway");
+                        let resp = derive_runway(&runway(now, mark, reserved, prot, 2, 1))
+                            .expect("derive_runway");
                         let usable = reserved - prot;
                         let secs = usable / 2;
                         assert_eq!(resp.usable_sats, usable);
@@ -256,6 +264,25 @@ fn concurrency_stress_16_threads_x_2000_calls() {
     for handle in handles {
         handle.join().expect("stress worker thread panicked");
     }
+}
+
+/// A runway request at a rate that fits `u64`.
+fn runway(
+    now_us: u64,
+    mark_us: Option<u64>,
+    reserved_sats: u64,
+    protected_sats: u64,
+    rate_num: u64,
+    rate_den: u64,
+) -> RunwayDeriveRequest {
+    RunwayDeriveRequest::new(
+        now_us,
+        mark_us,
+        reserved_sats,
+        protected_sats,
+        BigNat::from_u64(rate_num),
+        BigNat::from_u64(rate_den),
+    )
 }
 
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {

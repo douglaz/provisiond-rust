@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, Utc};
+use provisiond_guard_ffi::BigNat;
 use serde_json::{Value, json};
 use tokio_postgres::types::{
     FromSql, IsNull, ToSql, Type, accepts, private::BytesMut, to_sql_checked,
@@ -425,8 +426,8 @@ impl Transaction {
                 let credit_den_text: String = credit_row.get(1);
                 let (computed, next_credit_num, next_credit_den) = meter_step_guard(
                     micros,
-                    rate_num,
-                    rate_den,
+                    &rate_num,
+                    &rate_den,
                     &credit_num_text,
                     &credit_den_text,
                 )
@@ -439,13 +440,9 @@ impl Transaction {
                     "usage:machine:{machine}:{period}:{}",
                     end.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
                 );
-                let customer_native = if computed > 0 {
-                    i64::try_from(
-                        i128::from(native_cost) * i128::from(debit) / i128::try_from(computed)?,
-                    )?
-                } else {
-                    0
-                };
+                let customer_native = (u128::try_from(native_cost)? * u128::try_from(debit)?)
+                    .checked_div(computed)
+                    .map_or(Ok(0), i64::try_from)?;
                 if debit > 0 {
                     let commitment = commitment.first().context("open commitment")?;
                     let id: String = commitment.get(0);
@@ -582,8 +579,8 @@ pub(super) async fn derive_runway_guard(
         mark.map(|mark| mark.0.abs_diff(origin)),
         reserved,
         protected,
-        rate_num,
-        rate_den,
+        BigNat::from_u64(rate_num),
+        BigNat::from_u64(rate_den),
     );
     let resp = provisiond_guard_ffi::derive_runway_async(&req).await?;
     let runway_until = resp
@@ -606,27 +603,34 @@ fn clamp_debit(computed: u128, reserved: i64) -> Result<(i64, u128)> {
     Ok((i64::try_from(debit)?, computed - debit))
 }
 
+/// LDG-72: a rounding-credit component from its `numeric` text. `numeric` keeps the scale it was
+/// stored with, so a whole number may carry a zero fraction, as in `1.00`. Anything else that is not
+/// a nonnegative whole number is refused.
+fn whole_numeric(text: &str) -> Result<BigNat> {
+    let whole = match text.split_once('.') {
+        Some((whole, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => whole,
+        _ => text,
+    };
+    BigNat::from_decimal(whole).map_err(|_| anyhow::anyhow!("meter rounding credit out of range"))
+}
+
 /// LDG-38: compute `(posted_debit, next_credit_num, next_credit_den)` via the compiled Lean
 /// `Provisiond.Meter` guard with exact reduced rational credit in `[0, 1)`. The debit is unclamped
-/// and unbounded by the wire: `micros * rate_num` is below 2^126, so it always fits a `u128`.
+/// and unbounded by the wire. It fits a `u128` for every increment whose native cost fits a
+/// `bigint`, which the caller has checked: margin and haircut each at most double that cost, and
+/// the rate multiplies it by less than 2^63, so the debit is below 2^128.
 async fn meter_step_guard(
     micros: i64,
-    rate_num: i64,
-    rate_den: i64,
+    rate_num: &BigNat,
+    rate_den: &BigNat,
     credit_num_text: &str,
     credit_den_text: &str,
 ) -> Result<(u128, String, String)> {
-    ensure!(micros >= 0, "negative elapsed microseconds");
-    ensure!(rate_num >= 0 && rate_den > 0, "invalid customer meter rate");
-    let exact_num = provisiond_guard_ffi::BigNat::from_u128(
-        u128::try_from(micros)? * u128::try_from(rate_num)?,
-    );
-    let exact_den =
-        provisiond_guard_ffi::BigNat::from_u128(u128::try_from(rate_den)? * 1_000_000u128);
-    let credit_num = provisiond_guard_ffi::BigNat::from_decimal(credit_num_text)
-        .map_err(|_| anyhow::anyhow!("meter rounding credit out of range"))?;
-    let credit_den = provisiond_guard_ffi::BigNat::from_decimal(credit_den_text)
-        .map_err(|_| anyhow::anyhow!("meter rounding credit out of range"))?;
+    let micros = u64::try_from(micros).context("negative elapsed microseconds")?;
+    let exact_num = rate_num.mul(&BigNat::from_u64(micros));
+    let exact_den = rate_den.mul(&BigNat::from_u64(1_000_000));
+    let credit_num = whole_numeric(credit_num_text)?;
+    let credit_den = whole_numeric(credit_den_text)?;
     let req = provisiond_guard_ffi::MeterStepRequest {
         exact_num,
         exact_den,
@@ -739,6 +743,74 @@ mod tests {
         }
     }
 
+    async fn meter_step(
+        micros: i64,
+        rate_num: i64,
+        rate_den: i64,
+        credit_num: &str,
+        credit_den: &str,
+    ) -> Result<(u128, String, String)> {
+        let nat = |v| BigNat::from_u64(u64::try_from(v).unwrap());
+        meter_step_guard(
+            micros,
+            &nat(rate_num),
+            &nat(rate_den),
+            credit_num,
+            credit_den,
+        )
+        .await
+    }
+
+    /// Meter `micros` of an offer at `price` every `period` seconds, from no credit.
+    async fn meter_offer(
+        price: &str,
+        period: i64,
+        [margin, haircut]: [i64; 2],
+        [num, den]: [i64; 2],
+        micros: i64,
+    ) -> (u128, String, String) {
+        let offer = json!({"currency":"USD","recurring_price":price,"period_seconds":period});
+        let rate = json!({"currency":"USD","minor_scale":2,"margin_bps":margin,
+            "haircut_bps":haircut,"rate_num":num,"rate_den":den});
+        let (rate_num, rate_den) = pricing::customer_rate(&offer, &json!({}), &rate).unwrap();
+        meter_step_guard(micros, &rate_num, &rate_den, "0", "1")
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ldg31_ldg38_meters_a_bigint_rate_whose_customer_rate_passes_bigint() {
+        const THREE_HOURS: i64 = 3 * 3600 * 1_000_000;
+        // One cent an hour and 10% margin: 98_999_999_999_999_999_989/36_000 satoshis per second.
+        let rate = [8_999_999_999_999_999_999, 1];
+        let (posted, num, den) = meter_offer("0.01", 3600, [1000, 0], rate, THREE_HOURS).await;
+        assert_eq!(posted, 29_699_999_999_999_999_997);
+        assert_eq!((&*num, &*den), ("3", "10"));
+        assert_eq!(
+            clamp_debit(posted, 12).unwrap(),
+            (12, 29_699_999_999_999_999_985)
+        );
+        // The mirror image: 11/323_999_999_999_999_999_964_000 satoshis per second.
+        let (posted, num, den) =
+            meter_offer("0.01", 3600, [1000, 0], [1, rate[0]], THREE_HOURS).await;
+        assert_eq!(posted, 1);
+        assert_eq!(
+            (&*num, &*den),
+            ("89999999999999999957", "89999999999999999990")
+        );
+        // The highest price, surcharges and rate for one whole period: past i128, within u128.
+        let (posted, ..) = meter_offer(
+            "92233720368547758.07",
+            2_678_400,
+            [10_000, 10_000],
+            [i64::MAX, 1],
+            2_678_400_000_000,
+        )
+        .await;
+        assert_eq!(posted, 4 * (i64::MAX as u128).pow(2));
+        assert!(posted > i128::MAX as u128);
+    }
+
     #[tokio::test]
     async fn ldg31_clamps_usage_beyond_the_wire_and_bigint_ranges() {
         const THREE_HOURS: i64 = 3 * 3600 * 1_000_000;
@@ -747,45 +819,85 @@ mod tests {
             (2_750_000_000_000_000, 29_700_000_000_000_000_000),
             (i64::MAX, 10_800 * i64::MAX as u128),
         ] {
-            let (posted, num, den) = meter_step_guard(THREE_HOURS, rate, 1, "0", "1")
-                .await
-                .unwrap();
+            let (posted, num, den) = meter_step(THREE_HOURS, rate, 1, "0", "1").await.unwrap();
             assert_eq!((posted, &*num, &*den), (computed, "0", "1"));
             assert!(posted > crate::wire::SAFE_INTEGER as u128);
             assert_eq!(clamp_debit(posted, 12).unwrap(), (12, computed - 12));
         }
-        // The largest product of its inputs still fits.
-        let (posted, ..) = meter_step_guard(i64::MAX, i64::MAX, 1, "0", "1")
-            .await
-            .unwrap();
-        assert_eq!(posted, (i64::MAX as u128).pow(2).div_ceil(1_000_000));
         assert_eq!(clamp_debit(11, 12).unwrap(), (11, 0));
         assert_eq!(clamp_debit(12, 12).unwrap(), (12, 0));
         assert!(clamp_debit(1, -1).is_err());
     }
 
     #[tokio::test]
+    async fn ldg72_whole_valued_numeric_credit_is_spent_exactly() {
+        for (text, value) in [
+            ("0", 0),
+            ("0.00", 0),
+            ("0.000", 0),
+            ("1", 1),
+            ("1.00", 1),
+            ("2.00", 2),
+            ("001.00", 1),
+            ("120.0", 120),
+        ] {
+            assert_eq!(whole_numeric(text).unwrap(), BigNat::from_u64(value));
+        }
+        for text in [
+            "",
+            " ",
+            " 1",
+            "1 ",
+            "1.00 ",
+            ".",
+            "1.",
+            ".0",
+            ".00",
+            "1.5",
+            "1.50",
+            "0.01",
+            "1.0.0",
+            "-1",
+            "-1.00",
+            "-0",
+            "-0.0",
+            "+1",
+            "1e2",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+        ] {
+            let error = whole_numeric(text).unwrap_err().to_string();
+            assert!(error.contains("rounding credit out of range"), "{text:?}");
+        }
+        // Half a satoshi of usage spends the stored 1.00/2.00 and posts nothing.
+        let spent = meter_step(500_000, 1, 1, "1.00", "2.00").await.unwrap();
+        assert_eq!(spent, (0, "0".to_owned(), "1".to_owned()));
+        for (num, den) in [("0.5", "1"), ("1.00", "1.00"), ("0.00", "0.00")] {
+            assert!(meter_step(500_000, 1, 1, num, den).await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn ldg38_meter_step_guard_reduces_credit_and_rejects_out_of_range_credit() {
-        let (posted, cn, cd) = meter_step_guard(500_000, 1, 1, "0", "1").await.unwrap();
+        let (posted, cn, cd) = meter_step(500_000, 1, 1, "0", "1").await.unwrap();
         assert_eq!(posted, 1);
         assert_eq!(cn, "1");
         assert_eq!(cd, "2");
 
         // Second 0.5s consumes the 1/2 credit cleanly -> posted 0, credit 0/1.
-        let (posted, cn, cd) = meter_step_guard(500_000, 1, 1, &cn, &cd).await.unwrap();
+        let (posted, cn, cd) = meter_step(500_000, 1, 1, &cn, &cd).await.unwrap();
         assert_eq!(posted, 0);
         assert_eq!(cn, "0");
         assert_eq!(cd, "1");
 
         // Out-of-range credit is rejected fail-closed.
-        let err = meter_step_guard(500_000, 1, 1, "1", "1").await.unwrap_err();
+        let err = meter_step(500_000, 1, 1, "1", "1").await.unwrap_err();
         assert!(
             err.to_string()
                 .contains("meter rounding credit out of range")
         );
-        let err = meter_step_guard(500_000, 1, 1, "-1", "2")
-            .await
-            .unwrap_err();
+        let err = meter_step(500_000, 1, 1, "-1", "2").await.unwrap_err();
         assert!(
             err.to_string()
                 .contains("meter rounding credit out of range")

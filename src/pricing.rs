@@ -1,5 +1,6 @@
 //! PRV-13b/13d, LDG-1/2/3/4/23/24/27/28/29: exact local-product pricing.
 use anyhow::{Context, Result, ensure};
+use provisiond_guard_ffi::BigNat;
 use serde_json::{Value, json};
 #[derive(Clone, Copy)]
 struct Q {
@@ -600,10 +601,21 @@ impl Rates {
     }
 }
 
-/// LDG-38: the customer rate alone, for metering elapsed time. Unlike [`calculate`] it sizes no
-/// reservation, so it does not require one at this rate to fit the wire's monetary range.
-pub(crate) fn customer_rate(o: &Value, d: &Value, r: &Value) -> Result<(i64, i64)> {
-    rates(o, d, r)?.per_second()
+/// LDG-38: the customer rate alone, in satoshis per second, for metering elapsed time. Unlike
+/// [`calculate`] it sizes no reservation, so it does not require one at this rate to fit the wire's
+/// monetary range. It is the exact fraction, not necessarily in lowest terms: a valid `bigint` rate
+/// can reduce to a numerator or denominator past `bigint`, and past `i128` for a high price.
+pub(crate) fn customer_rate(o: &Value, d: &Value, r: &Value) -> Result<(BigNat, BigNat)> {
+    let rates = rates(o, d, r)?;
+    let conversion =
+        Q::new(rates.num.into(), rates.den.into())?.mul((10000 + rates.haircut).into(), 10000)?;
+    let product = |a: i128, b: i128| -> Result<BigNat> {
+        Ok(BigNat::from_u128(a.try_into()?).mul(&BigNat::from_u128(b.try_into()?)))
+    };
+    Ok((
+        product(rates.customer.n, conversion.n)?,
+        product(rates.customer.d, conversion.d)?,
+    ))
 }
 
 fn rates(o: &Value, d: &Value, r: &Value) -> Result<Rates> {

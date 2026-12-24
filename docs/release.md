@@ -64,19 +64,33 @@ Before this procedure, or any start of a component, uses a database that a build
    each host, root the exact runtime of the new release:
 
    ```bash
-   ldd "$NEW_RELEASE"/bin/* | grep 'not found' && echo 'copy the runtime closure to this host first' >&2
-   RELEASE_ROOTS="$HOME/.local/state/provisiond/gcroots/$(basename "$NEW_RELEASE")"
-   install -d -m 0700 "$RELEASE_ROOTS"
-   ldd "$NEW_RELEASE"/bin/* | sed -n 's|.*\(/nix/store/[^/]*\)/.*|\1|p' | sort -u |
-     while read -r path; do
-       nix-store --realise "$path" --indirect --add-root "$RELEASE_ROOTS/$(basename "$path")"
+   (
+     set -euo pipefail
+     release_roots="$HOME/.local/state/provisiond/gcroots/$(basename "$NEW_RELEASE")"
+     install -d -m 0700 "$release_roots"
+     for binary in "$NEW_RELEASE"/bin/*; do
+       libraries=$(ldd "$binary")
+       case $libraries in
+         *'not found'*) echo "$binary: copy its runtime closure to this host first" >&2; exit 1 ;;
+       esac
+       paths=$(grep -o '/nix/store/[^/ ]*' <<<"$libraries" | sort -u)
+       for path in $paths; do
+         nix-store --realise "$path" --indirect --add-root "$release_roots/${path##*/}" >/dev/null
+       done
+       # Every store path this binary loads must have its own root, naming exactly that path.
+       for path in $paths; do
+         [ "$(readlink "$release_roots/${path##*/}")" = "$path" ] ||
+           { echo "$binary: $path has no root" >&2; exit 1; }
+       done
+       echo "rooted: $binary"
      done
-   ls "$RELEASE_ROOTS" | grep lean4
+   )
    ```
 
-   The first command must print nothing: copy a missing path from the build host with `nix copy`.
-   The last must name the Lean runtime. Each root keeps its path's whole closure. Keep the roots of
-   the active release and of every release kept for rollback, and remove them only with that release.
+   Require exit 0 and one `rooted:` line for every binary. The block stops at the first failure:
+   copy a missing path from the build host with `nix copy`, then run it again. Each root keeps its
+   path's whole closure. Keep the roots of the active release and of every release kept for rollback,
+   and remove them only with that release.
 
    The units take the database address (`PROVISIOND_DATABASE_URL`, which can carry the password)
    only as a systemd credential, never from those files (SEC-3, pvr-w6nq). Put each component's
@@ -351,8 +365,8 @@ Before this procedure, or any start of a component, uses a database that a build
    key after an uncertain reply; after 503 overloaded they obey retry_after_ms and Retry-After
    with bounded attempts. No receipt is created by a checkout refusal.
 
-7. **Apply the rollback rule.** The runtime binaries accept schema range `15..=15`, shared-row
-   semantics 5, contract steps 1–5, 9–11 and 14–15, and rollback floor 5. The migrator also accepts
+7. **Apply the rollback rule.** The runtime binaries accept schema range `16..=16`, shared-row
+   semantics 5, contract steps 1–5, 9–11 and 14–16, and rollback floor 5. The migrator also accepts
    exact historical prefixes. Versions 1 through 5 are conservatively marked contract with floor
    equal to their semantics. The initial about_to_order_at release prohibits earlier
    claimers; legacy running backfills mean potentially dispatched, never proof of no dispatch.

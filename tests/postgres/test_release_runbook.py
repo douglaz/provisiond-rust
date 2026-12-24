@@ -97,6 +97,54 @@ class ReleaseRunbook(unittest.TestCase):
         self.assertEqual(self.run_migration(migrate_status=23), 23)
         self.assertEqual(self.run_migration(journal_status=29), 29)
 
+    def run_roots(self, libraries, *, realise='ln -sfn "$2" "$5"'):
+        """Run the documented GC-root block on a release of stub binaries: name -> `ldd` lines."""
+        with tempfile.TemporaryDirectory(prefix='release-roots-') as directory:
+            root = Path(directory)
+            bin_dir, stubs = root / 'release-1/bin', root / 'stubs'
+            bin_dir.mkdir(parents=True)
+            stubs.mkdir()
+            for name, lines in libraries.items():
+                (bin_dir / name).write_text(''.join(f'\t{line}\n' for line in lines))
+            for name, body in (('ldd', 'cat "$1"; ! grep -q "not a dynamic" "$1"'),
+                               ('nix-store', realise)):
+                (stubs / name).write_text(f'#!/bin/sh\n{body}\n')
+                (stubs / name).chmod(0o700)
+            env = dict(PATH=f'{stubs}{os.pathsep}{os.environ["PATH"]}', HOME=str(root),
+                       NEW_RELEASE=str(root / 'release-1'))
+            result = subprocess.run(['bash', '-c', shell_block(1, 'bash')], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=10)
+            roots = root / '.local/state/provisiond/gcroots/release-1'
+            return result, {link.name: os.readlink(link) for link in roots.iterdir()}
+
+    def test_every_store_path_a_binary_loads_is_rooted(self):
+        glibc, lean, loader = (f'/nix/store/{name}' for name in ('a-glibc', 'b-lean4', 'c-glibc'))
+        result, roots = self.run_roots({
+            'api': [f'libc.so.6 => {glibc}/lib/libc.so.6 (0x1)'],
+            'engine': [f'libleanshared.so => {lean}/lib/lean/libleanshared.so (0x1)',
+                       f'{loader}/lib/ld.so => {glibc}/lib/ld.so (0x1)']})
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual([line.rsplit('/', 1)[1] for line in result.stdout.splitlines()],
+                         ['api', 'engine'])
+        self.assertEqual(roots, {Path(path).name: path for path in (glibc, lean, loader)})
+
+    def test_an_unrooted_runtime_stops_the_release(self):
+        good = ['libc.so.6 => /nix/store/a-glibc/lib/libc.so.6 (0x1)']
+        cases = {
+            'missing library': ({'api': good + ['libleanshared.so => not found'], 'zz': good}, {}),
+            'unreadable binary': ({'api': ['not a dynamic executable'], 'zz': good}, {}),
+            'no store path': ({'api': ['libc.so.6 => /lib/libc.so.6 (0x1)'], 'zz': good}, {}),
+            'realise failure': ({'api': good, 'zz': good}, dict(realise='exit 1')),
+            'root not created': ({'api': good, 'zz': good}, dict(realise='exit 0')),
+            'root of another path': ({'api': good, 'zz': good},
+                                     dict(realise='ln -sfn /nix/store/d-lean4 "$5"')),
+        }
+        for name, (libraries, options) in cases.items():
+            with self.subTest(name):
+                result, _ = self.run_roots(libraries, **options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('rooted:', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

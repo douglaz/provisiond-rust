@@ -150,8 +150,6 @@ private def handleMeterStep (bs : ByteArray) : Except UInt8 (Array UInt8) := do
   return out
 
 private def handleRunwayDerive (bs : ByteArray) : Except UInt8 (Array UInt8) := do
-  if bs.size != 55 then
-    throw statusMalformed
   let (flags, pos) ← readU8 bs 6
   if (flags &&& 0xfc) != 0 then
     throw statusMalformed
@@ -161,8 +159,8 @@ private def handleRunwayDerive (bs : ByteArray) : Except UInt8 (Array UInt8) := 
   let (markUs, pos) ← readU64BE bs pos
   let (reservedSats, pos) ← readU64BE bs pos
   let (protectedSats, pos) ← readU64BE bs pos
-  let (rateNum, pos) ← readU64BE bs pos
-  let (rateDen, pos) ← readU64BE bs pos
+  let (rateNum, pos) ← readVarNat bs pos
+  let (rateDen, pos) ← readVarNat bs pos
   checkNoTrailing bs pos
   if !hasMark && markUs != 0 then
     throw statusMalformed

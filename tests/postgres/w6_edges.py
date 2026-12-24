@@ -222,21 +222,53 @@ def meter_edges(w):
     deficiency_fields(w,op,after)
     assert w.h.sql(f"SELECT count(*) FROM provisiond.meter_alerts WHERE machine_id='{machine}'")=='1'
     w.h.event('w6_causal_trace',scenario=w.case,operation=op,boundary='explicit range audit quarantines; deletion records stop with unchanged meter evidence',before=before,snapshot=after)
+    whole_valued_credit(w)
     clamp_beyond_wire_range(w)
     runway_over_timestamptz_range(w)
 
 
-def clamp_beyond_wire_range(w):
-    """LDG-31/38, STO-37: a computed debit past the wire's safe integers, then past bigint, still
-    debits the 12 reserved satoshis, records the exact excess and advances the meter."""
+def whole_valued_credit(w):
+    """LDG-38/72: numeric keeps a stored scale, so the reduced credit 1/2 may read back as
+    1.00/2.00. The range audit accepts it, and the exit spends it exactly."""
     from w6 import create,deletion,operation_state
     current=json.loads(w.h.sql("SELECT value FROM provisiond.rates WHERE currency='USD'"))
     month=datetime.now(timezone.utc).replace(day=1,hour=0,minute=0,second=0,microsecond=0)
-    # One cent an hour plus the 10% margin: 10^12, then 2.75*10^15, satoshis per second.
-    for arm,(name,num,den,computed) in enumerate([('safe-integer',36*10**15,11,108*10**14),('bigint',9*10**18,1,297*10**17)]):
+    # Half an hour inside the previous UTC month at 11 satoshis an hour, then no rate. The one-hour
+    # freshness bounds of these observations end before the clamp cases' windows open.
+    start=month-timedelta(hours=9);end=start+timedelta(minutes=30)
+    t,_,machine=create(w,'whole-valued-credit')
+    w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark='{start.isoformat()}',billing_period='{start:%Y-%m}',credit_num=1.00,credit_den=2.00 WHERE subject_id='{machine}'")
+    stored=f"SELECT credit_num::text||'/'||credit_den::text FROM provisiond.meter_totals WHERE subject_id='{machine}' AND billing_period='{start:%Y-%m}'"
+    assert w.h.sql(stored)=='1.00/2.00'
+    w.h.sql('SELECT provisiond.audit_machine_meters()')
+    assert w.h.sql(f"SELECT meter_quarantined FROM provisiond.machines WHERE id='{machine}'")=='f','LDG-72 the credit is in range'
+    w.h.sql(f"UPDATE provisiond.fixture_rate_history SET accepted_at='{(start-timedelta(hours=2)).isoformat()}' WHERE currency='USD'")
+    for instant,available in [(start-timedelta(minutes=10),'true'),(end,'false')]:
+        w.h.sql(f"INSERT INTO provisiond.fixture_rate_history(currency,accepted_at,value,available) VALUES('USD','{instant.isoformat()}','{json.dumps(current)}',{available})")
+    op=deletion(w,t,machine,'whole-valued-credit-key');w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
+    state=operation_state(w,op)
+    # 11/2 satoshis of usage less the 1/2 credit post exactly 5; ignoring the credit would post 6.
+    assert [e['amount_sats'] for e in state['ledger'] if e['kind']=='usage_debit']==[-5],('LDG-38 exact debit',state['ledger'])
+    assert w.h.sql(stored)=='0/1' and state['machine']['state']=='deleted'
+    # Accept the rate again, so the cases that follow can create machines.
+    w.h.sql("UPDATE provisiond.rates SET value=value WHERE currency='USD'")
+    w.h.event('w6_whole_valued_credit',operation=op,stored='1.00/2.00',customer_debit=5,snapshot=state)
+
+
+def clamp_beyond_wire_range(w):
+    """LDG-31/38, STO-37: a computed debit past the wire's safe integers, then past bigint, then at a
+    bigint rate whose reduced customer rate per second is itself past bigint, still debits the 12
+    reserved satoshis, records the exact excess and advances the meter."""
+    from w6 import create,deletion,operation_state
+    current=json.loads(w.h.sql("SELECT value FROM provisiond.rates WHERE currency='USD'"))
+    month=datetime.now(timezone.utc).replace(day=1,hour=0,minute=0,second=0,microsecond=0)
+    # One cent an hour plus the 10% margin: 10^12, then 2.75*10^15, satoshis per second. The
+    # third rate reduces to 98_999_999_999_999_999_989/36_000 and leaves a 3/10 credit.
+    for arm,(name,num,den,computed) in enumerate([('safe-integer',36*10**15,11,108*10**14),('bigint',9*10**18,1,297*10**17),
+                                                  ('rate-numerator',9*10**18-1,1,297*10**17-3)]):
         # Three hours inside the previous UTC month, so no period boundary splits them on any date.
-        # The second arm starts a minute later: retained observations are unique, and the first
-        # arm's one-hour freshness bounds then fall outside this window.
+        # Each arm starts a minute after the last: retained observations are unique, and the earlier
+        # arms' one-hour freshness bounds then fall outside this window.
         start=month-timedelta(hours=5)+arm*timedelta(minutes=1);end=start+timedelta(hours=3)
         t,_,machine=create(w,'clamp-past-'+name)
         w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark='{start.isoformat()}',billing_period='{start:%Y-%m}' WHERE subject_id='{machine}'")

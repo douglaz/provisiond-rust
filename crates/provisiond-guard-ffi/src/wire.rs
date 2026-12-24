@@ -165,6 +165,24 @@ impl BigNat {
         })
     }
 
+    /// The exact product, by schoolbook multiplication: meant for rate-sized factors, not for the
+    /// widest magnitudes a frame can carry.
+    pub fn mul(&self, other: &Self) -> Self {
+        let mut bytes = vec![0u8; self.bytes.len() + other.bytes.len()];
+        for (i, &a) in self.bytes.iter().enumerate().rev() {
+            let mut carry = 0u32;
+            for (j, &b) in other.bytes.iter().enumerate().rev() {
+                let v = u32::from(a) * u32::from(b) + u32::from(bytes[i + j + 1]) + carry;
+                bytes[i + j + 1] = v as u8;
+                carry = v >> 8;
+            }
+            bytes[i] = carry as u8;
+        }
+        Self {
+            bytes: bytes.into_iter().skip_while(|&b| b == 0).collect(),
+        }
+    }
+
     pub fn to_decimal(&self) -> String {
         if self.bytes.is_empty() {
             return "0".to_owned();
@@ -257,15 +275,15 @@ pub struct MeterStepResponse {
     pub next_credit_den: BigNat,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunwayDeriveRequest {
     start_at_mark: bool,
     pub now_us: u64,
     pub mark_us: Option<u64>,
     pub reserved_sats: u64,
     pub protected_sats: u64,
-    pub rate_num: u64,
-    pub rate_den: u64,
+    pub rate_num: BigNat,
+    pub rate_den: BigNat,
 }
 
 impl RunwayDeriveRequest {
@@ -275,8 +293,8 @@ impl RunwayDeriveRequest {
         mark_us: Option<u64>,
         reserved_sats: u64,
         protected_sats: u64,
-        rate_num: u64,
-        rate_den: u64,
+        rate_num: BigNat,
+        rate_den: BigNat,
     ) -> Self {
         Self {
             start_at_mark: true,
@@ -415,8 +433,8 @@ pub fn decode_meter_step(buf: &[u8]) -> Result<MeterStepResponse, Error> {
     })
 }
 
-pub fn encode_runway_derive(req: &RunwayDeriveRequest) -> Vec<u8> {
-    let mut out = Vec::with_capacity(55);
+pub fn encode_runway_derive(req: &RunwayDeriveRequest) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&MAGIC);
     out.push(WIRE_VERSION);
     out.push(OP_RUNWAY_DERIVE);
@@ -426,10 +444,9 @@ pub fn encode_runway_derive(req: &RunwayDeriveRequest) -> Vec<u8> {
     out.extend_from_slice(&req.mark_us.unwrap_or(0).to_be_bytes());
     out.extend_from_slice(&req.reserved_sats.to_be_bytes());
     out.extend_from_slice(&req.protected_sats.to_be_bytes());
-    out.extend_from_slice(&req.rate_num.to_be_bytes());
-    out.extend_from_slice(&req.rate_den.to_be_bytes());
-    debug_assert_eq!(out.len(), 55);
-    out
+    push_var_nat(&mut out, &req.rate_num)?;
+    push_var_nat(&mut out, &req.rate_den)?;
+    Ok(out)
 }
 
 pub fn decode_runway_derive(buf: &[u8]) -> Result<RunwayDeriveResponse, Error> {

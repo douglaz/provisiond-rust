@@ -266,6 +266,25 @@ fn ref_meter_step(
     (posted, next_num, next_den)
 }
 
+/// A runway request at a rate that fits `u64`.
+fn runway(
+    now_us: u64,
+    mark_us: Option<u64>,
+    reserved_sats: u64,
+    protected_sats: u64,
+    rate_num: u64,
+    rate_den: u64,
+) -> RunwayDeriveRequest {
+    RunwayDeriveRequest::new(
+        now_us,
+        mark_us,
+        reserved_sats,
+        protected_sats,
+        BigNat::from_u64(rate_num),
+        BigNat::from_u64(rate_den),
+    )
+}
+
 /// Exact reference matching `LDG-33` / `LDG-16` / `OPS-41` SQL expressions.
 fn ref_runway_derive(
     start_at_mark: bool,
@@ -273,16 +292,16 @@ fn ref_runway_derive(
     mark_us: Option<u64>,
     reserved_sats: u64,
     protected_sats: u64,
-    rate_num: u64,
-    rate_den: u64,
+    rate_num: &RefUint,
+    rate_den: &RefUint,
 ) -> (u64, RefUint, RefUint, bool, bool) {
-    assert!(rate_den > 0);
+    assert!(!rate_den.is_zero());
     let usable = reserved_sats.saturating_sub(protected_sats);
-    let runway_secs = if rate_num == 0 {
+    let runway_secs = if rate_num.is_zero() {
         RefUint::zero()
     } else {
-        let num = RefUint::from_u64(usable).mul(&RefUint::from_u64(rate_den));
-        num.div_rem(&RefUint::from_u64(rate_num)).0
+        let num = RefUint::from_u64(usable).mul(rate_den);
+        num.div_rem(rate_num).0
     };
     let start_us = if start_at_mark {
         mark_us.map_or(now_us, |m| now_us.max(m))
@@ -556,6 +575,106 @@ fn meter_step_carries_credits_as_wide_as_postgres_numeric() {
 }
 
 #[test]
+fn meter_step_can_return_a_credit_wider_than_postgres_numeric() {
+    // 1 - (2/3 - 1/n) = (n + 3) / 3n for n = 10^131072 - 2: 3n has 131,073 digits.
+    let reply = meter_step(&MeterStepRequest {
+        exact_num: BigNat::from_u64(2),
+        exact_den: BigNat::from_u64(3),
+        credit_num: BigNat::from_u64(1),
+        credit_den: decimal("", "9", 131_071, "8"),
+    })
+    .unwrap();
+    assert_eq!(reply.posted_debit, BigNat::from_u64(1));
+    assert!(reply.next_credit_num == decimal("1", "0", 131_071, "1"));
+    assert!(reply.next_credit_den == decimal("2", "9", 131_071, "4"));
+}
+
+/// A random integer in `2^64..2^128`.
+fn past_u64(rng: &mut Rng) -> RefUint {
+    let high = 1 + rng.next_u64() / 2;
+    RefUint::from_u128((u128::from(high) << 64) | u128::from(rng.next_u64()))
+}
+
+#[test]
+fn meter_step_takes_rates_past_u64() {
+    // A valid bigint rate, 8_999_999_999_999_999_999/1, at one cent an hour plus 10%, for 3 hours.
+    let reply = meter_step(&MeterStepRequest {
+        exact_num: decimal("98999999999999999989", "", 0, "")
+            .mul(&BigNat::from_u64(10_800_000_000)),
+        exact_den: BigNat::from_u64(36_000).mul(&BigNat::from_u64(1_000_000)),
+        credit_num: BigNat::zero(),
+        credit_den: BigNat::from_u64(1),
+    })
+    .unwrap();
+    assert_eq!(reply.posted_debit.to_decimal(), "29699999999999999997");
+    assert_eq!(reply.next_credit_num, BigNat::from_u64(3));
+    assert_eq!(reply.next_credit_den, BigNat::from_u64(10));
+
+    let mut rng = Rng(0x2026_1224_0004);
+    for i in 0..600 {
+        let (rate_num, rate_den) = match i % 3 {
+            0 => (past_u64(&mut rng), past_u64(&mut rng)),
+            1 => (
+                past_u64(&mut rng),
+                RefUint::from_u64(1 + rng.range(1 << 40)),
+            ),
+            _ => (RefUint::from_u64(rng.next_u64()), past_u64(&mut rng)),
+        };
+        let micros = RefUint::from_u64(rng.range(2_678_400_000_000));
+        let million = RefUint::from_u64(1_000_000);
+        let (exact_num, exact_den) = (rate_num.mul(&micros), rate_den.mul(&million));
+        let request = MeterStepRequest {
+            exact_num: rate_num.to_bignat().mul(&micros.to_bignat()),
+            exact_den: rate_den.to_bignat().mul(&million.to_bignat()),
+            credit_num: BigNat::from_u64(1),
+            credit_den: BigNat::from_u64(3),
+        };
+        assert_eq!(request.exact_num, exact_num.to_bignat(), "case {i}");
+        assert_eq!(request.exact_den, exact_den.to_bignat(), "case {i}");
+        let (posted, num, den) = ref_meter_step(
+            &exact_num,
+            &exact_den,
+            &RefUint::one(),
+            &RefUint::from_u64(3),
+        );
+        let reply = meter_step(&request).unwrap();
+        assert_eq!(reply.posted_debit, posted.to_bignat(), "case {i}");
+        assert_eq!(reply.next_credit_num, num.to_bignat(), "case {i}");
+        assert_eq!(reply.next_credit_den, den.to_bignat(), "case {i}");
+    }
+}
+
+#[test]
+fn runway_takes_rates_as_wide_as_postgres_numeric() {
+    let widest = decimal("", "9", 131_072, "");
+    // Equal parts make one satoshi per second.
+    let one = derive_runway(&RunwayDeriveRequest::new(
+        0,
+        None,
+        7,
+        2,
+        widest.clone(),
+        widest,
+    ))
+    .unwrap();
+    assert_eq!(one.runway_seconds, BigNat::from_u64(5));
+    assert!(one.abort_date);
+    // A runway wider than one length-prefixed integer is refused, not truncated.
+    let den = BigNat::from_be_bytes_canonical(&[0xff; 65_535]).unwrap();
+    assert_eq!(
+        derive_runway(&RunwayDeriveRequest::new(
+            0,
+            None,
+            u64::MAX,
+            0,
+            BigNat::from_u64(1),
+            den
+        )),
+        Err(Error::Bounds)
+    );
+}
+
+#[test]
 fn decimal_conversions_match_the_reference_across_chunk_and_limb_edges() {
     let mut rng = Rng(0xdec1_0003);
     for digits in 1..=60 {
@@ -724,7 +843,7 @@ fn meter_domain_error_controls() {
 fn runway_derive_differential_10000_plus_cases() {
     // 1. Explicit OPS-41 loop regression (`Provisiond.Runway.abortSats_admits_loop`):
     //    reserved=1, prot=0, rate=2/1 -> usable=1, runway_seconds=0, routed=true, abort_date=false.
-    let ops41 = derive_runway(&RunwayDeriveRequest::new(0, None, 1, 0, 2, 1)).unwrap();
+    let ops41 = derive_runway(&runway(0, None, 1, 0, 2, 1)).unwrap();
     assert_eq!(ops41.usable_sats, 1);
     assert_eq!(ops41.runway_seconds, BigNat::zero());
     assert_eq!(ops41.runway_until_us, BigNat::zero());
@@ -734,15 +853,7 @@ fn runway_derive_differential_10000_plus_cases() {
     // 2. Sub-second `mark > now` (`ADR-0033` prepaid unit interior with usable == 0):
     //    `now = 1_700_000_000_000_000`, `mark = now + 500_000` (+0.5s), usable = 0.
     let now = 1_700_000_000_000_000u64;
-    let subsec = derive_runway(&RunwayDeriveRequest::new(
-        now,
-        Some(now + 500_000),
-        100,
-        100,
-        5,
-        1,
-    ))
-    .unwrap();
+    let subsec = derive_runway(&runway(now, Some(now + 500_000), 100, 100, 5, 1)).unwrap();
     assert_eq!(subsec.usable_sats, 0);
     assert_eq!(subsec.runway_seconds, BigNat::zero());
     assert_eq!(subsec.runway_until_us, BigNat::from_u64(now + 500_000));
@@ -751,22 +862,21 @@ fn runway_derive_differential_10000_plus_cases() {
 
     // 3. Domain error: rate_den == 0
     assert_eq!(
-        derive_runway(&RunwayDeriveRequest::new(now, None, 100, 0, 1, 0)),
+        derive_runway(&runway(now, None, 100, 0, 1, 0)),
         Err(Error::Domain)
     );
 
     // 4. High-value u64 * u64 overflow-free VarNat check
-    let huge = derive_runway(&RunwayDeriveRequest::new(
+    let huge = derive_runway(&runway(u64::MAX, Some(u64::MAX), u64::MAX, 0, 1, u64::MAX)).unwrap();
+    let (exp_u, exp_s, exp_until, exp_abort, exp_routed) = ref_runway_derive(
+        true,
         u64::MAX,
         Some(u64::MAX),
         u64::MAX,
         0,
-        1,
-        u64::MAX,
-    ))
-    .unwrap();
-    let (exp_u, exp_s, exp_until, exp_abort, exp_routed) =
-        ref_runway_derive(true, u64::MAX, Some(u64::MAX), u64::MAX, 0, 1, u64::MAX);
+        &RefUint::one(),
+        &RefUint::from_u64(u64::MAX),
+    );
     assert_eq!(huge.usable_sats, exp_u);
     assert_eq!(huge.runway_seconds, exp_s.to_bignat());
     assert_eq!(huge.runway_until_us, exp_until.to_bignat());
@@ -774,7 +884,7 @@ fn runway_derive_differential_10000_plus_cases() {
     assert_eq!(huge.routed, exp_routed);
 
     // 5. 10,500 randomized cases covering mark None/<now/==now/>now (including sub-second),
-    //    reserved <= prot, rate_num == 0, fractional rates, and high reserves.
+    //    reserved <= prot, rate_num == 0, fractional rates, rates past u64, and high reserves.
     let mut rng = Rng(0x2026_1222_0002);
     for i in 0..10_500u32 {
         let now_us = 1_700_000_000_000_000u64.wrapping_add(rng.range(100_000_000_000_000));
@@ -794,23 +904,33 @@ fn runway_derive_differential_10000_plus_cases() {
             2 => (rng.range(100_000_000_000_000), rng.range(1_000_000)), // up to 10^14 sats
             _ => (rng.range(10_000_000), rng.range(10_000_000)),
         };
-        let (rate_num, rate_den) = match i % 6 {
-            0 => (0, 1 + rng.range(1000)),                     // zero rate
-            1 => (1 + rng.range(10), 1),                       // whole sat/s
-            2 => (1, 1 + rng.range(86_400)),                   // fractional < 1 sat/s
-            3 => (1 + rng.range(100_000), 2_592_000),          // EUR monthly denominator
-            4 => (1 + rng.range(10_000), 1 + rng.range(1000)), // general rational
-            _ => (
-                1 + rng.next_u64() % 1_000_000_000,
-                1 + rng.next_u64() % 1_000_000_000,
+        let small = RefUint::from_u64;
+        let (rate_num, rate_den) = match i % 9 {
+            0 => (small(0), small(1 + rng.range(1000))), // zero rate
+            1 => (small(1 + rng.range(10)), small(1)),   // whole sat/s
+            2 => (small(1), small(1 + rng.range(86_400))), // fractional < 1 sat/s
+            3 => (small(1 + rng.range(100_000)), small(2_592_000)), // EUR monthly denominator
+            4 => (small(1 + rng.range(10_000)), small(1 + rng.range(1000))), // general rational
+            5 => (
+                small(1 + rng.next_u64() % 1_000_000_000),
+                small(1 + rng.next_u64() % 1_000_000_000),
             ),
+            6 => (past_u64(&mut rng), past_u64(&mut rng)),
+            7 => (past_u64(&mut rng), small(1 + rng.next_u64() / 2)),
+            _ => (small(1 + rng.next_u64() / 2), past_u64(&mut rng)),
         };
 
-        let req =
-            RunwayDeriveRequest::new(now_us, mark_us, reserved, protected, rate_num, rate_den);
+        let req = RunwayDeriveRequest::new(
+            now_us,
+            mark_us,
+            reserved,
+            protected,
+            rate_num.to_bignat(),
+            rate_den.to_bignat(),
+        );
         let actual = derive_runway(&req).unwrap_or_else(|e| panic!("runway_case_{i}: {e}"));
         let (exp_u, exp_s, exp_until, exp_abort, exp_routed) = ref_runway_derive(
-            true, now_us, mark_us, reserved, protected, rate_num, rate_den,
+            true, now_us, mark_us, reserved, protected, &rate_num, &rate_den,
         );
         assert_eq!(actual.usable_sats, exp_u, "runway_case_{i}: usable_sats");
         assert_eq!(
@@ -839,14 +959,12 @@ fn runway_negative_control_start_at_mark_false() {
     let delta = 3_600_000_000u64; // 1 hour prepaid unit remaining
     let mark = Some(now + delta);
 
-    let prod = derive_runway(&RunwayDeriveRequest::new(now, mark, 0, 0, 1, 1)).unwrap();
+    let prod = derive_runway(&runway(now, mark, 0, 0, 1, 1)).unwrap();
     assert_eq!(prod.runway_until_us, BigNat::from_u64(now + delta));
     assert!(prod.abort_date);
     assert!(!prod.routed);
 
-    let weakened =
-        derive_runway(&RunwayDeriveRequest::new(now, mark, 0, 0, 1, 1).with_start_at_mark(false))
-            .unwrap();
+    let weakened = derive_runway(&runway(now, mark, 0, 0, 1, 1).with_start_at_mark(false)).unwrap();
     assert_eq!(weakened.runway_until_us, BigNat::from_u64(now));
     assert!(!weakened.abort_date);
     assert!(weakened.routed);
@@ -864,7 +982,7 @@ async fn async_helpers_match_sync_results() {
     let m_async = meter_step_async(&m_req).await.unwrap();
     assert_eq!(m_sync, m_async);
 
-    let r_req = RunwayDeriveRequest::new(
+    let r_req = runway(
         1_750_000_000_000_000,
         Some(1_750_000_000_500_000),
         10_000,

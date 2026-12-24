@@ -36,7 +36,7 @@ pub async fn meter_step_async(req: &MeterStepRequest) -> Result<MeterStepRespons
 /// Synchronously evaluate `LDG-33` / `LDG-16` / `OPS-41` runway derivation via Lean
 /// (`Provisiond.Runway`).
 pub fn derive_runway(req: &RunwayDeriveRequest) -> Result<RunwayDeriveResponse, Error> {
-    let frame = wire::encode_runway_derive(req);
+    let frame = wire::encode_runway_derive(req)?;
     let reply = owner::eval_sync(frame)?;
     wire::decode_runway_derive(&reply)
 }
@@ -44,7 +44,7 @@ pub fn derive_runway(req: &RunwayDeriveRequest) -> Result<RunwayDeriveResponse, 
 /// Asynchronously evaluate `LDG-33` / `LDG-16` / `OPS-41` runway derivation via Lean without
 /// blocking Tokio workers.
 pub async fn derive_runway_async(req: &RunwayDeriveRequest) -> Result<RunwayDeriveResponse, Error> {
-    let frame = wire::encode_runway_derive(req);
+    let frame = wire::encode_runway_derive(req)?;
     let reply = owner::eval_async(frame).await?;
     wire::decode_runway_derive(&reply)
 }
