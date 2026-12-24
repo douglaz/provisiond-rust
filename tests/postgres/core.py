@@ -17,6 +17,7 @@ RELEASE_HISTORY = [
     [1, 1], [2, 2], [3, 3], [4, 4], [5, 5],
     [6, 5], [7, 5], [8, 5], [9, 5], [10, 5],
     [11, 5], [12, 5], [13, 5], [14, 5], [15, 5],
+    [16, 5],
 ]
 RELEASE_VERSION, RELEASE_SEMANTICS = RELEASE_HISTORY[-1]
 
@@ -122,7 +123,7 @@ def preexisting_recovery_attestation(h):
             gate.release()
         assert migrator.wait(timeout=12) == 1
     before = history(h)
-    assert [row[:2] for row in json.loads(before)] == RELEASE_HISTORY[:-1]
+    assert [row[:2] for row in json.loads(before)] == RELEASE_HISTORY[:14]
     incident = h.sql("""INSERT INTO provisiond.recovery_incidents
         (id,restore_instant,rederivation_seconds,derivation_gap,history_evidence_ref,history_evidence)
         VALUES (gen_random_uuid(),now(),1,1,'fixture-history','{}') RETURNING id""").splitlines()[0]
@@ -177,6 +178,8 @@ def migrations(h):
     assert h.sql("SELECT billing_period IS NULL AND increment_end IS NULL FROM provisiond.ledger_entries WHERE tenant_id='upgrade-tenant'")=='t'
     assert json.loads(h.sql('SELECT json_agg(json_build_array(version,semantics) ORDER BY version) FROM provisiond.schema_migrations'))==RELEASE_HISTORY
     assert h.sql("SELECT to_regclass('provisiond.enrolments') IS NOT NULL")=='t'
+    # LDG-31/STO-37: schema 16 widens the recorded clamp remainder and keeps its amount.
+    assert h.sql("SELECT pg_typeof(clamped_sats)||':'||clamped_sats FROM provisiond.operator_deficiencies WHERE idempotency_key='upgrade-deficiency'")=='numeric:7'
     assert h.sql("SELECT opened_at::text FROM provisiond.operator_deficiencies WHERE idempotency_key='upgrade-deficiency'")==deficiency_opened
     assert h.sql("SELECT subject_kind||':'||(subject_id=machine_id)||':'||absorbed_seconds||':'||provider_account||':'||native_minor||':'||rate_num||'/'||rate_den FROM provisiond.operator_deficiencies WHERE idempotency_key='upgrade-deficiency'")=='machine:true:0:upgrade-account:3:2/3'
     h.event('migration_upgrade_preserved',from_version=1,to_version=RELEASE_VERSION,prior_completion_unchanged=True,identities_money_destinations_unchanged=True,older_schema_refused_before_startup=True)

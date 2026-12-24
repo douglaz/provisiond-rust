@@ -8,6 +8,9 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, Utc};
 use serde_json::{Value, json};
+use tokio_postgres::types::{
+    FromSql, IsNull, ToSql, Type, accepts, private::BytesMut, to_sql_checked,
+};
 
 impl Transaction {
     /// OPS-48: a closed episode is permanent; only the current attempt drives it.
@@ -143,26 +146,20 @@ impl Transaction {
             pricing::wind_seconds(&descriptor)?,
         )?;
         // LDG-33, LDG-16, OPS-41, ADR-0033: derive runway_until and abort_date via the compiled
-        // Lean guard inside the advisory-locked transaction using exact UTC transaction_timestamp().
+        // Lean guard inside the advisory-locked transaction using exact transaction_timestamp().
         let runway_row = self
             .rows(
-                r#"SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),(SELECT to_char(max(high_water_mark) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=m.id),COALESCE((SELECT reserved_sats FROM provisiond.commitments WHERE machine_id=m.id AND state='open'),0) FROM provisiond.machines m WHERE m.id=$1::text::uuid"#,
+                "SELECT transaction_timestamp(),(SELECT max(high_water_mark) FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=m.id),COALESCE((SELECT reserved_sats FROM provisiond.commitments WHERE machine_id=m.id AND state='open'),0) FROM provisiond.machines m WHERE m.id=$1::text::uuid",
                 &[&machine],
             )
             .await?
             .into_iter()
             .next()
             .context("machine missing during runway derivation")?;
-        let now = parse_pg_time(&runway_row.get::<_, String>(0))?;
-        let mark = runway_row
-            .get::<_, Option<String>>(1)
-            .map(|s| parse_pg_time(&s))
-            .transpose()?;
-        let reserved: i64 = runway_row.get(2);
         let (runway_until, funded) = derive_runway_guard(
-            now,
-            mark,
-            reserved,
+            runway_row.get(0),
+            runway_row.get(1),
+            runway_row.get(2),
             price.wind_sats,
             price.per_second_num,
             price.per_second_den,
@@ -170,7 +167,7 @@ impl Transaction {
         .await?;
         let updated = self
             .rows(
-                "UPDATE provisiond.machines SET customer_rate_num=$2::bigint,customer_rate_den=$3::bigint,protected_sats=$4::bigint,runway_until=$5::text::timestamptz WHERE id=$1::text::uuid RETURNING id",
+                "UPDATE provisiond.machines SET customer_rate_num=$2::bigint,customer_rate_den=$3::bigint,protected_sats=$4::bigint,runway_until=$5 WHERE id=$1::text::uuid RETURNING id",
                 &[
                     &machine,
                     &price.per_second_num,
@@ -412,12 +409,9 @@ impl Transaction {
                     / (i128::from(offer["period_seconds"].as_i64().context("period")?) * 1_000_000),
             )?;
             if let Some(rate) = rate {
-                let price = pricing::calculate(
-                    offer,
-                    &descriptor,
-                    &rate,
-                    pricing::wind_seconds(&descriptor)?,
-                )?;
+                // Elapsed usage needs the rate alone. A reservation at this rate can leave the wire's
+                // monetary range; the debit cannot, because LDG-31 clamps it below.
+                let (rate_num, rate_den) = pricing::customer_rate(offer, &descriptor, &rate)?;
                 // LDG-38: evaluate posted_debit and reduced rounding credit in [0, 1) via the
                 // compiled Lean guard inside the advisory-locked transaction.
                 let credit_row = self
@@ -431,21 +425,24 @@ impl Transaction {
                 let credit_den_text: String = credit_row.get(1);
                 let (computed, next_credit_num, next_credit_den) = meter_step_guard(
                     micros,
-                    price.per_second_num,
-                    price.per_second_den,
+                    rate_num,
+                    rate_den,
                     &credit_num_text,
                     &credit_den_text,
                 )
                 .await?;
                 let commitment=self.rows("SELECT id::text,reserved_sats,version FROM provisiond.commitments WHERE machine_id=$1::text::uuid AND state='open'",&[&machine]).await?;
                 let reserved = commitment.first().map(|r| r.get::<_, i64>(1)).unwrap_or(0);
-                let debit = computed.min(reserved);
+                // LDG-31: the reservation bounds the debit; the exact excess is the operator's.
+                let (debit, excess) = clamp_debit(computed, reserved)?;
                 let key = format!(
                     "usage:machine:{machine}:{period}:{}",
                     end.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
                 );
                 let customer_native = if computed > 0 {
-                    (i128::from(native_cost) * i128::from(debit) / i128::from(computed)) as i64
+                    i64::try_from(
+                        i128::from(native_cost) * i128::from(debit) / i128::try_from(computed)?,
+                    )?
                 } else {
                     0
                 };
@@ -471,11 +468,11 @@ impl Transaction {
                     .await?;
                     ensure!(self.rows("UPDATE provisiond.commitments SET reserved_sats=reserved_sats-$2,version=version+1 WHERE id=$1::text::uuid AND version=$3 RETURNING id",&[&id,&debit,&version]).await?.len()==1,"commitment version changed");
                 }
-                if debit < computed {
+                if excess > 0 {
                     self.exit_deficiency(
                         machine,
                         "clamp_overflow",
-                        (native_cost - customer_native, computed - debit),
+                        (native_cost - customer_native, excess),
                         &key,
                         None,
                     )
@@ -503,19 +500,19 @@ impl Transaction {
         &mut self,
         machine: &str,
         cause: &str,
-        valuation: (i64, i64),
+        valuation: (i64, u128),
         key: &str,
         window: Option<(DateTime<Utc>, DateTime<Utc>)>,
     ) -> Result<()> {
         let (native, clamped) = valuation;
         // STO-37: a no-rate native cost has no satoshi-origin clamp.
-        let clamped = (cause == "clamp_overflow").then_some(clamped);
+        let clamped = (cause == "clamp_overflow").then(|| clamped.to_string());
         // LDG-66/STO-37: opening evidence comes from the current rate in the
         // producing statement, independently of LDG-38 historical usage pricing.
         // Outage rows always carry null; ON CONFLICT never backfills a null.
         let from = window.map(|v| v.0);
         let until = window.map(|v| v.1);
-        self.rows("INSERT INTO provisiond.operator_deficiencies(provider_account,machine_id,subject_kind,subject_id,operation_id,cause,native_minor,currency,clamped_sats,rate_num,rate_den,idempotency_key,absorbed_seconds,absorbed_from,absorbed_until) SELECT m.provider_account,m.id,'machine',m.id,COALESCE((SELECT id FROM provisiond.operations WHERE machine_id=m.id ORDER BY created_at DESC LIMIT 1),m.id),$2,$3,m.native_terms->'offer'->>'currency',$4,CASE WHEN $2<>'rate_outage' AND r.available THEN (r.value->>'rate_num')::bigint END,CASE WHEN $2<>'rate_outage' AND r.available THEN (r.value->>'rate_den')::bigint END,$5,CASE WHEN $6::text IS NULL THEN 0 ELSE ceil(extract(epoch FROM $7::text::timestamptz-$6::text::timestamptz))::bigint END,$6::text::timestamptz,$7::text::timestamptz FROM provisiond.machines m LEFT JOIN provisiond.current_rates r ON r.currency=m.native_terms->'offer'->>'currency' WHERE m.id=$1::text::uuid ON CONFLICT(idempotency_key) DO NOTHING RETURNING id",&[&machine,&cause,&native,&clamped,&key,&from.map(|v|v.to_rfc3339()),&until.map(|v|v.to_rfc3339())]).await?;
+        self.rows("INSERT INTO provisiond.operator_deficiencies(provider_account,machine_id,subject_kind,subject_id,operation_id,cause,native_minor,currency,clamped_sats,rate_num,rate_den,idempotency_key,absorbed_seconds,absorbed_from,absorbed_until) SELECT m.provider_account,m.id,'machine',m.id,COALESCE((SELECT id FROM provisiond.operations WHERE machine_id=m.id ORDER BY created_at DESC LIMIT 1),m.id),$2,$3,m.native_terms->'offer'->>'currency',$4::text::numeric,CASE WHEN $2<>'rate_outage' AND r.available THEN (r.value->>'rate_num')::bigint END,CASE WHEN $2<>'rate_outage' AND r.available THEN (r.value->>'rate_den')::bigint END,$5,CASE WHEN $6::text IS NULL THEN 0 ELSE ceil(extract(epoch FROM $7::text::timestamptz-$6::text::timestamptz))::bigint END,$6::text::timestamptz,$7::text::timestamptz FROM provisiond.machines m LEFT JOIN provisiond.current_rates r ON r.currency=m.native_terms->'offer'->>'currency' WHERE m.id=$1::text::uuid ON CONFLICT(idempotency_key) DO NOTHING RETURNING id",&[&machine,&cause,&native,&clamped,&key,&from.map(|v|v.to_rfc3339()),&until.map(|v|v.to_rfc3339())]).await?;
         Ok(())
     }
 }
@@ -533,50 +530,92 @@ fn exit_boundary(
     }
 }
 
-/// LDG-33 / LDG-16 / OPS-41 / ADR-0033: compute `runway_until` (UTC RFC3339 microseconds) and
-/// `abort_date` via the compiled Lean `Provisiond.Runway` guard.
+/// A `timestamptz` as PostgreSQL holds and sends it: signed microseconds from 2000-01-01 00:00:00
+/// UTC. The finite range runs from 4714 BC to the end of year 294276, which neither RFC 3339 text
+/// nor `chrono` covers. SQL's `extract(epoch FROM ...)` rounds away microseconds near its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PgInstant(i64);
+
+impl PgInstant {
+    /// 294277-01-01 00:00:00 UTC, the first instant PostgreSQL refuses.
+    const END: i64 = 9_223_371_331_200_000_000;
+}
+
+impl<'a> FromSql<'a> for PgInstant {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        i64::from_sql(&Type::INT8, raw).map(Self)
+    }
+    accepts!(TIMESTAMPTZ);
+}
+
+impl ToSql for PgInstant {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        self.0.to_sql(&Type::INT8, out)
+    }
+    accepts!(TIMESTAMPTZ);
+    to_sql_checked!();
+}
+
+/// LDG-33 / LDG-16 / OPS-41 / ADR-0033: compute `runway_until` and `abort_date` via the compiled
+/// Lean `Provisiond.Runway` guard.
 pub(super) async fn derive_runway_guard(
-    now: DateTime<Utc>,
-    mark: Option<DateTime<Utc>>,
+    now: PgInstant,
+    mark: Option<PgInstant>,
     reserved_sats: i64,
     protected_sats: i64,
     rate_num: i64,
     rate_den: i64,
-) -> Result<(String, bool)> {
-    let now_us =
-        u64::try_from(now.timestamp_micros()).context("transaction timestamp before Unix epoch")?;
-    let mark_us = mark
-        .map(|dt| u64::try_from(dt.timestamp_micros()).context("high-water mark before Unix epoch"))
-        .transpose()?;
+) -> Result<(PgInstant, bool)> {
     let reserved = u64::try_from(reserved_sats).context("negative commitment reserved_sats")?;
     let protected = u64::try_from(protected_sats).context("negative protected_sats")?;
     let rate_num = u64::try_from(rate_num).context("negative customer_rate_num")?;
     let rate_den = u64::try_from(rate_den).context("negative customer_rate_den")?;
+    // The specification counts instants in `Nat`. Counting both from the earlier one keeps them
+    // nonnegative and changes neither their order nor any difference between them.
+    let origin = mark.map_or(now.0, |mark| mark.0.min(now.0));
     let req = provisiond_guard_ffi::RunwayDeriveRequest::new(
-        now_us, mark_us, reserved, protected, rate_num, rate_den,
+        now.0.abs_diff(origin),
+        mark.map(|mark| mark.0.abs_diff(origin)),
+        reserved,
+        protected,
+        rate_num,
+        rate_den,
     );
     let resp = provisiond_guard_ffi::derive_runway_async(&req).await?;
-    let runway_until_us = resp
+    let runway_until = resp
         .runway_until_us
-        .to_i64()
-        .context("derived runway_until_us overflowed i64")?;
-    let runway_until = DateTime::<Utc>::from_timestamp_micros(runway_until_us)
+        .to_u128()
+        .ok()
+        .and_then(|us| i128::try_from(us).ok())
+        .and_then(|us| us.checked_add(i128::from(origin)))
+        .and_then(|us| i64::try_from(us).ok())
+        .filter(|us| *us < PgInstant::END)
+        .map(PgInstant)
         .context("derived runway_until outside timestamptz range")?;
-    Ok((
-        runway_until.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-        resp.abort_date,
-    ))
+    Ok((runway_until, resp.abort_date))
+}
+
+/// LDG-31: split a computed debit into what the reservation covers and the exact remainder.
+fn clamp_debit(computed: u128, reserved: i64) -> Result<(i64, u128)> {
+    let reserved = u128::try_from(reserved).context("negative commitment reserved_sats")?;
+    let debit = computed.min(reserved);
+    Ok((i64::try_from(debit)?, computed - debit))
 }
 
 /// LDG-38: compute `(posted_debit, next_credit_num, next_credit_den)` via the compiled Lean
-/// `Provisiond.Meter` guard with exact reduced rational credit in `[0, 1)`.
+/// `Provisiond.Meter` guard with exact reduced rational credit in `[0, 1)`. The debit is unclamped
+/// and unbounded by the wire: `micros * rate_num` is below 2^126, so it always fits a `u128`.
 async fn meter_step_guard(
     micros: i64,
     rate_num: i64,
     rate_den: i64,
     credit_num_text: &str,
     credit_den_text: &str,
-) -> Result<(i64, String, String)> {
+) -> Result<(u128, String, String)> {
     ensure!(micros >= 0, "negative elapsed microseconds");
     ensure!(rate_num >= 0 && rate_den > 0, "invalid customer meter rate");
     let exact_num = provisiond_guard_ffi::BigNat::from_u128(
@@ -602,17 +641,10 @@ async fn meter_step_guard(
             }
             other => anyhow::Error::new(other),
         })?;
-    let computed = resp
-        .posted_debit
-        .to_i64()
-        .context("posted usage debit range")?;
-    ensure!(computed >= 0, "negative usage magnitude");
-    ensure!(
-        computed <= crate::wire::SAFE_INTEGER,
-        "posted usage debit outside wire monetary range"
-    );
     Ok((
-        computed,
+        resp.posted_debit
+            .to_u128()
+            .context("posted usage debit range")?,
         resp.next_credit_num.to_decimal(),
         resp.next_credit_den.to_decimal(),
     ))
@@ -653,18 +685,83 @@ mod tests {
 
     #[tokio::test]
     async fn ldg33_ops41_derive_runway_guard_handles_subsecond_mark_and_loop_boundary() {
-        let now = DateTime::from_timestamp_micros(1_700_000_000_000_000).unwrap();
-        let mark = DateTime::from_timestamp_micros(1_700_000_000_500_000).unwrap();
+        let now = PgInstant(753_315_200_000_000);
+        let mark = PgInstant(now.0 + 500_000);
         let (until, abort) = derive_runway_guard(now, Some(mark), 100, 100, 2, 1)
             .await
             .unwrap();
-        assert_eq!(parse_pg_time(&until).unwrap(), mark);
+        assert_eq!(until, mark);
         assert!(abort);
 
         // OPS-41 loop boundary: reserved=1, prot=0, rate=2/1 -> runway=0, abort=false.
         let (until, abort) = derive_runway_guard(now, None, 1, 0, 2, 1).await.unwrap();
-        assert_eq!(parse_pg_time(&until).unwrap(), now);
+        assert_eq!(until, now);
         assert!(!abort);
+    }
+
+    #[tokio::test]
+    async fn ldg33_derive_runway_guard_covers_the_whole_timestamptz_range() {
+        const NOW: i64 = 753_315_200_000_000;
+        const BEFORE_UNIX_EPOCH: i64 = -946_684_800_000_001; // 1969-12-31 23:59:59.999999
+        const FIRST: i64 = -211_813_488_000_000_000; // 4714-11-24 BC
+        const YEAR_294276: i64 = 9_223_339_708_800_000_000; // past chrono's year 262142
+        const LAST: i64 = PgInstant::END - 1; // 294276-12-31 23:59:59.999999
+        // One satoshi per second, nothing protected.
+        for (now, mark, reserved, until, funded) in [
+            // A passed mark, however old, leaves the derivation counting from now.
+            (NOW, BEFORE_UNIX_EPOCH, 0, NOW, false),
+            (NOW, BEFORE_UNIX_EPOCH, 5, NOW + 5_000_000, true),
+            (NOW, FIRST, 0, NOW, false),
+            (NOW, FIRST, 5, NOW + 5_000_000, true),
+            // Both instants before 2000, then the widest distance between two.
+            (FIRST, BEFORE_UNIX_EPOCH, 0, BEFORE_UNIX_EPOCH, true),
+            (FIRST, LAST, 0, LAST, true),
+            (NOW, YEAR_294276, 5, YEAR_294276 + 5_000_000, true),
+            (NOW, LAST - 1_000_000, 1, LAST, true),
+        ] {
+            let derived =
+                derive_runway_guard(PgInstant(now), Some(PgInstant(mark)), reserved, 0, 1, 1)
+                    .await
+                    .unwrap();
+            assert_eq!(derived, (PgInstant(until), funded), "{now} {mark}");
+        }
+        // The first instant PostgreSQL cannot store is refused, as is a runway beyond any integer.
+        for (mark, reserved, den) in [
+            (LAST - 999_999, 1, 1),
+            (i64::MAX, 0, 1),
+            (NOW, i64::MAX, i64::MAX),
+        ] {
+            let error =
+                derive_runway_guard(PgInstant(NOW), Some(PgInstant(mark)), reserved, 0, 1, den)
+                    .await
+                    .unwrap_err();
+            assert!(error.to_string().contains("outside timestamptz range"));
+        }
+    }
+
+    #[tokio::test]
+    async fn ldg31_clamps_usage_beyond_the_wire_and_bigint_ranges() {
+        const THREE_HOURS: i64 = 3 * 3600 * 1_000_000;
+        for (rate, computed) in [
+            (1_000_000_000_000, 10_800_000_000_000_000_u128),
+            (2_750_000_000_000_000, 29_700_000_000_000_000_000),
+            (i64::MAX, 10_800 * i64::MAX as u128),
+        ] {
+            let (posted, num, den) = meter_step_guard(THREE_HOURS, rate, 1, "0", "1")
+                .await
+                .unwrap();
+            assert_eq!((posted, &*num, &*den), (computed, "0", "1"));
+            assert!(posted > crate::wire::SAFE_INTEGER as u128);
+            assert_eq!(clamp_debit(posted, 12).unwrap(), (12, computed - 12));
+        }
+        // The largest product of its inputs still fits.
+        let (posted, ..) = meter_step_guard(i64::MAX, i64::MAX, 1, "0", "1")
+            .await
+            .unwrap();
+        assert_eq!(posted, (i64::MAX as u128).pow(2).div_ceil(1_000_000));
+        assert_eq!(clamp_debit(11, 12).unwrap(), (11, 0));
+        assert_eq!(clamp_debit(12, 12).unwrap(), (12, 0));
+        assert!(clamp_debit(1, -1).is_err());
     }
 
     #[tokio::test]

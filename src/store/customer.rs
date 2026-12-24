@@ -1,5 +1,5 @@
 //! WIR-11/15/16/25/26/27, API-54: read-only customer projections.
-use super::{CloseUnlessFinished, DiscardUnlessFinished, Store};
+use super::{CloseUnlessFinished, DiscardUnlessFinished, Store, deletion::derive_runway_guard};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio_postgres::types::ToSql;
@@ -200,31 +200,30 @@ impl super::Transaction {
         self.rows("INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark) SELECT 'machine',id,to_char(transaction_timestamp() AT TIME ZONE 'UTC','YYYY-MM'),meter_seed_at FROM provisiond.machines WHERE id=$1::text::uuid ON CONFLICT DO NOTHING RETURNING subject_id",&[&id]).await?;
         if price.is_some() {
             // LDG-33, ADR-0033: derive initial runway_until via the compiled Lean guard inside
-            // this transaction using Postgres's exact UTC transaction_timestamp().
+            // this transaction using Postgres's exact transaction_timestamp().
             let runway_rows = self
                 .rows(
-                    r#"SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),to_char(m.meter_seed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),c.reserved_sats,m.customer_rate_num,m.customer_rate_den,m.protected_sats FROM provisiond.machines m JOIN provisiond.commitments c ON c.machine_id=m.id AND c.state='open' WHERE m.id=$1::text::uuid"#,
+                    "SELECT transaction_timestamp(),m.meter_seed_at,c.reserved_sats,m.customer_rate_num,m.customer_rate_den,m.protected_sats FROM provisiond.machines m JOIN provisiond.commitments c ON c.machine_id=m.id AND c.state='open' WHERE m.id=$1::text::uuid",
                     &[&id],
                 )
                 .await?;
             if let Some(runway_row) = runway_rows.first() {
-                let now = super::deletion::parse_pg_time(&runway_row.get::<_, String>(0))?;
-                let mark = runway_row
-                    .get::<_, Option<String>>(1)
-                    .map(|s| super::deletion::parse_pg_time(&s))
-                    .transpose()?;
-                let reserved: i64 = runway_row.get(2);
                 if let (Some(rate_num), Some(rate_den), Some(protected)) = (
                     runway_row.get::<_, Option<i64>>(3),
                     runway_row.get::<_, Option<i64>>(4),
                     runway_row.get::<_, Option<i64>>(5),
                 ) {
-                    let (runway_until, _) = super::deletion::derive_runway_guard(
-                        now, mark, reserved, protected, rate_num, rate_den,
+                    let (runway_until, _) = derive_runway_guard(
+                        runway_row.get(0),
+                        runway_row.get(1),
+                        runway_row.get(2),
+                        protected,
+                        rate_num,
+                        rate_den,
                     )
                     .await?;
                     self.rows(
-                        "UPDATE provisiond.machines SET runway_until=$2::text::timestamptz WHERE id=$1::text::uuid RETURNING id",
+                        "UPDATE provisiond.machines SET runway_until=$2 WHERE id=$1::text::uuid RETURNING id",
                         &[&id, &runway_until],
                     )
                     .await?;

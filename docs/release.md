@@ -57,6 +57,27 @@ Before this procedure, or any start of a component, uses a database that a build
    API, and their `--check-schema` runs in step 6 and in [recovery](recovery.md), refuse to start
    unless it is exactly `1`, before they open PostgreSQL. It is not a secret.
 
+   **Keep the Nix runtime of every release you may run.** The release's binaries, `migrate` and
+   `recovery` included, load `libleanshared.so` and their other shared libraries from the Nix store
+   paths they were linked against. Installing `bin/` copies none of them, and a Nix garbage
+   collection deletes any that no GC root holds; the binaries then fail to start. Before step 2, on
+   each host, root the exact runtime of the new release:
+
+   ```bash
+   ldd "$NEW_RELEASE"/bin/* | grep 'not found' && echo 'copy the runtime closure to this host first' >&2
+   RELEASE_ROOTS="$HOME/.local/state/provisiond/gcroots/$(basename "$NEW_RELEASE")"
+   install -d -m 0700 "$RELEASE_ROOTS"
+   ldd "$NEW_RELEASE"/bin/* | sed -n 's|.*\(/nix/store/[^/]*\)/.*|\1|p' | sort -u |
+     while read -r path; do
+       nix-store --realise "$path" --indirect --add-root "$RELEASE_ROOTS/$(basename "$path")"
+     done
+   ls "$RELEASE_ROOTS" | grep lean4
+   ```
+
+   The first command must print nothing: copy a missing path from the build host with `nix copy`.
+   The last must name the Lean runtime. Each root keeps its path's whole closure. Keep the roots of
+   the active release and of every release kept for rollback, and remove them only with that release.
+
    The units take the database address (`PROVISIOND_DATABASE_URL`, which can carry the password)
    only as a systemd credential, never from those files (SEC-3, pvr-w6nq). Put each component's
    address alone in `%h/.config/provisiond/local-engine-database-url` and
@@ -256,14 +277,14 @@ Before this procedure, or any start of a component, uses a database that a build
    This keeps migration progress on the terminal and sends stderr, including LDG-72 meter
    quarantine alarms, to the journal. Read it with
    `journalctl --user --identifier=provisiond-migrate`.
-   The runner accepts exact historical prefixes 0 through 14 and the declared schema 15 history.
+   The runner accepts exact historical prefixes 0 through 15 and the declared schema 16 history.
    Migration 0015 refuses to complete if a retained incident already contains
    `legacy_termination_evidence`. Inspect the incident named in the diagnostic while components
    remain stopped. The migration preserves the existing evidence and history on refusal.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial
    acquisition or reconnect exits immediately without connection retry. Diagnostics identify
-   migrate, schema 15 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
+   migrate, schema 16 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
    Failed acquisition records nothing and retains prior completions. Unacknowledged completion
    is uncertain; inspect history and invoke migrate later, with components still stopped.
    Two migrators can serialize; neither starts components. Do not start components because a
@@ -287,7 +308,7 @@ Before this procedure, or any start of a component, uses a database that a build
    )
    ```
 
-   Require migration records for versions 1 through 15 and exit 0 from every schema check.
+   Require migration records for versions 1 through 16 and exit 0 from every schema check.
    The schema check compares every version's semantics and declarations with the release.
    Then proceed in this order.
 
@@ -349,6 +370,10 @@ Before this procedure, or any start of a component, uses a database that a build
    To find all accounts whose recorded stop still needs action, check
    `provisiond.provider_account_status` for `credentials_rejected`. For an account whose credential
    was never refused, record `healthy`. Schema 15 makes termination attestations write-once and schema-owner only.
+   Schema 16 widens the clamp remainder `operator_deficiencies.clamped_sats` from `bigint` to
+   `numeric` (D-121), a contract step: earlier binaries refuse it.
+   Before a rollback, check that the older release's runtime is still rooted and present (step 1):
+   `ldd` on its binaries must print no `not found`.
    Rollback uses an older binary against the
    current schema only when it declares support and preserves every guard. Past a contract step
    use STO-54 restore/incident recovery.

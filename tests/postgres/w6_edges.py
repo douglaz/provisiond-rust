@@ -222,6 +222,83 @@ def meter_edges(w):
     deficiency_fields(w,op,after)
     assert w.h.sql(f"SELECT count(*) FROM provisiond.meter_alerts WHERE machine_id='{machine}'")=='1'
     w.h.event('w6_causal_trace',scenario=w.case,operation=op,boundary='explicit range audit quarantines; deletion records stop with unchanged meter evidence',before=before,snapshot=after)
+    clamp_beyond_wire_range(w)
+    runway_over_timestamptz_range(w)
+
+
+def clamp_beyond_wire_range(w):
+    """LDG-31/38, STO-37: a computed debit past the wire's safe integers, then past bigint, still
+    debits the 12 reserved satoshis, records the exact excess and advances the meter."""
+    from w6 import create,deletion,operation_state
+    current=json.loads(w.h.sql("SELECT value FROM provisiond.rates WHERE currency='USD'"))
+    month=datetime.now(timezone.utc).replace(day=1,hour=0,minute=0,second=0,microsecond=0)
+    # One cent an hour plus the 10% margin: 10^12, then 2.75*10^15, satoshis per second.
+    for arm,(name,num,den,computed) in enumerate([('safe-integer',36*10**15,11,108*10**14),('bigint',9*10**18,1,297*10**17)]):
+        # Three hours inside the previous UTC month, so no period boundary splits them on any date.
+        # The second arm starts a minute later: retained observations are unique, and the first
+        # arm's one-hour freshness bounds then fall outside this window.
+        start=month-timedelta(hours=5)+arm*timedelta(minutes=1);end=start+timedelta(hours=3)
+        t,_,machine=create(w,'clamp-past-'+name)
+        w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark='{start.isoformat()}',billing_period='{start:%Y-%m}' WHERE subject_id='{machine}'")
+        w.h.sql(f"UPDATE provisiond.fixture_rate_history SET accepted_at='{(start-timedelta(hours=2)).isoformat()}' WHERE currency='USD'")
+        for instant,rate in [(start-timedelta(hours=1),dict(current,rate_num=num,rate_den=den)),(end,current)]:
+            w.h.sql(f"INSERT INTO provisiond.fixture_rate_history(currency,accepted_at,value,available) VALUES('USD','{instant.isoformat()}','{json.dumps(rate)}',true)")
+        op=deletion(w,t,machine,'clamp-past-key-'+name);before=operation_state(w,op)
+        assert [c['reserved_sats'] for c in before['commitments'] if c['state']=='open']==[12]
+        w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
+        state=operation_state(w,op)
+        key=f"usage:machine:{machine}:{start:%Y-%m}:{end:%Y-%m-%dT%H:%M:%S}.000000Z"
+        usage=[e for e in state['ledger'] if e['kind']=='usage_debit']
+        assert [(e['amount_sats'],e['idempotency_key']) for e in usage]==[(-12,key)],('LDG-31 reserved satoshis debited once',usage)
+        excess=[d for d in state['deficiencies'] if d['idempotency_key']==key]
+        assert [(d['cause'],d['clamped_sats'],d['native_minor']) for d in excess]==[('clamp_overflow',computed-12,3)],('LDG-31 exact excess',excess)
+        assert w.h.sql(f"SELECT clamped_sats::text FROM provisiond.operator_deficiencies WHERE idempotency_key='{key}'")==str(computed-12)
+        assert all(c['state']=='closed' and c['reserved_sats']==0 for c in state['commitments'])
+        latest=max(state['meter'],key=lambda m:m['billing_period'])
+        assert state['machine']['state']=='deleted' and latest['high_water_mark']==state['machine']['meter_stopped_at']
+        w.h.event('w6_clamp_beyond_range',operation=op,arm=name,elapsed_seconds=10800,computed_sats=computed,customer_debit=12,clamped_sats=computed-12,snapshot=state)
+
+
+def runway_over_timestamptz_range(w):
+    """LDG-33: the derivation takes any finite timestamptz mark: BC, before 1970, and past the year
+    262142 a common date library stops at. A date PostgreSQL cannot store is refused."""
+    from core import core_probe
+    from w6 import create
+    w.h.run(['cargo','build','--example','core-probe','--features','store-test-hooks','--locked'],timeout=120)
+    _,_,machine=create(w,'runway-range')
+    seed=w.h.sql(f"SELECT high_water_mark::text FROM provisiond.meter_totals WHERE subject_id='{machine}'")
+    p=core_probe(w.h);p.command('engine_start');observed=[]
+    def derive(mark,check):
+        w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark='{mark}' WHERE subject_id='{machine}'")
+        before=w.h.sql('SELECT clock_timestamp()::text')
+        result=p.command('derive_runway '+machine)['value']
+        after=w.h.sql('SELECT clock_timestamp()::text')
+        # The runway itself, from the stored inputs by SQL's exact numeric arithmetic.
+        seconds,until,holds=json.loads(w.h.sql(f"""SELECT jsonb_build_array(r.seconds,m.runway_until::text,{check})
+            FROM provisiond.machines m JOIN provisiond.commitments c ON c.machine_id=m.id AND c.state='open'
+            CROSS JOIN LATERAL (SELECT floor(greatest(0,c.reserved_sats-m.protected_sats)::numeric*m.customer_rate_den/m.customer_rate_num)::bigint AS seconds) r
+            CROSS JOIN (SELECT '{before}'::timestamptz AS before,'{after}'::timestamptz AS after,'{mark}'::timestamptz AS mark) i
+            WHERE m.id='{machine}'"""))
+        assert result['funded'] is True and seconds>0 and holds,('LDG-33 runway',mark,result,seconds,until)
+        observed.append(dict(mark=mark,seconds=seconds,runway_until=until))
+        return seconds
+    for mark in ('1969-12-31 23:59:59.999999+00','4713-01-01 00:00:00+00 BC','4714-11-24 00:00:00+00 BC'):
+        derive(mark,"m.runway_until-r.seconds*interval '1 second' BETWEEN i.before AND i.after")
+    ahead="m.runway_until=i.mark+r.seconds*interval '1 second'"
+    for mark in ('2500-01-01 00:00:00.000001+00','262143-01-02 03:04:05.000007+00','294276-01-01 00:00:00+00'):
+        seconds=derive(mark,ahead)
+    last="timestamptz '294276-12-31 23:59:59.999999+00'"
+    derive(w.h.sql(f"SELECT ({last}-{seconds}*interval '1 second')::text"),ahead+f' AND m.runway_until={last}')
+    derive(seed,ahead)
+    # One microsecond more has no timestamptz. The refusal ends the engine and keeps the stored date.
+    w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark={last}-{seconds}*interval '1 second'+interval '1 microsecond' WHERE subject_id='{machine}'")
+    stored=w.h.sql(f"SELECT runway_until::text FROM provisiond.machines WHERE id='{machine}'")
+    refused=p.command('derive_runway '+machine,ok=False)
+    assert 'outside timestamptz range' in refused['error'],refused
+    p.expected_status=71;p.finish()
+    assert w.h.sql(f"SELECT runway_until::text FROM provisiond.machines WHERE id='{machine}'")==stored
+    w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark='{seed}' WHERE subject_id='{machine}'")
+    w.h.event('w6_runway_range',machine=machine,observed=observed,refused=refused['error'])
 
 
 def default_resolution_witness(initial,current,seen,provider_events,op,now,deadline,budget):
