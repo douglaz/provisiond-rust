@@ -121,9 +121,11 @@ class HarnessPath:
     @staticmethod
     @functools.lru_cache(maxsize=None)
     def inventory() -> dict:
-        """The case lists and the W5 and W6 case handlers, as the harness itself builds them on import."""
-        script = "import json, w5, w6, w7, journey; print(json.dumps({" \
+        """Case lists and handlers as the harness itself builds them on import."""
+        script = "import json, w4_regressions, w5, w6, w7, journey; print(json.dumps({" \
                  "**{m.__name__: list(m.CASES) for m in (w5, w6, w7, journey)}, " \
+                 "'workflow': list(w4_regressions.CASES), " \
+                 "'workflow_handlers': {n: [f.__module__, f.__name__] for n, f in w4_regressions.CASES.items()}, " \
                  "'steps': {case: [s.__name__ for s in steps] for case, steps in journey.CASES.items()}, " \
                  "'handlers': {n: [f.__module__, f.__name__] for m in (w5, w6) for n, f in m.SCENARIOS.items()}}))"
         env = {**os.environ, "PROVISIOND_HARNESS_ROOT": "/example-root", "PROVISIOND_HARNESS_UNIT": "example.service",
@@ -196,6 +198,8 @@ class HarnessPath:
             case = self.value(node.slice, scope, module)
             if isinstance(node.value, ast.Name) and node.value.id == "SCENARIOS":
                 return self.inventory()["handlers"].get(case)
+            if isinstance(node.value, ast.Name) and node.value.id == "CASES" and module == "workflow":
+                return self.inventory()["workflow_handlers"].get(case)
             handlers = zip(node.value.keys, node.value.values) if isinstance(node.value, ast.Dict) else ()
             return next((self.target(handler, scope, module) for key, handler in handlers
                          if self.value(key, scope, module) == case), None)
@@ -1654,11 +1658,13 @@ class Accounting(RepoCase):
         self.compile()
 
     def test_count_drift_between_documents_is_reported(self) -> None:
+        named = len(ec.load_universe(self.root).required["partial_named"])
         for name, old, new in (
                 (ec.LAUNCH_GATE, "213 of the 213 required first", "212 of the 213 required first"),
                 (ec.LAUNCH_GATE, "12 of the 12 added since", "11 of the 12 added since"),
                 (ec.LAUNCH_GATE, "No item is demonstrated as a whole.", "1 item is demonstrated as a whole."),
-                (ec.OPEN_ITEMS, "a recorded run shows some of it | 43 |", "a recorded run shows some of it | 42 |"),
+                (ec.OPEN_ITEMS, f"a recorded run shows some of it | {named} |",
+                 f"a recorded run shows some of it | {named - 1} |"),
                 (ec.OPEN_ITEMS, "the map says that of\nnone.", "the map says that of\n2."),
                 (ec.OPEN_ITEMS, "## The 213 required first", "## The 214 required first"),
                 (ec.OPEN_ITEMS, "CNF-1, CNF-2, CNF-3,", "CNF-1, CNF-2,")):
@@ -1672,12 +1678,12 @@ class Accounting(RepoCase):
     def test_status_drift_from_the_map_is_reported(self) -> None:
         open_items = self.root / ec.OPEN_ITEMS
         text = open_items.read_text()
-        # CNF-8, which the map does not name, listed as named; and CNF-55, which it does, listed as open.
-        edit(open_items, "CNF-55, CNF-56,", "CNF-8, CNF-56,")
-        edit(open_items, "\nCNF-8, CNF-9,", "\nCNF-55, CNF-9,")
+        # CNF-8 is promoted to named and CNF-55 is demoted to cited-only in this fixture.
+        edit(open_items, "CNF-55,\nCNF-56,", "CNF-8,\nCNF-56,")
+        edit(open_items, "\nCNF-8, CNF-23,", "\nCNF-55, CNF-23,")
         self.assertIn("CNF-8:", self.refused("status_drift", self.compile))
         open_items.write_text(text)
-        edit(open_items, "\nCNF-8, CNF-9,", "\nCNF-56, CNF-9,")
+        edit(open_items, "\nCNF-8, CNF-23,", "\nCNF-56, CNF-23,")
         self.refused("duplicate_cnf", self.compile)
         open_items.write_text(text)
         # The state in the map is the map's: a run cannot change it, and an unbuilt item has none.
@@ -2794,11 +2800,12 @@ class RecordedRuns(RepoCase):
         declared = {name: replies for name, replies in declared.items() if replies}
         # W5 has a probe too, but reads no refusal from it.
         self.assertEqual({name: len(replies) for name, replies in declared.items()}, {
-            COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 14, "startup_lock_loss": 5, ISOLATION: 2})
-        # Every part of a text is one of the store's or engine's own, or comes from PostgreSQL and its driver.
+            COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 14, "startup_lock_loss": 5, ISOLATION: 2,
+            "single_row_claim_race": 4})
+        # Each fragment comes from the product, its dependencies or PostgreSQL.
         source = "".join(path.read_text() for folder in ("src/store", "src/engine.rs") for path in (
             sorted((ROOT / folder).glob("*.rs")) or [ROOT / folder]))
-        outside = {"deadline has elapsed", "db error", "ERROR", "FATAL", "SQLSTATE 28P01",
+        outside = {"deadline has elapsed", "no permits available", "db error", "ERROR", "FATAL", "SQLSTATE 28P01",
                    "permission denied for schema store_guard", 'password authentication failed for user "app"',
                    "canceling statement due to statement timeout", "canceling statement due to lock timeout"}
         for name, replies in declared.items():
