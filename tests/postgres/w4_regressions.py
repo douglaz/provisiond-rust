@@ -242,8 +242,8 @@ def token_pacing(w):
                          {k:v for k,v in headers.items() if k.lower() not in ('date','x-correlation-id')}))
     assert all(refusal==refusals[0] for refusal in refusals), 'CNF-76: refusals must be indistinguishable'
     w.restart_api()
-    w.h.results.extend(dict(test=name,result='pass') for name in (
-        'W4-enrolment-pacing-no-delay-oracle','CNF-76-enrolment-token-refusals'))
+    w.h.results.append(dict(test='W4-enrolment-pacing-no-delay-oracle',result='pass'))
+    w.h.results.append(dict(test='CNF-76-enrolment-token-refusals',result='pass'))
     activation_minimum(w)
 
 

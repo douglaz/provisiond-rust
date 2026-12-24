@@ -367,7 +367,8 @@ def accepted_identifiers(w,only_throttle=False):
             assert created in w.external()['resources'] and seed_id in w.external()['resources']
             h.event('accepted_identifiers_survive_restart',operation=op,mode=mode,state=stored,
                     unchanged_operation_count=int(count),orders=1,created_resources=1,second_purchase=False)
-            h.results.append(dict(test='W4-accepted-verification-error' if mode=='search_throttle' else 'W4-provider-identifiers-'+mode,result='pass'))
+            if not only_throttle:
+                h.results.append(dict(test='W4-accepted-verification-error' if mode=='search_throttle' else 'W4-provider-identifiers-'+mode,result='pass'))
     finally:
         w.stop_engine();resolution.unlink();evidence_hold.unlink();w.provider_control(mode='normal')
         h.event('historical_resolution_barrier_released',scenario='accepted_identifiers')
