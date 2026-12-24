@@ -11,7 +11,7 @@ link fails to resolve, or when a pinned specification file is missing from the l
 
 | Condition | What is true today | Evidence |
 |---|---|---|
-| **Customers and growth.** [OVR-20](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/00-overview.md#L368): "Every item, waiting ones included, is demonstrated before the deployment accepts customer money, admits a customer, has a second machine in any provider account, or uses a second provider account." | Not met. No item is demonstrated as a whole. The counts are in the [open items](open-items.md). | [Open items](open-items.md), [conformance map](conformance-map.md) |
+| **Customers and growth.** [OVR-20](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/00-overview.md#L368): "Every item, waiting ones included, is demonstrated before the deployment accepts customer money, admits a customer, has a second machine in any provider account, or uses a second provider account." | Not met. 13 items are demonstrated as a whole. The counts are in the [open items](open-items.md). | [Open items](open-items.md), [conformance map](conformance-map.md) |
 | **Pay-first bounds.** One invoice request per order, and no payable invoice above the accepted price or either cap. | Proved in Lean. [ADR-0025](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/docs/adr/0025-a-formalized-clause-lives-in-lean-and-the-markdown-renders-it.md): "A theorem is never conformance." Loopback tests cover the same limits. | [`PayFirst`](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/tools/formal/Provisiond/PayFirst.lean#L623), [`PayFirstPilot`](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/tools/formal/Provisiond/PayFirstPilot.lean#L213), [D-110](decisions.md#d-110-hosted-lnvps-invoice-and-traffic-terms) |
 | **Stop lever.** Turning the pilot off bounds what can still be spent. | Proved in Lean, which is not conformance. A create already claimed can still place an unpaid order. | [`PilotStop`](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/tools/formal/Provisiond/PilotStop.lean#L324), [conformance map](conformance-map.md) |
 | **Day and month ceilings** ([OVR-21](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/00-overview.md#L613)). | Proved in Lean, which is not conformance. PostgreSQL tests cover the window edges, races, restart and promotion. | [`SpendCap`](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/tools/formal/Provisiond/SpendCap.lean#L322), [D-112](decisions.md#d-112-utc-pilot-spend-and-invoice-guards) |
@@ -40,7 +40,7 @@ Unsigned. No step against a real provider is approved, and this page authorizes 
 
 | | |
 |---|---|
-| Open items today | 213 of the 213 required first, and 12 of the 12 added since ([list](open-items.md)) |
+| Open items today | 200 of the 213 required first, and 12 of the 12 added since ([list](open-items.md)) |
 | Exposure accepted | |
 | Who is called | |
 | Name | |
