@@ -17,7 +17,7 @@ RELEASE_HISTORY = [
     [1, 1], [2, 2], [3, 3], [4, 4], [5, 5],
     [6, 5], [7, 5], [8, 5], [9, 5], [10, 5],
     [11, 5], [12, 5], [13, 5], [14, 5], [15, 5],
-    [16, 5],
+    [16, 5], [17, 5],
 ]
 RELEASE_VERSION, RELEASE_SEMANTICS = RELEASE_HISTORY[-1]
 
@@ -146,7 +146,11 @@ def migrations(h):
         r=binary(h,name,'--check-schema',ok=False)
         assert r.returncode!=0 and 'schema_compatible' not in r.stdout
     preexisting_recovery_attestation(h)
+    # LDG-40, STO-13: changing the column default must preserve an active halt.
+    h.sql('UPDATE provisiond.funding_health SET solvency_halt=true')
     binary(h,'migrate',role='migrator')
+    assert h.sql('SELECT solvency_halt FROM provisiond.funding_health')=='t'
+    assert h.sql("SELECT column_default FROM information_schema.columns WHERE table_schema='provisiond' AND table_name='funding_health' AND column_name='solvency_halt'")=='false','LDG-40 requires a default-false halt column'
     assert h.sql('SELECT version||\'/\'||semantics FROM provisiond.schema_migrations ORDER BY version DESC LIMIT 1')==f'{RELEASE_VERSION}/{RELEASE_SEMANTICS}'
     # STO-12: each history row and its DDL belong to one migration transaction.
     # Release 5 updates historical declaration columns (and thus xmin); the
@@ -415,6 +419,12 @@ def claims(h,defect=None):
     assert not command(p,'reacquire',holder)['value']['affected']
     assert h.sql(f"SELECT status||':'||claim_number FROM provisiond.operations WHERE id='{holder['id']}'")=='queued:1'
     assert h.sql(f"SELECT status FROM provisiond.operations WHERE id='{other['id']}'")=='running'
+    # OPS-21, WIR-9a: power has a stored marker but no driver observing a response.
+    h.sql(f"UPDATE provisiond.operations SET write_started_at=clock_timestamp() WHERE id='{other['id']}'")
+    p.command('record_stop '+other['id'])
+    p.command('wait_records')
+    details=h.sql(f"SELECT error->'details' FROM provisiond.operations WHERE id='{other['id']}' AND status='needs_reconciliation'")
+    assert json.loads(details)==dict(reason='cut_off',attempted='power'),details
     p.finish()
     h.results.append(dict(test='atomic-claim-machine-index',result='pass',arms='two overlapping Rust/PostgreSQL claims and refused yielded reacquire'))
     # STO-55: reserve a worker before awaiting its claim transaction, including

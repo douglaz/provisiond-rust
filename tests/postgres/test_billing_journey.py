@@ -90,7 +90,7 @@ class BillingJourneyTests(unittest.TestCase):
                 currency='BTC', balance_minor=10000001, accrual_minor=10000001,
                 accrued_months=[dict(billing_period=month, amount_minor=10000001)])])
             # The float plus 10,000,001 msat payable rounded up to 10,001 sats. LDG-20's stress
-            # leg is not computed, so the check is never complete.
+            # leg is unknown with an active machine, so the check is incomplete.
             float_sats = int(h.sql("""SELECT COALESCE(sum(balance_after),0) FROM (SELECT DISTINCT ON (tenant_id)
                 balance_after FROM provisiond.ledger_entries ORDER BY tenant_id, seq DESC) b"""))
             required = float_sats + 10_001
@@ -520,8 +520,7 @@ class BillingJourneyTests(unittest.TestCase):
         # OVR-21 / PRV-51 / LDG-70 / LDG-75: each condition alarms once per episode, from current
         # evidence, and an episode committed before its line was written still alarms once.
         with lnvps_database(custom=True, pilot_cap=12_000, invoice_msat=10_643_000,
-                            saved_methods=[dict(id=1)], held_sats=1) as (journey, upstream):
-            # LDG-75: one satoshi held is short of the float alone.
+                            saved_methods=[dict(id=1)], held_sats=1_000_000) as (journey, upstream):
             h, w = journey.h, journey.workflow
             tenant = journey.tenant['tenant_id']
             # The provider shows a saved payment method: the worker refuses the invoice.
@@ -530,6 +529,9 @@ class BillingJourneyTests(unittest.TestCase):
                         max_commitment_sats=15_000)
             op = str(UUID(w.request('POST', '/v1/machines', body, journey.tenant, 'saved-method', status=202)['id']))
             eventually(lambda: journey.steps_for(op).get('saved_payment_methods', {}).get('empty') is False)
+            # LDG-20/75: induce a shortfall after admission, before testing recurrence.
+            record(w, 'shortfall', amount_minor=1_000_000_000, provider_ref='bill',
+                   billing_period='2026-01')
             invoice = dict(payment_hash='33' * 32, amount_msat=10_643_000)
             plant_order(h, tenant, dict(
                 order=dict(vm_id='7'), invoice=dict(decoded=invoice),

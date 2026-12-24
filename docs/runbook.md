@@ -180,7 +180,7 @@ money reserved. Deletes, and creates on other accounts, go ahead. There is no ti
 be listed buys nothing until it can.
 
 When every account's first pass has ended, the engine writes one `startup_summary` line to its
-event file. Each field is a list, or `"none"`:
+event file. Empty entries always read `"none"`.
 
 | Field | What it lists | What to do |
 |---|---|---|
@@ -190,6 +190,8 @@ event file. Each field is a list, or `"none"`:
 | `invoices_for_payer_review` | creates outside the internal pilot that hold a payable invoice with no payment recorded | Check the payer's record before paying: a payment may already be in flight. |
 | `closed_ordering_channels` | ordering channels closed by the provider, and until when | Wait, or order on another account. |
 | `accounts_waiting` | accounts still not listed in full, with the error kind | `authentication`: see below. Anything else: check the provider. Creates there keep waiting and each later sweep tries again. |
+| `meter_quarantines` | subjects by kind and identifier | Inspect the meter audit before resuming usage posting. Caller deletion is still possible. |
+| `solvency_halt` | `"solvency"` while halted | Check holdings, missing rates and open outages under [Read provider billing](#read-provider-billing). Only a complete passing check clears the halt. |
 
 No `startup_summary` within a minute or so of a start means that a first pass is still running, or that the
 engine stopped. Check the unit before anything else.
@@ -341,12 +343,13 @@ The read (API-67, WIR-54) uses one snapshot and calls no provider:
 - `coverage`: whether the held satoshis cover customer balances plus what is owed. `held_sats`
   is the `held_sats` value stated in the local profile (0 when absent). `required_sats` is the
   right-hand side over the terms it could value; `headroom_sats` is the surplus, never
-  negative. `complete` is always `false` in this prototype: the LDG-20 stress leg is part of the
-  check and is not computed, so the real right-hand side is higher. `omitted_currencies` lists
+  negative. `complete` requires stated holdings, every currency valued and no forward exposure
+  (D-122). The prototype cannot value forward stress on a funded deployment. `omitted_currencies` lists
   the currencies whose payables could not be valued (no rate, or an open rate outage). Headroom
   is deployment-wide: never add it up across accounts, and never read it as assurance.
-  A `required_sats` above `held_sats` is still a real shortfall. `halt_in_force` only reports the solvency
-  halt; a shortfall here raises an alarm but does not set it.
+  `halt_in_force` reports the stored verdict. With stated holdings, the engine sets it
+  on a shortfall even during a rate outage. Only a complete passing check lifts it.
+  An alarm clearing can therefore leave new deposits and creates blocked.
 - `pay_first_orders`: every pay-first order of the account, even after its operation row was
   pruned, with the provider order, payment hash, decoded invoice amount, native amount, accepted
   conversion (`null` for BTC), the first confirmed payment of its own invoice, and the ledger
@@ -388,7 +391,7 @@ the next pass, is a new episode with a new `episode_id`.
 | `provider_payment_unrecorded` | Either of two triggers. (1) The latest provider page that decides, from the worker's own polls or a reconciliation read, lists a paid payment on this order's subscription other than the order's own invoice; a complete page without one clears this trigger, an incomplete one leaves it as it was. (2) The order has paid evidence and no payable decision, for example a refused invoice someone paid; that evidence is history, so no later page clears it. | Pull the lever. Read the order in the billing read and the payer's own record. If our payer paid it, find why the record is missing; if not, treat it as a payment from outside and escalate. |
 | `provider_credit_or_saved_method` | The provider account has a saved payment method, or provider credit set to apply automatically. The worker refused to invoice. | Remove the saved method or turn off automatic credit at the provider. Then resolve the order (usually `absent` or `abandoned`). |
 | `paid_undelivered_past_expiry` | The order's invoice is confirmed paid, the latest paid expiry the provider recorded for its machine (`details.paid_expiry`, even if shorter than an earlier one) has passed, and no delivery was observed while its paid period ran. A delivery counts whether or not the invoice was payable. An expiry that is not an RFC 3339 instant (`infinity`, a bare date) is ignored. | Resolve the create from the provider's record. Reconcile the payment and cost against the retained pay-first order. Record any separate provider credit note under its own reference. |
-| `payables_headroom_shortfall` | Held satoshis are below customer balances plus what is owed to providers. `details` has both numbers and any omitted currencies. The alarm halts nothing: this prototype has no solvency halt, so top-ups and orders continue. | Pull the lever on accounts that buy. Check the billing read for unrecorded invoices or payments, then add funds or correct `held_sats`. |
+| `payables_headroom_shortfall` | Held satoshis are below customer balances plus what is owed to providers. `details` has both numbers and any omitted currencies. The same transaction halts new deposits and creates. Unsettled invoices on unexpired deposits are cancelled. On-chain credits can still increase the float. | Pull the lever on accounts that buy. Check the billing read for unrecorded invoices or payments, then add funds or correct `held_sats`. |
 | `ledger_audit_mismatch` | The ledger audit found a mismatch and latched new admission off (LDG-70). The latch blocks new admission only: a create admitted before the mismatch can still reach the provider's order call. | Pull the lever on every account that buys before collecting evidence, so a create already queued is refused at its next claim. Do not restart to clear the latch: it persists. Keep the database, collect the audit output, and escalate. Repair is an offline operator task. |
 | `spend_window_ceiling` | A pay-first invoice was refused because it would cross the UTC day or month ceiling (`details.reason`). | Nothing was paid. Decide whether the order should proceed in the next window or be resolved `abandoned`. Change a ceiling only by a reviewed configuration change. |
 | `unowned_provider_key` | A complete account pass found a temporary key the store binds to no operation (`details.provider_account`, `details.registration`, `details.tag`, `details.fingerprint`): a tag alone, a fingerprint-only provider, a lost registration reply or a pruned operation row. The sweep never deletes it. | Check whether the key is still needed, for example by a live machine or an operator. Remove it at the provider by hand if it is not; the episode clears at the next complete pass that no longer lists it. |
@@ -399,5 +402,5 @@ the next pass, is a new episode with a new `episode_id`.
 
 `held_sats` in the local parameters file is the satoshis held for customer balances and provider
 payables. It is optional; when absent, the billing read reports `held_sats: 0` and the engine
-does not check headroom. Both the API and the engine read it at startup, so restart both after
+does not check headroom or change an existing halt. Both the API and the engine read it at startup, so restart both after
 changing it.

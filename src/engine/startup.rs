@@ -111,7 +111,7 @@ impl Startup {
     }
 }
 
-// The stored half of the summary: OPS-15's entries 1, 3, 4 and 5, and the accounts entry 6 omits.
+// The stored half of the summary: OPS-15's entries 1, 3, 4, 5, 7 and 8, and the accounts entry 6 omits.
 const SUMMARY: &str = "SELECT jsonb_build_object(
     'operations',(SELECT COALESCE(jsonb_agg(jsonb_build_object('operation',id,
             'kind',CASE kind WHEN 'create' THEN 'create_machine' WHEN 'delete' THEN 'delete_machine' ELSE kind END)
@@ -130,6 +130,10 @@ const SUMMARY: &str = "SELECT jsonb_build_object(
     'closures',(SELECT COALESCE(jsonb_agg(jsonb_build_object('provider_account',provider_account,
             'channel',channel,'closed_until',provisiond.wire_time(closed_until)) ORDER BY provider_account,channel),'[]')
         FROM provisiond.channel_closures WHERE closed_until>clock_timestamp()),
+    'quarantines',(SELECT COALESCE(jsonb_agg(jsonb_build_object('subject_kind','machine',
+            'subject_id',id) ORDER BY id),'[]') FROM provisiond.machines WHERE meter_quarantined),
+    'halt',(SELECT CASE WHEN solvency_halt THEN 'solvency' ELSE 'none' END
+        FROM provisiond.funding_health WHERE singleton),
     'terminated',(SELECT COALESCE(jsonb_agg(provider_account),'[]')
         FROM provisiond.provider_account_status WHERE status='terminated'))::text";
 
@@ -196,6 +200,8 @@ impl Engine {
                         "open_rate_outages":entry("outages"),
                         "invoices_for_payer_review":entry("invoices"),
                         "closed_ordering_channels":entry("closures"),
+                        "meter_quarantines":entry("quarantines"),
+                        "solvency_halt":stored["halt"].as_str().context("missing funding health")?,
                         "unowned_resources":or_none(startup.unowned()),
                         "accounts_waiting":or_none(startup.waiting(&stored["terminated"]))})
                 };

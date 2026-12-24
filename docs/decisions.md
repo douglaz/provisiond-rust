@@ -8302,9 +8302,9 @@ single attempts.
 ### D-121. Metering and runway arithmetic run in the compiled Lean guard
 
 The rounding-credit step of
-[LDG-38](https://github.com/douglaz/provisiond/blob/ad9e337f93bdd1fd4db4649942fc4c2b2f32855d/12-billing-and-ledger.md#L684)
+[LDG-38](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/12-billing-and-ledger.md#L684)
 and the runway derivation of
-[LDG-33](https://github.com/douglaz/provisiond/blob/ad9e337f93bdd1fd4db4649942fc4c2b2f32855d/12-billing-and-ledger.md#L369),
+[LDG-33](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/12-billing-and-ledger.md#L369),
 with OPS-41's abort date, are evaluated by the specification's own Lean definitions,
 `Provisiond.Meter` and `Provisiond.Runway`, compiled into the service. They replace the same
 arithmetic written in SQL. The specification formalizes both; it does not say how an
@@ -8352,3 +8352,50 @@ Differential tests in `crates/provisiond-guard-ffi/tests/parity.rs` compare the 
 independent arbitrary-precision reference; `safety.rs` and `cold_start.rs` cover refusals, panics,
 concurrency and the cold start. `w6_meter_edges` covers the clamp beyond `bigint` and the timestamp
 range in PostgreSQL.
+
+### D-122. Stored verdicts and cut-off evidence
+
+The restart clauses at `8f897bb` specify the two stored verdicts that D-116 could
+not include. OPS-15 reads both in the existing generation-checked summary
+transaction. Each empty entry is the string `none`.
+
+**LDG-72.** Migration 3 already gives each machine a default-false quarantine and
+an offline audit that sets it. The exit meter reads it before posting. An
+exhaustion attempt that needs the OPS-41 funding test now defers under the
+machine lock while quarantine lasts. A caller delete can still close the
+commitment and record the stop. The prototype has no periodic usage meter,
+independent exhaustion sweep or billable attachment table. It implements only
+the machine quarantine arm of CNF-236 and CNF-388.
+
+**LDG-20, LDG-40 and LDG-75.** This changes D-114. Migration 2 seeded the
+singleton with `false`. Migration 17 sets the same column default without changing
+the stored value. With stated holdings the engine uses the same snapshot
+for the shortfall alarm and the verdict. A shortfall sets the halt even with
+missing rates. A passing subtotal leaves it untouched. Only a complete pass
+clears it. Without stated holdings there is no check. The API reads the
+singleton on mint, deposit read, invoice cancellation and create admission.
+The on-chain rail cannot be halted and incoming credits can increase the float.
+
+The forward stress cost is zero if there is no balance to spend, live machine,
+unsettled create, open commitment or reported unrecorded resource. In that
+case every incurred payable still needs valuation at the current conversion,
+including cost finalization after outages. Otherwise this prototype lacks
+the cost and asset timing inputs for a full stress calculation (pvr-6x0m).
+In particular a funded deployment can stay halted after the alarm clears.
+The simulator run establishes clearance only in the zero forward exposure case.
+
+**OPS-21, OPS-13, PRV-5 and WIR-9a (pvr-auvc).** The conflict table gives
+minimum keys. The specific cut-off paragraph at WIR-9a lines 241–249 also
+requires the WIR-10a kind in `attempted` on entry to `needs_reconciliation`.
+The driver records acceptance synchronously at the operation's own successful
+status line. A key upload can supply a registration identifier but cannot
+establish order acceptance. The error includes `order` only after the driver
+has read the reply. It carries the simulator's acceptance and external ID or
+the pay-first driver's acceptance, VM and subscription IDs. A stop after
+execution returned still records the returned outcome. The dispatchers support
+create and delete. A stored power marker can exercise the classifier only.
+There is no driver for power, reverse DNS, attachment release, install or
+rescue inventory.
+
+[PostgreSQL and simulator evidence](../evidence/m16b.md) records the commands,
+versions and tested boundaries.

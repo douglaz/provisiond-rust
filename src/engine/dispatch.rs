@@ -193,6 +193,10 @@ impl Engine {
      let ambiguous=dispatched&&!unsent&&(uncertain_kind||provider::acceptance_unknown(&error.0)||accepted);
      if !dispatched && uncertain_kind {error.0["retryable"]=json!(true);}
      if ambiguous{error.0["retryable"]=json!(false);error.0["details"]["attempted"]=json!(if claim.kind=="delete" {"delete_machine"}else{"create_machine"});}
+     // OPS-21: interrupted verification also carries the order and key evidence.
+     if ambiguous && error.0["details"]["reason"]=="cut_off" {
+         execution.evidence.lock().expect("mutation evidence").add_to(&mut error.0["details"]);
+     }
      *outcome.lock().expect("outcome")=Some(if claim.kind=="delete" && !unsent {Outcome::DeleteFailure{error:error.0}} else {Outcome::Settled{status:if ambiguous{"needs_reconciliation"}else{"failed"}.into(),result:Value::Null,error:error.0}});
     }
    }
@@ -605,15 +609,18 @@ struct ProviderIdentifiers {
     by_source: BTreeMap<&'static str, std::collections::BTreeSet<String>>,
     single_match: bool,
 }
+pub(super) fn external_id(value: &Value) -> Option<&str> {
+    value["external_id"].as_str().filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-:".contains(&b))
+    })
+}
 impl ProviderIdentifiers {
     fn remember(&mut self, source: &'static str, value: &Value) {
-        if let Some(id) = value["external_id"].as_str().filter(|id| {
-            !id.is_empty()
-                && id.len() <= 128
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-:".contains(&b))
-        }) {
+        if let Some(id) = external_id(value) {
             self.by_source
                 .entry(source)
                 .or_default()

@@ -77,6 +77,11 @@ const MIGRATIONS: &[(&str, i64, bool)] = &[
         5,
         true,
     ),
+    (
+        include_str!("../../migrations/0017-solvency-halt-default.sql"),
+        5,
+        false,
+    ),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub const SEMANTIC_VERSION: i64 = 5;

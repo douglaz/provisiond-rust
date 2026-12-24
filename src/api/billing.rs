@@ -158,7 +158,7 @@ impl State {
             .value(&sql, &[&account, &time, &id, &(limit + 1)])
             .await?;
         let (rows, costs) = payables::facts(&facts)?;
-        let pool = payables::pool(&facts, self.p.held_sats().unwrap_or(0))?;
+        let pool = payables::pool(&facts, self.p.held_sats())?;
         let legs = payables::derive(&rows, &costs);
         let (currencies, coverage) = payables::read(account, &legs, &pool)?;
         let mut page = facts["page"].as_array().context("billing page")?.clone();
@@ -298,7 +298,7 @@ impl State {
         } else {
             None
         };
-        let pool = payables::pool(&facts, self.p.held_sats().unwrap_or(0))?;
+        let pool = payables::pool(&facts, self.p.held_sats())?;
         let before = payables::derive(&rows, &costs);
         rows.push(payables::Row {
             id: String::new(),

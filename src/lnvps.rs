@@ -167,10 +167,14 @@ impl Client {
     }
 
     /// PRV-13/OPS-11: a queued delete or an already absent VM needs a direct read.
-    pub(crate) async fn delete_machine(&self, id: &str) -> Result<bool> {
+    pub(crate) async fn delete_machine_observing(
+        &self,
+        id: &str,
+        on_accepted: http::StatusObserver<'_>,
+    ) -> Result<bool> {
         let id = decimal_id(id)?;
         match self
-            .request::<()>("DELETE", &format!("/api/v1/vm/{id}"), None)
+            .request_observing::<()>("DELETE", &format!("/api/v1/vm/{id}"), None, on_accepted)
             .await
         {
             Ok(_) => Ok(false),
@@ -252,6 +256,16 @@ impl Client {
     }
 
     pub async fn register_ssh_key(&self, name: &str, public_key: &str) -> Result<SshKey> {
+        self.register_ssh_key_observing(name, public_key, None)
+            .await
+    }
+
+    pub(crate) async fn register_ssh_key_observing(
+        &self,
+        name: &str,
+        public_key: &str,
+        on_accepted: http::StatusObserver<'_>,
+    ) -> Result<SshKey> {
         let mut fields = public_key.split_ascii_whitespace();
         if public_key.contains(['\r', '\n'])
             || !fields.next().is_some_and(|kind| {
@@ -264,7 +278,10 @@ impl Client {
             return Err(invalid_request("expected an OpenSSH public key"));
         }
         let body = json!({"name": name, "key_data": public_key});
-        Ok(self.request("POST", SSH_KEYS_PATH, Some(body)).await?.data)
+        Ok(self
+            .request_observing("POST", SSH_KEYS_PATH, Some(body), on_accepted)
+            .await?
+            .data)
     }
 
     /// PRV-51 step 1. A successful response must describe an unpaid order for these inputs.
@@ -274,9 +291,22 @@ impl Client {
         image_id: u64,
         ssh_key_id: u64,
     ) -> Result<Machine<'_>> {
+        self.order_unpaid_observing(template_id, image_id, ssh_key_id, None)
+            .await
+    }
+
+    pub(crate) async fn order_unpaid_observing(
+        &self,
+        template_id: u64,
+        image_id: u64,
+        ssh_key_id: u64,
+        on_accepted: http::StatusObserver<'_>,
+    ) -> Result<Machine<'_>> {
         let body =
             json!({"template_id": template_id, "image_id": image_id, "ssh_key_id": ssh_key_id});
-        let reply = self.request::<Vm>("POST", "/api/v1/vm", Some(body)).await?;
+        let reply = self
+            .request_observing::<Vm>("POST", "/api/v1/vm", Some(body), on_accepted)
+            .await?;
         reply.map(|vm| {
             let matches = vm.template.id == template_id
                 && vm.image.id == image_id
@@ -287,11 +317,12 @@ impl Client {
     }
 
     /// PRV-51 step 1, D-109: order the exact configuration used for the custom quote.
-    pub(crate) async fn order_custom_unpaid(
+    pub(crate) async fn order_custom_unpaid_observing(
         &self,
         offer_id: &str,
         image_id: u64,
         ssh_key_id: u64,
+        on_accepted: http::StatusObserver<'_>,
     ) -> Result<Machine<'_>> {
         let mut body = self
             .custom_order_spec(offer_id)
@@ -300,7 +331,7 @@ impl Client {
         body["image_id"] = json!(image_id);
         body["ssh_key_id"] = json!(ssh_key_id);
         let reply = self
-            .request::<Vm>("POST", CUSTOM_ORDER_PATH, Some(body))
+            .request_observing::<Vm>("POST", CUSTOM_ORDER_PATH, Some(body), on_accepted)
             .await?;
         reply.map(|vm| {
             // The generated VM template has its own ID, separate from the pricing ID.
@@ -336,7 +367,19 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> Result<Decoded<T>> {
-        let reply = self.exchange::<Envelope<T>>(method, path, body).await?;
+        self.request_observing(method, path, body, None).await
+    }
+
+    async fn request_observing<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        on_accepted: http::StatusObserver<'_>,
+    ) -> Result<Decoded<T>> {
+        let reply = self
+            .exchange_observing::<Envelope<T>>(method, path, body, on_accepted)
+            .await?;
         Ok(reply.unpack())
     }
 
@@ -346,14 +389,31 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> Result<Decoded<T>> {
+        self.exchange_observing(method, path, body, None).await
+    }
+
+    async fn exchange_observing<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        on_accepted: http::StatusObserver<'_>,
+    ) -> Result<Decoded<T>> {
         let write = method != "GET" || path.ends_with("/renew");
         let bound = if write {
             self.call_bound.unwrap_or(self.bound)
         } else {
             self.bound
         };
-        self.exchange_until(method, path, body, write, Instant::now() + bound)
-            .await
+        self.exchange_until(
+            method,
+            path,
+            body,
+            write,
+            Instant::now() + bound,
+            on_accepted,
+        )
+        .await
     }
 
     async fn exchange_until<T: DeserializeOwned>(
@@ -363,9 +423,12 @@ impl Client {
         body: Option<Value>,
         write: bool,
         deadline: Instant,
+        on_accepted: http::StatusObserver<'_>,
     ) -> Result<Decoded<T>> {
         let mut contact = self.first_contact(deadline).await?;
-        let result = self.send(method, path, body, write, deadline).await;
+        let result = self
+            .send(method, path, body, write, deadline, on_accepted)
+            .await;
         if matches!(&result, Err(failure) if failure.0["kind"] == "authentication") {
             *contact = Some(Contact::Refused);
         }
@@ -395,7 +458,14 @@ impl Client {
             // PRV-52: the first authenticated request is always a separate key list.
             let contact_deadline = deadline.min(Instant::now() + self.bound);
             let result = self
-                .send::<Envelope<Vec<SshKey>>>("GET", SSH_KEYS_PATH, None, false, contact_deadline)
+                .send::<Envelope<Vec<SshKey>>>(
+                    "GET",
+                    SSH_KEYS_PATH,
+                    None,
+                    false,
+                    contact_deadline,
+                    None,
+                )
                 .await
                 .map(|_| ())
                 .map_err(|mut failure| {
@@ -424,6 +494,7 @@ impl Client {
         body: Option<Value>,
         write: bool,
         deadline: Instant,
+        on_accepted: http::StatusObserver<'_>,
     ) -> Result<Decoded<T>> {
         if !allowed_request(method, path) {
             return Err(error(
@@ -467,6 +538,7 @@ impl Client {
             deadline,
             confirms_absence,
             self.observer.as_deref(),
+            on_accepted,
         )
         .await
     }
@@ -501,8 +573,16 @@ async fn send_request<T: DeserializeOwned>(
     deadline: Instant,
     confirms_absence: bool,
     observer: Option<&(dyn Fn(RequestEvidence) + Send + Sync)>,
+    on_accepted: http::StatusObserver<'_>,
 ) -> Result<Decoded<T>> {
-    let reply = http::call_provider(endpoint, request, deadline, confirms_absence).await;
+    let reply = http::call_provider(
+        endpoint,
+        request,
+        deadline,
+        confirms_absence,
+        on_accepted.filter(|_| write),
+    )
+    .await;
     // LDG-74: keep one receipt time for the observation and its trace, at store precision.
     let reply_observed_at = Utc::now().trunc_subsecs(6);
     if let Some(observer) = observer {

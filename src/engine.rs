@@ -66,12 +66,34 @@ struct Execution {
     stopped: AtomicBool,
     done: AtomicBool,
     dispatched: AtomicBool,
-    pay_first_acceptance: Mutex<Option<PayFirstAcceptance>>,
+    evidence: Mutex<MutationEvidence>,
 }
-#[derive(Clone)]
-enum PayFirstAcceptance {
-    Accepted,
-    Order(Value),
+
+/// OPS-13/21, WIR-9a. This copy belongs to one execution and survives a
+/// cancelled body read or an interrupted write of the corresponding step.
+#[derive(Clone, Default)]
+struct MutationEvidence {
+    accepted: bool,
+    order: Option<Value>,
+    key: Option<String>,
+    fingerprint: Option<String>,
+}
+
+impl MutationEvidence {
+    fn add_to(&self, details: &mut Value) {
+        if self.accepted {
+            details["accepted"] = json!(true);
+        }
+        if let Some(order) = &self.order {
+            details["order"] = order.clone();
+        }
+        if let Some(key) = &self.key {
+            details["temporary_key_ids"] = json!([key]);
+        }
+        if let Some(fingerprint) = &self.fingerprint {
+            details["key_fingerprint"] = json!(fingerprint);
+        }
+    }
 }
 #[derive(Debug)]
 struct ExecutionStopped;
@@ -1120,12 +1142,12 @@ impl Engine {
             #[cfg(feature = "store-test-hooks")]
             component.trace(json!({"event":"stop_record_outcome","operation":operation_id,"claim_number":number,"external_id":match &outcome {Some(Outcome::VerifiedCreate{external_id,..})=>Some(external_id),_=>None}}));
             let dispatched = execution.as_ref().is_some_and(|e| e.dispatched.load(Ordering::Acquire));
-            let acceptance = execution.as_ref().and_then(|e| {
-                e.pay_first_acceptance.lock().expect("pay-first acceptance").clone()
+            let evidence = execution.as_ref().map(|e| {
+                e.evidence.lock().expect("mutation evidence").clone()
             });
             let result=engine.transaction_record(&component,&record,move |tx| {
                 let claim=claim.clone();let outcome=outcome.clone();
-                let acceptance=acceptance.clone();
+                let evidence=evidence.clone();
                 Box::pin(async move {
                     if let Some(outcome)=outcome {return apply_outcome(tx,&claim,&outcome).await;}
                     crate::ledger::serialize(tx,&[&claim.tenant]).await?;
@@ -1137,14 +1159,15 @@ impl Engine {
                             tx.rows("SELECT about_to_order_at IS NOT NULL FROM provisiond.operations WHERE id=$1::text::uuid", &[&claim.id]).await?[0].get::<_,bool>(0)
                         } else {dispatched}
                     },"refresh"=>false,"power"|"delete"=>row.get::<_,bool>(1),_=>anyhow::bail!("unsupported stop kind")};
-                    // OPS-21, WIR-9/10b: retain cut-off classification and detail
-                    // while supplying the mandatory human-readable message.
-                    // PRV-5/OPS-13: a returned mutation reply survives cancellation of its step write.
+                    // OPS-21, WIR-9a/10a: the delete classifier reads both markers
+                    // and supplies its own attempted action only on ambiguity.
                     let mut details = json!({"reason":"cut_off"});
-                    if let Some(acceptance) = acceptance {
-                        details["accepted"] = json!(true);
-                        if let PayFirstAcceptance::Order(reply) = acceptance {
-                            details["order"] = reply;
+                    if ambiguous {
+                        if kind != "delete" {
+                            details["attempted"] = json!(if kind == "create" { "create_machine" } else { &kind });
+                        }
+                        if let Some(evidence) = evidence {
+                            evidence.add_to(&mut details);
                         }
                     }
                     let error=crate::wire::Error::new("conflict","operation execution was cut off by a stop",!ambiguous,details);

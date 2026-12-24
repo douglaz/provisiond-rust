@@ -175,9 +175,24 @@ impl Driver {
         path: &str,
         body: &Value,
     ) -> Result<Value, Error> {
+        self.call_entered_observing(descriptor, path, body, None)
+            .await
+    }
+
+    pub(crate) async fn call_entered_observing(
+        &self,
+        descriptor: &Value,
+        path: &str,
+        body: &Value,
+        on_accepted: http::StatusObserver<'_>,
+    ) -> Result<Value, Error> {
         match self {
-            Self::Simulator(client) => client.call_entered(descriptor, path, body).await,
-            Self::Lnvps(client) => lnvps_call(client, descriptor, path, body).await,
+            Self::Simulator(client) => {
+                client
+                    .bounded(descriptor, path, body, None, on_accepted)
+                    .await
+            }
+            Self::Lnvps(client) => lnvps_call(client, descriptor, path, body, on_accepted).await,
         }
     }
 
@@ -200,6 +215,7 @@ async fn lnvps_call(
     descriptor: &Value,
     path: &str,
     body: &Value,
+    on_accepted: http::StatusObserver<'_>,
 ) -> Result<Value, Error> {
     let account = &descriptor["account"];
     let internal = || {
@@ -244,7 +260,9 @@ async fn lnvps_call(
             Err(error) => Err(error),
         },
         "/delete" => {
-            let already_absent = client.delete_machine(field("external_id")?).await?;
+            let already_absent = client
+                .delete_machine_observing(field("external_id")?, on_accepted)
+                .await?;
             Ok(json!({"accepted":!already_absent,"already_absent":already_absent}))
         }
         "/credit" => Ok(json!(client.account_credit().await?)),
@@ -278,7 +296,7 @@ async fn lnvps_call(
         }
         "/keys" if descriptor["allow_orders"] == true => {
             let key = client
-                .register_ssh_key(field("operation")?, field("public_key")?)
+                .register_ssh_key_observing(field("operation")?, field("public_key")?, on_accepted)
                 .await?;
             Ok(json!({"id":key.id,"name":key.name,"provider_account":account}))
         }
@@ -287,14 +305,20 @@ async fn lnvps_call(
             let key = body["ssh_key_id"].as_u64().ok_or_else(internal)?;
             let vm = if let Some(custom) = body.get("custom_offer_id") {
                 client
-                    .order_custom_unpaid(custom.as_str().ok_or_else(internal)?, image, key)
+                    .order_custom_unpaid_observing(
+                        custom.as_str().ok_or_else(internal)?,
+                        image,
+                        key,
+                        on_accepted,
+                    )
                     .await?
             } else {
                 client
-                    .order_unpaid(
+                    .order_unpaid_observing(
                         body["template_id"].as_u64().ok_or_else(internal)?,
                         image,
                         key,
+                        on_accepted,
                     )
                     .await?
             };
@@ -354,15 +378,7 @@ impl Client {
                 json!({"accepted":null}),
             )
         })?;
-        self.bounded(d, path, v, Some(component)).await
-    }
-    pub(crate) async fn call_entered(
-        &self,
-        d: &Value,
-        path: &str,
-        v: &Value,
-    ) -> Result<Value, Error> {
-        self.bounded(d, path, v, None).await
+        self.bounded(d, path, v, Some(component), None).await
     }
     async fn bounded(
         &self,
@@ -370,6 +386,7 @@ impl Client {
         path: &str,
         v: &Value,
         component: Option<&Component>,
+        on_accepted: http::StatusObserver<'_>,
     ) -> Result<Value, Error> {
         // PRV-13b/OVR-19: the mutation and its confirming read are separate
         // sequential waits, each bounded by its own priced descriptor term.
@@ -392,12 +409,13 @@ impl Client {
         let sent = std::time::SystemTime::now();
         let started = std::time::Instant::now();
         let request = v;
-        let v = http::call(
+        let v = http::call_observing(
             self.address,
             if read { "GET" } else { "POST" },
             path,
             v,
             bound,
+            on_accepted,
         )
         .await
         .map_err(|e| {

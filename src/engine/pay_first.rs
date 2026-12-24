@@ -107,8 +107,7 @@ impl Steps for OperationSteps<'_> {
         fields["operation"] = json!(self.id);
         if mutation_path(path) {
             let (claim, execution) = self.worker.context("pay-first mutation worker")?;
-            let result = self
-                .engine
+            self.engine
                 .credential_mutation(
                     claim,
                     self.component,
@@ -117,31 +116,7 @@ impl Steps for OperationSteps<'_> {
                     &fields,
                     execution,
                 )
-                .await;
-            let acceptance = match (path, &result) {
-                ("/order", Ok(reply)) => Some(
-                    order_reply(reply)
-                        .map_or(PayFirstAcceptance::Accepted, PayFirstAcceptance::Order),
-                ),
-                ("/delete", Ok(reply)) if reply["accepted"] == true => {
-                    Some(PayFirstAcceptance::Accepted)
-                }
-                ("/order" | "/delete", Err(error))
-                    if error
-                        .downcast_ref::<Error>()
-                        .is_some_and(|error| error.0["details"]["accepted"] == true) =>
-                {
-                    Some(PayFirstAcceptance::Accepted)
-                }
-                _ => None,
-            };
-            if let Some(acceptance) = acceptance {
-                *execution
-                    .pay_first_acceptance
-                    .lock()
-                    .expect("pay-first acceptance") = Some(acceptance);
-            }
-            result
+                .await
         } else {
             Ok(self
                 .engine
@@ -286,7 +261,7 @@ async fn record_call(
     }
 }
 
-fn order_reply(value: &Value) -> Option<Value> {
+pub(super) fn order_reply(value: &Value) -> Option<Value> {
     Some(
         json!({"accepted":true, "vm_id":value["external_id"].as_str()?,
                "subscription_id":value["subscription_id"].as_u64()?.to_string()}),
