@@ -280,14 +280,16 @@ impl Transaction {
         body: &Value,
     ) -> Result<()> {
         ledger::serialize(self, &[tenant]).await?;
-        let rows=self.rows("UPDATE provisiond.episodes SET state=CASE WHEN $2='retry' THEN 'attempting' ELSE 'closed' END,closed_at=CASE WHEN $2='keep' THEN transaction_timestamp() ELSE NULL END,close_reason=CASE WHEN $2='keep' THEN 'kept' ELSE NULL END,kept_by=CASE WHEN $2='keep' THEN $3 ELSE NULL END,keep_evidence=CASE WHEN $2='keep' THEN $4::text::jsonb ELSE NULL END WHERE id=$1::text::uuid AND state='stalled' RETURNING machine_id::text",&[&id,&verb,&principal,&body.to_string()]).await?;
+        let request = body.to_string();
+        let rows=self.rows("UPDATE provisiond.episodes SET state=CASE WHEN $2='retry' THEN 'attempting' ELSE 'closed' END,closed_at=CASE WHEN $2='keep' THEN transaction_timestamp() ELSE NULL END,close_reason=CASE WHEN $2='keep' THEN 'kept' ELSE NULL END,kept_by=CASE WHEN $2='keep' THEN $3 ELSE NULL END,keep_evidence=CASE WHEN $2='keep' THEN $4::text::jsonb ELSE NULL END WHERE id=$1::text::uuid AND state='stalled' RETURNING machine_id::text",&[&id,&verb,&principal,&request]).await?;
         let row = rows.first().ok_or_else(|| Error::conflict("state"))?;
         let machine: String = row.get(0);
         if verb == "keep" {
             self.rows("UPDATE provisiond.machines SET destroy_committed=NULL WHERE id=$1::text::uuid AND destroy_committed=$2::text::uuid RETURNING id",&[&machine,&id]).await?;
             self.derive_runway(&machine).await?;
         } else {
-            let op:String=self.rows("INSERT INTO provisiond.operations(tenant_id,idempotency_key,kind,status,machine_id,provider_account,request,request_summary,correlation_id,requested_by,episode_id) SELECT tenant_id,gen_random_uuid()::text,'delete','queued',id,provider_account,'{}',jsonb_build_object('kind','delete','machine_id',id,'provider_account',provider_account,'external_id',external_id),gen_random_uuid()::text,'operator',$2::text::uuid FROM provisiond.machines WHERE id=$1::text::uuid RETURNING id::text",&[&machine,&id]).await?[0].get(0);
+            // CNF-110: the new attempt carries the reason in the live request (ADR-0005).
+            let op:String=self.rows("INSERT INTO provisiond.operations(tenant_id,idempotency_key,kind,status,machine_id,provider_account,request,request_summary,correlation_id,requested_by,episode_id) SELECT tenant_id,gen_random_uuid()::text,'delete','queued',id,provider_account,$3::text::jsonb,jsonb_build_object('kind','delete','machine_id',id,'provider_account',provider_account,'external_id',external_id),gen_random_uuid()::text,'operator',$2::text::uuid FROM provisiond.machines WHERE id=$1::text::uuid RETURNING id::text",&[&machine,&id,&request]).await?[0].get(0);
             self.rows("UPDATE provisiond.episodes SET current_operation_id=$2::text::uuid WHERE id=$1::text::uuid RETURNING id",&[&id,&op]).await?;
         }
         Ok(())

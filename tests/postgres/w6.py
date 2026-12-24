@@ -418,12 +418,21 @@ def episodes(w,suffix=''):
     episode=w.h.sql(f"SELECT episode_id FROM provisiond.operations WHERE id='{cleanup}'")
     proof(w,cleanup,delete='reject');cut.unlink();w.wait_status(cleanup,'failed');w.stop_engine()
     stalled=operation_state(w,cleanup);assert stalled['episodes'][0]['state']=='stalled' and stalled['machine']['destroy_committed']==episode
+    # CNF-110: include every stored column, including the original failure.
+    old_sql=f"SELECT row_to_json(o)::text FROM provisiond.operations o WHERE id='{cleanup}'"
+    old_row=w.h.sql(old_sql)
+    assert json.loads(old_row)['error'], 'CNF-110: the failed attempt must have a stored error'
     path=f'/v1/episodes/{episode}/actions/'
     retry_body={'reason':'opaque fixture decision'}
     retry_key='episode-retry-key'+suffix
     retry=operator(w,path+'retry',retry_body,retry_key)
-    fresh=retry['current_operation_id'];assert fresh!=cleanup
-    assert operation_state(w,fresh)['operation']['requested_by']=='operator'
+    fresh=retry['current_operation_id']
+    assert fresh!=cleanup, 'CNF-110: retry must create a separate operation'
+    fresh_sql=f"SELECT row_to_json(o)::text FROM provisiond.operations o WHERE id='{fresh}'"
+    pending=json.loads(w.h.sql(fresh_sql))
+    assert pending['requested_by']=='operator' and pending['status']=='queued', 'CNF-110: the fresh operator attempt must be pending'
+    assert pending['request']==retry_body, 'CNF-110: the fresh pending attempt must carry the stated reason'
+    assert w.h.sql(old_sql)==old_row, 'CNF-110: enqueue must leave the entire failed row byte-identical'
     # CNF-25 (API-64/WIR-24): a live receipt replays its episode view and enqueues once.
     assert operator(w,path+'retry',retry_body,retry_key)==retry, 'CNF-25: retry must replay the same episode view'
     attempts=w.h.sql(f"SELECT id FROM provisiond.operations WHERE episode_id='{episode}'")
@@ -431,6 +440,12 @@ def episodes(w,suffix=''):
     # Current suspension is now false. The inherited fence still licenses this retry.
     w.h.sql(f"UPDATE provisiond.tenants SET status='active' WHERE id='{t['tenant_id']}'")
     proof(w,fresh,delete='reject');w.start_engine();w.wait_status(fresh,'failed');w.stop_engine()
+    settled=json.loads(w.h.sql(fresh_sql))
+    assert settled['request'] is None, 'ADR-0005: settlement must purge the reason with the request'
+    assert w.h.sql(old_sql)==old_row, 'CNF-110: execution must leave the entire failed row byte-identical'
+    for retained in (pending['request_summary'], settled['request_summary'], retry,
+                     operator(w,f'/v1/operations/{fresh}',method='GET'), w.events('api'), w.events('engine')):
+        assert retry_body['reason'] not in json.dumps(retained), 'STO-50/ADR-0005: retry prose must stay in the live request'
     before=operation_state(w,fresh)
     kept=operator(w,path+'keep',{'operator_ref':'opref-keep'},'episode-keep-key'+suffix)
     assert kept['state']=='closed' and kept['close_reason']=='kept' and kept['kept_by']=='operator-a'
