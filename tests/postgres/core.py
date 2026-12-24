@@ -17,7 +17,7 @@ RELEASE_HISTORY = [
     [1, 1], [2, 2], [3, 3], [4, 4], [5, 5],
     [6, 5], [7, 5], [8, 5], [9, 5], [10, 5],
     [11, 5], [12, 5], [13, 5], [14, 5], [15, 5],
-    [16, 5],
+    [16, 5], [17, 5],
 ]
 RELEASE_VERSION, RELEASE_SEMANTICS = RELEASE_HISTORY[-1]
 
@@ -146,7 +146,11 @@ def migrations(h):
         r=binary(h,name,'--check-schema',ok=False)
         assert r.returncode!=0 and 'schema_compatible' not in r.stdout
     preexisting_recovery_attestation(h)
+    # LDG-40, STO-13: changing the column default must preserve an active halt.
+    h.sql('UPDATE provisiond.funding_health SET solvency_halt=true')
     binary(h,'migrate',role='migrator')
+    assert h.sql('SELECT solvency_halt FROM provisiond.funding_health')=='t'
+    assert h.sql("SELECT column_default FROM information_schema.columns WHERE table_schema='provisiond' AND table_name='funding_health' AND column_name='solvency_halt'")=='false','LDG-40 requires a default-false halt column'
     assert h.sql('SELECT version||\'/\'||semantics FROM provisiond.schema_migrations ORDER BY version DESC LIMIT 1')==f'{RELEASE_VERSION}/{RELEASE_SEMANTICS}'
     # STO-12: each history row and its DDL belong to one migration transaction.
     # Release 5 updates historical declaration columns (and thus xmin); the

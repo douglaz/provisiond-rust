@@ -61,7 +61,7 @@ Follow the numbered [offline release procedure](release.md) to stop/mask all com
 disable every application login and drain its PostgreSQL sessions before running the installed
 `migrate`. `PROVISIOND_APPLICATION_ROLES` must name all application login roles; migration refuses
 LOGIN roles or any residual backend before DDL. Only acknowledged migration completion permits
-new components to start. This release requires schema 16 and shared-row semantics 5 with the
+new components to start. This release requires schema 17 and shared-row semantics 5 with the
 declared contract and rollback guards. The runner accepts exact historical prefixes for upgrade. No down-migration
 or CONCURRENTLY statement is used. Lock retries are bounded; failed acquisition exits immediately
 with release/stage/reason/SQLSTATE. For connection exhaustion, including loss of observer access,
