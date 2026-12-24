@@ -493,6 +493,8 @@ impl Engine {
                     let _permit = component.external(crate::store::ExternalKind::Provider)?;
                     let _ = driver.call_entered(descriptor, "/order", &command).await;
                 }
+                // PRV-9/OPS-12: this create's one delete, which may name a fingerprint. Only the
+                // sweep can repeat a deletion, and it names a store-bound registration identifier.
                 if let Some(delete) = &owned_key
                     && error.downcast_ref::<Error>().is_some_and(|error| {
                         error.0["details"]["accepted"] == false

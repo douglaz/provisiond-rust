@@ -642,6 +642,8 @@ impl Engine {
             self.converged(component, account);
         }
         for command in deletions {
+            // OPS-12 (ADR-0059): a delete whose reply is lost is not repeated in this pass. The next
+            // complete pass may name the same registration again, while PRV-9 still permits it.
             let reply = self
                 .reconciliation_call(component, d, descriptor, "/keys/delete", &command)
                 .await?;

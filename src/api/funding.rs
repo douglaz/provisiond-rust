@@ -635,6 +635,9 @@ async fn cancel_halted_invoices(
 ) -> Result<()> {
     let invoices=store.value("SELECT COALESCE(jsonb_agg(jsonb_build_object('id',d.id,'invoice',d.invoice) ORDER BY d.created_at,d.id),'[]'::jsonb)::text FROM provisiond.deposits d CROSS JOIN provisiond.funding_health h WHERE h.solvency_halt AND d.expires_at>clock_timestamp() AND NOT d.lightning_cancelled AND d.invoice IS NOT NULL AND NOT EXISTS(SELECT 1 FROM provisiond.payments p WHERE p.deposit_id=d.id AND p.rail='lightning')",&[]).await?;
     for invoice in invoices.as_array().context("cancellable invoices")? {
+        // OPS-12 (ADR-0059): a lost reply leaves the flag unset, so the next pass or the next
+        // process repeats this same request, naming the same invoice. A cancelled invoice stays
+        // cancelled and a settled one answers with its payment, so the repeat changes nothing.
         let reply = {
             let _call = component.external(crate::store::ExternalKind::Rail)?;
             http::call(

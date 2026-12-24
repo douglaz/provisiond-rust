@@ -184,6 +184,7 @@ def main():
                         state['keys'][key['id']]=key
                     if 'stale_keys' in body:state['stale_keys']=body['stale_keys']
                     if 'key_fault' in body:state['key_fault']=body['key_fault']
+                    if 'cancel_fault' in body:state['cancel_fault']=body['cancel_fault']
                     for setting in ('direct_read_fault', 'key_lists_remaining', 'key_list_fault',
                                     'unreachable_account', 'enumeration_delay', 'refused_accounts'):
                         if setting in body:
@@ -216,11 +217,22 @@ def main():
             if self.path=='/cancel':
                 invoice=body['invoice']
                 with lock:
+                    # CNF-32: each arrival is one request by its kind and identifier. A fault drops one
+                    # reply, before or after the rail applies the cancellation, or as a payment settles.
+                    fault=state.get('cancel_fault')
+                    if isinstance(fault,dict) and fault['settlement']['destination']!=invoice:fault=None
+                    elif fault:state['cancel_fault']=None
+                    record('cancel_requested',destination=invoice,reply_dropped=fault is not None)
+                    if isinstance(fault,dict):retain_settlement(record('rail_observation',value=fault['settlement']))
+                    if fault=='before' or isinstance(fault,dict):
+                        self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
                     observations=destination_events('lightning',invoice)
                     settlement=next((e['value'] for e in observations
                                      if e['value'].get('settled') and e['value'].get('preimage_known')),None)
                     if settlement is None and invoice not in state['cancelled']:
                         state['cancelled'].append(invoice);record('invoice_cancelled',destination=invoice)
+                if fault=='after':
+                    self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
                 # LDG-20: return the payment that won the cancellation race.
                 self.reply({'cancelled':True} if settlement is None else
                            {'cancelled':False,'settlement':settlement});return
@@ -274,7 +286,8 @@ def main():
                 timing.update(command=operation,account=body.get('account'),channel=body.get('channel'),resolution=body.get('resolution',False))
                 if armed:timing['late']=dict(point=armed['point'],seconds=armed['seconds'])
             late('receive')
-            record('request_received',**identity)
+            named={'/delete':'external_id','/keys/delete':'key_id'}.get(self.path)
+            record('request_received',**identity,**({'named':body.get(named)} if named else {}))
             if body.get('account') is not None and body['account']==state.get('unreachable_account'):
                 self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
             # PRV-13b/OVR-19 test tooling only: one attributed request, after
@@ -386,6 +399,9 @@ def main():
                 if fault=='delete_rate_limited':
                     record('key_delete_refused',key_id=key_id,**identity)
                     self.reply({'error':{'kind':'rate_limited','message':'controlled key throttle','retryable':True,'details':{'accepted':False,'retry_after_ms':1000}}});return
+                if fault=='drop_before_delete':
+                    state['key_fault']=None;record('key_delete_reply_dropped',key_id=key_id,**identity)
+                    self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
                 with lock:
                     present=state['keys'].pop(key_id,None) if key_id is not None else None
                     record('key_deleted' if present else 'key_delete_absent',key_id=key_id,**identity)
@@ -408,6 +424,10 @@ def main():
                     self.reply({'error':{'kind':'authentication','message':'TEST_ONLY_SECRET_MARKER','retryable':False,'details':{'accepted':False,'api_key':'TEST_ONLY_SECRET_MARKER','nested':[{'password':'TEST_ONLY_SECRET_MARKER'}]}}});return
                 if mode=='reject_order':
                     self.reply({'error':{'kind':'provider','message':'controlled order rejection','retryable':False,'details':{'accepted':False,'status':400}}});return
+                dropped=proof.get('order',mode)
+                if dropped=='drop_before_effect':
+                    record('order_dropped_before_effect',**identity)
+                    self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
                 accepted=record('accepted',**identity)
                 # OPS-47/50: independent remote effect can outlive its caller.
                 effect=args.root/'hold-before-effect'
@@ -425,7 +445,7 @@ def main():
                     record('resource_created',resource=external,value=resource,**identity)
                 after=args.root/'hold-after-create'
                 while after.exists():time.sleep(.002)
-                if mode=='drop_reply':
+                if dropped=='drop_reply':
                     record('reply_dropped',resource=external,**identity);self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
                 if self.reply({'accepted':True,'external_id':external}):record('response_returned',resource=external,**identity)
                 return
