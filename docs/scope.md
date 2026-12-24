@@ -88,10 +88,12 @@ payer reads one view that withholds a pilot invoice while the pilot is off.
 
 The operator listener records provider invoices, payments and voids and reads each
 account's billing: derived balance, accrual by UTC month, deployment headroom against
-an optional stated `held_sats`, and every retained pay-first order's attribution. The
-LDG-20 stress leg is not implemented, so the read always reports the check incomplete
-(`complete: false`), and a payables shortfall alarms but does not halt: no solvency check sets
-or lifts the solvency halt (pvr-icn9). The record verb's wire-range refusal holds against the
+an optional stated `held_sats`, and every retained pay-first order's attribution.
+With stated holdings the engine sets the stored solvency halt on any valued shortfall.
+It can clear it only when every currency is valued and forward exposure is provably empty.
+The general LDG-20 stress calculation remains open (pvr-6x0m). A passing subtotal with
+outstanding exposure preserves the previous verdict. See [D-122](decisions.md#d-122-stored-verdicts-and-cut-off-evidence).
+The record verb's wire-range refusal holds against the
 snapshot it reads; a later funding credit or engine cost can still push a value out of range,
 and the read then fails closed. The engine raises six named
 reconciliation alarms from current evidence, each once per episode; an episode whose line a
@@ -498,7 +500,10 @@ Every reached gone writer closes the elapsed exit tail before releasing funding,
 durable fixture rate-acceptance splits, reduced rational credit, clamped paired debit/decrement,
 native deficiencies and no-entry mark updates. Paid-unit exits discard elapsed tails inside the
 prepaid mark. Schema-3's offline audit checks credit range and one-sided key-derived high-water
-before serving; quarantined deletion preserves meter evidence and closes only an existing outage.
+before serving. A stored quarantine defers a queued funding recheck across restart.
+Caller deletion preserves meter evidence and closes only an existing outage. There are no
+billable attachment rows. The OPS-15 summary lists quarantined machines and reports the
+stored halt, with an explicit `none` for each empty entry.
 This is an exit-only subset, not general periodic billing or a real rate estimator.
 
 Optional environment-provisioned static operator authority runs on a separate loopback listener,
