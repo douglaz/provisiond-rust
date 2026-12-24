@@ -1950,7 +1950,8 @@ class RecordedRuns(RepoCase):
         self.edit_scenario(ISOLATION, expected_nonzero_exits=exits)
         self.head = commit(self.root)
         command = {"command": ["psql", "-h", ec.FIXTURE_LOOPBACK], "exit_status": 3}
-        manifest = self.run_scenarios(FakeExecutor(self, commands=[command]), ISOLATION)
+        url = {"command": ["curl", f"http://{ec.FIXTURE_LOOPBACK}:25500/v1/balance"], "exit_status": 0}
+        manifest = self.run_scenarios(FakeExecutor(self, commands=[command, url]), ISOLATION)
         archived = (manifest.parent / f"{ISOLATION}.raw.json").read_text()
         self.assertNotIn(ec.FIXTURE_LOOPBACK, archived, "the archived command must mask its literal address")
         self.assertIn(ec.ARCHIVED_LOOPBACK, archived, "the archive must retain the loopback argument marker")

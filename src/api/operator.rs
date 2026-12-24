@@ -538,7 +538,7 @@ impl State {
             let mut bad = wire::unknown(&body, &["reason"]);
             if !body["reason"]
                 .as_str()
-                .is_some_and(|s| !s.is_empty() && s.len() <= 1024)
+                .is_some_and(|s| !s.is_empty() && s.len() <= 1024 && !s.contains('\0'))
             {
                 bad.push("/reason".into());
             }

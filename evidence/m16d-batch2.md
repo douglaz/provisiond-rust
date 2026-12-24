@@ -6,12 +6,12 @@ M16d serves the P1 scenario batches. The checklist pin is
 The [manifest](runs/m16d-batch2/manifest.json) records 25 passing scenarios on clean commit `098508473604b5a02377d2f0ea90b874815544a7`.
 The run began at `2026-12-24T13:45:15Z` and finished at `2026-12-24T14:18:58Z` using 18.6 for PostgreSQL and Rust 1.97.1. The manifest SHA-256 is
 `488b982992a15c51518a60d03ef9e05698f033b685b5575099354d64a66d6bdd`.
-The batch adds 19 whole items and keeps the original nine whole.
+The batch adds 18 whole items and keeps the original nine whole.
 
 | Required items | Before | After |
 |---|---:|---:|
-| Whole | 9 | 28 |
-| Named partial | 34 | 32 |
+| Whole | 9 | 27 |
+| Named partial | 34 | 33 |
 | Cited partial | 114 | 104 |
 | Open | 56 | 49 |
 | Total | 213 | 213 |

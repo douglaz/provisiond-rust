@@ -2071,6 +2071,8 @@ def raw_run_records(
     `private`: the run as written, before its private strings are redacted.
     """
     check_keys(raw, RAW_RUN_FIELDS, set(), label)
+    if not private:
+        raw = replace_archive_text(raw, ARCHIVED_LOOPBACK, FIXTURE_LOOPBACK)
     issues = [] if private else scan_private(raw, label)
     for key, expected in (("schema_version", SCHEMA_VERSION), ("kind", RAW_KIND), ("scenario_id", scenario.id),
                           ("command", scenario.command), ("exit_status", 0), ("clean_tree", True),
@@ -2085,9 +2087,6 @@ def raw_run_records(
             journey.name if journey else None}:
         raise fail("invalid_schema", f"{label}: record and reports must be objects, and reports hold only the "
                                      "scenario's own")
-    if not private:
-        record = replace_archive_text(record, ARCHIVED_LOOPBACK, FIXTURE_LOOPBACK)
-        reports = replace_archive_text(reports, ARCHIVED_LOOPBACK, FIXTURE_LOOPBACK)
     if journey:
         issues += report_issues(reports.get(journey.name), journey, head, spec_commit, f"{label}: {journey.name}")
     passed: list[dict[str, str]] = []
