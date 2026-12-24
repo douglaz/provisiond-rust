@@ -13,7 +13,6 @@ Before this procedure, or any start of a component, uses a database that a build
    ```sh
    export ENGINE_UNIT=provisiond-engine@local.service
    export API_UNIT=provisiond-api@local.service
-   install -d -m 0700 "$HOME/.local/state/provisiond"
    export ENGINE_EVENTS="$HOME/.local/state/provisiond/local-engine-events.jsonl"
    export API_EVENTS="$HOME/.local/state/provisiond/local-api-events.jsonl"
    export APP_ROLE=app
@@ -26,6 +25,7 @@ Before this procedure, or any start of a component, uses a database that a build
    # and STANDBY_OPERATOR_SERVICE to the standby administrator connection's service name.
    # Set PRIMARY_DATA, STANDBY_DATA, PRIMARY_LOG, STANDBY_LOG to owned paths.
    # One chain: pasted into a shell, it ends in failure if any part of it fails.
+   install -d -m 0700 "$HOME/.local/state/provisiond" &&
    : "${NEW_RELEASE:?}" "${APP_ENV:?}" "${MIGRATOR_ENV:?}" &&
    : "${OPERATOR_SERVICE:?}" "${PRIMARY_DATA:?}" "${STANDBY_DATA:?}" &&
    : "${PRIMARY_LOG:?}" "${STANDBY_LOG:?}" &&
@@ -34,12 +34,14 @@ Before this procedure, or any start of a component, uses a database that a build
    : "${PRIMARY_SERVER_OPTIONS?}" "${STANDBY_SERVER_OPTIONS?}" &&
    # Every later step uses the release's own path, never a link that can move to another release.
    # `$(...)` drops trailing newlines, so a resolved path that contains a newline is refused.
-   release=$(realpath -e -- "$NEW_RELEASE") &&
-   [ -d "$release" ] && [ "$release" -ef "$NEW_RELEASE" ] &&
-   [ "$(realpath -e -- "$release" | wc -l)" -eq 1 ] &&
-   NEW_RELEASE=$release || {
-     echo "NEW_RELEASE is not an existing directory with a one-line path: stop here" >&2
-     false
+   {
+     release=$(realpath -e -- "$NEW_RELEASE") &&
+     [ -d "$release" ] && [ "$release" -ef "$NEW_RELEASE" ] &&
+     [ "$(realpath -e -- "$release" | wc -l)" -eq 1 ] &&
+     NEW_RELEASE=$release || {
+       echo "NEW_RELEASE is not an existing directory with a one-line path: stop here" >&2
+       false
+     }
    }
    ```
 

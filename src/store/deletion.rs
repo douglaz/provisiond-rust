@@ -80,6 +80,7 @@ impl Transaction {
                 // quarantined meter. Caller deletion and step 2 need no funding test.
                 if row.get::<_, bool>(8) {
                     self.defer(c).await?;
+                    self.rows("UPDATE provisiond.operations SET available_at=updated_at+interval '1 second' WHERE id=$1::text::uuid AND status='queued' AND claim_number=$2 RETURNING id", &[&c.id,&c.number]).await?;
                     return Ok("deferred".into());
                 }
                 let Some(funded) = self.derive_runway(&machine).await? else {

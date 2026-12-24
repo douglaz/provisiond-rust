@@ -140,15 +140,16 @@ class ReleaseRunbook(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='release-inventory-') as directory:
             root = Path(directory).resolve()
             (root / 'release').mkdir()
-            names = ('APP_ENV', 'MIGRATOR_ENV', 'OPERATOR_SERVICE', 'PRIMARY_DATA', 'STANDBY_DATA',
-                     'PRIMARY_LOG', 'STANDBY_LOG', 'PRIMARY_SERVER_OPTIONS', 'STANDBY_SERVER_OPTIONS')
+            required = ('APP_ENV', 'MIGRATOR_ENV', 'OPERATOR_SERVICE', 'PRIMARY_DATA',
+                        'STANDBY_DATA', 'PRIMARY_LOG', 'STANDBY_LOG')
+            names = (*required, 'PRIMARY_SERVER_OPTIONS', 'STANDBY_SERVER_OPTIONS')
             inventory = dict({name: 'unused' for name in names}, NEW_RELEASE=str(root / 'release'))
 
-            def paste(settings):
+            def paste(settings, home=root):
                 result = subprocess.run(
                     ['bash', '--norc', '--noprofile', '-i'], cwd=root, start_new_session=True,
                     input=shell_block(1, 'sh') + 'echo "status=$? release=$NEW_RELEASE"\n',
-                    env=dict(settings, PATH=os.environ['PATH'], HOME=str(root)),
+                    env=dict(settings, PATH=os.environ['PATH'], HOME=str(home)),
                     capture_output=True, text=True, timeout=10)
                 return result.stdout.splitlines()[-1]
 
@@ -159,6 +160,16 @@ class ReleaseRunbook(unittest.TestCase):
                 with self.subTest(unset=name):
                     status = paste({key: value for key, value in inventory.items() if key != name})
                     self.assertTrue(status.startswith('status=1 '), status)
+            for name in required:
+                with self.subTest(empty=name):
+                    status = paste(dict(inventory, **{name: ''}))
+                    self.assertTrue(status.startswith('status=1 '), status)
+
+            blocked = root / 'blocked-state'
+            blocked.mkdir()
+            (blocked / '.local').write_text('ordinary file')
+            status = paste(inventory, home=blocked)
+            self.assertTrue(status.startswith('status=1 '), status)
 
     def test_releases_never_share_a_root_directory(self):
         # Retiring a release removes its directory of roots, so sharing one would unroot the other.

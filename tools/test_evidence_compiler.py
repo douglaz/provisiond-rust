@@ -557,8 +557,8 @@ class RealRepository(unittest.TestCase):
         self.assertEqual(compiled["counts"], compiled["documented_counts"])
         self.assertEqual(compiled["counts"], {
             "required_first_total": 213, "simulator_provable_required_first": 213, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 0, "partial": 157, "partial_named": 31,
-            "partial_cited": 126, "unrecorded": 56, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 0, "partial": 157, "partial_named": 33,
+            "partial_cited": 124, "unrecorded": 56, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
             "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
@@ -1637,7 +1637,7 @@ class Accounting(RepoCase):
                 (ec.LAUNCH_GATE, "213 of the 213 required first", "212 of the 213 required first"),
                 (ec.LAUNCH_GATE, "12 of the 12 added since", "11 of the 12 added since"),
                 (ec.LAUNCH_GATE, "No item is demonstrated as a whole.", "1 item is demonstrated as a whole."),
-                (ec.OPEN_ITEMS, "a recorded run shows some of it | 31 |", "a recorded run shows some of it | 30 |"),
+                (ec.OPEN_ITEMS, "a recorded run shows some of it | 33 |", "a recorded run shows some of it | 32 |"),
                 (ec.OPEN_ITEMS, "the map says that of\nnone.", "the map says that of\n2."),
                 (ec.OPEN_ITEMS, "## The 213 required first", "## The 214 required first"),
                 (ec.OPEN_ITEMS, "CNF-1, CNF-2, CNF-3,", "CNF-1, CNF-2,")):

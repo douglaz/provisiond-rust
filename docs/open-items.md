@@ -1,7 +1,7 @@
 # Open conformance items for the pilot
 
 How much of the checklist that a first pilot needs is demonstrated here, read from the
-[conformance map](conformance-map.md) on 2026-12-20. It counts records and judges no item's difficulty.
+[conformance map](conformance-map.md) on 2026-12-24. It counts records and judges no item's difficulty.
 
 On 2026-12-15 the checklist's 264 items were sorted for the pilot: 213 to be demonstrated first, 40 that
 may wait under [OVR-20](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/00-overview.md#L368),
@@ -12,8 +12,8 @@ and 11 that do not apply to it. The sort was not redone.
 | State | Items |
 |---|---:|
 | Demonstrated as a whole | 0 |
-| Partial: the map names the item and a recorded run shows some of it | 31 |
-| Partial: only a requirement the item cites has a recorded run | 126 |
+| Partial: the map names the item and a recorded run shows some of it | 33 |
+| Partial: only a requirement the item cites has a recorded run | 124 |
 | Open: no recorded run for the item or for a requirement it cites | 56 |
 | **Not demonstrated as a whole** | **213** |
 
@@ -22,20 +22,20 @@ none. The second kind of partial is weak evidence: the run was made for the requ
 checked how much of the item it covers.
 
 **Since 2026-12-15.** Against the map at `6957ff0`, no item moved between open and partial.
-5 items that had only a cited requirement's run now have a row and a run of their own:
-CNF-55, CNF-188, CNF-245, CNF-278, CNF-294.
-36 more gained a recorded run and kept their state:
+7 items that had only a cited requirement's run now have a row and a run of their own:
+CNF-55, CNF-188, CNF-236, CNF-245, CNF-278, CNF-294, CNF-362.
+35 more gained a recorded run and kept their state:
 
 CNF-29, CNF-56, CNF-63, CNF-88, CNF-164, CNF-199, CNF-218, CNF-237, CNF-248, CNF-253, CNF-284,
 CNF-286, CNF-289, CNF-290, CNF-292, CNF-295, CNF-296, CNF-298, CNF-303, CNF-307, CNF-308, CNF-310,
 CNF-312, CNF-317, CNF-324, CNF-328, CNF-329, CNF-339, CNF-343, CNF-352, CNF-358, CNF-359, CNF-360,
-CNF-361, CNF-362, CNF-374.
+CNF-361, CNF-374.
 
 ### Partial, named by the map
 
 CNF-21, CNF-55, CNF-56, CNF-57, CNF-84, CNF-85, CNF-99, CNF-158, CNF-160, CNF-162, CNF-188, CNF-218,
-CNF-245, CNF-271, CNF-274, CNF-278, CNF-284, CNF-290, CNF-294, CNF-295, CNF-296, CNF-298, CNF-299,
-CNF-308, CNF-312, CNF-365, CNF-366, CNF-367, CNF-368, CNF-369, CNF-373.
+CNF-236, CNF-245, CNF-271, CNF-274, CNF-278, CNF-284, CNF-290, CNF-294, CNF-295, CNF-296, CNF-298,
+CNF-299, CNF-308, CNF-312, CNF-362, CNF-365, CNF-366, CNF-367, CNF-368, CNF-369, CNF-373.
 
 ### Partial, through a cited requirement only
 
@@ -45,12 +45,12 @@ CNF-87, CNF-88, CNF-89, CNF-91, CNF-93, CNF-96, CNF-103, CNF-106, CNF-109, CNF-1
 CNF-144, CNF-151, CNF-153, CNF-154, CNF-159, CNF-161, CNF-163, CNF-164, CNF-165, CNF-168, CNF-174,
 CNF-175, CNF-178, CNF-179, CNF-187, CNF-189, CNF-190, CNF-191, CNF-196, CNF-197, CNF-198, CNF-199,
 CNF-203, CNF-206, CNF-211, CNF-212, CNF-214, CNF-216, CNF-217, CNF-219, CNF-220, CNF-233, CNF-235,
-CNF-236, CNF-237, CNF-238, CNF-241, CNF-242, CNF-247, CNF-248, CNF-251, CNF-253, CNF-257, CNF-259,
-CNF-260, CNF-262, CNF-275, CNF-277, CNF-279, CNF-282, CNF-286, CNF-288, CNF-289, CNF-291, CNF-292,
-CNF-303, CNF-304, CNF-305, CNF-307, CNF-309, CNF-310, CNF-311, CNF-313, CNF-315, CNF-316, CNF-317,
-CNF-318, CNF-319, CNF-322, CNF-323, CNF-324, CNF-325, CNF-327, CNF-328, CNF-329, CNF-330, CNF-339,
-CNF-340, CNF-342, CNF-343, CNF-345, CNF-352, CNF-354, CNF-358, CNF-359, CNF-360, CNF-361, CNF-362,
-CNF-364, CNF-371, CNF-374.
+CNF-237, CNF-238, CNF-241, CNF-242, CNF-247, CNF-248, CNF-251, CNF-253, CNF-257, CNF-259, CNF-260,
+CNF-262, CNF-275, CNF-277, CNF-279, CNF-282, CNF-286, CNF-288, CNF-289, CNF-291, CNF-292, CNF-303,
+CNF-304, CNF-305, CNF-307, CNF-309, CNF-310, CNF-311, CNF-313, CNF-315, CNF-316, CNF-317, CNF-318,
+CNF-319, CNF-322, CNF-323, CNF-324, CNF-325, CNF-327, CNF-328, CNF-329, CNF-330, CNF-339, CNF-340,
+CNF-342, CNF-343, CNF-345, CNF-352, CNF-354, CNF-358, CNF-359, CNF-360, CNF-361, CNF-364, CNF-371,
+CNF-374.
 
 ### Open
 

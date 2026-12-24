@@ -604,10 +604,7 @@ impl Rates {
 
     /// The customer rate in satoshis per second, as a reduced rational.
     fn per_second(&self) -> Result<(i64, i64)> {
-        let rate = self
-            .customer
-            .mul(self.num.into(), self.den.into())?
-            .mul((10000 + self.haircut).into(), 10000)?;
+        let rate = self.convert(self.customer)?;
         Ok((i64::try_from(rate.n)?, i64::try_from(rate.d)?))
     }
 }

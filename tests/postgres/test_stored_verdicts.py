@@ -68,9 +68,23 @@ class StoredVerdicts(unittest.TestCase):
                 state = operation_state(w, cleanup)
                 self.assertEqual(state['commitments'], before['commitments'])
                 self.assertEqual(state['machine'], before['machine'])
+                delay = eventually(lambda: h.sql(f"""SELECT extract(epoch FROM available_at-updated_at)
+                    FROM provisiond.operations WHERE id='{cleanup}' AND status='queued'"""))
+                self.assertGreaterEqual(float(delay), 1)
             with self.subTest('summary'):
                 self.assertEqual(summary(w)['meter_quarantines'],
                                  [dict(subject_kind='machine', subject_id=machine)])
+            h.sql(f"UPDATE provisiond.machines SET meter_quarantined=false WHERE id='{machine}'")
+            w.wait_status(cleanup, 'succeeded')
+            self.assertEqual(operation_state(w, cleanup)['episodes'][0]['close_reason'], 'funded')
+            self.assertFalse(external(w, cleanup))
+
+            w.stop_engine()
+            h.sql(f"UPDATE provisiond.machines SET meter_quarantined=true WHERE id='{machine}'")
+            pending, _ = seed_cleanup(w, tenant, machine, 'caller-during-quarantine')
+            w.start_engine()
+            eventually(lambda: any(e['operation'] == pending and e['decision'] == 'deferred'
+                                   for e in events(w.engine, 'delete_decision')))
             delete = deletion(w, tenant, machine, 'restart-delete')
             w.wait_status(delete, 'succeeded')
             after = operation_state(w, delete)
