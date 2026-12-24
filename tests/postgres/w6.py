@@ -647,7 +647,7 @@ def late(w):
             assert any(e['event']=='delete_no_rate_stopped' for e in events(p))
             assert not [e for e in external(w,cleanup) if e['path']=='/delete']
             assert operation_state(w,cleanup)['machine']['destroy_committed'] is None
-            w.h.results.append(dict(test='OPS-41-no-rate-steps-4-5',result='not run',reason='path stopped before fence/provider call; deferred follow-on owner'))
+            w.h.results.append(dict(test='OPS-41-no-rate-steps-4-5',result='not run',reason='no-rate cleanup stopped before the fence and provider call'))
             w.h.sql("UPDATE provisiond.rates SET available=true WHERE currency='USD'")
         else:
             w.wait_status(cleanup,'succeeded')
