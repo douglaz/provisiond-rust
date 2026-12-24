@@ -120,7 +120,7 @@ class ReleaseRunbook(unittest.TestCase):
     def test_every_store_path_a_binary_loads_is_rooted(self):
         glibc, lean, loader = (f'/nix/store/{name}' for name in ('a-glibc', 'b-lean4', 'c-glibc'))
         result, roots = self.run_roots({
-            'api': [f'libc.so.6 => {glibc}/lib/libc.so.6 (0x1)'],
+            'api': ['linux-vdso.so.1 (0x1)', f'libc.so.6 => {glibc}/lib/libc.so.6 (0x1)'],
             'engine': [f'libleanshared.so => {lean}/lib/lean/libleanshared.so (0x1)',
                        f'{loader}/lib/ld.so => {glibc}/lib/ld.so (0x1)']})
         self.assertEqual((result.returncode, result.stderr), (0, ''))
@@ -133,7 +133,13 @@ class ReleaseRunbook(unittest.TestCase):
         cases = {
             'missing library': ({'api': good + ['libleanshared.so => not found'], 'zz': good}, {}),
             'unreadable binary': ({'api': ['not a dynamic executable'], 'zz': good}, {}),
-            'no store path': ({'api': ['libc.so.6 => /lib/libc.so.6 (0x1)'], 'zz': good}, {}),
+            'no store path': ({'api': ['linux-vdso.so.1 (0x1)'], 'zz': good}, {}),
+            'library outside the store': (
+                {'api': good + ['libleanshared.so => /opt/lean/libleanshared.so (0x1)'], 'zz': good}, {}),
+            'library linked by a path outside the store': (
+                {'api': good + ['/opt/lean/libleanshared.so (0x1)'], 'zz': good}, {}),
+            'loader outside the store': (
+                {'api': good + ['/lib64/ld.so => /nix/store/a-glibc/lib/ld.so (0x1)'], 'zz': good}, {}),
             'realise failure': ({'api': good, 'zz': good}, dict(realise='exit 1')),
             'root not created': ({'api': good, 'zz': good}, dict(realise='exit 0')),
             'root of another path': ({'api': good, 'zz': good},

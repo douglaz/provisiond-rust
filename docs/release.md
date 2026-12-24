@@ -73,6 +73,13 @@ Before this procedure, or any start of a component, uses a database that a build
        case $libraries in
          *'not found'*) echo "$binary: copy its runtime closure to this host first" >&2; exit 1 ;;
        esac
+       # Only the kernel's own linux-vdso, which has no file, may lie outside the Nix store.
+       store='/nix/store/[^ ]+'
+       allowed="linux-vdso\.so\.1|(([^/ ]+|$store) => )?$store"
+       if outside=$(grep -vE "^[[:space:]]*($allowed) \(0x[0-9a-f]+\)\$" <<<"$libraries"); then
+         printf '%s: not from the Nix store, so no root can keep it:\n%s\n' "$binary" "$outside" >&2
+         exit 1
+       fi
        paths=$(grep -o '/nix/store/[^/ ]*' <<<"$libraries" | sort -u)
        for path in $paths; do
          nix-store --realise "$path" --indirect --add-root "$release_roots/${path##*/}" >/dev/null
@@ -88,9 +95,10 @@ Before this procedure, or any start of a component, uses a database that a build
    ```
 
    Require exit 0 and one `rooted:` line for every binary. The block stops at the first failure:
-   copy a missing path from the build host with `nix copy`, then run it again. Each root keeps its
-   path's whole closure. Keep the roots of the active release and of every release kept for rollback,
-   and remove them only with that release.
+   copy a missing path from the build host with `nix copy`, then run it again. A binary that loads a
+   library or its loader from outside the Nix store is refused: rebuild it in the development shell.
+   Each root keeps its path's whole closure. Keep the roots of the active release and of every
+   release kept for rollback, and remove them only with that release.
 
    The units take the database address (`PROVISIOND_DATABASE_URL`, which can carry the password)
    only as a systemd credential, never from those files (SEC-3, pvr-w6nq). Put each component's
