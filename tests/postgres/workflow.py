@@ -485,7 +485,8 @@ def workflow(h,case=None,defect=None):
         deposit,ln,chain=w.fund(t,'tenant-one');w.fund(other,'tenant-two')
         assert t['account']!=other['account']
         body=w.create_body(t)
-        admitted=w.request('POST','/v1/machines',body,t,'workflow-create-1',status=202)
+        admitted=create_replay(w,t,body)
+        if case=='w4_create_replay':return
         op=admitted['id'];assert admitted['status']=='queued' and admitted['kind']=='create_machine'
         balance=w.request('GET','/v1/balance?commitments=true',tenant=t)
         assert balance['committed_sats']==43 and balance['available_sats']==72
@@ -548,6 +549,24 @@ def workflow(h,case=None,defect=None):
         from w4_retention import retention
         w.case="w4_retention";retention(w)
     finally:w.close()
+
+
+def create_replay(w,t,body):
+    # CNF-21/22/24: compare the live admission receipts with no engine running.
+    path,key='/v1/machines','workflow-create-1'
+    raw=json.dumps(body).encode()
+    first=w.request('POST',path,tenant=t,key=key,raw=raw,status=202)
+    ids=f"SELECT id FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}'"
+    probes=[('CNF-21',raw,202),
+            ('CNF-22',json.dumps(dict(body,hostname='different')).encode(),409),
+            ('CNF-24',json.dumps(dict(reversed(list(body.items())))).encode(),202)]
+    for item,payload,status in probes:
+        reply=w.request('POST',path,tenant=t,key=key,raw=payload,status=status)
+        expected=first if status==202 else 'idempotency_mismatch'
+        observed=reply if status==202 else reply['error']['details']['reason']
+        assert observed==expected and w.h.sql(ids)==first['id'], f'{item}: create receipt must leave exactly its original operation'
+    w.h.results.append(dict(test='W4-create-admission-replay',result='pass'))
+    return first
 
 
 def wire_auth(w,t,other,op,body):
