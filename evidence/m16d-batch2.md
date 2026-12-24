@@ -26,6 +26,10 @@ M16d serves the P1 scenario batches. The checklist pin is
 
 ## CNF-22
 
+CNF-22 remains partial. The recorded set exercises create and resolution. A change to a live
+deposit amount, episode retry reason, keep reference, or account status or billing record still
+needs an independent mismatch witness.
+
 | Clause | Witness |
 |---|---|
 | Same key with a different valid create body returns 409 | `W4-create-admission-replay` changes the hostname and observes HTTP 409 with `idempotency_mismatch`. A subsequent store read returns exactly the original operation. |
