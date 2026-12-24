@@ -274,7 +274,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
     invoice = simulated_invoice(now, invoice_msat)
     # CNF-379/380 fixture: 42,283 EUR/BTC is 1,000,000/42,283 sats per cent.
     upstream = SimpleNamespace(stage='incomplete' if paid else 'absent', keys={}, deleted_keys=[],
-                               vm_delete_started=False, paid=paid, renewal=True, requests=Counter(),
+                               vm_delete_started=False, paid=paid, renewal=True, requests=Counter(), received=Counter(),
                                expires=expires, invoice=invoice, eur_rate=42_283,
                                payment_expires=None, machine_expires=None, balances=[],
                                rate_updated=(now - rate_age).isoformat(), payment_page_complete=True,
@@ -351,6 +351,12 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
 
         def log_message(self, *_):
             pass
+
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed:
+                upstream.received[self.command, self.path] += 1
+            return parsed
 
         def reply(self, status, data):
             if upstream.credential_refused:
@@ -1131,9 +1137,10 @@ class LnvpsJourneyTests(unittest.TestCase):
 
     @iteration_only
     def test_cut_off_mutation_reply(self):
-        # CNF-362, OPS-21, PRV-5, WIR-9a. Stop at a witnessed request or driver status.
+        # CNF-32/362, OPS-21, PRV-5, WIR-9a: count requests at both cut points and after restart.
         for step, streaming in [('order', False), ('delete', False),
-                                ('order', True), ('delete', True), ('keys', True)]:
+                                ('order', True), ('delete', True), ('keys', True),
+                                ('renewal_off', False), ('invoice', False)]:
             with self.subTest(step=step, streaming=streaming), lnvps_database() as (journey, upstream):
                 w = journey.workflow
                 if step == 'delete':
@@ -1142,7 +1149,11 @@ class LnvpsJourneyTests(unittest.TestCase):
                     w.wait_status(create, 'succeeded')
                     machine = operation_state(w, create)['machine']['id']
                 method, path = {'order': ('POST', '/api/v1/vm'), 'keys': ('POST', '/api/v1/ssh-key'),
-                                'delete': ('DELETE', '/api/v1/vm/1')}[step]
+                                'delete': ('DELETE', '/api/v1/vm/1'),
+                                'renewal_off': ('PATCH', '/api/v1/subscriptions/1'),
+                                'invoice': ('GET', '/api/v1/vm/1/renew')}[step]
+                if step == 'invoice':
+                    upstream.invoice_issued = False
                 held, release = Event(), Event()
                 upstream.pause_reply = (method, path, streaming, held, release)
                 try:
@@ -1158,22 +1169,32 @@ class LnvpsJourneyTests(unittest.TestCase):
                     self.assertEqual(w.engine.wait(timeout=5), 1)
                 finally:
                     release.set()
+                upstream.pause_reply = None
                 view = w.request('GET', '/v1/operations/' + op, tenant=journey.tenant)
                 self.assertEqual((view['status'], view['retryable'], view['error']['kind'], view['error']['retryable']),
                                  ('needs_reconciliation', False, 'conflict', False))
                 details = view['error']['details']
                 self.assertEqual(details['reason'], 'cut_off')
-                self.assertNotIn('order', details)
-                if streaming and step != 'keys':
-                    self.assertIs(details.get('accepted'), True)
+                if step in ('invoice', 'renewal_off'):
+                    applied = upstream.invoice_issued if step == 'invoice' else not upstream.renewal
+                    self.assertTrue(applied, f'{step} must act before its reply is cut off')
                 else:
-                    self.assertNotIn('accepted', details)
+                    self.assertNotIn('order', details)
+                    if streaming and step != 'keys':
+                        self.assertIs(details.get('accepted'), True)
+                    else:
+                        self.assertNotIn('accepted', details)
                 self.assertEqual(view['kind'], 'delete_machine' if step == 'delete' else 'create_machine')
                 self.assertEqual(details.get('attempted'), view['kind'])
                 if step == 'keys':
                     self.assertFalse(any(m == 'POST' and p == '/api/v1/vm' for m, p, _ in upstream.requests))
                 elif step == 'order':
                     self.assertEqual(details['temporary_key_ids'], ['1'])
+                w.start_engine()
+                account_passes(w)
+                w.stop_engine()
+                self.assertEqual(upstream.received[method, path], 1,
+                                 f'CNF-32: only one {step} request through reply loss and restart')
 
     @iteration_only
     def test_stop_preserves_accepted_unrecorded_mutation(self):
@@ -1626,7 +1647,10 @@ COMMIT /* store COMMIT */;
             eventually(lambda: journey.steps_for(op).get('resolution_read', {}).get('paid_msat') == 10_643_000)
             operator(w, f'/v1/operations/{op}/actions/resolve',
                      dict(resolution='abandoned', operator_ref='lost-invoice-reply'), 'lost-reply-resolution')
-            self.assertEqual(upstream.requests['GET', '/api/v1/vm/1/renew', 503], 1)
+            self.assertEqual(upstream.requests['GET', '/api/v1/vm/1/renew', 503], 1,
+                             'CNF-32: the invoice fixture must return the injected fault')
+            self.assertEqual(upstream.received['GET', '/api/v1/vm/1/renew'], 1,
+                             'CNF-32: one invoice creation request across all response statuses')
             settled = operation_state(w, op)
             self.assertEqual(settled['ledger'], [])
             (loss,) = settled['deficiencies']
