@@ -8,7 +8,7 @@ from uuid import uuid4
 from harness import eventually
 from test_lnvps_journey import iteration_only, journey_database, retire
 from w4_regressions import funded
-from w6 import operation_state, operator
+from w6 import mutation_request_count, operation_state, operator
 from workflow import Workflow
 
 ACCOUNT = 'sim-a'
@@ -207,12 +207,15 @@ class CleanupJourneyTests(unittest.TestCase):
             (key,) = registrations(w, op)
             entry = dict(registrations(w)[key])
             w.stop_engine()
+            requests_before = mutation_request_count(w, '/keys/delete')
             w.provider_control(key_fault='drop_delete_reply')
             hold_sweep(w, False)
             w.start_engine()
             eventually(lambda: any(e['stage'] == 'key_delete_reply_dropped' for e in w.external()['events']))
             passes(w)
             w.stop_engine()
+            self.assertEqual(mutation_request_count(w, '/keys/delete') - requests_before, 1,
+                             'CNF-32: count every key delete received through the complete pass')
             self.assertEqual([e['stage'] for e in deletes(w, key)], ['key_deleted'],
                              'a later complete pass sends no further delete')
             self.assertNotIn(key, registrations(w))

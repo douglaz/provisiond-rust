@@ -1197,6 +1197,11 @@ def credentials(w):
     code,value,_=http(h.ports[4],'POST','/v1/recovery/revoke',token=token,key='bad-body-auth-first',raw=b'{broken')
     assert code==401,'API-56 spending credential cannot reach recovery validation'
     unaudited(w,value['correlation_id'])
+    # CNF-190: a valid body carried by a spending credential cannot trigger a replacement.
+    unchanged=h.sql(f"SELECT credential_generation FROM provisiond.tenants WHERE id='{id}'")
+    code,_,_=http(h.ports[4],'POST','/v1/recovery/revoke',{},token,'spending-revoke-key')
+    assert code==401 and h.sql(f"SELECT credential_generation FROM provisiond.tenants WHERE id='{id}'")==unchanged, (
+        'CNF-190: a spending bearer must not revoke itself')
     invalid=w.request('POST','/v1/recovery/revoke',{'unknown':True},recovery,'invalid-revoke-body',status=400)
     audited(w,invalid['correlation_id'],principal=id,tenant=id,credential='recovery',credential_generation=None,
         verb='revoke',outcome='refused',error_kind='invalid_request',operation_id=None,machine_id=None)
@@ -1239,6 +1244,10 @@ def credentials(w):
     assert replay['error']['details']['reason']=='credential_already_replaced'
     assert h.sql(f"SELECT credential_generation FROM provisiond.tenants WHERE id='{tenant['tenant_id']}'")=='5'
     replacement=reissue(w,tenant,'replace-after-lost-reply');assert replacement['credential_generation']==6
+    # CNF-203: check the whole receipt table for the fixture bearer, returning only a boolean.
+    bearer=replacement['spending_token']
+    assert h.sql(f"SELECT NOT EXISTS(SELECT 1 FROM provisiond.idempotency_records r WHERE strpos(to_jsonb(r)::text,'{bearer}')>0)")=='t', (
+        'CNF-203: no retained idempotency record may contain an issued bearer')
     retained=json.loads(h.sql(f"SELECT jsonb_agg(to_jsonb(r)) FROM provisiond.credential_replacements r WHERE tenant_id='{tenant['tenant_id']}'"))
     assert len(retained)==6 and all(set(r)=={'tenant_id','key','fingerprint','created_at'} for r in retained)
     assert h.sql(f"SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id='{tenant['tenant_id']}' ORDER BY seq DESC LIMIT 1")==before

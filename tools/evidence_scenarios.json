@@ -181,6 +181,288 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-7",
+      "arms": [
+        {
+          "requirement": "CNF-7",
+          "map_arm": "A customer receives its own account despite an override",
+          "scenario": "create_admission_receipts",
+          "witnesses": [
+            "W4-wire-auth"
+          ]
+        },
+        {
+          "requirement": "CNF-7",
+          "map_arm": "Non-admin operator override does not change the authorized target",
+          "scenario": "operator_replay_after_retirement",
+          "witnesses": [
+            "w6_f2"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-9",
+      "arms": [
+        {
+          "requirement": "CNF-9",
+          "map_arm": "A tenant bearer receives 404 for all episode probes on the operator listener",
+          "scenario": "termination_episodes",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        },
+        {
+          "requirement": "CNF-9",
+          "map_arm": "Retry and both episode reads return exact 404 to tenants",
+          "scenario": "operator_listener_hiding",
+          "witnesses": [
+            "W4-complete-operator-hiding"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-21",
+      "arms": [
+        {
+          "requirement": "API-7/10/11/12/38; WIR-3/35; STO-14/25/33/35; DOM-21; selected CNF-21/158",
+          "map_arm": "F2: real operator resolution and permanent receipt",
+          "scenario": "operator_replay_after_retirement",
+          "witnesses": [
+            "w6_f2"
+          ]
+        },
+        {
+          "requirement": "CNF-21",
+          "map_arm": "Customer byte-equivalent create returns the identical response and one operation",
+          "scenario": "create_admission_receipts",
+          "witnesses": [
+            "W4-create-admission-replay"
+          ]
+        },
+        {
+          "requirement": "CNF-21",
+          "map_arm": "A pending customer delete replays the exact response and one operation",
+          "scenario": "caller_deletion",
+          "witnesses": [
+            "w6_delete"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-24",
+      "arms": [
+        {
+          "requirement": "CNF-24",
+          "map_arm": "Reordered members replay a live receipt exactly",
+          "scenario": "operator_replay_after_retirement",
+          "witnesses": [
+            "w6_f2"
+          ]
+        },
+        {
+          "requirement": "CNF-24",
+          "map_arm": "Reordered customer create returns the same live receipt",
+          "scenario": "create_admission_receipts",
+          "witnesses": [
+            "W4-create-admission-replay"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-26",
+      "arms": [
+        {
+          "requirement": "CNF-26",
+          "map_arm": "Two concurrent worker claims give one winner on a single queued row",
+          "scenario": "single_row_claim_race",
+          "witnesses": [
+            "single-queued-claim-race"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-30",
+      "arms": [
+        {
+          "requirement": "CNF-30",
+          "map_arm": "An existing error survives startup classification with and without a dispatch marker",
+          "scenario": "startup_error_preservation",
+          "witnesses": [
+            "w6_startup"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-33",
+      "arms": [
+        {
+          "requirement": "CNF-33",
+          "map_arm": "Committed operation is still queued and unclaimed after process death",
+          "scenario": "process_restart_before_claim",
+          "witnesses": [
+            "w5_process_death"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-59",
+      "arms": [
+        {
+          "requirement": "CNF-59",
+          "map_arm": "Deleted machine row remains and its operation is readable and replayable",
+          "scenario": "caller_deletion",
+          "witnesses": [
+            "w6_delete"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-74",
+      "arms": [
+        {
+          "requirement": "CNF-74",
+          "map_arm": "Closed operator route matrix stays hidden on the customer listener",
+          "scenario": "operator_listener_hiding",
+          "witnesses": [
+            "W4-complete-operator-hiding"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-95",
+      "arms": [
+        {
+          "requirement": "CNF-95",
+          "map_arm": "Exactly one satoshi short with no new operation or provider request",
+          "scenario": "concurrent_customer_admission",
+          "witnesses": [
+            "W4-one-satoshi-short"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-107",
+      "arms": [
+        {
+          "requirement": "CNF-107",
+          "map_arm": "Schema owner cannot duplicate retained provider identity for either tenant",
+          "scenario": "offline_release_and_migrations",
+          "witnesses": [
+            "provider-machine-identity-unique"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-110",
+      "arms": [
+        {
+          "requirement": "CNF-110",
+          "map_arm": "Fresh pending retry holds its reason and the complete failed row stays byte-identical",
+          "scenario": "termination_episodes",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-150",
+      "arms": [
+        {
+          "requirement": "CNF-150",
+          "map_arm": "Customer balance reads expose total available and committed amounts",
+          "scenario": "customer_balance_read",
+          "witnesses": [
+            "W4-balance-one-snapshot"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-154",
+      "arms": [
+        {
+          "requirement": "CNF-154",
+          "map_arm": "Lost reply produces false retryability and the client guide names the purchase consequence",
+          "scenario": "lost_create_reply_advice",
+          "witnesses": [
+            "W4-dropped-reply"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-178",
+      "arms": [
+        {
+          "requirement": "CNF-178",
+          "map_arm": "Changed request target and strict duplicate-member and unsafe-integer refusals",
+          "scenario": "create_admission_receipts",
+          "witnesses": [
+            "W4-wire-auth"
+          ]
+        },
+        {
+          "requirement": "CNF-178",
+          "map_arm": "The original body against another target conflicts on the operator path",
+          "scenario": "retired_delete_target",
+          "witnesses": [
+            "w6_g1_delete"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-190",
+      "arms": [
+        {
+          "requirement": "CNF-190",
+          "map_arm": "Recovery rotation revokes old spending access and spending cannot revoke",
+          "scenario": "credential_replacement_receipts",
+          "witnesses": [
+            "w7_credentials"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-196",
+      "arms": [
+        {
+          "requirement": "CNF-196",
+          "map_arm": "Same signup key yields independent handles and both credentials",
+          "scenario": "create_admission_receipts",
+          "witnesses": [
+            "W4-independent-signups"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-203",
+      "arms": [
+        {
+          "requirement": "CNF-203",
+          "map_arm": "Same-key revocation returns 409 and receipt table has no issued bearer",
+          "scenario": "credential_replacement_receipts",
+          "witnesses": [
+            "w7_credentials"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -978,7 +1260,8 @@
       "witnesses": [
         "REL-02",
         "schema-retention-constraints",
-        "ledger-append-only"
+        "ledger-append-only",
+        "provider-machine-identity-unique"
       ],
       "partial_claims": [
         {
@@ -994,24 +1277,76 @@
           "witnesses": [
             "ledger-append-only"
           ]
+        },
+        {
+          "id": "CNF-107",
+          "map_arm": "Schema owner cannot duplicate retained provider identity for either tenant",
+          "witnesses": [
+            "provider-machine-identity-unique"
+          ]
         }
       ],
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
         "commands": [
-          {"command": "api", "arguments": "--check-schema", "exit_status": 1, "max_count": 9},
-          {"command": "api", "arguments": "", "exit_status": 1, "max_count": 2},
-          {"command": "engine", "arguments": "", "exit_status": 1},
-          {"command": "engine", "arguments": "--check-schema", "exit_status": 1, "max_count": 9},
-          {"command": "migrate", "arguments": "", "exit_status": 1, "max_count": 10},
-          {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U migrator -d postgres", "exit_status": 3, "max_count": 6}
+          {
+            "command": "api",
+            "arguments": "--check-schema",
+            "exit_status": 1,
+            "max_count": 9
+          },
+          {
+            "command": "api",
+            "arguments": "",
+            "exit_status": 1,
+            "max_count": 2
+          },
+          {
+            "command": "engine",
+            "arguments": "",
+            "exit_status": 1
+          },
+          {
+            "command": "engine",
+            "arguments": "--check-schema",
+            "exit_status": 1,
+            "max_count": 9
+          },
+          {
+            "command": "migrate",
+            "arguments": "",
+            "exit_status": 1,
+            "max_count": 10
+          },
+          {
+            "command": "psql",
+            "arguments": "-XAt -v ON_ERROR_STOP=1 -h <loopback> -p * -U migrator -d postgres",
+            "exit_status": 3,
+            "max_count": 8
+          }
         ],
         "events": [
-          {"event": "migration_connection_failure_observed", "field": "exit_status", "exit_status": 1},
-          {"event": "migration_failure_atomicity_observed", "field": "exit_status", "exit_status": 1},
-          {"event": "migration_uncertain_observed", "field": "exit_status", "exit_status": 1},
-          {"event": "w8_ddl_transport_failure_observed", "field": "exit_status", "exit_status": 1}
+          {
+            "event": "migration_connection_failure_observed",
+            "field": "exit_status",
+            "exit_status": 1
+          },
+          {
+            "event": "migration_failure_atomicity_observed",
+            "field": "exit_status",
+            "exit_status": 1
+          },
+          {
+            "event": "migration_uncertain_observed",
+            "field": "exit_status",
+            "exit_status": 1
+          },
+          {
+            "event": "w8_ddl_transport_failure_observed",
+            "field": "exit_status",
+            "exit_status": 1
+          }
         ],
         "timeouts": [],
         "records": {}
@@ -1662,12 +1997,27 @@
       "command": "python3 tests/postgres/harness.py --phase w6 --case w6_delete --jobs 1",
       "requires_live_provider": false,
       "expected_verdict": "pass",
-      "claim_scope": "none",
+      "claim_scope": "partial",
       "default_evidence": null,
       "witnesses": [
         "w6_delete"
       ],
-      "partial_claims": [],
+      "partial_claims": [
+        {
+          "id": "CNF-21",
+          "map_arm": "A pending customer delete replays the exact response and one operation",
+          "witnesses": [
+            "w6_delete"
+          ]
+        },
+        {
+          "id": "CNF-59",
+          "map_arm": "Deleted machine row remains and its operation is readable and replayable",
+          "witnesses": [
+            "w6_delete"
+          ]
+        }
+      ],
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
@@ -1695,6 +2045,20 @@
         {
           "id": "CNF-25",
           "map_arm": "Live retry receipt returns the same episode view with exactly one new attempt",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        },
+        {
+          "id": "CNF-9",
+          "map_arm": "A tenant bearer receives 404 for all episode probes on the operator listener",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        },
+        {
+          "id": "CNF-110",
+          "map_arm": "Fresh pending retry holds its reason and the complete failed row stays byte-identical",
           "witnesses": [
             "w6_episodes"
           ]
@@ -1981,6 +2345,13 @@
           "witnesses": [
             "w6_f2"
           ]
+        },
+        {
+          "id": "CNF-7",
+          "map_arm": "Non-admin operator override does not change the authorized target",
+          "witnesses": [
+            "w6_f2"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -2106,6 +2477,13 @@
           "witnesses": [
             "w6_g1_delete"
           ]
+        },
+        {
+          "id": "CNF-178",
+          "map_arm": "The original body against another target conflicts on the operator path",
+          "witnesses": [
+            "w6_g1_delete"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -2222,6 +2600,547 @@
           "map_arm": "Unrecorded machine is reported and absent from tenant inventory",
           "witnesses": [
             "w6_account"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "create_admission_receipts",
+      "lifecycle_class": "provisioning",
+      "title": "Create receipt equivalence and refusal before engine startup",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_create_replay --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-create-admission-replay",
+        "W4-wire-auth",
+        "W4-independent-signups"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-21",
+          "map_arm": "Customer byte-equivalent create returns the identical response and one operation",
+          "witnesses": [
+            "W4-create-admission-replay"
+          ]
+        },
+        {
+          "id": "CNF-22",
+          "map_arm": "Changed customer create returns 409 with one operation",
+          "witnesses": [
+            "W4-create-admission-replay"
+          ]
+        },
+        {
+          "id": "CNF-24",
+          "map_arm": "Reordered customer create returns the same live receipt",
+          "witnesses": [
+            "W4-create-admission-replay"
+          ]
+        },
+        {
+          "id": "CNF-7",
+          "map_arm": "A customer receives its own account despite an override",
+          "witnesses": [
+            "W4-wire-auth"
+          ]
+        },
+        {
+          "id": "CNF-178",
+          "map_arm": "Changed request target and strict duplicate-member and unsafe-integer refusals",
+          "witnesses": [
+            "W4-wire-auth"
+          ]
+        },
+        {
+          "id": "CNF-196",
+          "map_arm": "Same signup key yields independent handles and both credentials",
+          "witnesses": [
+            "W4-independent-signups"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "operator_listener_hiding",
+      "lifecycle_class": "provisioning",
+      "title": "Customer views and the complete operator route refusal matrix",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_operator_hiding --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-complete-operator-hiding"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-9",
+          "map_arm": "Retry and both episode reads return exact 404 to tenants",
+          "witnesses": [
+            "W4-complete-operator-hiding"
+          ]
+        },
+        {
+          "id": "CNF-74",
+          "map_arm": "Closed operator route matrix stays hidden on the customer listener",
+          "witnesses": [
+            "W4-complete-operator-hiding"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "single_row_claim_race",
+      "lifecycle_class": "crash_and_failover",
+      "title": "A single queued operation awarded to one worker",
+      "command": "python3 tests/postgres/harness.py --phase core --case claims --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "single-queued-claim-race"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-26",
+          "map_arm": "Two concurrent worker claims give one winner on a single queued row",
+          "witnesses": [
+            "single-queued-claim-race"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {
+            "command": "core-probe",
+            "arguments": "",
+            "exit_status": 71,
+            "max_count": 2
+          }
+        ],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "execute_pending",
+            "error": "provider execution for this operation kind is not implemented; only create simulator execution is supported"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "claim",
+            "error": "all configured workers occupied: no permits available"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "claim",
+            "error": "claim acknowledgment lost or rejected; no blind claim retry: claim acknowledgment lost or rejected; no blind claim retry"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "engine_start",
+            "error": "fatal startup: generation advance unacknowledged; no claims"
+          }
+        }
+      ]
+    },
+    {
+      "id": "startup_error_preservation",
+      "lifecycle_class": "crash_and_failover",
+      "title": "Startup classifies a running attempt without replacing its stored error",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_startup --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_startup"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-30",
+          "map_arm": "An existing error survives startup classification with and without a dispatch marker",
+          "witnesses": [
+            "w6_startup"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "w6_startup_observed",
+          "field": "status",
+          "value": "failed",
+          "siblings": {
+            "found": 1
+          }
+        },
+        {
+          "event": "w6_causal_trace",
+          "field": "snapshot.operation.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create",
+            "error": {
+              "kind": "internal",
+              "message": "prior interruption"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "process_restart_before_claim",
+      "lifecycle_class": "crash_and_failover",
+      "title": "A committed queued create survives process death and is later claimed",
+      "command": "python3 tests/postgres/harness.py --phase w5 --case w5_process_death --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w5_process_death"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-33",
+          "map_arm": "Committed operation is still queued and unclaimed after process death",
+          "witnesses": [
+            "w5_process_death"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [
+          {
+            "event": "w5_process_exit",
+            "field": "exit_status",
+            "exit_status": 1
+          },
+          {
+            "event": "w5_process_death_activated",
+            "field": "replacements[].exit_status",
+            "exit_status": 1
+          },
+          {
+            "event": "w5_causal_trace",
+            "field": "replacement_attempts[].exit_status",
+            "exit_status": 1
+          }
+        ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "w5_process_death_activated",
+          "field": "replacements[].connection_check_passed",
+          "value": "false",
+          "siblings": {
+            "exit_status": 1
+          }
+        },
+        {
+          "event": "w5_causal_trace",
+          "field": "replacement_attempts[].connection_check_passed",
+          "value": "false",
+          "siblings": {
+            "exit_status": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "customer_balance_read",
+      "lifecycle_class": "payment_and_funding",
+      "title": "A customer reads balance and commitment totals from a single snapshot",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_balance_snapshot --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-balance-one-snapshot"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-150",
+          "map_arm": "Customer balance reads expose total available and committed amounts",
+          "witnesses": [
+            "W4-balance-one-snapshot"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "lost_create_reply_advice",
+      "lifecycle_class": "provisioning",
+      "title": "An ambiguous create reports that a caller should not retry",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_drop_reply --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-dropped-reply"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-154",
+          "map_arm": "Lost reply produces false retryability and the client guide names the purchase consequence",
+          "witnesses": [
+            "W4-dropped-reply"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "concurrent_customer_admission",
+      "lifecycle_class": "payment_and_funding",
+      "title": "Concurrent balance authorization and the one-satoshi-short refusal",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_concurrent_admission --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-one-satoshi-short",
+        "W4-single-commitment-under-load"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-95",
+          "map_arm": "Exactly one satoshi short with no new operation or provider request",
+          "witnesses": [
+            "W4-one-satoshi-short"
+          ]
+        },
+        {
+          "id": "CNF-163",
+          "map_arm": "Two concurrent creates yield one commitment and one insufficient-balance refusal",
+          "witnesses": [
+            "W4-single-commitment-under-load"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "credential_replacement_receipts",
+      "lifecycle_class": "ledger_audit",
+      "title": "Recovery credential rotation and the same-key refusal",
+      "command": "python3 tests/postgres/harness.py --phase w7 --case w7_credentials --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w7_credentials"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-190",
+          "map_arm": "Recovery rotation revokes old spending access and spending cannot revoke",
+          "witnesses": [
+            "w7_credentials"
+          ]
+        },
+        {
+          "id": "CNF-203",
+          "map_arm": "Same-key revocation returns 409 and receipt table has no issued bearer",
+          "witnesses": [
+            "w7_credentials"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "pay_first_lost_mutation_replies",
+      "lifecycle_class": "provisioning",
+      "title": "Pay-first mutation requests across cut-off replies and restart",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_lnvps_journey.py -k test_cut_off_mutation_reply",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_cut_off_mutation_reply"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-32",
+          "map_arm": "Arrival counts for withheld pay-first mutation replies and restart",
+          "witnesses": [
+            "test_cut_off_mutation_reply"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "pay_first_lost_invoice_reply",
+      "lifecycle_class": "payment_and_funding",
+      "title": "Count every invoice creation request through lost acknowledgement",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_lnvps_journey.py -k test_internal_pilot_paid_loss_without_invoice_reply",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_internal_pilot_paid_loss_without_invoice_reply"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-32",
+          "map_arm": "Invoice request count across the injected error and subsequent resolution",
+          "witnesses": [
+            "test_internal_pilot_paid_loss_without_invoice_reply"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "lost_key_delete_reply",
+      "lifecycle_class": "orphan_cleanup",
+      "title": "Provider request counts through an ambiguous key deletion",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_cleanup_journey.py -k test_cnf387_lost_delete_reply_and_stale_listing",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_cnf387_lost_delete_reply_and_stale_listing"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-32",
+          "map_arm": "Every key delete is counted through the first complete post-loss listing",
+          "witnesses": [
+            "test_cnf387_lost_delete_reply_and_stale_listing"
           ]
         }
       ],

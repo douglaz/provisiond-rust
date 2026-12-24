@@ -233,6 +233,9 @@ def startup(w):
         first=w.start_engine();eventually(lambda:any(e['event']=='dispatch_step_held' and e['operation']==op for e in events(first)))
         w.h.event('w6_interrupted_worker',operation=op,marked=marked,claim=1)
         w.stop_engine();hold.unlink()
+        # CNF-30 (OPS-16): restart classification must retain an existing error in either branch.
+        error=dict(kind='internal',message='prior interruption',retryable=False,details={})
+        w.h.sql(f"UPDATE provisiond.operations SET error='{json.dumps(error)}'::jsonb WHERE id='{op}'")
         w.h.sql(f"INSERT INTO provisiond.recovery_incidents(legacy,id,closed_at) VALUES(true,'{uuid.uuid4()}',clock_timestamp())")
         barrier=w.h.root/'provider/hold-reconciliation';barrier.touch(exist_ok=True)
         second=w.start_engine()
@@ -240,6 +243,7 @@ def startup(w):
         w.h.event('w6_startup_observed',operation=op,found=found,status=w.status(op),closed_marker=True,trace=events(second))
         assert found==1 and w.status(op)==('needs_reconciliation' if marked else 'failed'),'interrupted-running-row classification/count'
         state=snapshot(w,op)
+        assert state['operation']['error']==error, 'CNF-30: startup must preserve the existing error'
         assert state['commitment']['state']==('open' if marked else 'closed')
         assert bool(state['exclusions'])==marked
         assert not orders(w,op),'startup exception must make zero purchases'
@@ -342,7 +346,13 @@ def caller_delete(w):
     assert code==404,'delete ownership authorization must precede body parsing'
     audited(w,value['correlation_id'],verb='delete',outcome='refused',error_kind='not_found',machine_id=None,operation_id=None)
 
-    op=deletion(w,t,machine,'caller-delete-key')
+    # CNF-21: while the engine is stopped, a delete replay has the same response and one row.
+    delete_body={'acknowledge_destruction':True}
+    admitted=w.request('POST',path,delete_body,t,'caller-delete-key',status=202)
+    op=admitted['id']
+    replay=w.request('POST',path,delete_body,t,'caller-delete-key',status=202)
+    rows=w.h.sql(f"SELECT id FROM provisiond.operations WHERE machine_id='{machine}' AND kind='delete'")
+    assert replay==admitted and rows==op, 'CNF-21: delete replay must return its unchanged response and one operation'
     w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
     final=operation_state(w,op)
     assert final['machine']['state']=='deleted' and final['machine']['meter_stopped_at'] is not None
@@ -369,7 +379,7 @@ def caller_delete(w):
     assert not [e for e in external(w,other) if e['stage']=='delete_accepted']
     # The delete's record and its replay's under the same key: accepted, then replayed, never succeeded.
     deletes=[(e['outcome'],e['status'],e['operation_id']) for e in records(verb='delete',machine_id=machine) if e['operation_id']]
-    assert deletes==[('accepted',202,op),('replayed',202,op),('accepted',202,other)],deletes
+    assert deletes==[('accepted',202,op),('replayed',202,op),('replayed',202,op),('accepted',202,other)],deletes
     for e in records(verb='delete',machine_id=machine):
         audited(w,e['correlation_id'],principal=tenant,credential='spending',operation_kind='delete')
     # pvr-t5jj (D-84): a succeeded delete stored before that change holds {"gone": true}. Such a row
@@ -418,12 +428,31 @@ def episodes(w,suffix=''):
     episode=w.h.sql(f"SELECT episode_id FROM provisiond.operations WHERE id='{cleanup}'")
     proof(w,cleanup,delete='reject');cut.unlink();w.wait_status(cleanup,'failed');w.stop_engine()
     stalled=operation_state(w,cleanup);assert stalled['episodes'][0]['state']=='stalled' and stalled['machine']['destroy_committed']==episode
+    # CNF-110: include every stored column, including the original failure.
+    old_sql=f"SELECT row_to_json(o)::text FROM provisiond.operations o WHERE id='{cleanup}'"
+    old_row=w.h.sql(old_sql)
+    assert json.loads(old_row)['error'], 'CNF-110: the failed attempt must have a stored error'
     path=f'/v1/episodes/{episode}/actions/'
     retry_body={'reason':'opaque fixture decision'}
+    # CNF-9: a tenant bearer also gets 404 at the operator listener for all three routes.
+    hidden=[('POST',path+'retry'),('GET',f'/v1/episodes/{episode}'),('GET','/v1/episodes')]
+    for method,target in hidden:
+        refusal=operator(w,target,retry_body if method=='POST' else None,'tenant-episode-probe',
+                         status=404,token=t['spending_token'],method=method)
+        assert refusal['error']['kind']=='not_found', f'CNF-9: operator listener must hide {method} {target}'
+    # The store cannot hold U+0000 in the live request: refuse it as input, before any write.
+    refusal=operator(w,path+'retry',{'reason':'unstorable\0reason'},'episode-nul-key'+suffix,status=400)['error']
+    assert (refusal['kind'],refusal['details'].get('field'))==('invalid_request','/reason'), refusal
+    assert operation_state(w,cleanup)==stalled, 'a refused reason must leave the stalled episode as it was'
     retry_key='episode-retry-key'+suffix
     retry=operator(w,path+'retry',retry_body,retry_key)
-    fresh=retry['current_operation_id'];assert fresh!=cleanup
-    assert operation_state(w,fresh)['operation']['requested_by']=='operator'
+    fresh=retry['current_operation_id']
+    assert fresh!=cleanup, 'CNF-110: retry must create a separate operation'
+    fresh_sql=f"SELECT row_to_json(o)::text FROM provisiond.operations o WHERE id='{fresh}'"
+    pending=json.loads(w.h.sql(fresh_sql))
+    assert pending['requested_by']=='operator' and pending['status']=='queued', 'CNF-110: the fresh operator attempt must be pending'
+    assert pending['request']==retry_body, 'CNF-110: the fresh pending attempt must carry the stated reason'
+    assert w.h.sql(old_sql)==old_row, 'CNF-110: enqueue must leave the entire failed row byte-identical'
     # CNF-25 (API-64/WIR-24): a live receipt replays its episode view and enqueues once.
     assert operator(w,path+'retry',retry_body,retry_key)==retry, 'CNF-25: retry must replay the same episode view'
     attempts=w.h.sql(f"SELECT id FROM provisiond.operations WHERE episode_id='{episode}'")
@@ -431,6 +460,12 @@ def episodes(w,suffix=''):
     # Current suspension is now false. The inherited fence still licenses this retry.
     w.h.sql(f"UPDATE provisiond.tenants SET status='active' WHERE id='{t['tenant_id']}'")
     proof(w,fresh,delete='reject');w.start_engine();w.wait_status(fresh,'failed');w.stop_engine()
+    settled=json.loads(w.h.sql(fresh_sql))
+    assert settled['request'] is None, 'ADR-0005: settlement must purge the reason with the request'
+    assert w.h.sql(old_sql)==old_row, 'CNF-110: execution must leave the entire failed row byte-identical'
+    for retained in (pending['request_summary'], settled['request_summary'], retry,
+                     operator(w,f'/v1/operations/{fresh}',method='GET'), w.events('api'), w.events('engine')):
+        assert retry_body['reason'] not in json.dumps(retained), 'STO-50/ADR-0005: retry prose must stay in the live request'
     before=operation_state(w,fresh)
     kept=operator(w,path+'keep',{'operator_ref':'opref-keep'},'episode-keep-key'+suffix)
     assert kept['state']=='closed' and kept['close_reason']=='kept' and kept['kept_by']=='operator-a'

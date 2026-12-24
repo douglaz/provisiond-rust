@@ -1,5 +1,5 @@
 """F1/F2: opening-rate provenance and permanent operator replay decisions."""
-from datetime import datetime
+from datetime import datetime, timezone
 from fractions import Fraction
 import json
 import math
@@ -201,6 +201,18 @@ def retained_replay(w):
     w.h.event('w6_operator_maximum_horizon',operation=other,retained_until=maximum,
         operator_receipt_expired=True,customer_receipt_live=True,state=live,
         reply=other_reply,nonadmin_override_ignored=True)
+    # CNF-24: account status and billing share a second operator receipt lookup.
+    observed=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    account_path=f"/v1/provider-accounts/{other_t['account']}/actions/"
+    for verb,body in (
+        ('record-status',dict(status='healthy',observed_at=observed,operator_ref='receipt-status')),
+        ('record-billing',dict(kind='payment',currency='USD',amount_minor=1,provider_ref='receipt-billing',
+                               billing_period=None,voids_row_id=None,occurred_at=observed,operator_ref='receipt-billing')),
+    ):
+        path=account_path+verb
+        received=operator(w,path,body,'canonical-'+verb)
+        reordered=dict(reversed(list(body.items())))
+        assert operator(w,path,reordered,'canonical-'+verb)==received, f'CNF-24: {verb} must replay reordered members'
 
 
 

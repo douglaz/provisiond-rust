@@ -93,7 +93,11 @@ def operator_hiding(w):
                 assert code==404 and value['error']['kind']=='not_found','WIR-34 operator routes must return exact 404 to active and pending customers'
     assert w.h.sql(counts)==before and len(w.events('api','http_business_begin'))==begins
     assert len(w.external()['events'])==effects
-    for path in ['/v1/providers','/v1/providers/'+active['account']+'/offers','/v1/balance','/v1/machines','/v1/operations']:
+    # CNF-74: the shared catalogue serves only its customer projection here.
+    catalogue=w.request('GET','/v1/providers',tenant=active)
+    assert [(p['account'],'status' in p) for p in catalogue['providers']]==[(active['account'],False)], (
+        'CNF-74: the customer catalogue must hide unassigned accounts and operator status')
+    for path in ['/v1/providers/'+active['account']+'/offers','/v1/balance','/v1/machines','/v1/operations']:
         w.request('GET',path,tenant=active)
     # Shared customer verbs remain unsupported, rather than hidden as operator verbs.
     w.request('GET','/v1/abuse-cases',tenant=active,status=501)

@@ -480,12 +480,26 @@ def workflow(h,case=None,defect=None):
             t=w.enrol();w.fund(t,'control-tenant')
             (licensing if case=='w4_ack' else overload)(w,t)
             return
+        if case=='w4_concurrent_admission':
+            concurrency_and_resource(w)
+            return
+        if case=='w4_drop_reply':
+            t=w.enrol();w.fund(t,'dropped-reply-tenant');w.start_engine()
+            dropped_reply(w,t)
+            return
         t=w.enrol();other=w.enrol()
+        # CNF-196: enrol() sends the same ignored Idempotency-Key on both signups.
+        assert all(t[field]!=other[field] for field in ('handle','spending_token','recovery_credential')), (
+            'CNF-196: signup must return independent handles and both independent credentials')
+        h.results.append(dict(test='W4-independent-signups',result='pass'))
         assert w.request('GET','/v1/balance',tenant=t,status=403)['error']['kind']=='not_activated'
         deposit,ln,chain=w.fund(t,'tenant-one');w.fund(other,'tenant-two')
         assert t['account']!=other['account']
         body=w.create_body(t)
-        admitted=w.request('POST','/v1/machines',body,t,'workflow-create-1',status=202)
+        admitted=create_replay(w,t,body)
+        if case=='w4_create_replay':
+            wire_auth(w,t,other,admitted['id'],body)
+            return
         op=admitted['id'];assert admitted['status']=='queued' and admitted['kind']=='create_machine'
         balance=w.request('GET','/v1/balance?commitments=true',tenant=t)
         assert balance['committed_sats']==43 and balance['available_sats']==72
@@ -550,6 +564,24 @@ def workflow(h,case=None,defect=None):
     finally:w.close()
 
 
+def create_replay(w,t,body):
+    # CNF-21/22/24: compare the live admission receipts with no engine running.
+    path,key='/v1/machines','workflow-create-1'
+    raw=json.dumps(body).encode()
+    first=w.request('POST',path,tenant=t,key=key,raw=raw,status=202)
+    ids=f"SELECT id FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}'"
+    probes=[('CNF-21',raw,202),
+            ('CNF-22',json.dumps(dict(body,hostname='different')).encode(),409),
+            ('CNF-24',json.dumps(dict(reversed(list(body.items())))).encode(),202)]
+    for item,payload,status in probes:
+        reply=w.request('POST',path,tenant=t,key=key,raw=payload,status=status)
+        expected=first if status==202 else 'idempotency_mismatch'
+        observed=reply if status==202 else reply['error']['details']['reason']
+        assert observed==expected and w.h.sql(ids)==first['id'], f'{item}: create receipt must leave exactly its original operation'
+    w.h.results.append(dict(test='W4-create-admission-replay',result='pass'))
+    return first
+
+
 def wire_auth(w,t,other,op,body):
     # API-7: auth and pending precede even malformed JSON/key validation.
     assert w.request('POST','/v1/machines',raw=b'{',status=401)['error']['kind']=='authentication'
@@ -558,6 +590,10 @@ def wire_auth(w,t,other,op,body):
     assert bad['error']['details']=={}
     for raw in [b'{"x":{"n":1,"n":2}}',b'{"amount_sats":1.0}',b'{"amount_sats":1e1}',b'{"amount_sats":9007199254740992}',b'\xff']:
         w.request('POST','/v1/deposits',tenant=t,key='strict-json-test',raw=raw,status=400)
+    # CNF-178: use a known field, so schema validation cannot hide a duplicate parser bug.
+    for raw in (b'{"amount_sats":1,"amount_sats":1}',b'{"amount_sats":9007199254740993}'):
+        code,_,_=http(w.h.ports[4],'POST','/v1/deposits',token=t['spending_token'],key='strict-json-test',raw=raw)
+        assert code==400, 'CNF-178: duplicate members and integers above 2^53 must be refused'
     value=dict(body,acknowledge_purchase=False,z_unknown=True)
     assert w.request('POST','/v1/machines',value,t,'least-pointer-test',status=400)['error']['details']['field']=='/acknowledge_purchase'
     w.request('OPTIONS','/v1/machines',status=200)
@@ -933,7 +969,21 @@ def concurrency_and_resource(w):
         responses=[f.result(timeout=8) for f in requests]
     assert sorted(r[0] for r in responses)==[202,402],responses
     op=next(r[1]['id'] for r in responses if r[0]==202)
-    assert h.sql(f"SELECT sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id='{t['tenant_id']}' AND state='open'")=='80'
+    # CNF-163: the losing request must be refused for balance and reserve nothing.
+    refusal=next(r[1]['error']['kind'] for r in responses if r[0]==402)
+    reserve=h.sql(f"SELECT count(*)||':'||sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id='{t['tenant_id']}'")
+    assert (refusal,reserve)==('insufficient_balance','1:80'), 'CNF-163: expect one commitment and one insufficient balance refusal'
+    h.results.append(dict(test='W4-single-commitment-under-load',result='pass'))
+    # CNF-95: the first 80-sat reserve leaves 35 sats. This shorter runway costs 36 sats.
+    requests_before=sum(e['stage']=='request_received' for e in w.external()['events'])
+    refused=w.request('POST','/v1/machines',dict(body,runway_seconds=1600),t,'one-satoshi-short',status=402)['error']
+    details=refused['details']
+    remaining_ops=h.sql(f"SELECT id FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}'")
+    requests_after=sum(e['stage']=='request_received' for e in w.external()['events'])
+    assert (refused['kind'], details['available_sats'], details['required_sats'], remaining_ops, requests_after)==(
+        'insufficient_balance',35,36,op,requests_before), 'CNF-95: one satoshi short must enqueue no operation and send no provider request'
+    h.results.append(dict(test='W4-one-satoshi-short',result='pass'))
+    if w.case=='w4_concurrent_admission':return
     w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
     # Configure exactly one healthy account, so both new assignments are automatic.
     h.sql("UPDATE provisiond.provider_account_status SET status='account_unreachable' WHERE provider_account='sim-b'")

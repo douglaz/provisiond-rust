@@ -398,7 +398,13 @@ def claims(h,defect=None):
     op=enqueue(h,'claims','claims')
     p=core_probe(h,defect)
     p.command('engine_start')
-    a=p.command('claim')['value'];assert a['id']==op and a['number']==1
+    # CNF-26 (OPS-5): both workers race for the same single queued row.
+    raced=p.command('claim_race')['value']['claims']
+    winners=[claim for claim in raced if claim is not None]
+    assert [(claim['id'],claim['number']) for claim in winners]==[(op,1)] and raced.count(None)==1, (
+        'CNF-26: exactly one worker may claim the only queued operation')
+    a=winners[0]
+    h.results.append(dict(test='single-queued-claim-race',result='pass'))
     assert command(p,'defer',a)['value']['affected']
     time.sleep(.06)
     b=p.command('claim')['value'];assert b['id']==op and b['number']==2
@@ -811,3 +817,15 @@ def schema_constraints(h):
     assert h.sql("SELECT count(*) FROM pg_constraint WHERE contype='f' AND conrelid IN ('provisiond.ledger_entries'::regclass,'provisiond.deposits'::regclass) AND confrelid='provisiond.tenants'::regclass")=='0'
     assert h.sql("SELECT pg_has_role('migrator','pg_read_all_stats','member') OR pg_has_role('migrator','stats_reader','member')")=='f'
     h.results.append(dict(test='schema-retention-constraints',result='pass'))
+    # CNF-107 (STO-17): try both duplicate ownership routes at the storage boundary.
+    insert="INSERT INTO provisiond.machines(tenant_id,provider_account,external_id,offer_id,kind,state,billing_unit_seconds)"
+    for tenant in ('original-owner','other-owner'):
+        try:
+            h.sql(f"BEGIN; {insert} VALUES('original-owner','ownership-account','ownership-resource','offer','virtual','deleted',0); "
+                  f"{insert} VALUES('{tenant}','ownership-account','ownership-resource','offer','virtual','running',0); ROLLBACK;",role='migrator')
+        except AssertionError as error:
+            assert str(error).startswith('psql exited 3:') and 'machines_provider_account_external_id_key' in str(error), (
+                f'CNF-107: unexpected storage error for duplicate external identity under {tenant}')
+        else:
+            raise AssertionError(f'CNF-107: the store must reject duplicate external identity for {tenant}')
+    h.results.append(dict(test='provider-machine-identity-unique',result='pass'))

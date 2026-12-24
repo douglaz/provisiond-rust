@@ -2,32 +2,9 @@
 
 M16d serves the P1 scenario batches. The checklist pin is
 `8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc`.
-The evidence compiler recorded 12 simulator scenarios on clean commit
-`73452d33bec212fe6ef94ac1f076241b54dcf8f1` using PostgreSQL 18.6 and Rust 1.97.1.
-All 12 exited 0. The run began
-`2026-12-24T09:56:32Z` and finished `2026-12-24T10:20:30Z` in UTC.
-The [compiler manifest](runs/m16d-batch1/manifest.json) and the record of each scenario are in
-`evidence/runs/m16d-batch1/`. The manifest SHA-256 is
-`de476246594943f4e89c1fe0addecf9a6c2ecc22b8111a6c5ddc5213e55a61ff`.
-
-| Compiler scenario | Result | Exit | Wall s |
-|---|---|---:|---:|
-| `ambiguous_delete_reconciliation` | pass | 0 | 118.888 |
-| `channel_search_reconciliation` | pass | 0 | 103.802 |
-| `offline_release_and_migrations` | pass | 0 | 125.370 |
-| `operation_retention` | pass | 0 | 171.297 |
-| `operator_operation_retention` | pass | 0 | 129.103 |
-| `operator_replay_after_retirement` | pass | 0 | 103.429 |
-| `operator_resolution_and_pagination` | pass | 0 | 119.961 |
-| `retired_create_target` | pass | 0 | 126.073 |
-| `retired_delete_target` | pass | 0 | 113.026 |
-| `startup_generation_fence` | pass | 0 | 118.825 |
-| `termination_episodes` | pass | 0 | 100.537 |
-| `unrecorded_account_inventory` | pass | 0 | 105.954 |
-
-The run supports 9 of 213 required items in full. Thirty-four items remain partial by name,
-114 remain partial through a cited requirement and 56 have no recorded run.
-[Current checklist counts](../docs/open-items.md).
+The [current recording](runs/m16d-batch2/manifest.json) repeats all twelve batch 1 scenarios.
+The clauses below describe the baseline recorded for batch 1. See the
+[batch 2 evidence](m16d-batch2.md) and [current checklist counts](../docs/open-items.md).
 
 ## CNF-21
 

@@ -44,7 +44,10 @@ PROMOTION = "recovery_promotion_and_close"  # all of W7: one child for each case
 LATE_POLL = "w7_lossy_late_poll"  # the child that holds a poll until its time limit
 MULTI_PROVIDER = "multi_provider_selection"  # a journey of the harness, whose manifest holds its report
 FIRST_BATCH = {f"CNF-{n}" for n in (25, 35, 88, 89, 93, 103, 109, 158, 368)}
-SCENARIO_COUNT = 38
+SECOND_BATCH = {f"CNF-{n}" for n in (
+    7, 9, 21, 24, 26, 30, 33, 59, 74, 95, 107, 110, 150, 154, 178, 190, 196, 203,
+)}
+SCENARIO_COUNT = 50
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -118,9 +121,11 @@ class HarnessPath:
     @staticmethod
     @functools.lru_cache(maxsize=None)
     def inventory() -> dict:
-        """The case lists and the W5 and W6 case handlers, as the harness itself builds them on import."""
-        script = "import json, w5, w6, w7, journey; print(json.dumps({" \
+        """Case lists and handlers as the harness itself builds them on import."""
+        script = "import json, w4_regressions, w5, w6, w7, journey; print(json.dumps({" \
                  "**{m.__name__: list(m.CASES) for m in (w5, w6, w7, journey)}, " \
+                 "'workflow': list(w4_regressions.CASES), " \
+                 "'workflow_handlers': {n: [f.__module__, f.__name__] for n, f in w4_regressions.CASES.items()}, " \
                  "'steps': {case: [s.__name__ for s in steps] for case, steps in journey.CASES.items()}, " \
                  "'handlers': {n: [f.__module__, f.__name__] for m in (w5, w6) for n, f in m.SCENARIOS.items()}}))"
         env = {**os.environ, "PROVISIOND_HARNESS_ROOT": "/example-root", "PROVISIOND_HARNESS_UNIT": "example.service",
@@ -193,6 +198,8 @@ class HarnessPath:
             case = self.value(node.slice, scope, module)
             if isinstance(node.value, ast.Name) and node.value.id == "SCENARIOS":
                 return self.inventory()["handlers"].get(case)
+            if isinstance(node.value, ast.Name) and node.value.id == "CASES" and module == "workflow":
+                return self.inventory()["workflow_handlers"].get(case)
             handlers = zip(node.value.keys, node.value.values) if isinstance(node.value, ast.Dict) else ()
             return next((self.target(handler, scope, module) for key, handler in handlers
                          if self.value(key, scope, module) == case), None)
@@ -572,12 +579,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 213, "simulator_provable_required_first": 213, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 9, "partial": 148, "partial_named": 34,
-            "partial_cited": 114, "unrecorded": 56, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 27, "partial": 137, "partial_named": 33,
+            "partial_cited": 104, "unrecorded": 49, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
             "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 157, "partial_named": 43,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 164, "partial_named": 60,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
 
@@ -666,7 +673,7 @@ class RealRepository(unittest.TestCase):
         self.assertIn("CNF-56", scenarios["connection_checks"].claims)
         self.assertEqual(scenarios["meter_quarantine_reporting"].claims, ())
         self.assertEqual([s.id for s in scenarios.values() if "CNF-386" in s.claims], [CANARY])
-        self.assertEqual(set(scenarios.whole_items), FIRST_BATCH)
+        self.assertEqual(set(scenarios.whole_items), FIRST_BATCH | SECOND_BATCH)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
@@ -1651,11 +1658,13 @@ class Accounting(RepoCase):
         self.compile()
 
     def test_count_drift_between_documents_is_reported(self) -> None:
+        named = len(ec.load_universe(self.root).required["partial_named"])
         for name, old, new in (
                 (ec.LAUNCH_GATE, "213 of the 213 required first", "212 of the 213 required first"),
                 (ec.LAUNCH_GATE, "12 of the 12 added since", "11 of the 12 added since"),
                 (ec.LAUNCH_GATE, "No item is demonstrated as a whole.", "1 item is demonstrated as a whole."),
-                (ec.OPEN_ITEMS, "a recorded run shows some of it | 43 |", "a recorded run shows some of it | 42 |"),
+                (ec.OPEN_ITEMS, f"a recorded run shows some of it | {named} |",
+                 f"a recorded run shows some of it | {named - 1} |"),
                 (ec.OPEN_ITEMS, "the map says that of\nnone.", "the map says that of\n2."),
                 (ec.OPEN_ITEMS, "## The 213 required first", "## The 214 required first"),
                 (ec.OPEN_ITEMS, "CNF-1, CNF-2, CNF-3,", "CNF-1, CNF-2,")):
@@ -1669,12 +1678,12 @@ class Accounting(RepoCase):
     def test_status_drift_from_the_map_is_reported(self) -> None:
         open_items = self.root / ec.OPEN_ITEMS
         text = open_items.read_text()
-        # CNF-8, which the map does not name, listed as named; and CNF-55, which it does, listed as open.
-        edit(open_items, "CNF-55, CNF-56,", "CNF-8, CNF-56,")
-        edit(open_items, "\nCNF-8, CNF-9,", "\nCNF-55, CNF-9,")
+        # CNF-8 is promoted to named and CNF-55 is demoted to cited-only in this fixture.
+        edit(open_items, "CNF-55,\nCNF-56,", "CNF-8,\nCNF-56,")
+        edit(open_items, "\nCNF-8, CNF-23,", "\nCNF-55, CNF-23,")
         self.assertIn("CNF-8:", self.refused("status_drift", self.compile))
         open_items.write_text(text)
-        edit(open_items, "\nCNF-8, CNF-9,", "\nCNF-56, CNF-9,")
+        edit(open_items, "\nCNF-8, CNF-23,", "\nCNF-56, CNF-23,")
         self.refused("duplicate_cnf", self.compile)
         open_items.write_text(text)
         # The state in the map is the map's: a run cannot change it, and an unbuilt item has none.
@@ -1734,7 +1743,7 @@ class Accounting(RepoCase):
         path.write_text(text.replace(known, other))
         self.assertEqual(self.check()[2].count("error["), 1)
         sample = next(line for line in text.splitlines() if line.startswith("| CNF-22 |"))
-        ranged = sample.replace("| CNF-22 |", "| CNF-8–9/23 |", 1)
+        ranged = sample.replace("| CNF-22 |", "| CNF-10–11/23 |", 1)
         path.write_text(f"{text.rstrip()}\n{ranged}\n{ranged}\n")
         self.assertEqual(self.check()[2].count("error[status_drift]"), 3)
         path.write_text(text)
@@ -1760,13 +1769,13 @@ class Accounting(RepoCase):
         path = self.root / ec.CONFORMANCE_MAP
         original = path.read_text()
         sample = next(line for line in original.splitlines() if line.startswith("| CNF-22 |"))
-        ranged = sample.replace("| CNF-22 |", "| CNF-8–9/23 |", 1)
+        ranged = sample.replace("| CNF-22 |", "| CNF-10–11/23 |", 1)
         path.write_text(f"{original.rstrip()}\n{ranged}\n")
         universe = ec.load_universe(self.root)
-        for cid in ("CNF-8", "CNF-9", "CNF-23"):
-            self.assertEqual(universe.rows_for(cid)[-1].requirement, "CNF-8–9/23")
+        for cid in ("CNF-10", "CNF-11", "CNF-23"):
+            self.assertEqual(universe.rows_for(cid)[-1].requirement, "CNF-10–11/23")
         self.assertEqual({finding.subject for finding in universe.map_drift},
-                         ec.EXISTING_MAP_DRIFT.keys() | {"CNF-8", "CNF-9", "CNF-23"})
+                         ec.EXISTING_MAP_DRIFT.keys() | {"CNF-10", "CNF-11", "CNF-23"})
 
     def test_malformed_map_status_and_broken_evidence_link_are_refused(self) -> None:
         path = self.root / ec.CONFORMANCE_MAP
@@ -1933,6 +1942,23 @@ class RecordedRuns(RepoCase):
         self.assertEqual(unit, [*self.scenario(CANARY)["command"].split(), "-v"])
         # Settings that skip tests or strip the harness's assertions never reach it.
         self.assertFalse({"PROVISIOND_BLOCKING_UNITS", "PYTHONOPTIMIZE"} & env.keys())
+
+    def test_recording_masks_loopback_and_keeps_exact_command_rules(self) -> None:
+        from copy import deepcopy
+        exits = deepcopy(self.scenario(ISOLATION)["expected_nonzero_exits"])
+        exits["commands"].append({"command": "psql", "arguments": "-h <loopback>", "exit_status": 3})
+        self.edit_scenario(ISOLATION, expected_nonzero_exits=exits)
+        self.head = commit(self.root)
+        command = {"command": ["psql", "-h", ec.FIXTURE_LOOPBACK], "exit_status": 3}
+        url = {"command": ["curl", f"http://{ec.FIXTURE_LOOPBACK}:25500/v1/balance"], "exit_status": 0}
+        manifest = self.run_scenarios(FakeExecutor(self, commands=[command, url]), ISOLATION)
+        archived = (manifest.parent / f"{ISOLATION}.raw.json").read_text()
+        self.assertNotIn(ec.FIXTURE_LOOPBACK, archived, "the archived command must mask its literal address")
+        self.assertIn(ec.ARCHIVED_LOOPBACK, archived, "the archive must retain the loopback argument marker")
+        self.assertEqual(self.compile(manifest)["status"], "pass")
+        different = {**command, "command": ["psql", "-h", "another-fixture"]}
+        self.refused_run("nonzero_exit", FakeExecutor(self, commands=[different]), ISOLATION, ignore=manifest,
+                         output_dir=Path("evidence/runs/other-address"))
 
     def test_failing_command_leaves_no_manifest(self) -> None:
         self.refused_run("nonzero_exit", FakeExecutor(self, status=1))
@@ -2775,11 +2801,12 @@ class RecordedRuns(RepoCase):
         declared = {name: replies for name, replies in declared.items() if replies}
         # W5 has a probe too, but reads no refusal from it.
         self.assertEqual({name: len(replies) for name, replies in declared.items()}, {
-            COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 14, "startup_lock_loss": 5, ISOLATION: 2})
-        # Every part of a text is one of the store's or engine's own, or comes from PostgreSQL and its driver.
+            COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 14, "startup_lock_loss": 5, ISOLATION: 2,
+            "single_row_claim_race": 4})
+        # Each fragment comes from the product, its dependencies or PostgreSQL.
         source = "".join(path.read_text() for folder in ("src/store", "src/engine.rs") for path in (
             sorted((ROOT / folder).glob("*.rs")) or [ROOT / folder]))
-        outside = {"deadline has elapsed", "db error", "ERROR", "FATAL", "SQLSTATE 28P01",
+        outside = {"deadline has elapsed", "no permits available", "db error", "ERROR", "FATAL", "SQLSTATE 28P01",
                    "permission denied for schema store_guard", 'password authentication failed for user "app"',
                    "canceling statement due to statement timeout", "canceling statement due to lock timeout"}
         for name, replies in declared.items():

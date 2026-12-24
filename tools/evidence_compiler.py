@@ -215,7 +215,7 @@ ROUTE_RE = re.compile(
     r"|address-resolution|balance|recovery)(?:/[\w{}:-]+)*/?"
 )
 # What stands for a directory in published text: the harness's own placeholders, and a route's {name}.
-PLACEHOLDER_RE = re.compile(r"<(?:run-dir|repo|redacted)>|(?<=/)\{\w+\}")
+PLACEHOLDER_RE = re.compile(r"<(?:run-dir|repo|redacted|loopback)>|(?<=/)\{\w+\}")
 # A slash that starts a path: anywhere but inside a word or a relative path, or before an SQL comment's star.
 ABSOLUTE_PATH_RE = re.compile(r"(?<![\w./*~])/(?!\*\s)[^\s\"'<>|,;()\[\]?#]+")
 URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://([^\s/?#\"'<>]*)([^\s\"'<>]*)")
@@ -251,6 +251,8 @@ CODE_NAMES = frozenset({
     "snapshot.operation.status", "state.operation.status",
 })
 IPV4_RE = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\d|\.\d)")
+FIXTURE_LOOPBACK = str(ipaddress.IPv4Address(0x7F000001))
+ARCHIVED_LOOPBACK = "<loopback>"
 IPV6_RE = re.compile(r"(?<![\w:.])[0-9a-f:]*:[0-9a-f]*:[0-9a-f:.]*(?!\w)", re.I)
 PRIVATE_PATTERNS = (
     ("a filesystem path in a flag", re.compile(r"(?<![\w-])-{1,2}[A-Za-z]+/[^\s/]+/")),
@@ -399,6 +401,17 @@ def redact_private(obj: Any) -> Any:
         whole = isinstance(value, str) and scan_private({key: value}, "")
         result[name] = REDACTED if whole else redact_private(value)
     return result
+
+
+def replace_archive_text(value: Any, old: str, new: str) -> Any:
+    """Rewrite one literal in the archival representation and restore it for validation."""
+    if isinstance(value, str):
+        return value.replace(old, new)
+    if isinstance(value, list):
+        return [replace_archive_text(item, old, new) for item in value]
+    if isinstance(value, dict):
+        return {key: replace_archive_text(item, old, new) for key, item in value.items()}
+    return value
 
 
 # --- Verdicts and provenance ------------------------------------------------------------------
@@ -1771,6 +1784,7 @@ def load_scenario(raw: Any, label: str, universe: ChecklistUniverse) -> Scenario
             except ValueError:
                 raise fail("invalid_schema", f"{label}: {field_name}: malformed arguments") from None
             fault = nonzero_exit(record["exit_status"], f"{label} {field_name}") if keys else TIMEOUT
+            arguments = arguments.replace(ARCHIVED_LOOPBACK, FIXTURE_LOOPBACK)
             rule = CommandRule(child_of(field_name, record), command, arguments, fault, count, until)
             if any((rule.child, rule.command, rule.arguments, rule.fault) == (
                     known.child, known.command, known.arguments, known.fault) for known in rules):
@@ -2057,6 +2071,8 @@ def raw_run_records(
     `private`: the run as written, before its private strings are redacted.
     """
     check_keys(raw, RAW_RUN_FIELDS, set(), label)
+    if not private:
+        raw = replace_archive_text(raw, ARCHIVED_LOOPBACK, FIXTURE_LOOPBACK)
     issues = [] if private else scan_private(raw, label)
     for key, expected in (("schema_version", SCHEMA_VERSION), ("kind", RAW_KIND), ("scenario_id", scenario.id),
                           ("command", scenario.command), ("exit_status", 0), ("clean_tree", True),
@@ -2992,7 +3008,8 @@ def run_scenarios(
         # The original is checked first, so that redacting it cannot hide a contradiction.
         records, other = raw_run_records(raw, scenario, "raw run", head=head, spec_commit=spec_commit, private=True)
         name = f"{scenario.id}.raw.json"
-        digest = hashlib.sha256(dump_json(stage / name, redact_private(raw)).encode()).hexdigest()
+        archived = replace_archive_text(redact_private(raw), FIXTURE_LOOPBACK, ARCHIVED_LOOPBACK)
+        digest = hashlib.sha256(dump_json(stage / name, archived).encode()).hexdigest()
         text = dump_json(stage / f"{scenario.id}.json", {
             "schema_version": SCHEMA_VERSION,
             "kind": ARTIFACT_KIND,

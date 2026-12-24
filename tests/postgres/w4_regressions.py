@@ -611,6 +611,9 @@ def balance_snapshot(w):
     tenant = funded(w, 'balance-snapshot')
     path = '/v1/balance?commitments=true'
     before = w.request('GET', path, tenant=tenant)
+    # CNF-150: read the independently funded balance before making any purchase request.
+    assert (before['balance_sats'], before['available_sats'], before['committed_sats']) == (115, 115, 0), (
+        'CNF-150: funded balance and available must be visible before a purchase')
     assert before['commitments'] == []
     port = w.h.ports[4]
     token = tenant['spending_token']
