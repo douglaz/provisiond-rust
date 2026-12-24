@@ -869,6 +869,11 @@ pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
             && d["max_rate_outage_seconds"].as_i64().is_some_and(|n| n > 0),
         "invalid margin/outage configuration"
     );
+    // OVR-19/LDG-76: omitted means false. Any other value than a boolean refuses startup.
+    ensure!(
+        d.get("bitcoin_direct").is_none_or(Value::is_boolean),
+        "invalid bitcoin_direct declaration"
+    );
     ensure!(
         d.get("traffic_bound").is_none_or(|map| map.is_null()
             || map.as_object().is_some_and(|entries| entries

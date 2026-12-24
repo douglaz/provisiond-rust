@@ -733,6 +733,17 @@ fn dom16_disabled_account_keeps_read_and_delete_capabilities() {
     config["capabilities"][1] = json!("unknown");
     assert!(engine_descriptor("lab", &config).is_err());
     config["capabilities"][1] = json!("provision_virtual");
+    // OVR-19 (LDG-76): the bitcoin_direct declaration is a boolean, and may be omitted.
+    for (declared, accepted) in [
+        (json!(true), true),
+        (json!(false), true),
+        (json!("true"), false),
+        (Value::Null, false),
+    ] {
+        config["bitcoin_direct"] = declared;
+        assert_eq!(engine_descriptor("lab", &config).is_ok(), accepted);
+    }
+    config.as_object_mut().unwrap().remove("bitcoin_direct");
     config["allow_orders"] = json!("false");
     assert!(engine_descriptor("lab", &config).is_err());
     config.as_object_mut().unwrap().remove("allow_orders");

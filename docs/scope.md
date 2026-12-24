@@ -90,9 +90,10 @@ The operator listener records provider invoices, payments and voids and reads ea
 account's billing: derived balance, accrual by UTC month, deployment headroom against
 an optional stated `held_sats`, and every retained pay-first order's attribution.
 With stated holdings the engine sets the stored solvency halt on any valued shortfall.
-It can clear it only when every currency is valued and forward exposure is provably empty.
-The general LDG-20 stress calculation remains open (pvr-6x0m). A passing subtotal with
-outstanding exposure preserves the previous verdict. See [D-122](decisions.md#d-122-stored-verdicts-and-cut-off-evidence).
+The check includes LDG-76's forward stress term for each account the operator declares
+`bitcoin_direct`. Only a complete passing check lifts the halt; an undeclared account or a
+missing input preserves the previous verdict. See [D-122](decisions.md#d-122-stored-verdicts-and-cut-off-evidence)
+and [D-124](decisions.md#d-124-allowed-repeats-and-the-forward-stress-term).
 The record verb's wire-range refusal holds against the
 snapshot it reads; a later funding credit or engine cost can still push a value out of range,
 and the read then fails closed. The engine raises six named

@@ -16,6 +16,11 @@ def summary(w):
     return event
 
 
+def declare(w):
+    """OVR-19/LDG-76: a complete check needs every configured account declared."""
+    w.h.sql("UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{\"bitcoin_direct\":true}'")
+
+
 @iteration_only
 class StoredVerdicts(unittest.TestCase):
     def test_retired_invoice_preserves_halt(self):
@@ -23,6 +28,7 @@ class StoredVerdicts(unittest.TestCase):
         with cleanup_workflow() as w:
             h, tenant = w.h, w.enrol()
             w.stop_engine()
+            declare(w)
             order = h.sql(f"""WITH retired AS (
                 INSERT INTO provisiond.pay_first_orders(operation_id,tenant_id,provider_account,native_currency)
                 VALUES(gen_random_uuid(),'{tenant['tenant_id']}','sim-b','USD') RETURNING operation_id)
@@ -100,10 +106,11 @@ class StoredVerdicts(unittest.TestCase):
             self.assertEqual(summary(w)['meter_quarantines'], 'none')
 
     def test_short_then_unrated_then_covered(self):
-        # LDG-20/40/75, WIR-15. No balances or future obligations. One recorded USD payable.
+        # LDG-20/40/75/76, WIR-15. No balances. One recorded USD payable of 20 sats, stressed by 4.
         with cleanup_workflow() as w:
             h, tenant = w.h, w.enrol()
             w.stop_engine()
+            declare(w)
             deposit = w.request('POST', '/v1/deposits', dict(amount_sats=60), tenant, 'restart-initial')
             path = '/v1/deposits/' + deposit['id']
 
@@ -128,7 +135,7 @@ class StoredVerdicts(unittest.TestCase):
             eventually(lambda: view()['lightning']['cancelled'])
             w.stop_engine()
             h.sql("UPDATE provisiond.rates SET available=false WHERE currency='USD'")
-            w.restart_api(dict(PARAMETERS, held_sats=20))
+            w.restart_api(dict(PARAMETERS, held_sats=24))
 
             def refused(key):
                 error = w.request('POST', '/v1/deposits', dict(amount_sats=60), tenant, key, status=503)['error']

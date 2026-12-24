@@ -8422,3 +8422,53 @@ case and `bash tools/check.sh` also exited 0.
 
 [Maintenance evidence](../evidence/m16-maintenance.md) records the reached failure,
 the corrected native-cost run and the migration case.
+
+### D-124. Allowed repeats and the forward stress term
+
+**OPS-12, ADR-0059 and CNF-32.** The pinned
+[OPS-12](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/03-operation-lifecycle.md#L336)
+lets the system repeat two requests after a lost reply. The mutation paths were read against that
+closed list:
+
+| Request | After a lost reply |
+|---|---|
+| Cancel an unsettled Lightning invoice | The flag stays unset, so the next funding pass, or the next API process, names the same invoice again. Allowed. |
+| Delete a temporary key in the account sweep | Not repeated in that pass. The next complete pass lists the account again and may name the same store-bound registration identifier. Allowed. An account that names keys only by fingerprint gets no sweep deletion. |
+| Delete the create's own key after a known rejection | One request, which may name a fingerprint. Only the sweep can repeat it, by registration identifier. |
+| Order, key registration, pay-first invoice request, renewal change, machine delete | One request. The operation waits in `needs_reconciliation`, and a restart reads only. |
+
+The code already matched the list, so this closes `pvr-a6ct` without a change of behaviour. The new
+journey counts requests as they arrive at the fixtures, by kind and identifier. Counted under the
+earlier rule, the repeated cancellation is a violation. CNF-32 also names an attachment release and
+a power call. This prototype can send neither, so the item stays partial.
+
+**LDG-76, OVR-19, ADR-0060 and CNF-311.** This replaces D-122's rule that only an empty deployment
+can clear a halt. `payables::coverage` adds
+[LDG-76](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L2260)'s
+term for each account whose descriptor holds `bitcoin_direct: true`, from the same snapshot as the
+payables. Amounts are checked 128-bit integers, rounded up once per part. An overflow makes the
+check incomplete and requires more than any held amount.
+
+The specification leaves these open. Each takes the reading that asks for more cover or keeps the
+check incomplete:
+
+- A currency that a stored listing, a machine or an unsettled create names must be valued, even if
+  no customer balance can reach it now.
+- A retired pay-first order whose invoice can still be paid, and a provider machine that no row
+  records, keep the check incomplete, as they did under D-122.
+- A margin or haircut that a record does not state counts as zero and keeps the check incomplete.
+  A setup fee that cannot be read counts as a fee.
+- An open commitment that names no machine or create keeps the check incomplete.
+
+The check runs when it did before: in each reconciliation alarm pass with stated holdings.
+
+**Lean comparison.** `ldg76_stress_mirrors_the_lean_model` holds 16 rows computed on Lean 4.30.0 by
+the pinned text of `ceilDiv`, `stressNum`, `stressDen`, `payableStress` and `balanceStress` in
+`tools/formal/Provisiond/Payables.lean`. They include a zero and a negative payable, BTC prices, a
+zero margin for a setup fee, an amount at the wire's integer limit and LDG-76's worked example.
+
+**Runs.** PostgreSQL 18.6, Rust 1.97.1. On `76d1e20`, before the term existed, each of the three
+journeys, run as `python3 -m unittest -v test_solvency_journey.SolvencyJourneyTests.<name>` with
+`PYTHONPATH=tests/postgres`, exited 1 at its coverage figure: 1,200,000 where 1,253,885 is needed,
+or 160 where 189 is needed. With the term, the same three commands exited 0. The
+[evidence record](../evidence/repeats-and-stress.md) lists the witness of each clause.
