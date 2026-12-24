@@ -8482,6 +8482,7 @@ On `f59482c`:
 | `bash tools/iteration.sh --jobs 3` | 1 | `check.sh` and the iteration phase passed. One of 192 unit and journey tests, `test_kill_after_the_order`, stopped at the 250 ms checkout bound during engine startup. The repeated discovery command exited 0. |
 | `bash tools/postgres.sh --jobs 1` | 1 | 11 of 12 phases passed. W6 stopped in `w6_credential_stop`, which allows 20 s for two more passes of an account; each took 8 to 10 s beside the iteration suite. The W6 phase alone then exited 0. |
 
-Neither failed case states holdings, so neither computes coverage. The evidence compiler removes
-`PROVISIOND_LEAN_TOOLCHAIN` before each scenario, and a rebuild then stops. The recording supplied
-the shell's own value through a Cargo `[env]` table outside the repository.
+Neither failed case states holdings, so neither computes coverage. The evidence compiler then removed
+`PROVISIOND_LEAN_TOOLCHAIN` before each scenario, which stopped a rebuild. The recording supplied
+the shell's own value through a Cargo `[env]` table outside the repository. The compiler now keeps
+that variable (`pvr-jo0w`).
