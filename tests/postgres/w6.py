@@ -455,8 +455,13 @@ def episodes(w,suffix=''):
     assert w.h.sql(old_sql)==old_row, 'CNF-110: enqueue must leave the entire failed row byte-identical'
     # CNF-25 (API-64/WIR-24): a live receipt replays its episode view and enqueues once.
     assert operator(w,path+'retry',retry_body,retry_key)==retry, 'CNF-25: retry must replay the same episode view'
-    attempts=w.h.sql(f"SELECT id FROM provisiond.operations WHERE episode_id='{episode}'")
-    assert set(attempts.splitlines())=={cleanup,fresh}, 'CNF-25: retry must enqueue a single attempt'
+    attempts=f"SELECT row_to_json(o)::text FROM provisiond.operations o WHERE episode_id='{episode}' ORDER BY id"
+    rows=w.h.sql(attempts)
+    assert {json.loads(row)['id'] for row in rows.splitlines()}=={cleanup,fresh}, 'CNF-25: retry must enqueue a single attempt'
+    before_retry=operation_state(w,fresh)
+    conflict=operator(w,path+'retry',{'reason':'a different decision'},retry_key,status=409)['error']
+    assert conflict['details'].get('reason')=='idempotency_mismatch', 'CNF-22: changed retry reason must conflict at the receipt'
+    assert w.h.sql(attempts)==rows and operation_state(w,fresh)==before_retry, 'CNF-22: changed retry must leave the attempts and episode unchanged'
     # Current suspension is now false. The inherited fence still licenses this retry.
     w.h.sql(f"UPDATE provisiond.tenants SET status='active' WHERE id='{t['tenant_id']}'")
     proof(w,fresh,delete='reject');w.start_engine();w.wait_status(fresh,'failed');w.stop_engine()
@@ -467,14 +472,19 @@ def episodes(w,suffix=''):
                      operator(w,f'/v1/operations/{fresh}',method='GET'), w.events('api'), w.events('engine')):
         assert retry_body['reason'] not in json.dumps(retained), 'STO-50/ADR-0005: retry prose must stay in the live request'
     before=operation_state(w,fresh)
-    kept=operator(w,path+'keep',{'operator_ref':'opref-keep'},'episode-keep-key'+suffix)
+    keep_key='episode-keep-key'+suffix
+    kept=operator(w,path+'keep',{'operator_ref':'opref-keep'},keep_key)
     assert kept['state']=='closed' and kept['close_reason']=='kept' and kept['kept_by']=='operator-a'
-    assert operator(w,path+'keep',{'operator_ref':'opref-keep'},'episode-keep-key'+suffix)==kept
+    assert operator(w,path+'keep',{'operator_ref':'opref-keep'},keep_key)==kept
+    kept_state,kept_attempts=operation_state(w,fresh),w.h.sql(attempts)
+    conflict=operator(w,path+'keep',{'operator_ref':'different-keep-reference'},keep_key,status=409)['error']
+    assert conflict['details'].get('reason')=='idempotency_mismatch', 'CNF-22: changed keep reference must conflict at the receipt'
+    assert operation_state(w,fresh)==kept_state and w.h.sql(attempts)==kept_attempts, 'CNF-22: changed keep must leave the episode, fence and attempts unchanged'
     operator(w,path+'retry',{'reason':'new attempt'},'closed-retry-key'+suffix,status=409)
     # pvr-a7dp, WIR-9a/DOM-21: past each receipt's horizon (a different minute each) a replay of
     # either verb is gone and names its own horizon, in the customer receipt path's wire form.
     replays={}
-    for offset,(verb,body,key) in enumerate((('retry',retry_body,retry_key),('keep',{'operator_ref':'opref-keep'},'episode-keep-key'+suffix)),1):
+    for offset,(verb,body,key) in enumerate((('retry',retry_body,retry_key),('keep',{'operator_ref':'opref-keep'},keep_key)),1):
         until=w.h.sql(f"UPDATE provisiond.idempotency_records SET expires_at=date_trunc('second',clock_timestamp())-interval '{offset*60} seconds' WHERE scope_kind='operator' AND key='{key}' RETURNING provisiond.wire_time(expires_at)").splitlines()[0]
         replays[verb]=(until,operator(w,path+verb,body,key,status=410)['error'])
     assert all(gone['kind']=='gone' and gone['details']=={'retained_until':until} for until,gone in replays.values()),replays

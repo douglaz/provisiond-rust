@@ -201,18 +201,27 @@ def retained_replay(w):
     w.h.event('w6_operator_maximum_horizon',operation=other,retained_until=maximum,
         operator_receipt_expired=True,customer_receipt_live=True,state=live,
         reply=other_reply,nonadmin_override_ignored=True)
-    # CNF-24: account status and billing share a second operator receipt lookup.
+    # CNF-22/24: account status and billing share a second operator receipt lookup.
     observed=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-    account_path=f"/v1/provider-accounts/{other_t['account']}/actions/"
-    for verb,body in (
-        ('record-status',dict(status='healthy',observed_at=observed,operator_ref='receipt-status')),
+    account=other_t['account']
+    account_path=f"/v1/provider-accounts/{account}/actions/"
+    for verb,body,changed,table in (
+        ('record-status',dict(status='healthy',observed_at=observed,operator_ref='receipt-status'),
+         dict(status='account_unreachable'),'provider_account_status'),
         ('record-billing',dict(kind='payment',currency='USD',amount_minor=1,provider_ref='receipt-billing',
-                               billing_period=None,voids_row_id=None,occurred_at=observed,operator_ref='receipt-billing')),
+                               billing_period=None,voids_row_id=None,occurred_at=observed,operator_ref='receipt-billing'),
+         dict(amount_minor=2,provider_ref='changed-receipt-billing'),'provider_billing'),
     ):
         path=account_path+verb
-        received=operator(w,path,body,'canonical-'+verb)
+        key='canonical-'+verb
+        received=operator(w,path,body,key)
         reordered=dict(reversed(list(body.items())))
-        assert operator(w,path,reordered,'canonical-'+verb)==received, f'CNF-24: {verb} must replay reordered members'
+        assert operator(w,path,reordered,key)==received, f'CNF-24: {verb} must replay reordered members'
+        rows=f"SELECT to_jsonb(t) FROM provisiond.{table} t WHERE provider_account='{account}' ORDER BY to_jsonb(t)::text"
+        before=w.h.sql(rows),retained_state(w)
+        conflict=operator(w,path,dict(body,**changed),key,status=409)['error']
+        assert conflict['details'].get('reason')=='idempotency_mismatch', f'CNF-22: changed {verb} must conflict at the receipt'
+        assert (w.h.sql(rows),retained_state(w))==before, f'CNF-22: changed {verb} must leave its records and operations unchanged'
 
 
 

@@ -599,6 +599,14 @@ def wire_auth(w,t,other,op,body):
     w.request('OPTIONS','/v1/machines',status=200)
     first=w.request('POST','/v1/deposits',{'amount_sats':5},t,'principal-collision-key');second=w.request('POST','/v1/deposits',{'amount_sats':6},other,'principal-collision-key')
     assert first['id']!=second['id']
+    # CNF-22 / API-11: a valid amount change must leave the destination and receipt alone.
+    deposits=f"SELECT to_jsonb(d) FROM provisiond.deposits d WHERE tenant_id='{t['tenant_id']}' ORDER BY id"
+    receipts=f"SELECT to_jsonb(r) FROM provisiond.idempotency_records r WHERE scope_id='{t['tenant_id']}' ORDER BY key"
+    before=w.h.sql(deposits),w.h.sql(receipts)
+    refused=w.request('POST','/v1/deposits',{'amount_sats':7},t,'principal-collision-key',status=409)['error']
+    assert refused['details'].get('reason')=='idempotency_mismatch', 'CNF-22: changed deposit amount must conflict at the receipt'
+    assert (w.h.sql(deposits),w.h.sql(receipts))==before, 'CNF-22: changed deposit must leave its destinations and receipts unchanged'
+    w.h.results.append(dict(test='W4-deposit-changed-amount-conflict',result='pass'))
     # Ignore customer tenant override. Assignment remains the bearer principal's.
     assert w.request('GET','/v1/providers',tenant=t,headers={'X-Provisiond-Tenant':other['tenant_id']})['providers'][0]['account']==t['account']
     w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{t['tenant_id']}'")
@@ -964,15 +972,49 @@ def temporary_keys(w):
 def concurrency_and_resource(w):
     h=w.h;w.stop_engine();w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]})
     t=w.enrol();w.fund(t,'concurrent-balance');body=w.create_body(t);body['runway_seconds']=16000
+    tenant=t['tenant_id']
+    # Each listener has one write checkout. Give the contender its own pool
+    # so it can reach PostgreSQL while the first transaction is held.
+    contender_port=h.ports[8]
+    h.release_port(contender_port)
+    contender=w.start('api',dict(PROVISIOND_API_LISTEN=f'{LOOPBACK}:{contender_port}',
+        PROVISIOND_RAIL_SIMULATOR=f'{LOOPBACK}:{h.ports[6]}',
+        PROVISIOND_LOCAL_PARAMETERS=str(w.parameters),PROVISIOND_TEST_CONTROL=str(w.control)))
+    eventually(lambda:'api_listening' in contender.log.read_text() or contender.poll() is not None)
+    assert contender.poll() is None, 'CNF-163: contender listener must start before holding the first create'
+    # CNF-163 / LDG-35 / STO-27: hold the first insert's reply before COMMIT.
+    gate=h.proxy.arm('INSERT INTO provisiond.commitments(tenant_id,operation_id', 'execute_reply')
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        requests=[pool.submit(http,h.ports[4],'POST','/v1/machines',body,t['spending_token'],'balance-race-'+str(i)) for i in range(2)]
-        responses=[f.result(timeout=8) for f in requests]
-    assert sorted(r[0] for r in responses)==[202,402],responses
-    op=next(r[1]['id'] for r in responses if r[0]==202)
+        first=pool.submit(http,h.ports[4],'POST','/v1/machines',body,t['spending_token'],'balance-race-0')
+        try:
+            pid=gate.wait()['pid']
+            second=pool.submit(http,contender_port,'POST','/v1/machines',body,t['spending_token'],'balance-race-1')
+            waiting=eventually(lambda:h.sql(f"""
+                SELECT wait_event='advisory' AND query LIKE '%LDG-35%' AND EXISTS (
+                    SELECT 1 FROM pg_locks WHERE pid=a.pid AND locktype='advisory'
+                      AND classid=1347572814 AND objid=hashtext('{tenant}')::oid
+                      AND objsubid=2 AND NOT granted
+                )
+                FROM pg_stat_activity a
+                WHERE wait_event_type='Lock' AND {pid}=ANY(pg_blocking_pids(a.pid))
+            """),seconds=1)
+            assert waiting=='t', "CNF-163: second create must wait on the first create's tenant lock"
+            assert not first.done() and not second.done(), 'CNF-163: both creates must be in flight at the lock witness'
+            h.event('concurrent_create_tenant_lock_observed', first_insert_reply_held=True,
+                    second_waiting_on_same_tenant=True, first_backend=pid)
+        finally:
+            gate.release()
+        admitted,refused=first.result(timeout=8),second.result(timeout=8)
+    contender.terminate()
+    contender.wait(timeout=5)
+    h.reserve_port(contender_port)
+    assert (admitted[0],refused[0])==(202,402), 'CNF-163: first create must succeed and second must be refused'
+    op=admitted[1]['id']
     # CNF-163: the losing request must be refused for balance and reserve nothing.
-    refusal=next(r[1]['error']['kind'] for r in responses if r[0]==402)
-    reserve=h.sql(f"SELECT count(*)||':'||sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id='{t['tenant_id']}'")
-    assert (refusal,reserve)==('insufficient_balance','1:80'), 'CNF-163: expect one commitment and one insufficient balance refusal'
+    reserve=h.sql(f"SELECT count(*)||':'||sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id='{tenant}'")
+    error=refused[1]['error']
+    assert (error['kind'],error['details']['available_sats'],error['details']['required_sats'],reserve)==(
+        'insufficient_balance',35,80,'1:80'), 'CNF-163: expect an 80-sat reserve and only 35 sats left for the second create'
     h.results.append(dict(test='W4-single-commitment-under-load',result='pass'))
     # CNF-95: the first 80-sat reserve leaves 35 sats. This shorter runway costs 36 sats.
     requests_before=sum(e['stage']=='request_received' for e in w.external()['events'])
