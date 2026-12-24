@@ -302,17 +302,19 @@ pub(crate) fn validate_create_fields(v: &Value, min_runway: Option<i64>) -> Resu
         _ => bad.push(pointer("ssh_public_keys")),
     }
     for (k, max) in [("image", 256), ("region", 256)] {
-        if let Some(x) = v.get(k) {
-            if !x.is_null() && !x.as_str().is_some_and(|s| !s.is_empty() && s.len() <= max) {
-                bad.push(pointer(k));
-            }
+        if let Some(x) = v.get(k)
+            && !x.is_null()
+            && !x.as_str().is_some_and(|s| !s.is_empty() && s.len() <= max)
+        {
+            bad.push(pointer(k));
         }
     }
     // API-13/WIR-17: user data has a size limit, including the valid empty string.
-    if let Some(x) = v.get("user_data") {
-        if !x.is_null() && !x.as_str().is_some_and(|s| s.len() <= 1_048_576) {
-            bad.push(pointer("user_data"));
-        }
+    if let Some(x) = v.get("user_data")
+        && !x.is_null()
+        && !x.as_str().is_some_and(|s| s.len() <= 1_048_576)
+    {
+        bad.push(pointer("user_data"));
     }
     if let Some(labels) = v.get("labels") {
         match labels.as_object() {
@@ -330,10 +332,10 @@ pub(crate) fn validate_create_fields(v: &Value, min_runway: Option<i64>) -> Resu
         bad.push(pointer("provider_options"));
     }
     least(bad).map_err(|mut e| {
-        if let Some(min) = min_runway {
-            if e.0["details"]["field"] == "/runway_seconds" {
-                e.0["details"]["min_runway_seconds"] = json!(min);
-            }
+        if let Some(min) = min_runway
+            && e.0["details"]["field"] == "/runway_seconds"
+        {
+            e.0["details"]["min_runway_seconds"] = json!(min);
         }
         e
     })

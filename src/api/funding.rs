@@ -374,10 +374,10 @@ async fn observe(
 ) {
     let digest = crate::wire::digest(observation.to_string().as_bytes());
     let result = async {
-        if let Some(sightings) = sightings {
-            if !sightings.capture(component, store, observation).await? {
-                return Ok(false);
-            }
+        if let Some(sightings) = sightings
+            && !sightings.capture(component, store, observation).await?
+        {
+            return Ok(false);
         }
         credit(component, store, p, observation).await
     }

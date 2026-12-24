@@ -1008,12 +1008,13 @@ mod tests {
                 return false;
             }
             // `\u` and four hex digits, as one UTF-16 unit: only a unit below 0x80 is one byte.
-            if let Some(digits) = body.get(at + 2..at + 6) {
-                if body[at + 1] == b'u' && digits.iter().all(u8::is_ascii_hexdigit) {
-                    let digits = std::str::from_utf8(digits).unwrap();
-                    let unit = u32::from_str_radix(digits, 16).unwrap();
-                    return unit == u32::from(want) && from(body, at + 6, rest);
-                }
+            if let Some(digits) = body.get(at + 2..at + 6)
+                && body[at + 1] == b'u'
+                && digits.iter().all(u8::is_ascii_hexdigit)
+            {
+                let digits = std::str::from_utf8(digits).unwrap();
+                let unit = u32::from_str_radix(digits, 16).unwrap();
+                return unit == u32::from(want) && from(body, at + 6, rest);
             }
             let one = match body.get(at + 1) {
                 Some(b'b') => 8,

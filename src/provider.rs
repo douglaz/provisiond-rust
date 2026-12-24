@@ -492,13 +492,12 @@ impl Client {
         }) {
             bad.push("/hostname".into());
         }
-        if let Some(region) = r["region"].as_str() {
-            if !offer["regions"]
+        if let Some(region) = r["region"].as_str()
+            && !offer["regions"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|v| v == region))
-            {
-                bad.push("/region".into());
-            }
+        {
+            bad.push("/region".into());
         }
         if !r["image"].is_null() && r["image"] != "test-image" {
             bad.push("/image".into());

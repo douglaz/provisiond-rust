@@ -32,12 +32,12 @@ async fn run() -> Result<()> {
         println!("{USAGE}\n--reads-only runs steps 2 and 5 without opening the SSH key file.");
         return Ok(());
     }
-    if let [flag, base] = args.as_slice() {
-        if flag == "--public-catalog" {
-            let catalogue = read_public_catalogue(base).await?;
-            println!("{}", serde_json::to_string_pretty(&catalogue)?);
-            return Ok(());
-        }
+    if let [flag, base] = args.as_slice()
+        && flag == "--public-catalog"
+    {
+        let catalogue = read_public_catalogue(base).await?;
+        println!("{}", serde_json::to_string_pretty(&catalogue)?);
+        return Ok(());
     }
     let (reads_only, positional) = match args.as_slice() {
         [flag, tail @ ..] if flag == "--reads-only" => (true, tail),

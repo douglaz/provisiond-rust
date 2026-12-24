@@ -207,27 +207,27 @@ impl super::Transaction {
                     &[&id],
                 )
                 .await?;
-            if let Some(runway_row) = runway_rows.first() {
-                if let (Some(rate_num), Some(rate_den), Some(protected)) = (
+            if let Some(runway_row) = runway_rows.first()
+                && let (Some(rate_num), Some(rate_den), Some(protected)) = (
                     runway_row.get::<_, Option<i64>>(3),
                     runway_row.get::<_, Option<i64>>(4),
                     runway_row.get::<_, Option<i64>>(5),
-                ) {
-                    let (runway_until, _) = derive_runway_guard(
-                        runway_row.get(0),
-                        runway_row.get(1),
-                        runway_row.get(2),
-                        protected,
-                        rate_num,
-                        rate_den,
-                    )
-                    .await?;
-                    self.rows(
+                )
+            {
+                let (runway_until, _) = derive_runway_guard(
+                    runway_row.get(0),
+                    runway_row.get(1),
+                    runway_row.get(2),
+                    protected,
+                    rate_num,
+                    rate_den,
+                )
+                .await?;
+                self.rows(
                         "UPDATE provisiond.machines SET runway_until=$2 WHERE id=$1::text::uuid RETURNING id",
                         &[&id, &runway_until],
                     )
                     .await?;
-                }
             }
         }
         // OPS-27/API-58/SEC-45: an earlier suspension must also cancel a paid delivery.
