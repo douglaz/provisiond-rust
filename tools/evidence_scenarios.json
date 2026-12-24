@@ -775,6 +775,21 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-311",
+      "arms": [
+        {
+          "requirement": "CNF-311",
+          "map_arm": "Separate floors, an open outage cost, the forward stress term and the funded halt",
+          "scenario": "forward_stress",
+          "witnesses": [
+            "test_payable_floors_payment_and_omission",
+            "test_open_outage_cost_neither_starts_nor_hides_a_halt",
+            "test_funded_halt_needs_every_stress_input_to_clear"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -3921,6 +3936,78 @@
           "reason": "no-rate cleanup stopped before the fence and provider call"
         }
       ],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "allowed_repeats",
+      "lifecycle_class": "payment_and_funding",
+      "title": "Requests after a lost reply, counted by kind and identifier",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_repeat_journey.py",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_ambiguous_order_and_delete_are_sent_once",
+        "test_ambiguous_pay_first_invoice_is_requested_once",
+        "test_allowed_repeats_name_the_same_invoice_and_registration"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-32",
+          "map_arm": "One request per ambiguous mutation, the two allowed repeats and the counter's negatives",
+          "witnesses": [
+            "test_ambiguous_order_and_delete_are_sent_once",
+            "test_ambiguous_pay_first_invoice_is_requested_once",
+            "test_allowed_repeats_name_the_same_invoice_and_registration"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "forward_stress",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "The solvency check with its forward stress term and a funded halt",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_solvency_journey.py",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_payable_floors_payment_and_omission",
+        "test_open_outage_cost_neither_starts_nor_hides_a_halt",
+        "test_funded_halt_needs_every_stress_input_to_clear"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-311",
+          "map_arm": "Separate floors, an open outage cost, the forward stress term and the funded halt",
+          "witnesses": [
+            "test_payable_floors_payment_and_omission",
+            "test_open_outage_cost_neither_starts_nor_hides_a_halt",
+            "test_funded_halt_needs_every_stress_input_to_clear"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
         "commands": [],
         "events": [],

@@ -50,7 +50,8 @@ SECOND_BATCH = {f"CNF-{n}" for n in (
 THIRD_BATCH = {f"CNF-{n}" for n in (
     3, 22, 62, 76, 84, 87, 96, 106, 163, 164, 165, 168, 199, 259, 327, 345, 359, 364, 369,
 )}
-SCENARIO_COUNT = 56
+FORWARD_STRESS = {"CNF-311"}
+SCENARIO_COUNT = 58
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -676,7 +677,7 @@ class RealRepository(unittest.TestCase):
         self.assertIn("CNF-56", scenarios["connection_checks"].claims)
         self.assertEqual(scenarios["meter_quarantine_reporting"].claims, ())
         self.assertEqual([s.id for s in scenarios.values() if "CNF-386" in s.claims], [CANARY])
-        self.assertEqual(set(scenarios.whole_items), FIRST_BATCH | SECOND_BATCH | THIRD_BATCH)
+        self.assertEqual(set(scenarios.whole_items), FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
@@ -3381,7 +3382,7 @@ class Regeneration(RepoCase):
         gate = self.docs()[ec.LAUNCH_GATE]
         # One open item gets a claim too: the map names it as implemented, and a run shows an arm.
         path = self.root / ec.CONFORMANCE_MAP
-        edit(path, "| CNF-309, CNF-310, CNF-311 (subset) |", "| CNF-1, CNF-309, CNF-310, CNF-311 (subset) |")
+        edit(path, "| CNF-309, CNF-310 (subset) |", "| CNF-1, CNF-309, CNF-310 (subset) |")
         scenario = self.scenario(BILLING)
         claim = next(c for c in scenario["partial_claims"] if c["id"] == "CNF-309")
         self.edit_scenario(BILLING, partial_claims=[*scenario["partial_claims"], {**claim, "id": "CNF-1"}])
