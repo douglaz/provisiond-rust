@@ -82,6 +82,11 @@ const MIGRATIONS: &[(&str, i64, bool)] = &[
         5,
         false,
     ),
+    (
+        include_str!("../../migrations/0018-exact-native-cost.sql"),
+        5,
+        true,
+    ),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub const SEMANTIC_VERSION: i64 = 5;
@@ -241,8 +246,19 @@ impl Store {
     }
     pub async fn compatible_schema_for(&self, binary: &str) -> Result<()> {
         let session = self.read_session().await?;
+        // STO-13: exercise an older binary's exact range through the serving startup check.
+        let (min, max, contract_steps) = if super::test_defect("schema_15") {
+            (15, 15, "1..=5, 9..=11 and 14..=15")
+        } else {
+            (
+                MIN_SCHEMA_VERSION,
+                SCHEMA_VERSION,
+                "1..=5, 9..=11, 14..=16 and 18",
+            )
+        };
+        let migrations = &MIGRATIONS[..max as usize];
         let supported = format!(
-            "{binary} supports schema range {MIN_SCHEMA_VERSION}..={SCHEMA_VERSION}, shared-row semantics {SEMANTIC_VERSION}, contract steps 1..=5, 9..=11 and 14..=16, and rollback floor 5"
+            "{binary} supports schema range {min}..={max}, shared-row semantics {SEMANTIC_VERSION}, contract steps {contract_steps}, and rollback floor 5"
         );
         ensure!(
             session
@@ -253,7 +269,7 @@ impl Store {
         );
         let recorded = session.scalar("SELECT COALESCE(json_agg(json_build_array(version,semantics) ORDER BY version)::text,'[]') FROM provisiond.schema_migrations").await?;
         let expected = json!(
-            MIGRATIONS
+            migrations
                 .iter()
                 .enumerate()
                 .map(|(i, (_, semantics, _))| [i as i64 + 1, *semantics])
@@ -266,11 +282,12 @@ impl Store {
         let declarations = session.scalar("SELECT json_agg(json_build_array(version,stop_order,contract_step,rollback_floor) ORDER BY version)::text FROM provisiond.schema_migrations").await
             .with_context(|| format!("{binary}: recorded schema/semantics {recorded}, unreadable contract/rollback declarations; {supported}"))?;
         ensure!(
-            serde_json::from_str::<Vec<serde_json::Value>>(&declarations)? == declared_releases(),
+            serde_json::from_str::<Vec<serde_json::Value>>(&declarations)?
+                == declared_releases()[..migrations.len()],
             "{binary}: recorded schema/semantics {recorded}, contract/rollback declarations {declarations}; {supported}"
         );
         (self.trace)(
-            json!({"event":"schema_compatible","binary":binary,"version":SCHEMA_VERSION,"semantics":SEMANTIC_VERSION,"supported_min":MIN_SCHEMA_VERSION,"supported_max":SCHEMA_VERSION}),
+            json!({"event":"schema_compatible","binary":binary,"version":max,"semantics":SEMANTIC_VERSION,"supported_min":min,"supported_max":max}),
         );
         Ok(())
     }

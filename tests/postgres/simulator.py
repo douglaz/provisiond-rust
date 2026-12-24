@@ -140,15 +140,17 @@ def main():
         def do_POST(self):self.dispatch()
         def reply(self,value):
             data=json.dumps(value).encode();started=time.monotonic_ns();delivered=None
+            error=value.get('error') if self.path=='/order' and isinstance(value,dict) else None
+            status=error.get('details',{}).get('status',400) if isinstance(error,dict) else 200
             try:
-                self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.send_header('Connection','close');self.end_headers()
+                self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.send_header('Connection','close');self.end_headers()
                 try:late('reply');self.wfile.write(data);self.wfile.flush();delivered=True
                 except (BrokenPipeError,ConnectionResetError):delivered=False
             finally:
                 # The stamp covers the headers too; a failed header write still raises, as before.
                 # `after` places the reply in the handler's order: the journal writes made before it.
                 timing=getattr(current,'timing',None)
-                if timing is not None:timing['reply'].append(dict(started_ns=started,finished_ns=time.monotonic_ns(),delivered=delivered,after=len(timing['journal'])))
+                if timing is not None:timing['reply'].append(dict(http_status=status,started_ns=started,finished_ns=time.monotonic_ns(),delivered=delivered,after=len(timing['journal'])))
             return delivered
         def dispatch(self):
             timing=current.timing=timings.get(self.request);current.durable=self.command!='GET'

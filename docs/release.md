@@ -13,7 +13,6 @@ Before this procedure, or any start of a component, uses a database that a build
    ```sh
    export ENGINE_UNIT=provisiond-engine@local.service
    export API_UNIT=provisiond-api@local.service
-   install -d -m 0700 "$HOME/.local/state/provisiond"
    export ENGINE_EVENTS="$HOME/.local/state/provisiond/local-engine-events.jsonl"
    export API_EVENTS="$HOME/.local/state/provisiond/local-api-events.jsonl"
    export APP_ROLE=app
@@ -26,6 +25,7 @@ Before this procedure, or any start of a component, uses a database that a build
    # and STANDBY_OPERATOR_SERVICE to the standby administrator connection's service name.
    # Set PRIMARY_DATA, STANDBY_DATA, PRIMARY_LOG, STANDBY_LOG to owned paths.
    # One chain: pasted into a shell, it ends in failure if any part of it fails.
+   install -d -m 0700 "$HOME/.local/state/provisiond" &&
    : "${NEW_RELEASE:?}" "${APP_ENV:?}" "${MIGRATOR_ENV:?}" &&
    : "${OPERATOR_SERVICE:?}" "${PRIMARY_DATA:?}" "${STANDBY_DATA:?}" &&
    : "${PRIMARY_LOG:?}" "${STANDBY_LOG:?}" &&
@@ -34,12 +34,14 @@ Before this procedure, or any start of a component, uses a database that a build
    : "${PRIMARY_SERVER_OPTIONS?}" "${STANDBY_SERVER_OPTIONS?}" &&
    # Every later step uses the release's own path, never a link that can move to another release.
    # `$(...)` drops trailing newlines, so a resolved path that contains a newline is refused.
-   release=$(realpath -e -- "$NEW_RELEASE") &&
-   [ -d "$release" ] && [ "$release" -ef "$NEW_RELEASE" ] &&
-   [ "$(realpath -e -- "$release" | wc -l)" -eq 1 ] &&
-   NEW_RELEASE=$release || {
-     echo "NEW_RELEASE is not an existing directory with a one-line path: stop here" >&2
-     false
+   {
+     release=$(realpath -e -- "$NEW_RELEASE") &&
+     [ -d "$release" ] && [ "$release" -ef "$NEW_RELEASE" ] &&
+     [ "$(realpath -e -- "$release" | wc -l)" -eq 1 ] &&
+     NEW_RELEASE=$release || {
+       echo "NEW_RELEASE is not an existing directory with a one-line path: stop here" >&2
+       false
+     }
    }
    ```
 
@@ -319,14 +321,14 @@ Before this procedure, or any start of a component, uses a database that a build
    This keeps migration progress on the terminal and sends stderr, including LDG-72 meter
    quarantine alarms, to the journal. Read it with
    `journalctl --user --identifier=provisiond-migrate`.
-   The runner accepts exact historical prefixes 0 through 16 and the declared schema 17 history.
+   The runner accepts exact historical prefixes 0 through 17 and the declared schema 18 history.
    Migration 0015 refuses to complete if a retained incident already contains
    `legacy_termination_evidence`. Inspect the incident named in the diagnostic while components
    remain stopped. The migration preserves the existing evidence and history on refusal.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial
    acquisition or reconnect exits immediately without connection retry. Diagnostics identify
-   migrate, schema 17 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
+   migrate, schema 18 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
    Failed acquisition records nothing and retains prior completions. Unacknowledged completion
    is uncertain; inspect history and invoke migrate later, with components still stopped.
    Two migrators can serialize; neither starts components. Do not start components because a
@@ -350,7 +352,7 @@ Before this procedure, or any start of a component, uses a database that a build
    )
    ```
 
-   Require migration records for versions 1 through 17 and exit 0 from every schema check.
+   Require migration records for versions 1 through 18 and exit 0 from every schema check.
    The schema check compares every version's semantics and declarations with the release.
    Then proceed in this order.
 
@@ -393,8 +395,8 @@ Before this procedure, or any start of a component, uses a database that a build
    key after an uncertain reply; after 503 overloaded they obey retry_after_ms and Retry-After
    with bounded attempts. No receipt is created by a checkout refusal.
 
-7. **Apply the rollback rule.** The runtime binaries accept schema range `17..=17`, shared-row
-   semantics 5, contract steps 1–5, 9–11 and 14–16, and rollback floor 5. The migrator also accepts
+7. **Apply the rollback rule.** The runtime binaries accept schema range `18..=18`, shared-row
+   semantics 5, contract steps 1–5, 9–11, 14–16 and 18, and rollback floor 5. The migrator also accepts
    exact historical prefixes. Versions 1 through 5 are conservatively marked contract with floor
    equal to their semantics. The initial about_to_order_at release prohibits earlier
    claimers; legacy running backfills mean potentially dispatched, never proof of no dispatch.
@@ -415,6 +417,7 @@ Before this procedure, or any start of a component, uses a database that a build
    Schema 16 widens the clamp remainder `operator_deficiencies.clamped_sats` from `bigint` to
    `numeric` (D-121), a contract step: earlier binaries refuse it.
    Schema 17 gives the solvency halt its default of `false` and preserves the stored verdict (D-122).
+   Schema 18 stores both sides of the native usage-cost partition as whole `numeric` values (D-123).
    Before a rollback, check that the older release's runtime is still rooted and present (step 1):
    `ldd` on its binaries must print no `not found`.
    Rollback uses an older binary against the

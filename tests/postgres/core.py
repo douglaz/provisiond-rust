@@ -17,7 +17,7 @@ RELEASE_HISTORY = [
     [1, 1], [2, 2], [3, 3], [4, 4], [5, 5],
     [6, 5], [7, 5], [8, 5], [9, 5], [10, 5],
     [11, 5], [12, 5], [13, 5], [14, 5], [15, 5],
-    [16, 5], [17, 5],
+    [16, 5], [17, 5], [18, 5],
 ]
 RELEASE_VERSION, RELEASE_SEMANTICS = RELEASE_HISTORY[-1]
 
@@ -109,19 +109,23 @@ def fund(h,tenant,key,amount=100,defect=None):
     raise AssertionError('fixture funding never acknowledged after three API requests')
 
 
-def preexisting_recovery_attestation(h):
-    """STO-12/56: an upgrade cannot confer operator provenance on existing JSON."""
-    from w8 import child, history
-
-    # Stop the real runner before it sends schema 15, retaining the exact schema 14 prefix.
+def stop_migration_before(h, statement, name):
+    from w8 import child
     with offline_migration(h):
-        gate = h.proxy.arm('CREATE FUNCTION provisiond.guard_recovery_attestations', 'send')
+        gate = h.proxy.arm(statement, 'send')
         try:
-            migrator = child(h, 'schema-14-prefix', 'migrate')
-            h.proxy.close_connection(gate.wait(), 'schema-14-prefix')
+            migrator = child(h, name, 'migrate')
+            h.proxy.close_connection(gate.wait(), name)
         finally:
             gate.release()
         assert migrator.wait(timeout=12) == 1
+
+
+def preexisting_recovery_attestation(h):
+    """STO-12/56: an upgrade cannot confer operator provenance on existing JSON."""
+    from w8 import history
+
+    stop_migration_before(h, 'CREATE FUNCTION provisiond.guard_recovery_attestations', 'schema-14-prefix')
     before = history(h)
     assert [row[:2] for row in json.loads(before)] == RELEASE_HISTORY[:14]
     incident = h.sql("""INSERT INTO provisiond.recovery_incidents
@@ -148,6 +152,16 @@ def migrations(h):
     preexisting_recovery_attestation(h)
     # LDG-40, STO-13: changing the column default must preserve an active halt.
     h.sql('UPDATE provisiond.funding_health SET solvency_halt=true')
+    # STO-13: serving binaries that expect schema 15 refuse the real schema 16 upgrade.
+    from w8 import history
+    stop_migration_before(h, 'ALTER COLUMN solvency_halt SET DEFAULT false', 'schema-16-prefix')
+    assert [row[:2] for row in json.loads(history(h))] == RELEASE_HISTORY[:16]
+    for name in ('api', 'engine'):
+        r = binary(h, name, defect='schema_15', ok=False)
+        assert r.returncode == 1 and 'schema range 15..=15' in r.stderr, r.stderr
+        assert 'recorded schema/semantics' in r.stderr, r.stderr
+        assert all(event not in r.stdout for event in ('schema_compatible', 'api_listening', 'startup_lock_acquired'))
+    h.event('schema_15_binaries_refuse_schema_16', binaries=['api', 'engine'], supported_schema=15, recorded_schema=16)
     binary(h,'migrate',role='migrator')
     assert h.sql('SELECT solvency_halt FROM provisiond.funding_health')=='t'
     assert h.sql("SELECT column_default FROM information_schema.columns WHERE table_schema='provisiond' AND table_name='funding_health' AND column_name='solvency_halt'")=='false','LDG-40 requires a default-false halt column'

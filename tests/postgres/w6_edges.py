@@ -174,8 +174,30 @@ def episode_order(w,widen=False,suffix=''):
 
 
 
+def cleanup_pricing(w):
+    """OPS-41: an unfunded cleanup at a rate above the recurring quote limit reaches dispatch."""
+    from w5 import external
+    from w6 import create, operation_state
+    from w7 import seed_cleanup
+
+    tenant, _, machine = create(w, 'cleanup-pricing')
+    w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark=clock_timestamp() WHERE subject_id='{machine}'")
+    old_rate = w.h.sql("SELECT value::text FROM provisiond.rates WHERE currency='USD'")
+    w.h.sql("UPDATE provisiond.rates SET value=value||'{\"rate_num\":10000000000000000}' WHERE currency='USD'")
+    op, episode = seed_cleanup(w, tenant, machine, 'cleanup-pricing')
+    w.start_engine()
+    w.wait_status(op, 'succeeded')
+    w.stop_engine()
+    w.h.sql(f"UPDATE provisiond.rates SET value='{old_rate}' WHERE currency='USD'")
+    state = operation_state(w, op)
+    assert state['machine']['state'] == 'deleted'
+    assert any(e['stage'] == 'delete_accepted' for e in external(w, op))
+    assert next(e for e in state['episodes'] if e['id'] == episode)['close_reason'] == 'resource_gone'
+
+
 def meter_edges(w):
     from w6 import create,deletion,operation_state
+    clamp_native_beyond_bigint(w)
     # A no-rate span crosses a UTC month and a duplicate unavailable verdict.
     # It must be one native-only deficiency, with each period's no-entry mark.
     t,_,machine=create(w,'meter-outage-month')
@@ -225,6 +247,48 @@ def meter_edges(w):
     whole_valued_credit(w)
     clamp_beyond_wire_range(w)
     runway_over_timestamptz_range(w)
+
+
+def clamp_native_beyond_bigint(w):
+    """LDG-31/38, STO-37: apportion a native cost above bigint at the exact exit boundary."""
+    from w6 import create, deletion, operation_state
+
+    tenant, _, machine = create(w, 'clamp-native-range')
+    h = w.h
+    account = f"SELECT provider_account FROM provisiond.machines WHERE id='{machine}'"
+    descriptor = h.sql(f"SELECT descriptor::text FROM provisiond.provider_accounts WHERE account=({account})")
+    month = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    end = month - timedelta(hours=1)
+    start = end - timedelta(hours=4)
+    rate = dict(w.rate, currency='EUR', rate_num=1, rate_den=10**9, margin_bps=0, haircut_bps=0,
+                observed_at=start.isoformat())
+    h.sql(f"""UPDATE provisiond.machines SET state='cancellation_scheduled', effective_cancellation_date='{end.isoformat()}',
+          native_terms=native_terms||jsonb_build_object('rate','{json.dumps(rate)}'::jsonb,
+            'offer',native_terms->'offer'||'{{"currency":"EUR","recurring_price":"30000000000000000.00"}}')
+          WHERE id='{machine}';
+        UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{"margin_bps":0}}'
+          WHERE account=({account});
+        UPDATE provisiond.meter_totals SET high_water_mark='{start.isoformat()}', billing_period='{start:%Y-%m}'
+          WHERE subject_id='{machine}';
+        INSERT INTO provisiond.ledger_entries(tenant_id,seq,kind,amount_sats,balance_after,idempotency_key)
+          SELECT tenant_id,seq+1,'correction',1000000000,balance_after+1000000000,'native-range-topup'
+          FROM provisiond.ledger_entries WHERE tenant_id='{tenant['tenant_id']}' ORDER BY seq DESC LIMIT 1;
+        UPDATE provisiond.commitments SET reserved_sats=1000000000 WHERE machine_id='{machine}' AND state='open';
+        INSERT INTO provisiond.fixture_rate_history(currency,accepted_at,value,available,staleness_bound_seconds)
+          VALUES('EUR','{start.isoformat()}','{json.dumps(rate)}',true,18000)""")
+    op = deletion(w, tenant, machine, 'clamp-native-range-delete')
+    w.start_engine()
+    w.wait_status(op, 'succeeded')
+    w.stop_engine()
+    h.sql(f"UPDATE provisiond.provider_accounts SET descriptor='{descriptor}' WHERE account=({account})")
+    state = operation_state(w, op)
+    debits = [e for e in state['ledger'] if e['kind'] == 'usage_debit']
+    assert [(d['amount_sats'], d['native_minor']) for d in debits] == [(-10**9, 10**18)]
+    clamps = [d for d in state['deficiencies'] if d['cause'] == 'clamp_overflow']
+    assert [(d['clamped_sats'], d['native_minor']) for d in clamps] == [(11 * 10**9, 11 * 10**18)]
+    assert h.sql(f"SELECT native_minor::text FROM provisiond.provider_cost_records WHERE record_id='{clamps[0]['id']}'") == str(11 * 10**18)
+    assert [m['high_water_mark'] for m in state['meter']] == [end.isoformat()]
+    assert state['machine']['meter_stopped_at'] == end.isoformat()
 
 
 def whole_valued_credit(w):

@@ -31,9 +31,11 @@ impl Q {
             self.d.checked_mul(d).context("price overflow")?,
         )
     }
+    fn whole_ceil(self) -> i128 {
+        self.n / self.d + i128::from(self.n % self.d != 0)
+    }
     fn ceil(self) -> Result<i64> {
-        let x = self.n / self.d + i128::from(self.n % self.d != 0);
-        let x = i64::try_from(x)?;
+        let x = i64::try_from(self.whole_ceil())?;
         ensure!(x <= crate::wire::SAFE_INTEGER, "wire monetary range");
         Ok(x)
     }
@@ -441,7 +443,7 @@ pub(crate) fn outage_month_shares(
     terms: &Value,
     from: chrono::DateTime<chrono::Utc>,
     until: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<(String, i64)>> {
+) -> Result<Vec<(String, i128)>> {
     use chrono::Datelike;
     let mut shares = Vec::new();
     let mut start = from;
@@ -469,10 +471,10 @@ pub(crate) fn outage_close_minor(
     terms: &Value,
     from: chrono::DateTime<chrono::Utc>,
     until: chrono::DateTime<chrono::Utc>,
-) -> Result<i64> {
+) -> Result<i128> {
     outage_month_shares(terms, from, until)?
         .iter()
-        .try_fold(0_i64, |sum, (_, share)| sum.checked_add(*share))
+        .try_fold(0_i128, |sum, (_, share)| sum.checked_add(*share))
         .context("outage cost range")
 }
 
@@ -482,7 +484,7 @@ pub(crate) fn native_elapsed(
     terms: &Value,
     from: chrono::DateTime<chrono::Utc>,
     until: chrono::DateTime<chrono::Utc>,
-) -> Result<i64> {
+) -> Result<i128> {
     let native = minor(
         terms["offer"]["recurring_price"]
             .as_str()
@@ -498,11 +500,10 @@ pub(crate) fn native_elapsed(
     let denominator = i128::from(
         terms["offer"]["period_seconds"]
             .as_i64()
+            .filter(|&seconds| seconds > 0)
             .context("native period")?,
     ) * 1_000_000;
-    Ok(i64::try_from(
-        (i128::from(native) * i128::from(micros) + denominator - 1) / denominator,
-    )?)
+    Ok((i128::from(native) * i128::from(micros) + denominator - 1) / denominator)
 }
 
 /// LDG-4: BTC amounts are recorded in millisatoshis, 100,000,000,000 to the BTC.
@@ -591,14 +592,45 @@ struct Rates {
 }
 
 impl Rates {
+    fn convert(&self, native: Q) -> Result<Q> {
+        native
+            .mul(self.num.into(), self.den.into())?
+            .mul((10000 + self.haircut).into(), 10000)
+    }
+
+    fn wind_down(&self, seconds: i64) -> Result<Q> {
+        self.convert(self.customer.mul(seconds.into(), 1)?)
+    }
+
     /// The customer rate in satoshis per second, as a reduced rational.
     fn per_second(&self) -> Result<(i64, i64)> {
-        let rate = self
-            .customer
-            .mul(self.num.into(), self.den.into())?
-            .mul((10000 + self.haircut).into(), 10000)?;
+        let rate = self.convert(self.customer)?;
         Ok((i64::try_from(rate.n)?, i64::try_from(rate.d)?))
     }
+}
+
+/// OPS-36: price only the wind-down floor against available balance.
+pub(crate) fn wind_down_sats(o: &Value, d: &Value, r: &Value) -> Result<i64> {
+    let floor = rates(o, d, r)?.wind_down(wind_seconds(d)?)?;
+    i64::try_from(floor.whole_ceil()).context("wind-down floor range")
+}
+
+pub(crate) struct RunwayPrice {
+    pub wind_sats: i64,
+    pub per_second_num: i64,
+    pub per_second_den: i64,
+}
+
+/// LDG-33, OPS-41: reprice the stored runway using only its rate and wind-down floor.
+pub(crate) fn runway_price(o: &Value, d: &Value, r: &Value) -> Result<RunwayPrice> {
+    let rates = rates(o, d, r)?;
+    let (per_second_num, per_second_den) = rates.per_second()?;
+    let floor = rates.wind_down(wind_seconds(d)?)?;
+    Ok(RunwayPrice {
+        wind_sats: i64::try_from(floor.whole_ceil()).context("wind-down floor range")?,
+        per_second_num,
+        per_second_den,
+    })
 }
 
 /// LDG-38: the customer rate alone, in satoshis per second, for metering elapsed time. Unlike
@@ -698,11 +730,7 @@ fn calculate_at_runway(o: &Value, d: &Value, r: &Value, runway: i64, wind: i64) 
         Q::new(floor.into(), 1)?
     };
     let unit = unit_native.mul((10000 + margin).into(), 10000)?;
-    let convert = |q: Q| {
-        q.mul(num.into(), den.into())?
-            .mul((10000 + haircut).into(), 10000)?
-            .ceil()
-    };
+    let convert = |q: Q| rates.convert(q)?.ceil();
     let required_native = Q::new(setup.into(), 1)?.add(unit)?.add(
         customer.mul(
             runway
@@ -722,7 +750,7 @@ fn calculate_at_runway(o: &Value, d: &Value, r: &Value, runway: i64, wind: i64) 
         setup: evidence(convert(Q::new(setup.into(), 1)?)?, setup),
         unit: (unit_sats > 0).then_some(unit_evidence),
         recurring_sats: convert(customer.mul(period.into(), 1)?)?,
-        wind_sats: convert(customer.mul(wind.into(), 1)?)?,
+        wind_sats: rates.wind_down(wind)?.ceil()?,
         per_second_num,
         per_second_den,
         required_native,

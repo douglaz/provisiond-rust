@@ -173,14 +173,7 @@ impl super::Transaction {
         // LDG-33/40: settle the accepted effect even without a current rate,
         // but halt re-derivation rather than publishing a stale-rate runway.
         let price = (rate["available"] == true)
-            .then(|| {
-                crate::pricing::calculate(
-                    offer,
-                    &descriptor,
-                    &rate["value"],
-                    crate::pricing::wind_seconds(&descriptor)?,
-                )
-            })
+            .then(|| crate::pricing::runway_price(offer, &descriptor, &rate["value"]))
             .transpose()?;
         let customer_num = price.as_ref().map(|p| p.per_second_num);
         let customer_den = price.as_ref().map(|p| p.per_second_den);

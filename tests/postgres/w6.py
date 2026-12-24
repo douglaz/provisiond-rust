@@ -417,7 +417,7 @@ def episodes(w,suffix=''):
     w.h.event('w6_causal_trace',scenario=w.case,operation=fresh,boundary='suspension cleanup, fenced operator retry, keep',snapshot=after,prior=stalled,provider=external(w,fresh))
 
 def late(w):
-    for arm in ['covered','insufficient','no_rate','unsearchable']:
+    for arm in ['covered','insufficient','no_rate','unsearchable','wide_quote']:
         t,_,op,hold=lost(w,'late-'+arm,resource=True,search='incomplete')
         w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
         if arm=='unsearchable':
@@ -447,6 +447,10 @@ def late(w):
         if arm=='insufficient':
             w.h.sql(f"INSERT INTO provisiond.ledger_entries(tenant_id,seq,kind,amount_sats,balance_after,idempotency_key) SELECT '{t['tenant_id']}',max(seq)+1,'correction',-115,0,'fixture-consumed-available' FROM provisiond.ledger_entries WHERE tenant_id='{t['tenant_id']}'")
         if arm=='no_rate':w.h.sql("UPDATE provisiond.rates SET available=false WHERE currency='USD'")
+        if arm=='wide_quote':
+            # OPS-36: the wind-down floor fits even when a whole hour cannot be quoted.
+            old_rate=w.h.sql("SELECT value::text FROM provisiond.rates WHERE currency='USD'")
+            w.h.sql("UPDATE provisiond.rates SET value=value||'{\"rate_num\":10000000000000000}' WHERE currency='USD'")
         cut=w.control/'hold-step-101';cut.touch();proof(w,op,search='normal')
         w.start_engine();w.wait_status(op,'succeeded')
         cleanup=eventually(lambda:w.h.sql(f"SELECT id FROM provisiond.operations WHERE kind='delete' AND tenant_id='{t['tenant_id']}'"))
@@ -468,6 +472,7 @@ def late(w):
             w.h.sql("UPDATE provisiond.rates SET available=true WHERE currency='USD'")
         else:w.wait_status(cleanup,'succeeded')
         w.stop_engine();checkpoint(w,op,'late attach '+arm,late_state=state,cleanup=operation_state(w,cleanup),original_release=released)
+        if arm=='wide_quote':w.h.sql(f"UPDATE provisiond.rates SET value='{old_rate}' WHERE currency='USD'")
         one_purchase(w,op);restore_resource(w,t)
 
 def gone_reply(w):
@@ -959,9 +964,11 @@ def cnf281_reconfigured(w):
     finally:
         retire(w,account,saved)
 
-from w6_edges import measurement,episode_order,meter_edges,default_hooks
+from w6_edges import measurement,episode_order,meter_edges,default_hooks,cleanup_pricing
 
 SCENARIOS=dict(zip(CASES,[measurement,positive,empty,delayed,conflicting,multiple,startup,human,caller_delete,delete_evidence,episodes,late,gone_reply,worker_exact,account,delete_classification,resolution_reply,exit_accounting,channels,episode_order,meter_edges,default_hooks],strict=True))
+CASES.insert(CASES.index('w6_meter_edges'), 'w6_cleanup_pricing')
+SCENARIOS['w6_cleanup_pricing'] = cleanup_pricing
 from w6_repairs import REPAIRS
 CASES.insert(0,'w6_r1')
 CASES.extend(name for name in REPAIRS if name!='w6_r1')

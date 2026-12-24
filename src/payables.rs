@@ -25,7 +25,7 @@ pub(crate) struct Row {
 pub(crate) struct Cost {
     pub account: String,
     pub currency: String,
-    pub minor: i64,
+    pub minor: i128,
     pub month: String,
     pub outage: Outage,
     /// A pay-first order's first-unit or setup record discharged by its own paid invoice.
@@ -84,8 +84,8 @@ fn outage_shares(
     from: DateTime<Utc>,
     until: DateTime<Utc>,
     terms: &Value,
-    total: i64,
-) -> Vec<(String, i64)> {
+    total: i128,
+) -> Vec<(String, i128)> {
     match crate::pricing::outage_month_shares(terms, from, until) {
         Ok(shares) if !shares.is_empty() => shares,
         _ => vec![(month_of(from), total)],
@@ -125,7 +125,7 @@ fn month_costs(costs: &[Cost]) -> BTreeMap<Key, BTreeMap<String, i128>> {
             .entry((cost.account.clone(), cost.currency.clone()))
             .or_default();
         for (month, share) in shares {
-            *months.entry(month).or_default() += i128::from(share);
+            *months.entry(month).or_default() += share;
         }
     }
     out
@@ -393,7 +393,11 @@ pub(crate) fn facts(value: &Value) -> Result<(Vec<Row>, Vec<Cost>)> {
             Ok(Cost {
                 account: text(&c["account"]).context("cost account")?,
                 currency: text(&c["currency"]).context("cost currency")?,
-                minor: c["minor"].as_i64().context("cost amount")?,
+                minor: c["minor"]
+                    .as_str()
+                    .context("cost amount")?
+                    .parse()
+                    .context("cost amount")?,
                 month: text(&c["month"]).context("cost month")?,
                 outage,
                 discharged: c["discharged"] == true,
@@ -409,7 +413,7 @@ pub(crate) const FACTS: &str = "jsonb_build_object(
         'currency',currency,'kind',kind,'amount',amount_minor,'period',billing_period,
         'voids',voids_row_id)),'[]') FROM provisiond.provider_billing),
     'costs',(SELECT COALESCE(jsonb_agg(jsonb_build_object('account',provider_account,
-        'currency',currency,'minor',native_minor,'month',month,'cause',cause,
+        'currency',currency,'minor',trunc(native_minor)::text,'month',month,'cause',cause,
         'from',absorbed_from,'until',absorbed_until,'terms',native_terms,'discharged',discharged)),'[]')
         FROM provisiond.provider_cost_records WHERE provider_account IS NOT NULL AND currency IS NOT NULL),
     'rates',(SELECT COALESCE(jsonb_object_agg(currency,jsonb_build_array(value->'rate_num',value->'rate_den')),'{}')
@@ -420,6 +424,7 @@ pub(crate) const FACTS: &str = "jsonb_build_object(
     'no_forward_exposure',NOT EXISTS(SELECT FROM provisiond.machines WHERE state<>'deleted')
         AND NOT EXISTS(SELECT FROM provisiond.operations WHERE kind='create'
             AND status IN ('queued','running','needs_reconciliation'))
+        AND NOT EXISTS(SELECT FROM provisiond.pay_first_open_exposures)
         AND NOT EXISTS(SELECT FROM provisiond.commitments WHERE state='open')
         AND NOT EXISTS(SELECT FROM provisiond.cleanup_reports WHERE resource_kind<>'key'),
     'halt',(SELECT solvency_halt FROM provisiond.funding_health WHERE singleton),
@@ -466,7 +471,7 @@ mod tests {
             ..row(id, "void", None, None)
         }
     }
-    fn cost(month: &str, minor: i64) -> Cost {
+    fn cost(month: &str, minor: i128) -> Cost {
         Cost {
             account: "a".into(),
             currency: "EUR".into(),
@@ -803,7 +808,7 @@ mod tests {
         };
         let costs = [Cost {
             currency: "USD".into(),
-            ..cost("2026-01", safe + 1)
+            ..cost("2026-01", (safe + 1).into())
         }];
         let refused = |before: &[Row], row: Row, pool: &Pool| {
             let after = [before, &[row]].concat();
@@ -842,7 +847,7 @@ mod tests {
             read.accrued,
             BTreeMap::from([("2026-01".to_owned(), 51), ("2026-02".to_owned(), 1)])
         );
-        assert_eq!(i128::from(stored), read.accrual);
+        assert_eq!(stored, read.accrual);
     }
 
     /// LDG-75: a cost record without a native amount refuses the read instead of counting as
@@ -855,8 +860,8 @@ mod tests {
                 "month":"2026-01","cause":"usage_debit","discharged":false}]}),
             )
         };
-        let (_, costs) = facts(json!(7)).unwrap();
-        assert_eq!(costs[0].minor, 7);
+        let (_, costs) = facts(json!("11000000000000000000")).unwrap();
+        assert_eq!(costs[0].minor, 11_000_000_000_000_000_000);
         assert!(facts(Value::Null).is_err());
     }
 }

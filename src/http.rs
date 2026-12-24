@@ -255,22 +255,22 @@ pub(crate) async fn call_observing(
         let mut bytes = Vec::new();
         let mut reader = BufReader::new(stream.take(2_097_153));
         reader.read_until(b'\n', &mut bytes).await?;
-        if let Some(observe) = on_accepted
-            && let Some(line) = bytes.strip_suffix(b"\r\n")
-        {
-            let mut fields = line.splitn(3, |b| *b == b' ');
-            if matches!(fields.next(), Some(b"HTTP/1.0" | b"HTTP/1.1"))
-                && matches!(fields.next(), Some([b'2', b'0'..=b'9', b'0'..=b'9']))
-            {
-                observe();
-            }
+        let line = std::str::from_utf8(&bytes)?.strip_suffix("\r\n").context("simulator status absent")?;
+        let mut fields = line.splitn(3, ' ');
+        let protocol = fields.next();
+        let code = fields.next().filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()));
+        ensure!(matches!(protocol, Some("HTTP/1.0" | "HTTP/1.1")) && fields.next().is_some(), "invalid simulator status line");
+        let status: u16 = code.context("invalid simulator status code")?.parse()?;
+        if (200..300).contains(&status) && let Some(observe) = on_accepted {
+            observe();
         }
         reader.read_to_end(&mut bytes).await?;
         ensure!(bytes.len() <= 2_097_152, "simulator response too large");
         let at = bytes.windows(4).position(|w| w == b"\r\n\r\n").context("simulator reply absent")?;
-        let header = std::str::from_utf8(&bytes[..at])?;
-        ensure!(header.starts_with("HTTP/1.1 200 ") || header.starts_with("HTTP/1.0 200 "), "simulator refused request");
-        Ok(serde_json::from_slice(&bytes[at+4..])?)
+        std::str::from_utf8(&bytes[..at])?;
+        let reply: Value = serde_json::from_slice(&bytes[at+4..])?;
+        ensure!(status == 200 || ((400..600).contains(&status) && reply["error"].is_object()), "simulator refused request");
+        Ok(reply)
     }).await.context("simulator call deadline")?
 }
 

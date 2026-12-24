@@ -45,7 +45,7 @@ history and one place to stop spending. This is the Rust implementation of the
 ## Quick start
 
 You need Git and [Nix](https://nixos.org/download/) with flakes enabled. The development shell
-supplies Rust, Python and PostgreSQL.
+supplies Rust, Lean, Python and PostgreSQL.
 
 ```sh
 git clone https://github.com/douglaz/provisiond-rust.git

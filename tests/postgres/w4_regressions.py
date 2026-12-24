@@ -417,6 +417,7 @@ CASES['w4_preflight']=preflight
 def provider_refusal(w):
     """PRV-5, OPS-11/12/43, LDG-32/35/39, STO-3/58: definitive step-9 rejection."""
     from w4_publication import state, operation_events
+    from workflow import trace_events
     h=w.h;w.stop_engine();t=funded(w,'provider-refusal');account=t['account']
     original=json.loads(h.sql(f"SELECT descriptor FROM provisiond.provider_accounts WHERE account='{account}'"))
     descriptor=dict(original,offer_is_resource=True,temporary_keys=True)
@@ -444,6 +445,9 @@ def provider_refusal(w):
         order=[e for e in records if e['path']=='/order']
         assert [e['stage'] for e in order]==['request_received','order_error_selected','response_returned']
         assert order[-1]['error']['details']=={'status':400,'accepted':False}
+        timing=eventually(lambda:next((row for row in trace_events(h.root/'provider/timing.jsonl')
+            if any(e['sequence']==order[0]['sequence'] for e in row['journal'])),None))
+        assert [reply['http_status'] for reply in timing['reply']]==[400], 'PRV-5 refused order must not send a success status'
         assert any(e.get('operation')==op for e in w.events('engine','dispatch_license_acknowledged'))
         assert [e['step'] for e in w.events('engine','dispatch_step') if e.get('operation')==op]==list(range(1,10))
         assert state(w,op)['reserved']==43 and state(w,op)['status']=='running'
