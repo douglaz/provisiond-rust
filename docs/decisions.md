@@ -8302,9 +8302,9 @@ single attempts.
 ### D-121. Metering and runway arithmetic run in the compiled Lean guard
 
 The rounding-credit step of
-[LDG-38](https://github.com/douglaz/provisiond/blob/ad9e337f93bdd1fd4db4649942fc4c2b2f32855d/12-billing-and-ledger.md#L684)
+[LDG-38](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/12-billing-and-ledger.md#L684)
 and the runway derivation of
-[LDG-33](https://github.com/douglaz/provisiond/blob/ad9e337f93bdd1fd4db4649942fc4c2b2f32855d/12-billing-and-ledger.md#L369),
+[LDG-33](https://github.com/douglaz/provisiond/blob/8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc/12-billing-and-ledger.md#L369),
 with OPS-41's abort date, are evaluated by the specification's own Lean definitions,
 `Provisiond.Meter` and `Provisiond.Runway`, compiled into the service. They replace the same
 arithmetic written in SQL. The specification formalizes both; it does not say how an
