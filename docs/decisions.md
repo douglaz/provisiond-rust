@@ -8419,3 +8419,6 @@ On PostgreSQL 18.6, Rust 1.97.1 and Lean 4.30.0,
 `python3 tests/postgres/harness.py --phase w6 --case w6_meter_edges --jobs 1` exited 1
 at the old integral conversion and 0 with the exact partition. The `core` phase's `migrations`
 case and `bash tools/check.sh` also exited 0.
+
+[Maintenance evidence](../evidence/m16-maintenance.md) records the reached failure,
+the corrected native-cost run and the migration case.
