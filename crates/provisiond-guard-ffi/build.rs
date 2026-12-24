@@ -162,6 +162,14 @@ fn main() {
         "expected Lean {REQUIRED_LEAN_VERSION}, got: {version}"
     );
 
+    // Lake takes no lock and rewrites its archives in place, and Cargo locks only its own target
+    // directory. Hold one lock across the build and the copy, so that a concurrent build in this
+    // checkout can neither remove an archive being copied nor leave a partial one staged.
+    let lake_dir = lean_dir.join(".lake");
+    fs::create_dir_all(&lake_dir).expect("create lean/.lake");
+    let lake_lock =
+        fs::File::create(lake_dir.join("guard-build.lock")).expect("open the Lean build lock");
+    lake_lock.lock().expect("take the Lean build lock");
     checked(
         Command::new(&lake_bin)
             .args(["build", "Provisiond:static", "GuardFfi:static"])
@@ -173,6 +181,7 @@ fn main() {
         fs::copy(archives.join(archive), out_dir.join(archive))
             .unwrap_or_else(|err| panic!("stage {archive}: {err}"));
     }
+    drop(lake_lock);
 
     let cc = env::var_os("CC").unwrap_or_else(|| "cc".into());
     let ar = env::var_os("AR").unwrap_or_else(|| "ar".into());
