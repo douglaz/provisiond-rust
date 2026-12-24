@@ -38,7 +38,7 @@ PATHS = ('uninterrupted', 'after_order', 'after_invoice', 'after_payment', 'mid_
 CASES = ('late_attach_pay_first', 'startup_wait', 'direct_read', 'widened_window', 'widened_resolution',
          'no_account', 'independent_passes', 'late_attach', 'upgrade', 'startup_summary')
 SUMMARY_FIELDS = {'needs_reconciliation', 'unowned_resources', 'open_rate_outages', 'invoices_for_payer_review',
-                  'closed_ordering_channels', 'accounts_waiting'}
+                  'closed_ordering_channels', 'accounts_waiting', 'meter_quarantines', 'solvency_halt'}
 REPORT = dict(paths={}, cases={}, timings=dict(startup_to_complete_pass=[], restart_to_resolved_operation=[],
                                                restart_to_orphan_key_deleted=[]))
 

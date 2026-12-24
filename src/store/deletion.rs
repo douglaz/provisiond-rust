@@ -48,7 +48,7 @@ impl Transaction {
             return Ok("deferred".into());
         }
         ledger::serialize(self, &[&c.tenant]).await?;
-        let rows=self.rows("SELECT o.machine_id::text,o.episode_id::text,o.requested_by,m.state,m.destroy_committed::text,e.state,COALESCE(t.status,'active'),s.status IS NOT DISTINCT FROM 'terminated' FROM provisiond.operations o JOIN provisiond.machines m ON m.id=o.machine_id LEFT JOIN provisiond.episodes e ON e.id=o.episode_id LEFT JOIN provisiond.tenants t ON t.id=o.tenant_id LEFT JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id=$1::text::uuid AND o.status='running' AND o.claim_number=$2 FOR UPDATE OF o,m",&[&c.id,&c.number]).await?;
+        let rows=self.rows("SELECT o.machine_id::text,o.episode_id::text,o.requested_by,m.state,m.destroy_committed::text,e.state,COALESCE(t.status,'active'),s.status IS NOT DISTINCT FROM 'terminated',m.meter_quarantined FROM provisiond.operations o JOIN provisiond.machines m ON m.id=o.machine_id LEFT JOIN provisiond.episodes e ON e.id=o.episode_id LEFT JOIN provisiond.tenants t ON t.id=o.tenant_id LEFT JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id=$1::text::uuid AND o.status='running' AND o.claim_number=$2 FOR UPDATE OF o,m",&[&c.id,&c.number]).await?;
         let Some(row) = rows.first() else {
             return Ok("finished".into());
         };
@@ -76,6 +76,12 @@ impl Transaction {
                 && row.get::<_, Option<String>>(4).as_deref() == Some(&episode);
             let suspended = row.get::<_, String>(6) == "suspended";
             if !retry && !suspended {
+                // LDG-72, OPS-41: a queued exhaustion check cannot decide from a
+                // quarantined meter. Caller deletion and step 2 need no funding test.
+                if row.get::<_, bool>(8) {
+                    self.defer(c).await?;
+                    return Ok("deferred".into());
+                }
                 let Some(funded) = self.derive_runway(&machine).await? else {
                     return Ok("no_rate".into());
                 };
@@ -115,9 +121,9 @@ impl Transaction {
         }
         Ok("dispatch".into())
     }
-    /// LDG-33/65: no rate leaves the stored date unchanged, never a stale reprice.
+    /// LDG-33/65/72: quarantine or no rate leaves the stored date unchanged, never a stale reprice.
     pub(crate) async fn derive_runway(&mut self, machine: &str) -> Result<Option<bool>> {
-        let rows=self.rows("SELECT m.native_terms::text,m.provider_account FROM provisiond.machines m JOIN provisiond.provider_accounts p ON p.account=m.provider_account WHERE m.id=$1::text::uuid AND m.native_terms IS NOT NULL",&[&machine]).await?;
+        let rows=self.rows("SELECT m.native_terms::text,m.provider_account FROM provisiond.machines m JOIN provisiond.provider_accounts p ON p.account=m.provider_account WHERE m.id=$1::text::uuid AND m.native_terms IS NOT NULL AND NOT m.meter_quarantined",&[&machine]).await?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };

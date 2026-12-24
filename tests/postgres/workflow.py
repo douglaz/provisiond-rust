@@ -1116,8 +1116,11 @@ def halt_invoice(w):
     from w4_regressions import funded
     active=funded(w,'halt-create')
     t=w.enrol();deposit=w.request('POST','/v1/deposits',{'amount_sats':60},t,'halt-invoice-deposit')
+    # LDG-20/40: this API successor must read the stored halt even before its first rail pass.
+    w.stop_api()
     before=len(w.events('api','external_entry'))
     w.h.sql('UPDATE provisiond.funding_health SET solvency_halt=true')
+    w.launch_api()
     eventually(lambda:len(w.events('api','external_entry'))>=before+2)
     eventually(lambda:w.request('GET','/v1/deposits/'+deposit['id'],tenant=t)['lightning']['cancelled'])
     view=w.request('GET','/v1/deposits/'+deposit['id'],tenant=t)

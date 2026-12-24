@@ -213,12 +213,15 @@ pub(crate) struct Pool {
     /// Available current rates in satoshis per native minor unit, by currency.
     pub rates: BTreeMap<String, (i128, i128)>,
     pub halt: bool,
+    /// LDG-20: without forward obligations the stress term is exactly zero.
+    no_forward_exposure: bool,
 }
 
 /// The valued payable legs and the check's right-hand side.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Coverage {
     pub required_sats: i128,
+    pub complete: bool,
     pub omitted: BTreeSet<String>,
 }
 
@@ -229,8 +232,8 @@ fn ceil_div(n: i128, d: i128) -> i128 {
 /// `LDG-75`: `held ≥ float + Σ ceil(max(0, B) at current rate) + stress`. Each leg is floored
 /// at zero before valuation; BTC uses the millisatoshi identity. A currency with no current
 /// rate, or with an open outage row on any account, is omitted whatever its balance (`LDG-40`),
-/// never valued at a last rate. The additional `LDG-20` stress leg is not implemented here and
-/// contributes nothing. Valuation saturates rather than wraps, so a sum too large to encode
+/// never valued at a last rate. With forward exposure the result is a lower bound
+/// and cannot clear a halt. Valuation saturates rather than wraps, so a sum too large to encode
 /// still exceeds every held amount and fails the read (`WIR-1a`).
 pub(crate) fn coverage(legs: &BTreeMap<Key, Leg>, pool: &Pool) -> Coverage {
     let outage: BTreeSet<&str> = legs
@@ -259,6 +262,7 @@ pub(crate) fn coverage(legs: &BTreeMap<Key, Leg>, pool: &Pool) -> Coverage {
     }
     Coverage {
         required_sats: required,
+        complete: pool.no_forward_exposure && pool.float_sats == 0 && omitted.is_empty(),
         omitted,
     }
 }
@@ -337,11 +341,9 @@ pub(crate) fn read(
     }
     let check = coverage(legs, pool);
     let held = i128::from(pool.held_sats);
-    // LDG-40/LDG-75: `LDG-20`'s stress leg is part of the right-hand side and is never computed
-    // here, so the check is never complete; omitted currencies are reported beside it.
     let body = json!({"held_sats":pool.held_sats,"required_sats":wire(check.required_sats)?,
         "headroom_sats":wire((held - check.required_sats).max(0))?,
-        "complete":false,
+        "complete":check.complete,
         "omitted_currencies":check.omitted,"halt_in_force":pool.halt,"scope":"deployment"});
     Ok((json!(currencies), body))
 }
@@ -415,11 +417,16 @@ pub(crate) const FACTS: &str = "jsonb_build_object(
         AND jsonb_typeof(value->'rate_den')='number' AND (value->>'rate_den')::numeric>0),
     'float_sats',(SELECT COALESCE(sum(balance_after),0) FROM (SELECT DISTINCT ON (tenant_id) balance_after
         FROM provisiond.ledger_entries ORDER BY tenant_id,seq DESC) latest),
+    'no_forward_exposure',NOT EXISTS(SELECT FROM provisiond.machines WHERE state<>'deleted')
+        AND NOT EXISTS(SELECT FROM provisiond.operations WHERE kind='create'
+            AND status IN ('queued','running','needs_reconciliation'))
+        AND NOT EXISTS(SELECT FROM provisiond.commitments WHERE state='open')
+        AND NOT EXISTS(SELECT FROM provisiond.cleanup_reports WHERE resource_kind<>'key'),
     'halt',(SELECT solvency_halt FROM provisiond.funding_health WHERE singleton),
     'now',to_jsonb(statement_timestamp()))";
 
 /// The pool inputs from the facts statement.
-pub(crate) fn pool(value: &Value, held_sats: i64) -> Result<Pool> {
+pub(crate) fn pool(value: &Value, held_sats: Option<i64>) -> Result<Pool> {
     let rates = value["rates"]
         .as_object()
         .context("rates")?
@@ -430,10 +437,11 @@ pub(crate) fn pool(value: &Value, held_sats: i64) -> Result<Pool> {
         })
         .collect();
     Ok(Pool {
-        held_sats,
+        held_sats: held_sats.unwrap_or(0),
         float_sats: value["float_sats"].as_i64().context("float")?,
         rates,
-        halt: value["halt"] == true,
+        halt: value["halt"].as_bool().context("missing funding health")?,
+        no_forward_exposure: held_sats.is_some() && value["no_forward_exposure"] == true,
     })
 }
 
@@ -645,6 +653,7 @@ mod tests {
             float_sats: 0,
             rates: BTreeMap::from([("EUR".to_owned(), (1, 1))]),
             halt: false,
+            no_forward_exposure: false,
         };
         assert_eq!(
             coverage(&legs, &pool).omitted,
@@ -673,6 +682,7 @@ mod tests {
             float_sats: 100,
             rates: BTreeMap::from([("EUR".to_owned(), (1, 1))]),
             halt: false,
+            no_forward_exposure: false,
         };
         let check = coverage(&legs, &pool);
         assert_eq!(check.required_sats, 160);
@@ -717,6 +727,7 @@ mod tests {
             float_sats: 3,
             rates: BTreeMap::from([("EUR".to_owned(), (1, 1))]),
             halt: false,
+            no_forward_exposure: false,
         };
         let check = coverage(&derive(&rows, &[]), &pool);
         assert_eq!(check.required_sats, 3);
@@ -726,8 +737,7 @@ mod tests {
         );
     }
 
-    /// LDG-40/LDG-75/WIR-54: the check's right-hand side carries LDG-20's stress leg, which is
-    /// not computed here, so the read is never complete, even with every currency valued.
+    /// LDG-40/LDG-75/WIR-54: outstanding exposure still needs LDG-20 stress valuation.
     #[test]
     fn ldg40_read_is_incomplete_while_the_stress_leg_is_omitted() {
         let rows = [row("e", "invoice", Some(10), Some("2026-01"))];
@@ -736,6 +746,7 @@ mod tests {
             float_sats: 3,
             rates: BTreeMap::from([("EUR".to_owned(), (1, 1))]),
             halt: false,
+            no_forward_exposure: false,
         };
         let (_, body) = read("a", &derive(&rows, &[]), &pool).unwrap();
         assert_eq!(body["omitted_currencies"], json!([]));
@@ -759,6 +770,7 @@ mod tests {
             float_sats: 0,
             rates: BTreeMap::from([("EUR".to_owned(), (4, 1))]),
             halt: false,
+            no_forward_exposure: false,
         };
         assert!(coverage(&legs, &pool).required_sats > i128::from(i64::MAX));
         assert!(read("b", &legs, &pool).is_err());
@@ -787,6 +799,7 @@ mod tests {
             float_sats: 0,
             rates: rates.iter().map(|(c, r)| ((*c).to_owned(), *r)).collect(),
             halt: false,
+            no_forward_exposure: false,
         };
         let costs = [Cost {
             currency: "USD".into(),

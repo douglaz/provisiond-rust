@@ -1,0 +1,117 @@
+"""CNF-236, CNF-306, CNF-388. Restart the services against the same PostgreSQL store."""
+import unittest
+
+from harness import eventually
+from test_cleanup_journey import alarms, cleanup_workflow
+from test_lnvps_journey import iteration_only
+from w4_regressions import funded
+from w5 import events, external
+from w6 import deletion, operation_state, operator
+from w7 import seed_cleanup
+from workflow import PARAMETERS
+
+
+def summary(w):
+    (event,) = eventually(lambda: events(w.engine, 'startup_summary'))
+    return event
+
+
+@iteration_only
+class StoredVerdicts(unittest.TestCase):
+    def test_quarantined_exhaustion_and_caller_delete(self):
+        # LDG-72, OPS-41. Exercise a real funding decision already queued at restart.
+        with cleanup_workflow() as w:
+            h, tenant = w.h, funded(w, 'quarantine')
+            create = w.request('POST', '/v1/machines', w.create_body(tenant), tenant, 'restart-buy', status=202)['id']
+            w.wait_status(create, 'succeeded')
+            w.stop_engine()
+            machine = operation_state(w, create)['machine']['id']
+            cleanup, _ = seed_cleanup(w, tenant, machine, 'pending')
+            h.sql(f"""UPDATE provisiond.meter_totals SET credit_num=credit_den,
+                high_water_mark=clock_timestamp()-interval '1 hour' WHERE subject_id='{machine}'""")
+            self.assertEqual(h.sql('SELECT provisiond.audit_machine_meters()'), '1')
+            # Leave a valid, billable increment. Only the stored verdict can block it.
+            h.sql(f"UPDATE provisiond.meter_totals SET credit_num=0 WHERE subject_id='{machine}'")
+            before = operation_state(w, cleanup)
+            self.assertTrue(before['machine']['meter_quarantined'])
+            w.start_engine()
+            decision = eventually(lambda: [e for e in events(w.engine, 'delete_decision')
+                                           if e['operation'] == cleanup])[0]
+            with self.subTest('exhaustion'):
+                self.assertEqual(decision['decision'], 'deferred')
+                self.assertFalse(external(w, cleanup))
+                state = operation_state(w, cleanup)
+                self.assertEqual(state['commitments'], before['commitments'])
+                self.assertEqual(state['machine'], before['machine'])
+            with self.subTest('summary'):
+                self.assertEqual(summary(w)['meter_quarantines'],
+                                 [dict(subject_kind='machine', subject_id=machine)])
+            delete = deletion(w, tenant, machine, 'restart-delete')
+            w.wait_status(delete, 'succeeded')
+            after = operation_state(w, delete)
+            self.assertTrue(after['machine']['meter_quarantined'])
+            self.assertEqual(after['machine']['state'], 'deleted')
+            self.assertEqual(after['meter'], before['meter'])
+            self.assertEqual(after['ledger'], before['ledger'])
+            self.assertEqual(after['commitments'][0]['version'], before['commitments'][0]['version'] + 1,
+                             'only release on closure, no usage decrement')
+            w.stop_engine()
+            h.sql(f"UPDATE provisiond.machines SET meter_quarantined=false WHERE id='{machine}'")
+            w.start_engine()
+            self.assertEqual(summary(w)['meter_quarantines'], 'none')
+
+    def test_short_then_unrated_then_covered(self):
+        # LDG-20/40/75, WIR-15. No balances or future obligations. One recorded USD payable.
+        with cleanup_workflow() as w:
+            h, tenant = w.h, w.enrol()
+            w.stop_engine()
+            deposit = w.request('POST', '/v1/deposits', dict(amount_sats=60), tenant, 'restart-initial')
+            path = '/v1/deposits/' + deposit['id']
+
+            def coverage():
+                return operator(w, '/v1/provider-accounts/sim-a/billing', method='GET')['coverage']
+
+            def view():
+                return w.request('GET', path, tenant=tenant)
+
+            halt = 'SELECT solvency_halt FROM provisiond.funding_health WHERE singleton'
+            self.assertEqual(h.sql(halt), 'f')
+            self.assertFalse(view()['lightning']['cancelled'])
+            operator(w, '/v1/provider-accounts/sim-a/actions/record-billing',
+                     dict(kind='invoice', currency='USD', amount_minor=2, provider_ref='bill',
+                          billing_period='2026-10', occurred_at='2026-10-31T01:00:00Z',
+                          voids_row_id=None, operator_ref='bill'), 'restart-invoice')
+            w.restart_api(dict(PARAMETERS, held_sats=10))
+            w.start_engine()
+            eventually(lambda: alarms(w, 'payables_headroom_shortfall'))
+            self.assertEqual(h.sql(halt), 't')
+            self.assertTrue(coverage()['complete'])
+            eventually(lambda: view()['lightning']['cancelled'])
+            w.stop_engine()
+            h.sql("UPDATE provisiond.rates SET available=false WHERE currency='USD'")
+            w.restart_api(dict(PARAMETERS, held_sats=20))
+
+            def refused(key):
+                error = w.request('POST', '/v1/deposits', dict(amount_sats=60), tenant, key, status=503)['error']
+                self.assertEqual((error['kind'], error['details']['gate']), ('halted', 'solvency'))
+
+            refused('before-check')
+            w.start_engine()
+            self.assertEqual(summary(w)['solvency_halt'], 'solvency')
+            # The same transaction retires the shortfall episode when valued terms pass.
+            eventually(lambda: h.sql("SELECT count(*) FROM provisiond.alarm_episodes "
+                                     "WHERE name='payables_headroom_shortfall'") == '0')
+            self.assertEqual(h.sql(halt), 't')
+            self.assertEqual(coverage()['omitted_currencies'], ['USD'])
+            self.assertFalse(coverage()['complete'])
+            refused('incomplete')
+            self.assertEqual((view()['gate'], view()['lightning']['cancelled']), ('solvency', True))
+            h.sql("UPDATE provisiond.rates SET available=true WHERE currency='USD'")
+            eventually(lambda: h.sql(halt) == 'f')
+            w.stop_engine()
+            w.start_engine()
+            self.assertEqual(summary(w)['solvency_halt'], 'none')
+            self.assertTrue(coverage()['complete'])
+            self.assertEqual((view()['gate'], view()['lightning']['cancelled']), (None, True))
+            self.assertNotEqual(w.request('POST', '/v1/deposits', dict(amount_sats=60), tenant, 'restart-after')['id'],
+                                deposit['id'])

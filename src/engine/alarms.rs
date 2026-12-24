@@ -80,9 +80,19 @@ impl Engine {
                     if let Some(held) = held_sats {
                         let facts = &value["facts"];
                         let (rows, costs) = payables::facts(facts)?;
-                        let pool = payables::pool(facts, held)?;
+                        let pool = payables::pool(facts, held_sats)?;
                         let check = payables::coverage(&payables::derive(&rows, &costs), &pool);
-                        if i128::from(held) < check.required_sats {
+                        // LDG-20/40: one verdict for all API gates. A shortfall is
+                        // decisive even with omitted legs. Only a full pass lifts it.
+                        let short = i128::from(held) < check.required_sats;
+                        if (short || check.complete) && pool.halt != short {
+                            tx.rows(
+                                "UPDATE provisiond.funding_health SET solvency_halt=$1
+                                 WHERE singleton RETURNING singleton",
+                                &[&short],
+                            ).await?;
+                        }
+                        if short {
                             current.push(json!({"name":"payables_headroom_shortfall",
                                 "subject":"deployment","details":{"held_sats":held,
                                 "required_sats":check.required_sats.to_string(),
