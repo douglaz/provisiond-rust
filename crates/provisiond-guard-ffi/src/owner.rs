@@ -121,8 +121,11 @@ fn owner_loop(rx: Receiver<Command>, initialized: SyncSender<Result<(), Error>>)
     }
 }
 
+static OWNER: OnceLock<Result<SyncSender<Command>, Error>> = OnceLock::new();
+
+/// The owner's command channel, starting the owner on first use. A cold call blocks its thread
+/// until the Lean runtime has initialized.
 fn owner_channel() -> Result<SyncSender<Command>, Error> {
-    static OWNER: OnceLock<Result<SyncSender<Command>, Error>> = OnceLock::new();
     OWNER
         .get_or_init(|| {
             let (tx, rx) = mpsc::sync_channel(QUEUE);
@@ -135,6 +138,23 @@ fn owner_channel() -> Result<SyncSender<Command>, Error> {
             Ok(tx)
         })
         .clone()
+}
+
+/// [`owner_channel`] for async callers: a cold start waits on Tokio's blocking pool, never on a
+/// worker.
+async fn owner_channel_async() -> Result<SyncSender<Command>, Error> {
+    if let Some(owner) = OWNER.get() {
+        return owner.clone();
+    }
+    tokio::task::spawn_blocking(owner_channel)
+        .await
+        .map_err(|_| Error::OwnerGone)?
+}
+
+/// Whether the owner has finished starting, without starting it (test control only).
+#[cfg(feature = "test-controls")]
+pub fn owner_started() -> bool {
+    OWNER.get().is_some()
 }
 
 /// Start and verify the process-wide Lean owner thread (including `LEAN_ABORT_ON_PANIC=1`).
@@ -154,9 +174,9 @@ pub fn eval_sync(input: Vec<u8>) -> Result<Vec<u8>, Error> {
 }
 
 /// Asynchronously evaluate a wire frame on the dedicated Lean owner thread without blocking
-/// Tokio worker threads.
+/// Tokio worker threads, including while a cold owner starts. Must run inside a Tokio runtime.
 pub async fn eval_async(input: Vec<u8>) -> Result<Vec<u8>, Error> {
-    let owner = owner_channel()?;
+    let owner = owner_channel_async().await?;
     let (reply_tx, reply_rx) = oneshot::channel();
     let mut cmd = Command::Eval(input, Reply::Async(reply_tx));
     loop {

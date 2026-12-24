@@ -11,11 +11,13 @@ Frame layout (big-endian):
             `0x03=BAD_VERSION`, `0x04=BOUNDS`)
 
 `VarNat` encodes an unsigned arbitrary-precision integer as a `u16` big-endian byte length `n`
-followed by `n` big-endian magnitude bytes with no leading zero byte (`0` has length `0`). -/
+followed by `n` big-endian magnitude bytes with no leading zero byte (`0` has length `0`).
+A PostgreSQL `numeric` has at most 131,072 digits before the point and 16,383 after it, so its
+magnitude needs at most 61,233 bytes and two rationals of them fit well inside one frame. -/
 
 namespace Provisiond.GuardFfi
 
-private def maxFrameBytes : Nat := 65536
+private def maxFrameBytes : Nat := 1048576
 private def maxStreamCount : Nat := 1024
 
 private def magic0 : UInt8 := 0x50 -- 'P'
@@ -65,6 +67,17 @@ private def readU64BE (bs : ByteArray) (pos : Nat) : Except UInt8 (Nat × Nat) :
   else
     .error statusMalformed
 
+/-- The big-endian magnitude of the `len` bytes at `pos`. Halving the span keeps the shifts
+balanced, so a magnitude as wide as `numeric` allows does not cost quadratic time. -/
+private def readNat (bs : ByteArray) (pos len : Nat) : Nat :=
+  if len ≤ 1 then
+    if len = 0 then 0 else (bs.get! pos).toNat
+  else
+    (readNat bs pos (len - len / 2) <<< (8 * (len / 2))) |||
+      readNat bs (pos + (len - len / 2)) (len / 2)
+termination_by len
+decreasing_by all_goals omega
+
 private def readVarNat (bs : ByteArray) (pos : Nat) : Except UInt8 (Nat × Nat) := do
   let (len, pos) ← readU16BE bs pos
   if pos + len > bs.size then
@@ -73,12 +86,7 @@ private def readVarNat (bs : ByteArray) (pos : Nat) : Except UInt8 (Nat × Nat) 
     return (0, pos)
   if bs.get! pos == 0 then
     throw statusMalformed
-  let rec go (i : Nat) (acc : Nat) : Nat :=
-    if i < len then
-      go (i + 1) ((acc <<< 8) ||| (bs.get! (pos + i)).toNat)
-    else
-      acc
-  return (go 0 0, pos + len)
+  return (readNat bs pos len, pos + len)
 
 private def pushU16BE (out : Array UInt8) (v : Nat) : Except UInt8 (Array UInt8) :=
   if v > 0xffff then
@@ -98,25 +106,25 @@ private def pushU64BE (out : Array UInt8) (v : Nat) : Except UInt8 (Array UInt8)
       | s + 1 => go s accNext
     .ok (go 7 out)
 
-private def natToBigEndianBytes (n : Nat) : List UInt8 :=
-  let rec go (k : Nat) (acc : List UInt8) : List UInt8 :=
-    if h : k = 0 then
-      acc
-    else
-      go (k >>> 8) ((k &&& 0xff).toUInt8 :: acc)
-  termination_by k
-  decreasing_by
-    have hpos : 0 < k := Nat.pos_of_ne_zero h
-    omega
-  go n []
+private def natByteLength (n : Nat) : Nat :=
+  if n = 0 then 0 else Nat.log2 n / 8 + 1
+
+/-- Append the low `len` bytes of `n`, most significant first, halving as `readNat` does. -/
+private def pushNat (out : Array UInt8) (n len : Nat) : Array UInt8 :=
+  if len ≤ 1 then
+    if len = 0 then out else out.push n.toUInt8
+  else
+    pushNat (pushNat out (n >>> (8 * (len / 2))) (len - len / 2))
+      (n % (1 <<< (8 * (len / 2)))) (len / 2)
+termination_by len
+decreasing_by all_goals omega
 
 private def pushVarNat (out : Array UInt8) (n : Nat) : Except UInt8 (Array UInt8) := do
-  let bytes := natToBigEndianBytes n
-  let len := bytes.length
+  let len := natByteLength n
   if out.size + 2 + len > maxFrameBytes then
     throw statusBounds
   let out ← pushU16BE out len
-  return bytes.foldl (fun acc b => acc.push b) out
+  return pushNat out n len
 
 private def checkNoTrailing (bs : ByteArray) (pos : Nat) : Except UInt8 Unit :=
   if pos == bs.size then .ok () else .error statusMalformed

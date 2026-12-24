@@ -1,6 +1,6 @@
 use provisiond_guard_ffi::{
     BigNat, Error, MeterStepRequest, MeterStreamRequest, RunwayDeriveRequest, derive_runway,
-    derive_runway_async, meter_step, meter_step_async, meter_stream,
+    derive_runway_async, meter_step, meter_step_async, meter_stream, wire::encode_meter_step,
 };
 use std::cmp::Ordering;
 
@@ -510,6 +510,68 @@ fn meter_step_differential_10000_plus_cases() {
                 with_credit.posted_debit <= after_reset.posted_debit,
                 "reset_never_charges_less violated at case {i}"
             );
+        }
+    }
+}
+
+/// `head`, then `count` copies of `fill`, then `tail`, as a decimal integer.
+fn decimal(head: &str, fill: &str, count: usize, tail: &str) -> BigNat {
+    BigNat::from_decimal(&format!("{head}{}{tail}", fill.repeat(count))).expect("decimal digits")
+}
+
+#[test]
+fn meter_step_carries_credits_as_wide_as_postgres_numeric() {
+    // (label, credit numerator, credit denominator, posted debit, next numerator), one 1/2 satoshi
+    // increment each. Every fraction is reduced: its numerator ends in 1 or 9 over a power of ten.
+    let cases = [
+        (
+            "(10^80000 + 1) / 10^80001",
+            decimal("1", "0", 79_999, "1"),
+            decimal("1", "0", 80_001, ""),
+            1,
+            decimal("6", "0", 79_999, "1"),
+        ),
+        (
+            "(10^131071 - 1) / 10^131071, the widest integers numeric stores",
+            decimal("", "9", 131_071, ""),
+            decimal("1", "0", 131_071, ""),
+            0,
+            decimal("4", "9", 131_070, ""),
+        ),
+    ];
+    for (label, credit_num, credit_den, posted, next_num) in cases {
+        let request = MeterStepRequest {
+            exact_num: BigNat::from_u64(1),
+            exact_den: BigNat::from_u64(2),
+            credit_num,
+            credit_den: credit_den.clone(),
+        };
+        let frame = encode_meter_step(&request).expect(label);
+        assert!(frame.len() > 65_536, "{label}: {} bytes", frame.len());
+        let reply = meter_step(&request).expect(label);
+        assert_eq!(reply.posted_debit, BigNat::from_u64(posted), "{label}");
+        assert!(reply.next_credit_num == next_num, "{label}: numerator");
+        assert!(reply.next_credit_den == credit_den, "{label}: denominator");
+    }
+}
+
+#[test]
+fn decimal_conversions_match_the_reference_across_chunk_and_limb_edges() {
+    let mut rng = Rng(0xdec1_0003);
+    for digits in 1..=60 {
+        for fill in ["0", "9", "random"] {
+            let text: String = (0..digits)
+                .map(|i| match fill {
+                    "random" => char::from(b'0' + rng.range(10) as u8),
+                    _ if i == 0 => '1',
+                    _ => char::from(fill.as_bytes()[0]),
+                })
+                .collect();
+            let value = BigNat::from_decimal(&text).unwrap();
+            assert_eq!(value, RefUint::from_decimal(&text).to_bignat(), "{text}");
+            let canonical = text.trim_start_matches('0');
+            let canonical = if canonical.is_empty() { "0" } else { canonical };
+            assert_eq!(value.to_decimal(), canonical);
         }
     }
 }

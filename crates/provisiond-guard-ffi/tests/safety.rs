@@ -88,7 +88,8 @@ fn subprocess_panic_probe_aborts_with_sigabrt() {
 #[test]
 fn raw_frame_malformed_bounds_version_and_trailing_byte_controls() {
     use provisiond_guard_ffi::{
-        MAX_FRAME_BYTES, PROVISIOND_GUARD_BOUNDS, PROVISIOND_GUARD_MALFORMED, eval_raw,
+        MAX_FRAME_BYTES, MeterStreamRequest, PROVISIOND_GUARD_BOUNDS, PROVISIOND_GUARD_MALFORMED,
+        eval_raw, meter_stream,
         wire::{
             MAGIC, STATUS_BAD_VERSION, STATUS_MALFORMED, WIRE_VERSION, encode_meter_step,
             encode_runway_derive,
@@ -110,6 +111,16 @@ fn raw_frame_malformed_bounds_version_and_trailing_byte_controls() {
         eval_raw(vec![0u8; MAX_FRAME_BYTES + 1]),
         Err(Error::Transport(PROVISIOND_GUARD_BOUNDS))
     );
+    // The encoder refuses the same frame: 17 magnitudes of 65,535 bytes pass 1 MiB.
+    let widest = BigNat::from_be_bytes_canonical(&[0xff; 65_535]).unwrap();
+    assert_eq!(
+        meter_stream(&MeterStreamRequest {
+            credit_num: BigNat::zero(),
+            credit_den: BigNat::from_u64(1),
+            exacts: vec![(widest.clone(), widest); 9],
+        }),
+        Err(Error::Bounds)
+    );
 
     let assert_lean_status = |frame: Vec<u8>, expected_status: u8, label: &str| {
         let reply = eval_raw(frame).unwrap_or_else(|e| panic!("{label}: transport error {e}"));
@@ -127,6 +138,12 @@ fn raw_frame_malformed_bounds_version_and_trailing_byte_controls() {
         );
     };
 
+    // A frame at the bound passes the shim and is read by Lean.
+    assert_lean_status(
+        vec![0u8; MAX_FRAME_BYTES],
+        STATUS_MALFORMED,
+        "largest frame",
+    );
     // Bad magic
     assert_lean_status(b"XXXX\x01\x01".to_vec(), STATUS_MALFORMED, "bad magic");
     // Bad wire version

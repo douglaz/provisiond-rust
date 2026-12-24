@@ -5,8 +5,8 @@
 #include <stdint.h>
 
 #define PROVISIOND_GUARD_MIN_FRAME 6u
-#define PROVISIOND_GUARD_MAX_INPUT 65536u
-#define PROVISIOND_GUARD_MAX_OUTPUT 65536u
+#define PROVISIOND_GUARD_MAX_INPUT 1048576u
+#define PROVISIOND_GUARD_MAX_OUTPUT 1048576u
 
 enum provisiond_guard_status {
     PROVISIOND_GUARD_OK = 0,
@@ -26,7 +26,7 @@ void provisiond_guard_stop(void);
    Free that buffer with provisiond_guard_free on the owner thread.
    Error outputs are empty (*output = NULL, *output_len = 0 when non-null).
    Null output storage, null input, short frames (< 6 B), or oversized frames
-   (> 65536 B) are refused before allocating any Lean object. */
+   (> 1 MiB) are refused before allocating any Lean object. */
 uint32_t provisiond_guard_eval(const uint8_t *input, size_t len,
                                uint8_t **output, size_t *output_len);
 void provisiond_guard_free(uint8_t *output);

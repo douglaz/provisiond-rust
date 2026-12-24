@@ -3,7 +3,10 @@ use std::{cmp::Ordering, fmt};
 pub const MAGIC: [u8; 4] = *b"PRVD";
 pub const WIRE_VERSION: u8 = 1;
 pub const MIN_FRAME_BYTES: usize = 6;
-pub const MAX_FRAME_BYTES: usize = 65_536;
+/// Room for two rationals of the widest PostgreSQL `numeric` magnitudes (at most 61,233 bytes
+/// each, which a `u16` length also covers). `GuardFfi.lean` and `provisiond_guard.h` hold the
+/// same bound.
+pub const MAX_FRAME_BYTES: usize = 1_048_576;
 pub const MAX_STREAM_COUNT: usize = 1024;
 
 pub const OP_METER_STEP: u8 = 0x01;
@@ -55,6 +58,10 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Decimal conversions work in base 10^9, the largest power of ten in a `u32` limb.
+const DECIMAL_CHUNK_DIGITS: usize = 9;
+const DECIMAL_CHUNK: u64 = 1_000_000_000;
 
 /// Arbitrary-precision unsigned integer in canonical big-endian representation (no leading zero
 /// bytes; `0` is represented as an empty slice).
@@ -130,47 +137,65 @@ impl BigNat {
         if trimmed.is_empty() {
             return Ok(Self::zero());
         }
-        // Accumulate base-256 limbs in little-endian order, then reverse to canonical big-endian.
-        let mut limbs: Vec<u8> = Vec::with_capacity((trimmed.len() * 5) / 12 + 2);
-        for b in trimmed.bytes() {
-            let mut carry = u32::from(b - b'0');
+        // Accumulate little-endian base-2^32 limbs, nine digits at a time.
+        let (head, rest) = trimmed
+            .as_bytes()
+            .split_at(trimmed.len() % DECIMAL_CHUNK_DIGITS);
+        let mut limbs: Vec<u32> = Vec::with_capacity(trimmed.len() / DECIMAL_CHUNK_DIGITS + 1);
+        for chunk in std::iter::once(head).chain(rest.chunks(DECIMAL_CHUNK_DIGITS)) {
+            let mut carry = chunk
+                .iter()
+                .fold(0u64, |value, b| value * 10 + u64::from(b - b'0'));
             for limb in &mut limbs {
-                let v = u32::from(*limb) * 10 + carry;
-                *limb = (v & 0xff) as u8;
-                carry = v >> 8;
+                let v = u64::from(*limb) * DECIMAL_CHUNK + carry;
+                *limb = v as u32;
+                carry = v >> 32;
             }
-            while carry > 0 {
-                limbs.push((carry & 0xff) as u8);
-                carry >>= 8;
+            if carry > 0 {
+                limbs.push(carry as u32);
             }
         }
-        limbs.reverse();
-        Ok(Self { bytes: limbs })
+        Ok(Self {
+            bytes: limbs
+                .iter()
+                .rev()
+                .flat_map(|limb| limb.to_be_bytes())
+                .skip_while(|&b| b == 0)
+                .collect(),
+        })
     }
 
     pub fn to_decimal(&self) -> String {
         if self.bytes.is_empty() {
             return "0".to_owned();
         }
-        // Repeated base-10 extraction via long division on big-endian base-256 limbs.
-        let mut cur = self.bytes.clone();
-        let mut digits = Vec::with_capacity(self.bytes.len() * 3 + 1);
-        while !cur.is_empty() {
-            let mut rem: u32 = 0;
-            let mut next = Vec::with_capacity(cur.len());
-            for byte in cur {
-                let acc = (rem << 8) | u32::from(byte);
-                let q = (acc / 10) as u8;
-                rem = acc % 10;
-                if !next.is_empty() || q != 0 {
-                    next.push(q);
-                }
+        // Long division of big-endian base-2^32 limbs, nine digits at a time.
+        let mut limbs: Vec<u32> = self
+            .bytes
+            .rchunks(4)
+            .rev()
+            .map(|chunk| chunk.iter().fold(0, |limb, &b| (limb << 8) | u32::from(b)))
+            .collect();
+        let mut chunks = Vec::with_capacity(limbs.len() * 32 / 29 + 1);
+        let mut start = 0;
+        while start < limbs.len() {
+            let mut rem = 0u64;
+            for limb in &mut limbs[start..] {
+                let acc = (rem << 32) | u64::from(*limb);
+                *limb = (acc / DECIMAL_CHUNK) as u32;
+                rem = acc % DECIMAL_CHUNK;
             }
-            digits.push(b'0' + (rem as u8));
-            cur = next;
+            chunks.push(rem);
+            while limbs.get(start) == Some(&0) {
+                start += 1;
+            }
         }
-        digits.reverse();
-        String::from_utf8(digits).expect("ASCII decimal digits")
+        let mut chunks = chunks.into_iter().rev();
+        let mut text = chunks.next().unwrap_or(0).to_string();
+        for chunk in chunks {
+            text.push_str(&format!("{chunk:0width$}", width = DECIMAL_CHUNK_DIGITS));
+        }
+        text
     }
 
     pub fn to_u64(&self) -> Result<u64, Error> {

@@ -4,7 +4,6 @@
 #include <string.h>
 
 extern void lean_initialize_runtime_module(void);
-extern void lean_initialize_thread(void);
 extern void lean_finalize_thread(void);
 extern lean_obj_res initialize_provisiond_GuardFfi(uint8_t builtin);
 extern lean_obj_res provisiond_lean_eval(lean_obj_arg input);
@@ -16,8 +15,9 @@ uint32_t provisiond_guard_start(void) {
         return PROVISIOND_GUARD_PANIC_SETTING;
     }
 
+    /* This also creates the calling thread's heap. lean_initialize_thread is for later threads:
+       a call here would replace that heap on a small-allocator runtime. */
     lean_initialize_runtime_module();
-    lean_initialize_thread();
     lean_object *init = initialize_provisiond_GuardFfi(1);
     if (!lean_io_result_is_ok(init)) {
         lean_dec(init);

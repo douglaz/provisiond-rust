@@ -27,6 +27,8 @@ for expected, rel in rows:
 PY
 
 cargo fmt --all --check
+# The guard crate must also build alone, without features another workspace member turns on.
+cargo check -p provisiond-guard-ffi --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-targets --all-features --locked
 echo "check.sh: all checks passed"

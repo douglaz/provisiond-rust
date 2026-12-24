@@ -10,7 +10,7 @@ pub mod wire;
 
 pub use owner::ensure_started;
 #[cfg(feature = "test-controls")]
-pub use owner::{eval_raw, panic_probe};
+pub use owner::{eval_raw, owner_started, panic_probe};
 pub use wire::{
     BigNat, Error, MAX_FRAME_BYTES, MAX_STREAM_COUNT, MeterStepRequest, MeterStepResponse,
     MeterStreamRequest, MeterStreamResponse, PROVISIOND_GUARD_ALLOCATION_FAILED,

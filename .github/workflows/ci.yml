@@ -20,7 +20,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: lean/.lake
-          key: ${{ runner.os }}-lean-v4.30.0-${{ hashFiles('lean/lakefile.toml', 'lean/lean-toolchain', 'lean/sources.sha256', 'lean/Provisiond.lean', 'lean/Provisiond/*.lean', 'lean/GuardFfi.lean') }}
+          key: ${{ runner.os }}-lean-v4.30.0-${{ hashFiles('flake.nix', 'flake.lock', 'lean/lakefile.toml', 'lean/lean-toolchain', 'lean/sources.sha256', 'lean/Provisiond.lean', 'lean/Provisiond/*.lean', 'lean/GuardFfi.lean') }}
       - name: Verify pinned Lean toolchain
         run: nix develop --command bash -c 'lean --version | grep -q "4.30.0"'
       - name: Gate
