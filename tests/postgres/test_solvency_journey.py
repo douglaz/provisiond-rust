@@ -215,6 +215,10 @@ class SolvencyJourneyTests(unittest.TestCase):
             def declare(value):
                 h.sql("UPDATE provisiond.provider_accounts SET descriptor=descriptor-'bitcoin_direct'"
                       + ("||'{\"bitcoin_direct\":true}'" if value else '') + " WHERE account='sim-a'")
+
+            def describe(**changes):
+                h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{json.dumps(changes)}'"
+                      " WHERE account='sim-a'")
             offers = [offer(w, 'test-small', '0.01'), offer(w, 'part', '1729.20'), offer(w, 'whole', '4323.00')]
             store_offers(w, 'sim-a', *offers)
             tenant = funded(w, 'stress', 1_000_000)
@@ -273,6 +277,14 @@ class SolvencyJourneyTests(unittest.TestCase):
                 store_offers(w, 'sim-a', *offers, offer(w, 'fee', '0.01', setup_fee='0.01'))
                 self.assertEqual(coverage(w), (1_200_000 + 35_295 + 120_449, True, []))
                 store_offers(w, 'sim-a', *offers)
+            with self.subTest('a pay-first account sells without the haircut'):
+                describe(kind='lnvps')
+                self.assertEqual(coverage(w), (required(1_000_000, 200_000, 1000, 0), True, []))
+                describe(kind='local_simulator')
+            with self.subTest('a stored offer that names no currency'):
+                store_offers(w, 'sim-a', *offers, dict(offer(w, 'nameless', '0.01'), currency=None))
+                self.assertEqual(coverage(w), (whole[0], False, []))
+                store_offers(w, 'sim-a', *offers)
 
             def reserved(op):
                 return h.sql(f"SELECT reserved_sats FROM provisiond.commitments WHERE operation_id='{op}' AND state='open'")
@@ -281,6 +293,10 @@ class SolvencyJourneyTests(unittest.TestCase):
                 self.assertEqual(reserved(withdrawn), '1000000')
                 store_offers(w, 'sim-a')
                 self.assertEqual(coverage(w), whole)
+                # LDG-24: metering uses the account's current margin, so a lowered one is in force.
+                describe(margin_bps=0)
+                self.assertEqual(coverage(w), (required(1_000_000, 200_000, 0, 500), True, []))
+                describe(margin_bps=1000)
                 store_offers(w, 'sim-a', *offers)
                 w.provider_control(mode='reject_order')
                 w.start_engine()
