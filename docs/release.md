@@ -25,12 +25,22 @@ Before this procedure, or any start of a component, uses a database that a build
    # Set OPERATOR_SERVICE to the libpq service name of the bootstrap administrator connection,
    # and STANDBY_OPERATOR_SERVICE to the standby administrator connection's service name.
    # Set PRIMARY_DATA, STANDBY_DATA, PRIMARY_LOG, STANDBY_LOG to owned paths.
-   : "${NEW_RELEASE:?}" "${APP_ENV:?}" "${MIGRATOR_ENV:?}"
-   : "${OPERATOR_SERVICE:?}" "${PRIMARY_DATA:?}" "${STANDBY_DATA:?}"
-   : "${PRIMARY_LOG:?}" "${STANDBY_LOG:?}"
+   # One chain: pasted into a shell, it ends in failure if any part of it fails.
+   : "${NEW_RELEASE:?}" "${APP_ENV:?}" "${MIGRATOR_ENV:?}" &&
+   : "${OPERATOR_SERVICE:?}" "${PRIMARY_DATA:?}" "${STANDBY_DATA:?}" &&
+   : "${PRIMARY_LOG:?}" "${STANDBY_LOG:?}" &&
    # Preserve the exact original postmaster options from the owned inventory.
    # Define empty strings only when every setting is already in postgresql.conf.
-   : "${PRIMARY_SERVER_OPTIONS?}" "${STANDBY_SERVER_OPTIONS?}"
+   : "${PRIMARY_SERVER_OPTIONS?}" "${STANDBY_SERVER_OPTIONS?}" &&
+   # Every later step uses the release's own path, never a link that can move to another release.
+   # `$(...)` drops trailing newlines, so a resolved path that contains a newline is refused.
+   release=$(realpath -e -- "$NEW_RELEASE") &&
+   [ -d "$release" ] && [ "$release" -ef "$NEW_RELEASE" ] &&
+   [ "$(realpath -e -- "$release" | wc -l)" -eq 1 ] &&
+   NEW_RELEASE=$release || {
+     echo "NEW_RELEASE is not an existing directory with a one-line path: stop here" >&2
+     false
+   }
    ```
 
    Define each service (host, port, dbname, user) in `~/.pg_service.conf` and keep its password
@@ -66,7 +76,14 @@ Before this procedure, or any start of a component, uses a database that a build
    ```bash
    (
      set -euo pipefail
-     release_roots="$HOME/.local/state/provisiond/gcroots/$(basename "$NEW_RELEASE")"
+     if [ ! -d "$NEW_RELEASE" ] || [ "$(realpath -e -- "$NEW_RELEASE")" != "$NEW_RELEASE" ] ||
+        [ "$(realpath -e -- "$NEW_RELEASE" | wc -l)" -ne 1 ]; then
+       echo "NEW_RELEASE is not a resolved release path: run the first block again" >&2
+       exit 1
+     fi
+     # Keyed by the whole path: no two releases may share a directory.
+     key=$(printf '%s' "$NEW_RELEASE" | sha256sum)
+     release_roots="$HOME/.local/state/provisiond/gcroots/${key%% *}"
      install -d -m 0700 "$release_roots"
      for binary in "$NEW_RELEASE"/bin/*; do
        libraries=$(ldd "$binary")
@@ -91,14 +108,17 @@ Before this procedure, or any start of a component, uses a database that a build
        done
        echo "rooted: $binary"
      done
+     echo "GC roots of $NEW_RELEASE: $release_roots"
    )
    ```
 
-   Require exit 0 and one `rooted:` line for every binary. The block stops at the first failure:
+   Require exit 0, one `rooted:` line for every binary and the final `GC roots of` line. The block stops at the first failure:
    copy a missing path from the build host with `nix copy`, then run it again. A binary that loads a
    library or its loader from outside the Nix store is refused: rebuild it in the development shell.
-   Each root keeps its path's whole closure. Keep the roots of the active release and of every
-   release kept for rollback, and remove them only with that release.
+   Each root keeps its path's whole closure, and each release has its own directory of roots. Record
+   the final line with the release: the directory's name is a hash of the release's path, so it does
+   not show which release it serves. Keep the roots of the active release and of every release kept
+   for rollback, and remove a release's directory of roots only with that release.
 
    The units take the database address (`PROVISIOND_DATABASE_URL`, which can carry the password)
    only as a systemd credential, never from those files (SEC-3, pvr-w6nq). Put each component's
