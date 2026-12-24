@@ -11,14 +11,14 @@ and 11 that do not apply to it. The sort was not redone.
 
 | State | Items |
 |---|---:|
-| Demonstrated as a whole | 46 |
+| Demonstrated as a whole | 47 |
 | Partial: the map names the item and a recorded run shows some of it | 29 |
-| Partial: only a requirement the item cites has a recorded run | 91 |
+| Partial: only a requirement the item cites has a recorded run | 90 |
 | Open: no recorded run for the item or for a requirement it cites | 47 |
-| **Not demonstrated as a whole** | **167** |
+| **Not demonstrated as a whole** | **166** |
 
 An item counts as demonstrated only where the map says the whole item is, and the map says that of
-46. The second kind of partial is weak evidence: the run was made for the requirement, and nobody has
+47. The second kind of partial is weak evidence: the run was made for the requirement, and nobody has
 checked how much of the item it covers.
 
 **Batch 2 snapshot.** Against the map at `6957ff0`, no item moved between open and partial in batch 2.
@@ -36,7 +36,7 @@ CNF-361, CNF-374.
 CNF-3, CNF-7, CNF-9, CNF-21, CNF-22, CNF-24, CNF-25, CNF-26, CNF-30, CNF-33, CNF-35, CNF-59, CNF-62,
 CNF-74, CNF-76, CNF-84, CNF-87, CNF-88, CNF-89, CNF-93, CNF-95, CNF-96, CNF-103, CNF-106, CNF-107,
 CNF-109, CNF-110, CNF-150, CNF-154, CNF-158, CNF-163, CNF-164, CNF-165, CNF-168, CNF-178, CNF-190,
-CNF-196, CNF-199, CNF-203, CNF-259, CNF-327, CNF-345, CNF-359, CNF-364, CNF-368, CNF-369.
+CNF-196, CNF-199, CNF-203, CNF-259, CNF-311, CNF-327, CNF-345, CNF-359, CNF-364, CNF-368, CNF-369.
 
 ### Partial, named by the map
 
@@ -51,10 +51,10 @@ CNF-78, CNF-80, CNF-82, CNF-91, CNF-130, CNF-144, CNF-151, CNF-153, CNF-159, CNF
 CNF-175, CNF-179, CNF-187, CNF-189, CNF-191, CNF-197, CNF-198, CNF-206, CNF-211, CNF-212, CNF-214,
 CNF-216, CNF-217, CNF-219, CNF-220, CNF-233, CNF-235, CNF-237, CNF-238, CNF-241, CNF-242, CNF-247,
 CNF-248, CNF-251, CNF-253, CNF-257, CNF-260, CNF-262, CNF-275, CNF-277, CNF-279, CNF-282, CNF-286,
-CNF-288, CNF-289, CNF-291, CNF-292, CNF-303, CNF-304, CNF-305, CNF-307, CNF-309, CNF-310, CNF-311,
-CNF-313, CNF-315, CNF-316, CNF-317, CNF-318, CNF-319, CNF-322, CNF-323, CNF-324, CNF-325, CNF-328,
-CNF-329, CNF-330, CNF-339, CNF-340, CNF-342, CNF-343, CNF-352, CNF-354, CNF-358, CNF-360, CNF-361,
-CNF-371, CNF-374.
+CNF-288, CNF-289, CNF-291, CNF-292, CNF-303, CNF-304, CNF-305, CNF-307, CNF-309, CNF-310, CNF-313,
+CNF-315, CNF-316, CNF-317, CNF-318, CNF-319, CNF-322, CNF-323, CNF-324, CNF-325, CNF-328, CNF-329,
+CNF-330, CNF-339, CNF-340, CNF-342, CNF-343, CNF-352, CNF-354, CNF-358, CNF-360, CNF-361, CNF-371,
+CNF-374.
 
 ### Open
 

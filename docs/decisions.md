@@ -8472,3 +8472,16 @@ journeys, run as `python3 -m unittest -v test_solvency_journey.SolvencyJourneyTe
 `PYTHONPATH=tests/postgres`, exited 1 at its coverage figure: 1,200,000 where 1,253,885 is needed,
 or 160 where 189 is needed. With the term, the same three commands exited 0. The
 [evidence record](../evidence/repeats-and-stress.md) lists the witness of each clause.
+
+On `f59482c`:
+
+| Command | Exit | Result |
+|---|---|---|
+| `bash tools/check.sh`, `bash tools/warm.sh` | 0 | pass |
+| `bash tools/blocking.sh` | 1, then 0 | The smoke journey did not start the first time: its preflight waits for a one-minute load of 24 or less. The repeat passed. |
+| `bash tools/iteration.sh --jobs 3` | 1 | `check.sh` and the iteration phase passed. One of 192 unit and journey tests, `test_kill_after_the_order`, stopped at the 250 ms checkout bound during engine startup. The repeated discovery command exited 0. |
+| `bash tools/postgres.sh --jobs 1` | 1 | 11 of 12 phases passed. W6 stopped in `w6_credential_stop`, which allows 20 s for two more passes of an account; each took 8 to 10 s beside the iteration suite. The W6 phase alone then exited 0. |
+
+Neither failed case states holdings, so neither computes coverage. The evidence compiler removes
+`PROVISIOND_LEAN_TOOLCHAIN` before each scenario, and a rebuild then stops. The recording supplied
+the shell's own value through a Cargo `[env]` table outside the repository.

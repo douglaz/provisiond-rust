@@ -4,7 +4,13 @@ Stage served is M16d of P1, between batches 3 and 4. The clause tables refer to 
 [pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
 The choices are in [D-124](../docs/decisions.md#d-124-allowed-repeats-and-the-forward-stress-term).
 
-The runs are not recorded yet.
+The [manifest](runs/repeats-and-stress/manifest.json) records 34 passing scenarios on clean commit
+`f59482c1c94d6ea8d7f480c71a5944ef1f063872`: the 32 of batch 3, repeated because the
+specification pin moved, and two new ones. The run started at `2026-12-24T21:46:33Z` and finished at
+`2026-12-24T22:38:52Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
+`44f169f2b900120c85518fb4548eefbb76046f4f22af92863123e3e464086dbd`.
+
+CNF-311 is new as a whole item, which brings the required-item count to 47 of 213.
 
 ## CNF-32
 
