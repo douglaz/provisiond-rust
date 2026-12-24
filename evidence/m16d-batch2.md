@@ -3,6 +3,47 @@
 M16d serves the P1 scenario batches. The checklist pin is
 `8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc`.
 
+The [manifest](runs/m16d-batch2/manifest.json) records 25 passing scenarios on clean commit `098508473604b5a02377d2f0ea90b874815544a7`.
+The run began at `2026-12-24T13:45:15Z` and finished at `2026-12-24T14:18:58Z` using 18.6 for PostgreSQL and Rust 1.97.1. The manifest SHA-256 is
+`488b982992a15c51518a60d03ef9e05698f033b685b5575099354d64a66d6bdd`.
+The batch adds 19 whole items and keeps the original nine whole.
+
+| Required items | Before | After |
+|---|---:|---:|
+| Whole | 9 | 28 |
+| Named partial | 34 | 32 |
+| Cited partial | 114 | 104 |
+| Open | 56 | 49 |
+| Total | 213 | 213 |
+
+| Recorded scenario | Exit | Wall s |
+|---|---:|---:|
+| `termination_episodes` | 0 | 88.528 |
+| `operator_resolution_and_pagination` | 0 | 99.116 |
+| `unrecorded_account_inventory` | 0 | 89.014 |
+| `offline_release_and_migrations` | 0 | 94.744 |
+| `operation_retention` | 0 | 141.026 |
+| `operator_replay_after_retirement` | 0 | 91.032 |
+| `retired_create_target` | 0 | 97.054 |
+| `retired_delete_target` | 0 | 98.434 |
+| `operator_operation_retention` | 0 | 100.206 |
+| `startup_generation_fence` | 0 | 98.094 |
+| `create_admission_receipts` | 0 | 99.037 |
+| `operator_listener_hiding` | 0 | 97.301 |
+| `caller_deletion` | 0 | 91.784 |
+| `single_row_claim_race` | 0 | 76.438 |
+| `startup_error_preservation` | 0 | 69.767 |
+| `process_restart_before_claim` | 0 | 68.556 |
+| `concurrent_customer_admission` | 0 | 67.395 |
+| `customer_balance_read` | 0 | 66.704 |
+| `lost_create_reply_advice` | 0 | 68.457 |
+| `credential_replacement_receipts` | 0 | 68.913 |
+| `channel_search_reconciliation` | 0 | 69.884 |
+| `ambiguous_delete_reconciliation` | 0 | 77.073 |
+| `pay_first_lost_mutation_replies` | 0 | 90.517 |
+| `pay_first_lost_invoice_reply` | 0 | 6.176 |
+| `lost_key_delete_reply` | 0 | 6.979 |
+
 ## CNF-7
 
 | Clause | Witness |
