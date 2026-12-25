@@ -528,7 +528,7 @@ def stop_record(w):
         before=snapshot(w,op)['operation']['status']
         successor(w,op,'needs_reconciliation' if before=='running' else before)
         trace(w,op,'later stop during stop record',arm=arm,server_outcome_before_restart=before)
-        if arm.endswith('_commit'):assert snapshot(w,op)==committed
+        if arm.endswith('_commit'):assert unchanged(w,op,committed)
 
 
 def generation_record(w):

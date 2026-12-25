@@ -105,7 +105,7 @@ def accounting(w, mode):
             h.proxy.close_connection(connection,'w5_nonstandby_commit_reply_delay');reply.release()
             eventually(lambda:p.poll() is not None or any(e.get('operation')==op for e in events(p,'settlement_finished')))
             retries=events(p,'whole_transaction_retry')
-            h.event('w5_accounting_activated',scenario=w.case,mode=mode,activated=True,operation=op,session=pid,owner=owner,held_ms=round((time.monotonic()-started)*1000),backend_samples=server,retries=retries,engine_exit=p.poll(),provider_orders=len(orders(w,op)),durable_rows_unchanged=snapshot(w,op)==stored)
+            h.event('w5_accounting_activated',scenario=w.case,mode=mode,activated=True,operation=op,session=pid,owner=owner,held_ms=round((time.monotonic()-started)*1000),backend_samples=server,retries=retries,engine_exit=p.poll(),provider_orders=len(orders(w,op)),durable_rows_unchanged=unchanged(w,op,stored))
             # This assertion is also the unchanged-runtime regression driver.
             assert p.poll() is not None and not retries, 'OPS-49 non-standby COMMIT reply delay must consume retry budget'
             p.wait(timeout=1)
@@ -129,7 +129,7 @@ def accounting(w, mode):
             assert attribution(w,p,owner)>2_000_000
             h.event('w5_accounting_activated',scenario=w.case,mode=mode,activated=True,session=pid,owner=owner,real_syncrep=True,retries=events(p,'whole_transaction_retry'),completion_only=True)
             w.stop_engine()
-        assert snapshot(w,op)==stored and external(w,op)==provider
+        assert unchanged(w,op,stored) and external(w,op)==provider
         successor(w,op,'succeeded')
         assert unchanged(w,op,stored) and external(w,op)==provider
         trace(w,op,'COMMIT accounting at receipt completion',mode=mode,one_purchase=True,rows_unchanged=True)
