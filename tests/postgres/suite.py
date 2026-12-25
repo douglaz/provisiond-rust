@@ -44,7 +44,8 @@ def parts(tests):
     for test in tests:
         name = test.split('.')[0]
         module = sys.modules[name]
-        whole = not hasattr(module, 'journey_database') or hasattr(module, 'tearDownModule')
+        databases = hasattr(module, 'journey_database') or hasattr(module, 'lnvps_database')
+        whole = not databases or hasattr(module, 'tearDownModule')
         selected.setdefault(name if whole else test, []).append(test)
     return selected
 

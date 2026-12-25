@@ -1190,6 +1190,13 @@ SCENARIOS['w6_cleanup_pricing'] = cleanup_pricing
 from w6_extension import EXTENSION
 CASES[CASES.index('w6_cleanup_pricing'):CASES.index('w6_cleanup_pricing')]=list(EXTENSION)
 SCENARIOS.update(EXTENSION)
+from w6_meter import METER
+from w6_settlement import SETTLEMENT
+from w6_endings import ENDINGS
+from w6_payables import PAYABLES
+for added in (METER,SETTLEMENT,ENDINGS,PAYABLES):
+    CASES[CASES.index('w6_cleanup_pricing'):CASES.index('w6_cleanup_pricing')]=list(added)
+    SCENARIOS.update(added)
 from w6_repairs import REPAIRS
 CASES.insert(0,'w6_r1')
 CASES.extend(name for name in REPAIRS if name!='w6_r1')

@@ -21,8 +21,8 @@ FENCED = ('conflict', dict(reason='cancellation_committed'))
 
 
 @contextmanager
-def priced(w, unit=1):
-    """Sell the offer above. The rate has held for a day, so a test may move a mark back."""
+def priced(w, unit=1, price='1.23'):
+    """Sell the offer above, or one at another hourly `price`. The rate has held for a day, so a test may move a mark back."""
     def sell(offer):
         w.stop_engine()
         w.stop_api()
@@ -31,7 +31,7 @@ def priced(w, unit=1):
         w.h.sql(f"UPDATE provisiond.offer_listings SET offers='{json.dumps([offer])}'")
         w.launch_api()
     usual = w.offer
-    sell(dict(usual, recurring_price='1.23', setup_fee='0', billing_unit=dict(seconds=unit, native_floor=None)))
+    sell(dict(usual, recurring_price=price, setup_fee='0', billing_unit=dict(seconds=unit, native_floor=None)))
     w.h.sql("UPDATE provisiond.fixture_rate_history SET accepted_at=accepted_at-interval '1 day'")
     try:
         yield
