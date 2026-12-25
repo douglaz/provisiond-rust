@@ -866,6 +866,228 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-159",
+      "arms": [
+        {
+          "requirement": "CNF-159",
+          "map_arm": "shows the customer a running system cancellation for `exhausted` while the machine still exists, and lets it end uncertain",
+          "scenario": "exhausted_cancellation_history",
+          "witnesses": [
+            "w6_exhausted_history"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-160",
+      "arms": [
+        {
+          "requirement": "CNF-160",
+          "map_arm": "loses the commit reply of three increments, repeats each, and stops the engine between a debit and its decrement",
+          "scenario": "exact_usage_increments",
+          "witnesses": [
+            "w6_increments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-161",
+      "arms": [
+        {
+          "requirement": "CNF-161",
+          "map_arm": "bills a powered-off month, and a cancelled machine to 10:04 with and without a tick",
+          "scenario": "exact_usage_increments",
+          "witnesses": [
+            "w6_increments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-162",
+      "arms": [
+        {
+          "requirement": "CNF-162",
+          "map_arm": "debits the fee and the unit with their decrements, and leaves neither after a stop between them",
+          "scenario": "accepted_order_settlement",
+          "witnesses": [
+            "w6_accepted"
+          ]
+        },
+        {
+          "requirement": "CNF-162",
+          "map_arm": "holds both charges while uncertain, releases them on refusal and absence, and records both losses in one transaction",
+          "scenario": "unsettled_order_charges",
+          "witnesses": [
+            "w6_unsettled"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-211",
+      "arms": [
+        {
+          "requirement": "CNF-211",
+          "map_arm": "settles an observed create against its open commitment as two entries",
+          "scenario": "accepted_order_settlement",
+          "witnesses": [
+            "w6_accepted"
+          ]
+        },
+        {
+          "requirement": "CNF-211",
+          "map_arm": "settles an observed create after its release as two losses of the operator, with the wind-down untouched",
+          "scenario": "unsettled_order_charges",
+          "witnesses": [
+            "w6_unsettled"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-212",
+      "arms": [
+        {
+          "requirement": "CNF-212",
+          "map_arm": "sweeps twice over one exhausted machine: one episode, one cancellation, and the store refuses a second episode",
+          "scenario": "exhausted_cancellation_history",
+          "witnesses": [
+            "w6_exhausted_history"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-216",
+      "arms": [
+        {
+          "requirement": "CNF-216",
+          "map_arm": "splits 62 seconds at the first instant of a month, for two tenants, into two debits and two credits",
+          "scenario": "exact_usage_increments",
+          "witnesses": [
+            "w6_increments"
+          ]
+        },
+        {
+          "requirement": "CNF-216",
+          "map_arm": "carries one unrated window across the first instant of a month, with one total for each period",
+          "scenario": "meter_edges",
+          "witnesses": [
+            "w6_meter_edges"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-235",
+      "arms": [
+        {
+          "requirement": "CNF-235",
+          "map_arm": "reads the same rows for each of eleven postings behind two thousand, and commits a total with its entry or its loss",
+          "scenario": "exact_usage_increments",
+          "witnesses": [
+            "w6_increments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-262",
+      "arms": [
+        {
+          "requirement": "CNF-262",
+          "map_arm": "commits another adjustment before the decrement of a tick, whose write then applies to nothing and is made again",
+          "scenario": "exact_usage_increments",
+          "witnesses": [
+            "w6_increments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-291",
+      "arms": [
+        {
+          "requirement": "CNF-291",
+          "map_arm": "retires the failed attempt of a stalled episode, which keeps its fence and gives its id to the next attempt",
+          "scenario": "retained_stalled_episode",
+          "witnesses": [
+            "w6_retained_episode"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-304",
+      "arms": [
+        {
+          "requirement": "CNF-304",
+          "map_arm": "resumes a meter at its mark and charges the half hour behind it alone",
+          "scenario": "exact_usage_increments",
+          "witnesses": [
+            "w6_increments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-309",
+      "arms": [
+        {
+          "requirement": "CNF-309",
+          "map_arm": "records invoices, payments and voids through lost replies, repeated references, a halted pool and a missing rate",
+          "scenario": "operator_billing_records",
+          "witnesses": [
+            "w6_billing_records"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-315",
+      "arms": [
+        {
+          "requirement": "CNF-315",
+          "map_arm": "reserves the unit of an hour, of a floor and of nothing, refuses a balance short of it, and stops before the order",
+          "scenario": "prepaid_unit_reservation",
+          "witnesses": [
+            "w6_reservation"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-317",
+      "arms": [
+        {
+          "requirement": "CNF-317",
+          "map_arm": "debits the fee and the unit of an observed create as two entries of their own kinds",
+          "scenario": "accepted_order_settlement",
+          "witnesses": [
+            "w6_accepted"
+          ]
+        },
+        {
+          "requirement": "CNF-317",
+          "map_arm": "follows the fee and the unit through refusal, absence, abandonment and a late attachment",
+          "scenario": "unsettled_order_charges",
+          "witnesses": [
+            "w6_unsettled"
+          ]
+        },
+        {
+          "requirement": "CNF-317",
+          "map_arm": "records only the charge that the provider shows: the fee, the unit, or both",
+          "scenario": "matched_absence_charges",
+          "witnesses": [
+            "w6_empty"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -2265,20 +2487,12 @@
       "command": "python3 tests/postgres/harness.py --phase w6 --case w6_e3_reply --jobs 1",
       "requires_live_provider": false,
       "expected_verdict": "pass",
-      "claim_scope": "partial",
+      "claim_scope": "none",
       "default_evidence": null,
       "witnesses": [
         "w6_e3_reply"
       ],
-      "partial_claims": [
-        {
-          "id": "CNF-162",
-          "map_arm": "E3: native costs with null non-clamp satoshis on charged absence",
-          "witnesses": [
-            "w6_e3_reply"
-          ]
-        }
-      ],
+      "partial_claims": [],
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
@@ -2302,20 +2516,12 @@
       "command": "python3 tests/postgres/harness.py --phase w6 --case w6_f1_null --jobs 1",
       "requires_live_provider": false,
       "expected_verdict": "pass",
-      "claim_scope": "partial",
+      "claim_scope": "none",
       "default_evidence": null,
       "witnesses": [
         "w6_f1_null"
       ],
-      "partial_claims": [
-        {
-          "id": "CNF-160",
-          "map_arm": "F1: unavailable/different current opening rate",
-          "witnesses": [
-            "w6_f1_null"
-          ]
-        }
-      ],
+      "partial_claims": [],
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
@@ -2330,7 +2536,7 @@
     {
       "id": "meter_edges",
       "lifecycle_class": "billing_quarantine_and_solvency",
-      "title": "Meter range, clamp and rate-split edges (the map binds no CNF item to it)",
+      "title": "Meter range, clamp, month and rate-split edges",
       "command": "python3 tests/postgres/harness.py --phase w6 --case w6_meter_edges --jobs 1",
       "requires_live_provider": false,
       "expected_verdict": "pass",
@@ -2343,6 +2549,13 @@
         {
           "id": "CNF-168",
           "map_arm": "`w6_meter_edges` reads the increased and decreased runway after re-derivation",
+          "witnesses": [
+            "w6_meter_edges"
+          ]
+        },
+        {
+          "id": "CNF-216",
+          "map_arm": "carries one unrated window across the first instant of a month, with one total for each period",
           "witnesses": [
             "w6_meter_edges"
           ]
@@ -2421,13 +2634,6 @@
         "test_reconciliation_alarms_fire_once_for_each_planted_condition"
       ],
       "partial_claims": [
-        {
-          "id": "CNF-309",
-          "map_arm": "journey arms for idempotency and void refusals",
-          "witnesses": [
-            "test_cnf385_billing_record_and_read_in_a_clean_journey"
-          ]
-        },
         {
           "id": "CNF-310",
           "map_arm": "journey arms for idempotency and void refusals",
@@ -4322,6 +4528,381 @@
             "error": {
               "kind": "provider",
               "message": "simulator request refused"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "exact_usage_increments",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "Usage increments, their repeats, months, bounds and stops between two writes",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_increments --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_increments"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-160",
+          "map_arm": "loses the commit reply of three increments, repeats each, and stops the engine between a debit and its decrement",
+          "witnesses": [
+            "w6_increments"
+          ]
+        },
+        {
+          "id": "CNF-161",
+          "map_arm": "bills a powered-off month, and a cancelled machine to 10:04 with and without a tick",
+          "witnesses": [
+            "w6_increments"
+          ]
+        },
+        {
+          "id": "CNF-216",
+          "map_arm": "splits 62 seconds at the first instant of a month, for two tenants, into two debits and two credits",
+          "witnesses": [
+            "w6_increments"
+          ]
+        },
+        {
+          "id": "CNF-235",
+          "map_arm": "reads the same rows for each of eleven postings behind two thousand, and commits a total with its entry or its loss",
+          "witnesses": [
+            "w6_increments"
+          ]
+        },
+        {
+          "id": "CNF-262",
+          "map_arm": "commits another adjustment before the decrement of a tick, whose write then applies to nothing and is made again",
+          "witnesses": [
+            "w6_increments"
+          ]
+        },
+        {
+          "id": "CNF-304",
+          "map_arm": "resumes a meter at its mark and charges the half hour behind it alone",
+          "witnesses": [
+            "w6_increments"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "prepaid_unit_reservation",
+      "lifecycle_class": "payment_and_funding",
+      "title": "The setup fee and the prepaid unit in the reservation, before the order",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_reservation --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_reservation"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-315",
+          "map_arm": "reserves the unit of an hour, of a floor and of nothing, refuses a balance short of it, and stops before the order",
+          "witnesses": [
+            "w6_reservation"
+          ]
+        },
+        {
+          "id": "CNF-316",
+          "map_arm": "posts nothing for a unit of nothing",
+          "witnesses": [
+            "w6_reservation"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "accepted_order_settlement",
+      "lifecycle_class": "payment_and_funding",
+      "title": "An accepted order debits its authorized fee and unit, through a stop at each write",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_accepted --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_accepted"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-162",
+          "map_arm": "debits the fee and the unit with their decrements, and leaves neither after a stop between them",
+          "witnesses": [
+            "w6_accepted"
+          ]
+        },
+        {
+          "id": "CNF-211",
+          "map_arm": "settles an observed create against its open commitment as two entries",
+          "witnesses": [
+            "w6_accepted"
+          ]
+        },
+        {
+          "id": "CNF-316",
+          "map_arm": "debits the authorized unit after the rate moved, and leaves nothing after a stop at each of its writes",
+          "witnesses": [
+            "w6_accepted"
+          ]
+        },
+        {
+          "id": "CNF-317",
+          "map_arm": "debits the fee and the unit of an observed create as two entries of their own kinds",
+          "witnesses": [
+            "w6_accepted"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "unsettled_order_charges",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "Every order that debits nothing: refused, absent, abandoned, or attached after its release",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_unsettled --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_unsettled"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-162",
+          "map_arm": "holds both charges while uncertain, releases them on refusal and absence, and records both losses in one transaction",
+          "witnesses": [
+            "w6_unsettled"
+          ]
+        },
+        {
+          "id": "CNF-211",
+          "map_arm": "settles an observed create after its release as two losses of the operator, with the wind-down untouched",
+          "witnesses": [
+            "w6_unsettled"
+          ]
+        },
+        {
+          "id": "CNF-317",
+          "map_arm": "follows the fee and the unit through refusal, absence, abandonment and a late attachment",
+          "witnesses": [
+            "w6_unsettled"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "exhausted_cancellation_history",
+      "lifecycle_class": "termination",
+      "title": "The cancellation of an exhausted machine in the customer history, and one episode for two sweeps",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_exhausted_history --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_exhausted_history"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-159",
+          "map_arm": "shows the customer a running system cancellation for `exhausted` while the machine still exists, and lets it end uncertain",
+          "witnesses": [
+            "w6_exhausted_history"
+          ]
+        },
+        {
+          "id": "CNF-212",
+          "map_arm": "sweeps twice over one exhausted machine: one episode, one cancellation, and the store refuses a second episode",
+          "witnesses": [
+            "w6_exhausted_history"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {
+            "command": "psql",
+            "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U administrator -d postgres",
+            "exit_status": 3,
+            "max_count": 1
+          }
+        ],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "retained_stalled_episode",
+      "lifecycle_class": "termination",
+      "title": "A stalled episode outlives its retired attempt",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_retained_episode --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_retained_episode"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-291",
+          "map_arm": "retires the failed attempt of a stalled episode, which keeps its fence and gives its id to the next attempt",
+          "witnesses": [
+            "w6_retained_episode"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {
+            "command": "psql",
+            "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U administrator -d postgres",
+            "exit_status": 3,
+            "max_count": 2
+          }
+        ],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "operator_billing_records",
+      "lifecycle_class": "ledger_audit",
+      "title": "Recording provider invoices, payments and voids once",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_billing_records --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_billing_records"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-309",
+          "map_arm": "records invoices, payments and voids through lost replies, repeated references, a halted pool and a missing rate",
+          "witnesses": [
+            "w6_billing_records"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {
+            "command": "psql",
+            "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U administrator -d postgres",
+            "exit_status": 3,
+            "max_count": 6
+          }
+        ],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "matched_absence_charges",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "Absent creates, and the charges the provider shows for a matched one",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_empty --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_empty"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-317",
+          "map_arm": "records only the charge that the provider shows: the fee, the unit, or both",
+          "witnesses": [
+            "w6_empty"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "w6_causal_trace",
+          "field": "snapshot.operation.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create",
+            "resolution": "absent",
+            "error": {
+              "kind": "network",
+              "message": "simulator response unavailable"
             }
           }
         }
