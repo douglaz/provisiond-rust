@@ -373,8 +373,8 @@ cancellation-constraint read and atomic settlement.
 The successful confirming read captures `state_observed_at` in its retained outcome. Later constraint
 I/O, shielded stop records and whole-transaction repeats persist that same instant. The local first
 seed still uses the billable row's creation instant, plus copied billing seconds only when the first
-unit was actually debited. Its high-water mark and settlement effects commit together. General
-metering remains deferred.
+unit was actually debited. Its high-water mark and settlement effects commit together. The periodic
+meter continues from that mark ([D-126](decisions.md#d-126-the-periodic-meter)).
 
 The profile supports one virtual simulator product, explicit ordering channels, hourly native pricing,
 no billable attachments, unlimited traffic and an already-effective cancellation bound. W6 adds
@@ -407,8 +407,8 @@ debit with commitment decrement, clamps at remaining authority and records nativ
 The first-unit debit reference exists only for a nonzero customer debit; paid-first-unit seed and
 protected runway projections are implemented. If the current currency rate is unavailable, accepted
 settlement and the eligible seed still commit; runway re-derivation stops and the new machine's
-runway/rate/protection fields stay null. No exhaustion is inferred. General background re-derivation,
-rate construction and recurring metering remain deferred. W6 implements re-derivation for delete
+runway/rate/protection fields stay null. No exhaustion is inferred. General background re-derivation
+and rate construction remain deferred. W6 implements re-derivation for delete
 decisions and keep, reached exit increments and late attach. Rate fixtures are controlled inputs,
 not a real market feed.
 
@@ -505,7 +505,9 @@ before serving. A stored quarantine defers a queued funding recheck across resta
 Caller deletion preserves meter evidence and closes only an existing outage. There are no
 billable attachment rows. The OPS-15 summary lists quarantined machines and reports the
 stored halt, with an explicit `none` for each empty entry.
-This is an exit-only subset, not general periodic billing or a real rate estimator.
+The same increment function serves the periodic meter, which charges each billable machine at its
+account's stated `meter_seconds` ([D-126](decisions.md#d-126-the-periodic-meter)). There is no real
+rate estimator.
 
 Optional environment-provisioned static operator authority runs on a separate loopback listener,
 without customer CORS. Only supported per-kind resolutions, operation list/detail, episode list/detail,

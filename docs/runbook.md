@@ -427,8 +427,27 @@ the next pass, is a new episode with a new `episode_id`.
 | `ledger_audit_mismatch` | The ledger audit found a mismatch and latched new admission off (LDG-70). The latch blocks new admission only: a create admitted before the mismatch can still reach the provider's order call. | Pull the lever on every account that buys before collecting evidence, so a create already queued is refused at its next claim. Do not restart to clear the latch: it persists. Keep the database, collect the audit output, and escalate. Repair is an offline operator task. |
 | `spend_window_ceiling` | A pay-first invoice was refused because it would cross the UTC day or month ceiling (`details.reason`). | Nothing was paid. Decide whether the order should proceed in the next window or be resolved `abandoned`. Change a ceiling only by a reviewed configuration change. |
 | `unowned_provider_key` | A complete account pass found a temporary key the store binds to no operation (`details.provider_account`, `details.registration`, `details.tag`, `details.fingerprint`): a tag alone, a fingerprint-only provider, a lost registration reply or a pruned operation row. The sweep never deletes it. | Check whether the key is still needed, for example by a live machine or an operator. Remove it at the provider by hand if it is not; the episode clears at the next complete pass that no longer lists it. |
+| `meter_late` | The usage meter of an account's machines is more than one cadence behind an increment that fell due (LDG-37). `details` has the account, its `cadence_seconds`, how many machines were behind and the oldest due time. Usage is not lost: the next pass charges the whole span, up to each machine's commitment. Past the commitment the cost is ours. An engine that was stopped for longer than two cadences writes this when it starts. | After a planned stop, none. Otherwise check that the engine runs and its passes complete (`meter_pass_complete`), then the database load. If it comes back, state a longer cadence. See [Metering cadence](#metering-cadence). |
 | `provider_credential_refused` | The provider refused the credential this account uses (`details.provider_account`). One line for each account configured with it. The engine sends nothing more on them. It is not an episode: each refusal writes its own line, with its own `episode_id`. | [Replace the credential](#replace-a-refused-provider-credential). |
 | `unrecorded_provider_resource` | A complete account pass listed a billable machine that no `machines` row records (`details.provider_account`, `details.external_id`). It is never auto-attached. | Identify the machine at the provider. Attach it to a tenant only as an operator action, or delete it at the provider; the episode clears when a complete pass no longer lists it unrecorded. |
+
+## Metering cadence
+
+The engine charges each machine once every `meter_seconds` of its provider account's descriptor
+(OVR-19, LDG-37), powered off or not. It is the same number the wind-down reserve counts as usage
+that may not be charged yet, so a longer cadence also reserves more for each new machine. The value
+is at least one second. The engine reads it from the stored account on every pass, and it does not
+change what a customer pays: the rounding is carried from one charge to the next.
+
+A machine that is due and one that is late:
+
+```sql
+SELECT machine_id, cadence_seconds, mark, due_at FROM provisiond.meter_schedule ORDER BY due_at;
+SELECT * FROM provisiond.meter_lateness;
+```
+
+While a machine's currency has no rate, its mark still moves and the customer is charged nothing.
+The span is one `rate_outage` row in `provisiond.operator_deficiencies`, open until the rate returns.
 
 ## Profile parameters used here
 

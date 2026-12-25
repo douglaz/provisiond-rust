@@ -7,6 +7,7 @@ mod credentials;
 mod deletion;
 mod dispatch;
 mod listing;
+mod metering;
 mod pay_first;
 mod reconciliation;
 mod startup;

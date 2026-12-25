@@ -480,11 +480,22 @@ pub(crate) fn outage_close_minor(
 
 /// LDG-38/64: native provider cost of the elapsed span at the accepted terms, rounded up to
 /// whole native minor units.
-pub(crate) fn native_elapsed(
+fn native_elapsed(
     terms: &Value,
     from: chrono::DateTime<chrono::Utc>,
     until: chrono::DateTime<chrono::Utc>,
 ) -> Result<i128> {
+    let (cost, denominator) = native_usage(terms, from, until)?;
+    Ok((cost + denominator - 1) / denominator)
+}
+
+/// LDG-38: the same cost as an exact fraction of a native minor unit. The denominator depends on
+/// the accepted terms alone.
+pub(crate) fn native_usage(
+    terms: &Value,
+    from: chrono::DateTime<chrono::Utc>,
+    until: chrono::DateTime<chrono::Utc>,
+) -> Result<(i128, i128)> {
     let native = minor(
         terms["offer"]["recurring_price"]
             .as_str()
@@ -503,7 +514,7 @@ pub(crate) fn native_elapsed(
             .filter(|&seconds| seconds > 0)
             .context("native period")?,
     ) * 1_000_000;
-    Ok((i128::from(native) * i128::from(micros) + denominator - 1) / denominator)
+    Ok((i128::from(native) * i128::from(micros), denominator))
 }
 
 /// LDG-4: BTC amounts are recorded in millisatoshis, 100,000,000,000 to the BTC.

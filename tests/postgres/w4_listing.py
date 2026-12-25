@@ -360,8 +360,8 @@ def pool_held(w):
                   sessions_in_transaction=in_transaction, joined=joined['ok'], published=published,
                   free_while_reconciliation_commits=free_reconciling)
         assert held, 'the refresh read must reach the provider and be held'
-        assert free_idle == 2 and free_reconciling == 1, 'the reserved checkouts must be observable as taken'
-        assert free_held == 2 and in_transaction == '0', \
+        assert free_idle == 3 and free_reconciling == 2, 'the reserved checkouts must be observable as taken'
+        assert free_held == 3 and in_transaction == '0', \
             'while its List offers reply is held, the refresh pass must hold no checkout and no transaction'
         assert joined['ok'] and set(ACCOUNTS) <= set(published), 'the pass must publish once the reply arrives'
         passed = True

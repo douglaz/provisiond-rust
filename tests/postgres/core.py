@@ -17,7 +17,7 @@ RELEASE_HISTORY = [
     [1, 1], [2, 2], [3, 3], [4, 4], [5, 5],
     [6, 5], [7, 5], [8, 5], [9, 5], [10, 5],
     [11, 5], [12, 5], [13, 5], [14, 5], [15, 5],
-    [16, 5], [17, 5], [18, 5],
+    [16, 5], [17, 5], [18, 5], [19, 5],
 ]
 RELEASE_VERSION, RELEASE_SEMANTICS = RELEASE_HISTORY[-1]
 
@@ -802,18 +802,18 @@ def retry_exhaustion(h):
 
 
 def startup_contracts(h):
-    # STO-55/OPS-49/STO-7 (D-119): the engine's pools are its workers, one read and two
+    # STO-55/OPS-49/STO-7 (D-119, D-126): the engine's pools are its workers, one read and three
     # periodic checkouts; with the lock, observer, startup advance and check-message
-    # connection, 15 workers need 22 of the 21 ordinary slots and would fit without the
+    # connection, 14 workers need 22 of the 21 ordinary slots and would fit without the
     # message connection; 18 and 25 workers exceed the capacity either way.
-    for workers in (15,18,25):
+    for workers in (14,18,25):
         try:
             r=subprocess.run([str(h.target/'debug/engine')],env=dict(h.env,**environment(h),**engine_profile(h),PROVISIOND_WORKERS=str(workers)),capture_output=True,text=True,timeout=8)
         except subprocess.TimeoutExpired as error:
             raise AssertionError(f'engine with {workers} workers ran past its startup fit check') from error
         assert r.returncode==1 and 'engine pools plus lock, observer, startup advance and check message exceed ordinary PostgreSQL capacity' in r.stderr,(workers,r.returncode,r.stderr[-400:])
         assert 'startup_lock_acquired' not in r.stdout and 'generation_advanced' not in r.stdout
-        h.commands.append(dict(command=[str(h.target/'debug/engine')],configuration='oversized engine startup budget',workers=workers,required_ordinary_slots=workers+7,available_ordinary_slots=21,exit_status=r.returncode))
+        h.commands.append(dict(command=[str(h.target/'debug/engine')],configuration='oversized engine startup budget',workers=workers,required_ordinary_slots=workers+8,available_ordinary_slots=21,exit_status=r.returncode))
     h.results.append(dict(test='observer-in-startup-capacity',result='pass',arms='dedicated observer and transient advance included before lock/work'))
     r=h.run(['psql','-XAt','-v','ON_ERROR_STOP=1','-h','127.0.0.1','-p',str(h.ports[0]),'-U','app','-d','postgres'],sql='BEGIN READ ONLY; SELECT generation FROM provisiond.startup_generation FOR SHARE;',ok=False)
     assert r.returncode!=0 and 'read-only transaction' in r.stderr

@@ -7,6 +7,7 @@ mod commit;
 mod component;
 mod customer;
 mod deletion;
+pub(crate) use deletion::parse_pg_time;
 mod message;
 mod reconciliation;
 pub(crate) use business::validate_charge;
@@ -861,7 +862,7 @@ pub struct Transaction {
     failed: bool,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     pub(crate) tenants: Vec<String>,
-    engine_fenced: bool,
+    pub(crate) engine_fenced: bool,
 }
 impl Store {
     pub async fn begin(&self) -> Result<Transaction> {

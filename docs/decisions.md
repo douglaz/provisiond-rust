@@ -8520,3 +8520,41 @@ repeats each case through PostgreSQL and the billing read.
 
 The 34 recorded scenarios were repeated on the same commit. The
 [evidence record](../evidence/repeats-and-stress.md) names the manifest.
+
+### D-126. The periodic meter
+
+**OVR-17/19, LDG-31/35/37/38/64/72/75, STO-37/45/55, CNF-299.** Before this a machine paid its first
+unit at creation and the rest when it left. Now the engine charges it while it exists.
+
+- **Owner and cadence.** The rules are in `ledger::meter`. The pass (`Engine::meter_machines`) runs
+  in the engine process on its own write checkout, beside the other periodic passes. The cadence is
+  the account's stated `meter_seconds`, the number the wind-down already reserves for
+  ([PRV-13b](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/02-provider-contract.md#L482)). A second setting could disagree with it.
+- **What is due.** A machine is due when its mark is one cadence old, or at the end of a scheduled
+  cancellation. The mark is the latest `high_water_mark` of the machine. A powered-off machine
+  stays due. Nothing about the schedule is kept in memory.
+- **Transaction and lock order.** One transaction for each machine: the generation fence, then the
+  tenant's advisory lock ([LDG-35](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L454)), then rows. No provider call. One
+  tenant's lock or one bad meter delays no other charge beyond that machine.
+- **No second charge.** The tick and the exit call one function, `Transaction::meter_increment`,
+  which replaces `exit_increment`. State, stop boundary and mark are read again under the lock, and
+  the debit, the commitment and the mark commit together. A tick that waited behind an exit finds
+  the meter stopped. A span that ends at or before the mark writes nothing.
+- **Restart.** The next pass reads the stored marks, so it neither repeats nor skips a second.
+- **Lateness.** The meter is late when now is more than one cadence past the due instant
+  (`provisiond.meter_lateness`). It opens one `meter_late` episode for each provider account. The
+  pass opens it in the transaction that reads the schedule, before it catches up, so a short lag is
+  not missed. An engine that was down longer than that alarms when it starts.
+- **No rate.** The mark moves and the customer pays nothing. One `rate_outage` row covers the span
+  and stays open until the rate returns or the machine stops
+  ([LDG-64](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1541)). LDG-64 has the accepting write close the row. No rate
+  source exists yet, so the next tick closes it, at the instant the rate was accepted.
+- **Provider cost.** The debit does not depend on the cadence, but the recorded native cost would:
+  each entry rounded it up. `meter_totals.native_carry` keeps the fraction, as LDG-38 keeps the
+  satoshi credit. An increment too short to debit leaves its cost there.
+- **Quarantine.** Posting checks only the credit it is about to spend. An impossible one stops that
+  machine's charges and alarms (LDG-72). The full audits stay off the posting path.
+
+**Limit.** The stored `runway_until` moves at attachment, at a funded abort, at a keep and at an
+extension. The re-derivation interval of PRV-13e waits for the rate sources: until then only
+fixtures change a rate.
