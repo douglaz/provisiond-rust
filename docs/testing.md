@@ -278,13 +278,11 @@ existing identifier correction, with no new runtime defect established.
 
 ### Reconciliation and deletion (W6)
 
-`--phase w6` runs every required case in seven parts, at most `--jobs` at a time. Each part has its own
-cluster, ports and folder, and its cases share one history. Five parts divide the ordinary cases evenly.
-The cases that replace the schema form the sixth. `w6_default_hooks` runs by itself with every worker slot.
-`--order reversed` runs each part backwards, and `--part N` runs one part. A part stops at its first failed
-case; the others go on. Each part writes its manifest next to the phase's, and the phase passes only if the
-parts together ran every case once and cleaned up. A focused `--case` or `--part` cannot satisfy aggregate
-acceptance.
+`--phase w6` runs every required case by itself, at most `--jobs` at a time. Each case has its own cluster,
+ports and folder, so no case can depend on another and the order does not matter. `--order reversed` starts
+them backwards. `w6_default_hooks` waits for every worker slot and runs alone. A failed case stops no other.
+Each case writes its manifest next to the phase's, and the phase passes only if every case ran once, passed
+and cleaned up. A focused `--case` cannot satisfy aggregate acceptance.
 `--phase controls --case w6_controls` runs the four new exact-assertion controls. The
 [W6 report](../evidence/w6/report.md) records the final eleven-phase command, unchanged-base
 regressions, source protection and explicit limits.
