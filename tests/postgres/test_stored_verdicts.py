@@ -88,6 +88,8 @@ class StoredVerdicts(unittest.TestCase):
             w.stop_engine()
             h.sql(f"UPDATE provisiond.machines SET meter_quarantined=true WHERE id='{machine}'")
             pending, _ = seed_cleanup(w, tenant, machine, 'caller-during-quarantine')
+            # LDG-38: without the quarantine the meter charged the hour above. The new one stops it.
+            before = operation_state(w, pending)
             w.start_engine()
             eventually(lambda: any(e['operation'] == pending and e['decision'] == 'deferred'
                                    for e in events(w.engine, 'delete_decision')))

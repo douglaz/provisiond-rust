@@ -3,40 +3,27 @@
 The offer costs 1.23 an hour, so a one-second tick is worth 0.376 satoshis and some ticks post
 nothing. Every expected amount below is an exact fraction, computed here from the stored instants."""
 from contextlib import contextmanager
-from datetime import datetime
-from fractions import Fraction
 import json
 from math import ceil
-import re
 import subprocess
 import unittest
 
 from harness import eventually
 from test_cleanup_journey import alarms
 from test_lnvps_journey import iteration_only, journey_database
-from w4_regressions import funded
 from w6 import deletion, operation_state
+from w6_extension import NATIVE, at, buy, check_books, mark, priced, seconds, usage
 from workflow import Workflow
-
-NATIVE = Fraction(123, 3600)  # minor units a second
-RATE = NATIVE * 10 * Fraction(11, 10)  # satoshis a second, at 10 a minor unit and 10% margin
 
 
 @contextmanager
-def metering_workflow(cadence=1):
+def metering_workflow():
     with journey_database() as h:
         w = Workflow(h, default_build=True)
         try:
-            w.stop_api()
-            w.offer = dict(w.offer, recurring_price='1.23', setup_fee='0')
-            w.provider_control(offers={a: [w.offer] for a in ('sim-a', 'sim-b')}, mode='normal')
-            h.sql(f"UPDATE provisiond.offer_listings SET offers='{json.dumps([w.offer])}'")
-            set_cadence(w, cadence)
-            # The rate held long before any mark this test moves back.
-            h.sql("UPDATE provisiond.fixture_rate_history SET accepted_at=clock_timestamp()-interval '1 day'")
-            w.launch_api()
-            w.start_engine()
-            yield w
+            with priced(w, unit=3600):
+                w.start_engine()
+                yield w
         finally:
             w.close()
             assert h.cleanup()
@@ -44,14 +31,6 @@ def metering_workflow(cadence=1):
 
 def set_cadence(w, seconds):
     w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{\"meter_seconds\":{seconds}}}'")
-
-
-def buy(w, key, sats=5000, runway=7200):
-    tenant = funded(w, key, sats)
-    body = dict(w.create_body(tenant), runway_seconds=runway, max_commitment_sats=1_000_000)
-    op = w.request('POST', '/v1/machines', body, tenant, 'buy-' + key, status=202)['id']
-    w.wait_status(op, 'succeeded')
-    return tenant, op, operation_state(w, op)['machine']['id']
 
 
 def rewind(w, op, seconds=0):
@@ -78,44 +57,13 @@ def tenant_lock(w, tenant):
         holder.communicate('COMMIT;\n', timeout=5)
 
 
-def at(text):
-    return datetime.fromisoformat(text)
-
-
-def seconds(start, end):
-    elapsed = end - start
-    return elapsed.days * 86400 + elapsed.seconds + Fraction(elapsed.microseconds, 1_000_000)
-
-
-def usage(state):
-    return [e for e in state['ledger'] if e['kind'] == 'usage_debit']
-
-
-def mark(state):
-    return max(at(m['high_water_mark']) for m in state['meter'])
-
-
 @iteration_only
 class MeteringJourneyTests(unittest.TestCase):
     def check_books(self, before, after, unbilled=0):
-        """What the ticks posted since `before` is what one increment over the same span posts."""
-        start, entries = mark(before), usage(after)
-        clamps = [d for d in after['deficiencies'] if d['cause'] == 'clamp_overflow']
-        ends = [at(e['increment_end']) for e in entries]
-        self.assertEqual(ends, sorted(set(ends)))
-        self.assertEqual(len({e['idempotency_key'] for e in entries}), len(entries))
-        debited = -sum(e['amount_sats'] for e in entries)
-        self.assertEqual(debited + sum(d['clamped_sats'] for d in clamps),
-                         ceil((seconds(start, mark(after)) - unbilled) * RATE))
-        # LDG-31: the commitment falls by exactly what the customer paid, until it is released.
+        """LDG-31: what the ticks since `before` debited is what the commitment lost."""
+        debited = check_books(mark(before), after, unbilled)
         if after['commitments'][0]['state'] == 'open':
-            self.assertEqual(after['commitments'][0]['reserved_sats'],
-                             before['commitments'][0]['reserved_sats'] - debited)
-        # LDG-75: the provider cost is recorded once, up to the last posted increment.
-        last = max(ends + [at(re.split(r'\d{4}-\d\d:', d['idempotency_key'], maxsplit=1)[1]) for d in clamps])
-        native = sum(r['native_minor'] for r in entries + clamps)
-        self.assertEqual(native, ceil((seconds(start, last) - unbilled) * NATIVE))
-        return entries
+            self.assertEqual(after['commitments'][0]['reserved_sats'], before['commitments'][0]['reserved_sats'] - debited)
 
     def test_ticks_restart_and_exit_charge_each_second_once(self):
         with metering_workflow() as w:
@@ -126,13 +74,14 @@ class MeteringJourneyTests(unittest.TestCase):
             w.start_engine()
             eventually(lambda: len(usage(operation_state(w, op))) >= 2)
             w.stop_engine()
-            entries = self.check_books(before, operation_state(w, op))
+            self.check_books(before, operation_state(w, op))
+            charged = len(usage(operation_state(w, op)))
             self.assertEqual(alarms(w, 'meter_late'), [])
 
             # CNF-299: after a stop longer than two cadences the first pass is late, once.
             eventually(lambda: w.h.sql("SELECT count(*) FROM provisiond.meter_lateness") == '1')
             w.start_engine()
-            eventually(lambda: len(usage(operation_state(w, op))) >= len(entries) + 3)
+            eventually(lambda: len(usage(operation_state(w, op))) >= charged + 3)
             (alarm,) = alarms(w, 'meter_late')
             account = operation_state(w, op)['machine']['provider_account']
             self.assertEqual({k: alarm['details'][k] for k in ('provider_account', 'cadence_seconds', 'machines')},
@@ -218,6 +167,60 @@ class MeteringJourneyTests(unittest.TestCase):
                     self.check_books(before['healthy'], operation_state(w, op), unbilled=absorbed)
             state = operation_state(w, spent[1])
             self.assertEqual([state[k] for k in ('meter', 'ledger')], [frozen[k] for k in ('meter', 'ledger')])
+
+    def test_a_quarantined_machine_leaves_without_a_charge(self):
+        """CNF-236: two broken meters, each deleted with a rate, in an outage, and in an outage whose
+        row a tick had already opened."""
+        breaks = dict(credit='credit_num=2,credit_den=1',
+                      behind="high_water_mark=(SELECT max(increment_end)-interval '1 second' FROM provisiond.ledger_entries WHERE machine_id=subject_id)")
+        with metering_workflow() as w:
+            audit = 'SELECT provisiond.audit_machine_meters()'
+            cases = {(broken, when): buy(w, f'{broken}-{when}') for when in ('rated', 'unrated', 'opened') for broken in breaks}
+            neighbour = buy(w, 'neighbour')
+            w.stop_engine()
+            for _, op, _ in (*cases.values(), neighbour):
+                rewind(w, op, 10)
+            w.start_engine()
+            eventually(lambda: all(usage(operation_state(w, op)) for _, op, _ in cases.values()))
+            seen = mark(operation_state(w, neighbour[1]))
+            eventually(lambda: mark(operation_state(w, neighbour[1])) > seen)
+            w.stop_engine()
+            self.assertEqual(w.h.sql(audit), '0', 'a mark ahead of every entry is sound')
+
+            def quarantine(when):
+                for broken, change in breaks.items():
+                    machine = cases[broken, when][2]
+                    w.h.sql(f"UPDATE provisiond.meter_totals SET {change} WHERE subject_id='{machine}'")
+                self.assertEqual(w.h.sql(audit), '2')
+
+            def leave(when):
+                for broken in breaks:
+                    tenant, op, machine = cases[broken, when]
+                    before = operation_state(w, op)
+                    self.assertTrue(before['machine']['meter_quarantined'])
+                    delete = deletion(w, tenant, machine, f'delete-{broken}-{when}')
+                    w.wait_status(delete, 'succeeded')
+                    after = operation_state(w, delete)
+                    self.assertEqual((after['meter'], after['ledger']), (before['meter'], before['ledger']), (broken, when))
+                    self.assertEqual((after['machine']['state'], after['commitments'][0]['state']), ('deleted', 'closed'))
+                    self.assertEqual(after['commitments'][0]['version'], before['commitments'][0]['version'] + 1)
+                    rows = after['deficiencies']
+                    self.assertEqual([d['cause'] for d in rows], ['rate_outage'] if when == 'opened' else [])
+                    self.assertEqual([d['absorbed_until'] for d in rows], [after['machine']['meter_stopped_at']] * len(rows))
+
+            quarantine('rated')
+            quarantine('unrated')
+            w.start_engine()
+            leave('rated')
+            w.h.sql("UPDATE provisiond.rates SET available=false WHERE currency='USD'")
+            leave('unrated')
+            eventually(lambda: all(operation_state(w, cases[broken, 'opened'][1])['deficiencies'] for broken in breaks))
+            w.stop_engine()
+            quarantine('opened')
+            w.start_engine()
+            seen = mark(operation_state(w, neighbour[1]))
+            leave('opened')
+            eventually(lambda: mark(operation_state(w, neighbour[1])) > seen)
 
 
 if __name__ == '__main__':

@@ -70,7 +70,7 @@ follow [saturation recovery on unchanged history](recovery.md#saturation-recover
 ## Customer API
 
 The customer subset supports enrolment token issuance, enrolment and status; deposit creation and
-detail; assigned providers and offers; create and acknowledged delete; machine and operation list/detail;
+detail; assigned providers and offers; create, runway extension and acknowledged delete; machine and operation list/detail;
 balance and optional commitments; and customer OPTIONS. Recovery-token replacement is supported by `POST /v1/recovery/revoke`; other customer
 mutations remain unsupported. Operator-only routes stay hidden on this listener, including preflight. Fleet callers should poll `GET /v1/operations?terminal=false`, plus balance and machines,
 at the server's advertised cadence. Use the same idempotency key after a lost reply, within the
@@ -78,6 +78,52 @@ at the server's advertised cadence. Use the same idempotency key after a lost re
 replay returns `410 gone`. Reissuing a create under a fresh idempotency key requests a second
 purchase. When the operation is in `needs_reconciliation`, wait for reconciliation to search the
 retained evidence.
+
+### The end of a machine's runway
+
+The engine charges each machine at its account's cadence, powered off included, and takes the charge
+from the balance reserved for that machine. `runway_until` in the machine view says how long the
+reservation lasts at the current rate, less what the cancellation itself needs.
+
+**When that date passes, the machine is cancelled and its disk is destroyed.** There is no grace
+period and no warning. The cancellation is an ordinary delete operation with `requested_by` `system`
+and `system_reason` `exhausted`, visible in the operation list. If the machine turns out to be funded when
+that operation runs, as after an extension, it settles `succeeded` with
+`{"no_mutation_required": true}`, the machine stays and `runway_until` is worked out again.
+
+**While the machine's currency has no rate, that cancellation waits** ([LDG-65](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1636)).
+Use in that time is not charged, then or later. When a rate returns, the machine's date is worked out
+again at that rate and the machine is cancelled if it has passed. The wait has no upper limit yet. The
+[customer terms](customer-terms.md) state the same.
+
+### Extending a runway
+
+`POST /v1/machines/{id}/actions/extend-runway` ([WIR-24](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/13-wire-contract.md#L841)) reserves more
+balance for a machine and calls no provider:
+
+```json
+{"additional_seconds": 604800, "max_commitment_sats": 90000}
+```
+
+It reserves the added time at the current rate, rounded up. `max_commitment_sats` is optional and
+refuses the request if the reservation would be larger. If the machine has no reservation, as after
+some late deliveries, the new one also covers the cost of cancelling it. The reply is `200` with the
+updated machine view. It is synchronous: the reservation, `runway_until` and the stored reply commit
+together, and the same `Idempotency-Key` returns that reply and reserves nothing again.
+
+| Refusal | Reply |
+|---|---|
+| The cancellation has committed | `409 conflict`, `reason: cancellation_committed` |
+| New purchases are halted | `503 halted`, `gate: solvency` |
+| No rate for the currency | `503 halted`, `gate: rate_unavailable` |
+| The cap is too low | `400 invalid_request`, with `required_sats` |
+| The balance is too low | `402 insufficient_balance`, with `available_sats` and `required_sats` |
+
+`details.refusals` lists every one that applies, in this order, and the first is the headline.
+`details.not_checked` lists the cap and balance checks that need the missing rate. A refusal stores
+nothing, so the same key can be sent again. A machine whose meter has stopped or is quarantined
+answers `409 conflict`, `reason: state`. A prepaid-term account answers `501 unsupported`: its
+machines end on a paid date that satoshis do not move.
 
 ### Simulated deposits
 
@@ -126,8 +172,8 @@ queued cleanup atomically.
 Only simulator immediate destroy with no surviving billable attachments is supported. A gone reply
 settles at its observation instant; acceptance alone requires later non-mutating evidence. Caller,
 late-attach and already-queued suspension cleanup share the worker. Ordered funding/fence decisions
-precede capability/marker/provider dispatch. No-rate steps 4–5 stop before a fence/call; general
-exhaustion, suspension fan-out, extend-runway and scheduled cancellation are not implemented.
+precede capability/marker/provider dispatch. With no rate a funding decision waits, without a fence or a
+call. The bound on that wait, suspension fan-out and scheduled cancellation are not implemented.
 Supported recovery incidents continue using their persisted progress; legacy incidents refuse startup.
 
 Demonstrating no duplicate purchase for the supported traces is not a proof of exactly-once execution by an arbitrary provider. External uncertainty remains part of the product model. [S5] [S10]
@@ -185,4 +231,5 @@ hashes and cannot coincide with customer/recovery credentials. This local author
 production credential-management design. Supported routes are operation list/detail/resolve, episode
 list/detail, stalled-episode retry and keep. Resolver identity, evidence and principal-scoped
 receipts commit together; exact-key replay repeats no effects. Retry creates a fresh delete attempt;
-keep clears the stalled episode's fence without buying runway or moving money.
+keep clears the stalled episode's fence without buying runway or moving money, so a machine that is
+still out of runway is cancelled again by the next pass.

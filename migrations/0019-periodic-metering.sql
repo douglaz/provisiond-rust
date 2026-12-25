@@ -39,3 +39,20 @@ FROM provisiond.meter_schedule
 WHERE due_at+cadence_seconds*interval '1 second'<transaction_timestamp()
 GROUP BY provider_account;
 GRANT SELECT ON provisiond.meter_schedule, provisiond.meter_lateness TO app;
+
+-- LDG-13/16/72, STO-54: the machines the exhaustion sweep must route: the stored runway date has
+-- passed, equality included, and the currency has a rate. A machine attached while its currency had
+-- no rate has no date yet, so the sweep derives one. A pay-first machine ends at its paid date
+-- instead (PRV-51). A restore's grace freezes the sweep until it ends, and an open episode already
+-- carries the machine's one cancellation (OPS-39).
+CREATE VIEW provisiond.exhausted_machines AS
+SELECT m.id AS machine_id,m.tenant_id,m.runway_until
+FROM provisiond.machines m
+JOIN provisiond.current_rates r ON r.currency=m.native_terms->'offer'->>'currency' AND r.available
+WHERE COALESCE(m.runway_until<=transaction_timestamp(),true) AND m.meter_stopped_at IS NULL
+  AND NOT m.meter_quarantined AND m.effective_cancellation_date IS NULL
+  AND NOT EXISTS (SELECT 1 FROM provisiond.episodes e
+      WHERE e.machine_id=m.id AND e.key='delete' AND e.state<>'closed')
+  AND NOT EXISTS (SELECT 1 FROM provisiond.recovery_incidents i
+      WHERE i.closed_at IS NULL AND (i.grace_ends_at IS NULL OR i.grace_ends_at>transaction_timestamp()));
+GRANT SELECT ON provisiond.exhausted_machines TO app;

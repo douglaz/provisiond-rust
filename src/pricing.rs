@@ -632,6 +632,22 @@ pub(crate) struct RunwayPrice {
     pub per_second_den: i64,
 }
 
+impl RunwayPrice {
+    /// LDG-62: what an extension by `seconds` reserves, rounded up. One that opens the commitment
+    /// also covers the wind-down. `None` is an amount past the wire's integers.
+    pub(crate) fn extension_sats(&self, seconds: i64, opening: bool) -> Option<i64> {
+        let (num, den) = (
+            i128::from(self.per_second_num),
+            i128::from(self.per_second_den),
+        );
+        let usage = -(-i128::from(seconds) * num).div_euclid(den);
+        let total = usage + if opening { self.wind_sats.into() } else { 0 };
+        i64::try_from(total)
+            .ok()
+            .filter(|n| *n <= crate::wire::SAFE_INTEGER)
+    }
+}
+
 /// LDG-33, OPS-41: reprice the stored runway using only its rate and wind-down floor.
 pub(crate) fn runway_price(o: &Value, d: &Value, r: &Value) -> Result<RunwayPrice> {
     let rates = rates(o, d, r)?;

@@ -113,6 +113,7 @@ root on [memory-backed storage](docs/testing.md#where-the-harness-root-lives).
 - [Scope](docs/scope.md): what is implemented, simulator-only, unsupported or not attempted
 - [Launch gate](docs/launch-gate.md) and [open items](docs/open-items.md): what must be settled before
   the service goes past its internal pilot
+- [Customer terms](docs/customer-terms.md): what the terms must say about charges and a machine's end
 - [Outage exposure](docs/exposure.md): what a control-plane outage could cost
 - [Rate-feed proposal](docs/rate-feed-proposal.md): an unbuilt design awaiting sign-off
 

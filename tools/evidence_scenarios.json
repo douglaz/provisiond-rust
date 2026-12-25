@@ -3930,12 +3930,7 @@
         }
       ],
       "expected_negative_controls": [],
-      "allowed_non_target_not_run": [
-        {
-          "test": "OPS-41-no-rate-steps-4-5",
-          "reason": "no-rate cleanup stopped before the fence and provider call"
-        }
-      ],
+      "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
         "commands": [],
         "events": [],
@@ -4003,6 +3998,190 @@
             "test_payable_floors_payment_and_omission",
             "test_open_outage_cost_neither_starts_nor_hides_a_halt",
             "test_funded_halt_needs_every_stress_input_to_clear"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "api_pool_refusal",
+      "lifecycle_class": "payment_and_funding",
+      "title": "A write past the stated request concurrency is refused before its transaction",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_pools_api_write --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "STO-55-api-periodic-writes-reserved"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-299",
+          "map_arm": "MONEY-04: Pool checkout refused",
+          "witnesses": [
+            "STO-55-api-periodic-writes-reserved"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "periodic_metering",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "The periodic meter, its lateness alarm and its quarantined machines",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_metering_journey.py",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_ticks_restart_and_exit_charge_each_second_once",
+        "test_one_subject_never_stops_another",
+        "test_a_quarantined_machine_leaves_without_a_charge"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-299",
+          "map_arm": "each account's stated cadence, and one alarm for one late episode",
+          "witnesses": [
+            "test_ticks_restart_and_exit_charge_each_second_once"
+          ]
+        },
+        {
+          "id": "CNF-198",
+          "map_arm": "many ticks post what one increment would",
+          "witnesses": [
+            "test_ticks_restart_and_exit_charge_each_second_once"
+          ]
+        },
+        {
+          "id": "CNF-236",
+          "map_arm": "one quarantined machine beside charged ones",
+          "witnesses": [
+            "test_one_subject_never_stops_another",
+            "test_a_quarantined_machine_leaves_without_a_charge"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "end_of_runway",
+      "lifecycle_class": "termination",
+      "title": "A running and a stopped machine run out and are cancelled",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_exhaustion --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_exhaustion"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-100",
+          "map_arm": "a running and a stopped machine run out, wait without a rate, and each leave through one cancellation with balanced books",
+          "witnesses": [
+            "w6_exhaustion"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "extension_refusals",
+      "lifecycle_class": "payment_and_funding",
+      "title": "The refusals of an extension and a create, and one open commitment per machine",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_extension_refusals --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_extension_refusals"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-260",
+          "map_arm": "the store refuses a second open commitment from an extension, a wind-down and a create",
+          "witnesses": [
+            "w6_extension_refusals"
+          ]
+        },
+        {
+          "id": "CNF-307",
+          "map_arm": "every combination of the tail faults of an extension and a create",
+          "witnesses": [
+            "w6_extension_refusals"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "interrupted_cancellation",
+      "lifecycle_class": "termination",
+      "title": "A cancellation interrupted before its fence or its dispatch, and an extension on each side of the fence",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_interrupted_cancellation --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_interrupted_cancellation"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-312",
+          "map_arm": "both prefixes before the fence and both fenced ones, with an extension on each side of the fence",
+          "witnesses": [
+            "w6_interrupted_cancellation"
           ]
         }
       ],

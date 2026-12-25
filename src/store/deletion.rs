@@ -79,11 +79,13 @@ impl Transaction {
                 // LDG-72, OPS-41: a queued exhaustion check cannot decide from a
                 // quarantined meter. Caller deletion and step 2 need no funding test.
                 if row.get::<_, bool>(8) {
-                    self.defer(c).await?;
-                    self.rows("UPDATE provisiond.operations SET available_at=updated_at+interval '1 second' WHERE id=$1::text::uuid AND status='queued' AND claim_number=$2 RETURNING id", &[&c.id,&c.number]).await?;
+                    self.defer_briefly(c).await?;
                     return Ok("deferred".into());
                 }
+                // OPS-41 step 4, LDG-65: with no rate the funding test has no answer. The attempt
+                // waits, writes no fence and calls no provider.
                 let Some(funded) = self.derive_runway(&machine).await? else {
+                    self.defer_briefly(c).await?;
                     return Ok("no_rate".into());
                 };
                 if funded {
@@ -121,6 +123,37 @@ impl Transaction {
             }
         }
         Ok("dispatch".into())
+    }
+    /// OPS-41: requeue an attempt whose funding test cannot be decided yet.
+    async fn defer_briefly(&mut self, c: &Claim) -> Result<()> {
+        self.defer(c).await?;
+        self.rows("UPDATE provisiond.operations SET available_at=updated_at+interval '1 second' WHERE id=$1::text::uuid AND status='queued' AND claim_number=$2 RETURNING id", &[&c.id,&c.number]).await?;
+        Ok(())
+    }
+    /// LDG-13/14/16, STO-54, OPS-39: open one cancellation for each machine whose stored runway has
+    /// passed while its currency has a rate. An open episode is the deduplication. The worker's
+    /// re-check and fence decide what happens (OPS-41, OPS-42); this pass only enqueues.
+    pub(crate) async fn route_exhausted(&mut self, machine: &str, tenant: &str) -> Result<bool> {
+        ensure!(self.engine_fenced, "the sweep requires a generation fence");
+        ledger::serialize(self, &[tenant]).await?;
+        // The caller's list was read before this lock: an extension or an exit may have won it.
+        let rows = self
+            .rows(
+                "SELECT runway_until IS NULL FROM provisiond.exhausted_machines
+                 WHERE machine_id=$1::text::uuid",
+                &[&machine],
+            )
+            .await?;
+        let routed = match rows.first() {
+            None => false,
+            // LDG-33: attached while its currency had no rate.
+            Some(row) if row.get(0) => self.derive_runway(machine).await? == Some(false),
+            Some(_) => true,
+        };
+        if routed {
+            self.enqueue_cleanup(machine, "exhausted").await?;
+        }
+        Ok(routed)
     }
     /// LDG-33/65/72: quarantine or no rate leaves the stored date unchanged, never a stale reprice.
     pub(crate) async fn derive_runway(&mut self, machine: &str) -> Result<Option<bool>> {

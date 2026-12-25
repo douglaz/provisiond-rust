@@ -98,6 +98,7 @@ async fn resolve_operations(
     loop {
         let result = async {
             engine.reconcile_operations(&dispatcher).await?;
+            engine.route_exhausted_machines().await?;
             // After this pass's evidence is retained, alarm each new disagreement once.
             engine.reconciliation_alarms(held_sats).await
         }

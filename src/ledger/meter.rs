@@ -653,6 +653,15 @@ mod tests {
             let whole = charges.iter().sum::<i64>();
             assert_eq!(posted.iter().sum::<u128>(), (whole as u128).div_ceil(10));
         }
+        // CNF-236 (c): a stored credit that is in range but wrong moves the sum by at most one.
+        for credit in 0..10_u64 {
+            let (mut num, mut den, mut sum) = (credit.to_string(), "10".to_owned(), 0);
+            for tenths in [4, 1, 1, 17, 30, 2] {
+                let step = meter_step(tenths * tenth, 1, 1, &num, &den).await.unwrap();
+                (num, den, sum) = (step.1, step.2, sum + step.0);
+            }
+            assert!((5..=6).contains(&sum), "credit {credit}/10 posted {sum}");
+        }
     }
 
     /// LDG-38/75: the recorded provider cost does not depend on the cadence either, and waits

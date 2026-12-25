@@ -2,6 +2,41 @@
 use super::*;
 use crate::wire::Error;
 impl Engine {
+    /// LDG-13/16: the exhaustion sweep. Each machine is routed in its own transaction.
+    pub async fn route_exhausted_machines(&self) -> Result<()> {
+        self.database.ensure_new_work()?;
+        let component = self.database.reconciliation_component();
+        let exhausted = self
+            .transaction(&component, |tx| {
+                Box::pin(async move {
+                    let rows = tx
+                        .rows(
+                            "SELECT machine_id::text,tenant_id FROM provisiond.exhausted_machines
+                             ORDER BY runway_until,machine_id",
+                            &[],
+                        )
+                        .await?;
+                    Ok(rows
+                        .iter()
+                        .map(|row| (row.get(0), row.get(1)))
+                        .collect::<Vec<(String, String)>>())
+                })
+            })
+            .await?;
+        for (machine, tenant) in exhausted {
+            let id = machine.clone();
+            let routed = self
+                .transaction(&component, move |tx| {
+                    let (machine, tenant) = (machine.clone(), tenant.clone());
+                    Box::pin(async move { tx.route_exhausted(&machine, &tenant).await })
+                })
+                .await?;
+            if routed {
+                component.trace(json!({"event":"exhausted_machine_routed","machine":id}));
+            }
+        }
+        Ok(())
+    }
     pub(super) async fn run_delete(
         &self,
         c: &Claim,
@@ -57,14 +92,8 @@ impl Engine {
             )
             .await?;
         component.trace(json!({"event":"delete_decision","operation":c.id,"decision":decision}));
-        if decision == "finished" || decision == "deferred" {
+        if decision == "finished" || decision == "deferred" || decision == "no_rate" {
             return Ok(None);
-        }
-        if decision == "no_rate" {
-            component.trace(json!({"event":"delete_no_rate_stopped","operation":c.id,"fence_written":false,"provider_called":false,"steps_4_5":"not run"}));
-            return self.fatal(
-                "no-rate cancellation branch outside local profile; no fence or provider call",
-            );
         }
         let account = data["account"].as_str().context("delete account")?;
         let descriptor = d.catalog.get(account).context("delete descriptor")?;
