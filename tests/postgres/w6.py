@@ -1198,7 +1198,8 @@ from w6_meter import METER
 from w6_settlement import SETTLEMENT
 from w6_endings import ENDINGS
 from w6_payables import PAYABLES
-for added in (METER,SETTLEMENT,ENDINGS,PAYABLES):
+from w6_rates import RATE_CASES
+for added in (METER,SETTLEMENT,ENDINGS,PAYABLES,RATE_CASES):
     CASES[CASES.index('w6_cleanup_pricing'):CASES.index('w6_cleanup_pricing')]=list(added)
     SCENARIOS.update(added)
 from w6_repairs import REPAIRS
