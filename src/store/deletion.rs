@@ -1,12 +1,12 @@
 //! OPS-11/41/42/45/48, LDG-35/38/65/74: cancellation and gone-write transactions.
 use super::{Claim, Transaction};
 use crate::{
-    ledger::{self, Entry},
+    ledger::{self, meter::exit_boundary},
     pricing,
     wire::Error,
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Utc};
 use provisiond_guard_ffi::BigNat;
 use serde_json::{Value, json};
 use tokio_postgres::types::{
@@ -79,11 +79,13 @@ impl Transaction {
                 // LDG-72, OPS-41: a queued exhaustion check cannot decide from a
                 // quarantined meter. Caller deletion and step 2 need no funding test.
                 if row.get::<_, bool>(8) {
-                    self.defer(c).await?;
-                    self.rows("UPDATE provisiond.operations SET available_at=updated_at+interval '1 second' WHERE id=$1::text::uuid AND status='queued' AND claim_number=$2 RETURNING id", &[&c.id,&c.number]).await?;
+                    self.defer_briefly(c).await?;
                     return Ok("deferred".into());
                 }
+                // OPS-41 step 4, LDG-65: with no rate the funding test has no answer. The attempt
+                // waits, writes no fence and calls no provider.
                 let Some(funded) = self.derive_runway(&machine).await? else {
+                    self.defer_briefly(c).await?;
                     return Ok("no_rate".into());
                 };
                 if funded {
@@ -121,6 +123,37 @@ impl Transaction {
             }
         }
         Ok("dispatch".into())
+    }
+    /// OPS-41: requeue an attempt whose funding test cannot be decided yet.
+    async fn defer_briefly(&mut self, c: &Claim) -> Result<()> {
+        self.defer(c).await?;
+        self.rows("UPDATE provisiond.operations SET available_at=updated_at+interval '1 second' WHERE id=$1::text::uuid AND status='queued' AND claim_number=$2 RETURNING id", &[&c.id,&c.number]).await?;
+        Ok(())
+    }
+    /// LDG-13/14/16, STO-54, OPS-39: open one cancellation for each machine whose stored runway has
+    /// passed while its currency has a rate. An open episode is the deduplication. The worker's
+    /// re-check and fence decide what happens (OPS-41, OPS-42); this pass only enqueues.
+    pub(crate) async fn route_exhausted(&mut self, machine: &str, tenant: &str) -> Result<bool> {
+        ensure!(self.engine_fenced, "the sweep requires a generation fence");
+        ledger::serialize(self, &[tenant]).await?;
+        // The caller's list was read before this lock: an extension or an exit may have won it.
+        let rows = self
+            .rows(
+                "SELECT runway_until IS NULL FROM provisiond.exhausted_machines
+                 WHERE machine_id=$1::text::uuid",
+                &[&machine],
+            )
+            .await?;
+        let routed = match rows.first() {
+            None => false,
+            // LDG-33: attached while its currency had no rate.
+            Some(row) if row.get(0) => self.derive_runway(machine).await? == Some(false),
+            Some(_) => true,
+        };
+        if routed {
+            self.enqueue_cleanup(machine, "exhausted").await?;
+        }
+        Ok(routed)
     }
     /// LDG-33/65/72: quarantine or no rate leaves the stored date unchanged, never a stale reprice.
     pub(crate) async fn derive_runway(&mut self, machine: &str) -> Result<Option<bool>> {
@@ -325,217 +358,11 @@ impl Transaction {
             .map(parse_pg_time)
             .transpose()?;
         let stop = exit_boundary(row.get(0), paid_end, *observed);
-        self.exit_increment(machine, &tenant, &stop).await?;
+        self.meter_increment(machine, &tenant, &stop, true).await?;
         self.rows("UPDATE provisiond.machines SET state='deleted',state_observed_at=$2::text::timestamptz,meter_stopped_at=$3::text::timestamptz,destroy_committed=NULL,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND meter_stopped_at IS NULL RETURNING id",&[&machine,&observed.to_rfc3339(),&stop.to_rfc3339()]).await?;
         self.rows("UPDATE provisiond.episodes SET state='closed',close_reason='resource_gone',closed_at=transaction_timestamp() WHERE machine_id=$1::text::uuid AND state<>'closed' RETURNING id",&[&machine]).await?;
         self.rows("UPDATE provisiond.commitments SET state='closed',reserved_sats=0,version=version+1,closed_at=clock_timestamp() WHERE machine_id=$1::text::uuid AND state='open' RETURNING id",&[&machine]).await?;
         Ok(())
-    }
-    async fn exit_increment(
-        &mut self,
-        machine: &str,
-        tenant: &str,
-        stop: &DateTime<Utc>,
-    ) -> Result<()> {
-        let row=self.rows("SELECT native_terms::text,meter_quarantined FROM provisiond.machines WHERE id=$1::text::uuid",&[&machine]).await?.remove(0);
-        let terms: Value = row
-            .get::<_, Option<String>>(0)
-            .map(|v| serde_json::from_str(&v))
-            .transpose()?
-            .unwrap_or(Value::Null);
-        if row.get::<_, bool>(1) {
-            // LDG-72: preserve meter evidence; only an already-open outage may close.
-            let outages=self.rows("SELECT id::text,absorbed_from::text FROM provisiond.operator_deficiencies WHERE subject_kind='machine' AND subject_id=$1::text::uuid AND cause='rate_outage' AND absorbed_until IS NULL",&[&machine]).await?;
-            for outage in outages {
-                let from = parse_pg_time(&outage.get::<_, String>(1))?;
-                let currency = terms["offer"]["currency"]
-                    .as_str()
-                    .context("quarantined outage currency")?;
-                let returned=self.rows("SELECT min(t)::text FROM provisiond.fixture_rate_boundaries($1) b WHERE t>$2::text::timestamptz AND EXISTS(SELECT 1 FROM provisiond.fixture_rate_at($1,b.t) r WHERE r.available)",&[&currency,&from.to_rfc3339()]).await?[0].get::<_,Option<String>>(0).map(|v|parse_pg_time(&v)).transpose()?;
-                let end = (*stop).min(returned.unwrap_or(*stop));
-                let native = pricing::outage_close_minor(&terms, from, end)?;
-                self.rows("UPDATE provisiond.operator_deficiencies SET absorbed_until=$2::text::timestamptz,absorbed_seconds=ceil(extract(epoch FROM $2::text::timestamptz-absorbed_from))::bigint,native_minor=$3::text::numeric WHERE id=$1::text::uuid AND absorbed_until IS NULL RETURNING id",&[&outage.get::<_,String>(0),&end.to_rfc3339(),&native.to_string()]).await?;
-            }
-            return Ok(());
-        }
-        let offer = &terms["offer"];
-        let currency = offer["currency"].as_str().context("currency")?;
-        let mark=self.rows("SELECT max(high_water_mark)::text FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=$1::text::uuid",&[&machine]).await?[0].get::<_,Option<String>>(0).context("billable machine must have a seed")?;
-        let mut start = parse_pg_time(&mark)?;
-        if *stop <= start {
-            return Ok(());
-        }
-        let descriptor:Value=serde_json::from_str(&self.rows("SELECT p.descriptor::text FROM provisiond.provider_accounts p JOIN provisiond.machines m ON m.provider_account=p.account WHERE m.id=$1::text::uuid",&[&machine]).await?[0].get::<_,String>(0))?;
-        let mut outage_window = None;
-        while start < *stop {
-            let (year, month) = if start.month() == 12 {
-                (start.year() + 1, 1)
-            } else {
-                (start.year(), start.month() + 1)
-            };
-            let month_end = chrono::NaiveDate::from_ymd_opt(year, month, 1)
-                .context("month boundary")?
-                .and_hms_opt(0, 0, 0)
-                .context("month start")?
-                .and_utc();
-            // LDG-4: a BTC leg prices at its accepted unit identity. It reads no
-            // exchange-rate observation and opens no rate outage.
-            let (rate, next) = if currency == "BTC" && pricing::btc_identity(&terms["rate"]) {
-                (Some(terms["rate"].clone()), None)
-            } else {
-                let history=self.rows("SELECT value::text,available FROM provisiond.fixture_rate_at($1,$2::text::timestamptz)",&[&currency,&start.to_rfc3339()]).await?;
-                let next=self.rows("SELECT min(t)::text FROM provisiond.fixture_rate_boundaries($1) WHERE t>$2::text::timestamptz",&[&currency,&start.to_rfc3339()]).await?[0].get::<_,Option<String>>(0).map(|s|parse_pg_time(&s)).transpose()?;
-                let rate = history.first().filter(|r| r.get::<_, bool>(1));
-                (
-                    rate.map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
-                        .transpose()?,
-                    next,
-                )
-            };
-            let available = rate.is_some();
-            if !available && outage_window.is_none() {
-                let returned=self.rows("SELECT min(t)::text FROM provisiond.fixture_rate_boundaries($1) b WHERE t>$2::text::timestamptz AND EXISTS(SELECT 1 FROM provisiond.fixture_rate_at($1,b.t) r WHERE r.available)",&[&currency,&start.to_rfc3339()]).await?[0].get::<_,Option<String>>(0).map(|v|parse_pg_time(&v)).transpose()?;
-                outage_window = Some((start, (*stop).min(returned.unwrap_or(*stop))));
-            } else if available {
-                outage_window = None;
-            }
-            let rate_end = outage_window.map(|v| v.1).or(next).unwrap_or(*stop);
-            let end = (*stop).min(month_end).min(rate_end);
-            let period = start.format("%Y-%m").to_string();
-            if let Some(rate) = rate {
-                let micros = (end - start).num_microseconds().context("elapsed range")?;
-                let native_cost = pricing::native_elapsed(&terms, start, end)?;
-                // Elapsed usage needs the rate alone. A reservation at this rate can leave the wire's
-                // monetary range; the debit cannot, because LDG-31 clamps it below.
-                let (rate_num, rate_den) = pricing::customer_rate(offer, &descriptor, &rate)?;
-                // LDG-38: evaluate posted_debit and reduced rounding credit in [0, 1) via the
-                // compiled Lean guard inside the advisory-locked transaction.
-                let credit_row = self
-                    .rows(
-                        "SELECT COALESCE((SELECT credit_num::text FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=$1::text::uuid AND billing_period=$2),'0'),COALESCE((SELECT credit_den::text FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=$1::text::uuid AND billing_period=$2),'1')",
-                        &[&machine, &period],
-                    )
-                    .await?
-                    .remove(0);
-                let credit_num_text: String = credit_row.get(0);
-                let credit_den_text: String = credit_row.get(1);
-                let (computed, next_credit_num, next_credit_den) = meter_step_guard(
-                    micros,
-                    &rate_num,
-                    &rate_den,
-                    &credit_num_text,
-                    &credit_den_text,
-                )
-                .await?;
-                // LDG-31: the reservation bounds the debit; the exact excess is the operator's.
-                // Keep the native partition and both remainders exact even beyond bigint.
-                let clamp = self
-                    .rows(
-                        "WITH clamped AS (
-                        SELECT c.id::text, c.version,
-                               least(coalesce(c.reserved_sats,0),$2::text::numeric)::bigint AS debit
-                        FROM (VALUES (1)) AS subject(n) LEFT JOIN provisiond.commitments c
-                          ON c.machine_id=$1::text::uuid AND c.state='open'
-                     )
-                     SELECT id,version,debit,
-                            CASE WHEN debit=0 THEN '0' WHEN debit=$2::text::numeric THEN $3::text
-                                 ELSE div($3::text::numeric*debit,$2::text::numeric)::text END,
-                            NULLIF(($2::text::numeric-debit)::text,'0') FROM clamped",
-                        &[&machine, &computed.to_decimal(), &native_cost.to_string()],
-                    )
-                    .await?
-                    .remove(0);
-                let debit: i64 = clamp.get(2);
-                let customer_native: String = clamp.get(3);
-                let excess: Option<String> = clamp.get(4);
-                let key = format!(
-                    "usage:machine:{machine}:{period}:{}",
-                    end.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-                );
-                if debit > 0 {
-                    let id: String = clamp
-                        .get::<_, Option<String>>(0)
-                        .context("open commitment")?;
-                    let version: i64 = clamp.get(1);
-                    let conversion = json!({"native_minor":customer_native,"currency":currency,"rate_num":rate["rate_num"],"rate_den":rate["rate_den"],"rate_source":rate["source"],"rate_observed_at":rate["observed_at"],"haircut_bps":rate["haircut_bps"],"rounding_rule_version":"ceil-credit-v1","billing_period":period,"increment_end":end.to_rfc3339()});
-                    ledger::append(
-                        self,
-                        Entry {
-                            tenant,
-                            key: &key,
-                            kind: "usage_debit",
-                            amount: -debit,
-                            deposit: None,
-                            operation: None,
-                            machine: Some(machine),
-                            commitment: Some(&id),
-                            conversion: Some(&conversion),
-                        },
-                    )
-                    .await?;
-                    ensure!(self.rows("UPDATE provisiond.commitments SET reserved_sats=reserved_sats-$2,version=version+1 WHERE id=$1::text::uuid AND version=$3 RETURNING id",&[&id,&debit,&version]).await?.len()==1,"commitment version changed");
-                }
-                if let Some(excess) = excess {
-                    self.exit_deficiency(
-                        machine,
-                        "clamp_overflow",
-                        (native_cost - customer_native.parse::<i128>()?, Some(excess)),
-                        &key,
-                        None,
-                    )
-                    .await?;
-                }
-                self.rows("INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark,credit_num,credit_den) VALUES('machine',$1::text::uuid,$2,$3::text::timestamptz,$4::text::numeric,$5::text::numeric) ON CONFLICT(subject_kind,subject_id,billing_period) DO UPDATE SET high_water_mark=EXCLUDED.high_water_mark,credit_num=EXCLUDED.credit_num,credit_den=EXCLUDED.credit_den RETURNING subject_id",&[&machine,&period,&end.to_rfc3339(),&next_credit_num,&next_credit_den]).await?;
-            } else {
-                let window = outage_window.context("retained maximal outage")?;
-                let key = format!("rate_outage:{machine}:{}", window.0.to_rfc3339());
-                self.exit_deficiency(
-                    machine,
-                    "rate_outage",
-                    (
-                        pricing::outage_close_minor(&terms, window.0, window.1)?,
-                        None,
-                    ),
-                    &key,
-                    Some(window),
-                )
-                .await?;
-                self.rows("INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark) VALUES('machine',$1::text::uuid,$2,$3::text::timestamptz) ON CONFLICT(subject_kind,subject_id,billing_period) DO UPDATE SET high_water_mark=EXCLUDED.high_water_mark RETURNING subject_id",&[&machine,&period,&end.to_rfc3339()]).await?;
-            }
-            start = end;
-        }
-        Ok(())
-    }
-    async fn exit_deficiency(
-        &mut self,
-        machine: &str,
-        cause: &str,
-        valuation: (i128, Option<String>),
-        key: &str,
-        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    ) -> Result<()> {
-        let (native, clamped) = valuation;
-        // STO-37: a no-rate native cost has no satoshi-origin clamp.
-        // LDG-66/STO-37: opening evidence comes from the current rate in the
-        // producing statement, independently of LDG-38 historical usage pricing.
-        // Outage rows always carry null; ON CONFLICT never backfills a null.
-        let from = window.map(|v| v.0);
-        let until = window.map(|v| v.1);
-        self.rows("INSERT INTO provisiond.operator_deficiencies(provider_account,machine_id,subject_kind,subject_id,operation_id,cause,native_minor,currency,clamped_sats,rate_num,rate_den,idempotency_key,absorbed_seconds,absorbed_from,absorbed_until) SELECT m.provider_account,m.id,'machine',m.id,COALESCE((SELECT id FROM provisiond.operations WHERE machine_id=m.id ORDER BY created_at DESC LIMIT 1),m.id),$2,$3::text::numeric,m.native_terms->'offer'->>'currency',$4::text::numeric,CASE WHEN $2<>'rate_outage' AND r.available THEN (r.value->>'rate_num')::bigint END,CASE WHEN $2<>'rate_outage' AND r.available THEN (r.value->>'rate_den')::bigint END,$5,CASE WHEN $6::text IS NULL THEN 0 ELSE ceil(extract(epoch FROM $7::text::timestamptz-$6::text::timestamptz))::bigint END,$6::text::timestamptz,$7::text::timestamptz FROM provisiond.machines m LEFT JOIN provisiond.current_rates r ON r.currency=m.native_terms->'offer'->>'currency' WHERE m.id=$1::text::uuid ON CONFLICT(idempotency_key) DO NOTHING RETURNING id",&[&machine,&cause,&native.to_string(),&clamped,&key,&from.map(|v|v.to_rfc3339()),&until.map(|v|v.to_rfc3339())]).await?;
-        Ok(())
-    }
-}
-
-// LDG-38/74: the scheduled stop can precede the gone-write that closes the increment.
-fn exit_boundary(
-    state: &str,
-    effective_date: Option<DateTime<Utc>>,
-    observed_gone: DateTime<Utc>,
-) -> DateTime<Utc> {
-    if state == "cancellation_scheduled" {
-        observed_gone.min(effective_date.unwrap_or(observed_gone))
-    } else {
-        observed_gone
     }
 }
 
@@ -608,54 +435,7 @@ pub(super) async fn derive_runway_guard(
     Ok((runway_until, resp.abort_date))
 }
 
-/// LDG-72: a rounding-credit component from its `numeric` text. `numeric` keeps the scale it was
-/// stored with, so a whole number may carry a zero fraction, as in `1.00`. Anything else that is not
-/// a nonnegative whole number is refused.
-fn whole_numeric(text: &str) -> Result<BigNat> {
-    let whole = match text.split_once('.') {
-        Some((whole, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => whole,
-        _ => text,
-    };
-    BigNat::from_decimal(whole).map_err(|_| anyhow::anyhow!("meter rounding credit out of range"))
-}
-
-/// LDG-38: compute `(posted_debit, next_credit_num, next_credit_den)` via the compiled Lean
-/// `Provisiond.Meter` guard with exact reduced rational credit in `[0, 1)`. The debit is unclamped
-/// and unbounded by the wire.
-async fn meter_step_guard(
-    micros: i64,
-    rate_num: &BigNat,
-    rate_den: &BigNat,
-    credit_num_text: &str,
-    credit_den_text: &str,
-) -> Result<(BigNat, String, String)> {
-    let micros = u64::try_from(micros).context("negative elapsed microseconds")?;
-    let exact_num = rate_num.mul(&BigNat::from_u64(micros));
-    let exact_den = rate_den.mul(&BigNat::from_u64(1_000_000));
-    let credit_num = whole_numeric(credit_num_text)?;
-    let credit_den = whole_numeric(credit_den_text)?;
-    let req = provisiond_guard_ffi::MeterStepRequest {
-        exact_num,
-        exact_den,
-        credit_num,
-        credit_den,
-    };
-    let resp = provisiond_guard_ffi::meter_step_async(&req)
-        .await
-        .map_err(|err| match err {
-            provisiond_guard_ffi::Error::Domain => {
-                anyhow::anyhow!("meter rounding credit out of range")
-            }
-            other => anyhow::Error::new(other),
-        })?;
-    Ok((
-        resp.posted_debit,
-        resp.next_credit_num.to_decimal(),
-        resp.next_credit_den.to_decimal(),
-    ))
-}
-
-pub(super) fn parse_pg_time(s: &str) -> Result<DateTime<Utc>> {
+pub(crate) fn parse_pg_time(s: &str) -> Result<DateTime<Utc>> {
     let mut s = s.replace(' ', "T");
     if s.ends_with("+00") {
         s.push_str(":00");
@@ -666,27 +446,6 @@ pub(super) fn parse_pg_time(s: &str) -> Result<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ldg38_scheduled_meter_boundary_clips_gone_even_behind_the_first_unit_mark() {
-        let instant = |seconds| DateTime::from_timestamp(seconds, 0).unwrap();
-        let (expiry, mark, after_grace) = (instant(100), instant(110), instant(120));
-        let stop = exit_boundary("cancellation_scheduled", Some(expiry), after_grace);
-        assert_eq!(stop, expiry);
-        assert!(stop <= mark);
-        assert_eq!(
-            exit_boundary("cancellation_scheduled", Some(expiry), instant(90)),
-            instant(90)
-        );
-        assert_eq!(
-            exit_boundary("cancellation_scheduled", None, after_grace),
-            after_grace
-        );
-        assert_eq!(
-            exit_boundary("running", Some(expiry), after_grace),
-            after_grace
-        );
-    }
 
     #[tokio::test]
     async fn ldg33_ops41_derive_runway_guard_handles_subsecond_mark_and_loop_boundary() {
@@ -742,160 +501,5 @@ mod tests {
                     .unwrap_err();
             assert!(error.to_string().contains("outside timestamptz range"));
         }
-    }
-
-    async fn meter_step(
-        micros: i64,
-        rate_num: i64,
-        rate_den: i64,
-        credit_num: &str,
-        credit_den: &str,
-    ) -> Result<(u128, String, String)> {
-        let nat = |v| BigNat::from_u64(u64::try_from(v).unwrap());
-        let (debit, num, den) = meter_step_guard(
-            micros,
-            &nat(rate_num),
-            &nat(rate_den),
-            credit_num,
-            credit_den,
-        )
-        .await?;
-        Ok((debit.to_u128()?, num, den))
-    }
-
-    /// Meter `micros` of an offer at `price` every `period` seconds, from no credit.
-    async fn meter_offer(
-        price: &str,
-        period: i64,
-        [margin, haircut]: [i64; 2],
-        [num, den]: [i64; 2],
-        micros: i64,
-    ) -> (u128, String, String) {
-        let offer = json!({"currency":"USD","recurring_price":price,"period_seconds":period});
-        let rate = json!({"currency":"USD","minor_scale":2,"margin_bps":margin,
-            "haircut_bps":haircut,"rate_num":num,"rate_den":den});
-        let (rate_num, rate_den) = pricing::customer_rate(&offer, &json!({}), &rate).unwrap();
-        let (debit, num, den) = meter_step_guard(micros, &rate_num, &rate_den, "0", "1")
-            .await
-            .unwrap();
-        (debit.to_u128().unwrap(), num, den)
-    }
-
-    #[tokio::test]
-    async fn ldg31_ldg38_meters_a_bigint_rate_whose_customer_rate_passes_bigint() {
-        const THREE_HOURS: i64 = 3 * 3600 * 1_000_000;
-        // One cent an hour and 10% margin: 98_999_999_999_999_999_989/36_000 satoshis per second.
-        let rate = [8_999_999_999_999_999_999, 1];
-        let (posted, num, den) = meter_offer("0.01", 3600, [1000, 0], rate, THREE_HOURS).await;
-        assert_eq!(posted, 29_699_999_999_999_999_997);
-        assert_eq!((&*num, &*den), ("3", "10"));
-        // The mirror image: 11/323_999_999_999_999_999_964_000 satoshis per second.
-        let (posted, num, den) =
-            meter_offer("0.01", 3600, [1000, 0], [1, rate[0]], THREE_HOURS).await;
-        assert_eq!(posted, 1);
-        assert_eq!(
-            (&*num, &*den),
-            ("89999999999999999957", "89999999999999999990")
-        );
-        // The highest price, surcharges and rate for one whole period: past i128, within u128.
-        let (posted, ..) = meter_offer(
-            "92233720368547758.07",
-            2_678_400,
-            [10_000, 10_000],
-            [i64::MAX, 1],
-            2_678_400_000_000,
-        )
-        .await;
-        assert_eq!(posted, 4 * (i64::MAX as u128).pow(2));
-        assert!(posted > i128::MAX as u128);
-    }
-
-    #[tokio::test]
-    async fn ldg38_posts_usage_beyond_the_wire_and_bigint_ranges() {
-        const THREE_HOURS: i64 = 3 * 3600 * 1_000_000;
-        for (rate, computed) in [
-            (1_000_000_000_000, 10_800_000_000_000_000_u128),
-            (2_750_000_000_000_000, 29_700_000_000_000_000_000),
-            (i64::MAX, 10_800 * i64::MAX as u128),
-        ] {
-            let (posted, num, den) = meter_step(THREE_HOURS, rate, 1, "0", "1").await.unwrap();
-            assert_eq!((posted, &*num, &*den), (computed, "0", "1"));
-            assert!(posted > crate::wire::SAFE_INTEGER as u128);
-        }
-    }
-
-    #[tokio::test]
-    async fn ldg72_whole_valued_numeric_credit_is_spent_exactly() {
-        for (text, value) in [
-            ("0", 0),
-            ("0.00", 0),
-            ("0.000", 0),
-            ("1", 1),
-            ("1.00", 1),
-            ("2.00", 2),
-            ("001.00", 1),
-            ("120.0", 120),
-        ] {
-            assert_eq!(whole_numeric(text).unwrap(), BigNat::from_u64(value));
-        }
-        for text in [
-            "",
-            " ",
-            " 1",
-            "1 ",
-            "1.00 ",
-            ".",
-            "1.",
-            ".0",
-            ".00",
-            "1.5",
-            "1.50",
-            "0.01",
-            "1.0.0",
-            "-1",
-            "-1.00",
-            "-0",
-            "-0.0",
-            "+1",
-            "1e2",
-            "NaN",
-            "Infinity",
-            "-Infinity",
-        ] {
-            let error = whole_numeric(text).unwrap_err().to_string();
-            assert!(error.contains("rounding credit out of range"), "{text:?}");
-        }
-        // Half a satoshi of usage spends the stored 1.00/2.00 and posts nothing.
-        let spent = meter_step(500_000, 1, 1, "1.00", "2.00").await.unwrap();
-        assert_eq!(spent, (0, "0".to_owned(), "1".to_owned()));
-        for (num, den) in [("0.5", "1"), ("1.00", "1.00"), ("0.00", "0.00")] {
-            assert!(meter_step(500_000, 1, 1, num, den).await.is_err());
-        }
-    }
-
-    #[tokio::test]
-    async fn ldg38_meter_step_guard_reduces_credit_and_rejects_out_of_range_credit() {
-        let (posted, cn, cd) = meter_step(500_000, 1, 1, "0", "1").await.unwrap();
-        assert_eq!(posted, 1);
-        assert_eq!(cn, "1");
-        assert_eq!(cd, "2");
-
-        // Second 0.5s consumes the 1/2 credit cleanly -> posted 0, credit 0/1.
-        let (posted, cn, cd) = meter_step(500_000, 1, 1, &cn, &cd).await.unwrap();
-        assert_eq!(posted, 0);
-        assert_eq!(cn, "0");
-        assert_eq!(cd, "1");
-
-        // Out-of-range credit is rejected fail-closed.
-        let err = meter_step(500_000, 1, 1, "1", "1").await.unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("meter rounding credit out of range")
-        );
-        let err = meter_step(500_000, 1, 1, "-1", "2").await.unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("meter rounding credit out of range")
-        );
     }
 }

@@ -790,6 +790,82 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-100",
+      "arms": [
+        {
+          "requirement": "LDG-13, LDG-14, LDG-16, LDG-33, LDG-65, OPS-39, OPS-41, STO-54, CNF-100",
+          "map_arm": "a running and a stopped machine run out, wait without a rate, and each leave through one cancellation with balanced books",
+          "scenario": "end_of_runway",
+          "witnesses": [
+            "w6_exhaustion"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-260",
+      "arms": [
+        {
+          "requirement": "LDG-30, STO-23, CNF-260",
+          "map_arm": "the store refuses a second open commitment from an extension, a wind-down and a create",
+          "scenario": "extension_refusals",
+          "witnesses": [
+            "w6_extension_refusals"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-299",
+      "arms": [
+        {
+          "requirement": "CNF-299",
+          "map_arm": "MONEY-04: Pool checkout refused",
+          "scenario": "api_pool_refusal",
+          "witnesses": [
+            "STO-55-api-periodic-writes-reserved"
+          ]
+        },
+        {
+          "requirement": "CNF-299",
+          "map_arm": "held sent-COMMIT new-key refusal before BEGIN",
+          "scenario": "overload_and_lost_reply_replay",
+          "witnesses": [
+            "W4-overload-new-and-lost-reply-old-key"
+          ]
+        },
+        {
+          "requirement": "STO-7, STO-55, CNF-299",
+          "map_arm": "`w5_retained_checkouts`",
+          "scenario": "create_interruptions",
+          "witnesses": [
+            "w5_retained_checkouts"
+          ]
+        },
+        {
+          "requirement": "OVR-19, LDG-37, CNF-299 lateness",
+          "map_arm": "each account's stated cadence, and one alarm for one late episode",
+          "scenario": "periodic_metering",
+          "witnesses": [
+            "test_ticks_restart_and_exit_charge_each_second_once"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-307",
+      "arms": [
+        {
+          "requirement": "LDG-62, API-7, WIR-9a, WIR-24, CNF-307",
+          "map_arm": "every combination of the tail faults of an extension and a create",
+          "scenario": "extension_refusals",
+          "witnesses": [
+            "w6_extension_refusals"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -1046,6 +1122,10 @@
       },
       "child_scenarios": [],
       "expected_failures": [
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {"command": "defer",
+          "error": "store retry exhausted; outcome retained until process exit: store query: connection closed: store retry exhausted; outcome retained until process exit"}},
+        {"event": "w5_backoff_budget_observed", "field": "result.ok", "value": "false", "siblings": {"command": "defer",
+          "error": "store retry exhausted; outcome retained until process exit: store query: connection closed: store retry exhausted; outcome retained until process exit"}},
         {"event": "operation_http_error_observed", "field": "views.detail.status", "value": "failed", "siblings": {
           "kind": "create_machine", "error": {"kind": "conflict", "message": "operation execution was cut off by a stop"}}},
         {"event": "operation_http_error_observed", "field": "views.detail.status", "value": "failed", "siblings": {
@@ -3930,12 +4010,7 @@
         }
       ],
       "expected_negative_controls": [],
-      "allowed_non_target_not_run": [
-        {
-          "test": "OPS-41-no-rate-steps-4-5",
-          "reason": "no-rate cleanup stopped before the fence and provider call"
-        }
-      ],
+      "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
         "commands": [],
         "events": [],
@@ -4016,6 +4091,241 @@
       },
       "child_scenarios": [],
       "expected_failures": []
+    },
+    {
+      "id": "api_pool_refusal",
+      "lifecycle_class": "payment_and_funding",
+      "title": "A write past the stated request concurrency is refused before its transaction",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_pools_api_write --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "STO-55-api-periodic-writes-reserved"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-299",
+          "map_arm": "MONEY-04: Pool checkout refused",
+          "witnesses": [
+            "STO-55-api-periodic-writes-reserved"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "periodic_metering",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "The periodic meter, its lateness alarm and its quarantined machines",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_metering_journey.py",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_ticks_restart_and_exit_charge_each_second_once",
+        "test_one_subject_never_stops_another",
+        "test_a_quarantined_machine_leaves_without_a_charge"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-299",
+          "map_arm": "each account's stated cadence, and one alarm for one late episode",
+          "witnesses": [
+            "test_ticks_restart_and_exit_charge_each_second_once"
+          ]
+        },
+        {
+          "id": "CNF-198",
+          "map_arm": "many ticks post what one increment would",
+          "witnesses": [
+            "test_ticks_restart_and_exit_charge_each_second_once"
+          ]
+        },
+        {
+          "id": "CNF-236",
+          "map_arm": "one quarantined machine beside charged ones",
+          "witnesses": [
+            "test_one_subject_never_stops_another",
+            "test_a_quarantined_machine_leaves_without_a_charge"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "end_of_runway",
+      "lifecycle_class": "termination",
+      "title": "A running and a stopped machine run out and are cancelled",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_exhaustion --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_exhaustion"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-100",
+          "map_arm": "a running and a stopped machine run out, wait without a rate, and each leave through one cancellation with balanced books",
+          "witnesses": [
+            "w6_exhaustion"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "extension_refusals",
+      "lifecycle_class": "payment_and_funding",
+      "title": "The refusals of an extension and a create, and one open commitment per machine",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_extension_refusals --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_extension_refusals"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-260",
+          "map_arm": "the store refuses a second open commitment from an extension, a wind-down and a create",
+          "witnesses": [
+            "w6_extension_refusals"
+          ]
+        },
+        {
+          "id": "CNF-307",
+          "map_arm": "every combination of the tail faults of an extension and a create",
+          "witnesses": [
+            "w6_extension_refusals"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {
+            "command": "psql",
+            "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U administrator -d postgres",
+            "exit_status": 3,
+            "max_count": 2
+          }
+        ],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "interrupted_cancellation",
+      "lifecycle_class": "termination",
+      "title": "A cancellation interrupted before its fence or its dispatch, and an extension on each side of the fence",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_interrupted_cancellation --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_interrupted_cancellation"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-312",
+          "map_arm": "both prefixes before the fence and both fenced ones, with an extension on each side of the fence",
+          "witnesses": [
+            "w6_interrupted_cancellation"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [
+          {
+            "event": "w5_process_exit",
+            "field": "exit_status",
+            "exit_status": 1
+          }
+        ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "w6_causal_trace",
+          "field": "before.operation.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "delete",
+            "resolution": "not_applied",
+            "error": {
+              "kind": "internal",
+              "message": "interrupted by ordinary restart"
+            }
+          }
+        },
+        {
+          "event": "w6_causal_trace",
+          "field": "before.operation.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "delete",
+            "error": {
+              "kind": "conflict",
+              "message": "operation execution was cut off by a stop"
+            }
+          }
+        },
+        {
+          "event": "w6_causal_trace",
+          "field": "before.operation.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "delete",
+            "error": {
+              "kind": "provider",
+              "message": "simulator request refused"
+            }
+          }
+        }
+      ]
     }
   ]
 }

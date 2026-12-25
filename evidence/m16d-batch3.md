@@ -4,8 +4,8 @@ Stage served is M16d of P1. The clause tables refer to the [pinned checklist](ht
 
 The batch 3 manifest in commit `f4a571c` records 32 passing scenarios, including all 25 from
 batch 2, on clean commit `df312dfffbe1153d5962d30c92b2fe529b8c9ca3`. The
-[current recording](runs/stress-corrections/manifest.json) repeats all 32 at the present pin. The run started at
-`2026-12-24T16:59:38Z` and finished at `2026-12-24T17:39:54Z` with PostgreSQL 18.6 and Rust 1.97.1.
+[current recording](runs/periodic-metering/manifest.json) repeats all 32 at the present pin. The
+batch 3 run started at `2026-12-24T16:59:38Z` and finished at `2026-12-24T17:39:54Z` with PostgreSQL 18.6 and Rust 1.97.1.
 The manifest SHA-256 is `685b9e1e33e3df92aa8203d06ff12f98efc855406fabb7dbadb141e8fca70ccd`.
 
 The 19 additional whole items bring the required-item count to 46 of 213.
@@ -81,7 +81,7 @@ The delete and recovery-revocation bodies each have one valid semantic value. Th
 | Clause | Witness |
 |---|---|
 | Late match after release attaches to the tenant | `w6_late_attach` observes the release before returning the match and checks the resulting machine's tenant and provider identity. |
-| Attachment goes through ordinary exhaustion, with no unpaid adoption or invisible destruction | With cleanup held before dispatch, the customer's operation view and the stored episode identify the system cleanup, and the provider resource still exists. The released create has no customer ledger debit and no prepaid first-unit mark. Where a rate permits the cancellation to proceed, the recorded cleanup succeeds and the provider resource disappears. During the no-rate stop, the resource has a recorded cleanup and no delete is sent. |
+| Attachment goes through ordinary exhaustion, with no unpaid adoption or invisible destruction | With cleanup held before dispatch, the customer's operation view and the stored episode identify the system cleanup, and the provider resource still exists. The released create has no customer ledger debit and no prepaid first-unit mark. Where a rate permits the cancellation to proceed, the recorded cleanup succeeds and the provider resource disappears. While there is no rate, the resource has a recorded cleanup that waits, and no delete is sent. When the rate returns, the cleanup succeeds. |
 
 ## CNF-165
 

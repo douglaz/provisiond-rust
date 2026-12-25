@@ -24,6 +24,9 @@ fn message(name: &str) -> &'static str {
             "the ledger audit latched a mismatch; new spending admission is blocked, but a create \
              admitted earlier can still reach the provider: stop the engine and follow the runbook"
         }
+        "meter_late" => {
+            "the meter is more than one stated cadence behind for this provider account"
+        }
         "spend_window_ceiling" => "a pay-first invoice was refused at a UTC spend ceiling",
         "unowned_provider_key" => {
             "a temporary key the store binds to no operation was kept; the sweep never deletes it"
@@ -64,7 +67,11 @@ impl Engine {
                                           SELECT CASE resource_kind WHEN 'key' THEN 'unowned_provider_key'
                                                  ELSE 'unrecorded_provider_resource' END,
                                                  provider_account||'/'||resource_kind||'/'||resource_id,details
-                                          FROM provisiond.cleanup_reports) c),'facts',{})::text",
+                                          FROM provisiond.cleanup_reports
+                                          UNION ALL
+                                          -- LDG-37: one episode for each late account.
+                                          SELECT 'meter_late',provider_account,details
+                                          FROM provisiond.meter_lateness) c),'facts',{})::text",
                                 // The payables facts scan every cost record and tenant balance:
                                 // read them only when there is a stated holding to compare.
                                 if held_sats.is_some() { payables::FACTS } else { "null" }

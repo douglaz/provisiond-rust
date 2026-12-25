@@ -566,7 +566,9 @@ def episodes(w,suffix=''):
     w.h.event('w6_causal_trace',scenario=w.case,operation=fresh,boundary='suspension cleanup, fenced operator retry, keep',snapshot=after,prior=stalled,provider=external(w,fresh))
 
 def late(w):
-    for arm in ['covered','insufficient','no_rate','unsearchable','wide_quote']:
+    # A cadence of a minute keeps the unpaid seed's mark in place while each arm inspects it.
+    w.h.sql("UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{\"meter_seconds\":60}'")
+    for arm in ['covered','insufficient','kept','no_rate','unsearchable','wide_quote']:
         t,_,op,hold=lost(w,'late-'+arm,resource=True,search='incomplete')
         def available():
             return w.request('GET','/v1/balance',tenant=t)['available_sats']
@@ -605,7 +607,7 @@ def late(w):
             assert w.h.sql(f"SELECT count(*) FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}'")==counts
             w.h.event('w6_competing_admission_refused',operation=op,money_released=True,exclusion= released['exclusions'],status=409,no_new_operation=True)
 
-        if arm=='insufficient':
+        if arm in ('insufficient','kept'):
             # CNF-199: 22 available against over two and a half hours of
             # wind-down at 11 sats/hour. One native minor unit covers the
             # shortfall, but the full native cost rounds up to three.
@@ -639,6 +641,13 @@ def late(w):
         assert state['meter'][0]['high_water_mark']==state['machine']['created_at'],'unpaid first seed has no prepaid offset'
         assert len([d for d in state['deficiencies'] if d['cause'].startswith('unrecoverable_')])==2
         assert sum(c['state']=='open' for c in state['commitments'])==(arm in ('covered','unsearchable'))
+        if arm=='kept':
+            # OPS-36, LDG-62: the tenant pays in and extends before the fence, so the machine stays.
+            # The commitment this opens covers the 9065 s wind-down and the hour asked for.
+            w.h.sql(f"INSERT INTO provisiond.ledger_entries(tenant_id,seq,kind,amount_sats,balance_after,idempotency_key) SELECT '{t['tenant_id']}',max(seq)+1,'correction',78,100,'fixture-paid-in' FROM provisiond.ledger_entries WHERE tenant_id='{t['tenant_id']}'")
+            extended=w.request('POST',f"/v1/machines/{machine['id']}/actions/extend-runway",dict(additional_seconds=3600),t,'late-kept-extension')
+            opened=[c for c in operation_state(w,op)['commitments'] if c['state']=='open']
+            assert [c['reserved_sats'] for c in opened]==[11+28] and available()==100-39,(opened,extended)
         assert sum(d['cause']=='late_attach_cleanup' for d in state['deficiencies'])==(arm not in ('covered','unsearchable'))
         if arm=='insufficient':
             loss=next(d for d in state['deficiencies'] if d['cause']=='late_attach_cleanup')
@@ -648,21 +657,28 @@ def late(w):
         deficiency_fields(w,op,state)
         cut.unlink()
         if arm=='no_rate':
-            p=w.engine;eventually(lambda:p.poll() is not None)
-            assert any(e['event']=='delete_no_rate_stopped' for e in events(p))
+            # OPS-41 step 4, LDG-65: the attempt waits for the rate, without a fence or a provider
+            # call, and the engine keeps running.
+            eventually(lambda:sum(e.get('decision')=='no_rate' for e in events(w.engine,'delete_decision'))>=2)
             assert not [e for e in external(w,cleanup) if e['path']=='/delete']
-            assert operation_state(w,cleanup)['machine']['destroy_committed'] is None
-            w.h.results.append(dict(test='OPS-41-no-rate-steps-4-5',result='not run',reason='no-rate cleanup stopped before the fence and provider call'))
+            waiting=operation_state(w,cleanup)
+            assert waiting['machine']['destroy_committed'] is None and waiting['operation']['status'] in ('queued','running'), waiting['operation']
+            w.h.results.append(dict(test='OPS-41-no-rate-step-4',result='pass'))
             w.h.sql("UPDATE provisiond.rates SET available=true WHERE currency='USD'")
-        else:
-            w.wait_status(cleanup,'succeeded')
-            assert machine['external_id'] not in w.external()['resources'], 'CNF-164: the recorded cancellation must remove the attached resource'
+        w.wait_status(cleanup,'succeeded')
+        if arm=='kept':
+            kept=operation_state(w,cleanup)
+            assert (kept['episodes'][0]['close_reason'],kept['machine']['destroy_committed'])==('funded',None),kept['episodes']
+            assert machine['external_id'] in w.external()['resources'] and not [e for e in external(w,cleanup) if e['path']=='/delete'], 'OPS-36: the extended machine stays'
+            w.wait_status(deletion(w,t,machine['id'],'late-kept-delete'),'succeeded')
+        assert machine['external_id'] not in w.external()['resources'], 'CNF-164: the recorded cancellation must remove the attached resource'
         if arm=='insufficient':
             final=operation_state(w,op)
             assert final['commitments']==state['commitments'] and not final['ledger'] and available()==22, 'CNF-199: cancel must leave no new commitment, customer debit or negative available'
         w.stop_engine();checkpoint(w,op,'late attach '+arm,late_state=state,cleanup=operation_state(w,cleanup),original_release=released)
         if arm=='wide_quote':w.h.sql(f"UPDATE provisiond.rates SET value='{old_rate}' WHERE currency='USD'")
         one_purchase(w,op);restore_resource(w,t)
+    w.h.sql("UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{\"meter_seconds\":1}'")
 
 def gone_reply(w):
     from w6_gone_reply import probe
@@ -1164,6 +1180,9 @@ from w6_edges import measurement,episode_order,meter_edges,default_hooks,cleanup
 SCENARIOS=dict(zip(CASES,[measurement,positive,empty,delayed,conflicting,multiple,startup,human,caller_delete,delete_evidence,episodes,late,gone_reply,worker_exact,account,delete_classification,resolution_reply,exit_accounting,channels,episode_order,meter_edges,default_hooks],strict=True))
 CASES.insert(CASES.index('w6_meter_edges'), 'w6_cleanup_pricing')
 SCENARIOS['w6_cleanup_pricing'] = cleanup_pricing
+from w6_extension import EXTENSION
+CASES[CASES.index('w6_cleanup_pricing'):CASES.index('w6_cleanup_pricing')]=list(EXTENSION)
+SCENARIOS.update(EXTENSION)
 from w6_repairs import REPAIRS
 CASES.insert(0,'w6_r1')
 CASES.extend(name for name in REPAIRS if name!='w6_r1')

@@ -480,11 +480,22 @@ pub(crate) fn outage_close_minor(
 
 /// LDG-38/64: native provider cost of the elapsed span at the accepted terms, rounded up to
 /// whole native minor units.
-pub(crate) fn native_elapsed(
+fn native_elapsed(
     terms: &Value,
     from: chrono::DateTime<chrono::Utc>,
     until: chrono::DateTime<chrono::Utc>,
 ) -> Result<i128> {
+    let (cost, denominator) = native_usage(terms, from, until)?;
+    Ok((cost + denominator - 1) / denominator)
+}
+
+/// LDG-38: the same cost as an exact fraction of a native minor unit. The denominator depends on
+/// the accepted terms alone.
+pub(crate) fn native_usage(
+    terms: &Value,
+    from: chrono::DateTime<chrono::Utc>,
+    until: chrono::DateTime<chrono::Utc>,
+) -> Result<(i128, i128)> {
     let native = minor(
         terms["offer"]["recurring_price"]
             .as_str()
@@ -503,7 +514,7 @@ pub(crate) fn native_elapsed(
             .filter(|&seconds| seconds > 0)
             .context("native period")?,
     ) * 1_000_000;
-    Ok((i128::from(native) * i128::from(micros) + denominator - 1) / denominator)
+    Ok((i128::from(native) * i128::from(micros), denominator))
 }
 
 /// LDG-4: BTC amounts are recorded in millisatoshis, 100,000,000,000 to the BTC.
@@ -619,6 +630,22 @@ pub(crate) struct RunwayPrice {
     pub wind_sats: i64,
     pub per_second_num: i64,
     pub per_second_den: i64,
+}
+
+impl RunwayPrice {
+    /// LDG-62: what an extension by `seconds` reserves, rounded up. One that opens the commitment
+    /// also covers the wind-down. `None` is an amount past the wire's integers.
+    pub(crate) fn extension_sats(&self, seconds: i64, opening: bool) -> Option<i64> {
+        let (num, den) = (
+            i128::from(self.per_second_num),
+            i128::from(self.per_second_den),
+        );
+        let usage = -(-i128::from(seconds) * num).div_euclid(den);
+        let total = usage + if opening { self.wind_sats.into() } else { 0 };
+        i64::try_from(total)
+            .ok()
+            .filter(|n| *n <= crate::wire::SAFE_INTEGER)
+    }
 }
 
 /// LDG-33, OPS-41: reprice the stored runway using only its rate and wind-down floor.

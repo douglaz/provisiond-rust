@@ -65,6 +65,13 @@ pub(super) fn verb(method: &str, path: &str) -> Option<&'static str> {
         {
             Some("delete")
         }
+        _ if path
+            .strip_prefix("/v1/machines/")
+            .and_then(|s| s.strip_suffix("/actions/extend-runway"))
+            .is_some() =>
+        {
+            Some("extend_runway")
+        }
         _ => None,
     }
 }
@@ -211,6 +218,10 @@ mod tests {
         assert_eq!(
             verb("POST", "/v1/machines/m/actions/delete"),
             Some("delete")
+        );
+        assert_eq!(
+            verb("POST", "/v1/machines/m/actions/extend-runway"),
+            Some("extend_runway")
         );
         assert_eq!(verb("POST", "/v1/enrol/token"), None);
         assert_eq!(verb("GET", "/v1/machines"), None);

@@ -4,6 +4,7 @@ mod audit;
 mod billing;
 mod catalogue;
 mod correlation;
+mod extension;
 mod funding;
 mod operator;
 mod selection;
@@ -627,8 +628,11 @@ impl State {
         let delete_machine = path
             .strip_prefix("/v1/machines/")
             .and_then(|s| s.strip_suffix("/actions/delete"));
+        let extended_machine = path
+            .strip_prefix("/v1/machines/")
+            .and_then(|s| s.strip_suffix("/actions/extend-runway"));
         // API-7: authorize the named object before parsing its action body.
-        if let Some(machine) = delete_machine {
+        if let Some(machine) = delete_machine.or(extended_machine) {
             let owned=self.store.value("SELECT to_json(EXISTS(SELECT 1 FROM provisiond.machines WHERE id::text=$1 AND tenant_id=$2))::text",&[&machine,&id]).await?;
             if owned != true {
                 return Err(Error::missing().into());
@@ -642,6 +646,8 @@ impl State {
                 bad.push("/acknowledge_destruction".into());
             }
             wire::least(bad)?;
+        } else if extended_machine.is_some() {
+            extension::validate(&v)?;
         } else if path == "/v1/machines" {
             if let Some(account) = v["provider_account"]
                 .as_str()
@@ -734,6 +740,9 @@ impl State {
                 .await?
         } else if let Some(machine) = delete_machine {
             self.delete(&mut tx, id, machine, r, &v, correlation)
+                .await?
+        } else if let Some(machine) = extended_machine {
+            self.extend(&mut tx, id, machine, key, &fingerprint, &v)
                 .await?
         } else {
             self.create(&mut tx, id, key, &fingerprint, &v, correlation)
@@ -969,16 +978,11 @@ impl State {
             if let Some(cap) = cap
                 && cap < price.reserve
             {
-                refusals.push(Error::new("invalid_request","commitment exceeds supplied cap",false,json!({"field":"/max_commitment_sats","max_commitment_sats":cap,"required_sats":price.reserve})));
+                refusals.push(over_cap(cap, price.reserve));
             }
             let available = selected.available()?;
             if available < price.reserve {
-                refusals.push(Error::new(
-                    "insufficient_balance",
-                    "available balance cannot fund commitment",
-                    false,
-                    json!({"available_sats":available,"required_sats":price.reserve}),
-                ));
+                refusals.push(short_balance(available, price.reserve));
             }
         }
         if !refusals.is_empty() {
@@ -1076,6 +1080,22 @@ impl State {
         tx.rows("UPDATE provisiond.idempotency_records SET response_body=$3::text::jsonb WHERE scope_kind='tenant' AND scope_id=$1 AND key=$2 RETURNING resource_id",&[&tenant,&key,&body.to_string()]).await?;
         Ok((202, body))
     }
+}
+fn over_cap(cap: i64, required: i64) -> Error {
+    Error::new(
+        "invalid_request",
+        "commitment exceeds supplied cap",
+        false,
+        json!({"field":"/max_commitment_sats","max_commitment_sats":cap,"required_sats":required}),
+    )
+}
+fn short_balance(available: i64, required: i64) -> Error {
+    Error::new(
+        "insufficient_balance",
+        "available balance cannot fund commitment",
+        false,
+        json!({"available_sats":available,"required_sats":required}),
+    )
 }
 fn tail_error(refusals: Vec<Error>, unchecked: Vec<Value>) -> Error {
     let mut e = refusals[0].clone();

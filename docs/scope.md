@@ -373,8 +373,8 @@ cancellation-constraint read and atomic settlement.
 The successful confirming read captures `state_observed_at` in its retained outcome. Later constraint
 I/O, shielded stop records and whole-transaction repeats persist that same instant. The local first
 seed still uses the billable row's creation instant, plus copied billing seconds only when the first
-unit was actually debited. Its high-water mark and settlement effects commit together. General
-metering remains deferred.
+unit was actually debited. Its high-water mark and settlement effects commit together. The periodic
+meter continues from that mark ([D-126](decisions.md#d-126-the-periodic-meter)).
 
 The profile supports one virtual simulator product, explicit ordering channels, hourly native pricing,
 no billable attachments, unlimited traffic and an already-effective cancellation bound. W6 adds
@@ -407,8 +407,9 @@ debit with commitment decrement, clamps at remaining authority and records nativ
 The first-unit debit reference exists only for a nonzero customer debit; paid-first-unit seed and
 protected runway projections are implemented. If the current currency rate is unavailable, accepted
 settlement and the eligible seed still commit; runway re-derivation stops and the new machine's
-runway/rate/protection fields stay null. No exhaustion is inferred. General background re-derivation,
-rate construction and recurring metering remain deferred. W6 implements re-derivation for delete
+runway/rate/protection fields stay null until a rate returns, when the engine derives the date. A machine
+whose date has passed is cancelled ([D-127](decisions.md#d-127-the-end-of-a-runway)). General background
+re-derivation after a rate change and rate construction remain deferred. W6 implements re-derivation for delete
 decisions and keep, reached exit increments and late attach. Rate fixtures are controlled inputs,
 not a real market feed.
 
@@ -505,7 +506,9 @@ before serving. A stored quarantine defers a queued funding recheck across resta
 Caller deletion preserves meter evidence and closes only an existing outage. There are no
 billable attachment rows. The OPS-15 summary lists quarantined machines and reports the
 stored halt, with an explicit `none` for each empty entry.
-This is an exit-only subset, not general periodic billing or a real rate estimator.
+The same increment function serves the periodic meter, which charges each billable machine at its
+account's stated `meter_seconds` ([D-126](decisions.md#d-126-the-periodic-meter)). There is no real
+rate estimator.
 
 Optional environment-provisioned static operator authority runs on a separate loopback listener,
 without customer CORS. Only supported per-kind resolutions, operation list/detail, episode list/detail,
@@ -513,10 +516,10 @@ retry and keep are exposed. Principal-scoped receipts retain the authenticated d
 authority distribution and credential management remain outside the prototype.
 
 W7 supplies continuation, restore grace and exception suppression for established incidents.
-Unsupported legacy incidents still refuse startup. General exhaustion and suspension fan-out, extension/survival by extension, scheduled
+Unsupported legacy incidents still refuse startup. Suspension fan-out, scheduled
 cancellation, surviving attachments, other mutations and import/rescue remain `not run`, owned by
-deferred follow-on work. No-rate OPS-41 steps 4–5 remain `not run`; reaching them stops safely before
-fence/provider dispatch. Production D-6 policy remains open and local saturation/recovery implementation is W8.
+deferred follow-on work. With no rate, a cancellation waits before its fence and tries again each second (OPS-41 step 4).
+The bound on that wait (step 5) is not built. Production D-6 policy remains open and local saturation/recovery implementation is W8.
 The [W11 exposure worksheet](exposure.md#decisions-for-the-operator) records the fleet limit and admission stop rule, with escalation ownership and acceptable exposure still open.
 W9 and any real pilot still require authorization. Known P2/P3 and preexisting limits are retained in the W6 report.
 
@@ -569,8 +572,8 @@ The retired identity supplies the actual kind and machine for strict validation 
 audit events independently of any prior operator receipt. The two additional real-service arms
 cover normally completed customer creates and deletes with only tenant receipts: cross-target
 key mismatches stay 409 after actual retirement, wrong-kind bodies stay invalid_request, and
-a fresh key cannot mutate a retired identity. General rate construction and OPS-41 no-rate
-decision steps remain outside this reached caller-delete path.
+a fresh key cannot mutate a retired identity. General rate construction and the
+bound on a no-rate wait (OPS-41 step 5) remain outside this reached caller-delete path.
 
 
 ## Recovery incident subset
@@ -632,8 +635,8 @@ historical and superseded by D-71's three-attempt ordinary fixture policy. The b
 pvr-kin script sends one busy request and one paced resend, then a separate used-code check; it has
 no automatic HTTP retry loop.
 CNF-295's different-person and before-first-customer-payment obligations remain operator-owned
-`not run`. General fan-out, extensions, scheduled
-cancellation, OPS-41 no-rate steps 4–5, production alarms/fencing and W9 remain deferred. W8 completed validation
+`not run`. Suspension fan-out, scheduled
+cancellation, OPS-41 step 5, production alarms/fencing and W9 remain deferred. W8 completed validation
 and its separate focused W5 result are stated below. W11 supplies the local worksheet and no accepted pilot limits.
 
 Recovery CLI actions return one result row on stdout; diagnostics are quiet by default and can be

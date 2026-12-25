@@ -748,6 +748,8 @@ class StartupTests(unittest.TestCase):
                         DROP CONSTRAINT operator_deficiencies_native_minor_whole,
                         ALTER COLUMN clamped_sats TYPE bigint;
                     ALTER TABLE provisiond.ledger_entries DROP CONSTRAINT ledger_entries_native_minor_whole;
+                    DROP VIEW provisiond.meter_lateness, provisiond.meter_schedule, provisiond.exhausted_machines;
+                    ALTER TABLE provisiond.meter_totals DROP COLUMN native_carry;
                     DELETE FROM provisiond.schema_migrations WHERE version>=14""")
                 h.sql(f"""DELETE FROM provisiond.offer_listings;
                     DELETE FROM provisiond.provider_account_status; DELETE FROM provisiond.provider_accounts;

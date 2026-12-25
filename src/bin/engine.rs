@@ -38,9 +38,18 @@ async fn main() {
         let resolution = resolve_operations(engine.clone(), dispatcher.clone(), held_sats);
         let sweeps = sweep_accounts(engine.clone(), dispatcher.clone(), sweep_interval);
         let listings = refresh_listings(engine.clone(), dispatcher, refresh);
+        let meter = meter_machines(engine.clone());
         let observation = observe(engine.clone());
         let controls = test_stops(engine);
-        tokio::pin!(dispatch, observation, controls, resolution, sweeps, listings);
+        tokio::pin!(
+            dispatch,
+            observation,
+            controls,
+            resolution,
+            sweeps,
+            listings,
+            meter
+        );
         let stopped = tokio::select! {
             result = &mut dispatch => result,
             result = &mut observation => result,
@@ -48,6 +57,7 @@ async fn main() {
             result = &mut resolution => result,
             result = &mut sweeps => result,
             result = &mut listings => result,
+            result = &mut meter => result,
         };
         eprintln!("provisiond engine loop stopped: {stopped:?}");
         entry::alarm("engine", &format!("Engine stopped; database failure or ownership loss requires bounded supervisor recovery: {stopped:?}"), 0);
@@ -88,6 +98,7 @@ async fn resolve_operations(
     loop {
         let result = async {
             engine.reconcile_operations(&dispatcher).await?;
+            engine.route_exhausted_machines().await?;
             // After this pass's evidence is retained, alarm each new disagreement once.
             engine.reconciliation_alarms(held_sats).await
         }
@@ -142,6 +153,18 @@ async fn refresh_listings(
             return Err(error);
         }
         tokio::time::sleep(schedule.wait(std::time::Instant::now())).await;
+    }
+}
+/// LDG-37: the periodic meter, on its own schedule beside the other loops.
+async fn meter_machines(engine: Arc<Engine>) -> anyhow::Result<()> {
+    loop {
+        match engine.meter_machines().await {
+            Ok(wait) => tokio::time::sleep(wait).await,
+            Err(error) => {
+                engine.observe_lock().await?;
+                return Err(error);
+            }
+        }
     }
 }
 // OPS-21: opt-in fixture requests use the executable's real record arbitration.

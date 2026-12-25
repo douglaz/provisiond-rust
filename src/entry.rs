@@ -29,6 +29,7 @@ pub struct PeriodicComponent {
 /// sweep and OPS-33's release, one pass at a time) writes; it reads only inside transactions.
 /// The offer-listing refresh (OPS-51, D-94) writes each listing it publishes; its stop check and
 /// stored-listing read are inside transactions too, and it holds no checkout across a driver call.
+/// The meter (LDG-37) reads what is due and writes each machine's increment in transactions.
 pub const ENGINE_PERIODIC: &[PeriodicComponent] = &[
     PeriodicComponent {
         name: "reconciliation",
@@ -37,6 +38,11 @@ pub const ENGINE_PERIODIC: &[PeriodicComponent] = &[
     },
     PeriodicComponent {
         name: "offer-listing refresh",
+        reads: false,
+        writes: true,
+    },
+    PeriodicComponent {
+        name: "meter",
         reads: false,
         writes: true,
     },
@@ -503,8 +509,8 @@ mod tests {
             ),
             (3, 1, 1, 1)
         );
-        // The engine: its workers plus the reconciliation loop and the offer-listing refresh
-        // (D-94) on the write pool.
+        // The engine: its workers plus the reconciliation loop, the offer-listing refresh
+        // (D-94) and the meter (D-126) on the write pool.
         assert_eq!(
             ENGINE_PERIODIC
                 .iter()
@@ -512,14 +518,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 ("reconciliation", false, true),
-                ("offer-listing refresh", false, true)
+                ("offer-listing refresh", false, true),
+                ("meter", false, true)
             ]
         );
         let (read, write) = pool_sizes(ENGINE_READS, DEFAULT_WORKERS, ENGINE_PERIODIC);
-        assert_eq!((read, write), (PoolSize::new(1, 0), PoolSize::new(3, 2)));
-        assert_eq!((read.checkouts(), write.checkouts()), (1, 5));
+        assert_eq!((read, write), (PoolSize::new(1, 0), PoolSize::new(3, 3)));
+        assert_eq!((read.checkouts(), write.checkouts()), (1, 6));
         let (_, write) = pool_sizes(ENGINE_READS, 5, ENGINE_PERIODIC);
-        assert_eq!(write, PoolSize::new(5, 2));
+        assert_eq!(write, PoolSize::new(5, 3));
         // API reads reserve for housekeeping and funding. Writes also reserve for sighting retry.
         let (read, write) = pool_sizes(API_READ_REQUESTS, API_WRITE_REQUESTS, API_PERIODIC);
         assert_eq!((read, write), (PoolSize::new(1, 2), PoolSize::new(1, 3)));

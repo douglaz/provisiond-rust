@@ -1423,6 +1423,8 @@ an earlier owner pick.
 
 ### D-44. No extend-runway for a late-attached machine
 
+Superseded by [D-128](#d-128-extend-runway).
+
 **Decided 2026-11-12 by the owner.** Asked whether W6 builds `LDG-62` extend-runway, which lets a
 tenant fund an `OPS-36` late-attached machine and keep it, the owner chose **"Leave out
 (Recommended)"**. The late-attach cleanup always runs. A four-reader panel stayed tied 2-2 after
@@ -1441,6 +1443,8 @@ tenant is still suspended. The suspension fan-out
 enqueuer itself stays refused, `not run`. The panel had no majority on this point.
 
 ### D-46. The no-rate wait is not run
+
+Superseded for step 4 by [D-127](#d-127-the-end-of-a-runway). Step 5 stays `not run`.
 
 **Decided 2026-11-12 by the owner.** Asked whether W6 builds `OPS-41` steps 4-5, the branches
 taken when the machine's currency has no rate, the owner chose **"Leave out (Recommended)"**.
@@ -8520,3 +8524,82 @@ repeats each case through PostgreSQL and the billing read.
 
 The 34 recorded scenarios were repeated on the same commit. The
 [evidence record](../evidence/repeats-and-stress.md) names the manifest.
+
+### D-126. The periodic meter
+
+**OVR-17/19, LDG-31/35/37/38/64/72/75, STO-37/45/55, CNF-299.** Before this a machine paid its first
+unit at creation and the rest when it left. Now the engine charges it while it exists.
+
+- **Owner and cadence.** The rules are in `ledger::meter`. The pass (`Engine::meter_machines`) runs
+  in the engine process on its own write checkout, beside the other periodic passes. The cadence is
+  the account's stated `meter_seconds`, the number the wind-down already reserves for
+  ([PRV-13b](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/02-provider-contract.md#L482)). A second setting could disagree with it.
+- **Source and billable states.** Elapsed time comes from the stored machine record, since no supported
+  provider has a usage API. Every machine not recorded gone is billable, in whatever state the
+  provider reports it, because the provider bills it until then. A scheduled cancellation is charged
+  to its effective date at most.
+- **Connections.** That checkout makes the engine's budget ten ordinary connections, eleven at startup.
+  With the API's eight, a running stack uses nineteen of the local profile's twenty-one, which leaves
+  two for the operator.
+- **What is due.** A machine is due when its mark is one cadence old, or at the end of a scheduled
+  cancellation. The mark is the latest `high_water_mark` of the machine. A powered-off machine
+  stays due. Nothing about the schedule is kept in memory.
+- **Transaction and lock order.** One transaction for each machine: the generation fence, then the
+  tenant's advisory lock ([LDG-35](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L454)), then rows. No provider call. One
+  tenant's lock or one bad meter delays no other charge beyond that machine.
+- **No second charge.** The tick and the exit call one function, `Transaction::meter_increment`,
+  which replaces `exit_increment`. State, stop boundary and mark are read again under the lock, and
+  the debit, the commitment and the mark commit together. A tick that waited behind an exit finds
+  the meter stopped. A span that ends at or before the mark writes nothing.
+- **Restart.** The next pass reads the stored marks, so it neither repeats nor skips a second.
+- **Lateness.** The meter is late when now is more than one cadence past the due instant
+  (`provisiond.meter_lateness`). It opens one `meter_late` episode for each provider account. The
+  pass opens it in the transaction that reads the schedule, before it catches up, so a short lag is
+  not missed. An engine that was down longer than that alarms when it starts.
+- **No rate.** The mark moves and the customer pays nothing. One `rate_outage` row covers the span
+  and stays open until the rate returns or the machine stops
+  ([LDG-64](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1541)). LDG-64 has the accepting write close the row. No rate
+  source exists yet, so the next tick closes it, at the instant the rate was accepted.
+- **Provider cost.** The debit does not depend on the cadence, but the recorded native cost would:
+  each entry rounded it up. `meter_totals.native_carry` keeps the fraction, as LDG-38 keeps the
+  satoshi credit. An increment too short to debit leaves its cost there.
+- **Quarantine.** Posting checks only the credit it is about to spend. An impossible one stops that
+  machine's charges and alarms (LDG-72). The full audits stay off the posting path.
+
+**Limit.** The stored `runway_until` moves at attachment, at a funded abort, at a keep and at an
+extension. The re-derivation interval of PRV-13e is not built (`pvr-maqz`). It must exist before a
+rate source is connected: until then only fixtures change a rate.
+
+### D-127. The end of a runway
+
+**LDG-13/14/16/65, OPS-39/41, STO-54, CNF-100.** This supersedes the part of D-46 that stopped the
+engine when a cancellation met no rate. `OPS-41` step 5, the outage bound, stays `not run`.
+
+- **The sweep** runs after each resolve pass. The view `provisiond.exhausted_machines` holds the test:
+  the stored `runway_until` is now or earlier and the currency has a rate. It skips a machine whose
+  meter stopped or is quarantined, one with an effective cancellation date, one with an open delete
+  episode, and every machine during a restore's grace. It takes the tenant's lock, reads the view
+  again and opens one episode through the existing cleanup path. It never calls a provider.
+- **No rate.** The worker puts the attempt back in the queue for a second. It writes no fence. D-46
+  stopped the whole engine there, which the sweep would now make an ordinary event (`pvr-xtw`).
+- **No date.** A machine attached while its currency had no rate stores none, so its date would never
+  pass and nothing would end it. The sweep derives the date once a rate exists.
+- **Quarantine.** A machine whose meter is quarantined is not ended for funds: its mark cannot say how
+  much is left ([LDG-72](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1101)). The alarm asks for a person.
+
+### D-128. Extend-runway
+
+**LDG-62, API-7, WIR-24, CNF-260, CNF-307, CNF-312.** This supersedes D-44, which kept the route out
+of an earlier milestone. A tenant can now keep a late-attached machine by funding it (`OPS-36`).
+
+- **Order against a cancellation.** The extension and the worker's fence both hold the tenant's lock
+  and write the machine row. A fence already there refuses the extension. A reservation already grown
+  is what the worker reads.
+- **Price.** The added seconds at the current rate, rounded up, from the account's stored descriptor,
+  which also prices the wind-down. Opening a reservation adds the wind-down.
+- **Refusals the requirement leaves open.** A pay-first machine ends on a paid date
+  ([PRV-51](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/02-provider-contract.md#L259)), so extending it is `unsupported`. A machine whose meter
+  stopped or is quarantined is `conflict` with reason `state`: its date could not be derived, and the
+  balance would be reserved for nothing.
+- **Second reservations.** The unique index `commitment_machine_open` refuses the second open one
+  whichever path writes it.
