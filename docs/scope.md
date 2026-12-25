@@ -219,8 +219,8 @@ refused. Ordinary restart
 moves interrupted writes to reconciliation, fails refreshes and conditionally fails pre-order
 creates with atomic commitment/exclusion release. Existing errors and markers survive. Open
 legacy recovery incidents stop the unsupported startup path. Established incidents continue through
-the phased recovery described below. Parent fan-out, install/rescue workflows and full
-metering/rates/solvency remain unimplemented. W6 implements create/delete
+the phased recovery described below. Parent fan-out and install/rescue workflows
+remain unimplemented. W6 implements create/delete
 resolution and late attach with its atomic cleanup obligation.
 Unsupported kinds are refused rather than silently requeued.
 

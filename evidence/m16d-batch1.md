@@ -2,7 +2,7 @@
 
 M16d serves the P1 scenario batches. The checklist pin is
 `8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc`.
-The [current recording](runs/repeats-and-stress/manifest.json) repeats all twelve batch 1 scenarios.
+The [current recording](runs/stress-corrections/manifest.json) repeats all twelve batch 1 scenarios.
 The clauses below describe the baseline recorded for batch 1. See the
 [batch 2 evidence](m16d-batch2.md) and [current checklist counts](../docs/open-items.md).
 

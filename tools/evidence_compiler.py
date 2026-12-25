@@ -2653,7 +2653,9 @@ def format_plan(scenarios: Sequence[Scenario], *, as_json: bool = False) -> str:
 # --- Recorded runs ----------------------------------------------------------------------------
 
 REQUIRED_ENVIRONMENT = ("PROVISIOND_HARNESS_ROOT", "PROVISIOND_HARNESS_UNIT", "PROVISIOND_HARNESS_PORT_BASE")
-# These disable assertions or change which code runs. Every PROVISIOND_ variable not required above goes
+# The Lean toolchain is a build input. It skips no test, and a scenario's rebuild stops without it.
+BUILD_ENVIRONMENT = ("PROVISIOND_LEAN_TOOLCHAIN",)
+# These disable assertions or change which code runs. Every PROVISIOND_ variable not named above goes
 # too: some skip or shorten tests, and some name a report file that a test would overwrite.
 DROPPED_ENVIRONMENT = ("PYTHONOPTIMIZE", "PYTHONPATH", "PYTHONSTARTUP")
 REPORT_VARIABLES = {report.variable: report.name for report in JOURNEY_REPORTS.values()}
@@ -2950,7 +2952,8 @@ def run_scenarios(
     if missing:
         raise fail("missing_environment", f"set {', '.join(missing)}; docs/testing.md describes them")
     for name in [*env]:
-        if name in DROPPED_ENVIRONMENT or name.startswith("PROVISIOND_") and name not in REQUIRED_ENVIRONMENT:
+        if name in DROPPED_ENVIRONMENT or name.startswith("PROVISIOND_") and name not in (
+                *REQUIRED_ENVIRONMENT, *BUILD_ENVIRONMENT):
             del env[name]
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     root = repo_root.resolve()

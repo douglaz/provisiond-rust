@@ -240,7 +240,8 @@ struct Stress {
     obligations: Vec<Obligation>,
     balances: Vec<Balance>,
     /// D-124: a retired pay-first exposure or an unrecorded provider resource can still bill the
-    /// deployment, and no input here values it. A margin nothing states sets this too.
+    /// deployment, and no input here values it. A margin that nothing states, or a stored offer
+    /// without a currency, sets this too.
     unvalued: bool,
 }
 
@@ -250,6 +251,8 @@ struct Account {
     /// `OVR-19` `bitcoin_direct`: the held bitcoin pays this account with no exchange in between.
     bitcoin_direct: bool,
     assignable: bool,
+    /// D-109: sold at its offers' own conversion, which carries no haircut.
+    pay_first: bool,
     margin_bps: i128,
     /// `STO-60`: the stored listing's currencies and setup fees, whatever its age.
     offers: Option<Vec<(String, bool)>>,
@@ -350,8 +353,26 @@ fn stress(
     for obligation in &inputs.obligations {
         if let Some(key) = &obligation.key {
             lower(key.clone(), obligation.margin_bps);
+            // LDG-24: the margin is configuration, and metering uses the account's current one,
+            // not the accepted one.
+            if let Some(account) = inputs.accounts.iter().find(|a| a.id == key.0) {
+                lower(key.clone(), account.margin_bps);
+            }
         }
     }
+    let pay_first: BTreeSet<&str> = inputs
+        .accounts
+        .iter()
+        .filter(|a| a.pay_first)
+        .map(|a| a.id.as_str())
+        .collect();
+    let haircut = |account: &str, rate: Rate| {
+        if pay_first.contains(account) {
+            0
+        } else {
+            rate.haircut_bps.unwrap_or(0)
+        }
+    };
     let mut complete = !inputs.unvalued
         && inputs.accounts.iter().all(|a| a.bitcoin_direct)
         && legs
@@ -403,7 +424,7 @@ fn stress(
             let Some(rate) = rate(currency) else {
                 continue;
             };
-            let cost = stressed_cost(currency, *margin, rate.haircut_bps.unwrap_or(0));
+            let cost = stressed_cost(currency, *margin, haircut(account, rate));
             if dearest.is_none_or(|(_, (num, den))| cost.0 * den > num * cost.1) {
                 dearest = Some((key, cost));
             }
@@ -430,7 +451,7 @@ fn stress(
                 currency,
                 sats,
                 margins[key],
-                rate.haircut_bps.unwrap_or(0),
+                haircut(account, rate),
             )?)?;
         }
     }
@@ -639,7 +660,7 @@ pub(crate) const FACTS: &str = "jsonb_build_object(
     'float_sats',(SELECT COALESCE(sum(balance_after),0) FROM (SELECT DISTINCT ON (tenant_id) balance_after
         FROM provisiond.ledger_entries ORDER BY tenant_id,seq DESC) latest),
     'accounts',(SELECT COALESCE(jsonb_agg(jsonb_build_object('id',a.account,
-        'bitcoin_direct',a.descriptor->'bitcoin_direct','assignable',a.assignable,
+        'kind',a.descriptor->'kind','bitcoin_direct',a.descriptor->'bitcoin_direct','assignable',a.assignable,
         'margin_bps',a.descriptor->'margin_bps','offers',(SELECT COALESCE((SELECT
             jsonb_agg(DISTINCT jsonb_build_object('currency',o->'currency','setup_fee',o->'setup_fee'))
             FROM jsonb_array_elements(l.offers) o),'[]')
@@ -712,7 +733,8 @@ fn basis_points(value: &Value) -> Option<i128> {
 }
 
 /// `LDG-76`'s inputs from the facts statement. A margin nothing states counts as zero, which asks
-/// for the most cover, and keeps the check incomplete. An unreadable setup fee counts as one.
+/// for the most cover, and keeps the check incomplete. So does a stored offer that names no currency.
+/// An unreadable setup fee counts as one.
 fn stress_inputs(value: &Value) -> Result<Stress> {
     let rows = |name: &'static str| value[name].as_array().context(name);
     let text = |v: &Value| v.as_str().map(str::to_owned).context("stress identifier");
@@ -737,14 +759,19 @@ fn stress_inputs(value: &Value) -> Result<Stress> {
                         .as_array()
                         .context("stored listing")?
                         .iter()
-                        .map(|o| Ok((text(&o["currency"])?, setup_fee(&o["setup_fee"]))))
-                        .collect::<Result<_>>()?,
+                        .filter_map(|o| {
+                            let currency = o["currency"].as_str();
+                            unstated.set(unstated.get() || currency.is_none());
+                            Some((currency?.to_owned(), setup_fee(&o["setup_fee"])))
+                        })
+                        .collect(),
                 ),
             };
             Ok(Account {
                 id: text(&a["id"])?,
                 bitcoin_direct: a["bitcoin_direct"] == true,
                 assignable: a["assignable"] == true,
+                pay_first: a["kind"] == "lnvps",
                 margin_bps: margin(&a["margin_bps"]),
                 offers,
             })
@@ -858,6 +885,7 @@ mod tests {
             id: id.into(),
             bitcoin_direct: true,
             assignable: true,
+            pay_first: false,
             margin_bps,
             offers: offers.map(|o| o.iter().map(|(c, fee)| ((*c).to_owned(), *fee)).collect()),
         }
@@ -1242,6 +1270,68 @@ mod tests {
             ..obligation(1_000_000)
         }];
         assert_eq!(verdict(&committed), (1_235_295, false));
+    }
+
+    /// One declared EUR account in the facts statement's own form, at a margin of 1000 and a
+    /// haircut of 500 basis points, with a balance of 1,000,000 sats.
+    fn stress_facts() -> Value {
+        json!({"rates":{"EUR":[1,1,500]},"float_sats":1_000_000,"halt":true,
+            "unvalued_exposure":false,"machines":[],"creates":[],
+            "accounts":[{"id":"a","kind":"local_simulator","bitcoin_direct":true,"assignable":true,
+                "margin_bps":1000,"offers":[{"currency":"EUR","setup_fee":"0"}]}],
+            "balances":[{"tenant":"t","available":1_000_000,"assigned":["a"]}]})
+    }
+    fn stressed(facts: &Value) -> (i128, bool) {
+        let check = coverage(&BTreeMap::new(), &pool(facts, Some(0)).unwrap());
+        assert!(check.omitted.is_empty());
+        (check.required_sats, check.complete)
+    }
+
+    /// LDG-24/76: a machine is metered at its account's current margin, so a margin lowered after
+    /// the sale is in force for it even when the listing no longer names its currency.
+    #[test]
+    fn ldg76_a_lowered_margin_is_in_force_for_existing_machines_and_creates() {
+        let mut facts = stress_facts();
+        assert_eq!(stressed(&facts), (1_018_590, true));
+        facts["accounts"][0]["offers"] = json!([]);
+        facts["balances"] = json!([]);
+        for kind in ["machines", "creates"] {
+            let mut facts = facts.clone();
+            facts[kind] = json!([{"tenant":"t","account":"a","currency":"EUR","setup_fee":"0",
+                "margin_bps":1000,"reserved":1_000_000}]);
+            assert_eq!(stressed(&facts), (1_018_590, true), "{kind}");
+            facts["accounts"][0]["margin_bps"] = json!(0);
+            assert_eq!(stressed(&facts), (1_120_449, true), "{kind}");
+            // A raised margin leaves the accepted one in force for a create not yet settled.
+            facts["accounts"][0]["margin_bps"] = json!(2000);
+            assert_eq!(stressed(&facts), (1_018_590, true), "{kind}");
+        }
+    }
+
+    /// LDG-4/76, D-109: a pay-first account sells at its offer's own conversion, which has no
+    /// haircut, so the current rate's haircut covers none of its cost.
+    #[test]
+    fn ldg76_a_pay_first_account_has_no_haircut_to_cover_its_cost() {
+        let mut facts = stress_facts();
+        facts["accounts"][0]["kind"] = json!("lnvps");
+        assert_eq!(stressed(&facts), (1_069_519, true));
+    }
+
+    /// LDG-40/76: a stored offer whose currency cannot be read keeps the check incomplete. It does
+    /// not stop the check, which would leave a shortfall without its halt.
+    #[test]
+    fn ldg76_an_offer_without_a_currency_is_incomplete_and_still_checked() {
+        for offer in [
+            json!({"setup_fee":"0"}),
+            json!({"currency":7,"setup_fee":"0"}),
+        ] {
+            let mut facts = stress_facts();
+            facts["accounts"][0]["offers"]
+                .as_array_mut()
+                .unwrap()
+                .push(offer);
+            assert_eq!(stressed(&facts), (1_018_590, false));
+        }
     }
 
     /// LDG-76/WIR-54: an input missing only from the stress term lists no omitted currency, and an

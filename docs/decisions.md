@@ -8482,6 +8482,41 @@ On `f59482c`:
 | `bash tools/iteration.sh --jobs 3` | 1 | `check.sh` and the iteration phase passed. One of 192 unit and journey tests, `test_kill_after_the_order`, stopped at the 250 ms checkout bound during engine startup. The repeated discovery command exited 0. |
 | `bash tools/postgres.sh --jobs 1` | 1 | 11 of 12 phases passed. W6 stopped in `w6_credential_stop`, which allows 20 s for two more passes of an account; each took 8 to 10 s beside the iteration suite. The W6 phase alone then exited 0. |
 
-Neither failed case states holdings, so neither computes coverage. The evidence compiler removes
-`PROVISIOND_LEAN_TOOLCHAIN` before each scenario, and a rebuild then stops. The recording supplied
-the shell's own value through a Cargo `[env]` table outside the repository.
+Neither failed case states holdings, so neither computes coverage. The evidence compiler then removed
+`PROVISIOND_LEAN_TOOLCHAIN` before each scenario, which stopped a rebuild. The recording supplied
+the shell's own value through a Cargo `[env]` table outside the repository. The compiler now keeps
+that variable (`pvr-jo0w`).
+
+### D-125. Margins, haircuts and unreadable offers in the forward stress term
+
+**LDG-76, LDG-24, LDG-40 and D-109.** This corrects three inputs of D-124's term. In the first two
+cases the requirement was too low while the check said it was complete, so a halt could clear too
+early. In the third the check did not run.
+
+| Input | Before | Now |
+|---|---|---|
+| Margin of an existing machine or an unsettled create | Only the accepted margin counted. The margin is configuration ([LDG-24](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1929)), and `Transaction::exit_increment` meters at the account's current one. A margin lowered after the sale was missed once the listing no longer named the currency. | The lower of the accepted and the account's current margin. |
+| Haircut of a pay-first account | The current rate's haircut was taken as cover. D-109 sells these offers at their own conversion, which has none. | Zero for that account. |
+| A stored offer without a readable currency | The facts could not be read, the alarm pass failed, and no shortfall could start a halt. | The offer is skipped and the check is incomplete. The rest is still valued ([LDG-40](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1366)). |
+
+[LDG-76](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L2260) does not say which of a machine's two margins is "in
+force", nor what the haircut in force is for an account that never applies one. Both readings above
+ask for more cover.
+
+The unit tests `ldg76_a_lowered_margin_is_in_force_for_existing_machines_and_creates`,
+`ldg76_a_pay_first_account_has_no_haircut_to_cover_its_cost` and
+`ldg76_an_offer_without_a_currency_is_incomplete_and_still_checked` exited 101 on `9d786fe`: the first
+two at the figures and the third at the read error. They pass now. The funded-halt journey
+repeats each case through PostgreSQL and the billing read.
+
+**Runs.** PostgreSQL 18.6, Rust 1.97.1. On `46e6557`:
+
+| Command | Exit | Result |
+|---|---|---|
+| `bash tools/check.sh`, `bash tools/warm.sh`, `bash tools/blocking.sh` | 0 | pass |
+| `python3 -B -m unittest discover -s tools -p test_evidence_compiler.py` | 0 | 127 tests passed |
+| `bash tools/postgres.sh --jobs 1` | 0 | all 12 phases passed |
+| `bash tools/iteration.sh --jobs 3` | 1 | `check.sh` and the iteration phase passed. One of 192 unit and journey tests, `test_orders_disabled_while_queued`, read an empty offer list. The run crossed midnight UTC, and `pricing::sellable_at` stops selling a stored pay-first offer then until the listing refreshes (`pvr-6m65`, open). The repeated discovery command exited 0. |
+
+The 34 recorded scenarios were repeated on the same commit. The
+[evidence record](../evidence/repeats-and-stress.md) names the manifest.

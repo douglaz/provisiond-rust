@@ -125,8 +125,11 @@ def credential_stop(w):
     refusal.unlink()
     stop_recorded(engine)
     good = len([e for e in events(engine, 'account_pass_complete') if e['provider_account'] == GOOD])
-    eventually(lambda: len([e for e in events(engine, 'account_pass_complete')
-                            if e['provider_account'] == GOOD and e['complete']]) >= good + 2)
+    # A pass takes as long as its account's provider reads, so 120 s guards liveness only.
+    eventually(lambda: engine.poll() is not None or len([
+        e for e in events(engine, 'account_pass_complete')
+        if e['provider_account'] == GOOD and e['complete']]) >= good + 2, seconds=120)
+    assert engine.poll() is None, 'the engine must keep serving the healthy account after the stop'
     assert len(requests(w, mark)) == 1, 'PRV-41 a refusal stops every component and account on the credential'
     assert statuses(w) == STOPPED
     (rejected,) = events(engine, 'provider_credentials_rejected')

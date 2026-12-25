@@ -11,6 +11,10 @@ from workflow import PARAMETERS, http
 from harness import LOOPBACK, eventually
 
 
+# Every relation or function a rate can be read from; product code reads the view.
+RATE_SOURCES=('provisiond.rates','provisiond.current_rates','provisiond.fixture_rate')
+
+
 def funded(w, suffix, sats=115):
     """Real HTTP enrolment and trusted final adapter observations, no balance edits."""
     t=w.enrol();d=w.request('POST','/v1/deposits',{'amount_sats':sats},t,'regression-fund-'+suffix)
@@ -276,7 +280,7 @@ def activation_minimum(w):
     requests=len(w.external()['events'])
     w.restart_api(baseline)
     w.restart_api(baseline)
-    assert all('provisiond.rates' not in e.get('query','') for e in h.events[commands:]), 'CNF-345: startup must not fetch a rate to value the minimum'
+    assert not any(name in e.get('query','') for e in h.events[commands:] for name in RATE_SOURCES), 'CNF-345: startup must not fetch a rate to value the minimum'
     assert all(e.get('path')!='/offers' for e in w.external()['events'][requests:]), 'CNF-345: startup must not fetch offers to value the minimum'
     tenant=w.enrol()
     deposit,_,chain=w.fund(tenant,'activation-minimum')

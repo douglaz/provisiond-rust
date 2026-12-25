@@ -1915,6 +1915,7 @@ class RecordedRuns(RepoCase):
         self.environment = {
             "PROVISIOND_HARNESS_ROOT": str(self.outside / "private"), "PROVISIOND_HARNESS_UNIT": "example.service",
             "PROVISIOND_HARNESS_PORT_BASE": "25500", "PROVISIOND_BLOCKING_UNITS": "1", "PYTHONOPTIMIZE": "1",
+            "PROVISIOND_LEAN_TOOLCHAIN": "/example-toolchain",
             "PROVISIOND_RESTART_REPORT": str(self.outside / "kept.json"),
             "PROVISIOND_DRILL_REPORT": str(self.outside / "kept.json"), "PROVISIOND_OTHER_REPORT": "kept.json"}
 
@@ -1947,6 +1948,9 @@ class RecordedRuns(RepoCase):
         self.assertEqual(unit, [*self.scenario(CANARY)["command"].split(), "-v"])
         # Settings that skip tests or strip the harness's assertions never reach it.
         self.assertFalse({"PROVISIOND_BLOCKING_UNITS", "PYTHONOPTIMIZE"} & env.keys())
+        # The guard library's build script refuses to rebuild without its toolchain.
+        for _, env in executor.calls:
+            self.assertEqual(env.get("PROVISIOND_LEAN_TOOLCHAIN"), "/example-toolchain")
 
     def test_recording_masks_loopback_and_keeps_exact_command_rules(self) -> None:
         from copy import deepcopy
@@ -3230,7 +3234,8 @@ class RecordedRuns(RepoCase):
         seen = []
         for (_, env), name in zip(executor.calls, (RESTART, CANARY)):
             self.assertEqual({key for key in env if key.startswith("PROVISIOND_")},
-                             {*ec.REQUIRED_ENVIRONMENT, "PROVISIOND_RESTART_REPORT", "PROVISIOND_DRILL_REPORT"})
+                             {*ec.REQUIRED_ENVIRONMENT, *ec.BUILD_ENVIRONMENT,
+                              "PROVISIOND_RESTART_REPORT", "PROVISIOND_DRILL_REPORT"})
             for variable in ec.REPORT_VARIABLES:
                 path = Path(env[variable])
                 self.assertTrue(path.is_relative_to(self.outside / "private"), path)

@@ -4,13 +4,17 @@ Stage served is M16d of P1, between batches 3 and 4. The clause tables refer to 
 [pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
 The choices are in [D-124](../docs/decisions.md#d-124-allowed-repeats-and-the-forward-stress-term).
 
-The [manifest](runs/repeats-and-stress/manifest.json) records 34 passing scenarios on clean commit
-`f59482c1c94d6ea8d7f480c71a5944ef1f063872`: the 32 of batch 3, repeated because the
-specification pin moved, and two new ones. The run started at `2026-12-24T21:46:33Z` and finished at
-`2026-12-24T22:38:52Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
-`44f169f2b900120c85518fb4548eefbb76046f4f22af92863123e3e464086dbd`.
+The [manifest](runs/stress-corrections/manifest.json) records 34 passing scenarios on clean commit
+`46e65576e67a90b547fec73d891dd8d274086d11`. The run started at `2026-12-24T23:55:22Z` and finished
+at `2026-12-25T00:58:42Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
+`c02160ce6580c953ef060d6876f484bb1bc71cf9f910f84edefea7244d911e5c`.
 
-CNF-311 is new as a whole item, which brings the required-item count to 47 of 213.
+It replaces the first recording, which is in commit `9d786fe` and ran on
+`f59482c1c94d6ea8d7f480c71a5944ef1f063872`. All 34 scenarios were repeated because
+[D-125](../docs/decisions.md#d-125-margins-haircuts-and-unreadable-offers-in-the-forward-stress-term)
+corrected the stress term.
+
+CNF-311 was new as a whole item in the first recording. The required-item count stays 47 of 213.
 
 ## CNF-32
 
@@ -51,3 +55,6 @@ those two arms are not run.
 | Setup fee | The balance part rises to 120,449. |
 | Withdrawn offer | With the whole balance committed to an unsettled create and an empty listing stored, 1,253,885 is still required and the check is complete. |
 | Missing listing | Without the stored listing the check is incomplete and the halt stays. |
+| Lowered margin | With the offer withdrawn and the account's margin lowered from 1000 to 0 basis points, the unsettled create needs 1,355,744. |
+| Pay-first account | Sold without a haircut, the same balance and payable need 1,304,814. |
+| Offer without a currency | Beside the readable offers, the requirement stays 1,253,885 and the check is incomplete. |
