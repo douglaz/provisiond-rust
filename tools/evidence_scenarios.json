@@ -1046,6 +1046,10 @@
       },
       "child_scenarios": [],
       "expected_failures": [
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {"command": "defer",
+          "error": "store retry exhausted; outcome retained until process exit: store query: connection closed: store retry exhausted; outcome retained until process exit"}},
+        {"event": "w5_backoff_budget_observed", "field": "result.ok", "value": "false", "siblings": {"command": "defer",
+          "error": "store retry exhausted; outcome retained until process exit: store query: connection closed: store retry exhausted; outcome retained until process exit"}},
         {"event": "operation_http_error_observed", "field": "views.detail.status", "value": "failed", "siblings": {
           "kind": "create_machine", "error": {"kind": "conflict", "message": "operation execution was cut off by a stop"}}},
         {"event": "operation_http_error_observed", "field": "views.detail.status", "value": "failed", "siblings": {
