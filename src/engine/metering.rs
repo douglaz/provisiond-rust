@@ -12,6 +12,7 @@ impl Engine {
     /// may sleep.
     pub async fn meter_machines(&self) -> Result<Duration> {
         self.database.ensure_new_work()?;
+        self.test_hold("hold-meter", "meter").await?;
         // STO-55: the write checkout set aside for the meter (entry::ENGINE_PERIODIC).
         let component = self.database.periodic_component();
         let scheduled = self

@@ -30,11 +30,16 @@ def w5(h, case=None, defect=None):
             barrier=h.root/'provider/hold-reconciliation'
             needs_boundary=name in interrupted or name.startswith('w5_accounting_')
             evidence_hold=w.control/'hold-reconciliation-record'
+            # These cases follow one transaction or count checkouts, and the meter opens a transaction
+            # each second. No meter increment falls due in them: the first hour is prepaid.
+            meter_hold=w.control/'hold-meter'
+            if needs_boundary or name=='w5_settlement_blocked':meter_hold.touch()
             if needs_boundary:
                 barrier.touch();evidence_hold.touch()
                 h.event('historical_resolution_barrier_requested',scenario=name,boundary='provider reads and retained evidence before next store unit')
             try:SCENARIOS[name](w)
             finally:
+                meter_hold.unlink(missing_ok=True)
                 if needs_boundary:
                     w.stop_engine();barrier.unlink();evidence_hold.unlink(missing_ok=True)
                     h.event('historical_resolution_barrier_released',scenario=name)
@@ -73,6 +78,19 @@ def snapshot(w, op):
       'meter_totals',COALESCE((SELECT jsonb_agg(to_jsonb(mt)) FROM provisiond.meter_totals mt WHERE mt.subject_id=o.machine_id),'[]'),
       'exclusions',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM provisiond.resource_exclusions x WHERE x.operation_id=o.id),'[]'))
       FROM provisiond.operations o JOIN provisiond.commitments c ON c.id=o.commitment_id WHERE o.id='{op}'"""))
+
+
+def unchanged(w, op, before):
+    """Compare every row after a successor. Its account pass may have re-read the running
+    machine (OPS-32), which moves only the observation date, and only forward."""
+    from datetime import datetime
+    after=snapshot(w,op)
+    for old,new in zip(before['machines'],after['machines']):
+        seen=new['state_observed_at']
+        assert datetime.fromisoformat(seen)>=datetime.fromisoformat(old['state_observed_at'])
+        new['state_observed_at']=old['state_observed_at']
+        w.h.event('w5_rows_compared',operation=op,observed_again=seen!=old['state_observed_at'])
+    return after==before
 
 
 def external(w, op):
@@ -391,7 +409,7 @@ def settlement_blocked(w):
         assert datetime.fromisoformat(after['machines'][0]['state_observed_at'])==datetime.fromisoformat(verified[0]['state_observed_at'])
         assert len(after['ledger'])==2
         successor(w,op,'succeeded')
-        assert snapshot(w,op)==after and external(w,op)==evidence and len(orders(w,op))==1
+        assert unchanged(w,op,after) and external(w,op)==evidence and len(orders(w,op))==1
         trace(w,op,'known outcome; settlement transport fails before COMMIT',whole_transaction_repeat=True,no_provider_or_verification_repeat=True)
     finally:
         gate.release()
@@ -419,7 +437,7 @@ def settlement_reply(w):
             assert events(p,'whole_transaction_retry')
             w.stop_engine();assert snapshot(w,op)==before and external(w,op)==provider
             successor(w,op,before['operation']['status'])
-            assert snapshot(w,op)==before and external(w,op)==provider
+            assert unchanged(w,op,before) and external(w,op)==provider
             if arm=='release':assert before['commitment']['reserved_sats']==0 and before['commitment']['state']=='closed' and not before['ledger'] and not before['exclusions']
             trace(w,op,'settlement COMMIT complete; reply lost',arm=arm,full_rows_identical=True)
         finally:

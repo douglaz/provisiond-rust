@@ -4207,7 +4207,45 @@
         "records": {}
       },
       "child_scenarios": [],
-      "expected_failures": []
+      "expected_failures": [
+        {
+          "event": "w6_causal_trace",
+          "field": "before.operation.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "delete",
+            "resolution": "not_applied",
+            "error": {
+              "kind": "internal",
+              "message": "interrupted by ordinary restart"
+            }
+          }
+        },
+        {
+          "event": "w6_causal_trace",
+          "field": "before.operation.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "delete",
+            "error": {
+              "kind": "conflict",
+              "message": "operation execution was cut off by a stop"
+            }
+          }
+        },
+        {
+          "event": "w6_causal_trace",
+          "field": "before.operation.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "delete",
+            "error": {
+              "kind": "provider",
+              "message": "simulator request refused"
+            }
+          }
+        }
+      ]
     }
   ]
 }

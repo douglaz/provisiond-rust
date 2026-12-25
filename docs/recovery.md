@@ -172,8 +172,9 @@ After wall end, current gone/closed disposition and inherited-fence/current-susp
 retain their OPS-41 order. A rate-present funded machine aborts before paused grace. Only an
 otherwise unfunded funding cancellation consumes rate-present time since step 3, computed from
 retained acceptance-order/verdict/freshness stamps per currency. Outages pause without resetting
-that sum. Neither the sum nor a moving grace end is persisted. No-rate steps 4–5 remain safely
-refused under D-46; a fixture must not enable them to complete a rehearsal.
+that sum. Neither the sum nor a moving grace end is persisted. With no rate a
+cancellation waits before its fence (step 4, [D-127](decisions.md#d-127-the-end-of-a-runway)). The bound on
+that wait (step 5) is not built; a fixture must not stand in for it to complete a rehearsal.
 
 `recovery close INCIDENT_ID` refuses until step 3 is marked, wall grace has passed, every parent
 has a disposition and every configured account satisfies STO-56's account-pass condition.

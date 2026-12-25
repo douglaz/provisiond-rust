@@ -81,7 +81,7 @@ The delete and recovery-revocation bodies each have one valid semantic value. Th
 | Clause | Witness |
 |---|---|
 | Late match after release attaches to the tenant | `w6_late_attach` observes the release before returning the match and checks the resulting machine's tenant and provider identity. |
-| Attachment goes through ordinary exhaustion, with no unpaid adoption or invisible destruction | With cleanup held before dispatch, the customer's operation view and the stored episode identify the system cleanup, and the provider resource still exists. The released create has no customer ledger debit and no prepaid first-unit mark. Where a rate permits the cancellation to proceed, the recorded cleanup succeeds and the provider resource disappears. During the no-rate stop, the resource has a recorded cleanup and no delete is sent. |
+| Attachment goes through ordinary exhaustion, with no unpaid adoption or invisible destruction | With cleanup held before dispatch, the customer's operation view and the stored episode identify the system cleanup, and the provider resource still exists. The released create has no customer ledger debit and no prepaid first-unit mark. Where a rate permits the cancellation to proceed, the recorded cleanup succeeds and the provider resource disappears. While there is no rate, the resource has a recorded cleanup that waits, and no delete is sent. When the rate returns, the cleanup succeeds. |
 
 ## CNF-165
 

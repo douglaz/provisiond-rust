@@ -1423,6 +1423,8 @@ an earlier owner pick.
 
 ### D-44. No extend-runway for a late-attached machine
 
+Superseded by [D-128](#d-128-extend-runway).
+
 **Decided 2026-11-12 by the owner.** Asked whether W6 builds `LDG-62` extend-runway, which lets a
 tenant fund an `OPS-36` late-attached machine and keep it, the owner chose **"Leave out
 (Recommended)"**. The late-attach cleanup always runs. A four-reader panel stayed tied 2-2 after
@@ -1441,6 +1443,8 @@ tenant is still suspended. The suspension fan-out
 enqueuer itself stays refused, `not run`. The panel had no majority on this point.
 
 ### D-46. The no-rate wait is not run
+
+Superseded for step 4 by [D-127](#d-127-the-end-of-a-runway). Step 5 stays `not run`.
 
 **Decided 2026-11-12 by the owner.** Asked whether W6 builds `OPS-41` steps 4-5, the branches
 taken when the machine's currency has no rate, the owner chose **"Leave out (Recommended)"**.
@@ -8534,6 +8538,9 @@ unit at creation and the rest when it left. Now the engine charges it while it e
   provider has a usage API. Every machine not recorded gone is billable, in whatever state the
   provider reports it, because the provider bills it until then. A scheduled cancellation is charged
   to its effective date at most.
+- **Connections.** That checkout makes the engine's budget ten ordinary connections, eleven at startup.
+  With the API's eight, a running stack uses nineteen of the local profile's twenty-one, which leaves
+  two for the operator.
 - **What is due.** A machine is due when its mark is one cadence old, or at the end of a scheduled
   cancellation. The mark is the latest `high_water_mark` of the machine. A powered-off machine
   stays due. Nothing about the schedule is kept in memory.

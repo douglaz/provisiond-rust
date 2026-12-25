@@ -1,6 +1,6 @@
 """OPS-49/STO-7: real COMMIT wait attribution, completion and stop precedence."""
 import time
-from w5 import admit, events, external, healthy_standby, orders, pause_dispatch, publish_control, reaped, snapshot, successor, trace
+from w5 import admit, events, external, healthy_standby, orders, pause_dispatch, publish_control, reaped, snapshot, successor, trace, unchanged
 
 
 def observer_contract(w,p):
@@ -12,7 +12,7 @@ def observer_contract(w,p):
     generation=events(p,'generation_advanced')[0]
     assert rows.index(lock)<rows.index(observer)<rows.index(generation)
     assert any(e['event']=='session_admitted' and e['session']==pid for e in rows[:rows.index(observer)])
-    assert pid!=lock['session'] and observer['startup_sessions']==10 and observer['ordinary_capacity']==21
+    assert pid!=lock['session'] and observer['startup_sessions']==11 and observer['ordinary_capacity']==21
     assert not events(w.api,'commit_observer_started')
     statements=[e for e in w.h.events if e['event']=='bytes_transmitted' and e.get('session')==pid]
     assert statements and not any(e.get('query','').startswith(('BEGIN','UPDATE','INSERT','COMMIT')) for e in statements)
@@ -130,7 +130,7 @@ def accounting(w, mode):
             w.stop_engine()
         assert snapshot(w,op)==stored and external(w,op)==provider
         successor(w,op,'succeeded')
-        assert snapshot(w,op)==stored and external(w,op)==provider
+        assert unchanged(w,op,stored) and external(w,op)==provider
         trace(w,op,'COMMIT accounting at receipt completion',mode=mode,one_purchase=True,rows_unchanged=True)
     finally:
         h.proxy.observer_identity_mismatch=False
@@ -292,7 +292,7 @@ def failure_run(w,saturation=False):
             h.identity()
             h.event('w8_saturation_recovered',recovery_controls='out-of-band API stop, dispatch pause, receiver resume',fresh_sql_required_for_recovery=False,primary_shutdown='not run; standby restoration completed wait',same_history=True)
         successor(w,op,'succeeded')
-        assert snapshot(w,op)==stored and external(w,op)==provider and len(orders(w,op))==1
+        assert unchanged(w,op,stored) and external(w,op)==provider and len(orders(w,op))==1
         trace(w,op,'observer fails inside established SyncRep run; unobserved gap charged',run_closed=True,one_purchase=True,rows_unchanged=True)
     finally:
         if capacity:
