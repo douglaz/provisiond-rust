@@ -8508,3 +8508,15 @@ The unit tests `ldg76_a_lowered_margin_is_in_force_for_existing_machines_and_cre
 `ldg76_an_offer_without_a_currency_is_incomplete_and_still_checked` exited 101 on `9d786fe`: the first
 two at the figures and the third at the read error. They pass now. The funded-halt journey
 repeats each case through PostgreSQL and the billing read.
+
+**Runs.** PostgreSQL 18.6, Rust 1.97.1. On `46e6557`:
+
+| Command | Exit | Result |
+|---|---|---|
+| `bash tools/check.sh`, `bash tools/warm.sh`, `bash tools/blocking.sh` | 0 | pass |
+| `python3 -B -m unittest discover -s tools -p test_evidence_compiler.py` | 0 | 127 tests passed |
+| `bash tools/postgres.sh --jobs 1` | 0 | all 12 phases passed |
+| `bash tools/iteration.sh --jobs 3` | 1 | `check.sh` and the iteration phase passed. One of 192 unit and journey tests, `test_orders_disabled_while_queued`, read an empty offer list. The run crossed midnight UTC, and `pricing::sellable_at` stops selling a stored pay-first offer then until the listing refreshes (`pvr-6m65`, open). The repeated discovery command exited 0. |
+
+The 34 recorded scenarios were repeated on the same commit. The
+[evidence record](../evidence/repeats-and-stress.md) names the manifest.
