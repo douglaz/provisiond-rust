@@ -769,7 +769,7 @@ def held_resolution(w,op,statement):
         assert other not in passed,'foreign resolution statement repeated'
         passed.append(other);later=w.h.proxy.arm('resolution=$4','send')
         statement.release();statement=later;connection=statement.wait()
-    w.h.event('w6_resolution_reply_target',operation=op,passed=passed,session=connection['pid'])
+    w.h.event('w6_resolution_reply_target',operation=op,let_by=passed,session=connection['pid'])
     gate=w.h.proxy.arm('store COMMIT','commit_reply',session=connection['pid'])
     statement.release()
     return connection,gate
