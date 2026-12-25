@@ -42,6 +42,7 @@ mod tests {
 
 mod payables;
 pub mod pricing;
+pub mod rates;
 pub mod recovery;
 
 mod auth;
