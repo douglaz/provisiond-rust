@@ -267,7 +267,7 @@ class IterationScript(unittest.TestCase):
                 (root/'tools/check.sh').write_text('echo check >> "$ITERATION_CALLS"\nexit "$CHECK_EXIT"\n')
                 python=root/'bin/python3'
                 python.write_text('''#!/usr/bin/env bash
-if [[ "$1" == -m ]]; then
+if [[ "$1" == tests/postgres/suite.py ]]; then
     echo units >> "$ITERATION_CALLS"
     printf '%s\\n' "$@" > "$ITERATION_UNITS_ARGS"
     exit "$UNITS_EXIT"
@@ -284,7 +284,8 @@ exit "$HARNESS_EXIT"
                         CHECK_EXIT=str(exits[0]),UNITS_EXIT=str(exits[1]),HARNESS_EXIT=str(exits[2])),capture_output=True,text=True)
                 self.assertEqual(result.returncode,next((code for code in exits if code),0),result.stderr)
                 self.assertEqual(calls.read_text().splitlines(),['check','units','harness'])
-                self.assertEqual(units.read_text().splitlines(),['-m','unittest','discover','-s','tests/postgres','-p','test_*.py'])
+                self.assertEqual(units.read_text().splitlines(),['tests/postgres/suite.py',
+                    '--seed','20261113','--evidence','raw path.json'])
                 self.assertEqual(args.read_text().splitlines(),['tests/postgres/harness.py','--phase','iteration',
                     '--seed','20261113','--evidence','raw path.json'])
                 reports=[line for line in result.stdout.splitlines() if 'exit_status=' in line]

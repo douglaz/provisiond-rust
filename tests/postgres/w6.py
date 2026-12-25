@@ -1,5 +1,7 @@
 """OPS-27/29/30/33: reconciliation through real executables and independent effects."""
+import hashlib
 import json
+from pathlib import Path
 import time
 from w5 import admit, snapshot, external, orders, events, restore_resource
 
@@ -7,11 +9,11 @@ CASES=['w6_measurement','w6_positive','w6_empty','w6_delayed','w6_conflicting','
        'w6_startup','w6_operator','w6_delete','w6_delete_evidence','w6_episodes','w6_late_attach','w6_gone_reply','w6_exact',
        'w6_account','w6_delete_classification','w6_resolution_reply','w6_exit','w6_channels','w6_episode_order','w6_meter_edges','w6_default_hooks']
 
-def inventory_complete(manifest):
+def inventory_complete(manifest,required=CASES):
     inventories=[e for e in manifest.get('events',[]) if e.get('event')=='w6_inventory_complete']
     return (manifest.get('result')=='pass' and len(inventories)==1
-        and inventories[0]['required']==CASES and inventories[0]['observed']==CASES
-        and [r['test'] for r in manifest.get('scenarios',[]) if r['test'] in CASES]==CASES
+        and inventories[0]['required']==required and inventories[0]['observed']==required
+        and [r['test'] for r in manifest.get('scenarios',[]) if r['test'] in CASES]==required
         and all(r['result']=='pass' for r in manifest.get('scenarios',[]) if r['test'] in CASES)
         and any(e.get('event')=='cleanup_complete' and e.get('result')=='pass' for e in manifest.get('events',[])))
 
@@ -1224,25 +1226,58 @@ from w6_startup import STARTUP
 CASES[CASES.index('w6_r7'):CASES.index('w6_r7')]=list(STARTUP)
 SCENARIOS.update(STARTUP)
 
-def w6(h,case=None,defect=None):
+# The schema-2 fixtures replace their database's schema, so no other case shares it. The timed
+# default_hooks case needs the machine to itself and takes every worker slot while it runs.
+RESETS=[name for name in CASES if name=='w6_r7' or name.startswith('w6_c2_')]
+ORDERS={'listed':1,'reversed':-1}
+
+def parts(order='listed'):
+    """The cases of each part, in the order they run. Parts share no cluster, port or folder."""
+    shared=[name for name in CASES if name not in RESETS+['w6_default_hooks']]
+    return [cases[::ORDERS[order]] for cases in [*(shared[i::5] for i in range(5)),RESETS,['w6_default_hooks']]]
+
+def run_parts(h,order):
+    from runner import children
+    # The parent starts nothing itself: give its ports and worker slot to the parts.
+    for port in list(h.port_reservations):h.release_port(port)
+    h.release_slot();h.release_slot=lambda:None
+    jobs=[];selected=parts(order)
+    for number,cases in enumerate(selected,1):
+        path=h.evidence.with_name(f'{h.evidence.stem}-part-{number}.json') if h.evidence else h.root/f'part-{number}.json'
+        path.unlink(missing_ok=True)
+        which=['--case',cases[0]] if len(cases)==1 else ['--part',str(number),'--order',order]
+        jobs.append((['python3','tests/postgres/harness.py','--phase','w6',*which,'--seed',str(h.seed),'--evidence',str(path)],path,h.env))
+    passed=set();failed=[]
+    for number,(cases,result) in enumerate(zip(selected,children(jobs),strict=True),1):
+        path=Path(result['path']);data=path.read_bytes() if path.exists() else b'{}';manifest=json.loads(data)
+        complete=result['exit_status']==0 and inventory_complete(manifest,cases)
+        h.event('w6_part_result',part=number,cases=cases,complete=complete,sha256=hashlib.sha256(data).hexdigest(),
+            scenarios=manifest.get('scenarios',[]),**result)
+        passed.update(r['test'] for r in manifest.get('scenarios',[]) if r['result']=='pass')
+        if not complete:
+            failed.append(number)
+            h.results.append(dict(test=f'part {number}',result='fail',exit_status=result['exit_status'],
+                reasons=[r for r in manifest.get('scenarios',[]) if r['result']!='pass']))
+    h.results.extend(dict(test=name,result='pass' if name in passed else 'fail or not run') for name in CASES)
+    assert not failed,f'W6 parts failed or left cases or cleanup incomplete: {failed}'
+    h.event('w6_inventory_complete',required=CASES,observed=[name for name in CASES if name in passed])
+
+def w6(h,case=None,defect=None,part=None,order='listed'):
     global eventually,http
     from harness import eventually
     from workflow import Workflow,http
-    h.config['w6']=dict(required_scenarios=CASES,selected_case=case,defect=defect,
+    h.config['w6']=dict(required_scenarios=CASES,selected_case=case,defect=defect,part=part,order=order,
         negative_seconds=60,clock='real UTC; explicit per-operation fixture age controls recorded',
         recovery_incidents='not run (W7)')
+    if not case and not part:return run_parts(h,order)
+    selected=[case] if case else parts(order)[part-1]
     w=Workflow(h,defect=defect,operator=True)
     try:
-        for name in ([case] if case else CASES):
+        for name in selected:
             w.case=name
-            if name=='w6_default_hooks':
-                # The unchanged 20 s resolution-search witness failed under
-                # parallel load; retain this cluster and lease while alone.
-                with h.exclusive_history():SCENARIOS[name](w)
-            else:SCENARIOS[name](w)
+            SCENARIOS[name](w)
             h.results.append(dict(test=name,result='pass'))
-        expected=[case] if case else CASES
         observed=[r['test'] for r in h.results if r['test'] in CASES]
-        assert observed==expected,'W6 required scenario inventory incomplete or duplicated'
-        h.event('w6_inventory_complete',required=expected,observed=observed)
+        assert observed==selected,'W6 required scenario inventory incomplete or duplicated'
+        h.event('w6_inventory_complete',required=selected,observed=observed)
     finally:w.close()

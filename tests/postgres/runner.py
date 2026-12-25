@@ -296,7 +296,7 @@ def invocation(root, jobs, candidates=False, journey_variant=None, prepared=Fals
 
 @contextmanager
 def worker_slot(exclusive=False):
-    """A single bound across phases, W7 children and expected-negative controls."""
+    """A single bound across phases, W6 parts, W7 children and expected-negative controls."""
     root=Path(os.environ['PROVISIOND_HARNESS_INVOCATION'])
     jobs=int(os.environ['PROVISIOND_HARNESS_JOBS'])
     base=int(os.environ['PROVISIOND_HARNESS_SLOT_BASE'])
@@ -325,32 +325,7 @@ def worker_slot(exclusive=False):
                 with (root/'workers.jsonl').open('a') as stream:
                     stream.write(json.dumps(dict(record,event=kind,timestamp=time.time(),**data))+'\n')
             event('worker_started',wait_seconds=time.monotonic()-waiting)
-            @contextmanager
-            def alone():
-                # W6 retains one physical history across its cases. Keep that
-                # history's token and port lease while its timed case drains
-                # competing workers. Only this serial phase upgrades a slot.
-                extra=[]
-                try:
-                    if not exclusive:
-                        while True:
-                            for token in range(jobs):
-                                if token==index:continue
-                                lock=(root/f'slot-{token}.lock').open('w')
-                                try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                                except BlockingIOError:
-                                    lock.close()
-                                    for held in extra:held.close()
-                                    extra=[];break
-                                extra.append(lock)
-                            else:break
-                            time.sleep(.05)
-                    event('worker_exclusive_started',tokens=jobs,exclusive=True)
-                    try:yield
-                    finally:event('worker_exclusive_finished',tokens=jobs,exclusive=True)
-                finally:
-                    for held in extra:held.close()
-            try:yield alone
+            try:yield
             finally:
                 event('worker_finished')
                 port_request(root,'release',base=selected)

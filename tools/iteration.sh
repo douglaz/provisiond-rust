@@ -21,6 +21,6 @@ run_check() {
 }
 
 run_check bash tools/check.sh
-run_check python3 -m unittest discover -s tests/postgres -p 'test_*.py'
+run_check python3 tests/postgres/suite.py "$@"
 run_check python3 tests/postgres/harness.py --phase iteration "$@"
 exit "$status"
