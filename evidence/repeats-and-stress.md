@@ -4,7 +4,8 @@ Stage served is M16d of P1, between batches 3 and 4. The clause tables refer to 
 [pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
 The choices are in [D-124](../docs/decisions.md#d-124-allowed-repeats-and-the-forward-stress-term).
 
-The [manifest](runs/stress-corrections/manifest.json) records 34 passing scenarios on clean commit
+The [current recording](runs/periodic-metering/manifest.json) repeats all 34 scenarios of
+this page. The manifest in commit `52e5f48` records them on clean commit
 `46e65576e67a90b547fec73d891dd8d274086d11`. The run started at `2026-12-24T23:55:22Z` and finished
 at `2026-12-25T00:58:42Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
 `c02160ce6580c953ef060d6876f484bb1bc71cf9f910f84edefea7244d911e5c`.
@@ -14,7 +15,8 @@ It replaces the first recording, which is in commit `9d786fe` and ran on
 [D-125](../docs/decisions.md#d-125-margins-haircuts-and-unreadable-offers-in-the-forward-stress-term)
 corrected the stress term.
 
-CNF-311 was new as a whole item in the first recording. The required-item count stays 47 of 213.
+CNF-311 was new as a whole item in the first recording. The required-item count then stayed
+47 of 213.
 
 ## CNF-32
 

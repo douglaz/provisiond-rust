@@ -6,7 +6,12 @@ The choices are in [D-126](../docs/decisions.md#d-126-the-periodic-meter),
 [D-127](../docs/decisions.md#d-127-the-end-of-a-runway) and
 [D-128](../docs/decisions.md#d-128-extend-runway).
 
-The runs are not recorded yet.
+The [manifest](runs/periodic-metering/manifest.json) records 41 passing scenarios on clean commit
+`cf803715f1a058d072740b0aacaacfee81bb30c8`: the 34 of the previous recording, repeated because
+every machine is now metered, and seven more. The run started at `2026-12-25T13:48:23Z` and finished
+at `2026-12-25T15:01:43Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
+`6492778bac804c0b72b738e01d69b7f4c4a18b8f9a3bfbaea0554f445291025c`. The previous recording is
+in commit `52e5f48`.
 
 CNF-100, CNF-260, CNF-299 and CNF-307 are new as whole items. CNF-198, CNF-236 and CNF-312 stay
 partial.
