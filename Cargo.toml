@@ -23,6 +23,12 @@ required-features = ["store-test-hooks"]
 name = "lnvps-probe"
 path = "tests/lnvps/probe.rs"
 
+# Each new database connection derives its login key (SCRAM, 4096 rounds). Unoptimized that takes
+# about 45 ms of processor time, out of STO-55's 250 ms checkout bound; optimized, under 1 ms.
+[profile.dev.package]
+postgres-protocol = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+
 [dependencies]
 provisiond-guard-ffi = { path = "crates/provisiond-guard-ffi" }
 bech32 = { version = "0.11.1", default-features = false }
