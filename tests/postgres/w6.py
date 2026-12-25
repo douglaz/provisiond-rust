@@ -1239,7 +1239,8 @@ def run_cases(h,order):
     # The parent starts nothing itself: give its ports and worker slot to the cases.
     for port in list(h.port_reservations):h.release_port(port)
     h.release_slot();h.release_slot=lambda:None
-    jobs=[];selected=CASES[::ORDERS[order]]
+    # default_hooks waits until it holds every worker slot. Last, it keeps no worker idle meanwhile.
+    jobs=[];selected=sorted(CASES[::ORDERS[order]],key=lambda name:name=='w6_default_hooks')
     for name in selected:
         path=h.evidence.with_name(f'{h.evidence.stem}-{name}.json') if h.evidence else h.root/f'{name}.json'
         path.unlink(missing_ok=True)

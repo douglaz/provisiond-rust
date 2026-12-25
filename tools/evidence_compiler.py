@@ -3163,7 +3163,11 @@ def run_scenarios(
             entries = [run_one(scenario) for scenario in selected]
         else:
             with ThreadPoolExecutor(jobs) as pool:
-                entries = list(pool.map(run_one, selected))
+                try:
+                    entries = list(pool.map(run_one, selected))
+                except BaseException:
+                    pool.shutdown(wait=False, cancel_futures=True)  # one refusal refuses the whole run
+                    raise
         output.mkdir(parents=True)
         try:
             return publish(stage, entries)

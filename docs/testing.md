@@ -150,7 +150,7 @@ PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/postgres.sh 
 ```
 
 The full suite uses `--jobs N` (default 6, accepted range 1–50), with a single global worker
-bound across phases, W6 parts, W7 children and controls. Choose a ten-port-aligned base in 25500–25990
+bound across phases, W6 cases, W7 children and controls. Choose a ten-port-aligned base in 25500–25990
 that leaves room for all workers below the exclusive `PROVISIOND_HARNESS_PORT_LIMIT`, which
 defaults to 26000. Set disjoint ranges for concurrent suites so each can rotate among free
 ten-port slots. Base 25500 supports up to 50 workers at the default limit. Every allocation
@@ -175,6 +175,13 @@ core, workflow, W5, W6, W7, controls, journey). The default-feature check, `defa
 a phase of its own there: its result is recorded under `workflow` as `default_workflow`, and its failure
 fails that phase. Each phase, and `default-workflow`, writes its own sanitized manifest and retains raw
 evidence under the private harness root.
+
+## Recording evidence
+
+`python3 tools/evidence_compiler.py run --scenario ID` runs scenarios of `tools/evidence_scenarios.json` on a
+clean commit and writes their records and one manifest under `evidence/runs/`. It needs the same three
+`PROVISIOND_HARNESS_*` variables as the harness. `--jobs N` runs N scenarios at a time, each with its own
+share of the ports up to 25999. If one scenario is refused, no manifest is written.
 
 ## Focused phases and cases
 
@@ -280,9 +287,9 @@ existing identifier correction, with no new runtime defect established.
 
 `--phase w6` runs every required case by itself, at most `--jobs` at a time. Each case has its own cluster,
 ports and folder, so no case can depend on another and the order does not matter. `--order reversed` starts
-them backwards. `w6_default_hooks` waits for every worker slot and runs alone. A failed case stops no other.
-Each case writes its manifest next to the phase's, and the phase passes only if every case ran once, passed
-and cleaned up. A focused `--case` cannot satisfy aggregate acceptance.
+them backwards. `w6_default_hooks` starts last, waits for every worker slot and runs alone. A failed case
+stops no other. Each case writes its manifest next to the phase's, and the phase passes only if every case
+ran once, passed and cleaned up. A focused `--case` cannot satisfy aggregate acceptance.
 `--phase controls --case w6_controls` runs the four new exact-assertion controls. The
 [W6 report](../evidence/w6/report.md) records the final eleven-phase command, unchanged-base
 regressions, source protection and explicit limits.

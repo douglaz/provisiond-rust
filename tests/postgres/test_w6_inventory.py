@@ -47,7 +47,7 @@ class Cases(unittest.TestCase):
         for order,expected in (('listed',CASES),('reversed',CASES[::-1])):
             with self.subTest(order=order):
                 self.assertTrue(inventory_complete(self.run_with(lambda manifest:0,order)))
-                self.assertEqual(self.ran,expected)
+                self.assertEqual(self.ran,[name for name in expected if name!='w6_default_hooks']+['w6_default_hooks'])
 
     def test_the_phase_passes_only_when_every_case_is_complete(self):
         for change in (lambda manifest:1,lambda manifest:manifest['scenarios'].pop() and 0,

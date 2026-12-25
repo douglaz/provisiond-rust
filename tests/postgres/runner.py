@@ -296,7 +296,7 @@ def invocation(root, jobs, candidates=False, journey_variant=None, prepared=Fals
 
 @contextmanager
 def worker_slot(exclusive=False):
-    """A single bound across phases, W6 parts, W7 children and expected-negative controls."""
+    """A single bound across phases, W6 cases, W7 children and expected-negative controls."""
     root=Path(os.environ['PROVISIOND_HARNESS_INVOCATION'])
     jobs=int(os.environ['PROVISIOND_HARNESS_JOBS'])
     base=int(os.environ['PROVISIOND_HARNESS_SLOT_BASE'])
