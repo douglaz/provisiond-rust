@@ -8622,3 +8622,45 @@ several components open connections at once when an engine starts.
 
 Measured with Rust 1.97.1 on a loaded machine, by timing `ScramSha256::update` of `postgres-protocol`
 against a fixed server message.
+
+### D-130. The rate window, and time without a rate
+
+**LDG-58/59/60/61/64/65, STO-37/49, OPS-41, PRV-13e, WIR-11.** This ends the
+fixture-fed rate, the part of D-46 that stayed `not run` (`OPS-41` step 5) and the limit stated in
+D-126 (`pvr-maqz`). No exchange-rate source is built or named: the only source is the simulator, in
+test builds. A build with no source has no rate and sells nothing.
+
+- **Where the row lives.** Migration 0020 renames `fixture_rate_history` to `rate_observations`, so every
+  retained row stays, and drops `provisiond.rates` with its triggers. The observation's own price is
+  now a column beside the window's verdict. The application may insert and delete rows, never update
+  one: a stamp cannot be rewritten. Tests that set a rate do it through a table the harness installs.
+- **Who runs the pass.** One loop in the engine. It reads the sources without a database connection,
+  then runs one transaction for each currency on the reconciliation checkout, so the connection
+  budget is unchanged. The next pass is one cadence after the newest `observed_at`, also after a restart.
+- **The accepting write.** It takes the currency's advisory lock, sets `accepted_at` to the later of the
+  clock and the previous row's, takes the next `acceptance_order` and stamps the verdict. A tie or a
+  clock that steps back is therefore ordered by `acceptance_order`. `observed_at` is when the pass
+  began to read, so the age of a source's quote adds to the staleness bound of the row. That age is
+  measured on the engine's clock when the last answer arrives; a quote dated later is excluded.
+- **Closing outages.** If the new row gives a rate, the same transaction locks the currency's open
+  `rate_outage` rows in id order, then reads the marks in a later statement and closes each row at
+  the later of `accepted_at` and the mark, or at a scheduled end. A meter tick locks its machine's
+  open row before it moves the mark, so the two are ordered. Both write only where `absorbed_until`
+  is null. The tick steps over time a closed row covers, so it opens no second row. The accepting
+  write takes no tenant lock and no tenant path takes the currency lock: neither waits in a circle.
+- **Start and bound.** `rate_outage_start` replays the stamped rows. The meter, the worker, the sweep
+  and the machine view all use it. The deadline is that start plus `max_rate_outage_seconds`,
+  computed when read. The engine refuses to start if two accounts state different values.
+- **The worker at the bound.** It writes its machine's open row without changing it, then reads the
+  rate again. A rate sends it back to the funding test. It never opens a row.
+- **Restore grace.** The sweep that cancels at the bound is frozen like the exhaustion sweep. The
+  worker reads the grace before anything else, as before. No accepting write reads or changes it.
+- **Pruning.** After a pass, in its own transaction. The oldest edge still needed is the earliest of
+  now, each live machine's mark, each open row's start and step (3) of each open restore. Kept are
+  the last row that yielded a rate at or before that edge, every row accepted since or observed
+  later, and every row inside the window. With no such row, nothing is deleted.
+- **Re-derivation.** The engine derives a date again when it is half the stated interval old, so it is
+  never older than the interval. One machine per transaction, under its tenant's lock.
+- **Readings taken where the text is open.** With no row at all for a currency the outage has no
+  start, so no deadline: nothing is cancelled and an alarm asks for a person. A pay-first machine
+  is paid for its whole period at an accepted conversion, so the bound does not reach it.
