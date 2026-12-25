@@ -5,6 +5,7 @@ from harness import eventually
 from workflow import http
 from w5 import admit, external, events, snapshot
 from w6_continuation import dedicated_account, restore_accounts
+from w6_repairs import sent_before_stop, watch_sends
 
 RETIRE_ASSERTION='E1 STO-14 actual retirement must stay live within statement bound'
 FIELD_ASSERTION='E3 STO-37 non-clamp deficiency must have null clamped_sats'
@@ -95,7 +96,7 @@ def credential(w,site):
     # Another real, already queued create must be refused before provider I/O.
     queued_t,_,queued=admit(w,'terminal-queued-'+op)
     w.provider_control(authentication_fault=dict(account=account,path=site,operation=op))
-    before=len(w.external()['events'])
+    before=len(w.external()['events']);start=watch_sends(w)
     # One worker makes the pending-work ordering deterministic; no runtime bound changes.
     p=w.start_engine(dict(PROVISIOND_WORKERS='1'))
     eventually(lambda:'restart_pass_complete' in p.log.read_text() or p.poll() is not None)
@@ -122,7 +123,7 @@ def credential(w,site):
         credential_status=status,provider=observed,state=state,queued_state=operation_state(w,queued),trace=events(p))
     assert rejected and rejected[0]['command']==op
     assert status=='credentials_rejected' and len(rejected)==1,assertion
-    assert not any(e['stage']=='request_received' and e['account']==account for e in observed[observed.index(rejected[0])+1:])
+    sent_before_stop(w,account,start,p,observed)
     assert not external(w,queued)
     assert any(e.get('event')=='provider_credentials_rejected' and e.get('path')==site and e.get('provider_account')==account for e in events(p))
     assert not state['ledger'] if site!='/delete' else state['machine']['meter_stopped_at'] is None
@@ -146,7 +147,7 @@ def credential(w,site):
     w.restart_api();healthy,_,healthy_op=admit(w,'terminal-healthy-'+op)
     w.start_engine();w.wait_status(healthy_op,'succeeded');time.sleep(1.2);w.stop_engine()
     later=w.external()['events'][before:]
-    assert not any(e['stage']=='request_received' and e['account']==account for e in later[later.index(rejected[0])+1:])
+    sent_before_stop(w,account,start,p,later)
     assert healthy['account']=='sim-b' and sum(e['stage']=='accepted' for e in external(w,healthy_op))==1
     w.h.event('w6_terminal_credential_complete',site=site,operation=op,healthy_operation=healthy_op,
         subsequent_admission=code,provider=later,credential_status=status,
@@ -155,7 +156,7 @@ def credential(w,site):
 
 def deficiency_reply(w):
     """OPS-27/49, LDG-39/66, STO-37: charged absence survives lost COMMIT."""
-    from w6 import lost,proof,eligible,operation_state,one_purchase
+    from w6 import lost,proof,eligible,held_resolution,operation_state,one_purchase
     _,_,op,hold=lost(w,'deficiency-reply',search='normal',direct='absent')
     resource=next(e['value'] for e in external(w,op) if e['stage']=='resource_created')
     w.provider_control(remove_resource=resource['external_id'])
@@ -163,8 +164,8 @@ def deficiency_reply(w):
     eligible(w,op)
     enumeration=w.h.root/'provider/hold-enumerate';enumeration.touch()
     statement=w.h.proxy.arm('resolution=$4','send')
-    w.start_engine();hold.unlink();connection=statement.wait()
-    gate=w.h.proxy.arm('store COMMIT','commit_reply',session=connection['pid']);statement.release()
+    w.start_engine();hold.unlink()
+    connection,gate=held_resolution(w,op,statement)
     try:
         gate.wait();w.wait_status(op,'failed');before=operation_state(w,op)
         deficiency_fields(w,op,before)

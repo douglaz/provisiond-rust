@@ -758,12 +758,8 @@ def resolving(w):
     assert decisions,'held resolution statement has no traced operation'
     return decisions[-1]['operation']
 
-def resolution_reply(w):
-    _,_,op,hold=lost(w,'resolution-reply',search='normal')
-    eligible(w,op)
-    enumeration=w.h.root/'provider/hold-enumerate';enumeration.touch()
-    statement=w.h.proxy.arm('resolution=$4','send')
-    w.start_engine();hold.unlink()
+def held_resolution(w,op,statement):
+    """Hold the reply to op's resolution COMMIT, given an armed gate on resolution statements."""
     connection=statement.wait();passed=[]
     # An earlier scenario's pending operation can be eligible in this pass (its
     # wall-clock window); let it land and hold only this operation's COMMIT reply.
@@ -774,6 +770,15 @@ def resolution_reply(w):
     w.h.event('w6_resolution_reply_target',operation=op,passed=passed,session=connection['pid'])
     gate=w.h.proxy.arm('store COMMIT','commit_reply',session=connection['pid'])
     statement.release()
+    return connection,gate
+
+def resolution_reply(w):
+    _,_,op,hold=lost(w,'resolution-reply',search='normal')
+    eligible(w,op)
+    enumeration=w.h.root/'provider/hold-enumerate';enumeration.touch()
+    statement=w.h.proxy.arm('resolution=$4','send')
+    w.start_engine();hold.unlink()
+    connection,gate=held_resolution(w,op,statement)
     try:
         gate.wait();w.wait_status(op,'succeeded');before=snapshot(w,op)
         w.h.proxy.close_connection(connection,'resolution_reply_lost');gate.release()

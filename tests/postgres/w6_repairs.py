@@ -171,6 +171,28 @@ def resolution_ceiling(w):
     w.restart_api()
 
 
+def watch_sends(w):
+    """Name the account of every status read from here on; `sent_before_stop` counts them."""
+    w.h.proxy.status_reads=True
+    return len(w.h.events)
+
+
+def sent_before_stop(w,account,start,p,observed):
+    """PRV-41: engine p sent nothing on the account once it had taken the refusal. An accepted
+    credential carries several reads at a time, so one can reach the simulator after the refusal
+    it journalled. The engine sends only after its own read of the account's status row and a
+    last look at the stop, and it sets the stop before it writes that row. So the simulator may
+    receive no more requests than such reads preceded the write. A pass begins with one more."""
+    w.h.proxy.status_reads=False
+    seen=w.h.events[start:]
+    stop=next(i for i,e in enumerate(seen) if e['event']=='send_requested' and "SET status='credentials_rejected'" in e['query'])
+    reads=sum(e['event']=='account_status_read' and e['account']==account for e in seen[:stop])
+    passes=sum(e['provider_account']==account for e in events(p,'account_pass_begun'))
+    received=[e['path'] for e in observed if e['stage']=='request_received' and e['account']==account]
+    w.h.event('w6_sent_before_stop',account=account,status_reads=reads,passes=passes,received=received)
+    assert len(received)<=reads-passes,('PRV-41 no request after the engine took the refusal',reads,passes,received)
+
+
 def auth_stop(w):
     """PRV-41: each reached read site stops the credential, preserving others."""
     from w6 import create,lost,proof,eligible,deletion
@@ -208,7 +230,7 @@ def auth_stop(w):
         fault={'account':account,'path':endpoint}
         if site in ('/search','/get','/constraints','delete-get'):fault['operation']=op
         elif site=='account-get':fault['operation']=None
-        before=len(w.external()['events']);w.provider_control(authentication_fault=fault)
+        before=len(w.external()['events']);w.provider_control(authentication_fault=fault);start=watch_sends(w)
         p=w.start_engine()
         eventually(lambda:any(e['stage']=='authentication_rejected' and e['account']==account and e['path']==endpoint for e in w.external()['events'][before:]))
         def lost_rejection(message):
@@ -257,7 +279,7 @@ def auth_stop(w):
                    or e.get('event')=='resolution_read_refused' and e.get('kind')=='authentication' for e in events(p))
         if 'operation' in fault:assert failed[0]['command']==fault['operation'],'authentication fault must hit the selected read site'
         index=observed.index(failed[0])
-        assert not any(e['stage']=='request_received' and e['account']==account for e in observed[index+1:]),'R5 PRV-41 no remaining or scheduled credential calls'
+        sent_before_stop(w,account,start,p,observed)
         assert healthy=='contacted' and any(e['stage']=='request_received' and e['account']==other for e in observed[index+1:]),'healthy account continues after credential stop'
         if site=='/constraints':
             assert w.status(op)=='succeeded' and snapshot(w,op)['machines'][0]['earliest_cancellation_date'] is None
