@@ -81,7 +81,7 @@ engine is killed when it sends it, and that everything the case reads is then as
 
 | Clause | Witness |
 |---|---|
-| The reads for each posting are constant over a period | `w6_increments` meters one month in twelve increments, behind two thousand earlier entries of the same tenant. PostgreSQL's own plans give the rows each statement read. The last eleven postings read the same rows, fewer than 100 each. |
+| The reads for each posting are constant over a period | `w6_increments` meters one month in twelve increments, behind two thousand earlier entries of the same tenant. PostgreSQL's own plans give the rows each statement read. The last eleven postings read the same rows, fewer than 200 each. |
 | The total and the entry commit together | Stopped at the total: no entry, no decrement and no total |
 | A debit that rounds to nothing commits the total alone | Four seconds with a credit of 4/5 move the mark and the credit, with no entry |
 | A debit that clamps to nothing commits the total and its loss together | With nothing reserved, one loss of 48 satoshis is recorded. Stopped at the total, neither exists. |

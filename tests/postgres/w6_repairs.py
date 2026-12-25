@@ -423,7 +423,7 @@ def operator_events(w):
 
 def delete_validation(w):
     """OPS-2/23, WIR-22: retain and repeat caller acknowledgment validation."""
-    from w6 import create,deletion,operation_state
+    from w6 import create,deletion,operation_state,unobserved
     for i,invalid in enumerate(({}, {'acknowledge_destruction':False}, {'acknowledge_destruction':True,'unknown':True})):
         t,_,machine=create(w,'repair-delete-validation-'+str(i));op=deletion(w,t,machine,'repair-delete-invalid-'+str(i))
         retained=json.loads(w.h.sql(f"SELECT request FROM provisiond.operations WHERE id='{op}'"))
@@ -439,7 +439,7 @@ def delete_validation(w):
         assert retained=={'acknowledge_destruction':True}
         assert w.h.sql(f"SELECT request IS NULL FROM provisiond.operations WHERE id='{op}'")=='t'
         assert after['operation']['write_started_at'] is None and not external(w,op)
-        assert after['commitments']==before['commitments'] and after['ledger']==before['ledger'] and after['machine']==before['machine']
+        assert after['commitments']==before['commitments'] and after['ledger']==before['ledger'] and unobserved(after)['machine']==unobserved(before)['machine']
         normal=deletion(w,t,machine,'repair-delete-normal-'+str(i));w.start_engine();w.wait_status(normal,'succeeded');w.stop_engine()
     t,_,machine=create(w,'repair-delete-api-field');op=deletion(w,t,machine,'repair-delete-api-field-invalid')
     w.h.sql(f"UPDATE provisiond.operations SET request_summary=request_summary-'external_id' WHERE id='{op}'")

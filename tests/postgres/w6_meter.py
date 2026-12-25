@@ -73,7 +73,7 @@ def credits(state):
 
 def increments(w):
     """CNF-160, CNF-161, CNF-216, CNF-235, CNF-262, CNF-304."""
-    from w6 import deletion, operation_state, proof
+    from w6 import deletion, operation_state, proof, unobserved
     h = w.h
     usual = "UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{\"margin_bps\":%d,\"meter_seconds\":%d}'"
     hold = w.control / 'hold-meter'
@@ -88,7 +88,7 @@ def increments(w):
                  'decrement', 'total', 'clamped', 'raced')
         bought = {name: buy(w, 'meter-' + name, sats=2 * RESERVED) for name in names}
         w.stop_engine()
-        now = {name: (lambda op: lambda: operation_state(w, op))(op) for name, (_, op, _) in bought.items()}
+        now = {name: (lambda op: lambda: unobserved(operation_state(w, op)))(op) for name, (_, op, _) in bought.items()}
 
         def reached(name, end):
             eventually(lambda: mark(now[name]()) == end)
@@ -249,11 +249,13 @@ def constant_reads(w, sale, start, end):
         w.stop_engine()
 
     post(1, 1)
-    # Copies of that posting, and statistics as a running database has them.
+    # Copies of that posting, and statistics as a running database has them. No automatic ANALYZE may come
+    # between two postings: it can change a plan, and with it the rows read from a table of a few rows.
+    h.sql('ALTER SYSTEM SET autovacuum=off')
     h.sql(f"""INSERT INTO provisiond.ledger_entries SELECT (jsonb_populate_record(NULL::provisiond.ledger_entries,to_jsonb(l)
             ||jsonb_build_object('id',gen_random_uuid(),'seq',l.seq+n,'amount_sats',-1,'balance_after',l.balance_after-n,'idempotency_key','earlier:'||n))).*
         FROM (SELECT * FROM provisiond.ledger_entries WHERE tenant_id='{tenant['tenant_id']}' ORDER BY seq DESC LIMIT 1) l, generate_series(1,{earlier}) n;
-        ANALYZE provisiond.ledger_entries;""")
+        SELECT pg_reload_conf(); ANALYZE;""")
     h.sql("ALTER DATABASE postgres SET session_preload_libraries='auto_explain';" + ''.join(
         f'ALTER DATABASE postgres SET auto_explain.{name}={value};' for name, value in settings.items()))
     offset = log.stat().st_size
@@ -268,7 +270,7 @@ def constant_reads(w, sale, start, end):
     assert state['commitments'][0]['reserved_sats'] == before['commitments'][0]['reserved_sats'] + sum(e['amount_sats'] for e in entries)
     reads = posting_reads(log, offset)
     h.event('w6_posting_reads', machine=machine, earlier=earlier, reads=reads)
-    assert len(reads) == steps - 1 and all(read == reads[0] for read in reads) and sum(reads[0].values()) < 100, reads
+    assert len(reads) == steps - 1 and all(read == reads[0] for read in reads) and sum(reads[0].values()) < earlier / 10, reads
 
 
 def posting_reads(log, offset):

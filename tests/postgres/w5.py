@@ -435,7 +435,7 @@ def settlement_reply(w):
             h.proxy.close_connection(connection,'w5_settlement_ack_lost');reply.release()
             eventually(lambda:any(e.get('operation')==op for e in events(p,'settlement_finished')))
             assert events(p,'whole_transaction_retry')
-            w.stop_engine();assert snapshot(w,op)==before and external(w,op)==provider
+            w.stop_engine();assert unchanged(w,op,before) and external(w,op)==provider
             successor(w,op,before['operation']['status'])
             assert unchanged(w,op,before) and external(w,op)==provider
             if arm=='release':assert before['commitment']['reserved_sats']==0 and before['commitment']['state']=='closed' and not before['ledger'] and not before['exclusions']

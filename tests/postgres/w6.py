@@ -252,6 +252,10 @@ def operation_state(w,op):
       'deficiencies',COALESCE((SELECT jsonb_agg(to_jsonb(d) ORDER BY id) FROM provisiond.operator_deficiencies d WHERE d.machine_id=o.machine_id OR d.operation_id=o.id),'[]'),
       'meter',COALESCE((SELECT jsonb_agg(to_jsonb(m)) FROM provisiond.meter_totals m WHERE m.subject_id=o.machine_id),'[]')) FROM provisiond.operations o WHERE id='{op}'"""))
 
+def unobserved(state):
+    """OPS-32: an account pass may read a running machine again at any time, which moves only this date."""
+    return dict(state,machine={k:v for k,v in state['machine'].items() if k!='state_observed_at'})
+
 def create(w,suffix,*,tenant=None):
     if tenant is None:w.stop_engine()
     t,_,op=admit(w,suffix,tenant=tenant)
