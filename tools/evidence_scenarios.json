@@ -790,6 +790,82 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-100",
+      "arms": [
+        {
+          "requirement": "LDG-13, LDG-14, LDG-16, LDG-33, LDG-65, OPS-39, OPS-41, STO-54, CNF-100",
+          "map_arm": "a running and a stopped machine run out, wait without a rate, and each leave through one cancellation with balanced books",
+          "scenario": "end_of_runway",
+          "witnesses": [
+            "w6_exhaustion"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-260",
+      "arms": [
+        {
+          "requirement": "LDG-30, STO-23, CNF-260",
+          "map_arm": "the store refuses a second open commitment from an extension, a wind-down and a create",
+          "scenario": "extension_refusals",
+          "witnesses": [
+            "w6_extension_refusals"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-299",
+      "arms": [
+        {
+          "requirement": "CNF-299",
+          "map_arm": "MONEY-04: Pool checkout refused",
+          "scenario": "api_pool_refusal",
+          "witnesses": [
+            "STO-55-api-periodic-writes-reserved"
+          ]
+        },
+        {
+          "requirement": "CNF-299",
+          "map_arm": "held sent-COMMIT new-key refusal before BEGIN",
+          "scenario": "overload_and_lost_reply_replay",
+          "witnesses": [
+            "W4-overload-new-and-lost-reply-old-key"
+          ]
+        },
+        {
+          "requirement": "STO-7, STO-55, CNF-299",
+          "map_arm": "`w5_retained_checkouts`",
+          "scenario": "create_interruptions",
+          "witnesses": [
+            "w5_retained_checkouts"
+          ]
+        },
+        {
+          "requirement": "OVR-19, LDG-37, CNF-299 lateness",
+          "map_arm": "each account's stated cadence, and one alarm for one late episode",
+          "scenario": "periodic_metering",
+          "witnesses": [
+            "test_ticks_restart_and_exit_charge_each_second_once"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-307",
+      "arms": [
+        {
+          "requirement": "LDG-62, API-7, WIR-9a, WIR-24, CNF-307",
+          "map_arm": "every combination of the tail faults of an extension and a create",
+          "scenario": "extension_refusals",
+          "witnesses": [
+            "w6_extension_refusals"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [

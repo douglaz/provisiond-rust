@@ -51,6 +51,7 @@ THIRD_BATCH = {f"CNF-{n}" for n in (
     3, 22, 62, 76, 84, 87, 96, 106, 163, 164, 165, 168, 199, 259, 327, 345, 359, 364, 369,
 )}
 FORWARD_STRESS = {"CNF-311"}
+PERIODIC_METERING = {"CNF-100", "CNF-260", "CNF-299", "CNF-307"}
 SCENARIO_COUNT = 63
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
@@ -678,7 +679,8 @@ class RealRepository(unittest.TestCase):
         self.assertIn("CNF-56", scenarios["connection_checks"].claims)
         self.assertEqual(scenarios["meter_quarantine_reporting"].claims, ())
         self.assertEqual([s.id for s in scenarios.values() if "CNF-386" in s.claims], [CANARY])
-        self.assertEqual(set(scenarios.whole_items), FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS)
+        self.assertEqual(set(scenarios.whole_items),
+                         FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS | PERIODIC_METERING)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
