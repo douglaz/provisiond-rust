@@ -717,6 +717,7 @@ def main():
     ap.add_argument('--phase',choices=['w1','checks','commits','regressions','corrections','core','controls','workflow','default-workflow','w5','w6','w7','journey','all','iteration'],default='all')
     ap.add_argument('--case',choices=list(JOURNEY_CASES)+__import__('w7').CASES+__import__('w6').CASES+__import__('w5').CASES+['journey_controls','w7_controls','w6_controls','w5_controls','w4_controls','session','transaction','runtime','cancelled','execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','partial_record','message_ack','check_message','deposit_cut','message_paused','message_cancelled','message_decided','message_stalled_trace','admission_latency','receiver_slow_exit','migrations','money','claims','generation','stops','external','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','surface','predispatch','startup','w4_create_replay','w4_concurrent_admission','w4_drop_reply','w4_atomic','w4_ack','w4_overload','w4_search_error','w4_verify_stop','w4_search_stop','w4_get_stop','w4_lock_dispatch','w4_query','w4_record','w4_default','w4_redaction','w4_halt','w4_forward','w4_live_stop','w4_price','w4_empty_data','w4_spend','w4_abandon','w4_unauth','w4_pacing','w4_token_pacing','w4_settlement','w4_watch_expiry','w4_enrolment_limits_expiry','w4_guards','w4_suspended_attach','w4_no_rate','w4_no_rate_absent','w4_stop_cost','w4_regressions','w4_reserve_record','w4_rate_record','w4_conversion_record','w4_offer_record','w4_underpayment','w4_overpayment','w4_operator_hiding','w4_api_startup','w4_api_idle','w4_api_checkout','w4_enrolment_retry','w4_api_commit','w4_observation','w4_preflight','w4_restart_error','w4_stop_error','w4_simulator','w4_expiry','w4_provider_refusal','w4_provider_ambiguity','w4_mixed_pacing','w4_read_deadline','w4_retention','w4_retention_scale','w4_retention_reads','w4_balance_snapshot','w4_pools_engine_periodic','w4_pools_engine_workers','w4_pools_api_write','w4_pools_api_read','w4_pools_api_served_write','w4_pools_api_served_read','w4_pools_housekeeping_lock','w4_listing_fresh','w4_listing_publication','w4_listing_stop','w4_listing_setting','w4_listing_pool_workers','w4_listing_pool_held'],help='select one case (required for journey)')
     ap.add_argument('--defect', choices=[*JOURNEY_TOOL_DEFECTS,'execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','generation','claim_guard','payment_atomic','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','surface','predispatch','startup_order','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','lock_record_reset','w4_atomic','w4_ack','w4_overload','w5_generation','w5_checkout','w5_blind_retry','w5_stop_reset','w5_observer_run','w6_blind_repeat','w6_non_exact','w6_release_timeout','w6_skip_startup','w6_one_channel','w6_incomplete_complete','w7_retry_reset','w7_lossless_restart','w7_no_ack','w7_supersession_inherits','w7_finite_guess'])
+    ap.add_argument('--order',choices=list(__import__('w6').ORDERS),default='listed',help='order in which the W6 cases start')
     ap.add_argument('--jobs',type=int,default=DEFAULT_JOBS,help='global isolated worker bound (default: 6)')
     ap.add_argument('--seed',type=int,default=20261105)
     ap.add_argument('--evidence',type=Path)
@@ -736,6 +737,8 @@ def main():
     }
     if args.case and args.case not in cases.get(args.phase,set()):
         ap.error('--case is incompatible with the selected phase')
+    if args.order!='listed' and (args.phase!='w6' or args.case):
+        ap.error('--order is for the whole W6 phase')
     defect_cases={
         'w7_retry_reset':('w7','w7_continuation'),
         'w7_lossless_restart':('w7','w7_lossless'),
@@ -855,17 +858,16 @@ def dispatch(args):
         return status
     from runner import worker_slot
     # STO-7/54, PRV-36: isolate recorded fixed-window histories from competing
-    # backup I/O. The serial W6 phase upgrades only around default_hooks;
-    # focused default_hooks and the non-exact control start with all tokens.
+    # backup I/O. These cases start with all tokens.
     exclusive=(args.phase=='w7' and args.case in ('w7_lossy','w7_lossy_widened','w7_lossy_late_poll','w7_reporting')
         or args.phase=='w6' and args.case=='w6_default_hooks' or args.defect=='w6_non_exact')
-    slot=worker_slot(exclusive=exclusive);alone=slot.__enter__()
+    slot=worker_slot(exclusive=exclusive);slot.__enter__()
     try:h=Harness(args.phase,args.seed)
     except BaseException:
         slot.__exit__(None,None,None)
         raise
     h.release_slot=lambda:slot.__exit__(None,None,None)
-    h.exclusive_history=alone
+    h.evidence=args.evidence
     status='fail'
     try:
         if args.phase=='w1':
@@ -894,7 +896,7 @@ def dispatch(args):
             w7(h,args.case,args.defect)
         elif args.phase=='w6':
             from w6 import w6
-            w6(h,args.case,args.defect)
+            w6(h,args.case,args.defect,args.order)
         elif args.phase=='w5':
             from w5 import w5
             w5(h,args.case,args.defect)

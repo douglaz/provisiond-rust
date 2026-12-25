@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import difflib
@@ -36,6 +37,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
+import queue
 import re
 import shlex
 import shutil
@@ -2712,6 +2714,8 @@ DROPPED_ENVIRONMENT = ("PYTHONOPTIMIZE", "PYTHONPATH", "PYTHONSTARTUP")
 REPORT_VARIABLES = {report.variable: report.name for report in JOURNEY_REPORTS.values()}
 DEFAULT_TIMEOUT_SECONDS = 3600
 INTERRUPT_GRACE_SECONDS = 120
+# tests/postgres/runner.py: the end of the harness ports, and room for two of its blocks.
+PORT_LIMIT, SMALLEST_BANK = 26000, 20
 
 # executor(argv, cwd, env, stdout_path, stderr_path, timeout_seconds) -> exit status
 Executor = Callable[[Sequence[str], Path, Mapping[str, str], Path, Path, int], int]
@@ -2976,8 +2980,8 @@ def require_lifecycle(name: str | None) -> str:
     return name
 
 
-def dump_json(path: Path, value: Any) -> str:
-    text = json.dumps(value, indent=2, sort_keys=True) + "\n"
+def dump_json(path: Path, value: Any, indent: int | None = 2) -> str:
+    text = json.dumps(value, indent=indent, sort_keys=True) + "\n"
     path.write_text(text, encoding="utf-8")
     return text
 
@@ -2986,12 +2990,26 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def port_banks(base: str, jobs: int) -> list[dict[str, str]]:
+    """Split the harness ports from `base` up between the workers. One worker keeps the harness's own bank."""
+    if jobs == 1:
+        return [{}]
+    first = int(base)
+    size = (PORT_LIMIT - first) // max(jobs, 1) // 10 * 10
+    if jobs < 1 or size < SMALLEST_BANK:
+        raise fail("invalid_arguments", f"--jobs {jobs} needs {SMALLEST_BANK} ports for each worker from {base}")
+    return [{"PROVISIOND_HARNESS_PORT_BASE": str(first + index * size),
+             "PROVISIOND_HARNESS_PORT_LIMIT": str(first + (index + 1) * size)} for index in range(jobs)]
+
+
 def run_scenarios(
     selected: Sequence[Scenario], *, repo_root: Path, scenarios_path: Path, spec_commit: str,
     output_dir: Path | None = None, environment: Mapping[str, str] | None = None, executor: Executor = execute,
-    timeout: int = DEFAULT_TIMEOUT_SECONDS, progress: Callable[[str], None] = lambda line: None,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS, progress: Callable[[str], None] = lambda line: None, jobs: int = 1,
 ) -> Path:
     """Run the scenarios on a clean HEAD and return the manifest, which exists only if every one passed.
+
+    At most `jobs` run at a time, each with ports of its own.
 
     Nothing is written to the repository before the last command ends: a journey reports any untracked
     file, an earlier scenario's output too, as a dirty tree.
@@ -3007,6 +3025,7 @@ def run_scenarios(
                 *REQUIRED_ENVIRONMENT, *BUILD_ENVIRONMENT):
             del env[name]
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    banks = port_banks(env["PROVISIOND_HARNESS_PORT_BASE"], jobs)
     root = repo_root.resolve()
     private = Path(env["PROVISIOND_HARNESS_ROOT"])
     if not private.is_absolute() or private.resolve().is_relative_to(root):
@@ -3042,7 +3061,7 @@ def run_scenarios(
         issues.append(issue("run_refused", "no manifest was written; raw output is under PROVISIOND_HARNESS_ROOT"))
         return CompilerError(issues)
 
-    def stage_scenario(scenario: Scenario, stage: Path) -> dict[str, Any]:
+    def stage_scenario(scenario: Scenario, stage: Path, ports: Mapping[str, str]) -> dict[str, Any]:
         """Run one scenario, check what it wrote, stage its two files and return its manifest entry."""
         directory = raw_root / scenario.id
         directory.mkdir()
@@ -3052,7 +3071,7 @@ def run_scenarios(
         argv = scenario.argv + (["-v"] if scenario.is_unittest else ["--evidence", str(raw_manifest)])
         begun, clock = utc_now(), time.monotonic()
         try:
-            status = executor(argv, root, {**env, **reports}, *logs, timeout)
+            status = executor(argv, root, {**env, **reports, **ports}, *logs, timeout)
         except OSError as exc:
             raise fail("scenario_failed", f"cannot start the command: {type(exc).__name__}") from None
         if type(status) is not int or status != 0:
@@ -3063,7 +3082,8 @@ def run_scenarios(
         records, other = raw_run_records(raw, scenario, "raw run", head=head, spec_commit=spec_commit, private=True)
         name = f"{scenario.id}.raw.json"
         archived = replace_archive_text(redact_private(raw), FIXTURE_LOOPBACK, ARCHIVED_LOOPBACK)
-        digest = hashlib.sha256(dump_json(stage / name, archived).encode()).hexdigest()
+        # A raw record holds tens of thousands of trace lines: indentation was a third of its size.
+        digest = hashlib.sha256(dump_json(stage / name, archived, indent=None).encode()).hexdigest()
         text = dump_json(stage / f"{scenario.id}.json", {
             "schema_version": SCHEMA_VERSION,
             "kind": ARTIFACT_KIND,
@@ -3125,13 +3145,29 @@ def run_scenarios(
     try:
         if stage.is_relative_to(root):
             raise fail("missing_environment", "the temporary directory must be outside the repository")
-        entries = []
-        for scenario in selected:
-            progress(f"running {scenario.id}: {scenario.command}")
+        free: queue.SimpleQueue[Mapping[str, str]] = queue.SimpleQueue()
+        for bank in banks:
+            free.put(bank)
+
+        def run_one(scenario: Scenario) -> dict[str, Any]:
+            ports = free.get()
             try:
-                entries.append(stage_scenario(scenario, stage))
+                progress(f"running {scenario.id}: {scenario.command}")
+                return stage_scenario(scenario, stage, ports)
             except CompilerError as exc:
                 raise refusal(scenario, exc) from None
+            finally:
+                free.put(ports)
+
+        if jobs == 1:
+            entries = [run_one(scenario) for scenario in selected]
+        else:
+            with ThreadPoolExecutor(jobs) as pool:
+                try:
+                    entries = list(pool.map(run_one, selected))
+                except BaseException:
+                    pool.shutdown(wait=False, cancel_futures=True)  # one refusal refuses the whole run
+                    raise
         output.mkdir(parents=True)
         try:
             return publish(stage, entries)
@@ -3292,7 +3328,7 @@ def write_docs(repo_root: Path, current: Mapping[str, str], regenerated: Mapping
 
 DEFAULTS: dict[str, Any] = {
     "repo_root": None, "scenarios": None, "manifest": None, "expected_commit": None, "baseline": None, "output": None,
-    "lifecycle": None, "timeout": None, "scenario": None,
+    "lifecycle": None, "timeout": None, "scenario": None, "jobs": None,
     "check": False, "dry_run": False, "as_json": False, "allow_historical": False, "all": False, "write": False,
     "allow_existing_map_drift": False,
 }
@@ -3301,7 +3337,7 @@ COMPILE_OPTIONS = {
     "manifest", "expected_commit", "baseline", "output", "check", "allow_historical", "allow_existing_map_drift"}
 MODE_OPTIONS = {
     "plan": {"output", "lifecycle", "as_json", "dry_run"},
-    "run": {"output", "lifecycle", "scenario", "all", "dry_run", "timeout", "as_json"},
+    "run": {"output", "lifecycle", "scenario", "all", "dry_run", "timeout", "as_json", "jobs"},
     "compile": COMPILE_OPTIONS,
     "report": COMPILE_OPTIONS,
     "check": COMPILE_OPTIONS,
@@ -3323,6 +3359,7 @@ def add_options(parser: argparse.ArgumentParser, names: Iterable[str], prefix: s
         "lifecycle": (("--class", "--lifecycle"), {"metavar": "CLASS", "help": "scenarios of one lifecycle class"}),
         "scenario": (("--scenario",), {"action": "append", "metavar": "ID", "help": "one scenario; repeatable"}),
         "timeout": (("--timeout",), {"type": int, "metavar": "SECONDS", "help": "limit for each scenario"}),
+        "jobs": (("--jobs",), {"type": int, "metavar": "N", "help": "scenarios to run at a time (default: 1)"}),
         "check": (("--check",), {"action": "store_true", "help": "fail on a regression or, for regenerate, on a diff"}),
         "dry_run": (("--dry-run", "--plan"), {"action": "store_true", "help": "list the scenarios, run nothing"}),
         "as_json": (("--json",), {"action": "store_true", "help": "print the plan as JSON"}),
@@ -3341,7 +3378,7 @@ def add_options(parser: argparse.ArgumentParser, names: Iterable[str], prefix: s
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                      allow_abbrev=False)
-    add_options(parser, DEFAULTS.keys() - {"scenario", "all", "write", "timeout"}, "global_")
+    add_options(parser, DEFAULTS.keys() - {"scenario", "all", "write", "timeout", "jobs"}, "global_")
     sub = parser.add_subparsers(dest="mode")
     for mode, names in MODE_OPTIONS.items():
         child = sub.add_parser(mode, allow_abbrev=False)
@@ -3391,6 +3428,7 @@ def scenario_command(args: argparse.Namespace, repo_root: Path, catalog_path: Pa
     manifest = run_scenarios(
         selected, repo_root=repo_root, scenarios_path=catalog_path, spec_commit=universe.spec_commit,
         output_dir=args.output, timeout=args.timeout or DEFAULT_TIMEOUT_SECONDS,
+        jobs=1 if args.jobs is None else args.jobs,
         progress=lambda line: print(line, file=sys.stderr, flush=True))
     print(f"evidence run: pass ({len(selected)} scenarios), manifest {manifest.relative_to(repo_root)}")
     return 0

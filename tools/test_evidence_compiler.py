@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import unittest.mock
 
@@ -34,7 +35,7 @@ CANARY = "offline_canary_drill_five_paths"
 ISOLATION = "external_call_isolation"  # claims CNF-298 on ENG-08, one of the item's three map rows
 OVERLOAD = "overload_and_lost_reply_replay"
 COMMITS = "commit_lifecycle"
-BILLING = "billing_payables_and_alarms"  # claims CNF-309, CNF-310 and CNF-385, all `implemented` in the map
+BILLING = "billing_payables_and_alarms"  # claims CNF-310 and CNF-385, both `implemented` in the map
 RESTART = "startup_wait_and_restart_journeys"
 CHECKS = "connection_checks"  # claims CNF-56 and CNF-365
 MESSAGE = "connection_check_message"  # claims CNF-389 on the seven arms of check_message
@@ -52,7 +53,8 @@ THIRD_BATCH = {f"CNF-{n}" for n in (
 )}
 FORWARD_STRESS = {"CNF-311"}
 PERIODIC_METERING = {"CNF-100", "CNF-260", "CNF-299", "CNF-307"}
-SCENARIO_COUNT = 63
+FOURTH_BATCH = {f"CNF-{n}" for n in (159, 160, 161, 162, 211, 212, 216, 235, 262, 291, 304, 309, 315, 317)}
+SCENARIO_COUNT = 71
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -585,12 +587,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 51, "partial": 112, "partial_named": 29,
-            "partial_cited": 83, "unrecorded": 41, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 65, "partial": 98, "partial_named": 28,
+            "partial_cited": 70, "unrecorded": 41, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
             "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 163, "partial_named": 80,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 163, "partial_named": 93,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
 
@@ -680,7 +682,7 @@ class RealRepository(unittest.TestCase):
         self.assertEqual(scenarios["meter_quarantine_reporting"].claims, ())
         self.assertEqual([s.id for s in scenarios.values() if "CNF-386" in s.claims], [CANARY])
         self.assertEqual(set(scenarios.whole_items),
-                         FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS | PERIODIC_METERING)
+                         FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS | PERIODIC_METERING | FOURTH_BATCH)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
@@ -1976,6 +1978,16 @@ class RecordedRuns(RepoCase):
         # The guard library's build script refuses to rebuild without its toolchain.
         for _, env in executor.calls:
             self.assertEqual(env.get("PROVISIOND_LEAN_TOOLCHAIN"), "/example-toolchain")
+
+    def test_scenarios_run_at_a_time_have_their_own_ports_and_keep_their_order(self) -> None:
+        both = threading.Barrier(2, timeout=30)
+        executor = FakeExecutor(self, side_effect=both.wait)
+        data = json.loads(self.run_scenarios(executor, jobs=2).read_text())
+        self.assertEqual([entry["scenario_id"] for entry in data["entries"]], [ISOLATION, CANARY])
+        self.assertEqual(sorted((env["PROVISIOND_HARNESS_PORT_BASE"], env["PROVISIOND_HARNESS_PORT_LIMIT"])
+                                for _, env in executor.calls), [("25500", "25750"), ("25750", "26000")])
+        for jobs in (0, 26):
+            self.refused("invalid_arguments", self.run_scenarios, executor, jobs=jobs)
 
     def test_recording_masks_loopback_and_keeps_exact_command_rules(self) -> None:
         from copy import deepcopy
@@ -3400,16 +3412,16 @@ class Regeneration(RepoCase):
 
     def test_partial_runs_move_open_and_cited_items_to_partial(self) -> None:
         before = self.compile()
-        self.assertTrue({"CNF-309", "CNF-310"} <= set(before["required_first"]["partial_cited"]))
+        self.assertIn("CNF-310", before["required_first"]["partial_cited"])
         self.assertIn("CNF-385", before["added_since_sort"]["unrecorded"])
-        self.assertEqual({ec.load_universe(self.root).map_status(c) for c in ("CNF-309", "CNF-310", "CNF-385")},
+        self.assertEqual({ec.load_universe(self.root).map_status(c) for c in ("CNF-310", "CNF-385")},
                          {"implemented"})
         gate = self.docs()[ec.LAUNCH_GATE]
         # One open item gets a claim too: the map names it as implemented, and a run shows an arm.
         path = self.root / ec.CONFORMANCE_MAP
-        edit(path, "| CNF-309, CNF-310 (subset) |", "| CNF-1, CNF-309, CNF-310 (subset) |")
+        edit(path, "| CNF-310 (subset) |", "| CNF-1, CNF-310 (subset) |")
         scenario = self.scenario(BILLING)
-        claim = next(c for c in scenario["partial_claims"] if c["id"] == "CNF-309")
+        claim = next(c for c in scenario["partial_claims"] if c["id"] == "CNF-310")
         self.edit_scenario(BILLING, partial_claims=[*scenario["partial_claims"], {**claim, "id": "CNF-1"}])
         self.head = commit(self.root)
         manifest = self.manifest(self.entry(BILLING))
@@ -3424,15 +3436,15 @@ class Regeneration(RepoCase):
         universe = ec.load_universe(self.root)
         self.assertEqual({cid: universe.map_status(cid) for cid in universe.added}, universe.added)
         self.assertEqual((universe.added_shown, universe.added_states["CNF-385"]), (("CNF-385",), "partial"))
-        named = counts["partial_named"] + 3
+        named = counts["partial_named"] + 2
         self.assertIn(f"a recorded run shows some of it | {named} |", after[ec.OPEN_ITEMS])
         self.assertIn(f"or for a requirement it cites | {counts['unrecorded'] - 1} |", after[ec.OPEN_ITEMS])
         # Partial runs close nothing, so the gate keeps its open counts.
         self.assertEqual(after[ec.LAUNCH_GATE], gate)
         for options in ({"manifest": manifest}, {}):
             compiled = self.compile(**options)
-            self.assertTrue({"CNF-1", "CNF-309", "CNF-310"} <= set(compiled["required_first"]["partial_named"]))
-            self.assertFalse({"CNF-1", "CNF-309", "CNF-310"} & {
+            self.assertTrue({"CNF-1", "CNF-310"} <= set(compiled["required_first"]["partial_named"]))
+            self.assertFalse({"CNF-1", "CNF-310"} & {
                 *compiled["required_first"]["partial_cited"], *compiled["required_first"]["unrecorded"]})
             self.assertIn("CNF-385", compiled["added_since_sort"]["partial"])
             self.assertEqual(compiled["counts"], compiled["documented_counts"])
@@ -3445,11 +3457,12 @@ class Regeneration(RepoCase):
         self.addCleanup(setattr, ec, "regenerate_docs", real)
         for code, old, new in (("count_mismatch", f"{ec.ADDED_SHOWN_HEADING}\n\nCNF-385.\n", ""),
                                ("status_drift", "own order | implemented |", "own order | partial |"),
-                               ("count_mismatch", " CNF-309,", "")):
+                               ("count_mismatch", "CNF-310,", "")):
             def spoiled(*args):
                 texts = real(*args)
-                self.assertEqual(texts[ec.OPEN_ITEMS].count(old), 1)
-                return {**texts, ec.OPEN_ITEMS: texts[ec.OPEN_ITEMS].replace(old, new)}
+                before_lists, heading, lists = texts[ec.OPEN_ITEMS].partition(ec.LIST_HEADINGS["partial_named"])
+                self.assertEqual(lists.count(old), 1)
+                return {**texts, ec.OPEN_ITEMS: before_lists + heading + lists.replace(old, new)}
             ec.regenerate_docs = spoiled
             before = self.docs()
             status, _, err = self.cli("regenerate", "--manifest", manifest, "--write")

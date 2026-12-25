@@ -6,7 +6,8 @@ The choices are in [D-126](../docs/decisions.md#d-126-the-periodic-meter),
 [D-127](../docs/decisions.md#d-127-the-end-of-a-runway) and
 [D-128](../docs/decisions.md#d-128-extend-runway).
 
-The [manifest](runs/periodic-metering/manifest.json) records 41 passing scenarios on clean commit
+The [current recording](runs/m16d-batch4/manifest.json) repeats every scenario of this page. The
+manifest in commit `e0df855` records 41 passing scenarios on clean commit
 `cf803715f1a058d072740b0aacaacfee81bb30c8`: the 34 of the previous recording, repeated because
 every machine is now metered, and seven more. The run started at `2026-12-25T13:48:23Z` and finished
 at `2026-12-25T15:01:43Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
@@ -22,7 +23,7 @@ partial.
 |---|---|
 | With a rate in force the machine is cancelled and its disk destroyed | `w6_exhaustion` sells a running and a stopped machine 40 seconds of runway. Each is ended by a system cancellation for `exhausted` with one provider delete, and leaves the provider's list. No earlier cancellation reached the provider. |
 | The books balance | The debits and the operator's excess equal the exact price of the time from the prepaid unit to the stop, less the outage. The commitments are closed at 0 and the balance is the credit less the debits. |
-| Without a rate it waits | The date passes while the currency has no rate. Two complete passes open no episode. When the rate returns, the first cancellation finds the uncharged seconds still funded, writes a new date and calls no provider (OPS-41). A later one does the same while a whole satoshi of use is not charged yet. The last ends the machine. Each comes at least one satoshi's time after the one before. |
+| Without a rate it waits | The date passes while the currency has no rate. Two complete passes open no episode. When the rate returns, the first cancellation finds the uncharged seconds still funded, writes a new date and calls no provider (OPS-41). A later one does the same while a whole satoshi is left at the last mark. The last ends the machine. Each date lies in the future when it is written, at least one satoshi's time after the mark, and the next cancellation comes no earlier. |
 | The terms and the API documentation state the destruction and the outage wait | [Customer terms](../docs/customer-terms.md) and [API guide](../docs/local-prototype.md#the-end-of-a-machines-runway) |
 
 ## CNF-198

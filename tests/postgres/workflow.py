@@ -28,6 +28,16 @@ def trace_events(path):
     return [json.loads(line) for line in lines[:-1] if line.startswith(b'{')]
 
 
+def commit_owner(h, process, pid):
+    """The owner of the last COMMIT that session `pid` sent. Its line in the trace is written before the COMMIT
+    is sent, but can reach the file after the COMMIT reached the proxy: wait for one line for each COMMIT."""
+    sent = sum(e['event'] == 'send_requested' and e['session'] == pid and 'store COMMIT' in e['query'] for e in h.events)
+    assert sent
+    traced = lambda: [e['owner'] for e in trace_events(process.log)
+                      if e.get('event') == 'commit_possible_dispatch' and e['session'] == pid]
+    return eventually(lambda: (owners := traced())[sent-1:] and owners)[sent-1]
+
+
 def exit_evidence(process):
     return dict(exit_status=process.returncode,
         stderr_excerpt=process.error.read_text()[-2000:],

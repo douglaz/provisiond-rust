@@ -21,8 +21,8 @@ FENCED = ('conflict', dict(reason='cancellation_committed'))
 
 
 @contextmanager
-def priced(w, unit=1):
-    """Sell the offer above. The rate has held for a day, so a test may move a mark back."""
+def priced(w, unit=1, price='1.23'):
+    """Sell the offer above, or one at another hourly `price`. The rate has held for a day, so a test may move a mark back."""
     def sell(offer):
         w.stop_engine()
         w.stop_api()
@@ -31,7 +31,7 @@ def priced(w, unit=1):
         w.h.sql(f"UPDATE provisiond.offer_listings SET offers='{json.dumps([offer])}'")
         w.launch_api()
     usual = w.offer
-    sell(dict(usual, recurring_price='1.23', setup_fee='0', billing_unit=dict(seconds=unit, native_floor=None)))
+    sell(dict(usual, recurring_price=price, setup_fee='0', billing_unit=dict(seconds=unit, native_floor=None)))
     w.h.sql("UPDATE provisiond.fixture_rate_history SET accepted_at=accepted_at-interval '1 day'")
     try:
         yield
@@ -124,18 +124,31 @@ def exhaustion(w):
                 VALUES(gen_random_uuid(),true,{grace},{0 if grace == 'NULL' else 3});
                 {routed}; ROLLBACK;""").splitlines()
             assert expected in rows, ('STO-54', grace, rows)
+        h.sql("""CREATE TABLE provisiond.fixture_decisions(operation_id uuid,date timestamptz,mark timestamptz,decided timestamptz);
+            CREATE FUNCTION provisiond.fixture_decide() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN
+                INSERT INTO provisiond.fixture_decisions SELECT o.id,NEW.runway_until,
+                    (SELECT max(high_water_mark) FROM provisiond.meter_totals WHERE subject_id=NEW.id),transaction_timestamp()
+                    FROM provisiond.operations o WHERE o.machine_id=NEW.id AND o.kind='delete' AND o.status='running';
+                RETURN NULL; END $$;
+            CREATE TRIGGER fixture_decide AFTER UPDATE OF runway_until ON provisiond.machines
+                FOR EACH ROW EXECUTE FUNCTION provisiond.fixture_decide()""")
         w.start_engine()
         for tenant, op, machine in spent:
             # OPS-41: the outage was not charged, so the first cancellation finds the machine funded
-            # and writes its new date. So does a later one while a whole satoshi of use is not charged
-            # yet. The last ends the machine.
+            # and writes its new date. So does a later one while a whole satoshi is left at the last
+            # mark. The last ends the machine.
             eventually(lambda: h.sql(f"SELECT state FROM provisiond.machines WHERE id='{machine}'") == 'deleted', 60)
             *aborted, delete = cancellations(w, machine)
             w.wait_status(delete, 'succeeded')
             state = operation_state(w, delete)
             queued = [at(o['operation']['created_at']) for o in (*(operation_state(w, a) for a in aborted), state)]
-            assert aborted and all(seconds(*pair) >= int(10**6 / RATE) / 10**6 for pair in zip(queued, queued[1:])), \
-                ('OPS-41: an abort moves the date by at least one satoshi of use', queued)
+            decisions = [[at(t) for t in row] for row in json.loads(h.sql(f"""SELECT jsonb_agg(jsonb_build_array(date,mark,decided) ORDER BY decided)
+                FROM provisiond.fixture_decisions WHERE operation_id IN (SELECT id FROM provisiond.operations WHERE machine_id='{machine}')"""))]
+            assert len(decisions) == len(queued) and decisions[-1][0] <= decisions[-1][2], decisions
+            for (date, counted, decided), later in zip(decisions, queued[1:]):
+                assert decided < date <= later and seconds(counted, date) >= int(10**6 / RATE) / 10**6, \
+                    ('OPS-41: an abort writes a date in the future, and the next cancellation waits for it', decisions, queued)
+            assert aborted
             for early in aborted:
                 result = operation_state(w, early)['operation']['result']
                 assert result == dict(no_mutation_required=True) and not external(w, early), result

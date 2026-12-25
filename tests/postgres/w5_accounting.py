@@ -1,5 +1,6 @@
 """OPS-49/STO-7: real COMMIT wait attribution, completion and stop precedence."""
 import time
+from workflow import commit_owner
 from w5 import admit, events, external, healthy_standby, orders, pause_dispatch, publish_control, reaped, snapshot, successor, trace, unchanged
 
 
@@ -58,7 +59,7 @@ def accounting(w, mode):
             commit=h.proxy.arm('store COMMIT','send',session=pid)
             statement.release();commit.wait();pause_standby(h);paused=True;commit.release()
             eventually(lambda:h.sql(f"SELECT count(*) FROM pg_stat_activity WHERE pid={pid} AND state='active' AND wait_event='SyncRep'")=='1')
-            owner=[e for e in events(p,'commit_possible_dispatch') if e['session']==pid][-1]['owner']
+            owner=commit_owner(h,p,pid)
             eventually(lambda:any(e.get('owner')==owner and e.get('matching') for e in events(p,'commit_observer_sample')))
             started=time.monotonic()
             if mode=='stop':
@@ -83,7 +84,7 @@ def accounting(w, mode):
             resume_standby(h);paused=False
         else:statement.release()
         reply.wait()
-        owner=[e for e in events(p,'commit_possible_dispatch') if e['session']==pid][-1]['owner']
+        owner=commit_owner(h,p,pid)
         stored=snapshot(w,op);provider=external(w,op)
         assert stored['operation']['status']=='succeeded' and len(orders(w,op))==1
         if mode in ('reply','mixed','unavailable','mismatch'):
@@ -104,7 +105,7 @@ def accounting(w, mode):
             h.proxy.close_connection(connection,'w5_nonstandby_commit_reply_delay');reply.release()
             eventually(lambda:p.poll() is not None or any(e.get('operation')==op for e in events(p,'settlement_finished')))
             retries=events(p,'whole_transaction_retry')
-            h.event('w5_accounting_activated',scenario=w.case,mode=mode,activated=True,operation=op,session=pid,owner=owner,held_ms=round((time.monotonic()-started)*1000),backend_samples=server,retries=retries,engine_exit=p.poll(),provider_orders=len(orders(w,op)),durable_rows_unchanged=snapshot(w,op)==stored)
+            h.event('w5_accounting_activated',scenario=w.case,mode=mode,activated=True,operation=op,session=pid,owner=owner,held_ms=round((time.monotonic()-started)*1000),backend_samples=server,retries=retries,engine_exit=p.poll(),provider_orders=len(orders(w,op)),durable_rows_unchanged=unchanged(w,op,stored))
             # This assertion is also the unchanged-runtime regression driver.
             assert p.poll() is not None and not retries, 'OPS-49 non-standby COMMIT reply delay must consume retry budget'
             p.wait(timeout=1)
@@ -128,7 +129,7 @@ def accounting(w, mode):
             assert attribution(w,p,owner)>2_000_000
             h.event('w5_accounting_activated',scenario=w.case,mode=mode,activated=True,session=pid,owner=owner,real_syncrep=True,retries=events(p,'whole_transaction_retry'),completion_only=True)
             w.stop_engine()
-        assert snapshot(w,op)==stored and external(w,op)==provider
+        assert unchanged(w,op,stored) and external(w,op)==provider
         successor(w,op,'succeeded')
         assert unchanged(w,op,stored) and external(w,op)==provider
         trace(w,op,'COMMIT accounting at receipt completion',mode=mode,one_purchase=True,rows_unchanged=True)
@@ -204,7 +205,7 @@ def failure_run(w,saturation=False):
         reply=h.proxy.arm('store COMMIT','commit_reply',session=pid)
         commit=h.proxy.arm('store COMMIT','send',session=pid)
         statement.release();commit.wait();pause_standby(h);paused=True;commit.release()
-        owner=[e for e in events(p,'commit_possible_dispatch') if e['session']==pid][-1]['owner']
+        owner=commit_owner(h,p,pid)
         def matching():
             return [e for e in events(p,'commit_observer_sample') if e['owner']==owner and e['matching']]
         eventually(lambda:len(matching())>=4 and matching()[-1]['sent_us']-matching()[0]['received_us']>40_000)

@@ -4,7 +4,7 @@ Stage served is M16d of P1. The clause tables refer to the [pinned checklist](ht
 
 The batch 3 manifest in commit `f4a571c` records 32 passing scenarios, including all 25 from
 batch 2, on clean commit `df312dfffbe1153d5962d30c92b2fe529b8c9ca3`. The
-[current recording](runs/periodic-metering/manifest.json) repeats all 32 at the present pin. The
+[current recording](runs/m16d-batch4/manifest.json) repeats all 32 at the present pin. The
 batch 3 run started at `2026-12-24T16:59:38Z` and finished at `2026-12-24T17:39:54Z` with PostgreSQL 18.6 and Rust 1.97.1.
 The manifest SHA-256 is `685b9e1e33e3df92aa8203d06ff12f98efc855406fabb7dbadb141e8fca70ccd`.
 

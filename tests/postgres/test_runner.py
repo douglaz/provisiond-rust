@@ -56,9 +56,8 @@ class ForegroundWorkers(unittest.TestCase):
                     self.assertIsNone(port_request(lower, 'allocate')['base'],
                                       'the lower bank must refuse a second lease instead of allocating the upper slot')
 
-    def test_timed_history_excludes_other_slots_without_releasing_its_ports(self):
-        # STO-7: keep a serial phase's live cluster lease while its fixed-window
-        # case owns every token; exceptional exit must restore ordinary overlap.
+    def test_timed_history_excludes_other_slots_until_it_ends(self):
+        # STO-7: a fixed-window case owns every token; a failure must give them back.
         with tempfile.TemporaryDirectory() as directory,patch.dict(os.environ,
                 PROVISIOND_HARNESS_INVOCATION=directory,PROVISIOND_HARNESS_JOBS='3',
                 PROVISIOND_HARNESS_SLOT_BASE=os.environ['PROVISIOND_HARNESS_PORT_BASE']):
@@ -69,24 +68,13 @@ class ForegroundWorkers(unittest.TestCase):
                     except BlockingIOError:return False
                     return True
             with port_pool(root,int(os.environ['PROVISIOND_HARNESS_PORT_BASE'])):
-                with worker_slot() as alone:
-                    base=os.environ['PROVISIOND_HARNESS_PORT_BASE']
-                    self.assertEqual([available(i) for i in range(3)],[False,True,True])
-                    with self.assertRaisesRegex(RuntimeError,'case failed'):
-                        with alone():
-                            self.assertEqual([available(i) for i in range(3)],[False,False,False])
-                            self.assertEqual(os.environ['PROVISIOND_HARNESS_PORT_BASE'],base)
-                            raise RuntimeError('case failed')
-                    self.assertEqual([available(i) for i in range(3)],[False,True,True])
-                    self.assertEqual(os.environ['PROVISIOND_HARNESS_PORT_BASE'],base)
+                with worker_slot():self.assertEqual([available(i) for i in range(3)],[False,True,True])
+                with self.assertRaisesRegex(RuntimeError,'case failed'),worker_slot(exclusive=True):
+                    self.assertEqual([available(i) for i in range(3)],[False,False,False])
+                    raise RuntimeError('case failed')
                 self.assertEqual([available(i) for i in range(3)],[True,True,True])
-            leases=[json.loads(line) for line in (root/'ports.jsonl').read_text().splitlines()]
-            self.assertEqual([e['action'] for e in leases],['allocate','release'])
-            self.assertEqual(leases[0]['base'],leases[1]['base'])
             events=[json.loads(line) for line in (root/'workers.jsonl').read_text().splitlines()]
-            self.assertEqual([e['event'] for e in events],['worker_started','worker_exclusive_started',
-                'worker_exclusive_finished','worker_finished'])
-            self.assertEqual([e['tokens'] for e in events],[1,3,3,1])
+            self.assertEqual([e['tokens'] for e in events],[1,1,3,3])
 
     def test_completed_worker_does_not_immediately_recycle_ports(self):
         with tempfile.TemporaryDirectory() as directory,patch.dict(os.environ,

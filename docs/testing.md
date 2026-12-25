@@ -120,6 +120,13 @@ controls and the `journey_multi_provider` journey:
 PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/iteration.sh --jobs 3 --seed 20261113 --evidence "$PROVISIOND_HARNESS_ROOT/iteration.json"
 ```
 
+The unit tests, which include every journey, run through `tests/postgres/suite.py`. Each test that starts
+databases is a process of its own; any other test module, and a module that writes one report on all its
+tests, is one process. At most `--jobs` of them run at once, each with its own harness root and its own share
+of the port bank, at least 20 ports a worker. The command fails unless the tests that ran are exactly the ones
+that discovery finds; `python3 tests/postgres/suite.py --list` prints those. It leaves each part's output, and
+`suite.json` with every part's tests, exit and time, in a `suite-*` folder under the harness root.
+
 `--phase iteration` selects W7, controls and the journey phase in one harness invocation. W7 and
 controls share the workers; `journey_multi_provider` runs by itself after them. `tools/iteration.sh`
 adds the quick checks and Python units, reports every exit and elapsed time, and returns the
@@ -143,7 +150,7 @@ PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command bash tools/postgres.sh 
 ```
 
 The full suite uses `--jobs N` (default 6, accepted range 1–50), with a single global worker
-bound across phases, W7 children and controls. Choose a ten-port-aligned base in 25500–25990
+bound across phases, W6 cases, W7 children and controls. Choose a ten-port-aligned base in 25500–25990
 that leaves room for all workers below the exclusive `PROVISIOND_HARNESS_PORT_LIMIT`, which
 defaults to 26000. Set disjoint ranges for concurrent suites so each can rotate among free
 ten-port slots. Base 25500 supports up to 50 workers at the default limit. Every allocation
@@ -168,6 +175,15 @@ core, workflow, W5, W6, W7, controls, journey). The default-feature check, `defa
 a phase of its own there: its result is recorded under `workflow` as `default_workflow`, and its failure
 fails that phase. Each phase, and `default-workflow`, writes its own sanitized manifest and retains raw
 evidence under the private harness root.
+
+## Recording evidence
+
+`python3 tools/evidence_compiler.py run --scenario ID` runs scenarios of `tools/evidence_scenarios.json` on a
+clean commit and writes their records and one manifest under `evidence/runs/`. It needs the same three
+`PROVISIOND_HARNESS_*` variables as the harness. `--jobs N` runs N scenarios at a time, each with its own
+share of the ports up to 25999. Each builds about 3 GB below `PROVISIOND_HARNESS_ROOT`, which counts as
+memory when that is memory-backed: three at a time fit in 16 GB with `CARGO_INCREMENTAL=0`. If one scenario
+is refused, no manifest is written.
 
 ## Focused phases and cases
 
@@ -271,7 +287,11 @@ existing identifier correction, with no new runtime defect established.
 
 ### Reconciliation and deletion (W6)
 
-`--phase w6` runs all 40 required groups; a focused `--case` cannot satisfy aggregate acceptance.
+`--phase w6` runs every required case by itself, at most `--jobs` at a time. Each case has its own cluster,
+ports and folder, so no case can depend on another and the order does not matter. `--order reversed` starts
+them backwards. `w6_default_hooks` starts last, waits for every worker slot and runs alone. A failed case
+stops no other. Each case writes its manifest next to the phase's, and the phase passes only if every case
+ran once, passed and cleaned up. A focused `--case` cannot satisfy aggregate acceptance.
 `--phase controls --case w6_controls` runs the four new exact-assertion controls. The
 [W6 report](../evidence/w6/report.md) records the final eleven-phase command, unchanged-base
 regressions, source protection and explicit limits.

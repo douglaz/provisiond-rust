@@ -1,5 +1,7 @@
 """OPS-27/29/30/33: reconciliation through real executables and independent effects."""
+import hashlib
 import json
+from pathlib import Path
 import time
 from w5 import admit, snapshot, external, orders, events, restore_resource
 
@@ -7,11 +9,11 @@ CASES=['w6_measurement','w6_positive','w6_empty','w6_delayed','w6_conflicting','
        'w6_startup','w6_operator','w6_delete','w6_delete_evidence','w6_episodes','w6_late_attach','w6_gone_reply','w6_exact',
        'w6_account','w6_delete_classification','w6_resolution_reply','w6_exit','w6_channels','w6_episode_order','w6_meter_edges','w6_default_hooks']
 
-def inventory_complete(manifest):
+def inventory_complete(manifest,required=CASES):
     inventories=[e for e in manifest.get('events',[]) if e.get('event')=='w6_inventory_complete']
     return (manifest.get('result')=='pass' and len(inventories)==1
-        and inventories[0]['required']==CASES and inventories[0]['observed']==CASES
-        and [r['test'] for r in manifest.get('scenarios',[]) if r['test'] in CASES]==CASES
+        and inventories[0]['required']==required and inventories[0]['observed']==required
+        and [r['test'] for r in manifest.get('scenarios',[]) if r['test'] in CASES]==required
         and all(r['result']=='pass' for r in manifest.get('scenarios',[]) if r['test'] in CASES)
         and any(e.get('event')=='cleanup_complete' and e.get('result')=='pass' for e in manifest.get('events',[])))
 
@@ -249,6 +251,10 @@ def operation_state(w,op):
       'episodes',COALESCE((SELECT jsonb_agg(to_jsonb(e)) FROM provisiond.episodes e WHERE e.machine_id=o.machine_id),'[]'),
       'deficiencies',COALESCE((SELECT jsonb_agg(to_jsonb(d) ORDER BY id) FROM provisiond.operator_deficiencies d WHERE d.machine_id=o.machine_id OR d.operation_id=o.id),'[]'),
       'meter',COALESCE((SELECT jsonb_agg(to_jsonb(m)) FROM provisiond.meter_totals m WHERE m.subject_id=o.machine_id),'[]')) FROM provisiond.operations o WHERE id='{op}'"""))
+
+def unobserved(state):
+    """OPS-32: an account pass may read a running machine again at any time, which moves only this date."""
+    return dict(state,machine={k:v for k,v in state['machine'].items() if k!='state_observed_at'})
 
 def create(w,suffix,*,tenant=None):
     if tenant is None:w.stop_engine()
@@ -758,12 +764,8 @@ def resolving(w):
     assert decisions,'held resolution statement has no traced operation'
     return decisions[-1]['operation']
 
-def resolution_reply(w):
-    _,_,op,hold=lost(w,'resolution-reply',search='normal')
-    eligible(w,op)
-    enumeration=w.h.root/'provider/hold-enumerate';enumeration.touch()
-    statement=w.h.proxy.arm('resolution=$4','send')
-    w.start_engine();hold.unlink()
+def held_resolution(w,op,statement):
+    """Hold the reply to op's resolution COMMIT, given an armed gate on resolution statements."""
     connection=statement.wait();passed=[]
     # An earlier scenario's pending operation can be eligible in this pass (its
     # wall-clock window); let it land and hold only this operation's COMMIT reply.
@@ -771,9 +773,18 @@ def resolution_reply(w):
         assert other not in passed,'foreign resolution statement repeated'
         passed.append(other);later=w.h.proxy.arm('resolution=$4','send')
         statement.release();statement=later;connection=statement.wait()
-    w.h.event('w6_resolution_reply_target',operation=op,passed=passed,session=connection['pid'])
+    w.h.event('w6_resolution_reply_target',operation=op,let_by=passed,session=connection['pid'])
     gate=w.h.proxy.arm('store COMMIT','commit_reply',session=connection['pid'])
     statement.release()
+    return connection,gate
+
+def resolution_reply(w):
+    _,_,op,hold=lost(w,'resolution-reply',search='normal')
+    eligible(w,op)
+    enumeration=w.h.root/'provider/hold-enumerate';enumeration.touch()
+    statement=w.h.proxy.arm('resolution=$4','send')
+    w.start_engine();hold.unlink()
+    connection,gate=held_resolution(w,op,statement)
     try:
         gate.wait();w.wait_status(op,'succeeded');before=snapshot(w,op)
         w.h.proxy.close_connection(connection,'resolution_reply_lost');gate.release()
@@ -1183,13 +1194,19 @@ SCENARIOS['w6_cleanup_pricing'] = cleanup_pricing
 from w6_extension import EXTENSION
 CASES[CASES.index('w6_cleanup_pricing'):CASES.index('w6_cleanup_pricing')]=list(EXTENSION)
 SCENARIOS.update(EXTENSION)
+from w6_meter import METER
+from w6_settlement import SETTLEMENT
+from w6_endings import ENDINGS
+from w6_payables import PAYABLES
+for added in (METER,SETTLEMENT,ENDINGS,PAYABLES):
+    CASES[CASES.index('w6_cleanup_pricing'):CASES.index('w6_cleanup_pricing')]=list(added)
+    SCENARIOS.update(added)
 from w6_repairs import REPAIRS
 CASES.insert(0,'w6_r1')
 CASES.extend(name for name in REPAIRS if name!='w6_r1')
 SCENARIOS.update(REPAIRS)
 from w6_continuation import CONTINUATION
-# The schema-2 fixtures replace only this invocation's schema while stopped.
-# Normal cases run first; each final migration case owns its independent reset.
+# The schema-2 fixtures replace their own database's schema while stopped.
 CASES.remove('w6_r7')
 CASES.extend(name for name in CONTINUATION if not name.startswith('w6_c2_'))
 CASES.append('w6_r7')
@@ -1199,7 +1216,6 @@ from w6_blocking import BLOCKING,deficiency_fields
 CASES[CASES.index('w6_r7'):CASES.index('w6_r7')]=list(BLOCKING)
 SCENARIOS.update(BLOCKING)
 from w6_final_repairs import FINAL_REPAIRS
-# F2 retains complete relevant state before E1 adds its large synthetic history.
 CASES[CASES.index(next(iter(BLOCKING))):CASES.index(next(iter(BLOCKING)))]=list(FINAL_REPAIRS)
 SCENARIOS.update(FINAL_REPAIRS)
 from w6_retired_targets import RETAINED_TARGETS
@@ -1219,25 +1235,44 @@ from w6_startup import STARTUP
 CASES[CASES.index('w6_r7'):CASES.index('w6_r7')]=list(STARTUP)
 SCENARIOS.update(STARTUP)
 
-def w6(h,case=None,defect=None):
+ORDERS={'listed':1,'reversed':-1}
+
+def run_cases(h,order):
+    """Every case in a cluster of its own, started in `order`. No case can leave another anything."""
+    from runner import children
+    # The parent starts nothing itself: give its ports and worker slot to the cases.
+    for port in list(h.port_reservations):h.release_port(port)
+    h.release_slot();h.release_slot=lambda:None
+    # default_hooks waits until it holds every worker slot. Last, it keeps no worker idle meanwhile.
+    jobs=[];selected=sorted(CASES[::ORDERS[order]],key=lambda name:name=='w6_default_hooks')
+    for name in selected:
+        path=h.evidence.with_name(f'{h.evidence.stem}-{name}.json') if h.evidence else h.root/f'{name}.json'
+        path.unlink(missing_ok=True)
+        jobs.append((['python3','tests/postgres/harness.py','--phase','w6','--case',name,'--seed',str(h.seed),'--evidence',str(path)],path,h.env))
+    results=dict(zip(selected,children(jobs),strict=True));failed=[]
+    for name in CASES:
+        result=results[name]
+        path=Path(result['path']);data=path.read_bytes() if path.exists() else b'{}';manifest=json.loads(data)
+        complete=result['exit_status']==0 and inventory_complete(manifest,[name])
+        h.event('w6_case_result',case=name,complete=complete,sha256=hashlib.sha256(data).hexdigest(),**result)
+        h.results.append(dict(test=name,result='pass' if complete else 'fail',**({} if complete else dict(
+            exit_status=result['exit_status'],reasons=[r for r in manifest.get('scenarios',[]) if r['result']!='pass']))))
+        if not complete:failed.append(name)
+    assert not failed,f'W6 cases failed, or left their inventory or cleanup incomplete: {failed}'
+    h.event('w6_inventory_complete',required=CASES,observed=[r['test'] for r in h.results if r['test'] in CASES])
+
+def w6(h,case=None,defect=None,order='listed'):
     global eventually,http
     from harness import eventually
     from workflow import Workflow,http
-    h.config['w6']=dict(required_scenarios=CASES,selected_case=case,defect=defect,
+    h.config['w6']=dict(required_scenarios=CASES,selected_case=case,defect=defect,order=order,
         negative_seconds=60,clock='real UTC; explicit per-operation fixture age controls recorded',
         recovery_incidents='not run (W7)')
+    if not case:return run_cases(h,order)
     w=Workflow(h,defect=defect,operator=True)
     try:
-        for name in ([case] if case else CASES):
-            w.case=name
-            if name=='w6_default_hooks':
-                # The unchanged 20 s resolution-search witness failed under
-                # parallel load; retain this cluster and lease while alone.
-                with h.exclusive_history():SCENARIOS[name](w)
-            else:SCENARIOS[name](w)
-            h.results.append(dict(test=name,result='pass'))
-        expected=[case] if case else CASES
-        observed=[r['test'] for r in h.results if r['test'] in CASES]
-        assert observed==expected,'W6 required scenario inventory incomplete or duplicated'
-        h.event('w6_inventory_complete',required=expected,observed=observed)
+        w.case=case
+        SCENARIOS[case](w)
+        h.results.append(dict(test=case,result='pass'))
+        h.event('w6_inventory_complete',required=[case],observed=[case])
     finally:w.close()

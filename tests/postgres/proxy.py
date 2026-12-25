@@ -19,6 +19,20 @@ def receive(sock, count):
     return data
 
 
+def bound_values(body):
+    """The parameter values of one Bind message, whose layout is portal, statement, format
+    codes, then values."""
+    offset=body.index(b'\0')+1;offset=body.index(b'\0',offset)+1
+    formats=struct.unpack('!H',body[offset:offset+2])[0];offset+=2+2*formats
+    count=struct.unpack('!H',body[offset:offset+2])[0];offset+=2
+    values=[]
+    for _ in range(count):
+        size=struct.unpack('!i',body[offset:offset+4])[0];offset+=4
+        assert size>=0
+        values.append(body[offset:offset+size]);offset+=size
+    return values
+
+
 class Gate:
     def __init__(self, pattern, direction):
         self.pattern, self.direction = pattern, direction
@@ -75,6 +89,8 @@ class Proxy:
         # Opt-in F1 evidence: only the named machine's gone-write timestamp,
         # never general parameters or authentication payloads.
         self.exit_stop_machine = None
+        # Opt-in PRV-41 evidence: name the account of each status read that precedes a request.
+        self.status_reads = False
         self.spawn(self.accept)
 
     def spawn(self, fn, *args):
@@ -180,24 +196,19 @@ class Proxy:
                         return
                 if (tag==b'B' and self.exit_stop_machine is not None and
                     c['query'].startswith("UPDATE provisiond.machines SET state='deleted',state_observed_at=")):
-                    # Bind: portal, statement, format codes, parameter values.
-                    offset=body.index(b'\0')+1;offset=body.index(b'\0',offset)+1
-                    formats=struct.unpack('!H',body[offset:offset+2])[0];offset+=2+2*formats
-                    count=struct.unpack('!H',body[offset:offset+2])[0];offset+=2
+                    values=bound_values(body);count=len(values)
                     # LDG-38: the meter stop shares the observation parameter in
                     # the original write and has its own parameter in the clipped write.
                     stop_assignment=f',meter_stopped_at=${count}::text::timestamptz,'
                     assert count in (2,3) and stop_assignment in c['query'],'unexpected gone-write parameters'
-                    values=[]
-                    for _ in range(count):
-                        size=struct.unpack('!i',body[offset:offset+4])[0];offset+=4
-                        assert size>=0
-                        values.append(body[offset:offset+size]);offset+=size
                     if values[0].decode()==self.exit_stop_machine:
                         instant=values[-1].decode()
                         assert len(instant)<=64 and 'T' in instant
                         self.h.event('w6_exit_stop_input',machine=self.exit_stop_machine,
                                      observed_at=instant,session=c['pid'])
+                if tag==b'B' and self.status_reads and c['query'].startswith(
+                        'SELECT status FROM provisiond.provider_account_status WHERE provider_account=$1'):
+                    self.h.event('account_status_read',account=bound_values(body)[0].decode(),session=c['pid'])
                 try:
                     c['server'].sendall(tag+length+body)
                 except OSError:

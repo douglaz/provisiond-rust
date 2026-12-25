@@ -6,7 +6,7 @@ from pathlib import Path
 from harness import eventually
 from workflow import http, PARAMETERS
 from w5 import admit, snapshot, external, events
-from w6_repairs import trace, marked
+from w6_repairs import trace, marked, sent_before_stop, watch_sends
 
 
 def dedicated_account(w,account):
@@ -203,7 +203,7 @@ def ordinary_auth(w,site):
     t,_,op=admit(w,'ordinary-auth-'+site.strip('/'))
     w.provider_control(mode='normal',authentication_fault=dict(account=account,path=site,operation=op))
     original=snapshot(w,op)
-    before=len(w.external()['events']);p=w.start_engine()
+    before=len(w.external()['events']);start=watch_sends(w);p=w.start_engine()
     eventually(lambda:any(e['stage']=='authentication_rejected' and e['command']==op and e['path']==site for e in w.external()['events'][before:]))
     eventually(lambda:w.status(op) in ('succeeded','needs_reconciliation'))
     time.sleep(2.3);w.stop_engine()
@@ -213,7 +213,7 @@ def ordinary_auth(w,site):
     assert failed and not failed[0].get('resolution') and failed[0]['command']==op
     assert state=='credentials_rejected' and len(failed)==1,'C4 PRV-41 ordinary '+site+' rejects credential durably'
     index=observed.index(failed[0])
-    assert not any(e['stage']=='request_received' and e['account']==account for e in observed[index+1:])
+    sent_before_stop(w,account,start,p,observed)
     assert any(e['stage']=='request_received' and e['account']=='sim-b' for e in observed[index+1:])
     final=snapshot(w,op);one_purchase(w,op)
     channel=next(e['value']['channel'] for e in observed if e['stage']=='resource_created' and e['command']==op)

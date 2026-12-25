@@ -8603,3 +8603,22 @@ of an earlier milestone. A tenant can now keep a late-attached machine by fundin
   balance would be reserved for nothing.
 - **Second reservations.** The unique index `commitment_machine_open` refuses the second open one
   whichever path writes it.
+
+### D-129. Test builds optimize the login key derivation
+
+**STO-55, D-119.** Every new database connection derives a key for the SCRAM login: 4096 rounds of
+SHA-256. In an unoptimized build that is 41 to 45 ms of processor time a connection, and 0.8 to
+1.0 ms in a release build. A checkout that opens its connection pays it inside the 250 ms bound, and
+several components open connections at once when an engine starts.
+
+- **What was seen.** In one refused engine startup of a W6 run, 200 of the 250 ms passed between the
+  start of the connection and the server's confirmation of the session. No connection check had begun.
+- **Decision.** The `dev` profile builds `postgres-protocol` and `sha2` at `opt-level = 3`. The
+  derivation then takes 0.7 to 0.8 ms. `postgres-protocol` alone gave 18 to 44 ms.
+- **What does not change.** The 250 ms bound, the checks, the crates' versions and source, and
+  release builds. The profile also covers `cargo build` in the quick start of the README.
+- **What remains.** A primary that takes longer than the bound to flush its log still refuses the
+  checkout (D-119). That is the disk, and the specified refusal. `pvr-erey` stays open for it.
+
+Measured with Rust 1.97.1 on a loaded machine, by timing `ScramSha256::update` of `postgres-protocol`
+against a fixed server message.
