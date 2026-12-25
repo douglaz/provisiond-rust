@@ -73,8 +73,9 @@ def charges(w, op):
 
 
 def parked(w, op):
-    """LDG-67: whether the create still parks both, for its resolution to settle."""
-    return w.h.sql(f"SELECT count(*) FROM provisiond.pending_order_obligations WHERE operation_id='{op}'") == '1'
+    """LDG-67: the native cost of each, while the create still parks both for its resolution to settle."""
+    amounts = w.h.sql(f"SELECT setup_fee->>'native_minor',first_unit->>'native_minor' FROM provisiond.pending_order_obligations WHERE operation_id='{op}'")
+    return tuple(map(int, amounts.split('|'))) if amounts else None
 
 
 def order_requests(w, op):
@@ -90,6 +91,7 @@ def reservation(w):
     from w6 import eligible, operation_state
     hour = w.offer
     unit = lambda seconds, floor: dict(billing_unit=dict(seconds=seconds, native_floor=floor))
+    others = set()
     for name, change, sats, use in (('hour', {}, UNIT, USE), ('floor', unit(3600, '0.05'), 55, USE), ('none', unit(0, None), 0, USE),
                                     ('free', dict(unit(3600, None), recurring_price='0.00'), 0, 0)):
         sell(w, dict(hour, **change))
@@ -100,6 +102,8 @@ def reservation(w):
             asker = funded(w, 'unit-asker-' + name)
             body = dict(w.create_body(asker), runway_seconds=36000, max_commitment_sats=1)
             needed = w.request('POST', '/v1/machines', body, asker, 'unit-asker-' + name, status=400)['error']['details']['required_sats']
+            others.add(needed - sats)
+            assert len(others) == 1, ('only the unit differs', name, others)
             poor = funded(w, 'unit-unpaid-' + name, needed - sats)
             journal = len(w.external()['events'])
             error = w.request('POST', '/v1/machines', dict(w.create_body(poor), runway_seconds=36000, max_commitment_sats=needed),
@@ -205,14 +209,14 @@ def accepted(w):
     set_rate(w, 10)
 
 
-def losses(w, tenant, op, subject):
+def losses(w, tenant, op, subject, unit=1):
     """LDG-66/67, STO-37: two records of the operator's own, at the rate in force when they opened."""
     from w6 import operation_state
     state = operation_state(w, op)
     rows = {d['cause']: d for d in state['deficiencies']}
     assert set(rows) == {'unrecoverable_setup_fee', 'unrecoverable_first_unit'} and len(state['deficiencies']) == 2, rows
     assert len({d['idempotency_key'] for d in rows.values()}) == 2 and not state['ledger'] and not parked(w, op)
-    for cause, native in (('unrecoverable_setup_fee', 2), ('unrecoverable_first_unit', 1)):
+    for cause, native in (('unrecoverable_setup_fee', 2), ('unrecoverable_first_unit', unit)):
         d = rows[cause]
         assert (d['native_minor'], d['currency'], d['rate_num'], d['rate_den'], d['absorbed_seconds'], d['clamped_sats']) == (
             native, 'USD', 20, 1, 0, None), d
@@ -225,13 +229,14 @@ def unsettled(w):
     from w6 import eligible, operation_state, operator, proof
     operation = lambda state: ('operation', state['operation']['id'])
 
-    def ordered(name, **evidence):
+    def ordered(name, native=1, unit=UNIT, **evidence):
+        required = FEE + unit + USE
         tenant, _, op = admit(w, 'unsettled-' + name)
-        assert charges(w, op) == (FEE, UNIT) and available(w, tenant) == CREDIT - RESERVED
+        assert charges(w, op) == (FEE, unit) and available(w, tenant) == CREDIT - required
         ambiguous(w, op, **evidence)
         state = operation_state(w, op)
-        assert parked(w, op) and charges(w, op) == (FEE, UNIT) and available(w, tenant) == CREDIT - RESERVED
-        assert [c['reserved_sats'] for c in state['commitments']] == [RESERVED] and not state['ledger'] and not state['deficiencies']
+        assert parked(w, op) == (2, native) and charges(w, op) == (FEE, unit) and available(w, tenant) == CREDIT - required
+        assert [c['reserved_sats'] for c in state['commitments']] == [required] and not state['ledger'] and not state['deficiencies']
         return tenant, op, lambda: (operation_state(w, op), available(w, tenant))
 
     def aged(op):
@@ -271,12 +276,15 @@ def unsettled(w):
     losses(w, tenant, op, operation)
     assert available(w, tenant) == CREDIT
 
-    # Abandoned by the operator.
+    # Abandoned by the operator. The unit costs the offer's floor.
     set_rate(w, 10)
-    tenant, op, _ = ordered('abandoned', search='incomplete')
+    usual = w.offer
+    sell(w, dict(usual, billing_unit=dict(seconds=3600, native_floor='0.05')))
+    tenant, op, _ = ordered('abandoned', 5, 55, search='incomplete')
+    sell(w, usual)
     set_rate(w, 20)
     operator(w, f'/v1/operations/{op}/actions/resolve', dict(resolution='abandoned', operator_ref='unsettled'), 'unsettled-abandoned')
-    assert losses(w, tenant, op, operation)['operation']['resolution'] == 'abandoned' and available(w, tenant) == CREDIT
+    assert losses(w, tenant, op, operation, 5)['operation']['resolution'] == 'abandoned' and available(w, tenant) == CREDIT
 
     # Resolved observed after the reservation was released. The losses are the operator's, and the
     # wind-down reservation opened beside them pays for neither.
@@ -286,7 +294,7 @@ def unsettled(w):
     w.start_engine()
     eventually(lambda: operation_state(w, op)['commitments'][0]['state'] == 'closed')
     w.stop_engine()
-    assert w.status(op) == 'needs_reconciliation' and parked(w, op) and available(w, tenant) == CREDIT
+    assert w.status(op) == 'needs_reconciliation' and parked(w, op) == (2, 1) and available(w, tenant) == CREDIT
     set_rate(w, 20)
     proof(w, op, search='normal')
     hold = w.control / 'hold-step-101'

@@ -5,11 +5,12 @@ past fixes the length of an increment, so each expected amount is exact."""
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 import json
+from math import ceil
 import re
 
 from harness import eventually
 from w5 import events
-from w6_extension import at, buy, mark, priced, usage
+from w6_extension import at, buy, mark, priced, seconds, usage
 from w6_settlement import DECREMENT, kill_at
 
 FIFTH = Fraction(1, 5)
@@ -55,9 +56,11 @@ def charged(before, after, *expected):
     entries = usage(after)[len(usage(before)):]
     assert [(-e['amount_sats'], at(e['increment_end'])) for e in entries] == list(expected), entries
     for entry in entries:
-        end = at(entry['increment_end'])
-        key = f"usage:machine:{entry['machine_id']}:{entry['billing_period']}:{end:%Y-%m-%dT%H:%M:%S.%f}Z"
-        assert entry['idempotency_key'] == key, entry
+        key = f"usage:machine:{entry['machine_id']}:{entry['billing_period']}:"
+        assert entry['idempotency_key'].startswith(key), entry
+        # The engine's clock reads nanoseconds. The key drops them and PostgreSQL rounds them.
+        ends = at(entry['idempotency_key'].removeprefix(key))
+        assert abs(ends - at(entry['increment_end'])) <= timedelta(microseconds=1), entry
     (old,), (new,) = before['commitments'], after['commitments']
     if new['state'] == 'open':
         assert (new['reserved_sats'], new['version']) == (
@@ -70,7 +73,7 @@ def credits(state):
 
 def increments(w):
     """CNF-160, CNF-161, CNF-216, CNF-235, CNF-262, CNF-304."""
-    from w6 import deletion, operation_state
+    from w6 import deletion, operation_state, proof
     h = w.h
     usual = "UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{\"margin_bps\":%d,\"meter_seconds\":%d}'"
     hold = w.control / 'hold-meter'
@@ -81,7 +84,7 @@ def increments(w):
     with priced(w, price='0.72'):
         steady_rate(w)
         w.start_engine()
-        names = ('gone', 'ticked', 'posted', 'rounded', 'resumed', 'straddles', 'neighbour', 'stopped', 'period',
+        names = ('gone', 'ahead', 'ticked', 'posted', 'rounded', 'resumed', 'straddles', 'neighbour', 'stopped', 'period',
                  'decrement', 'total', 'clamped', 'raced')
         bought = {name: buy(w, 'meter-' + name, sats=2 * RESERVED) for name in names}
         w.stop_engine()
@@ -109,9 +112,25 @@ def increments(w):
         w.stop_engine()
         hold.unlink()
 
+        # CNF-161: accepting a cancellation that takes effect in half an hour charges nothing ahead of time.
+        half, started = timedelta(minutes=30), datetime.now(timezone.utc).replace(microsecond=0)
+        begun = max(started - half, started.replace(day=1, hour=0, minute=0, second=0))
+        tenant, op, machine = bought['ahead']
+        before = meter(w, op, begun, started + half)
+        accepted = deletion(w, tenant, machine, 'meter-delete-ahead')
+        proof(w, accepted, delete='acceptance_not_applied')
+        w.start_engine()
+        w.wait_status(accepted, 'needs_reconciliation')
+        assert books(now['ahead']()) == books(before)
+        w.provider_control(remove_resource=before['machine']['external_id'])
+        state = eventually(lambda: (lambda s: s if s['machine']['state'] == 'deleted' else None)(now['ahead']()))
+        used = seconds(begun, mark(state))
+        assert started <= mark(state) == at(state['machine']['meter_stopped_at']) < started + half
+        charged(before, state, (ceil(used * FIFTH), mark(state)))
+        w.stop_engine()
+
         # With one, the gone write changes nothing. CNF-160: so does a repeat of an increment that posted
         # nothing, and of one that posted an entry and would now round to nothing.
-        started = {}
         for name, length, credit, debit, left in (('ticked', 240, '0/1', 48, 0), ('posted', 2, '0/1', 1, Fraction(3, 5)),
                                                   ('rounded', 4, '4/5', 0, 0)):
             end = ten + timedelta(seconds=length)
@@ -156,14 +175,17 @@ def increments(w):
         before = {name: meter(w, bought[name][1], month - side, month + side) for name in ('straddles', 'neighbour')}
         # CNF-161: a machine powered off for the whole month before that, and until now.
         before['stopped'] = meter(w, bought['stopped'][1], previous)
+        hold.touch()
         w.start_engine()
+        eventually(lambda: now['stopped']()['machine']['state'] == 'stopped')
+        assert books(now['stopped']()) == books(before['stopped'])
+        hold.unlink()
         for name in ('straddles', 'neighbour'):
             state = reached(name, month + side)
             charged(before[name], state, (7, month), (7, month + side))
             assert [e['billing_period'] for e in usage(state)] == [f'{previous:%Y-%m}', f'{month:%Y-%m}']
             assert credits(state) == {f'{previous:%Y-%m}': Fraction(4, 5), f'{month:%Y-%m}': Fraction(4, 5)}
         state = eventually(lambda: (lambda s: s if mark(s) > month else None)(now['stopped']()))
-        assert state['machine']['state'] == 'stopped'
         whole = sum(-e['amount_sats'] for e in usage(state) if e['billing_period'] == f'{previous:%Y-%m}')
         assert whole == (month - previous).days * 86400 * FIFTH, whole
         w.stop_engine()

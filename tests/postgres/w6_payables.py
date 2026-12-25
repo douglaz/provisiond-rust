@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 
 from harness import eventually
+from w6_extension import buy
 from workflow import http
 
 ACCOUNT = '/v1/provider-accounts/sim-a'
@@ -19,6 +20,8 @@ PAYMENT = dict(INVOICE, kind='payment', amount_minor=4200, provider_ref='payment
 def recording(w):
     from w6 import operator
     h = w.h
+    w.start_engine()
+    buy(w, 'billing')
     w.stop_engine()
     rows = lambda: {r['id']: r for r in json.loads(h.sql("SELECT COALESCE(jsonb_agg(to_jsonb(b)),'[]') FROM provisiond.provider_billing b"))}
     receipts = lambda: json.loads(h.sql("SELECT COALESCE(jsonb_object_agg(key,response_body),'{}') FROM provisiond.idempotency_records WHERE resource_kind='provider_billing'"))
@@ -27,6 +30,7 @@ def recording(w):
         (SELECT md5(COALESCE(jsonb_agg(to_jsonb(l) ORDER BY l.id),'[]')::text) FROM provisiond.ledger_entries l),
         (SELECT md5(COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.id),'[]')::text) FROM provisiond.commitments c)"""), len(w.external()['events']))
     untouched = others()
+    assert h.sql("SELECT count(*) FROM provisiond.commitments WHERE state='open'") != '0'
 
     def record(key, body, status=200, path=RECORD):
         return operator(w, path, body, key, status)

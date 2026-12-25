@@ -54,7 +54,7 @@ def exhausted(w):
     from w6 import deletion, operation_state, proof
     h = w.h
     with priced(w, price=PRICE):
-        hold, barrier = w.control / 'hold-step-102', h.root / 'provider/hold-reconciliation'
+        hold, barriers = w.control / 'hold-step-102', [h.root / 'provider' / name for name in ('hold-reconciliation', 'hold-enumerate')]
         hold.touch()
         w.start_engine()
         tenant, machine = spend(w, 'history')
@@ -81,15 +81,17 @@ def exhausted(w):
         assert w.status(other) == 'queued' and w.status(op) == 'running'
         second_episode(w, machine)
 
-        # CNF-159: like any cancel, it can lose its reply.
-        barrier.touch()
+        # CNF-159: like any cancel, it can lose its reply. Neither a read nor a listing settles it meanwhile.
+        for barrier in barriers:
+            barrier.touch()
         proof(w, op, delete='drop_reply')
         hold.unlink()
         w.wait_status(op, 'needs_reconciliation')
         lost = history()[op]
         assert (lost['status'], lost['requested_by'], lost['system_reason']) == ('needs_reconciliation', 'system', 'exhausted'), lost
         assert operation_state(w, op)['machine']['state'] != 'deleted'
-        barrier.unlink()
+        for barrier in barriers:
+            barrier.unlink()
         eventually(lambda: h.sql(f"SELECT state FROM provisiond.machines WHERE id='{machine}'") == 'deleted', 40)
         w.stop_engine()
         state = operation_state(w, op)
