@@ -1,5 +1,6 @@
 """OPS-49/STO-7: real COMMIT wait attribution, completion and stop precedence."""
 import time
+from workflow import commit_owner
 from w5 import admit, events, external, healthy_standby, orders, pause_dispatch, publish_control, reaped, snapshot, successor, trace, unchanged
 
 
@@ -58,7 +59,7 @@ def accounting(w, mode):
             commit=h.proxy.arm('store COMMIT','send',session=pid)
             statement.release();commit.wait();pause_standby(h);paused=True;commit.release()
             eventually(lambda:h.sql(f"SELECT count(*) FROM pg_stat_activity WHERE pid={pid} AND state='active' AND wait_event='SyncRep'")=='1')
-            owner=[e for e in events(p,'commit_possible_dispatch') if e['session']==pid][-1]['owner']
+            owner=commit_owner(h,p,pid)
             eventually(lambda:any(e.get('owner')==owner and e.get('matching') for e in events(p,'commit_observer_sample')))
             started=time.monotonic()
             if mode=='stop':
@@ -83,7 +84,7 @@ def accounting(w, mode):
             resume_standby(h);paused=False
         else:statement.release()
         reply.wait()
-        owner=[e for e in events(p,'commit_possible_dispatch') if e['session']==pid][-1]['owner']
+        owner=commit_owner(h,p,pid)
         stored=snapshot(w,op);provider=external(w,op)
         assert stored['operation']['status']=='succeeded' and len(orders(w,op))==1
         if mode in ('reply','mixed','unavailable','mismatch'):
@@ -204,7 +205,7 @@ def failure_run(w,saturation=False):
         reply=h.proxy.arm('store COMMIT','commit_reply',session=pid)
         commit=h.proxy.arm('store COMMIT','send',session=pid)
         statement.release();commit.wait();pause_standby(h);paused=True;commit.release()
-        owner=[e for e in events(p,'commit_possible_dispatch') if e['session']==pid][-1]['owner']
+        owner=commit_owner(h,p,pid)
         def matching():
             return [e for e in events(p,'commit_observer_sample') if e['owner']==owner and e['matching']]
         eventually(lambda:len(matching())>=4 and matching()[-1]['sent_us']-matching()[0]['received_us']>40_000)

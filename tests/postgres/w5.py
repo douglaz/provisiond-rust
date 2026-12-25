@@ -257,6 +257,7 @@ def admission_reply(w):
     """API-11/12: acknowledged admission, actual HTTP loss, same operation."""
     from w4_regressions import funded
     from harness import eventually
+    from workflow import commit_owner
     t=funded(w,'w5-admission-reply');body=w.create_body(t);key='w5-http-lost'
     hold=w.control/'hold-http-response';hold.touch();correlation='w5-admission-reply'
     insert=w.h.proxy.arm(ADMISSION_INSERT,'send')
@@ -268,7 +269,7 @@ def admission_reply(w):
         gate=w.h.proxy.arm('store COMMIT','send',session=pid)
         insert.release()
         assert gate.wait() is admission
-        owner=[e for e in events(w.api,'commit_possible_dispatch') if e['session']==pid][-1]['owner']
+        owner=commit_owner(w.h,w.api,pid)
         gate.release()
         eventually(lambda:any(e.get('correlation_id')==correlation and e.get('status')==202 for e in events(w.api,'http_response_held')))
         assert any(e.get('owner')==owner and e.get('session')==pid and e.get('outcome')=='acknowledged'
@@ -294,6 +295,7 @@ def admission_reply(w):
 def claim_reply(w):
     """ENG-03/OPS-49/15: learn nothing from lost claim acknowledgement."""
     from harness import eventually
+    from workflow import commit_owner
     t,body,op=admit(w,'w5-claim-reply');h=w.h
     claim=h.proxy.arm("SET status='running',claim_number=claim_number+1",'send')
     reply=None
@@ -303,8 +305,8 @@ def claim_reply(w):
         stored=snapshot(w,op)
         assert stored['operation']['status']=='running' and stored['operation']['claim_number']==1
         assert stored['operation']['about_to_order_at'] is None and not external(w,op)
-        owner=[e for e in events(p,'commit_possible_dispatch') if e['session']==pid][-1]
-        h.event('w5_claim_reply_loss_activated',operation=op,claim=1,session=pid,owner=owner['owner'],committed=True,worker_registered=False)
+        owner=commit_owner(h,p,pid)
+        h.event('w5_claim_reply_loss_activated',operation=op,claim=1,session=pid,owner=owner,committed=True,worker_registered=False)
         attempts=len(events(p,'claim_attempt_started'))
         h.proxy.close_connection(connection,'w5_claim_reply_lost');reply.release();reaped(w,p)
         assert len(events(p,'claim_attempt_started'))==attempts
@@ -388,8 +390,11 @@ def settlement_blocked(w):
     from harness import eventually
     t,body,op=admit(w,'w5-settlement-blocked');h=w.h
     gate=h.proxy.arm('SET status=$3,result=','send');again=None
+    listing=h.root/'provider/hold-enumerate'
     try:
         p=w.start_engine();connection=gate.wait()
+        # OPS-32: no machine is recorded yet. No account pass may read it again before its date is compared.
+        listing.touch()
         assert any(e.get('operation')==op for e in events(p,'execute_returned'))
         pause_dispatch(w,p)
         verified=[e for e in events(p,'provider_verified') if e.get('operation')==op];assert len(verified)==1
@@ -403,7 +408,7 @@ def settlement_blocked(w):
         h.event('w5_settlement_retry_activated',operation=op,failed_session=connection['pid'],repeat_session=repeat['pid'],final_outcome=verified[0],attempts=2,release_evidence='w5_failed_attempt_release')
         again.release();w.wait_status(op,'succeeded')
         eventually(lambda:any(e.get('operation')==op for e in events(p,'settlement_finished')))
-        w.stop_engine();after=snapshot(w,op)
+        w.stop_engine();listing.unlink();after=snapshot(w,op)
         assert external(w,op)==evidence and len(orders(w,op))==1
         from datetime import datetime
         assert datetime.fromisoformat(after['machines'][0]['state_observed_at'])==datetime.fromisoformat(verified[0]['state_observed_at'])
@@ -412,6 +417,7 @@ def settlement_blocked(w):
         assert unchanged(w,op,after) and external(w,op)==evidence and len(orders(w,op))==1
         trace(w,op,'known outcome; settlement transport fails before COMMIT',whole_transaction_repeat=True,no_provider_or_verification_repeat=True)
     finally:
+        listing.unlink(missing_ok=True)
         gate.release()
         if again:again.release()
         path=w.control/'hold-dispatch'
@@ -633,7 +639,7 @@ def retained_checkouts(w):
     from harness import eventually
     from scenarios import pause_standby,resume_standby
     from w4_regressions import funded
-    from workflow import http
+    from workflow import commit_owner, http
     h=w.h;t=funded(w,'w5-retained');body=w.create_body(t);key='w5-retained-key';correlation='w5-retained'
     # D-93 reserves one request slot in each pool alongside periodic slots.
     # Establish a checked read connection before the pause. Any checked session
@@ -645,7 +651,7 @@ def retained_checkouts(w):
     try:
         conn=socket_request(w,t,body,key,correlation)
         connection=gate.wait();pid=connection['pid']
-        owner=[e for e in events(w.api,'commit_possible_dispatch') if e['session']==pid][-1]['owner']
+        owner=commit_owner(w.h,w.api,pid)
         admitted_sessions={e['session'] for e in events(w.api,'session_admitted')}
         pause_standby(h);paused=True;gate.release()
         eventually(lambda:h.sql(f"SELECT count(*) FROM pg_stat_activity WHERE pid={pid} AND wait_event='SyncRep'")=='1')

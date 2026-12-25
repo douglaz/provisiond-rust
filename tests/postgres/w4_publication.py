@@ -5,7 +5,7 @@ import time
 from harness import eventually
 from scenarios import pause_standby, resume_standby
 from w4_regressions import funded
-from workflow import PARAMETERS, http, trace_events
+from workflow import PARAMETERS, commit_owner, http, trace_events
 
 
 def state(w,op):
@@ -192,8 +192,7 @@ def lock_dispatch_arm(w,mode):
         assert pid!=lock_pid and p.poll() is None
         commit=h.proxy.arm('COMMIT /* store COMMIT */','send',session=pid);gates.append(commit)
         selection.release();commit.wait()
-        owners=[e for e in current('commit_possible_dispatch') if e['session']==pid]
-        owner=owners[-1]['owner']
+        owner=commit_owner(h,p,pid)
         assert state(w,active)['status']=='running'
         assert not operation_events(w,active) or not any(e['stage']=='accepted' for e in operation_events(w,active))
         reply=None;record=None
