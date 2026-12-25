@@ -181,7 +181,9 @@ evidence under the private harness root.
 `python3 tools/evidence_compiler.py run --scenario ID` runs scenarios of `tools/evidence_scenarios.json` on a
 clean commit and writes their records and one manifest under `evidence/runs/`. It needs the same three
 `PROVISIOND_HARNESS_*` variables as the harness. `--jobs N` runs N scenarios at a time, each with its own
-share of the ports up to 25999. If one scenario is refused, no manifest is written.
+share of the ports up to 25999. Each builds about 3 GB below `PROVISIOND_HARNESS_ROOT`, which counts as
+memory when that is memory-backed: three at a time fit in 16 GB with `CARGO_INCREMENTAL=0`. If one scenario
+is refused, no manifest is written.
 
 ## Focused phases and cases
 
