@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import unittest.mock
 
@@ -1976,6 +1977,16 @@ class RecordedRuns(RepoCase):
         # The guard library's build script refuses to rebuild without its toolchain.
         for _, env in executor.calls:
             self.assertEqual(env.get("PROVISIOND_LEAN_TOOLCHAIN"), "/example-toolchain")
+
+    def test_scenarios_run_at_a_time_have_their_own_ports_and_keep_their_order(self) -> None:
+        both = threading.Barrier(2, timeout=30)
+        executor = FakeExecutor(self, side_effect=both.wait)
+        data = json.loads(self.run_scenarios(executor, jobs=2).read_text())
+        self.assertEqual([entry["scenario_id"] for entry in data["entries"]], [ISOLATION, CANARY])
+        self.assertEqual(sorted((env["PROVISIOND_HARNESS_PORT_BASE"], env["PROVISIOND_HARNESS_PORT_LIMIT"])
+                                for _, env in executor.calls), [("25500", "25750"), ("25750", "26000")])
+        for jobs in (0, 26):
+            self.refused("invalid_arguments", self.run_scenarios, executor, jobs=jobs)
 
     def test_recording_masks_loopback_and_keeps_exact_command_rules(self) -> None:
         from copy import deepcopy
