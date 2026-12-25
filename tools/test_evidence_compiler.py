@@ -2831,10 +2831,9 @@ class RecordedRuns(RepoCase):
         declared = {name: [(facts["command"], facts["error"]) for facts in scenario.allowed.get(
             (None, "client_observation", "message.ok", "false"), ())] for name, scenario in scenarios.items()}
         declared = {name: replies for name, replies in declared.items() if replies}
-        # W5 has a probe too, but reads no refusal from it.
         self.assertEqual({name: len(replies) for name, replies in declared.items()}, {
             COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 11, "startup_lock_loss": 5, ISOLATION: 2,
-            "single_row_claim_race": 4, "meter_edges": 1})
+            "single_row_claim_race": 4, "meter_edges": 1, "create_interruptions": 1})
         # Each fragment comes from the product, its dependencies or PostgreSQL.
         source = "".join(path.read_text() for folder in ("src/store", "src/engine.rs") for path in (
             sorted((ROOT / folder).glob("*.rs")) or [ROOT / folder]))
@@ -2872,11 +2871,6 @@ class RecordedRuns(RepoCase):
             commands, errors = ({pair[at] for pair in every} for at in (0, 1))
             for pair in {(command, error) for command in commands for error in errors} - set(replies):
                 self.refused("failed_verdict", self.records_of, name, raw(reply(*pair)))
-        run = self.harness_run("create_interruptions")
-        for pair in every:
-            self.refused("failed_verdict", self.records_of, "create_interruptions", self.raw_run(
-                "create_interruptions", record={**run, "events": [
-                    {"event": "client_observation", "probe": 0, "message": reply(*pair)}, *run["events"]]}))
 
     def test_every_declared_failure_binds_facts_beside_it(self) -> None:
         unbound = []

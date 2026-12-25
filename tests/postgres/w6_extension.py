@@ -88,7 +88,6 @@ def exhaustion(w):
     """LDG-13/14/16/33/65, OPS-39/41, STO-54, CNF-100."""
     from w6 import operation_state
     h = w.h
-    routed = 'SELECT count(*) FROM provisiond.exhausted_machines'
     with priced(w):
         w.start_engine()
         spent = [buy(w, 'spent-' + name, 40) for name in ('running', 'stopped')]
@@ -106,13 +105,16 @@ def exhaustion(w):
         reply.unlink()
         w.wait_status(undated, 'succeeded')
         machines = ','.join(f"'{m}'" for _, _, m in spent)
+        # Earlier cases of the phase leave their own machines and episodes in the same database.
+        own = f"WHERE machine_id IN ({machines},(SELECT machine_id FROM provisiond.operations WHERE id='{undated}'))"
+        routed = f'SELECT count(*) FROM provisiond.exhausted_machines {own}'
 
         # LDG-16/65: with no rate the date passes and the sweep routes nothing.
         eventually(lambda: h.sql(f"SELECT bool_and(runway_until<=clock_timestamp()) FROM provisiond.machines WHERE id IN ({machines})") == 't', 60)
         seen = len(events(w.engine, 'resolution_sweep_complete'))
         eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) >= seen + 2)
         w.stop_engine()
-        assert h.sql(routed) == '0' and h.sql('SELECT count(*) FROM provisiond.episodes') == '0'
+        assert h.sql(routed) == '0' and h.sql(f'SELECT count(*) FROM provisiond.episodes {own}') == '0'
 
         # STO-54: a restore's grace freezes the sweep until it ends.
         h.sql("UPDATE provisiond.rates SET available=true WHERE currency='USD'")
@@ -125,19 +127,25 @@ def exhaustion(w):
         w.start_engine()
         for tenant, op, machine in spent:
             # OPS-41: the outage was not charged, so the first cancellation finds the machine funded
-            # and writes its new date. When that passes, one more ends it.
-            aborted, delete = eventually(lambda: len(found := cancellations(w, machine)) == 2 and found, 60)
+            # and writes its new date. So does a later one while a whole satoshi of use is not charged
+            # yet. The last ends the machine.
+            eventually(lambda: h.sql(f"SELECT state FROM provisiond.machines WHERE id='{machine}'") == 'deleted', 60)
+            *aborted, delete = cancellations(w, machine)
             w.wait_status(delete, 'succeeded')
-            first = operation_state(w, aborted)
-            assert first['operation']['result'] == dict(no_mutation_required=True) and not external(w, aborted), first['operation']
             state = operation_state(w, delete)
+            queued = [at(o['operation']['created_at']) for o in (*(operation_state(w, a) for a in aborted), state)]
+            assert aborted and all(seconds(*pair) >= int(10**6 / RATE) / 10**6 for pair in zip(queued, queued[1:])), \
+                ('OPS-41: an abort moves the date by at least one satoshi of use', queued)
+            for early in aborted:
+                result = operation_state(w, early)['operation']['result']
+                assert result == dict(no_mutation_required=True) and not external(w, early), result
             assert (state['operation']['requested_by'], state['operation']['system_reason']) == ('system', 'exhausted')
             closed = [(e['reasons'], e['close_reason']) for e in sorted(state['episodes'], key=lambda e: e['opened_at'])]
-            assert closed == [(['exhausted'], 'funded'), (['exhausted'], 'resource_gone')], closed
+            assert closed == [(['exhausted'], 'funded')] * len(aborted) + [(['exhausted'], 'resource_gone')], closed
             # LDG-14: the machine and its disk are gone, by one provider delete.
             assert state['machine']['state'] == 'deleted' and state['machine']['external_id'] not in w.external()['resources']
             assert sum(e['stage'] == 'delete_accepted' for e in external(w, delete)) == 1
-            assert cancellations(w, machine) == [aborted, delete], 'OPS-39: one cancellation for each date that passed'
+            assert cancellations(w, machine) == [*aborted, delete], 'LDG-14: nothing follows the end'
             # The books: the prepaid unit, then use up to the stop. The outage is the operator's.
             (outage,) = [d for d in state['deficiencies'] if d['cause'] == 'rate_outage']
             absorbed = seconds(at(outage['absorbed_from']), at(outage['absorbed_until']))
