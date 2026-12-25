@@ -51,7 +51,7 @@ THIRD_BATCH = {f"CNF-{n}" for n in (
     3, 22, 62, 76, 84, 87, 96, 106, 163, 164, 165, 168, 199, 259, 327, 345, 359, 364, 369,
 )}
 FORWARD_STRESS = {"CNF-311"}
-SCENARIO_COUNT = 58
+SCENARIO_COUNT = 63
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 

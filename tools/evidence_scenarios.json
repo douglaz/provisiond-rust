@@ -4156,7 +4156,14 @@
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
-        "commands": [],
+        "commands": [
+          {
+            "command": "psql",
+            "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U administrator -d postgres",
+            "exit_status": 3,
+            "max_count": 2
+          }
+        ],
         "events": [],
         "timeouts": [],
         "records": {}
@@ -4189,7 +4196,13 @@
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
         "commands": [],
-        "events": [],
+        "events": [
+          {
+            "event": "w5_process_exit",
+            "field": "exit_status",
+            "exit_status": 1
+          }
+        ],
         "timeouts": [],
         "records": {}
       },
