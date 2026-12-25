@@ -516,13 +516,17 @@ def replication_negatives(h):
     q.send('check')
     eventually(lambda:any(e.get('event')=='check_target' and e.get('kind')=='test' for e in q.events[marker:]))
     exact=next(e['target'] for e in q.events[marker:] if e.get('event')=='check_target' and e.get('kind')=='test')
+    # pg_basebackup flushes only whole WAL segments here, so it falls behind anything written after
+    # the last segment switch. The pending check writes one message of its own (D-119): let it land
+    # first, or it can follow the switch and put the admission's target past the backup.
+    eventually(lambda:any(e.get('event')=='check_message_finished' and e.get('kind')=='test' for e in q.events[marker:]),seconds=2)
     # Physical-backup infrastructure: finish the current WAL segment so the
     # backup's streaming sender can report a durable prefix beyond this fixed
     # target. No component row/transaction or replication setting changes.
     h.event('backup_wal_segment_release_requested',target=exact)
     switched=h.sql('SELECT pg_switch_wal()')
     h.event('backup_wal_segment_release_observed',target=exact,switch_lsn=switched)
-    eventually(lambda:h.sql(f"SELECT flush_lsn >= '{exact}'::pg_lsn FROM pg_stat_replication WHERE application_name='bootstrap_probe' AND state='streaming'")=='t',seconds=2)
+    eventually(lambda:h.sql(f"SELECT flush_lsn >= greatest('{exact}'::pg_lsn,pg_current_wal_flush_lsn()) FROM pg_stat_replication WHERE application_name='bootstrap_probe' AND state='streaming'")=='t',seconds=2)
     assert not any(e.get('event')=='result' for e in q.events[marker:]),'check ended before the non-designated backup reached its target'
     h.event('non_designated_backup_caught_up',target=exact,
             senders=h.sql("SELECT application_name,state,coalesce(flush_lsn::text,'NULL') FROM pg_stat_replication ORDER BY application_name,state"),
@@ -533,8 +537,8 @@ def replication_negatives(h):
     admission.send('admit')
     eventually(lambda:any(e.get('event')=='check_target' for e in admission.events),seconds=.2)
     admission_target=next(e['target'] for e in admission.events if e.get('event')=='check_target')
-    ahead=h.sql(f"SELECT flush_lsn >= '{admission_target}'::pg_lsn FROM pg_stat_replication WHERE application_name='bootstrap_probe' AND state='streaming'")
-    assert ahead=='t','backup must be ahead of the actual cold admission target'
+    ahead,flushed=h.sql(f"SELECT flush_lsn >= '{admission_target}'::pg_lsn,flush_lsn FROM pg_stat_replication WHERE application_name='bootstrap_probe' AND state='streaming'").split('|')
+    assert ahead=='t',f'backup must be ahead of the actual cold admission target: flushed {flushed}, target {admission_target}, last switch {switched}'
     h.event('non_designated_admission_prefix_observed',target=admission_target,backup_ahead=True,checkout_ms=250)
     refusal=admission.result('admit',ok=False)
     assert 'deadline' in refusal['error'],refusal
