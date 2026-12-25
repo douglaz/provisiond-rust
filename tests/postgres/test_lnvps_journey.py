@@ -1451,7 +1451,7 @@ COMMIT /* store COMMIT */;
             self.assertEqual((rate['minor_scale'], rate['rate_num'], rate['rate_den']), (2, 1_000_000, 42_283))
             # CNF-380 / OVR-20: outside the pilot a lone provider rate cannot sell EUR.
             self.assertFalse(offer['sellable'])
-            self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.rates WHERE currency='EUR'"), '0')
+            self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.rate_observations WHERE currency='EUR'"), '0')
             self.assertEqual(w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers'], [])
             before = journey.money_rows()
             body = dict(w.create_body(tenant), offer=offer['id'], region=offer['regions'][0])
@@ -1531,7 +1531,7 @@ COMMIT /* store COMMIT */;
             self.assertEqual((history['payment']['amount_msat'], history['payment']['currency']),
                              (10_643_000, 'BTC'))
             # OVR-20: the provider observation never enters the LDG-58 customer window.
-            self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.rates WHERE currency='EUR'"), '0')
+            self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.rate_observations WHERE currency='EUR'"), '0')
 
     @iteration_only
     def test_unpriceable_eur_offer_is_withheld_and_refused(self):
@@ -1948,7 +1948,7 @@ COMMIT /* store COMMIT */;
             self.assertEqual(upstream.keys, {1: op, 2: op, 3: 'operator-fixture'},
                              'PRV-9 retains registrations without a stored owner')
             # LDG-4: the BTC leg read no exchange rate and opened no outage.
-            self.assertEqual(h.sql("SELECT count(*) FROM provisiond.rates WHERE currency='BTC'"), '0')
+            self.assertEqual(h.sql("SELECT count(*) FROM provisiond.rate_observations WHERE currency='BTC'"), '0')
             self.assertEqual(h.sql("SELECT string_agg(cause,',') FROM provisiond.operator_deficiencies"),
                              'unrecoverable_first_unit')
             self.assertEqual(order_coverage(h), coverage)
@@ -2208,7 +2208,7 @@ COMMIT /* store COMMIT */;
             w.wait_status(deleted, 'succeeded')
             self.assertEqual(
                 h.sql("SELECT count(*) FROM provisiond.operator_deficiencies WHERE cause='rate_outage'"), '0')
-            self.assertEqual(h.sql("SELECT count(*) FROM provisiond.rates WHERE currency='BTC'"), '0')
+            self.assertEqual(h.sql("SELECT count(*) FROM provisiond.rate_observations WHERE currency='BTC'"), '0')
 
     @iteration_only
     def test_first_recorded_split_stands_through_a_later_valuation(self):

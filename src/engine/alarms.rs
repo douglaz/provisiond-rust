@@ -27,6 +27,10 @@ fn message(name: &str) -> &'static str {
         "meter_late" => {
             "the meter is more than one stated cadence behind for this provider account"
         }
+        "rate_outage" => {
+            "there is no exchange rate for this currency: sales have stopped and use is not charged"
+        }
+        "rate_source_excluded" => "an exchange-rate source was left out of three passes in a row",
         "spend_window_ceiling" => "a pay-first invoice was refused at a UTC spend ceiling",
         "unowned_provider_key" => {
             "a temporary key the store binds to no operation was kept; the sweep never deletes it"
@@ -71,7 +75,9 @@ impl Engine {
                                           UNION ALL
                                           -- LDG-37: one episode for each late account.
                                           SELECT 'meter_late',provider_account,details
-                                          FROM provisiond.meter_lateness) c),'facts',{})::text",
+                                          FROM provisiond.meter_lateness
+                                          UNION ALL
+                                          SELECT name,subject,details FROM provisiond.rate_conditions) c),'facts',{})::text",
                                 // The payables facts scan every cost record and tenant balance:
                                 // read them only when there is a stated holding to compare.
                                 if held_sats.is_some() { payables::FACTS } else { "null" }

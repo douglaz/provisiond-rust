@@ -12,7 +12,7 @@ from harness import LOOPBACK, eventually
 
 
 # Every relation or function a rate can be read from; product code reads the view.
-RATE_SOURCES=('provisiond.rates','provisiond.current_rates','provisiond.fixture_rate')
+RATE_SOURCES=('provisiond.rate_observations','provisiond.current_rates','provisiond.rate_at')
 
 
 def funded(w, suffix, sats=115):

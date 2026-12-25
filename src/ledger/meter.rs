@@ -82,7 +82,8 @@ impl Transaction {
             .rows(
                 "SELECT id::text,absorbed_from::text FROM provisiond.operator_deficiencies
                  WHERE subject_kind='machine' AND subject_id=$1::text::uuid AND cause='rate_outage'
-                   AND absorbed_until IS NULL",
+                   AND absorbed_until IS NULL
+                 FOR UPDATE /* LDG-64: orders this mark against the accepting write that closes the row */",
                 &[&machine],
             )
             .await?
@@ -153,8 +154,8 @@ impl Transaction {
             let (rate, next) = if currency == "BTC" && pricing::btc_identity(&terms["rate"]) {
                 (Some(terms["rate"].clone()), None)
             } else {
-                let history=self.rows("SELECT value::text,available FROM provisiond.fixture_rate_at($1,$2::text::timestamptz)",&[&currency,&start.to_rfc3339()]).await?;
-                let next=self.rows("SELECT min(t)::text FROM provisiond.fixture_rate_boundaries($1) WHERE t>$2::text::timestamptz",&[&currency,&start.to_rfc3339()]).await?[0].get::<_,Option<&str>>(0).map(parse_pg_time).transpose()?;
+                let history=self.rows("SELECT value::text,available FROM provisiond.rate_at($1,$2::text::timestamptz)",&[&currency,&start.to_rfc3339()]).await?;
+                let next=self.rows("SELECT min(t)::text FROM provisiond.rate_boundaries($1) WHERE t>$2::text::timestamptz",&[&currency,&start.to_rfc3339()]).await?[0].get::<_,Option<&str>>(0).map(parse_pg_time).transpose()?;
                 let rate = history.first().filter(|r| r.get::<_, bool>(1));
                 (
                     rate.map(|r| serde_json::from_str::<Value>(r.get(0)))
@@ -178,6 +179,12 @@ impl Transaction {
                 };
                 self.post_usage(machine, tenant, &period, start, end, &priced)
                     .await?;
+            } else if outage.is_none()
+                && let Some(until) = self.absorbed_until(machine, start).await?
+            {
+                // LDG-64: the accepting write closed this span's row. Only the mark still has to pass it.
+                end = stop.min(month_end).min(until);
+                self.advance_mark(machine, &period, end).await?;
             } else {
                 // LDG-64, STO-37: one row for the whole span, open until the rate returns or the
                 // meter stops. Nothing is charged: only the mark moves.
@@ -192,7 +199,7 @@ impl Transaction {
                 } else {
                     outage = Some(open);
                 }
-                self.rows("INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark) VALUES('machine',$1::text::uuid,$2,$3::text::timestamptz) ON CONFLICT(subject_kind,subject_id,billing_period) DO UPDATE SET high_water_mark=EXCLUDED.high_water_mark RETURNING subject_id",&[&machine,&period,&end.to_rfc3339()]).await?;
+                self.advance_mark(machine, &period, end).await?;
             }
             start = end;
         }
@@ -315,7 +322,25 @@ impl Transaction {
         currency: &str,
         from: &DateTime<Utc>,
     ) -> Result<Option<DateTime<Utc>>> {
-        self.rows("SELECT min(t)::text FROM provisiond.fixture_rate_boundaries($1) b WHERE t>$2::text::timestamptz AND EXISTS(SELECT 1 FROM provisiond.fixture_rate_at($1,b.t) r WHERE r.available)",&[&currency,&from.to_rfc3339()]).await?[0].get::<_,Option<&str>>(0).map(parse_pg_time).transpose()
+        self.rows("SELECT min(t)::text FROM provisiond.rate_boundaries($1) b WHERE t>$2::text::timestamptz AND EXISTS(SELECT 1 FROM provisiond.rate_at($1,b.t) r WHERE r.available)",&[&currency,&from.to_rfc3339()]).await?[0].get::<_,Option<&str>>(0).map(parse_pg_time).transpose()
+    }
+    /// LDG-38/64: time without a rate is not charged. Its month's mark still moves over it.
+    async fn advance_mark(
+        &mut self,
+        machine: &str,
+        period: &str,
+        end: DateTime<Utc>,
+    ) -> Result<()> {
+        self.rows("INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark) VALUES('machine',$1::text::uuid,$2,$3::text::timestamptz) ON CONFLICT(subject_kind,subject_id,billing_period) DO UPDATE SET high_water_mark=EXCLUDED.high_water_mark RETURNING subject_id",&[&machine,&period,&end.to_rfc3339()]).await?;
+        Ok(())
+    }
+    /// STO-37: the end of the closed row that already absorbed the time at `at`, if one did.
+    async fn absorbed_until(
+        &mut self,
+        machine: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>> {
+        self.rows("SELECT max(absorbed_until)::text FROM provisiond.operator_deficiencies WHERE subject_kind='machine' AND subject_id=$1::text::uuid AND cause='rate_outage' AND absorbed_from<=$2::text::timestamptz AND absorbed_until>$2::text::timestamptz",&[&machine,&at.to_rfc3339()]).await?[0].get::<_,Option<&str>>(0).map(parse_pg_time).transpose()
     }
     /// STO-37: an open row states no absorbed time and no finished native cost.
     async fn open_outage(&mut self, machine: &str, from: DateTime<Utc>) -> Result<OpenOutage> {

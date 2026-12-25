@@ -209,9 +209,10 @@ fn shipped_api_unit_passes_operator_tokens_as_credentials() {
     }
 }
 
-/// OVR-19/OPS-32: an invalid account sweep interval refuses engine startup.
+/// OVR-19, OPS-32, PRV-13e, LDG-59/61: a missing or invalid interval or rate setting, and any
+/// exchange-rate source this build does not have, refuse engine startup.
 #[test]
-fn engine_refuses_an_invalid_account_sweep_interval() {
+fn engine_refuses_invalid_intervals_and_rate_settings() {
     let profile = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("account-sweep-{}.json", std::process::id()));
     let mut settings = serde_json::json!({
@@ -228,15 +229,33 @@ fn engine_refuses_an_invalid_account_sweep_interval() {
     let port = database.local_addr().expect("fixture address").port();
     let database_url =
         format!("host=127.0.0.1 port={port} user=app dbname=postgres sslmode=disable");
-    let setting = "account_sweep_seconds";
-    for invalid in [
-        None,
-        Some(serde_json::json!(0)),
-        Some(serde_json::json!(1.5)),
+    let rates = |sources: &[&str]| {
+        serde_json::json!({"sources": sources, "staleness_seconds": 60, "deviation_band_bps": 500,
+            "cadence_seconds": 20, "currencies": {"USD": {"window_seconds": 60, "quorum": 3,
+            "minor_scale": 2, "haircut_bps": 0}}})
+    };
+    let sweep = "missing or invalid parameter account_sweep_seconds";
+    let interval = "missing or invalid parameter rederivation_seconds";
+    // Each refusal comes from the setting named, with every earlier one valid.
+    for (setting, value, refusal) in [
+        ("confirmation_depth", serde_json::json!(2), sweep),
+        ("account_sweep_seconds", serde_json::json!(0), sweep),
+        ("account_sweep_seconds", serde_json::json!(1.5), sweep),
+        ("account_sweep_seconds", serde_json::json!(300), interval),
+        ("rederivation_seconds", serde_json::json!(0), interval),
+        (
+            "rederivation_seconds",
+            serde_json::json!(3600),
+            "invalid parameter rates",
+        ),
+        ("rates", rates(&["venue-a"]), "an odd number of sources"),
+        (
+            "rates",
+            rates(&["venue-a", "venue-b", "venue-c"]),
+            "this build has no exchange-rate source named venue-a",
+        ),
     ] {
-        if let Some(value) = invalid {
-            settings[setting] = value;
-        }
+        settings[setting] = value;
         std::fs::write(&profile, settings.to_string()).expect("write profile fixture");
 
         let output = Command::new(env!("CARGO_BIN_EXE_engine"))
@@ -254,8 +273,8 @@ fn engine_refuses_an_invalid_account_sweep_interval() {
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("missing or invalid parameter account_sweep_seconds"),
-            "OVR-19 must refuse the sweep setting before opening a connection: {stderr}"
+            stderr.contains(refusal),
+            "OVR-19 must refuse {setting} before opening a connection: {stderr}"
         );
     }
 }
@@ -370,7 +389,10 @@ fn api_and_engine_refuse_missing_lean_abort_on_panic_before_postgres() {
         "created_limit": 100, "spend_limit": 1000000, "ceiling_seconds": 3600,
         "retention_seconds": 86400, "receipt_seconds": 86400, "listing_age_seconds": 3600,
         "listing_refresh_seconds": 1800, "account_sweep_seconds": 300, "lightning_floor_sats": 1,
-        "onchain_floor_sats": 20, "confirmation_depth": 2
+        "onchain_floor_sats": 20, "confirmation_depth": 2, "rederivation_seconds": 3600,
+        "rates": {"sources": [], "staleness_seconds": 3600, "deviation_band_bps": 500,
+            "cadence_seconds": 300, "currencies": {"USD": {"window_seconds": 900, "quorum": 3,
+            "minor_scale": 2, "haircut_bps": 0}}}
     });
     std::fs::write(&profile, settings.to_string()).expect("write profile fixture");
     let loopback = std::net::Ipv4Addr::LOCALHOST;

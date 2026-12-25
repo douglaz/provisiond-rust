@@ -6,6 +6,7 @@ use crate::{
     provider::{self, Client, Driver},
     wire::{self, Error},
 };
+use std::collections::BTreeSet;
 pub struct Dispatcher {
     drivers: BTreeMap<String, Driver>,
     // PRV-41: one entry per account; accounts configured with one credential share its state.
@@ -33,6 +34,16 @@ impl Dispatcher {
             drivers.insert(account.clone(), driver);
             catalog.insert(account.clone(), descriptor);
         }
+        // LDG-59/64, OVR-19: the maximum tolerated outage is one duration for the deployment.
+        let bounds: BTreeSet<_> = catalog
+            .values()
+            .filter(|descriptor| !pricing::pay_first(descriptor))
+            .map(|descriptor| descriptor["max_rate_outage_seconds"].as_i64())
+            .collect();
+        ensure!(
+            bounds.len() <= 1,
+            "every provider account must state the same max_rate_outage_seconds"
+        );
         let credentials = shared
             .into_values()
             .flat_map(|accounts| {

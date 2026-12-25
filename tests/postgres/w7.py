@@ -644,7 +644,7 @@ def seed_cleanup(w,tenant,machine,suffix):
 
 def stamped(w,currency,rows):
     for order,observed,accepted,bound,yielding in rows:
-        w.h.sql("INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,staleness_bound_seconds,window_rate_num,window_rate_den) VALUES('%s',%d,'%s','%s',%d,%s,%s)"%(currency,order,observed,accepted,bound,'10' if yielding else 'NULL','1' if yielding else 'NULL'))
+        w.h.sql("INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,staleness_bound_seconds,window_rate_num,window_rate_den,rate_num,rate_den,source,haircut_bps,minor_scale,rounding_version) VALUES('%s',%d,'%s','%s',%d,%s,%s,10,1,'stamped',0,2,'ceil-v1')"%(currency,order,observed,accepted,bound,'10' if yielding else 'NULL','1' if yielding else 'NULL'))
 
 def paused(w):
     # Exact effective-time fixture, with acceptance lag, an older late row,

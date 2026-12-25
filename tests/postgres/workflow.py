@@ -11,11 +11,14 @@ from core import environment, binary
 from scenarios import prepare
 from harness import LOOPBACK, eventually
 
+# LDG-61: most cases state no source and set the rate through the harness's input (rate_fixture.sql).
+RATES=dict(sources=[],staleness_seconds=3600,deviation_band_bps=500,cadence_seconds=300,
+ currencies=dict(USD=dict(window_seconds=86400,quorum=3,minor_scale=2,haircut_bps=0)))
 PARAMETERS=dict(activation_sats=100,deposit_seconds=3600,finality_seconds=600,tenant_seconds=10800,
  pending_limit=64,admission_delay_ms=50,admission_validity_seconds=60,admission_capacity=256,
  source_concurrency=2,rate_interval_ms=1000,read_limit=1000,write_limit=1000,created_limit=100,
  spend_limit=1000000,ceiling_seconds=3600,retention_seconds=86400,receipt_seconds=86400,
- listing_age_seconds=3600,listing_refresh_seconds=1800,account_sweep_seconds=1,lightning_floor_sats=1,onchain_floor_sats=20,confirmation_depth=2)
+ listing_age_seconds=3600,listing_refresh_seconds=1800,account_sweep_seconds=1,rederivation_seconds=3600,rates=RATES,lightning_floor_sats=1,onchain_floor_sats=20,confirmation_depth=2)
 
 
 def trace_events(path):

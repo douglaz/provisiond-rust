@@ -21,6 +21,7 @@ def opening_rate(w,available):
     from w6 import create,deletion,operation_state,one_purchase
     t,created,machine=create(w,'opening-rate-'+str(available))
     saved=json.loads(w.h.sql("SELECT value FROM provisiond.rates WHERE currency='USD'"))
+    observed=w.h.sql("SELECT provisiond.wire_time(observed_at) FROM provisiond.rate_observations WHERE currency='USD' ORDER BY acceptance_order DESC LIMIT 1")
     current=dict(saved,rate_num=20)
     w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark=clock_timestamp()-interval '2 hours' WHERE subject_id='{machine}'")
     w.h.sql("UPDATE provisiond.fixture_rate_history SET accepted_at=clock_timestamp()-interval '3 hours' WHERE currency='USD'")
@@ -49,7 +50,7 @@ def opening_rate(w,available):
         assert clamps[0]['native_minor']==native-usage[0]['native_minor']==2
         assert usage[0]['rate_num']==10 and usage[0]['rate_den']==1
         assert usage[0]['rate_source']==saved['source'] and usage[0]['haircut_bps']==saved['haircut_bps']
-        assert datetime.fromisoformat(usage[0]['rate_observed_at'])==datetime.fromisoformat(saved['observed_at'])
+        assert datetime.fromisoformat(usage[0]['rate_observed_at'])==datetime.fromisoformat(observed)
         assert datetime.fromisoformat(usage[0]['increment_end'])==datetime.fromisoformat(boundary)
         assert clamps[0]['absorbed_seconds']==0 and clamps[0]['absorbed_from'] is None
         assert clamps[0]['currency']=='USD' and clamps[0]['subject_id']==machine
