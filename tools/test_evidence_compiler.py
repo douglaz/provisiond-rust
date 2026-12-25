@@ -583,13 +583,13 @@ class RealRepository(unittest.TestCase):
     def test_documented_counts(self) -> None:
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
-            "required_first_total": 213, "simulator_provable_required_first": 213, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 47, "partial": 119, "partial_named": 29,
-            "partial_cited": 90, "unrecorded": 47, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
+            "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 47, "partial": 115, "partial_named": 29,
+            "partial_cited": 86, "unrecorded": 42, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
             "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 166, "partial_named": 76,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 162, "partial_named": 76,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
 
@@ -1665,13 +1665,13 @@ class Accounting(RepoCase):
     def test_count_drift_between_documents_is_reported(self) -> None:
         named = len(ec.load_universe(self.root).required["partial_named"])
         for name, old, new in (
-                (ec.LAUNCH_GATE, "213 of the 213 required first", "212 of the 213 required first"),
+                (ec.LAUNCH_GATE, "204 of the 204 required first", "203 of the 204 required first"),
                 (ec.LAUNCH_GATE, "12 of the 12 added since", "11 of the 12 added since"),
                 (ec.LAUNCH_GATE, "No item is demonstrated as a whole.", "1 item is demonstrated as a whole."),
                 (ec.OPEN_ITEMS, f"a recorded run shows some of it | {named} |",
                  f"a recorded run shows some of it | {named - 1} |"),
                 (ec.OPEN_ITEMS, "the map says that of\nnone.", "the map says that of\n2."),
-                (ec.OPEN_ITEMS, "## The 213 required first", "## The 214 required first"),
+                (ec.OPEN_ITEMS, "## The 204 required first", "## The 205 required first"),
                 (ec.OPEN_ITEMS, "CNF-1, CNF-2, CNF-10,", "CNF-1, CNF-2,")):
             with self.subTest(new):
                 text = (self.root / name).read_text()
@@ -1679,6 +1679,29 @@ class Accounting(RepoCase):
                 status, _, err = self.check()
                 self.assertEqual((status, "error[count_mismatch]" in err), (1, True), err)
                 (self.root / name).write_text(text)
+
+    def test_the_waiting_and_split_items_agree_with_the_lists_and_the_counts(self) -> None:
+        universe = ec.load_universe(ROOT)
+        self.assertEqual((len(universe.waiting), len(universe.split)), (9, 20))
+        self.assertLessEqual(set(universe.split), universe.required_ids)
+        open_items = self.root / ec.OPEN_ITEMS
+        text = open_items.read_text()
+        row = {cid: next(line for line in text.split("\n") if line.startswith(f"| [{cid}](")) + "\n"
+               for cid in ("CNF-65", "CNF-16")}
+        for old, new, code in (
+                (row["CNF-65"], "", "count_mismatch"),
+                (row["CNF-16"], "", "count_mismatch"),
+                ("That leaves 204 to be", "That leaves 213 to be", "count_mismatch"),
+                ("\n49 that may wait", "\n40 that may wait", "count_mismatch"),
+                # A waiting item cannot also be required, and a split one must be.
+                ("CNF-1, CNF-2, CNF-10,", "CNF-1, CNF-65, CNF-10,", "duplicate_cnf"),
+                ("CNF-15, CNF-16,", "CNF-15, CNF-9999,", "status_drift"),
+                (row["CNF-16"], row["CNF-16"].replace("CNF-16]", "CNF-65]"), "duplicate_cnf"),
+                (row["CNF-16"], row["CNF-16"].replace("The rescue password", ""), "parse_error")):
+            with self.subTest(new=new, code=code):
+                edit(open_items, old, new)
+                self.refused(code, self.compile)
+                open_items.write_text(text)
 
     def test_status_drift_from_the_map_is_reported(self) -> None:
         open_items = self.root / ec.OPEN_ITEMS
@@ -3470,7 +3493,7 @@ class Regeneration(RepoCase):
         manifest = self.manifest(self.entry())
         self.assertEqual(self.cli("regenerate", "--manifest", manifest, "--write")[0], 0)
         self.assertEqual(self.docs(), before)
-        self.assertIn("213 of the 213 required first", self.docs()[ec.LAUNCH_GATE])
+        self.assertIn("204 of the 204 required first", self.docs()[ec.LAUNCH_GATE])
 
     def test_write_and_check_round_trip(self) -> None:
         self.make_whole()
@@ -3486,9 +3509,9 @@ class Regeneration(RepoCase):
         after = self.docs()
         self.assertIn("### Demonstrated as a whole\n\nCNF-298.\n\n### Partial, named by the map\n",
                       after[ec.OPEN_ITEMS])
-        self.assertIn("| **Not demonstrated as a whole** | **212** |", after[ec.OPEN_ITEMS])
+        self.assertIn("| **Not demonstrated as a whole** | **203** |", after[ec.OPEN_ITEMS])
         self.assertIn("the map says that of\n1.", after[ec.OPEN_ITEMS])
-        self.assertIn("| Open items today | 212 of the 213 required first, and 12 of the 12", after[ec.LAUNCH_GATE])
+        self.assertIn("| Open items today | 203 of the 204 required first, and 12 of the 12", after[ec.LAUNCH_GATE])
         self.assertIn("Not met. 1 item is demonstrated as a whole.", after[ec.LAUNCH_GATE])
         for cid in ec.OWNER_GATED_REAL_ACCOUNT_ITEMS:
             self.assertNotRegex("".join(after.values()), rf"\b{cid}\b")
@@ -3516,7 +3539,7 @@ class Regeneration(RepoCase):
         self.assertEqual(self.cli("regenerate", "--manifest", manifest, "--write")[::2], (0, ""))
         after = self.docs()
         self.assertRegex(after[ec.OPEN_ITEMS], r"(?m)^\| \[CNF-377\]\(.* \| demonstrated \|$")
-        self.assertIn("213 of the 213 required first, and 11 of the 12 added since", after[ec.LAUNCH_GATE])
+        self.assertIn("204 of the 204 required first, and 11 of the 12 added since", after[ec.LAUNCH_GATE])
         self.assertEqual(self.compile(manifest)["added_since_sort"]["demonstrated"], ["CNF-377"])
 
     def test_regenerate_refuses_without_a_valid_run(self) -> None:
@@ -3532,7 +3555,7 @@ class Regeneration(RepoCase):
         failed = self.manifest(self.entry(ISOLATION, self.artifact(result="fail")))
         self.assertEqual((self.cli("regenerate", "--write", "--manifest", failed)[0], self.docs()), (1, before))
         manifest = self.manifest(self.entry())
-        edit(self.root / ec.LAUNCH_GATE, "213 of the 213 required", "200 of the 213 required")
+        edit(self.root / ec.LAUNCH_GATE, "204 of the 204 required", "200 of the 204 required")
         drifted = self.docs()
         status, _, err = self.cli("regenerate", "--write", "--manifest", manifest)
         self.assertEqual((status, "error[count_mismatch]" in err, self.docs()), (1, True, drifted))

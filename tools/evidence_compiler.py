@@ -1032,6 +1032,15 @@ SECTION_LINK_RE = re.compile(r"Each demonstrated row above references \[[^\]]+\]
 MAP_PIN_RE = re.compile(r"(?m)^Specification pin: `[\w./-]+@([0-9a-f]+)`")
 REQUIRED_HEADING_RE = re.compile(r"(?m)^## The (\d+) required first[ \t]*$")
 ADDED_HEADING = "## Added to the checklist since the sort"
+# OVR-20: items of which the pilot needs a part, and items that moved from required first to waiting.
+SPLIT_HEADING = "## Required in part for the pilot"
+WAITING_HEADING = "## Waiting as a whole since 2026-12-25"
+SPLIT_RE = re.compile(r"(?m)^These (\d+) stay in the (\d+)\.")
+WAITING_RE = re.compile(r"(?m)^These (\d+) are among the (\d+) that may wait\.")
+SORTED_RE = re.compile(
+    r"the checklist's\s+(\d+)\s+items\s+were\s+sorted.*?That\s+leaves\s+(\d+)\s+to\s+be\s+demonstrated\s+first,"
+    r"\s+(\d+)\s+that\s+may\s+wait\s+and\s+(\d+)\s+that\s+do\s+not\s+apply\.", re.S)
+BOTH_RE = re.compile(r"(?m)^All (\d+) items in these two tables are demonstrated in full before ")
 # The table under ADDED_HEADING states what the map says. What a run shows beyond it is listed here instead.
 ADDED_SHOWN_HEADING = "### Added items partly shown by a recorded run"
 LIST_HEADINGS = {
@@ -1118,6 +1127,9 @@ class ChecklistUniverse:
     map_drift: tuple[MapFinding, ...]
     # Added items a recorded run shows in part, though the map does not say so yet.
     added_shown: tuple[str, ...]
+    # Required items of which the pilot needs only a named part, and items that wait as a whole.
+    split: tuple[str, ...]
+    waiting: tuple[str, ...]
 
     @property
     def added_states(self) -> dict[str, str]:
@@ -1131,11 +1143,11 @@ class ChecklistUniverse:
     @property
     def map_only_ids(self) -> tuple[str, ...]:
         named = {cid for row in self.map_rows for cid in row.ids}
-        return tuple(cnf_sorted(named - self.required_ids - set(self.added) - set(self.excluded)))
+        return tuple(cnf_sorted(named - self.required_ids - set(self.added) - set(self.excluded) - set(self.waiting)))
 
     @property
     def claimable_ids(self) -> frozenset[str]:
-        return (self.required_ids | set(self.added) | set(self.map_only_ids)) - OWNER_GATED_SET
+        return (self.required_ids | set(self.added) | set(self.waiting) | set(self.map_only_ids)) - OWNER_GATED_SET
 
     def rows_for(self, cid: str) -> list[MapRow]:
         return [row for row in self.map_rows if cid in row.ids]
@@ -1194,10 +1206,45 @@ def parse_item_list(body: str, heading: str) -> tuple[str, ...]:
     return tuple(CNF_RE.findall(text))
 
 
+def parse_reason_table(text: str, heading: str) -> tuple[str, ...]:
+    """The items of a table whose every row gives an item and two reasons."""
+    ids = []
+    for number, _, cells in table_rows(section(text, heading), f"{OPEN_ITEMS} ({heading})"):
+        found = CNF_RE.findall(cells[0].partition("](")[0])
+        if len(cells) != 3 or len(found) != 1 or not all(cells):
+            raise fail("parse_error", f"{OPEN_ITEMS}: malformed row {number} under {heading!r}")
+        ids += found
+    return tuple(ids)
+
+
+def waiting_drift(
+    text: str, required: frozenset[str], split: Sequence[str], waiting: Sequence[str],
+) -> list[Issue]:
+    """The sentences about the split and the waiting items against the tables and the required lists."""
+    sentences = [pattern.findall(text) for pattern in (SORTED_RE, SPLIT_RE, WAITING_RE, BOTH_RE)]
+    if any(len(found) != 1 for found in sentences):
+        raise fail("parse_error", f"{OPEN_ITEMS}: missing or repeated sentence that counts the waiting items")
+    (sorted_total, first, wait, outside), split_said, waiting_said = (
+        tuple(map(int, found[0])) for found in sentences[:3])
+    total = len(required)
+    found = [
+        issue("count_mismatch", f"{OPEN_ITEMS}: {what} says {said}, the lists have {has}")
+        for what, said, has in (
+            ("the sort", (first, wait), (total, sorted_total - total - outside)),
+            ("the split table", split_said, (len(split), total)),
+            ("the waiting table", waiting_said, (len(waiting), wait)),
+            ("the last sentence", int(sentences[3][0]), len(split) + len(waiting)))
+        if said != has]
+    if missing := cnf_sorted(set(split) - required):
+        found.append(issue("status_drift", f"{OPEN_ITEMS}: split for the pilot but not required first: {missing}"))
+    return found
+
+
 def parse_open_items(
     text: str,
-) -> tuple[dict[str, tuple[str, ...]], dict[str, str], tuple[str, ...], tuple[str, ...]]:
-    """(required items by state, added items by the map state they state, items excluded, added items shown)"""
+) -> tuple[dict[str, tuple[str, ...]], dict[str, str], *tuple[tuple[str, ...], ...]]:
+    """(required items by state, added items by the map state they state, items excluded, added items shown,
+    required items split for the pilot, items waiting as a whole)"""
     lists = {
         state: parse_item_list(section(text, heading), heading)
         for state, heading in LIST_HEADINGS.items()
@@ -1224,7 +1271,9 @@ def parse_open_items(
         cid for paragraph in re.split(r"\n\s*\n", prose)
         if re.search(r"do(?:es)?\s+not\s+apply", paragraph) for cid in CNF_RE.findall(paragraph)
     }))
-    everything += excluded
+    split, waiting = parse_reason_table(text, SPLIT_HEADING), parse_reason_table(text, WAITING_HEADING)
+    everything += [*excluded, *waiting]
+    everything += [cid for cid in split if cid in waiting or split.count(cid) > 1]
     repeated = cnf_sorted({cid for cid in everything if everything.count(cid) > 1})
     if repeated:
         raise fail("duplicate_cnf", f"{OPEN_ITEMS}: items listed more than once: {repeated}")
@@ -1233,7 +1282,7 @@ def parse_open_items(
         added_shown = parse_item_list(section(text, ADDED_SHOWN_HEADING), ADDED_SHOWN_HEADING)
         if not added_shown or len(set(added_shown)) != len(added_shown) or not set(added_shown) <= added.keys():
             raise fail("parse_error", f"{OPEN_ITEMS}: {ADDED_SHOWN_HEADING!r} is not a list of distinct added items")
-    return lists, added, excluded, added_shown
+    return lists, added, excluded, added_shown, split, waiting
 
 
 def open_items_drift(text: str, lists: Mapping[str, tuple[str, ...]]) -> list[Issue]:
@@ -1392,10 +1441,12 @@ def load_universe(repo_root: Path, overrides: Mapping[str, str] | None = None) -
         for name in (OPEN_ITEMS, LAUNCH_GATE, CONFORMANCE_MAP)
     }
     spec_commit = locked_spec_commit(load_json_object(repo_root / SPEC_LOCK, SPEC_LOCK), SPEC_LOCK)
-    lists, added, excluded, added_shown = parse_open_items(texts[OPEN_ITEMS])
+    lists, added, excluded, added_shown, split, waiting = parse_open_items(texts[OPEN_ITEMS])
     pin, rows, paths, notes, map_drift = parse_conformance_map(texts[CONFORMANCE_MAP], repo_root)
-    universe = ChecklistUniverse(spec_commit, lists, added, excluded, rows, paths, (), (), (), added_shown)
+    universe = ChecklistUniverse(
+        spec_commit, lists, added, excluded, rows, paths, (), (), (), added_shown, split, waiting)
     drift = open_items_drift(texts[OPEN_ITEMS], lists)
+    drift += waiting_drift(texts[OPEN_ITEMS], universe.required_ids, split, waiting)
     drift += launch_gate_drift(texts[LAUNCH_GATE], lists, universe.added_states)
     if pin != spec_commit:
         drift.append(issue("status_drift", f"{CONFORMANCE_MAP}: its specification pin is not the {SPEC_LOCK} commit"))
@@ -1439,7 +1490,7 @@ def load_universe(repo_root: Path, overrides: Mapping[str, str] | None = None) -
     for cid in universe.map_only_ids:
         notes.append(f"{cid}: named by {CONFORMANCE_MAP} ({universe.map_status(cid)}), not listed in {OPEN_ITEMS}")
     return ChecklistUniverse(spec_commit, lists, added, excluded, rows, paths, tuple(notes), tuple(drift),
-                             tuple(map_drift), added_shown)
+                             tuple(map_drift), added_shown, split, waiting)
 
 
 def require_no_drift(universe: ChecklistUniverse) -> None:

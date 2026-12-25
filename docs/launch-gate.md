@@ -11,7 +11,7 @@ link fails to resolve, or when a pinned specification file is missing from the l
 
 | Condition | What is true today | Evidence |
 |---|---|---|
-| **Customers and growth.** [OVR-20](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/00-overview.md#L368): "Every item, waiting ones included, is demonstrated before the deployment accepts customer money, admits a customer, has a second machine in any provider account, or uses a second provider account." | Not met. 47 items are demonstrated as a whole. The counts are in the [open items](open-items.md). | [Open items](open-items.md), [conformance map](conformance-map.md) |
+| **Customers and growth.** [OVR-20](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/00-overview.md#L368): "Every item, waiting ones included, is demonstrated before the deployment accepts customer money, admits a customer, has a second machine in any provider account, or uses a second provider account." | Not met. 47 items are demonstrated as a whole. The counts are in the [open items](open-items.md). 20 of the items required first are needed only [in part](open-items.md#required-in-part-for-the-pilot) for the pilot, and 9 more [wait](open-items.md#waiting-as-a-whole-since-2026-12-25). All 29 are required in full before the features they cover are sold. | [Open items](open-items.md), [conformance map](conformance-map.md) |
 | **Pay-first bounds.** One invoice request per order, and no payable invoice above the accepted price or either cap. | Proved in Lean. [ADR-0025](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/docs/adr/0025-a-formalized-clause-lives-in-lean-and-the-markdown-renders-it.md): "A theorem is never conformance." Loopback tests cover the same limits. | [`PayFirst`](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/tools/formal/Provisiond/PayFirst.lean#L623), [`PayFirstPilot`](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/tools/formal/Provisiond/PayFirstPilot.lean#L213), [D-110](decisions.md#d-110-hosted-lnvps-invoice-and-traffic-terms) |
 | **Stop lever.** Turning the pilot off bounds what can still be spent. | Proved in Lean, which is not conformance. A create already claimed can still place an unpaid order. | [`PilotStop`](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/tools/formal/Provisiond/PilotStop.lean#L324), [conformance map](conformance-map.md) |
 | **Day and month ceilings** ([OVR-21](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/00-overview.md#L613)). | Proved in Lean, which is not conformance. PostgreSQL tests cover the window edges, races, restart and promotion. | [`SpendCap`](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/tools/formal/Provisiond/SpendCap.lean#L322), [D-112](decisions.md#d-112-utc-pilot-spend-and-invoice-guards) |
@@ -40,7 +40,7 @@ Unsigned. No step against a real provider is approved, and this page authorizes 
 
 | | |
 |---|---|
-| Open items today | 166 of the 213 required first, and 12 of the 12 added since ([list](open-items.md)) |
+| Open items today | 157 of the 204 required first, and 12 of the 12 added since ([list](open-items.md)) |
 | Exposure accepted | |
 | Who is called | |
 | Name | |
