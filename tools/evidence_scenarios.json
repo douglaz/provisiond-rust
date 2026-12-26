@@ -2458,6 +2458,8 @@
           {"child": "w7_lossy_late_poll", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 2},
           {"child": "w7_meter_audit_alarms", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
           {"child": "w7_meter_audit_startup", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_close_outage", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"child": "w7_close_outage", "command": "recovery", "arguments": "close *", "exit_status": 1, "max_count": 4},
           {"child": "w7_close_terminated", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 3},
           {"child": "w7_close_terminated", "command": "recovery", "arguments": "close *", "exit_status": 1, "max_count": 7},
           {"child": "w7_close_terminated", "command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U app -d postgres", "exit_status": 3},
@@ -2534,6 +2536,10 @@
           {"child": "w7_meter_audit_startup", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
           {"child": "w7_meter_audit_startup", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
           {"child": "w7_meter_audit_startup", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_close_outage", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_close_outage", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_close_outage", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"child": "w7_close_outage", "event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1},
           {"child": "w7_close_terminated", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
           {"child": "w7_close_terminated", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
           {"child": "w7_close_terminated", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
@@ -5215,8 +5221,16 @@
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
-        "commands": [],
-        "events": [],
+        "commands": [
+          {"command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2},
+          {"command": "recovery", "arguments": "close *", "exit_status": 1, "max_count": 4}
+        ],
+        "events": [
+          {"event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
+          {"event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1}
+        ],
         "timeouts": [],
         "records": {}
       },
