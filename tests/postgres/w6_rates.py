@@ -398,12 +398,15 @@ class Arm:
 
 @contextmanager
 def paused(w, name, event):
-    """Hold a loop of the running engine at `name` for the length of the block."""
+    """Hold a loop of the running engine at `name` for the length of the block. An attempt claimed before
+    the dispatcher stopped decides in a task of its own, so the block begins only after it."""
     stops = lambda: len([e for e in events(w.engine, event) if e.get('hold', name) == name])
     seen = stops()
     (w.control / name).touch()
     try:
         eventually(lambda: stops() > seen)
+        if name == 'hold-dispatch':
+            eventually(lambda: w.h.sql("SELECT count(*) FROM provisiond.operations WHERE status='running'") == '0')
         yield
     finally:
         (w.control / name).unlink()
@@ -412,7 +415,6 @@ def paused(w, name, event):
 def rest(w):
     """Stop the engine between two claims. A claim cut off in the middle needs a decision (OPS-15)."""
     with paused(w, 'hold-dispatch', 'test_dispatch_paused'):
-        eventually(lambda: w.h.sql("SELECT count(*) FROM provisiond.operations WHERE status='running'") == '0')
         w.stop_engine()
 
 
