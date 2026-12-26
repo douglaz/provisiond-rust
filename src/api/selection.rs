@@ -1,5 +1,8 @@
 use super::{State, Transaction, pricing};
-use crate::{ledger, wire::Error};
+use crate::{
+    ledger,
+    wire::{Error, Reason},
+};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -174,11 +177,10 @@ impl State {
 fn select(eligible: Vec<CreateOffer>, runway: i64) -> Result<CreateOffer> {
     // WIR-9a: selection refusals disclose only the reason.
     let Some(first) = eligible.first() else {
-        return Err(Error::new(
-            "conflict",
+        return Err(Error::conflicting(
+            Reason::NoEligibleProviderAccount,
             "no eligible provider account",
             true,
-            json!({"reason":"no_eligible_provider_account"}),
         )
         .into());
     };
@@ -186,7 +188,7 @@ fn select(eligible: Vec<CreateOffer>, runway: i64) -> Result<CreateOffer> {
         .iter()
         .any(|candidate| candidate.descriptor["kind"] != first.descriptor["kind"])
     {
-        return Err(Error::conflict("ambiguous_offer_identifier").into());
+        return Err(Error::conflict(Reason::AmbiguousOfferIdentifier).into());
     }
     eligible
         .into_iter()

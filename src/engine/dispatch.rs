@@ -4,7 +4,7 @@ use super::provider::{Client, Driver};
 use super::*;
 use crate::{
     pricing,
-    wire::{self, Error},
+    wire::{self, Error, Reason},
 };
 use std::collections::BTreeSet;
 pub struct Dispatcher {
@@ -264,11 +264,20 @@ impl Engine {
         self.order_step(c, component, e, 1).await?;
         let data=self.preflight_value(c,component,e,"account","SELECT jsonb_build_object('request',o.request,'summary',o.request_summary,'account',o.provider_account,'status',s.status,'admitted_sats',o.admitted_sats)::text FROM provisiond.operations o LEFT JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id::text=$1",&[&c.id]).await?;
         if data["status"] != "healthy" {
-            return Err(Error::new("conflict","provider account unavailable",data["status"]!="terminated",json!({"reason":if data["status"]=="terminated"{"account_terminated"}else{"state"}})).into());
+            return Err(Error::conflicting(
+                if data["status"] == "terminated" {
+                    Reason::AccountTerminated
+                } else {
+                    Reason::State
+                },
+                "provider account unavailable",
+                data["status"] != "terminated",
+            )
+            .into());
         }
         let tenant_status=self.preflight_value(c,component,e,"tenant","SELECT COALESCE((SELECT to_jsonb(status) FROM provisiond.tenants WHERE id=$1),'null'::jsonb)::text",&[&c.tenant]).await?;
         if tenant_status == "suspended" {
-            return Err(Error::conflict("tenant_suspended").into());
+            return Err(Error::conflict(Reason::TenantSuspended).into());
         }
         let account = data["account"].as_str().context("account")?;
         let descriptor = d.catalog.get(account).context("configured descriptor")?;
@@ -288,11 +297,10 @@ impl Engine {
         let summary = &data["summary"];
         wire::validate_create(r, pricing::wind_seconds(descriptor)?)?;
         validate_admission_fields(summary, r, account, &data["admitted_sats"]).map_err(|_| {
-            Error::new(
-                "conflict",
+            Error::conflicting(
+                Reason::IncompleteRecord,
                 "incomplete admission record",
                 true,
-                json!({"reason":"incomplete_record"}),
             )
         })?;
         let accepted = &summary["offer"]["accepted_terms"]["offer"];
@@ -307,11 +315,10 @@ impl Engine {
             || !accepted["setup_fee"].is_string()
             || !accepted["billing_unit"].is_object()
         {
-            return Err(Error::new(
-                "conflict",
+            return Err(Error::conflicting(
+                Reason::IncompleteRecord,
                 "incomplete admission record",
                 true,
-                json!({"reason":"incomplete_record"}),
             )
             .into());
         }
@@ -367,7 +374,7 @@ impl Engine {
         if pricing::declared_traffic(current, descriptor)
             != pricing::declared_traffic(accepted, &terms["pricing_descriptor"])
         {
-            return Err(Error::conflict("state").into());
+            return Err(Error::conflict(Reason::State).into());
         }
         let pay_first = pricing::pay_first(descriptor);
         if pay_first
@@ -376,7 +383,7 @@ impl Engine {
                 .is_some_and(|id| id.starts_with("custom:"))
             && current["metadata"]["custom_spec"] != accepted["metadata"]["custom_spec"]
         {
-            return Err(Error::conflict("state").into());
+            return Err(Error::conflict(Reason::State).into());
         }
         if let Some(error) = Client::price_moved(
             current,
@@ -473,7 +480,7 @@ impl Engine {
                     )
                     .await?;
                 if !recorded {
-                    return Err(Error::conflict("state").into());
+                    return Err(Error::conflict(Reason::State).into());
                 }
             }
             owned.then(|| {
@@ -643,11 +650,10 @@ impl ProviderIdentifiers {
         }
         let mut error = error.downcast_ref::<Error>().cloned().unwrap_or_else(|| {
             if error.downcast_ref::<ExecutionStopped>().is_some() {
-                Error::new(
-                    "conflict",
+                Error::conflicting(
+                    Reason::CutOff,
                     "operation execution was cut off by a stop",
                     false,
-                    json!({"reason":"cut_off"}),
                 )
             } else {
                 Error::new(

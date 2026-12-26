@@ -3,6 +3,7 @@ import concurrent.futures
 import hashlib
 from http.client import HTTPConnection
 import json
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -67,7 +68,28 @@ def http(port,method,path,body=None,token=None,key=None,raw=None,headers=None):
     response=conn.getresponse()
     result=(response.status,json.loads(response.read()),dict(response.getheaders()))
     conn.close()
+    wire_rules(method,path.split('?')[0],*result)
     return result
+
+
+PINNED=json.loads((Path(__file__).parents[2]/'tools/pinned_surface.json').read_text())
+LATER=[re.compile(re.sub(r'\{\w+\}','[^/]+',path)) for method,path,now,_ in PINNED['surface'] if not now]
+
+
+def wire_rules(method,path,code,value,headers):
+    """Every reply of the service that any case receives. API-48/CNF-151: a change answers 202 with an
+    operation exactly on the pinned asynchronous routes. API-49/CNF-153: an unfinished operation has its
+    pace in the body and the same in the header. WIR-9a/CNF-248: a conflict has a listed reason."""
+    if 'X-Correlation-Id' not in headers:return  # A simulator's reply.
+    if code<400 and method=='POST':
+        assert code==(202 if any(p.fullmatch(path) for p in LATER) else 200),('API-48',path,code)
+        assert code==200 or value['id'] and value['status'],('API-1',value)
+    operations=value.get('operations',[value]) if isinstance(value,dict) else []
+    paces=[o.get('poll_after_ms') for o in operations if o.get('terminal') is False]
+    assert all(type(p) is int and p>=1000 and p%1000==0 for p in paces),('API-49',value)
+    if paces or 'operations' in value:
+        assert value['poll_after_ms']==min(paces,default=1000)==1000*int(headers['Retry-After']),('API-49',value,headers)
+    if code==409:assert value['error']['details']['reason'] in PINNED['conflict_reasons'],('WIR-9a',value)
 
 
 def audited(w,correlation,**expected):
@@ -407,6 +429,7 @@ class Workflow:
         assert all(p.poll() is not None for p in self.children)
         self.reserve_api_ports()
         if not self.defect:audit_trail(self)
+        assert not self.events('api','read_asked_for_write_transaction'),'API-54/CNF-157: no GET takes a write transaction'
         selected={'api_listening','api_stopping','api_tasks_finished','api_background_task_failed','api_request_task_failed','http_business_begin','http_response','dispatch_step','dispatch_step_held','dispatch_license_acknowledged','provider_verified','execute_returned','settlement_finished','external_entry','rail_credit_acknowledged','rail_observation_processed','activation_without_healthy_assignment','whole_transaction_retry','generation_checked','worker_zero_row','destination_read','destination_exposed','token_request_held','token_issued','token_request_abandoned','funding_held','preflight_read_retry','preflight_read_exhausted'}
         selected.update({'claim_precommit_retry','test_commit_checkout','http_handler_cancelled','http_response_held','http_reply_lost','test_stop_requested','test_record_snapshot','test_later_stop_requested','test_dispatch_paused','engine_superseded','defect_provider_retry','defect_checkout_released','session_admitted','commit_classified','startup_lock_acquired','startup_lock_lost','claim_attempt_started','claim_registered','stop_record_started','stop_record_finished','commit_possible_dispatch','commit_owner_completed','engine_fatal'})
         selected.update({'recovery_startup_decision','recovery_loss_report','recovery_step_acknowledged','recovery_quarantine_prepared','recovery_watch_set_derived','restart_pass_complete','generation_advanced','delete_decision','account_pass_complete','unrecorded_provider_resource'})

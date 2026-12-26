@@ -3,7 +3,7 @@ use super::{Claim, EpisodeAction, provider};
 use crate::{
     ledger::{self, meter::exit_boundary},
     store::{Transaction, parse_pg_time},
-    wire::Error,
+    wire::{Error, Reason},
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -219,13 +219,9 @@ impl Transaction {
             return Err(provider::not_sent("conflict", "account_terminated").into());
         }
         if status.as_deref() != Some("healthy") {
-            return Err(Error::new(
-                "conflict",
-                "provider account unavailable",
-                false,
-                json!({"reason":"state"}),
-            )
-            .into());
+            return Err(
+                Error::conflicting(Reason::State, "provider account unavailable", false).into(),
+            );
         }
         Ok(!self.rows("UPDATE provisiond.operations SET write_started_at=COALESCE(write_started_at,transaction_timestamp()),request_summary=request_summary||jsonb_build_object('write_started_at',COALESCE(write_started_at,transaction_timestamp()),'rescue_exited_cleanly',rescue_exited_cleanly),revision=revision+CASE WHEN write_started_at IS NULL THEN 1 ELSE 0 END WHERE id=$1::text::uuid AND status='running' AND claim_number=$2 AND kind='delete' RETURNING id",&[&c.id,&c.number]).await?.is_empty())
     }
@@ -307,7 +303,7 @@ impl Transaction {
         ledger::serialize(self, &[tenant]).await?;
         let request = body.to_string();
         let rows=self.rows("UPDATE provisiond.episodes SET state=CASE WHEN $2='retry' THEN 'attempting' ELSE 'closed' END,closed_at=CASE WHEN $2='keep' THEN transaction_timestamp() ELSE NULL END,close_reason=CASE WHEN $2='keep' THEN 'kept' ELSE NULL END,kept_by=CASE WHEN $2='keep' THEN $3 ELSE NULL END,keep_evidence=CASE WHEN $2='keep' THEN $4::text::jsonb ELSE NULL END WHERE id=$1::text::uuid AND state='stalled' RETURNING machine_id::text",&[&id,&verb,&principal,&request]).await?;
-        let row = rows.first().ok_or_else(|| Error::conflict("state"))?;
+        let row = rows.first().ok_or_else(|| Error::conflict(Reason::State))?;
         let machine: String = row.get(0);
         if verb == "keep" {
             self.rows("UPDATE provisiond.machines SET destroy_committed=NULL WHERE id=$1::text::uuid AND destroy_committed=$2::text::uuid RETURNING id",&[&machine,&id]).await?;

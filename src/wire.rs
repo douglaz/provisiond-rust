@@ -13,6 +13,60 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+/// WIR-9a, CNF-248: every reason a `conflict` may carry. A member this build never gives is one of a
+/// route or state it does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    IdempotencyMismatch,
+    State,
+    CredentialAlreadyReplaced,
+    SuspensionInFlight,
+    TenantSuspended,
+    CaseClosed,
+    SignupWindowClosed,
+    DepositAlreadyAttributed,
+    CancellationCommitted,
+    PriceMoved,
+    AccountTerminated,
+    IncompleteRecord,
+    CutOff,
+    NoEligibleProviderAccount,
+    AmbiguousOfferIdentifier,
+}
+impl Reason {
+    pub const ALL: [(Reason, &'static str); 15] = [
+        (Reason::IdempotencyMismatch, "idempotency_mismatch"),
+        (Reason::State, "state"),
+        (
+            Reason::CredentialAlreadyReplaced,
+            "credential_already_replaced",
+        ),
+        (Reason::SuspensionInFlight, "suspension_in_flight"),
+        (Reason::TenantSuspended, "tenant_suspended"),
+        (Reason::CaseClosed, "case_closed"),
+        (Reason::SignupWindowClosed, "signup_window_closed"),
+        (
+            Reason::DepositAlreadyAttributed,
+            "deposit_already_attributed",
+        ),
+        (Reason::CancellationCommitted, "cancellation_committed"),
+        (Reason::PriceMoved, "price_moved"),
+        (Reason::AccountTerminated, "account_terminated"),
+        (Reason::IncompleteRecord, "incomplete_record"),
+        (Reason::CutOff, "cut_off"),
+        (
+            Reason::NoEligibleProviderAccount,
+            "no_eligible_provider_account",
+        ),
+        (
+            Reason::AmbiguousOfferIdentifier,
+            "ambiguous_offer_identifier",
+        ),
+    ];
+    pub fn word(self) -> &'static str {
+        Self::ALL[self as usize].1
+    }
+}
 impl Error {
     pub fn new(kind: &str, message: &str, retryable: bool, details: Value) -> Self {
         Self(json!({"kind":kind,"message":message,"retryable":retryable,"details":details}))
@@ -25,12 +79,16 @@ impl Error {
             json!({"field":field}),
         )
     }
-    pub fn conflict(reason: &str) -> Self {
+    pub fn conflict(reason: Reason) -> Self {
+        Self::conflicting(reason, "request conflicts with stored state", false)
+    }
+    /// A conflict whose message or retry differs from the plain refusal.
+    pub fn conflicting(reason: Reason, message: &str, retryable: bool) -> Self {
         Self::new(
             "conflict",
-            "request conflicts with stored state",
-            false,
-            json!({"reason":reason}),
+            message,
+            retryable,
+            json!({"reason":reason.word()}),
         )
     }
     pub fn missing() -> Self {

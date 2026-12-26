@@ -439,11 +439,10 @@ impl Transaction {
             owned
                 .first()
                 .ok_or_else(|| {
-                    crate::wire::Error::new(
-                        "conflict",
+                    crate::wire::Error::conflicting(
+                        crate::wire::Reason::State,
                         "external id is already attached to another operation",
                         false,
-                        json!({"reason":"state"}),
                     )
                 })?
                 .get(0)

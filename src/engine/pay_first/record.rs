@@ -23,7 +23,7 @@ pub(in crate::engine) fn check_resolution<'a>(
 ) -> Result<PayFirstResolution<'a>> {
     use PayFirstResolution::*;
     let evidence = &history["resolution_read"];
-    let refuse = || crate::wire::Error::conflict("state");
+    let refuse = || crate::wire::Error::conflict(crate::wire::Reason::State);
     if history["order_identifier_conflict"] == true {
         return Err(refuse().into());
     }

@@ -59,7 +59,7 @@ CRATES = {
     'provisiond_guard_ffi': {'core', 'ledger', 'program'}}
 OPEN_CRATES = {'anyhow', 'base64', 'chrono', 'futures_util', 'serde', 'serde_json', 'sha2', 'tokio', 'uuid'}
 MACROS = set('''json format ensure bail anyhow matches vec println eprintln write writeln include_str select join
-    try_join pin cfg accepts to_sql_checked thread_local assert assert_eq assert_ne debug_assert panic
+    try_join pin cfg accepts to_sql_checked thread_local task_local assert assert_eq assert_ne debug_assert panic
     unreachable include_bytes'''.split())
 # Names of the material OVR-10b keeps out of the engine and the ledger, in code or in SQL.
 CUSTOMER = re.compile(r'credential_digest|recovery_digest|settlement_(?:key|token)|PROVISIOND_RAIL|PROVISIOND_OPERATOR|'

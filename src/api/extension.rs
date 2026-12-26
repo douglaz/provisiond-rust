@@ -55,13 +55,13 @@ impl State {
         // mark to count it from (LDG-33, LDG-72). Neither may take the customer's reservation.
         let terms = row.get::<_, Option<&str>>(0);
         let (Some(terms), false) = (terms, row.get::<_, bool>(3)) else {
-            return Err(Error::conflict("state").into());
+            return Err(Error::conflict(Reason::State).into());
         };
         let terms: Value = serde_json::from_str(terms)?;
         let commitment = row.get::<_, Option<String>>(4);
         let mut refusals = Vec::new();
         if row.get::<_, bool>(2) {
-            refusals.push(Error::conflict("cancellation_committed"));
+            refusals.push(Error::conflict(Reason::CancellationCommitted));
         }
         if row.get::<_, bool>(5) {
             refusals.push(gate("solvency"));
@@ -116,7 +116,9 @@ impl State {
             )
             .await?;
         if admitted.is_empty() {
-            return Err(tail_error(vec![Error::conflict("cancellation_committed")], vec![]).into());
+            return Err(
+                tail_error(vec![Error::conflict(Reason::CancellationCommitted)], vec![]).into(),
+            );
         }
         if let Some(commitment) = commitment {
             tx.rows("UPDATE provisiond.commitments SET reserved_sats=reserved_sats+$2,version=version+1 WHERE id=$1::text::uuid AND state='open' RETURNING id",&[&commitment,&reserve]).await?;

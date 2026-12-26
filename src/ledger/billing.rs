@@ -3,7 +3,7 @@
 use super::payables;
 use crate::{
     store::{Store, Transaction},
-    wire::Error,
+    wire::{Error, Reason},
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -47,11 +47,11 @@ pub async fn record(
                 return Err(Error::field("/voids_row_id").into());
             }
             if found.get::<_, bool>(2) {
-                return Err(Error::conflict("state").into());
+                return Err(Error::conflict(Reason::State).into());
             }
         } else if !tx.rows("SELECT 1 FROM provisiond.provider_billing WHERE provider_account=$1 AND kind=$2 AND provider_ref=$3",&[&account,&kind,&body["provider_ref"].as_str()]).await?.is_empty() {
             // STO-57: references are reserved permanently, even after a void.
-            return Err(Error::conflict("state").into());
+            return Err(Error::conflict(Reason::State).into());
         }
     let facts = tx
         .rows(&format!("SELECT {}::text", payables::FACTS), &[])

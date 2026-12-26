@@ -8,6 +8,8 @@ mod correlation;
 mod extension;
 mod funding;
 mod operator;
+mod pacing;
+mod routes;
 mod selection;
 use crate::{
     engine::{CreateRequest, DeleteRequest, Enqueue, EpisodeAction, Queue},
@@ -15,11 +17,12 @@ use crate::{
     local::Parameters,
     pricing,
     store::{CheckoutRefused, CommitOutcome, Store, Trace, Transaction},
-    wire::{self, Error},
+    wire::{self, Error, Reason},
 };
 use anyhow::{Context, Result, ensure};
 use audit::{Audit, Stage};
 use auth::Admission;
+use routes::{Act, Listener};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -80,6 +83,21 @@ struct State {
     trace: Trace,
     operators: Option<operator::Authority>,
 }
+/// WIR-10a: the closed values of an operation view that a list may be filtered by.
+const STATUSES: [&str; 5] = [
+    "queued",
+    "running",
+    "succeeded",
+    "failed",
+    "needs_reconciliation",
+];
+const REQUESTERS: [&str; 3] = ["caller", "system", "operator"];
+const SYSTEM_REASONS: [&str; 4] = [
+    "exhausted",
+    "late_attach_cleanup",
+    "tenant_suspended",
+    "rate_outage_bound",
+];
 fn unsupported() -> Error {
     Error::new(
         "unsupported",
@@ -118,94 +136,6 @@ fn as_error(e: anyhow::Error) -> Error {
             json!({}),
         )
     }
-}
-// WIR-34's closed operator list is method-scoped. WIR-29/30 share customer
-// paths and select their customer projection through ordinary authentication.
-fn operator_route(method: &str, path: &str) -> bool {
-    // WIR-34: preflight must not reveal an operator route through customer CORS.
-    if method == "OPTIONS" {
-        return operator_route("GET", path) || operator_route("POST", path);
-    }
-    // These reserved namespaces have no customer verbs. Keep their existing
-    // hiding, including namespace roots, independently of credential state.
-    if path == "/v1/provider-accounts"
-        || path.starts_with("/v1/provider-accounts/")
-        || path.starts_with("/v1/tenants/")
-    {
-        return true;
-    }
-    let parts: Vec<_> = path.split('/').collect();
-    matches!(
-        (method, parts.as_slice()),
-        ("GET", ["", "v1", "episodes" | "address-resolution"])
-            | ("GET", ["", "v1", "episodes", _])
-            | ("GET", ["", "v1", "machines", _, "attachments"])
-            | ("GET", ["", "v1", "provider-accounts", _, "billing"])
-            | ("POST", ["", "v1", "abuse-cases"])
-            | ("POST", ["", "v1", "operations", _, "actions", "resolve"])
-            | ("POST", ["", "v1", "deposits", _, "actions", "attribute"])
-            | (
-                "POST",
-                [
-                    "",
-                    "v1",
-                    "tenants",
-                    _,
-                    "actions",
-                    "suspend" | "resume" | "assign-provider-account",
-                ],
-            )
-            | (
-                "POST",
-                ["", "v1", "episodes", _, "actions", "retry" | "keep"]
-            )
-            | (
-                "POST",
-                [
-                    "",
-                    "v1",
-                    "abuse-cases",
-                    _,
-                    "actions",
-                    "close" | "record-transmission" | "revise-deadline",
-                ],
-            )
-            | (
-                "POST",
-                [
-                    "",
-                    "v1",
-                    "machines",
-                    _,
-                    "actions",
-                    "record-network-restriction",
-                ],
-            )
-            | (
-                "POST",
-                [
-                    "",
-                    "v1",
-                    "machines",
-                    _,
-                    "attachments",
-                    _,
-                    "actions",
-                    "release",
-                ],
-            )
-            | (
-                "POST",
-                [
-                    "",
-                    "v1",
-                    "provider-accounts",
-                    _,
-                    "actions",
-                    "record-status" | "record-billing",
-                ],
-            )
-    )
 }
 impl State {
     fn rate(&self, principal: &str, write: bool) -> Result<()> {
@@ -319,16 +249,16 @@ impl State {
         if let Some(row) = prior.first() {
             audit.stage(Stage::Replay);
             return Err(Error::conflict(if row.get::<_, String>(0) == fingerprint {
-                "credential_already_replaced"
+                Reason::CredentialAlreadyReplaced
             } else {
-                "idempotency_mismatch"
+                Reason::IdempotencyMismatch
             })
             .into());
         }
         // STO-35 principal keys also conflict with ordinary retained requests.
         if !tx.rows("SELECT key FROM provisiond.idempotency_records WHERE scope_kind='tenant' AND scope_id=$1 AND key=$2", &[&id,&key]).await?.is_empty() {
             audit.stage(Stage::Replay);
-            return Err(Error::conflict("idempotency_mismatch").into());
+            return Err(Error::conflict(Reason::IdempotencyMismatch).into());
         }
         let replacement = auth::secret("pvd_s_")?;
         let rows = tx.rows("UPDATE provisiond.tenants SET credential_digest=$2,credential_generation=credential_generation+1,issued_credential_generation=credential_generation+1 WHERE id=$1 AND recovery_digest=$3 RETURNING credential_generation,provisiond.wire_time(transaction_timestamp())", &[&id,&wire::digest(replacement.as_bytes()),&digest]).await?;
@@ -378,7 +308,7 @@ impl State {
             audit.stage(Stage::Replay);
         }
         if v["credential_replaced"] == true || v["fingerprint"] != fingerprint {
-            return Err(Error::conflict("idempotency_mismatch").into());
+            return Err(Error::conflict(Reason::IdempotencyMismatch).into());
         }
         if v["resource_kind"] == "operation" {
             // SEC-32: the matching replay names its operation, and the machine its operation row
@@ -430,7 +360,10 @@ impl State {
     ) -> Result<(u16, Value)> {
         let path = r.target.split('?').next().unwrap_or(&r.target);
         let write = r.method != "GET";
-        if r.method == "POST" && path == "/v1/enrol/token" {
+        let served = routes::act(&r.method, path, Listener::Customer);
+        let act = served.map(|(act, _, _)| act);
+        let named = served.map_or("", |(_, id, _)| id);
+        if act == Some(Act::Token) {
             // WIR-49 uses per-source concurrency only. Disconnect is selected by connection().
             let slots = {
                 let mut m = self.sources.lock().expect("sources");
@@ -467,7 +400,7 @@ impl State {
                 json!({"admission_token":token,"expires_at":auth::time(expiry)}),
             ));
         }
-        if path == "/v1/enrol" && r.method == "POST" {
+        if act == Some(Act::Enrol) {
             self.rate(&source.to_string(), true)?;
             let v = wire::parse(&r.body)?;
             // API-33/40, WIR-12: reserve atomically before other body validation.
@@ -544,22 +477,19 @@ impl State {
                 json!({"handle":handle,"tenant_id":id,"status":"pending","expires_at":auth::time(expiry),"spending_token":spending,"recovery_credential":recovery,"disclosures":[{"code":"store_both_secrets","text":"These are shown once. Store the recovery credential where your everyday agent cannot reach it; it is the only thing that can revoke a stolen token."},{"code":"no_identity_recovery","text":"Losing both means losing the balance. No identity recovery or refund."},{"code":"signup_expiry","text":"An unfunded signup expires at expires_at. A below-minimum credit does not extend it and remains recoverable only by operator re-attribution, outside this prototype."}]}),
             ));
         }
-        if let Some(handle) = path
-            .strip_prefix("/v1/enrol/")
-            .filter(|_| r.method == "GET")
-        {
+        if act == Some(Act::Enrolment) {
             self.rate(&source.to_string(), false)?;
-            let v=self.store.value("SELECT COALESCE((SELECT jsonb_build_object('status',t.status) FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE e.handle::text=$1),'null'::jsonb)::text",&[&handle]).await?;
+            let v=self.store.value("SELECT COALESCE((SELECT jsonb_build_object('status',t.status) FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE e.handle::text=$1),'null'::jsonb)::text",&[&named]).await?;
             if v.is_null() {
                 return Err(Error::missing().into());
             }
             return Ok((200, v));
         }
         // WIR-34: operator methods have no customer authentication oracle.
-        if operator_route(&r.method, path) {
+        if routes::hidden(&r.method, path) {
             return Err(Error::missing().into());
         }
-        if path == "/v1/recovery/revoke" && r.method == "POST" {
+        if act == Some(Act::Revoke) {
             return self.revoke(r, source, correlation, audit).await;
         }
         // API-3/29/50: identify valid callers through the ordinary checked read
@@ -585,10 +515,7 @@ impl State {
         // SEC-32: the spending token identified the caller; a changing request is recorded
         // whatever its outcome from here.
         audit.identify(id, "spending", tenant["generation"].as_i64());
-        if tenant["status"] == "pending"
-            && !(path == "/v1/deposits" && r.method == "POST"
-                || path.starts_with("/v1/deposits/") && r.method == "GET")
-        {
+        if tenant["status"] == "pending" && !matches!(act, Some(Act::Deposit | Act::DepositRead)) {
             return Err(Error::new(
                 "not_activated",
                 "funding required",
@@ -599,7 +526,7 @@ impl State {
         }
         self.rate(id, write)?;
         if r.method == "GET" {
-            return Ok((200, self.get(r, id, path).await?));
+            return Ok((200, self.get(r, id, act, named).await?));
         }
         let key = r
             .headers
@@ -619,12 +546,8 @@ impl State {
             )
             .into());
         }
-        let delete_machine = path
-            .strip_prefix("/v1/machines/")
-            .and_then(|s| s.strip_suffix("/actions/delete"));
-        let extended_machine = path
-            .strip_prefix("/v1/machines/")
-            .and_then(|s| s.strip_suffix("/actions/extend-runway"));
+        let delete_machine = (act == Some(Act::Delete)).then_some(named);
+        let extended_machine = (act == Some(Act::Extend)).then_some(named);
         // API-7: authorize the named object before parsing its action body.
         if let Some(machine) = delete_machine.or(extended_machine) {
             let owned=self.store.value("SELECT to_json(EXISTS(SELECT 1 FROM provisiond.machines WHERE id::text=$1 AND tenant_id=$2))::text",&[&machine,&id]).await?;
@@ -642,7 +565,7 @@ impl State {
             wire::least(bad)?;
         } else if extended_machine.is_some() {
             extension::validate(&v)?;
-        } else if path == "/v1/machines" {
+        } else if act == Some(Act::Create) {
             if let Some(account) = v["provider_account"]
                 .as_str()
                 .filter(|account| !account.is_empty())
@@ -655,7 +578,7 @@ impl State {
                 .map(pricing::wind_seconds)
                 .transpose()?;
             wire::validate_create_fields(&v, min)?;
-        } else if path == "/v1/deposits" {
+        } else if act == Some(Act::Deposit) {
             let mut bad = wire::unknown(&v, &["amount_sats"]);
             if !v["amount_sats"].as_i64().is_some_and(|v| v > 0) {
                 bad.push("/amount_sats".into());
@@ -698,7 +621,7 @@ impl State {
             .is_empty()
         {
             audit.stage(Stage::Replay);
-            return Err(Error::conflict("idempotency_mismatch").into());
+            return Err(Error::conflict(Reason::IdempotencyMismatch).into());
         }
         let prior=tx.rows("SELECT fingerprint FROM provisiond.idempotency_records WHERE scope_kind='tenant' AND scope_id=$1 AND key=$2",&[&id,&key]).await?;
         if !prior.is_empty() {
@@ -726,10 +649,7 @@ impl State {
         if status == "suspended" {
             return Err(Error::new("suspended", "tenant suspended", false, json!({})).into());
         }
-        if r.method != "POST" {
-            return Err(unsupported().into());
-        }
-        let response = if path == "/v1/deposits" {
+        let response = if act == Some(Act::Deposit) {
             self.deposit(&mut tx, id, key, &fingerprint, &v, &status)
                 .await?
         } else if let Some(machine) = delete_machine {
@@ -742,6 +662,11 @@ impl State {
             self.create(&mut tx, id, key, &fingerprint, &v, correlation)
                 .await?
         };
+        // API-48, CNF-151: the row says whether this write answers with a result or an operation.
+        ensure!(
+            served.is_some_and(|(_, _, route)| route.status() == response.0),
+            "answer differs from the routing table"
+        );
         if audit.is_operation()
             && let Some(operation) = response.1["id"].as_str()
         {
@@ -749,7 +674,7 @@ impl State {
         }
         self.commit_request(&component, tx, audit, correlation)
             .await?;
-        if path == "/v1/deposits" {
+        if act == Some(Act::Deposit) {
             return self
                 .receipt(id, key, &fingerprint, None)
                 .await?
@@ -793,7 +718,7 @@ impl State {
             expiry = expiry.min(remaining - self.p.n("finality_seconds"));
         }
         if expiry <= auth::now() {
-            return Err(Error::conflict("signup_window_closed").into());
+            return Err(Error::conflict(Reason::SignupWindowClosed).into());
         }
         let id = uuid::Uuid::new_v4().to_string();
         // STO-54 and the deposit schema: derive the simulator address from its
@@ -915,11 +840,10 @@ impl State {
             None
         };
         if !healthy {
-            refusals.push(Error::new(
-                "conflict",
+            refusals.push(Error::conflicting(
+                Reason::State,
                 "provider account unavailable",
                 snapshot["status"] != "terminated",
-                json!({"reason":"state"}),
             ));
         }
         if !sellable {
@@ -995,11 +919,10 @@ impl State {
         let guarded=tx.rows("UPDATE provisiond.provider_account_status SET status=status WHERE provider_account=$1 AND status='healthy' RETURNING status",&[&account]).await?;
         if guarded.is_empty() {
             return Err(tail_error(
-                vec![Error::new(
-                    "conflict",
+                vec![Error::conflicting(
+                    Reason::State,
                     "provider account unavailable",
                     locked != "terminated",
-                    json!({"reason":"state"}),
                 )],
                 vec![],
             )
@@ -1027,7 +950,7 @@ impl State {
         };
         let id = self.queue.create(tx, &request).await.map_err(|e| {
             if e.to_string().contains("resource offer already") {
-                anyhow::Error::from(Error::conflict("state"))
+                anyhow::Error::from(Error::conflict(Reason::State))
             } else {
                 e
             }
@@ -1091,34 +1014,31 @@ fn tail_error(refusals: Vec<Error>, unchecked: Vec<Value>) -> Error {
     e
 }
 impl State {
-    async fn get(&self, r: &Request, tenant: &str, path: &str) -> Result<Value> {
-        if let Some(id) = path.strip_prefix("/v1/deposits/") {
+    async fn get(&self, r: &Request, tenant: &str, act: Option<Act>, id: &str) -> Result<Value> {
+        if act == Some(Act::DepositRead) {
             let v=self.store.destination_value("SELECT COALESCE((SELECT r.response_body || jsonb_build_object('credits',COALESCE((SELECT jsonb_agg(jsonb_build_object('rail',p.rail,'amount_sats',p.amount_sats,'credited_at',provisiond.wire_time(p.created_at)) ORDER BY p.created_at,p.id) FROM provisiond.payments p WHERE p.deposit_id=d.id),'[]'::jsonb),'credited_sats',COALESCE((SELECT sum(amount_sats) FROM provisiond.payments WHERE deposit_id=d.id),0),'expired',d.expires_at<=clock_timestamp(),'gate',CASE WHEN f.solvency_halt THEN 'solvency' ELSE NULL END,'lightning',(r.response_body->'lightning')||jsonb_build_object('cancelled',d.lightning_cancelled)) FROM provisiond.deposits d JOIN provisiond.idempotency_records r ON r.resource_id=d.id AND r.resource_kind='deposit' CROSS JOIN provisiond.funding_health f WHERE d.id::text=$2 AND d.tenant_id=$1),'null'::jsonb)::text",&[&tenant,&id]).await?;
             if v.is_null() {
                 return Err(Error::missing().into());
             }
             return Ok(v);
         }
-        if let Some(id) = path.strip_prefix("/v1/operations/") {
+        if act == Some(Act::Operation) {
             return self.operation(tenant, id).await;
         }
-        if let Some(id) = path.strip_prefix("/v1/machines/") {
+        if act == Some(Act::Machine) {
             let v=self.store.value("SELECT COALESCE((SELECT body FROM provisiond.machine_views WHERE tenant_id=$1 AND id::text=$2),'null'::jsonb)::text",&[&tenant,&id]).await?;
             if v.is_null() {
                 return Err(Error::missing().into());
             }
             return Ok(v);
         }
-        if path == "/v1/providers" {
+        if act == Some(Act::Providers) {
             return self.provider_catalogue(tenant, None).await;
         }
-        if let Some(account) = path
-            .strip_prefix("/v1/providers/")
-            .and_then(|s| s.strip_suffix("/offers"))
-        {
-            return self.provider_catalogue(tenant, Some(account)).await;
+        if act == Some(Act::Offers) {
+            return self.provider_catalogue(tenant, Some(id)).await;
         }
-        if path == "/v1/balance" {
+        if act == Some(Act::Balance) {
             let page = if query(&r.target, "commitments")?.as_deref() == Some("true") {
                 self.page(r, tenant, "commitments").await.map(Some)
             } else {
@@ -1143,20 +1063,13 @@ impl State {
             }
             return Ok(v);
         }
-        if path == "/v1/machines" || path == "/v1/operations" {
-            let collection = if path.ends_with("machines") {
-                "machines"
-            } else {
-                "operations"
-            };
-            let p = self.page(r, tenant, collection).await?;
-            let mut v = json!({collection:p["items"],"next_cursor":p["next_cursor"]});
-            if collection == "operations" {
-                v["poll_after_ms"] = json!(1000);
-            }
-            return Ok(v);
-        }
-        Err(unsupported().into())
+        let collection = match act {
+            Some(Act::Machines) => "machines",
+            Some(Act::Operations) => "operations",
+            _ => return Err(unsupported().into()),
+        };
+        let p = self.page(r, tenant, collection).await?;
+        Ok(json!({collection:p["items"],"next_cursor":p["next_cursor"]}))
     }
     async fn page(&self, r: &Request, tenant: &str, collection: &str) -> Result<Value> {
         self.scoped_page(r, Some(tenant), tenant, collection).await
@@ -1204,31 +1117,12 @@ impl State {
                         "unknown",
                     ]
                 } else {
-                    vec![
-                        "queued",
-                        "running",
-                        "succeeded",
-                        "failed",
-                        "needs_reconciliation",
-                    ]
+                    STATUSES.to_vec()
                 },
                 "status",
             ),
-            (
-                &requested,
-                vec!["caller", "system", "operator"],
-                "requested_by",
-            ),
-            (
-                &reason,
-                vec![
-                    "exhausted",
-                    "late_attach_cleanup",
-                    "tenant_suspended",
-                    "rate_outage_bound",
-                ],
-                "system_reason",
-            ),
+            (&requested, REQUESTERS.to_vec(), "requested_by"),
+            (&reason, SYSTEM_REASONS.to_vec(), "system_reason"),
         ] {
             if !value.is_empty() && !value.split(',').all(|s| allowed.contains(&s)) {
                 return Err(Error::field(&wire::pointer(field)).into());
@@ -1426,9 +1320,8 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         );
     }
     let descriptors=store.value("SELECT COALESCE(jsonb_object_agg(account,descriptor),'{}'::jsonb)::text FROM provisiond.provider_accounts",&[]).await?;
+    let descriptors = descriptors.as_object().context("catalog")?;
     let catalog = descriptors
-        .as_object()
-        .context("catalog")?
         .iter()
         .map(|(k, v)| Ok((k.clone(), crate::terms::engine_descriptor(k, v)?)))
         .collect::<Result<_>>()?;
@@ -1572,6 +1465,14 @@ fn task_stopped(
         Err(_) => anyhow::bail!("API {name} panicked or was cancelled"),
     }
 }
+/// API-54: the store refuses a write transaction while a `GET` is answered.
+async fn answered<T>(r: &Request, work: impl Future<Output = T>) -> T {
+    if r.method == "GET" {
+        crate::store::reading(work).await
+    } else {
+        work.await
+    }
+}
 async fn connection(
     mut socket: TcpStream,
     peer: SocketAddr,
@@ -1598,7 +1499,7 @@ async fn connection(
         ("Access-Control-Allow-Origin".into(), "*".into()),
         ("Vary".into(), "Origin".into()),
     ];
-    let hidden = operator_route(&r.method, r.target.split('?').next().unwrap_or(&r.target));
+    let hidden = routes::hidden(&r.method, r.target.split('?').next().unwrap_or(&r.target));
     // SEC-32/33/34 (D-83): the customer request's audit context. Only `handle` fills it; it is
     // read and printed below, here only, so every customer route reaches the same record.
     let audit = Audit::new(&r.method, r.target.split('?').next().unwrap_or(&r.target));
@@ -1625,7 +1526,7 @@ async fn connection(
     } else {
         // WIR-49: dropping the held caller cancels issuance and frees its source slot.
         let result = if operator {
-            state.operator_handle(&r, &correlation).await
+            answered(&r, state.operator_handle(&r, &correlation)).await
         } else if r.target.split('?').next() == Some("/v1/enrol/token") && r.method == "POST" {
             let mut peek = [0];
             tokio::select! {result=state.handle(&r,peer.ip(),&correlation,&audit)=>result,_=socket.peek(&mut peek)=>{(state.trace)(json!({"event":"token_request_abandoned","correlation_id":correlation}));return Ok(());}}
@@ -1633,7 +1534,7 @@ async fn connection(
             // STO-7/CNF-296: cancel a real HTTP handler in a fixture while its
             // sent COMMIT remains owned by Process. Ordinary builds ignore it.
             tokio::select! {
-                result = state.handle(&r, peer.ip(), &correlation, &audit) => result,
+                result = answered(&r, state.handle(&r, peer.ip(), &correlation, &audit)) => result,
                 _ = async {
                     #[cfg(feature = "store-test-hooks")]
                     if std::env::var("PROVISIOND_TEST_CONTROL").is_ok_and(|root|std::path::Path::new(&root).join("cancel-disconnected").exists()) {
@@ -1663,9 +1564,12 @@ async fn connection(
             }
         }
     };
-    let pacing = body["error"]["details"]["retry_after_ms"]
+    let mut body = body;
+    pacing::pace(&mut body, &state.catalog);
+    // API-49: an operation's own pace, also when the operation records a provider's rate limit.
+    let pacing = body["poll_after_ms"]
         .as_u64()
-        .or_else(|| body["poll_after_ms"].as_u64());
+        .or_else(|| body["error"]["details"]["retry_after_ms"].as_u64());
     if let Some(ms) = pacing {
         headers.push(("Retry-After".into(), ms.div_ceil(1000).to_string()));
     }

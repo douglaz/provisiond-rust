@@ -2,7 +2,7 @@
 use crate::{
     ledger,
     store::{Transaction, parse_pg_time},
-    wire::Error,
+    wire::{Error, Reason},
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ impl Transaction {
         if old == "terminated"
             || source == "driver_observation" && !matches!(status, "healthy" | "terminated")
         {
-            return Err(Error::conflict("state").into());
+            return Err(Error::conflict(Reason::State).into());
         }
         self.rows("UPDATE provisiond.provider_account_status SET status=$2,source='operator_record',observed_at=$3::text::timestamptz,operator_ref=$4,updated_at=clock_timestamp() WHERE provider_account=$1 RETURNING provider_account", &[&account,&status,&body["observed_at"].as_str(),&body["operator_ref"].as_str()]).await?;
         let (affected, released) = if status == "terminated" {
@@ -84,11 +84,10 @@ impl Transaction {
             self.record_gone(row.get(0), &at).await?;
         }
         // Creates and cancellations never claimed have touched no provider.
-        let error = Error::new(
-            "conflict",
+        let error = Error::conflicting(
+            Reason::AccountTerminated,
             "provider account terminated",
             false,
-            json!({"reason":"account_terminated"}),
         )
         .0
         .to_string();

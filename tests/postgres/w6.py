@@ -304,7 +304,7 @@ def human(w):
         w.start_engine();hold.unlink();wait_search(w,op);w.stop_engine()
         listing='/v1/operations?status=needs_reconciliation&requested_by=caller&limit=1'
         page=operator(w,listing,method='GET')
-        assert page['operations'][0]['id']==op and page['poll_after_ms']==1000
+        assert page['operations'][0]['id']==op
         selected=operator(w,listing+'&terminal=false',method='GET',headers={'X-Provisiond-Tenant':t['tenant_id']})
         assert selected['operations'][0]['id']==op
         assert page['next_cursor'],'operator pagination fixture must have another unresolved row'

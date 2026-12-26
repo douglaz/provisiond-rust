@@ -280,6 +280,14 @@ impl Streak {
     }
 }
 
+tokio::task_local!(static READING: ());
+/// API-54, CNF-157: runs a request that only reads. A write transaction asked for inside it is
+/// refused before any checkout. Every session starts read-only as well, so a statement outside a
+/// write transaction cannot write either.
+pub async fn reading<F: Future>(work: F) -> F::Output {
+    READING.scope((), work).await
+}
+
 /// Separate ordinary read/write pools. Checkout failure starts no transaction (STO-55).
 pub struct Store {
     read: Partition,
@@ -467,6 +475,10 @@ impl Store {
         self.checkout(&self.read, &self.read_failure).await
     }
     pub async fn write_session(&self) -> Result<Checkout> {
+        if READING.try_with(|()| ()).is_ok() {
+            (self.trace)(json!({"event":"read_asked_for_write_transaction"}));
+            anyhow::bail!("a read may not open a write transaction");
+        }
         self.checkout(&self.write, &self.write_failure).await
     }
 
@@ -1210,6 +1222,37 @@ impl Transaction {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// API-54, CNF-157: inside a read the store refuses a write transaction before it connects.
+    #[tokio::test]
+    async fn a_read_is_refused_a_write_transaction() {
+        let traced = Arc::new(Mutex::new(Vec::new()));
+        let sink = traced.clone();
+        let mut process = Process::new(Arc::new(move |event| sink.lock().unwrap().push(event)));
+        let settings = Settings::test_unreachable(Duration::from_millis(50));
+        let store = Store::new(settings, process.clone(), 1, 1, process.trace());
+        let store = Arc::new(store.expect("store"));
+        let begin = async || format!("{:#}", store.component().begin().await.err().expect("none"));
+        let (inside, outside) = (reading(begin()).await, begin().await);
+        drop(store);
+        let owner = Arc::get_mut(&mut process).expect("sole process owner");
+        owner.shutdown(Duration::from_secs(2)).await.expect("stop");
+        assert!(
+            inside.ends_with("a read may not open a write transaction"),
+            "{inside}"
+        );
+        assert!(outside.contains("pool checkout"), "{outside}");
+        let asked = json!({"event":"read_asked_for_write_transaction"});
+        assert_eq!(
+            traced
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| **e == asked)
+                .count(),
+            1
+        );
+    }
 
     /// STO-55 (pvr-x13z): an ordinary consumer refused at the checkout bound starts a streak.
     /// While the stated share stays exhausted only an ordinary success ends it, so a reserved

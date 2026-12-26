@@ -253,7 +253,7 @@ pub(super) async fn receipt(
         return Ok(None);
     };
     if prior.get::<_, String>(0) != fingerprint {
-        return Err(Error::conflict("idempotency_mismatch").into());
+        return Err(Error::conflict(Reason::IdempotencyMismatch).into());
     }
     if prior.get::<_, bool>(3) {
         return Err(Error::new(
@@ -269,6 +269,27 @@ pub(super) async fn receipt(
         serde_json::from_str(&prior.get::<_, String>(2))?,
     )))
 }
+/// WIR-35: the forms that settle an operation of this stored kind.
+pub(super) fn resolutions(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "create" => &["observed", "absent", "abandoned"],
+        "delete" => &["applied", "not_applied", "abandoned"],
+        _ => &[],
+    }
+}
+
+/// What an operator's changing request decides about, and its verb.
+fn decision(act: Act) -> Option<(&'static str, &'static str)> {
+    Some(match act {
+        Act::Resolve => ("operation", "resolve"),
+        Act::Keep => ("episode", "keep"),
+        Act::Retry => ("episode", "retry"),
+        Act::RecordStatus => ("provider_account", "record-status"),
+        Act::RecordBilling => ("provider_account", "record-billing"),
+        _ => return None,
+    })
+}
+
 /// SEC-39, OVR-19: each operator verb that writes, the ceiling it spends and the parameter that
 /// states the limit. None has a default. `keep` spends its own, not the retries' (API-68).
 const CEILINGS: [(&str, &str, &str); 5] = [
@@ -383,45 +404,13 @@ impl State {
         };
         // SEC-32/39: authentication is known here, before rate, override,
         // target, key or body validation can refuse a supported mutating verb.
-        let parts: Vec<_> = r
-            .target
-            .split('?')
-            .next()
-            .unwrap_or(&r.target)
-            .split('/')
-            .collect();
-        let supported = match (r.method.as_str(), parts.as_slice()) {
-            ("POST", ["", "v1", "operations", id, "actions", "resolve"]) => {
-                Some(("operation", *id, "resolve"))
-            }
-            (
-                "POST",
-                [
-                    "",
-                    "v1",
-                    "episodes",
-                    id,
-                    "actions",
-                    verb @ ("keep" | "retry"),
-                ],
-            ) => Some(("episode", *id, *verb)),
-            (
-                "POST",
-                [
-                    "",
-                    "v1",
-                    "provider-accounts",
-                    account,
-                    "actions",
-                    verb @ ("record-billing" | "record-status"),
-                ],
-            ) => Some(("provider_account", *account, *verb)),
-            _ => None,
-        };
+        let path = r.target.split('?').next().unwrap_or(&r.target);
+        let served = routes::act(&r.method, path, Listener::Operator);
+        let supported = served.and_then(|(act, id, _)| Some((decision(act)?, id)));
         // A changing request on any other route is refused, and still leaves its record.
         let mut early_audit = (r.method != "GET").then(|| {
             let (entity, id, verb) = match supported {
-                Some((entity, id, verb)) => (Some(entity), id, Some(verb)),
+                Some(((entity, verb), id)) => (Some(entity), id, Some(verb)),
                 None => (None, "", None),
             };
             let target = (entity == Some("provider_account") || uuid::Uuid::parse_str(id).is_ok())
@@ -485,28 +474,26 @@ impl State {
             return Err(invalid("/tenant").into());
         }
         let path = r.target.split('?').next().unwrap_or(&r.target);
-        let parts: Vec<_> = path.split('/').collect();
+        let Some((act, id, _)) = routes::act(&r.method, path, Listener::Operator) else {
+            return Err(unsupported().into());
+        };
         if r.method == "GET" {
-            return match parts.as_slice() {
-                ["", "v1", "providers"] => Ok((200, self.operator_providers().await?)),
-                ["", "v1", "operations"] => {
+            return match act {
+                Act::Providers => Ok((200, self.operator_providers().await?)),
+                Act::Operations => {
                     let scope = json!(["operator", principal, tenant_override]).to_string();
                     let page = self
                         .scoped_page(r, tenant_override, &scope, "operations")
                         .await?;
                     Ok((
                         200,
-                        json!({"operations":page["items"],"next_cursor":page["next_cursor"],"poll_after_ms":1000}),
+                        json!({"operations":page["items"],"next_cursor":page["next_cursor"]}),
                     ))
                 }
-                ["", "v1", "episodes"] => {
-                    Ok((200, self.episode_page(r, principal, tenant_override).await?))
-                }
-                ["", "v1", "episodes", id] => Ok((200, self.episode(id, tenant_override).await?)),
-                ["", "v1", "provider-accounts", account, "billing"] => {
-                    Ok((200, self.billing_read(r, principal, account).await?))
-                }
-                ["", "v1", "operations", id] => {
+                Act::Episodes => Ok((200, self.episode_page(r, principal, tenant_override).await?)),
+                Act::Episode => Ok((200, self.episode(id, tenant_override).await?)),
+                Act::Billing => Ok((200, self.billing_read(r, principal, id).await?)),
+                Act::Operation => {
                     // WIR-27/51: the same receipt horizon and retained identities
                     // as customer detail, with operator effective-tenant authority.
                     let history = operation_history(
@@ -519,50 +506,24 @@ impl State {
                     );
                     Ok((
                         200,
-                        operation_result(&self.store.value(&sql, &[id, &tenant_override]).await?)?,
+                        operation_result(&self.store.value(&sql, &[&id, &tenant_override]).await?)?,
                     ))
                 }
                 _ => Err(unsupported().into()),
             };
         }
-        if let (
-            "POST",
-            [
-                "",
-                "v1",
-                "provider-accounts",
-                account,
-                "actions",
-                verb @ ("record-billing" | "record-status"),
-            ],
-        ) = (r.method.as_str(), parts.as_slice())
-        {
+        let Some((entity, verb)) = decision(act) else {
+            return Err(unsupported().into());
+        };
+        if entity == "provider_account" {
             // API-63/66: only POST records; each verb audits its outcome itself from here on.
             *decision_started = true;
-            return if *verb == "record-status" {
-                self.record_status(r, correlation, principal, account).await
+            return if act == Act::RecordStatus {
+                self.record_status(r, correlation, principal, id).await
             } else {
-                self.record_billing(r, correlation, principal, account)
-                    .await
+                self.record_billing(r, correlation, principal, id).await
             };
         }
-        let (entity, id, verb) = match (r.method.as_str(), parts.as_slice()) {
-            ("POST", ["", "v1", "operations", id, "actions", "resolve"]) => {
-                ("operation", *id, "resolve")
-            }
-            (
-                "POST",
-                [
-                    "",
-                    "v1",
-                    "episodes",
-                    id,
-                    "actions",
-                    verb @ ("keep" | "retry"),
-                ],
-            ) => ("episode", *id, *verb),
-            _ => return Err(unsupported().into()),
-        };
         let key = idempotency_key(r)?;
         let record = if entity == "operation" {
             // API-7/11, STO-25/33: authorize a retired identity by its retained
@@ -590,11 +551,7 @@ impl State {
         let body = wire::parse(&r.body)?;
         if verb == "resolve" {
             let resolution = body["resolution"].as_str().unwrap_or("");
-            let create = record["kind"] == "create";
-            if !(create && matches!(resolution, "observed" | "absent" | "abandoned")
-                || record["kind"] == "delete"
-                    && matches!(resolution, "applied" | "not_applied" | "abandoned"))
-            {
+            if !resolutions(record["kind"].as_str().unwrap_or("")).contains(&resolution) {
                 return Err(invalid("/resolution").into());
             }
             let mut bad = wire::unknown(
@@ -682,7 +639,7 @@ impl State {
         let prior=tx.rows(&prior_sql,&[&principal,&key]).await?;
         if let Some(prior) = prior.first() {
             if prior.get::<_, String>(0) != fingerprint {
-                return Err(Error::conflict("idempotency_mismatch").into());
+                return Err(Error::conflict(Reason::IdempotencyMismatch).into());
             }
             if entity == "operation" {
                 // Mismatch wins above. Operation receipts share the all-scope
@@ -733,7 +690,7 @@ impl State {
             // reason "state", D-81) as an operator refusal; this transaction
             // posts no debit.
             if !self.queue.resolve(&mut tx, &resolution).await? {
-                return Err(Error::conflict("state").into());
+                return Err(Error::conflict(Reason::State).into());
             }
         } else {
             if verb == "retry"

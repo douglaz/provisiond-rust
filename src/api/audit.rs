@@ -6,7 +6,10 @@
 //! far the write went, so a route added later reaches the same emission point. The context holds
 //! identifiers and progress only, never a token, credential, idempotency key, body, invoice or
 //! address (SEC-3, DOM-6).
-use super::State;
+use super::{
+    State,
+    routes::{self, Act, Listener},
+};
 use crate::store::{CommitOutcome, CommitReceipt, Component, Transaction};
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
@@ -56,31 +59,16 @@ pub(super) struct Audit {
     context: Mutex<Context>,
 }
 
-/// The changing customer routes the first slice serves, by the name the record gives them.
+/// The changing customer routes this build serves, by the name the record gives them.
 /// Any other method and path an identified caller sends is recorded with no verb.
 pub(super) fn verb(method: &str, path: &str) -> Option<&'static str> {
-    if method != "POST" {
-        return None;
-    }
-    match path {
-        "/v1/enrol" => Some("signup"),
-        "/v1/recovery/revoke" => Some("revoke"),
-        "/v1/deposits" => Some("deposit"),
-        "/v1/machines" => Some("create"),
-        _ if path
-            .strip_prefix("/v1/machines/")
-            .and_then(|s| s.strip_suffix("/actions/delete"))
-            .is_some() =>
-        {
-            Some("delete")
-        }
-        _ if path
-            .strip_prefix("/v1/machines/")
-            .and_then(|s| s.strip_suffix("/actions/extend-runway"))
-            .is_some() =>
-        {
-            Some("extend_runway")
-        }
+    match routes::act(method, path, Listener::Customer)?.0 {
+        Act::Enrol => Some("signup"),
+        Act::Revoke => Some("revoke"),
+        Act::Deposit => Some("deposit"),
+        Act::Create => Some("create"),
+        Act::Delete => Some("delete"),
+        Act::Extend => Some("extend_runway"),
         _ => None,
     }
 }

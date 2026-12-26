@@ -9,7 +9,7 @@ use super::*;
 use crate::{
     pricing,
     terms::{self, OrderTemplate},
-    wire::Error,
+    wire::{Error, Reason},
 };
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -164,7 +164,7 @@ impl Steps for OperationSteps<'_> {
             return Err(if invoice_decision {
                 failure("provider", "LNVPS invoice refused")
             } else {
-                Error::conflict("state")
+                Error::conflict(Reason::State)
             }
             .into());
         }

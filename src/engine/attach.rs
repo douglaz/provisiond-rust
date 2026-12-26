@@ -31,8 +31,8 @@ impl Transaction {
             .first()
             .map(|r| r.get::<_, String>(0))
             .unwrap_or_else(|| "account_unreachable".into());
-        if self.rows("UPDATE provisiond.provider_account_status SET status=status WHERE provider_account=$1 AND status='healthy' RETURNING provider_account",&[&account]).await?.is_empty(){return Err(crate::wire::Error::new("conflict","provider account unavailable",status!="terminated",serde_json::json!({"reason":if status=="terminated"{"account_terminated"}else{"state"}})).into());}
-        if self.rows("UPDATE provisiond.tenants SET status=status WHERE id=$1 AND status<>'suspended' RETURNING id",&[&c.tenant]).await?.is_empty(){return Err(crate::wire::Error::conflict("tenant_suspended").into());}
+        if self.rows("UPDATE provisiond.provider_account_status SET status=status WHERE provider_account=$1 AND status='healthy' RETURNING provider_account",&[&account]).await?.is_empty(){return Err(crate::wire::Error::conflicting(if status=="terminated"{crate::wire::Reason::AccountTerminated}else{crate::wire::Reason::State},"provider account unavailable",status!="terminated").into());}
+        if self.rows("UPDATE provisiond.tenants SET status=status WHERE id=$1 AND status<>'suspended' RETURNING id",&[&c.tenant]).await?.is_empty(){return Err(crate::wire::Error::conflict(crate::wire::Reason::TenantSuspended).into());}
         if pay_first {
             // PRV-33: no provider correlator. The claim still gets the OPS-43 licence.
             return Ok(!self.rows(
