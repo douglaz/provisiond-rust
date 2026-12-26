@@ -1,6 +1,7 @@
 """CNF-71/72/73/104/149/151/153/248/251 (OVR-9, OVR-10a, OVR-10b, OVR-17, API-48, API-49, WIR-9a): the
 gate's own checks of the module edges, the routing table and the closed lists, as recordable tests."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import unittest
@@ -8,6 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@unittest.skipIf(os.environ.get('PROVISIOND_BLOCKING_UNITS') == '1', 'tools/check.sh runs these beside the units')
 class BoundaryGate(unittest.TestCase):
     def output(self, *command):
         done = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

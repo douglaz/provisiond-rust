@@ -462,6 +462,10 @@ def operator_events(w):
     # Existing episode lifecycle drives both verbs; verify their real events.
     from w6 import episodes
     episodes(w,'-audit')
+    # A named route that is not built leaves its record too.
+    operator(w,f'/v1/machines/{lost_op}/attachments/{lost_op}/actions/release',{},'unbuilt-release',status=501)
+    refused=w.events('api','operator_decision')[-1]
+    assert (refused['outcome'],refused['reason'],refused['principal'])==('refused','unsupported','operator-a'),refused
     unwritten_record(w)
     verbs={e.get('verb') for e in w.events('api','operator_decision') if e.get('outcome')=='acknowledged'}
     assert {'resolve','retry','keep'}<=verbs
@@ -487,7 +491,7 @@ def unwritten_record(w):
     refused=[deposit(),http(w.h.ports[7],'POST',path,body,w.operator_tokens[0],'unwritten-resolve')]
     assert [r[0] for r in refused]==[500]*2 and all(r[1]['error']['kind']=='internal' and r[1]['error']['retryable'] for r in refused),refused
     assert balance()==200 and state()==before,'a change without its record is rolled back'
-    w.h.event('w6_unwritten_record',replies=refused,state=before)
+    w.h.event('w6_unwritten_record',replies=refused,unchanged=True)
     w.restart_api()
     assert deposit()[0]==200 and operator(w,path,body,'unwritten-resolve')['status']=='failed'
 

@@ -846,8 +846,8 @@ decision and the runs. What a reader of the service's output can rely on:
   fields, the target and the reason. A verb that is named but not built gets one too.
 - **Which stay on the generic access line** (`http_response`, with no audit line): a request with a
   wrong or missing token; a revocation whose recovery credential names no tenant; a refused signup,
-  which has no caller identity and no created tenant yet, including a signup whose commit was not
-  acknowledged; `POST /v1/enrol/token`, which has neither; and a request refused before its token
+  which has no caller identity and no created tenant yet (one whose commit was not acknowledged has a
+  record that says `uncertain`); `POST /v1/enrol/token`, which has neither; and a request refused before its token
   could be checked (for example `overloaded` at the read that checks it).
 - **Where the record goes.** One JSON line on the API process's standard output, which the shipped
   unit appends to its events file (`deploy/systemd/provisiond-api@.service`). It is outside the

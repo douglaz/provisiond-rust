@@ -243,7 +243,7 @@ class Workflow:
         if name=='engine':extra={'PROVISIOND_LOCAL_PARAMETERS':str(self.parameters),**(extra or {})}
         count=sum(1 for c in self.children if getattr(c,'name',None)==name)
         log=h.root/f'{name}-{count}.stdout';err=h.root/f'{name}-{count}.stderr'
-        log.touch()
+        if output:log.touch()
         with (output or log).open('w') as out,err.open('w') as errors:
             p=subprocess.Popen([str(h.target/'debug'/name)],env={**h.env,**environment(h),**(extra or {})},stdout=out,stderr=errors,text=True)
         p.name=name;p.log=log;p.error=err;self.children.append(p);h.extra.append(p)
@@ -440,7 +440,8 @@ class Workflow:
                 raise
         assert all(p.poll() is not None for p in self.children)
         self.reserve_api_ports()
-        if not self.defect:audit_trail(self)
+        # A fixture whose start failed has no `defect` yet and answered nothing.
+        if not getattr(self,'defect',True):audit_trail(self)
         assert not self.events('api','read_asked_for_write_transaction'),'API-54/CNF-157: no GET takes a write transaction'
         selected={'api_listening','api_stopping','api_tasks_finished','api_background_task_failed','api_request_task_failed','http_business_begin','http_response','dispatch_step','dispatch_step_held','dispatch_license_acknowledged','provider_verified','execute_returned','settlement_finished','external_entry','rail_credit_acknowledged','rail_observation_processed','activation_without_healthy_assignment','whole_transaction_retry','generation_checked','worker_zero_row','destination_read','destination_exposed','token_request_held','token_issued','token_request_abandoned','funding_held','preflight_read_retry','preflight_read_exhausted'}
         selected.update({'claim_precommit_retry','test_commit_checkout','http_handler_cancelled','http_response_held','http_reply_lost','test_stop_requested','test_record_snapshot','test_later_stop_requested','test_dispatch_paused','engine_superseded','defect_provider_retry','defect_checkout_released','session_admitted','commit_classified','startup_lock_acquired','startup_lock_lost','claim_attempt_started','claim_registered','stop_record_started','stop_record_finished','commit_possible_dispatch','commit_owner_completed','engine_fatal'})
@@ -1404,6 +1405,13 @@ def stored_text(w):
     assert w.status(op)=='paused','nothing reads it as another status'
     w.h.sql(f"UPDATE provisiond.operations SET status='succeeded' WHERE id='{op}';ALTER TABLE provisiond.operations ADD CONSTRAINT operations_status_check CHECK(status IN ('queued','running','succeeded','failed','needs_reconciliation'))")
     w.request('GET','/v1/operations/'+op,tenant=t)
+    # The same for a tenant, whose unknown status must not pass for an active one.
+    tenants="UPDATE provisiond.tenants SET status='%s' WHERE id='"+t['tenant_id']+"'"
+    w.h.sql('ALTER TABLE provisiond.tenants DROP CONSTRAINT tenants_status_check;'+tenants%'paused')
+    for method,path,body in (('GET','/v1/balance',None),('POST','/v1/deposits',{'amount_sats':60})):
+        assert w.request(method,path,body,t,'unrecognized-tenant',status=500)['error']['kind']=='internal'
+    w.h.sql(tenants%'active'+";ALTER TABLE provisiond.tenants ADD CONSTRAINT tenants_status_check CHECK(status IN ('pending','active','suspended'))")
+    w.request('GET','/v1/balance',tenant=t)
     w.h.results.append(dict(test='W4-stored-text',result='pass'))
 
 

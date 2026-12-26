@@ -515,6 +515,14 @@ impl State {
         // SEC-32: the spending token identified the caller; a changing request is recorded
         // whatever its outcome from here.
         audit.identify(id, "spending", tenant["generation"].as_i64());
+        // STO-10, CNF-58: below, a status that is neither pending nor suspended may spend.
+        ensure!(
+            matches!(
+                tenant["status"].as_str(),
+                Some("pending" | "active" | "suspended")
+            ),
+            "unrecognized status of tenant {id}"
+        );
         if tenant["status"] == "pending" && !matches!(act, Some(Act::Deposit | Act::DepositRead)) {
             return Err(Error::new(
                 "not_activated",

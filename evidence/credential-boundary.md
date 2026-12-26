@@ -146,7 +146,7 @@ by the source check and not by the compiler.
 
 | Clause | Witness |
 |---|---|
-| An unrecognized stored status is a hard error | `w4_redaction`: with the schema's own check removed, a status `paused` fails the detail and the list with `500`, and the engine's start stops and names the operation. The row keeps its value. |
+| An unrecognized stored status is a hard error | `w4_redaction`: with the schema's own check removed, a status `paused` fails the detail and the list with `500`, and the engine's start stops and names the operation. The row keeps its value. A tenant with such a status is refused with `500` on a read and on a change, and is not taken for an active one. |
 
 ## CNF-60
 

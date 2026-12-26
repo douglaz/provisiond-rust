@@ -54,7 +54,7 @@ class StartupFailure(unittest.TestCase):
 
     def fixture(self,events):
         h=SimpleNamespace(ports=list(range(25500,25510)),proxy=SimpleNamespace(gates=[]),event=Mock())
-        w=SimpleNamespace(h=h,reserve_api_ports=Mock(),operator_env={},parameters='parameters',control='control',defect=None,case='w7_reporting',
+        w=SimpleNamespace(h=h,reserve_api_ports=Mock(),api_env=dict,parameters='parameters',control='control',defect=None,case='w7_reporting',
             start=Mock(side_effect=[process(events,1),process([dict(event='api_listening')],None)]))
         return w
 

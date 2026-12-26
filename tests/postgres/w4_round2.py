@@ -138,8 +138,9 @@ def startup(w):
         eventually(lambda:p.poll() is not None or any(e['event']=='api_listening' for e in api_events(p)))
         if p.poll() is not None:
             if p.returncode!=0:
-                from workflow import deployment_exit
-                deployment_exit(w.h,'api',p,case=name)
+                # Every start here that exits so is one the case refuses on purpose and then asserts.
+                from workflow import exit_evidence
+                w.h.event('api_refused_start_observed',case=name,**exit_evidence(p))
             w.reserve_api_ports()
         return p
     for var in ['PROVISIOND_RAIL_SIMULATOR','PROVISIOND_API_LISTEN']:

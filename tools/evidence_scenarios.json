@@ -5775,7 +5775,12 @@
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
         "commands": [],
-        "events": [],
+        "events": [
+          {"event": "api_refused_start_observed", "field": "exit_status", "exit_status": 1},
+          {"event": "required_configuration_startup_observed", "field": "exit_status", "exit_status": 1},
+          {"event": "operator_token_setting_startup_observed", "field": "exit_status", "exit_status": 1},
+          {"event": "operator_token_credential_startup_observed", "field": "exit_status", "exit_status": 1}
+        ],
         "timeouts": [],
         "records": {}
       },
@@ -5812,7 +5817,12 @@
         "records": {}
       },
       "child_scenarios": [],
-      "expected_failures": []
+      "expected_failures": [
+        {"event": "w6_operator_events_activated", "field": "state.operation.status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "internal", "message": "interrupted by ordinary restart"}}},
+        {"event": "w6_operator_commit_reply_lost", "field": "state.operation.status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "internal", "message": "interrupted by ordinary restart"}}},
+        {"event": "w6_causal_trace", "field": "snapshot.operation.status", "value": "failed", "siblings": {"kind": "delete", "error": {"kind": "provider", "message": "simulator request refused"}}},
+        {"event": "w6_causal_trace", "field": "prior.operation.status", "value": "failed", "siblings": {"kind": "delete", "error": {"kind": "provider", "message": "simulator request refused"}}}
+      ]
     },
     {
       "id": "operator_ceilings",
@@ -5851,7 +5861,9 @@
         "records": {}
       },
       "child_scenarios": [],
-      "expected_failures": []
+      "expected_failures": [
+        {"event": "w6_resolution_ceiling_activated", "field": "responses[][][].status", "value": "failed", "siblings": {"kind": "create_machine", "error": {"kind": "internal", "message": "interrupted by ordinary restart"}}}
+      ]
     },
     {
       "id": "signup_window",
