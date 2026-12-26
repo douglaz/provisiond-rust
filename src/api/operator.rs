@@ -1,5 +1,6 @@
 //! API-4/5/27/48/64/68, WIR-34/35/51/55: isolated operator authority.
 use super::*;
+use crate::wire::opaque;
 use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::Path};
 
 pub(super) struct Authority {
@@ -7,6 +8,9 @@ pub(super) struct Authority {
     principals: Vec<(String, String, bool)>,
 }
 impl Authority {
+    pub fn names(&self, principal: &str) -> bool {
+        self.principals.iter().any(|(id, _, _)| id == principal)
+    }
     pub async fn exclude_customer_credentials(&self, store: &Store) -> Result<()> {
         let digests: Vec<String> = self
             .principals
@@ -24,11 +28,11 @@ impl Authority {
         let Some(address) = std::env::var("PROVISIOND_OPERATOR_LISTEN").ok() else {
             return Ok(None);
         };
-        let address = http::loopback(&address)?;
-        let path = crate::entry::var("PROVISIOND_OPERATOR_AUTHORITY")?;
+        let address = crate::address::loopback(&address)?;
+        let path = crate::environment::var("PROVISIOND_OPERATOR_AUTHORITY")?;
         let config: Value = serde_json::from_slice(&std::fs::read(path)?)?;
         // D-80 (pvr-qe54): the rule `entry::database_url` follows, also for the unnamed-file check.
-        let directory = crate::entry::credentials_directory();
+        let directory = crate::environment::credentials_directory();
         let principals = principals(&config, directory.as_deref(), &|name: &str| {
             std::env::var_os(name)
         })?;
@@ -174,7 +178,7 @@ fn environment_token(setting: &str, environment: Environment) -> Result<String> 
     environment(setting)
         .with_context(|| format!("missing operator token {setting}"))?
         .into_string()
-        .map_err(|_| crate::entry::not_unicode(setting))
+        .map_err(|_| crate::environment::not_unicode(setting))
 }
 
 fn setting_name(name: &str) -> bool {
@@ -211,12 +215,6 @@ fn unnamed_token_credentials(directory: &Path, named: impl Fn(&str) -> bool) -> 
     Ok(())
 }
 
-pub(super) fn opaque(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-}
 fn invalid(field: &str) -> Error {
     Error::new(
         "invalid_request",
@@ -255,7 +253,7 @@ pub(super) async fn receipt(
         return Ok(None);
     };
     if prior.get::<_, String>(0) != fingerprint {
-        return Err(Error::conflict("idempotency_mismatch").into());
+        return Err(Error::conflict(Reason::IdempotencyMismatch).into());
     }
     if prior.get::<_, bool>(3) {
         return Err(Error::new(
@@ -271,7 +269,118 @@ pub(super) async fn receipt(
         serde_json::from_str(&prior.get::<_, String>(2))?,
     )))
 }
+/// WIR-35: the forms that settle an operation of this stored kind.
+pub(super) fn resolutions(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "create" => &["observed", "absent", "abandoned"],
+        "delete" => &["applied", "not_applied", "abandoned"],
+        _ => &[],
+    }
+}
+
+/// What an operator's changing request decides about, and its verb.
+fn decision(act: Act) -> Option<(&'static str, &'static str)> {
+    Some(match act {
+        Act::Resolve => ("operation", "resolve"),
+        Act::Keep => ("episode", "keep"),
+        Act::Retry => ("episode", "retry"),
+        Act::RecordStatus => ("provider_account", "record-status"),
+        Act::RecordBilling => ("provider_account", "record-billing"),
+        _ => return None,
+    })
+}
+
+/// SEC-39, OVR-19: each operator verb that writes, the ceiling it spends and the parameter that
+/// states the limit. None has a default. `keep` spends its own, not the retries' (API-68).
+const CEILINGS: [(&str, &str, &str); 5] = [
+    (
+        "resolve",
+        "operator_resolutions",
+        "operator_resolution_limit",
+    ),
+    ("retry", "operator_retries", "operator_retry_limit"),
+    ("keep", "operator_keeps", "operator_keep_limit"),
+    (
+        "record-status",
+        "operator_account_statuses",
+        "operator_account_status_limit",
+    ),
+    (
+        "record-billing",
+        "operator_billing_records",
+        "operator_billing_limit",
+    ),
+];
+
+/// SEC-32/39: the event of a decision about a provider account. It has no tenant, no operation and
+/// no machine, and says so.
+pub(super) fn account_decision(
+    correlation: &str,
+    principal: &str,
+    account: &str,
+    verb: &str,
+    reference: &Value,
+) -> Value {
+    json!({"event":"operator_decision","correlation_id":correlation,"principal":principal,
+        "tenant":null,"admin_override":null,"target":account,"target_kind":"provider_account",
+        "verb":verb,"reason":reference.as_str().filter(|r| opaque(r)),
+        "operation_id":null,"operation_kind":null,"machine_id":null})
+}
+
 impl State {
+    /// API-7 step 5c: one use of `verb`, after replay and before any write. The principal's key
+    /// lock is held. Under a stated override the use is still counted, and `event` records that
+    /// it passed the limit.
+    pub(super) async fn operator_ceiling(
+        &self,
+        tx: &mut Transaction,
+        principal: &str,
+        verb: &str,
+        event: &mut Value,
+    ) -> Result<()> {
+        let (_, ceiling, limit) = CEILINGS
+            .iter()
+            .find(|(v, _, _)| *v == verb)
+            .context("operator verb without a ceiling")?;
+        let (scope, limit) = (format!("operator:{principal}"), self.p.n(limit));
+        let incident = self.p.ceiling_override(principal);
+        let bound = incident.map_or(limit, |_| wire::SAFE_INTEGER);
+        let used = self.ceiling(tx, &scope, ceiling, 1, bound, true).await?;
+        if used > limit {
+            event["ceiling_override"] =
+                json!({"incident":incident,"ceiling":ceiling,"limit":limit,"used":used});
+        }
+        Ok(())
+    }
+    /// SEC-32/33 (D-131): an operator decision's one COMMIT, after its record is written.
+    pub(super) async fn commit_decision(
+        &self,
+        component: &crate::store::Component,
+        tx: Transaction,
+        event: &Value,
+        outcome: &mut &'static str,
+    ) -> Result<()> {
+        let receipt = self.commit_recorded(component, tx, event.clone()).await?;
+        *outcome = "uncertain";
+        ensure!(
+            receipt.wait().await? == CommitOutcome::Acknowledged,
+            "operator decision unacknowledged; resend same key"
+        );
+        *outcome = "acknowledged";
+        Ok(())
+    }
+    /// SEC-39: the one event of an operator verb, with its observed outcome.
+    pub(super) fn decided(&self, mut event: Value, outcome: &str, result: &Result<(u16, Value)>) {
+        event["outcome"] = json!(outcome);
+        event["error_kind"] = json!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<Error>())
+                .map(|error| error.0["kind"].clone())
+        );
+        (self.trace)(event);
+    }
     pub(super) async fn operator_handle(
         &self,
         r: &Request,
@@ -295,43 +404,16 @@ impl State {
         };
         // SEC-32/39: authentication is known here, before rate, override,
         // target, key or body validation can refuse a supported mutating verb.
-        let parts: Vec<_> = r
-            .target
-            .split('?')
-            .next()
-            .unwrap_or(&r.target)
-            .split('/')
-            .collect();
-        let supported = match (r.method.as_str(), parts.as_slice()) {
-            ("POST", ["", "v1", "operations", id, "actions", "resolve"]) => {
-                Some(("operation", *id, "resolve"))
-            }
-            (
-                "POST",
-                [
-                    "",
-                    "v1",
-                    "episodes",
-                    id,
-                    "actions",
-                    verb @ ("keep" | "retry"),
-                ],
-            ) => Some(("episode", *id, *verb)),
-            (
-                "POST",
-                [
-                    "",
-                    "v1",
-                    "provider-accounts",
-                    account,
-                    "actions",
-                    verb @ ("record-billing" | "record-status"),
-                ],
-            ) => Some(("provider_account", *account, *verb)),
-            _ => None,
-        };
-        let mut early_audit = supported.map(|(entity, id, verb)| {
-            let target = (entity == "provider_account" || uuid::Uuid::parse_str(id).is_ok())
+        let path = r.target.split('?').next().unwrap_or(&r.target);
+        let served = routes::act(&r.method, path, Listener::Operator);
+        let supported = served.and_then(|(act, id, _)| Some((decision(act)?, id)));
+        // A changing request on any other route is refused, and still leaves its record.
+        let mut early_audit = (r.method != "GET").then(|| {
+            let (entity, id, verb) = match supported {
+                Some(((entity, verb), id)) => (Some(entity), id, Some(verb)),
+                None => (None, "", None),
+            };
+            let target = (entity == Some("provider_account") || uuid::Uuid::parse_str(id).is_ok())
                 .then_some(id);
             let tenant_override = if admin {
                 r.headers.get("x-provisiond-tenant").filter(|value| uuid::Uuid::parse_str(value).is_ok())
@@ -339,8 +421,8 @@ impl State {
             json!({"event":"operator_decision","correlation_id":correlation,
                 "principal":principal,"tenant":null,"admin_override":tenant_override,
                 "target":target,"target_kind":entity,"verb":verb,"reason":null,
-                "outcome":"refused","operation_id":if entity=="operation" {json!(target)} else {Value::Null},
-                "operation_kind":if entity=="episode" {json!("delete")} else {Value::Null},
+                "outcome":"refused","operation_id":if entity==Some("operation") {json!(target)} else {Value::Null},
+                "operation_kind":if entity==Some("episode") {json!("delete")} else {Value::Null},
                 "machine_id":null,"prior_operation_id":null,"resolution":null})
         });
         let mut decision_started = false;
@@ -363,6 +445,7 @@ impl State {
                 Some("not_found") => "not_found",
                 Some("rate_limited") => "rate_limited",
                 Some("overloaded") => "overloaded",
+                Some("unsupported") => "unsupported",
                 _ => "request_refused",
             };
             audit["reason"] = json!(reason);
@@ -391,28 +474,26 @@ impl State {
             return Err(invalid("/tenant").into());
         }
         let path = r.target.split('?').next().unwrap_or(&r.target);
-        let parts: Vec<_> = path.split('/').collect();
+        let Some((act, id, _)) = routes::act(&r.method, path, Listener::Operator) else {
+            return Err(unsupported().into());
+        };
         if r.method == "GET" {
-            return match parts.as_slice() {
-                ["", "v1", "providers"] => Ok((200, self.operator_providers().await?)),
-                ["", "v1", "operations"] => {
+            return match act {
+                Act::Providers => Ok((200, self.operator_providers().await?)),
+                Act::Operations => {
                     let scope = json!(["operator", principal, tenant_override]).to_string();
                     let page = self
                         .scoped_page(r, tenant_override, &scope, "operations")
                         .await?;
                     Ok((
                         200,
-                        json!({"operations":page["items"],"next_cursor":page["next_cursor"],"poll_after_ms":1000}),
+                        json!({"operations":page["items"],"next_cursor":page["next_cursor"]}),
                     ))
                 }
-                ["", "v1", "episodes"] => {
-                    Ok((200, self.episode_page(r, principal, tenant_override).await?))
-                }
-                ["", "v1", "episodes", id] => Ok((200, self.episode(id, tenant_override).await?)),
-                ["", "v1", "provider-accounts", account, "billing"] => {
-                    Ok((200, self.billing_read(r, principal, account).await?))
-                }
-                ["", "v1", "operations", id] => {
+                Act::Episodes => Ok((200, self.episode_page(r, principal, tenant_override).await?)),
+                Act::Episode => Ok((200, self.episode(id, tenant_override).await?)),
+                Act::Billing => Ok((200, self.billing_read(r, principal, id).await?)),
+                Act::Operation => {
                     // WIR-27/51: the same receipt horizon and retained identities
                     // as customer detail, with operator effective-tenant authority.
                     let history = operation_history(
@@ -425,50 +506,24 @@ impl State {
                     );
                     Ok((
                         200,
-                        operation_result(&self.store.value(&sql, &[id, &tenant_override]).await?)?,
+                        operation_result(&self.store.value(&sql, &[&id, &tenant_override]).await?)?,
                     ))
                 }
                 _ => Err(unsupported().into()),
             };
         }
-        if let (
-            "POST",
-            [
-                "",
-                "v1",
-                "provider-accounts",
-                account,
-                "actions",
-                verb @ ("record-billing" | "record-status"),
-            ],
-        ) = (r.method.as_str(), parts.as_slice())
-        {
+        let Some((entity, verb)) = decision(act) else {
+            return Err(unsupported().into());
+        };
+        if entity == "provider_account" {
             // API-63/66: only POST records; each verb audits its outcome itself from here on.
             *decision_started = true;
-            return if *verb == "record-status" {
-                self.record_status(r, correlation, principal, account).await
+            return if act == Act::RecordStatus {
+                self.record_status(r, correlation, principal, id).await
             } else {
-                self.record_billing(r, correlation, principal, account)
-                    .await
+                self.record_billing(r, correlation, principal, id).await
             };
         }
-        let (entity, id, verb) = match (r.method.as_str(), parts.as_slice()) {
-            ("POST", ["", "v1", "operations", id, "actions", "resolve"]) => {
-                ("operation", *id, "resolve")
-            }
-            (
-                "POST",
-                [
-                    "",
-                    "v1",
-                    "episodes",
-                    id,
-                    "actions",
-                    verb @ ("keep" | "retry"),
-                ],
-            ) => ("episode", *id, *verb),
-            _ => return Err(unsupported().into()),
-        };
         let key = idempotency_key(r)?;
         let record = if entity == "operation" {
             // API-7/11, STO-25/33: authorize a retired identity by its retained
@@ -496,11 +551,7 @@ impl State {
         let body = wire::parse(&r.body)?;
         if verb == "resolve" {
             let resolution = body["resolution"].as_str().unwrap_or("");
-            let create = record["kind"] == "create";
-            if !(create && matches!(resolution, "observed" | "absent" | "abandoned")
-                || record["kind"] == "delete"
-                    && matches!(resolution, "applied" | "not_applied" | "abandoned"))
-            {
+            if !resolutions(record["kind"].as_str().unwrap_or("")).contains(&resolution) {
                 return Err(invalid("/resolution").into());
             }
             let mut bad = wire::unknown(
@@ -544,8 +595,7 @@ impl State {
             }
             wire::least(bad)?;
         }
-        // SEC-32/39: log safe authenticated intent separately from the observed
-        // commit result. Free-form retry prose is represented only by its digest.
+        // SEC-32/39: free-form retry prose is represented only by its digest.
         let reason = if verb == "retry" {
             format!(
                 "sha256:{}",
@@ -562,16 +612,13 @@ impl State {
                 .context("validated evidence reference")?
                 .to_owned()
         };
-        let audit = json!({"event":"operator_decision","correlation_id":correlation,
+        let mut audit = json!({"event":"operator_decision","correlation_id":correlation,
             "principal":principal,"tenant":tenant,"admin_override":tenant_override,
             "target":id,"target_kind":entity,"verb":verb,"reason":reason,
             "resolution":body["resolution"],"operation_id":if entity=="operation" {json!(id)} else {Value::Null},
             "prior_operation_id":record["current_operation_id"],
             "operation_kind":if entity=="operation" {record["kind"].clone()} else {json!("delete")},"machine_id":record["machine_id"]});
         *decision_started = true;
-        let mut intent = audit.clone();
-        intent["outcome"] = json!("intent");
-        (self.trace)(intent);
         let mut observed_outcome = "refused";
         let result: Result<(u16,Value)> = async {
         let fingerprint = wire::fingerprint(&r.method, &r.target, &body);
@@ -592,7 +639,7 @@ impl State {
         let prior=tx.rows(&prior_sql,&[&principal,&key]).await?;
         if let Some(prior) = prior.first() {
             if prior.get::<_, String>(0) != fingerprint {
-                return Err(Error::conflict("idempotency_mismatch").into());
+                return Err(Error::conflict(Reason::IdempotencyMismatch).into());
             }
             if entity == "operation" {
                 // Mismatch wins above. Operation receipts share the all-scope
@@ -625,13 +672,10 @@ impl State {
             return Err(Error::missing().into());
         }
         tx.serialize_tenants(&[tenant]).await?;
+        self.operator_ceiling(&mut tx, principal, verb, &mut audit).await?;
         if verb == "resolve" {
-            // API-7 step 5c / SEC-39: replay has already returned; the principal
-            // lock covers this allowance across every effective tenant.
-            self.ceiling(&mut tx,&format!("operator:{principal}"),"operator_resolutions",1,
-                self.p.value["operator_resolution_limit"].as_i64().unwrap_or(self.p.n("created_limit")),false).await?;
             let verb = body["resolution"].as_str().context("validated verb")?;
-            let resolution = crate::store::Resolution {
+            let resolution = crate::engine::Resolution {
                 id: id.into(),
                 tenant: tenant.into(),
                 verb: verb.into(),
@@ -645,25 +689,12 @@ impl State {
             // OPS-27/LDG-32: propagate the store's attachment conflict (WIR-9a
             // reason "state", D-81) as an operator refusal; this transaction
             // posts no debit.
-            if !tx.resolve(&resolution).await? {
-                return Err(Error::conflict("state").into());
+            if !self.queue.resolve(&mut tx, &resolution).await? {
+                return Err(Error::conflict(Reason::State).into());
             }
-            self.ceiling(&mut tx,&format!("operator:{principal}"),"operator_resolutions",1,
-                self.p.value["operator_resolution_limit"].as_i64().unwrap_or(self.p.n("created_limit")),true).await?;
         } else {
-            if verb == "retry" {
-                self.ceiling(
-                    &mut tx,
-                    &format!("operator:{principal}"),
-                    "operator_retries",
-                    1,
-                    self.p.value["operator_retry_limit"]
-                        .as_i64()
-                        .unwrap_or(self.p.n("created_limit")),
-                    false,
-                )
-                .await?;
-                if !self
+            if verb == "retry"
+                && !self
                     .catalog
                     .get(
                         record["provider_account"]
@@ -671,25 +702,11 @@ impl State {
                             .context("retry account")?,
                     )
                     .is_some_and(|d| pricing::has(d, "delete_machine"))
-                {
-                    return Err(unsupported().into());
-                }
+            {
+                return Err(unsupported().into());
             }
-            tx.episode_action(id, tenant, verb, principal, &body)
+            self.queue.episode(&mut tx,&EpisodeAction{episode:id,tenant,verb,principal,body:&body})
                 .await?;
-            if verb == "retry" {
-                self.ceiling(
-                    &mut tx,
-                    &format!("operator:{principal}"),
-                    "operator_retries",
-                    1,
-                    self.p.value["operator_retry_limit"]
-                        .as_i64()
-                        .unwrap_or(self.p.n("created_limit")),
-                    true,
-                )
-                .await?;
-            }
         }
         let response: Value = if entity == "operation" {
             serde_json::from_str(
@@ -711,29 +728,23 @@ impl State {
             )?
         };
         tx.rows("INSERT INTO provisiond.idempotency_records(scope_kind,scope_id,key,fingerprint,resource_kind,resource_id,status,response_body,expires_at) VALUES('operator',$1,$2,$3,$4,$5::text::uuid,200,$6::text::jsonb,transaction_timestamp()+$7::bigint*interval '1 second') RETURNING resource_id",&[&principal,&key,&fingerprint,&entity,&id,&response.to_string(),&self.p.n("receipt_seconds")]).await?;
-        observed_outcome="uncertain";
-        ensure!(
-            component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
-            "operator decision unacknowledged; resend same key"
-        );
-        observed_outcome="acknowledged";
+        if entity == "episode" {
+            audit["operation_id"] = response["current_operation_id"].clone();
+        }
+        self.commit_decision(&component, tx, &audit, &mut observed_outcome).await?;
         Ok((200, response))
         }.await;
-        let mut event = audit;
-        event["outcome"] = json!(observed_outcome);
-        if entity == "episode"
-            && let Ok((_, response)) = &result
-        {
-            event["operation_id"] = response["current_operation_id"].clone();
+        if entity == "episode" {
+            match &result {
+                Ok((_, response)) => {
+                    audit["operation_id"] = response["current_operation_id"].clone();
+                }
+                // A decision that wrote nothing made no attempt.
+                Err(_) if observed_outcome == "refused" => audit["operation_id"] = Value::Null,
+                Err(_) => {}
+            }
         }
-        event["error_kind"] = json!(
-            result
-                .as_ref()
-                .err()
-                .and_then(|error| error.downcast_ref::<Error>())
-                .map(|error| error.0["kind"].clone())
-        );
-        (self.trace)(event);
+        self.decided(audit, observed_outcome, &result);
         result
     }
     async fn episode(&self, id: &str, tenant: Option<&str>) -> Result<Value> {
@@ -820,9 +831,7 @@ impl State {
             tenant,
             "machines_destroyed",
             1,
-            self.p.value["destroyed_limit"]
-                .as_i64()
-                .unwrap_or(self.p.n("created_limit")),
+            self.p.n("destroyed_limit"),
             false,
         )
         .await?;
@@ -838,16 +847,27 @@ impl State {
         {
             return Err(unsupported().into());
         }
-        // OPS-2: caller payload lives through execution, then settlement purges it.
-        let id:String=tx.rows("INSERT INTO provisiond.operations(tenant_id,idempotency_key,kind,status,machine_id,provider_account,request,request_summary,correlation_id) VALUES($1,$2,'delete','queued',$3::text::uuid,$4,$7::text::jsonb,jsonb_build_object('kind','delete','machine_id',$3::text,'provider_account',$4::text,'external_id',$5::text),$6) RETURNING id::text",&[&tenant,&key,&machine,&account,&external,&correlation,&body.to_string()]).await?[0].get(0);
+        let id = self
+            .queue
+            .delete(
+                tx,
+                &DeleteRequest {
+                    tenant,
+                    key,
+                    machine,
+                    account: &account,
+                    external: &external,
+                    correlation,
+                    body,
+                },
+            )
+            .await?;
         self.ceiling(
             tx,
             tenant,
             "machines_destroyed",
             1,
-            self.p.value["destroyed_limit"]
-                .as_i64()
-                .unwrap_or(self.p.n("created_limit")),
+            self.p.n("destroyed_limit"),
             true,
         )
         .await?;
@@ -867,7 +887,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entry::child;
+    use crate::environment::child;
     use std::{os::unix::ffi::OsStringExt, path::PathBuf};
 
     // Invented words, no credentials. Every token is at least the 24-byte floor.

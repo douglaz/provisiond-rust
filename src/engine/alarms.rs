@@ -1,9 +1,9 @@
 //! Reconciliation alarms: one alarm line per condition episode, when the books and the
 //! provider's record disagree. `docs/runbook.md` gives each name's meaning and first action.
 use super::Engine;
-use crate::payables;
+use crate::ledger::solvency;
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// The operator-facing message for each condition name.
 fn message(name: &str) -> &'static str {
@@ -80,7 +80,7 @@ impl Engine {
                                           SELECT name,subject,details FROM provisiond.rate_conditions) c),'facts',{})::text",
                                 // The payables facts scan every cost record and tenant balance:
                                 // read them only when there is a stated holding to compare.
-                                if held_sats.is_some() { payables::FACTS } else { "null" }
+                                if held_sats.is_some() { solvency::FACTS } else { "null" }
                             ),
                             &[],
                         )
@@ -91,26 +91,7 @@ impl Engine {
                         .context("conditions")?
                         .clone();
                     if let Some(held) = held_sats {
-                        let facts = &value["facts"];
-                        let (rows, costs) = payables::facts(facts)?;
-                        let pool = payables::pool(facts, held_sats)?;
-                        let check = payables::coverage(&payables::derive(&rows, &costs), &pool);
-                        // LDG-20/40: one verdict for all API gates. A shortfall is
-                        // decisive even with omitted legs. Only a full pass lifts it.
-                        let short = i128::from(held) < check.required_sats;
-                        if (short || check.complete) && pool.halt != short {
-                            tx.rows(
-                                "UPDATE provisiond.funding_health SET solvency_halt=$1
-                                 WHERE singleton RETURNING singleton",
-                                &[&short],
-                            ).await?;
-                        }
-                        if short {
-                            current.push(json!({"name":"payables_headroom_shortfall",
-                                "subject":"deployment","details":{"held_sats":held,
-                                "required_sats":check.required_sats.to_string(),
-                                "omitted_currencies":check.omitted}}));
-                        }
+                        current.extend(solvency::check(tx, held, &value["facts"]).await?);
                     }
                     // Pending rows: this pass's new episodes and every stored episode whose line
                     // is unwritten, by its persisted id, even if its condition has since cleared.
@@ -142,7 +123,7 @@ impl Engine {
         for alarm in raised.as_array().context("raised alarms")? {
             let name = alarm["name"].as_str().context("alarm name")?;
             let id = alarm["id"].as_str().context("episode id")?;
-            crate::entry::named_alarm("engine", name, id, message(name), &alarm["details"]);
+            crate::alarm::named_alarm("engine", name, id, message(name), &alarm["details"]);
             if alarm["clear"] == true {
                 retired.push(id.to_owned());
             } else {

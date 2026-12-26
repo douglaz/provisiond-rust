@@ -753,6 +753,32 @@ def passes_since(w, count, seen=0):
         [e for e in events(w.engine, 'rate_pass') if e['currency'] == 'USD']), 60)
 
 
+def source_set_is_fixed(w, tenant, body, seen):
+    """CNF-142, LDG-61: no request and no row adds a source or removes one. Two more sources that answer
+    1 would make simulator-a the median, and one fewer would leave no observation from simulator-b."""
+    from w6 import operator
+    more = ['simulator-d', 'simulator-e']
+    quote(w, more, USD=1)
+    field = dict(sources=more)
+    for path, sent in [('/v1/machines', dict(body, rates=field)), ('/v1/deposits', dict(amount_sats=60, rates=field))]:
+        assert 'rates' in str(w.request('POST', path, sent, tenant, 'rate-source-set', status=400)['error']), path
+    status = dict(status='healthy', observed_at=w.h.sql('SELECT provisiond.wire_time(clock_timestamp())'), operator_ref='sources', rates=field)
+    assert 'rates' in str(operator(w, '/v1/provider-accounts/sim-a/actions/record-status', status, 'rate-source-set', 400)['error'])
+    w.request('POST', '/v1/rates', field, tenant, 'rate-source-set', status=501)
+    operator(w, '/v1/rates', field, 'rate-source-set', 501)
+    columns = 'staleness_bound_seconds,window_rate_num,window_rate_den,rate_num,rate_den,haircut_bps,minor_scale,rounding_version'
+    # Just after a pass, so that the next one numbers its own row three seconds later.
+    passes_since(w, 1, len(events(w.engine, 'rate_pass')))
+    for source in more:
+        w.h.sql(f"""INSERT INTO provisiond.rate_observations(currency,source,acceptance_order,accepted_at,observed_at,{columns})
+                SELECT currency,'{source}',acceptance_order+1,now(),now(),{columns}
+                FROM provisiond.rate_observations WHERE currency='USD' ORDER BY acceptance_order DESC LIMIT 1;
+            INSERT INTO provisiond.rate_source_exclusions VALUES('USD','{SOURCES[1]}','{source}',9,now()) ON CONFLICT DO NOTHING""")
+    after = passes_since(w, 2, len(events(w.engine, 'rate_pass')) + 1)
+    assert all(e['observation'] == dict(source='simulator-b', price=[101, 1]) and not e['excluded'] for e in after), after
+    w.h.event('rate_source_set_observed', attempts=['create', 'deposit', 'operator', 'route', 'observation row', 'exclusion row'], passes=len(after))
+
+
 def passes(w):
     """CNF-99, LDG-58/59/60/61/64, STO-49: the pass itself, from no source to a silent feed and back."""
     from test_cleanup_journey import alarms
@@ -792,6 +818,7 @@ def passes(w):
         seen = passes_since(w, 8)
         assert [e['window_rate'] for e in seen[:3]] == [None, None, [101, 1]] and all(e['window_rate'] == [101, 1] for e in seen[2:]), seen
         assert all(e['observation'] == dict(source='simulator-b', price=[101, 1]) and not e['excluded'] for e in seen), seen
+        source_set_is_fixed(w, tenant, body, seen)
         w.stop_engine()
         row = last()
         assert {k: row[k] for k in ('source', 'rate_num', 'rate_den', 'window_rate_num', 'window_rate_den', 'staleness_bound_seconds', 'minor_scale', 'haircut_bps')} == dict(

@@ -3,9 +3,11 @@ import concurrent.futures
 import hashlib
 from http.client import HTTPConnection
 import json
+import re
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import time
 from core import environment, binary
 from scenarios import prepare
@@ -17,6 +19,8 @@ RATES=dict(sources=[],staleness_seconds=3600,deviation_band_bps=500,cadence_seco
 PARAMETERS=dict(activation_sats=100,deposit_seconds=3600,finality_seconds=600,tenant_seconds=10800,
  pending_limit=64,admission_delay_ms=50,admission_validity_seconds=60,admission_capacity=256,
  source_concurrency=2,rate_interval_ms=1000,read_limit=1000,write_limit=1000,created_limit=100,
+ destroyed_limit=100,operator_resolution_limit=100,operator_retry_limit=100,operator_keep_limit=100,
+ operator_account_status_limit=100,operator_billing_limit=100,
  spend_limit=1000000,ceiling_seconds=3600,retention_seconds=86400,receipt_seconds=86400,
  listing_age_seconds=3600,listing_refresh_seconds=1800,account_sweep_seconds=1,rederivation_seconds=3600,rates=RATES,lightning_floor_sats=1,onchain_floor_sats=20,confirmation_depth=2)
 
@@ -65,7 +69,38 @@ def http(port,method,path,body=None,token=None,key=None,raw=None,headers=None):
     response=conn.getresponse()
     result=(response.status,json.loads(response.read()),dict(response.getheaders()))
     conn.close()
+    wire_rules(method,path.split('?')[0],*result)
     return result
+
+
+PINNED=json.loads((Path(__file__).parents[2]/'tools/pinned_surface.json').read_text())
+LATER=[re.compile(re.sub(r'\{\w+\}','[^/]+',path)) for method,path,now,_ in PINNED['surface'] if not now]
+
+
+OPERATION_VIEW=set("""id kind tenant status terminal revision retryable requested_by system_reason episode_id machine_id
+    provider_account idempotency_key committed_sats result error poll_after_ms created_at updated_at correlation_id""".split())
+SSH_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+# LDG-21/CNF-102: what a rail may add to a settlement and the ledger must never hold.
+PAYER=dict(payer='counterparty-marker@192.0.2.7',preimage='preimage-marker',token='cashuAmarker')
+
+
+def wire_rules(method,path,code,value,headers):
+    """Every reply of the service that any case receives. API-48/CNF-151: a change answers 202 with an
+    operation exactly on the pinned asynchronous routes. API-49/CNF-153: an unfinished operation has its
+    pace in the body and the same in the header. WIR-9a/CNF-248: a conflict has a listed reason."""
+    if 'X-Correlation-Id' not in headers:return  # A simulator's reply.
+    if code<400 and method=='POST':
+        assert code==(202 if any(p.fullmatch(path) for p in LATER) else 200),('API-48',path,code)
+        assert code==200 or value['id'] and value['status'],('API-1',value)
+    operations=value.get('operations',[value]) if isinstance(value,dict) else []
+    for o in operations:
+        # API-21/CNF-60: a view holds WIR-10's fields only, and nothing of the stored request.
+        if 'terminal' in o:assert set(o)<=OPERATION_VIEW and SSH_KEY not in json.dumps(o),('API-21',o)
+    paces=[o.get('poll_after_ms') for o in operations if o.get('terminal') is False]
+    assert all(type(p) is int and p>=1000 and p%1000==0 for p in paces),('API-49',value)
+    if paces or 'operations' in value:
+        assert value['poll_after_ms']==min(paces,default=1000)==1000*int(headers['Retry-After']),('API-49',value,headers)
+    if code==409:assert value['error']['details']['reason'] in PINNED['conflict_reasons'],('WIR-9a',value)
 
 
 def audited(w,correlation,**expected):
@@ -95,6 +130,30 @@ def records_once(w):
     access={e.get('correlation_id') for e in w.events('api','http_response')}
     w.h.event('customer_audit_run_observed',records=len(ids),distinct=len(set(ids)))
     assert ids and len(ids)==len(set(ids)) and set(ids)<=access,('one audit record per request',len(ids),len(set(ids)))
+
+
+def audit_trail(w):
+    """SEC-32 (D-131), CNF-61: over every API process of the run, each changing request that was answered
+    with success left one record, and each record of a landed change follows the same record written
+    before its COMMIT."""
+    named=('correlation_id','principal','tenant','admin_override','verb','operation_id','operation_kind','machine_id')
+    landed=answered=0
+    for p in [c for c in w.children if getattr(c,'name',None)=='api']:
+        ahead,records={},{}
+        for e in trace_events(p.log):
+            kind,id=e.get('event'),e.get('correlation_id')
+            if kind=='audit_before_commit':ahead.setdefault(id,[]).append(e)
+            elif kind in ('customer_audit','operator_decision'):
+                assert named[1:]==tuple(k for k in named[1:] if k in e),('a record names every field',e)
+                records[id]=records.get(id,0)+1
+                if e['outcome'] in ('accepted','succeeded','acknowledged'):
+                    first=ahead.get(id) and ahead[id].pop(0)
+                    assert first and first['record']==kind and all(first[k]==e[k] for k in named),('no record before the COMMIT',e,first)
+                    landed+=1
+            elif kind=='http_response' and e['method'] not in ('GET','OPTIONS') and e['status']<400 and e['path']!='/v1/enrol/token':
+                assert records.get(id),('a changing request without a record',e)
+                records[id]-=1;answered+=1
+    w.h.event('audit_trail_observed',landed=landed,answered=answered)
 
 
 def secrets_unprinted(w,secrets):
@@ -171,7 +230,7 @@ class Workflow:
         log.close();err.close();h.extra.append(p);self.children.append(p)
         eventually(lambda:(h.root/(kind+'.stdout')).read_text())
         return p
-    def start(self,name,extra=None):
+    def start(self,name,extra=None,output=None):
         assert not self.quiesced or self.defect=='w7_no_ack' and not self.default_build, 'STO-54 component restart prevented by local deployment fence'
         h=self.h
         if name=='api':
@@ -185,7 +244,8 @@ class Workflow:
         if name=='engine':extra={'PROVISIOND_LOCAL_PARAMETERS':str(self.parameters),**(extra or {})}
         count=sum(1 for c in self.children if getattr(c,'name',None)==name)
         log=h.root/f'{name}-{count}.stdout';err=h.root/f'{name}-{count}.stderr'
-        with log.open('w') as out,err.open('w') as errors:
+        if output:log.touch()
+        with (output or log).open('w') as out,err.open('w') as errors:
             p=subprocess.Popen([str(h.target/'debug'/name)],env={**h.env,**environment(h),**(extra or {})},stdout=out,stderr=errors,text=True)
         p.name=name;p.log=log;p.error=err;self.children.append(p);h.extra.append(p)
         return p
@@ -209,10 +269,12 @@ class Workflow:
         self.parameters.write_text(json.dumps(parameters or PARAMETERS))
         self.h.event('api_parameters_applied',parameters=parameters or PARAMETERS)
         self.launch_api()
+    def api_env(self):
+        return dict(**self.operator_env,PROVISIOND_API_LISTEN=f'{LOOPBACK}:{self.h.ports[4]}',PROVISIOND_RAIL_SIMULATOR=f'{LOOPBACK}:{self.h.ports[6]}',PROVISIOND_LOCAL_PARAMETERS=str(self.parameters),PROVISIOND_TEST_CONTROL=str(self.control))
     def launch_api(self):
         # STO-7 (D-119): every start is a single attempt. A startup checkout
         # refusal fails the case; the failed start is recorded first.
-        self.api=self.start('api',dict(**self.operator_env,PROVISIOND_API_LISTEN=f'{LOOPBACK}:{self.h.ports[4]}',PROVISIOND_RAIL_SIMULATOR=f'{LOOPBACK}:{self.h.ports[6]}',PROVISIOND_LOCAL_PARAMETERS=str(self.parameters),PROVISIOND_TEST_CONTROL=str(self.control)))
+        self.api=self.start('api',self.api_env())
         eventually(lambda:'api_listening' in self.api.log.read_text() or self.api.poll() is not None)
         if self.api.poll() is None:return
         deployment_exit(self.h,'api',self.api)
@@ -320,7 +382,9 @@ class Workflow:
         # this fixture's settled history during unrelated later fault windows.
         http(self.h.ports[6],'POST','/control',{'clear':True})
         return deposit,lightning,onchain
-    def settlement(self,v):return http(self.h.ports[6],'POST','/control',{'settlement':v})
+    def settlement(self,v):
+        v.update(PAYER)
+        return http(self.h.ports[6],'POST','/control',{'settlement':v})
     def processed(self,v,credit_path):
         digest=hashlib.sha256(json.dumps(v,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
         eventually(lambda:any(e.get('observation_digest')==digest and e.get('credit_path')==credit_path for e in self.events('api','rail_observation_processed')))
@@ -328,7 +392,7 @@ class Workflow:
 
     def create_body(self,t,**changes):
         return dict(provider_account=t['account'],offer='test-small',hostname='worker-test',region='test',image=None,
-            ssh_public_keys=['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'],
+            ssh_public_keys=[SSH_KEY],
             user_data=None,labels={},provider_options={},runway_seconds=3600,max_commitment_sats=100,acknowledge_purchase=True,**changes)
     def status(self,id):return self.h.sql(f"SELECT status FROM provisiond.operations WHERE id='{id}'")
     def wait_status(self,id,value,seconds=20):eventually(lambda:self.status(id)==value,seconds)
@@ -377,6 +441,9 @@ class Workflow:
                 raise
         assert all(p.poll() is not None for p in self.children)
         self.reserve_api_ports()
+        # A case that already failed keeps its own message.
+        if sys.exception() is None and not self.defect:audit_trail(self)
+        assert not self.events('api','read_asked_for_write_transaction'),'API-54/CNF-157: no GET takes a write transaction'
         selected={'api_listening','api_stopping','api_tasks_finished','api_background_task_failed','api_request_task_failed','http_business_begin','http_response','dispatch_step','dispatch_step_held','dispatch_license_acknowledged','provider_verified','execute_returned','settlement_finished','external_entry','rail_credit_acknowledged','rail_observation_processed','activation_without_healthy_assignment','whole_transaction_retry','generation_checked','worker_zero_row','destination_read','destination_exposed','token_request_held','token_issued','token_request_abandoned','funding_held','preflight_read_retry','preflight_read_exhausted'}
         selected.update({'claim_precommit_retry','test_commit_checkout','http_handler_cancelled','http_response_held','http_reply_lost','test_stop_requested','test_record_snapshot','test_later_stop_requested','test_dispatch_paused','engine_superseded','defect_provider_retry','defect_checkout_released','session_admitted','commit_classified','startup_lock_acquired','startup_lock_lost','claim_attempt_started','claim_registered','stop_record_started','stop_record_finished','commit_possible_dispatch','commit_owner_completed','engine_fatal'})
         selected.update({'recovery_startup_decision','recovery_loss_report','recovery_step_acknowledged','recovery_quarantine_prepared','recovery_watch_set_derived','restart_pass_complete','generation_advanced','delete_decision','account_pass_complete','unrecorded_provider_resource'})
@@ -1301,6 +1368,52 @@ def error_redaction(w):
     restore_accounts(w,saved)
     w.provider_control(mode='normal')
     w.h.results.append(dict(test='W4-provider-error-redaction',result='pass'))
+    stored_text(w)
+
+
+def ledger_identifies_nobody(w,*kinds):
+    """CNF-102, LDG-21: every text the ledger holds, over the entry kinds named here at least."""
+    columns=w.h.sql("SELECT string_agg(column_name,' ' ORDER BY column_name) FROM information_schema.columns WHERE table_schema='provisiond' AND table_name='ledger_entries' AND data_type NOT IN ('uuid','bigint','numeric','timestamp with time zone')")
+    assert columns=='billing_period idempotency_key kind native_currency rate_source rounding_rule_version tenant_id',columns
+    rows=json.loads(w.h.sql('SELECT jsonb_agg(to_jsonb(l)) FROM provisiond.ledger_entries l'))
+    assert {r['kind'] for r in rows}>=set(kinds),{r['kind'] for r in rows}
+    known=json.loads(w.h.sql('SELECT jsonb_agg(address)||jsonb_agg(invoice) FROM provisiond.deposits'))
+    text=json.dumps(rows)
+    assert not [v for v in [*PAYER.values(),*known,'127.0.0.1'] if v in text],'LDG-21'
+    shapes=r'payment:(lightning:|onchain:)?[0-9a-f]{64}(:\d+)?|[a-z_]+:[0-9a-f-]{36}|usage:machine:[0-9a-f-]{36}:\d{4}-\d\d:.+|earlier:\d+'  # The last are a case's own rows.
+    odd=[r['idempotency_key'] for r in rows if not re.fullmatch(shapes,r['idempotency_key'])]
+    assert not odd,odd
+    w.h.event('ledger_text_observed',rows=len(rows),kinds=sorted({r['kind'] for r in rows}))
+
+
+def stored_text(w):
+    """CNF-60, CNF-102 and CNF-58 on one create."""
+    t=w.enrol();w.fund(t,'stored-text');w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]})
+    body=dict(w.create_body(t),hostname='request-only-marker')
+    op=w.request('POST','/v1/machines',body,t,'stored-text',status=202)['id']
+    reads=lambda:json.dumps([w.request('GET',path,tenant=t) for path in ('/v1/operations/'+op,'/v1/operations')]+[w.request('POST','/v1/machines',body,t,'stored-text',status=202)])
+    assert 'request-only-marker' in w.h.sql(f"SELECT request::text FROM provisiond.operations WHERE id='{op}'")
+    queued=reads();w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
+    assert 'request-only-marker' not in queued+reads(),'API-21: the view never holds the stored request'
+    ledger_identifies_nobody(w,'topup','setup_fee_debit','first_unit_debit')
+    # STO-10: the schema refuses the value, so only a store without that check can hold it.
+    w.h.sql(f"ALTER TABLE provisiond.operations DROP CONSTRAINT operations_status_check;UPDATE provisiond.operations SET status='paused' WHERE id='{op}'")
+    for path in ('/v1/operations/'+op,'/v1/operations'):
+        assert w.request('GET',path,tenant=t,status=500)['error']['kind']=='internal'
+    engine=w.start('engine',dict(PROVISIOND_TEST_CONTROL=str(w.control)))
+    eventually(lambda:engine.poll() is not None or 'restart_pass_complete' in engine.log.read_text())
+    assert engine.poll()==1 and f'unrecognized status of operation {op}' in engine.error.read_text(),engine.error.read_text()
+    assert w.status(op)=='paused','nothing reads it as another status'
+    w.h.sql(f"UPDATE provisiond.operations SET status='succeeded' WHERE id='{op}';ALTER TABLE provisiond.operations ADD CONSTRAINT operations_status_check CHECK(status IN ('queued','running','succeeded','failed','needs_reconciliation'))")
+    w.request('GET','/v1/operations/'+op,tenant=t)
+    # The same for a tenant, whose unknown status must not pass for an active one.
+    tenants="UPDATE provisiond.tenants SET status='%s' WHERE id='"+t['tenant_id']+"'"
+    w.h.sql('ALTER TABLE provisiond.tenants DROP CONSTRAINT tenants_status_check;'+tenants%'paused')
+    for method,path,body in (('GET','/v1/balance',None),('POST','/v1/deposits',{'amount_sats':60})):
+        assert w.request(method,path,body,t,'unrecognized-tenant',status=500)['error']['kind']=='internal'
+    w.h.sql(tenants%'active'+";ALTER TABLE provisiond.tenants ADD CONSTRAINT tenants_status_check CHECK(status IN ('pending','active','suspended'))")
+    w.request('GET','/v1/balance',tenant=t)
+    w.h.results.append(dict(test='W4-stored-text',result='pass'))
 
 
 def halt_invoice(w):

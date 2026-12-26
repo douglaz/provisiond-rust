@@ -1,9 +1,9 @@
 //! OPS-27/28/29/30/32/33: read-only provider evidence, retained across store retries.
 use super::credentials::ReadTiming;
+use super::resolution::Resolution;
 use super::startup::{PassEnd, Unowned};
 use super::*;
-use crate::provider::was_not_sent;
-use crate::store::Resolution;
+use crate::engine::provider::was_not_sent;
 use serde_json::Map;
 use std::collections::BTreeSet;
 
@@ -357,7 +357,9 @@ impl Engine {
         let status = self
             .transaction(&component, move |tx| {
                 let account = owned.clone();
-                Box::pin(async move { crate::provider::account_status(tx, &account, "").await })
+                Box::pin(
+                    async move { crate::engine::provider::account_status(tx, &account, "").await },
+                )
             })
             .await?;
         let end = match status.as_deref() {
@@ -703,7 +705,7 @@ impl Engine {
         };
         let registration_id = |key: &Value| {
             has_registration_ids
-                .then(|| crate::store::registration_id(&key["id"]))
+                .then(|| super::keys::registration_id(&key["id"]))
                 .flatten()
         };
         let input: Vec<Value> = keys

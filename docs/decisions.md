@@ -1576,8 +1576,9 @@ continue. A confirming read followed by failed constraint authentication still s
 create with a null date under PRV-13c. Malformed successful keys replies and general throttle pacing
 retain their deferred behavior.
 
-SEC-39's provisional resolution allowance is `operator_resolution_limit` when supplied, otherwise
-`created_limit` (100 in the ordinary local fixture), per `ceiling_seconds` (3600 locally). A supplied
+SEC-39's provisional resolution allowance was `operator_resolution_limit` when supplied, otherwise
+`created_limit` (100 in the ordinary local fixture), per `ceiling_seconds` (3600 locally). Since
+[D-131](#d-131-the-credential-boundary-in-the-code) every operator verb states its own limit. A supplied
 allowance must be a positive wire-safe integer. Principal serialization spans target tenants; replay
 returns before allowance checks, and the consumed slot, resolution and receipt commit together.
 The regression uses two slots in a stated 86400-second fixture interval and verifies exhaustion,
@@ -8037,9 +8038,9 @@ tool still exits at once when its parent's pipe closes, so its last queued lines
 
 The API waits for that writer before it is heard from. After `api_listening` and before
 `api::serve` accepts a connection, and after each request's `http_response` line and before its
-reply is sent, it awaits `Store::flush_trace_until` for at most 1 s (`TRACE_FLUSH_BOUND`), so
-whoever has the reply finds the request's audit record (`SEC-32`) and access line already
-written. `api::reply`, the end of `connection`, is the only place that sends a reply, on both
+reply is sent, it awaits `Store::flush_trace_until` for at most 1 s (`TRACE_FLUSH_BOUND`). When that
+wait succeeds, whoever has the reply finds the request's audit record (`SEC-32`) and access line
+already written. When the bound expires or the writer has stopped, the reply is sent without them. `api::reply`, the end of `connection`, is the only place that sends a reply, on both
 listeners. The wait is asynchronous and holds no checkout, and checkouts still never wait for
 the output; an output that stalls delays each reply by the bound and does not withhold it.
 Without the wait a reply could overtake its own lines: a `workflow` run failed at "one access
@@ -8674,3 +8675,68 @@ test builds. A build with no source has no rate and sells nothing.
 - **Readings taken where the text is open.** With no row at all for a currency the outage has no
   start, so no deadline: nothing is cancelled and an alarm asks for a person. A pay-first machine
   is paid for its whole period at an accepted conversion, so the bound does not reach it.
+
+### D-131. The credential boundary in the code
+
+`OVR-9`, `OVR-10a`, `OVR-10b`, `OVR-17`, `CNF-71`–`CNF-73`, `CNF-251`. Until now the compiler refused
+none of the forbidden module edges, apart from building a transaction outside `store`.
+
+- **One package, one split.** A private module is closed to its siblings, so the drivers move under
+  `engine`. Privacy cannot stop `engine` from naming `api`: the two are siblings in one crate. That
+  clause ("`engine` MUST NOT depend on `api`") is the only one that needs a crate. `src/api/` is
+  therefore compiled into the `api` program alone, and the library has no such module. Customer
+  credentials (`auth`) and the payment rail live there, so `engine` cannot name them either.
+- **Modules and allowed edges.** *core* (`address`, `alarm`, `environment`, `local`, `pricing`, `terms`,
+  `wire`) names only core: no HTTP, no database. `http` and `store` each name core. `entry`, which
+  opens a program's store, names core and `store`. `ledger` names core and `store`.
+  `engine::provider` names core, `http` and `store`. `engine` names core, `store`, `entry`, `ledger`
+  and its drivers. `api` names core, `http`, `store`, `entry` and `ledger`, and of `engine` only the
+  trait `Enqueue`, its one implementation and the plain values its signatures carry.
+- **Owners of what runs without a caller.** `ledger`: the meter, rate derivation and re-derivation,
+  provider billing, the solvency check. `engine`: the exhaustion sweep, the outage canceller, the
+  resolution and account sweeps, the offer-listing refresh, the startup pass and the workers. `api`:
+  the settlement watcher, the time-to-live sweep and retention. The meter and the rate pass still run
+  in the engine process, which calls them.
+- **How the compiler refuses.** `engine::provider` is a private module that owns the clients, the
+  signing key and the function that reads it. The queue's and the workers' transaction methods are
+  visible in the library only. A transaction's fields are private to `store`, so no other module can
+  build one. `tools/boundary_cases.json` holds a forbidden line for each edge, the error it must
+  give, and a twin that must compile.
+- **What the compiler cannot refuse** is the reverse of an allowed edge between siblings (`ledger`
+  naming `engine`, `store` naming `ledger`), and an edit that opens a door. `tools/boundary.py`
+  refuses those. It reads every Rust file under `src/` as tokens, resolves each path to a module and
+  compares it with a closed list of modules, edges, periodic components and exported engine names.
+  It fails on what it does not know: a new file or top-level module, a macro definition, a `#[path]`,
+  an `include!`, an alias or glob of a listed module, a wider visibility, a database client named
+  outside `store`. Nothing passes because the tool failed to understand it. A second database client
+  is the one way to open a transaction that only this check refuses: the package has one dependency
+  list, and `store` cannot be a crate of its own while `ledger` and `engine` add methods to its types.
+- **The audit record** (`SEC-32`). The record of a changing request is written before its COMMIT is
+  sent, as `audit_before_commit`, and the request does not commit if that write is not confirmed
+  within 500 ms (the store ends a transaction idle for one second). The one `customer_audit` or
+  `operator_decision` line follows with the observed outcome. A crash in between leaves the first
+  line, so no committed change is without a record. An output that takes nothing therefore stops
+  every change and no read. Losing what the operating system had accepted when the whole machine
+  stops is the journal's own durability, which this program does not control.
+- **Operator ceilings** (`SEC-39`, `API-7` step 5c). Each verb that writes spends its own ceiling:
+  resolve, retry, keep, record-status, record-billing. The limits are stated parameters with no
+  default; `destroyed_limit` loses its default too. The override path is a parameter as well,
+  `operator_ceiling_override`: one principal, one incident reference and an end within a day. It is
+  not a request field, because "a ceiling is something the caller cannot set for itself". Uses under
+  it are still counted, and the event of each one past the limit carries `ceiling_override`.
+- **One routing table** (`API-48`, `CNF-149`, `CNF-151`). `src/api/routes.rs` is the only place that
+  names a customer or operator route, with whether its answer is synchronous and whether it is built.
+  A test compares it with `tools/pinned_surface.json`, an extract of the pinned tables made by
+  `tools/pinned_surface.py`, and compares the extract's source hashes with `spec-lock.json`. The attachment-release routes of `WIR-52` are not in the
+  specification's surface table. They are named here as an addition and answer `unsupported`.
+- **Conflict reasons** (`WIR-9a`). A `409` can only be built from `wire::Reason`, the closed list.
+- **The pace** (`API-49`). `poll_after_ms` follows the kind, the state and what the account declares, in
+  whole seconds, so that `Retry-After` says the same. A provider's own pacing stays in the
+  operation's `error` and no longer changes the header.
+- **Reads** (`API-54`). A `GET` runs inside `store::reading`, where asking for a write transaction is
+  refused and traced. Retention, expiry and pacing state are never written by a read.
+- **A provider credential delivered to the API** (`OVR-10c`). The API holds none, so it has nothing to
+  scrub. It refuses to start when a name that a provider account's descriptor gives as its
+  `credential_name` is in its environment or its credentials directory.
+- **One reader of a provider's price** (`LDG-23`). The decimal parser is private to `pricing`.
+- **An unrecognized stored status** (`STO-10`) fails the read in the API and stops the engine's start.

@@ -1220,6 +1220,254 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-71",
+      "arms": [
+        {
+          "requirement": "CNF-71",
+          "map_arm": "the compiler refuses the drivers, the credential's owner and its key to `api`, `ledger` and `store`, each beside a twin that compiles",
+          "scenario": "credential_boundary",
+          "witnesses": [
+            "test_the_compiler_refuses_each_forbidden_edge"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-72",
+      "arms": [
+        {
+          "requirement": "CNF-72",
+          "map_arm": "every planted import, re-export, visibility change, alias and new file is refused, and what the check does not know fails",
+          "scenario": "credential_boundary",
+          "witnesses": [
+            "test_the_source_check_refuses_each_planted_change"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-73",
+      "arms": [
+        {
+          "requirement": "CNF-73",
+          "map_arm": "the compiler and the source check keep provider credentials from `api`, and customer credentials and the payment rail from `engine`",
+          "scenario": "credential_boundary",
+          "witnesses": [
+            "test_the_compiler_refuses_each_forbidden_edge",
+            "test_the_source_check_refuses_each_planted_change"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-173",
+      "arms": [
+        {
+          "requirement": "CNF-173",
+          "map_arm": "the serving module reads its own environment, finds a planted word and no provider credential; a delivered one stops the start",
+          "scenario": "api_startup_configuration",
+          "witnesses": [
+            "W4-required-startup-configuration"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-61",
+      "arms": [
+        {
+          "requirement": "CNF-61",
+          "map_arm": "`w6_r8` reads the record before each COMMIT, loses a reply, and makes no change when the output takes nothing",
+          "scenario": "operator_decision_records",
+          "witnesses": [
+            "w6_r8"
+          ]
+        },
+        {
+          "requirement": "CNF-61",
+          "map_arm": "`w7_credentials` finds one record for each signup, credential replacement and deposit, with every field",
+          "scenario": "credential_replacement_receipts",
+          "witnesses": [
+            "w7_credentials"
+          ]
+        },
+        {
+          "requirement": "CNF-61",
+          "map_arm": "`w6_delete` finds one record for each create and delete, accepted, refused and replayed, with its operation and machine",
+          "scenario": "caller_deletion",
+          "witnesses": [
+            "w6_delete"
+          ]
+        },
+        {
+          "requirement": "CNF-61",
+          "map_arm": "`w6_extension_refusals` closes with one record for each changing request, the extension included",
+          "scenario": "extension_refusals",
+          "witnesses": [
+            "w6_extension_refusals"
+          ]
+        },
+        {
+          "requirement": "CNF-61",
+          "map_arm": "`w6_r4` finds the override's incident in the record of each operator verb that passed its ceiling",
+          "scenario": "operator_ceilings",
+          "witnesses": [
+            "w6_r4"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-151",
+      "arms": [
+        {
+          "requirement": "CNF-151",
+          "map_arm": "the synchronous rows of the one routing table are the pinned list, and every other change answers later",
+          "scenario": "credential_boundary",
+          "witnesses": [
+            "test_the_routing_table_is_the_pinned_surface"
+          ]
+        },
+        {
+          "requirement": "CNF-151",
+          "map_arm": "`w6_episodes`: a retry answers `200` with the episode view, and its attempt is read through `current_operation_id`",
+          "scenario": "termination_episodes",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-153",
+      "arms": [
+        {
+          "requirement": "CNF-153",
+          "map_arm": "the pace differs by kind and by state, and an answer without an unfinished operation has none",
+          "scenario": "credential_boundary",
+          "witnesses": [
+            "test_the_pace_follows_the_kind_the_state_and_the_account"
+          ]
+        },
+        {
+          "requirement": "CNF-153",
+          "map_arm": "`w4_token_pacing`: the enrolment poll carries no pace and no value derived from the delay",
+          "scenario": "enrolment_and_activation",
+          "witnesses": [
+            "W4-enrolment-pacing-no-delay-oracle"
+          ]
+        },
+        {
+          "requirement": "CNF-153",
+          "map_arm": "`w4_drop_reply`: a queued and an unresolved answer carry `poll_after_ms` and the same `Retry-After`",
+          "scenario": "lost_create_reply_advice",
+          "witnesses": [
+            "W4-dropped-reply"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-157",
+      "arms": [
+        {
+          "requirement": "CNF-157",
+          "map_arm": "a read that asks for a write transaction is refused and traced, and no case of the suite may trace one",
+          "scenario": "operator_listener_hiding",
+          "witnesses": [
+            "W4-complete-operator-hiding"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-58",
+      "arms": [
+        {
+          "requirement": "CNF-58",
+          "map_arm": "`w4_redaction`: a stored status of another name fails the customer's reads and stops the engine's start",
+          "scenario": "stored_text",
+          "witnesses": [
+            "W4-stored-text"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-60",
+      "arms": [
+        {
+          "requirement": "CNF-60",
+          "map_arm": "`w4_redaction`: a word of the request is in the stored payload and in no view, listing or replay",
+          "scenario": "stored_text",
+          "witnesses": [
+            "W4-stored-text"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-81",
+      "arms": [
+        {
+          "requirement": "CNF-81",
+          "map_arm": "`w4_round2.startup`: tokens from each source and from both, and every refused start",
+          "scenario": "api_startup_configuration",
+          "witnesses": [
+            "W4-required-startup-configuration"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-102",
+      "arms": [
+        {
+          "requirement": "CNF-102",
+          "map_arm": "`w4_redaction`: payer, preimage and token markers of a settlement reach no ledger row of a payment, a fee or a unit",
+          "scenario": "stored_text",
+          "witnesses": [
+            "W4-stored-text"
+          ]
+        },
+        {
+          "requirement": "CNF-102",
+          "map_arm": "`w6_increments`: the same for usage debits",
+          "scenario": "exact_usage_increments",
+          "witnesses": [
+            "w6_increments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-104",
+      "arms": [
+        {
+          "requirement": "CNF-104",
+          "map_arm": "one function gives the customer's price, and the parser of a provider's price string is private to its module",
+          "scenario": "credential_boundary",
+          "witnesses": [
+            "test_the_compiler_refuses_each_forbidden_edge",
+            "test_the_source_check_refuses_each_planted_change"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-142",
+      "arms": [
+        {
+          "requirement": "CNF-142",
+          "map_arm": "a create, a deposit, an operator record and an unknown route that name a source are refused, and rows written to the store add no source and remove none",
+          "scenario": "rate_passes",
+          "witnesses": [
+            "w6_rate_passes"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -1358,12 +1606,20 @@
       "command": "python3 tests/postgres/harness.py --phase journey --case journey_multi_provider --jobs 1",
       "requires_live_provider": false,
       "expected_verdict": "pass",
-      "claim_scope": "none",
+      "claim_scope": "partial",
       "default_evidence": null,
       "witnesses": [
         "journey_multi_provider"
       ],
-      "partial_claims": [],
+      "partial_claims": [
+        {
+          "id": "CNF-248",
+          "map_arm": "`journey_multi_provider`: `no_eligible_provider_account` and `ambiguous_offer_identifier`",
+          "witnesses": [
+            "journey_multi_provider"
+          ]
+        }
+      ],
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
@@ -2884,6 +3140,13 @@
           "witnesses": [
             "w6_delete"
           ]
+        },
+        {
+          "id": "CNF-61",
+          "map_arm": "`w6_delete` finds one record for each create and delete, accepted, refused and replayed, with its operation and machine",
+          "witnesses": [
+            "w6_delete"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -2941,6 +3204,13 @@
         {
           "id": "CNF-259",
           "map_arm": "`w6_episodes` replays the episode receipt after the retry attempt purges its reason",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        },
+        {
+          "id": "CNF-151",
+          "map_arm": "`w6_episodes`: a retry answers `200` with the episode view, and its attempt is read through `current_operation_id`",
           "witnesses": [
             "w6_episodes"
           ]
@@ -3614,6 +3884,13 @@
           "witnesses": [
             "W4-complete-operator-hiding"
           ]
+        },
+        {
+          "id": "CNF-157",
+          "map_arm": "a read that asks for a write transaction is refused and traced, and no case of the suite may trace one",
+          "witnesses": [
+            "W4-complete-operator-hiding"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -3896,6 +4173,13 @@
           "witnesses": [
             "CNF-359-order-marker-survives-purge"
           ]
+        },
+        {
+          "id": "CNF-153",
+          "map_arm": "`w4_drop_reply`: a queued and an unresolved answer carry `poll_after_ms` and the same `Retry-After`",
+          "witnesses": [
+            "W4-dropped-reply"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -3987,6 +4271,20 @@
         {
           "id": "CNF-203",
           "map_arm": "Same-key revocation returns 409 and receipt table has no issued bearer",
+          "witnesses": [
+            "w7_credentials"
+          ]
+        },
+        {
+          "id": "CNF-61",
+          "map_arm": "`w7_credentials` finds one record for each signup, credential replacement and deposit, with every field",
+          "witnesses": [
+            "w7_credentials"
+          ]
+        },
+        {
+          "id": "CNF-248",
+          "map_arm": "`w7_credentials`: `credential_already_replaced` and `idempotency_mismatch`",
           "witnesses": [
             "w7_credentials"
           ]
@@ -4110,7 +4408,8 @@
       "default_evidence": null,
       "witnesses": [
         "CNF-76-enrolment-token-refusals",
-        "CNF-345-activation-minimum-during-outage"
+        "CNF-345-activation-minimum-during-outage",
+        "W4-enrolment-pacing-no-delay-oracle"
       ],
       "partial_claims": [
         {
@@ -4125,6 +4424,13 @@
           "map_arm": "Four invalid minima refuse startup, and a valid minimum activates on cumulative credit during rate outage",
           "witnesses": [
             "CNF-345-activation-minimum-during-outage"
+          ]
+        },
+        {
+          "id": "CNF-153",
+          "map_arm": "`w4_token_pacing`: the enrolment poll carries no pace and no value derived from the delay",
+          "witnesses": [
+            "W4-enrolment-pacing-no-delay-oracle"
           ]
         }
       ],
@@ -4591,6 +4897,20 @@
           "witnesses": [
             "w6_extension_refusals"
           ]
+        },
+        {
+          "id": "CNF-61",
+          "map_arm": "`w6_extension_refusals` closes with one record for each changing request, the extension included",
+          "witnesses": [
+            "w6_extension_refusals"
+          ]
+        },
+        {
+          "id": "CNF-248",
+          "map_arm": "`w6_extension_refusals`: `cancellation_committed`, `state` and `idempotency_mismatch`",
+          "witnesses": [
+            "w6_extension_refusals"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -4741,6 +5061,13 @@
           "witnesses": [
             "w6_increments"
           ]
+        },
+        {
+          "id": "CNF-102",
+          "map_arm": "`w6_increments`: the same for usage debits",
+          "witnesses": [
+            "w6_increments"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -4830,6 +5157,13 @@
         {
           "id": "CNF-317",
           "map_arm": "debits the fee and the unit of an observed create as two entries of their own kinds",
+          "witnesses": [
+            "w6_accepted"
+          ]
+        },
+        {
+          "id": "CNF-251",
+          "map_arm": "`w6_accepted` kills the worker between the machine row and the fee's debit, and between that debit and the commitment's decrement, and finds none of them",
           "witnesses": [
             "w6_accepted"
           ]
@@ -5081,6 +5415,13 @@
           "witnesses": [
             "w6_rate_passes"
           ]
+        },
+        {
+          "id": "CNF-142",
+          "map_arm": "a create, a deposit, an operator record and an unknown route that name a source are refused, and rows written to the store add no source and remove none",
+          "witnesses": [
+            "w6_rate_passes"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -5294,6 +5635,300 @@
           "map_arm": "no live date is older than the interval; the exception branch of PRV-13c is not built",
           "witnesses": [
             "w6_runway_rate"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "credential_boundary",
+      "lifecycle_class": "provisioning",
+      "title": "The module edges, the routing table, the closed lists and the pace, checked by the gate's own tools",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_boundary_gate.py",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_the_compiler_refuses_each_forbidden_edge",
+        "test_the_source_check_refuses_each_planted_change",
+        "test_the_routing_table_is_the_pinned_surface",
+        "test_the_pace_follows_the_kind_the_state_and_the_account"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-71",
+          "map_arm": "the compiler refuses the drivers, the credential's owner and its key to `api`, `ledger` and `store`, each beside a twin that compiles",
+          "witnesses": [
+            "test_the_compiler_refuses_each_forbidden_edge"
+          ]
+        },
+        {
+          "id": "CNF-72",
+          "map_arm": "every planted import, re-export, visibility change, alias and new file is refused, and what the check does not know fails",
+          "witnesses": [
+            "test_the_source_check_refuses_each_planted_change"
+          ]
+        },
+        {
+          "id": "CNF-73",
+          "map_arm": "the compiler and the source check keep provider credentials from `api`, and customer credentials and the payment rail from `engine`",
+          "witnesses": [
+            "test_the_compiler_refuses_each_forbidden_edge",
+            "test_the_source_check_refuses_each_planted_change"
+          ]
+        },
+        {
+          "id": "CNF-251",
+          "map_arm": "the module edges, the one module that opens a transaction, and the module of each component that is built",
+          "witnesses": [
+            "test_the_compiler_refuses_each_forbidden_edge",
+            "test_the_source_check_refuses_each_planted_change"
+          ]
+        },
+        {
+          "id": "CNF-248",
+          "map_arm": "the conflict reasons that code can name are the pinned list",
+          "witnesses": [
+            "test_the_routing_table_is_the_pinned_surface"
+          ]
+        },
+        {
+          "id": "CNF-151",
+          "map_arm": "the synchronous rows of the one routing table are the pinned list, and every other change answers later",
+          "witnesses": [
+            "test_the_routing_table_is_the_pinned_surface"
+          ]
+        },
+        {
+          "id": "CNF-153",
+          "map_arm": "the pace differs by kind and by state, and an answer without an unfinished operation has none",
+          "witnesses": [
+            "test_the_pace_follows_the_kind_the_state_and_the_account"
+          ]
+        },
+        {
+          "id": "CNF-149",
+          "map_arm": "the routing table and the closed sets against the pinned tables, in both directions",
+          "witnesses": [
+            "test_the_routing_table_is_the_pinned_surface"
+          ]
+        },
+        {
+          "id": "CNF-104",
+          "map_arm": "one function gives the customer's price, and the parser of a provider's price string is private to its module",
+          "witnesses": [
+            "test_the_compiler_refuses_each_forbidden_edge",
+            "test_the_source_check_refuses_each_planted_change"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "api_startup_configuration",
+      "lifecycle_class": "provisioning",
+      "title": "Credentials that stop the API's start, and the environment of the serving module",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_api_startup --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-required-startup-configuration"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-173",
+          "map_arm": "the serving module reads its own environment, finds a planted word and no provider credential; a delivered one stops the start",
+          "witnesses": [
+            "W4-required-startup-configuration"
+          ]
+        },
+        {
+          "id": "CNF-81",
+          "map_arm": "`w4_round2.startup`: tokens from each source and from both, and every refused start",
+          "witnesses": [
+            "W4-required-startup-configuration"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [
+          {"event": "api_refused_start_observed", "field": "exit_status", "exit_status": 1},
+          {"event": "required_configuration_startup_observed", "field": "exit_status", "exit_status": 1},
+          {"event": "operator_token_setting_startup_observed", "field": "exit_status", "exit_status": 1},
+          {"event": "operator_token_credential_startup_observed", "field": "exit_status", "exit_status": 1}
+        ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "operator_decision_records",
+      "lifecycle_class": "ledger_audit",
+      "title": "The record before a COMMIT, a lost reply and an output that takes nothing",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_r8 --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_r8"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-61",
+          "map_arm": "`w6_r8` reads the record before each COMMIT, loses a reply, and makes no change when the output takes nothing",
+          "witnesses": [
+            "w6_r8"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "w6_operator_events_activated", "field": "state.operation.status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "internal", "message": "interrupted by ordinary restart"}}},
+        {"event": "w6_operator_commit_reply_lost", "field": "state.operation.status", "value": "failed", "siblings": {"kind": "create", "error": {"kind": "internal", "message": "interrupted by ordinary restart"}}},
+        {"event": "w6_causal_trace", "field": "snapshot.operation.status", "value": "failed", "siblings": {"kind": "delete", "error": {"kind": "provider", "message": "simulator request refused"}}},
+        {"event": "w6_causal_trace", "field": "prior.operation.status", "value": "failed", "siblings": {"kind": "delete", "error": {"kind": "provider", "message": "simulator request refused"}}}
+      ]
+    },
+    {
+      "id": "operator_ceilings",
+      "lifecycle_class": "ledger_audit",
+      "title": "Each operator verb's ceiling and the recorded override",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_r4 --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_r4"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-61",
+          "map_arm": "`w6_r4` finds the override's incident in the record of each operator verb that passed its ceiling",
+          "witnesses": [
+            "w6_r4"
+          ]
+        },
+        {
+          "id": "CNF-253",
+          "map_arm": "`w6_r4` refuses a resolve, a retry, a keep, a status and a billing record past its own limit, then lets each pass under a recorded override",
+          "witnesses": [
+            "w6_r4"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {"event": "w6_resolution_ceiling_activated", "field": "responses[][][].status", "value": "failed", "siblings": {"kind": "create_machine", "error": {"kind": "internal", "message": "interrupted by ordinary restart"}}}
+      ]
+    },
+    {
+      "id": "signup_window",
+      "lifecycle_class": "payment_and_funding",
+      "title": "Signup limits, the closed signup window and expired tenants",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_enrolment_limits_expiry --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-enrolment-limits-TTL-orphan"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-248",
+          "map_arm": "`w4_enrolment_limits_expiry`: `signup_window_closed`",
+          "witnesses": [
+            "W4-enrolment-limits-TTL-orphan"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "stored_text",
+      "lifecycle_class": "ledger_audit",
+      "title": "What an operation view and the ledger hold, and an unrecognized stored status",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_redaction --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-stored-text"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-58",
+          "map_arm": "`w4_redaction`: a stored status of another name fails the customer's reads and stops the engine's start",
+          "witnesses": [
+            "W4-stored-text"
+          ]
+        },
+        {
+          "id": "CNF-60",
+          "map_arm": "`w4_redaction`: a word of the request is in the stored payload and in no view, listing or replay",
+          "witnesses": [
+            "W4-stored-text"
+          ]
+        },
+        {
+          "id": "CNF-102",
+          "map_arm": "`w4_redaction`: payer, preimage and token markers of a settlement reach no ledger row of a payment, a fee or a unit",
+          "witnesses": [
+            "W4-stored-text"
           ]
         }
       ],

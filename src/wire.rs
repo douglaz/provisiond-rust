@@ -13,6 +13,60 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+/// WIR-9a, CNF-248: every reason a `conflict` may carry. A member this build never gives is one of a
+/// route or state it does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    IdempotencyMismatch,
+    State,
+    CredentialAlreadyReplaced,
+    SuspensionInFlight,
+    TenantSuspended,
+    CaseClosed,
+    SignupWindowClosed,
+    DepositAlreadyAttributed,
+    CancellationCommitted,
+    PriceMoved,
+    AccountTerminated,
+    IncompleteRecord,
+    CutOff,
+    NoEligibleProviderAccount,
+    AmbiguousOfferIdentifier,
+}
+impl Reason {
+    pub const ALL: [(Reason, &'static str); 15] = [
+        (Reason::IdempotencyMismatch, "idempotency_mismatch"),
+        (Reason::State, "state"),
+        (
+            Reason::CredentialAlreadyReplaced,
+            "credential_already_replaced",
+        ),
+        (Reason::SuspensionInFlight, "suspension_in_flight"),
+        (Reason::TenantSuspended, "tenant_suspended"),
+        (Reason::CaseClosed, "case_closed"),
+        (Reason::SignupWindowClosed, "signup_window_closed"),
+        (
+            Reason::DepositAlreadyAttributed,
+            "deposit_already_attributed",
+        ),
+        (Reason::CancellationCommitted, "cancellation_committed"),
+        (Reason::PriceMoved, "price_moved"),
+        (Reason::AccountTerminated, "account_terminated"),
+        (Reason::IncompleteRecord, "incomplete_record"),
+        (Reason::CutOff, "cut_off"),
+        (
+            Reason::NoEligibleProviderAccount,
+            "no_eligible_provider_account",
+        ),
+        (
+            Reason::AmbiguousOfferIdentifier,
+            "ambiguous_offer_identifier",
+        ),
+    ];
+    pub fn word(self) -> &'static str {
+        Self::ALL[self as usize].1
+    }
+}
 impl Error {
     pub fn new(kind: &str, message: &str, retryable: bool, details: Value) -> Self {
         Self(json!({"kind":kind,"message":message,"retryable":retryable,"details":details}))
@@ -25,12 +79,16 @@ impl Error {
             json!({"field":field}),
         )
     }
-    pub fn conflict(reason: &str) -> Self {
+    pub fn conflict(reason: Reason) -> Self {
+        Self::conflicting(reason, "request conflicts with stored state", false)
+    }
+    /// A conflict whose message or retry differs from the plain refusal.
+    pub fn conflicting(reason: Reason, message: &str, retryable: bool) -> Self {
         Self::new(
             "conflict",
-            "request conflicts with stored state",
-            false,
-            json!({"reason":reason}),
+            message,
+            retryable,
+            json!({"reason":reason.word()}),
         )
     }
     pub fn missing() -> Self {
@@ -241,7 +299,7 @@ pub fn validate_create(v: &Value, min_runway: i64) -> Result<(), Error> {
     validate_create_fields(v, Some(min_runway))
 }
 
-pub(crate) fn validate_create_fields(v: &Value, min_runway: Option<i64>) -> Result<(), Error> {
+pub fn validate_create_fields(v: &Value, min_runway: Option<i64>) -> Result<(), Error> {
     let mut bad = unknown(
         v,
         &[
@@ -372,7 +430,7 @@ pub const REDACTED: &str = "[redacted]";
 
 /// The stem every credential the service issues starts with: spending tokens `pvd_s_`, recovery
 /// credentials `pvd_r_` and admission tokens `pvd_a_` (`auth::secret`, `Admission::issue`; D-87).
-pub(crate) const CREDENTIAL_STEM: &str = "pvd_";
+pub const CREDENTIAL_STEM: &str = "pvd_";
 
 /// The hex digits of each secret part of an issued credential (`auth::secret`, `Admission::issue`).
 const CREDENTIAL_HEX: usize = 64;
@@ -479,6 +537,14 @@ pub fn redact_operator_input(value: Value) -> Value {
         }
     }
     texts(redact(value))
+}
+
+/// An opaque reference: no spaces, names or contact strings (WIR-50's constraint).
+pub fn opaque(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! API-66/67, WIR-53/54, STO-57, LDG-75: operator provider billing.
 use super::*;
-use crate::payables;
+use crate::ledger::billing;
 
 /// `WIR-1`: a UTC instant with second precision and a `Z` suffix.
 pub(super) fn wire_instant(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -23,7 +23,7 @@ fn billing_period(value: &str) -> bool {
 
 /// An opaque reference: no spaces, names or contact strings (`WIR-50`'s constraint).
 pub(super) fn reference(value: &Value) -> bool {
-    value.as_str().is_some_and(super::operator::opaque)
+    value.as_str().is_some_and(wire::opaque)
 }
 
 const FIELDS: [&str; 8] = [
@@ -141,36 +141,30 @@ impl State {
         };
         let time = cursor.as_ref().and_then(|c| c["time"].as_str());
         let id = cursor.as_ref().and_then(|c| c["id"].as_str());
-        let sql = format!(
-            "SELECT ({facts} || jsonb_build_object(
-                'page',(SELECT COALESCE(jsonb_agg(jsonb_build_object('row',provisiond.provider_billing_row(b),
-                        'time',b.created_at::text,'id',b.id) ORDER BY b.created_at DESC,b.id),'[]')
-                    FROM (SELECT * FROM provisiond.provider_billing b WHERE provider_account=$1
-                          AND ($2::text IS NULL OR created_at<$2::text::timestamptz
-                               OR (created_at=$2::text::timestamptz AND id::text>$3))
-                          ORDER BY created_at DESC,id LIMIT $4) b),
-                'orders',(SELECT COALESCE(jsonb_agg(body ORDER BY operation_id::text COLLATE \"C\"),'[]')
-                    FROM provisiond.pay_first_billing_orders WHERE provider_account=$1)))::text",
-            facts = payables::FACTS
-        );
-        let facts = self
-            .store
-            .value(&sql, &[&account, &time, &id, &(limit + 1)])
-            .await?;
-        let (rows, costs) = payables::facts(&facts)?;
-        let pool = payables::pool(&facts, self.p.held_sats())?;
-        let legs = payables::derive(&rows, &costs);
-        let (currencies, coverage) = payables::read(account, &legs, &pool)?;
-        let mut page = facts["page"].as_array().context("billing page")?.clone();
+        let read = billing::read(
+            &self.store,
+            account,
+            time,
+            id,
+            limit + 1,
+            self.p.held_sats(),
+        )
+        .await?;
+        let mut page = read.facts["page"]
+            .as_array()
+            .context("billing page")?
+            .clone();
         let more = page.len() > limit as usize;
         page.truncate(limit as usize);
         let next = more.then(|| page.last()).flatten().map(|last| {
             self.admission
                 .seal(&json!({"scope":scope,"time":last["time"],"id":last["id"]}).to_string())
         });
-        Ok(json!({"provider_account":account,"currencies":currencies,
+        Ok(
+            json!({"provider_account":account,"currencies":read.currencies,
             "rows":page.iter().map(|v|v["row"].clone()).collect::<Vec<_>>(),
-            "next_cursor":next,"coverage":coverage,"pay_first_orders":facts["orders"]}))
+            "next_cursor":next,"coverage":read.coverage,"pay_first_orders":read.facts["orders"]}),
+        )
     }
 
     /// `API-66`/`WIR-53`: record an invoice, payment or void. Synchronous, no operation, no
@@ -182,38 +176,37 @@ impl State {
         principal: &str,
         account: &str,
     ) -> Result<(u16, Value)> {
-        // SEC-32/39: the authenticated intent and the observed outcome, without amounts.
+        // SEC-32/39: the decision and its observed outcome, without amounts.
         let body = wire::parse(&r.body).ok();
         let field = |name: &str| body.as_ref().map_or(Value::Null, |b| b[name].clone());
-        let audit = json!({"event":"operator_decision","correlation_id":correlation,
-            "principal":principal,"tenant":null,"admin_override":null,"target":account,
-            "target_kind":"provider_account","verb":"record-billing",
-            "reason":field("operator_ref").as_str().filter(|r| super::operator::opaque(r)),
-            "billing_kind":field("kind").as_str().filter(|k| matches!(*k, "invoice" | "payment" | "void")),
-            "currency":field("currency").as_str().filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()))});
-        let mut intent = audit.clone();
-        intent["outcome"] = json!("intent");
-        (self.trace)(intent);
+        let mut event = super::operator::account_decision(
+            correlation,
+            principal,
+            account,
+            "record-billing",
+            &field("operator_ref"),
+        );
+        event["billing_kind"] = json!(
+            field("kind")
+                .as_str()
+                .filter(|k| matches!(*k, "invoice" | "payment" | "void"))
+        );
+        event["currency"] = json!(
+            field("currency")
+                .as_str()
+                .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()))
+        );
         let mut outcome = "refused";
         let result = async {
-            let key = super::operator::idempotency_key(r)?;
+            super::operator::idempotency_key(r)?;
             self.configured_account(account).await?;
             let body = wire::parse(&r.body)?;
             validate(&body)?;
-            self.record_billing_transaction(r, principal, account, key, &body, &mut outcome)
+            self.record_billing_transaction(r, principal, account, &body, &mut event, &mut outcome)
                 .await
         }
         .await;
-        let mut event = audit;
-        event["outcome"] = json!(outcome);
-        event["error_kind"] = json!(
-            result
-                .as_ref()
-                .err()
-                .and_then(|error| error.downcast_ref::<Error>())
-                .map(|error| error.0["kind"].clone())
-        );
-        (self.trace)(event);
+        self.decided(event, outcome, &result);
         result
     }
 
@@ -222,10 +215,11 @@ impl State {
         r: &Request,
         principal: &str,
         account: &str,
-        key: &str,
         body: &Value,
+        event: &mut Value,
         outcome: &mut &'static str,
     ) -> Result<(u16, Value)> {
+        let key = super::operator::idempotency_key(r)?;
         let fingerprint = wire::fingerprint(&r.method, &r.target, body);
         let component = self.store.component();
         let mut tx = component.begin().await?;
@@ -236,94 +230,14 @@ impl State {
             *outcome = "replayed";
             return Ok(response);
         }
-        // API-66: serialize recording per account, so concurrent invoices newly cover one month
-        // once in their reported true-ups and a reference or void target is checked once.
-        tx.rows(
-            "SELECT pg_advisory_xact_lock(1347572821,hashtext($1))",
-            &[&account],
-        )
-        .await?;
-        let kind = body["kind"].as_str().context("validated kind")?;
-        let currency = body["currency"].as_str().context("validated currency")?;
-        // The target's canonical lowercase id, as the facts carry it: a request may spell the
-        // UUID in either case, and the simulation and the insert must name the same row.
-        let mut target = None;
-        if kind == "void" {
-            let requested = body["voids_row_id"].as_str().context("validated target")?;
-            let found=tx.rows("SELECT kind,provider_account=$2 AND currency=$3,EXISTS(SELECT 1 FROM provisiond.provider_billing v WHERE v.voids_row_id=t.id),t.id::text FROM provisiond.provider_billing t WHERE id=$1::text::uuid",&[&requested,&account,&currency]).await?;
-            let Some(found) = found.first() else {
-                return Err(Error::field("/voids_row_id").into());
-            };
-            target = Some(found.get::<_, String>(3));
-            // STO-57: a void of a void or of another account/currency is invalid; a second void
-            // of one target is a state conflict with no second removal.
-            if found.get::<_, String>(0) == "void" || !found.get::<_, bool>(1) {
-                return Err(Error::field("/voids_row_id").into());
-            }
-            if found.get::<_, bool>(2) {
-                return Err(Error::conflict("state").into());
-            }
-        } else if !tx.rows("SELECT 1 FROM provisiond.provider_billing WHERE provider_account=$1 AND kind=$2 AND provider_ref=$3",&[&account,&kind,&body["provider_ref"].as_str()]).await?.is_empty() {
-            // STO-57: references are reserved permanently, even after a void.
-            return Err(Error::conflict("state").into());
-        }
-        let facts = tx
-            .rows(&format!("SELECT {}::text", payables::FACTS), &[])
+        self.operator_ceiling(&mut tx, principal, "record-billing", event)
             .await?;
-        let facts: Value = serde_json::from_str(&facts[0].get::<_, String>(0))?;
-        let (mut rows, costs) = payables::facts(&facts)?;
-        // WIR-1a: a row whose true-up, or whose effect on this account's derived amounts or the
-        // deployment check, leaves the wire's integer range is refused, never stored.
-        let refused = || {
-            Error::field(if kind == "void" {
-                "/voids_row_id"
-            } else {
-                "/amount_minor"
-            })
-        };
-        let true_up = if kind == "invoice" {
-            let now = chrono::DateTime::parse_from_rfc3339(facts["now"].as_str().context("now")?)?
-                .with_timezone(&chrono::Utc);
-            payables::true_up(
-                &rows,
-                &costs,
-                &(account.to_owned(), currency.to_owned()),
-                body["billing_period"]
-                    .as_str()
-                    .context("validated period")?,
-                body["amount_minor"].as_i64().context("validated amount")?,
-                now,
-            )
-            .map_err(|_| refused())?
-        } else {
-            None
-        };
-        let pool = payables::pool(&facts, self.p.held_sats())?;
-        let before = payables::derive(&rows, &costs);
-        rows.push(payables::Row {
-            id: String::new(),
-            account: account.to_owned(),
-            currency: currency.to_owned(),
-            kind: kind.to_owned(),
-            amount: body["amount_minor"].as_i64(),
-            period: body["billing_period"].as_str().map(str::to_owned),
-            voids: target.clone(),
-        });
-        if payables::leaves_wire_range(account, &before, &payables::derive(&rows, &costs), &pool) {
-            return Err(refused().into());
-        }
-        let row = tx.rows("INSERT INTO provisiond.provider_billing AS b(provider_account,currency,kind,amount_minor,provider_ref,billing_period,occurred_at,voids_row_id,operator_ref) VALUES($1,$2,$3,$4,$5,$6,$7::text::timestamptz,$8::text::uuid,$9) RETURNING b.id::text,provisiond.provider_billing_row(b)::text",&[&account,&currency,&kind,&body["amount_minor"].as_i64(),&body["provider_ref"].as_str(),&body["billing_period"].as_str(),&body["occurred_at"].as_str(),&target,&body["operator_ref"].as_str()]).await?;
-        let id: String = row[0].get(0);
-        let response = json!({"row":serde_json::from_str::<Value>(&row[0].get::<_, String>(1))?,
-            "true_up_minor":true_up});
+        let recorded = billing::record(&mut tx, account, body, self.p.held_sats()).await?;
+        let response = json!({"row":recorded.row,"true_up_minor":recorded.true_up});
+        let id = recorded.id;
         // STO-35: the row and the exact result receipt commit together.
         tx.rows("INSERT INTO provisiond.idempotency_records(scope_kind,scope_id,key,fingerprint,resource_kind,resource_id,status,response_body,expires_at) VALUES('operator',$1,$2,$3,'provider_billing',$4::text::uuid,200,$5::text::jsonb,transaction_timestamp()+$6::bigint*interval '1 second') RETURNING resource_id",&[&principal,&key,&fingerprint,&id,&response.to_string(),&self.p.n("receipt_seconds")]).await?;
-        *outcome = "uncertain";
-        ensure!(
-            component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
-            "billing record unacknowledged; resend same key"
-        );
-        *outcome = "acknowledged";
+        self.commit_decision(&component, tx, event, outcome).await?;
         Ok((200, response))
     }
 }

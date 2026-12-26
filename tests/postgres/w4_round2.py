@@ -115,6 +115,7 @@ def api_events(p):
 
 def startup(w):
     # Default binary, no retry for negative startup. Schema-only needs no service values.
+    customer=w.enrol()
     w.stop_api()
     target=w.h.root/'default-startup-target'
     assert not target.exists(),'startup target must belong to this invocation'
@@ -137,8 +138,9 @@ def startup(w):
         eventually(lambda:p.poll() is not None or any(e['event']=='api_listening' for e in api_events(p)))
         if p.poll() is not None:
             if p.returncode!=0:
-                from workflow import deployment_exit
-                deployment_exit(w.h,'api',p,case=name)
+                # Every start here that exits so is one the case refuses on purpose and then asserts.
+                from workflow import exit_evidence
+                w.h.event('api_refused_start_observed',case=name,**exit_evidence(p))
             w.reserve_api_ports()
         return p
     for var in ['PROVISIOND_RAIL_SIMULATOR','PROVISIOND_API_LISTEN']:
@@ -198,12 +200,65 @@ def startup(w):
         assert p.returncode==1 and not exposed,'SEC-3 operator token credential must not appear in a startup diagnostic'
         assert any(line.startswith(b'provisiond api: ') and line.endswith(expected.encode())
                    for line in p.error.read_bytes().splitlines()),label
+    # CNF-81, API-4: an issued customer credential cannot become an operator's, from either source.
+    listen=dict(base,PROVISIOND_OPERATOR_LISTEN=f'127.0.0.1:{w.h.ports[7]}',PROVISIOND_OPERATOR_AUTHORITY=str(authority))
+    authority.write_text(json.dumps([dict(principal='operator-a',token_env='TEST_STARTUP_OPERATOR',admin=True)]))
+    for source,held in [('environment','spending_token'),('file','recovery_credential')]:
+        (credentials/credential).write_text(customer[held]);(credentials/'operator-tokens_TEST_STARTUP_VALID').unlink(missing_ok=True)
+        extra={'TEST_STARTUP_OPERATOR':customer[held]} if source=='environment' else dict(CREDENTIALS_DIRECTORY=str(credentials))
+        p=run('startup-operator-customer-'+source,dict(listen,**extra));p.wait(timeout=5)
+        assert p.returncode==1 and 'operator authority must not contain a customer credential' in p.error.read_text()
+        assert customer[held].encode() not in p.log.read_bytes()+p.error.read_bytes()
+    # A token below the floor, and one token for two identities, from each source and across the two.
+    short,name=word[:20],lambda n:f'TEST_STARTUP_{n}'
+    for label,env_tokens,file_tokens,refusal in [
+            ('short-environment',dict(A=short),{},f'operator token {name("A")} is shorter than 24 bytes'),
+            ('short-file',{},dict(A=short),f'operator token {name("A")} is shorter than 24 bytes'),
+            ('twice-environment',dict(A=valid,B=valid),{},f'operator tokens {name("A")} and {name("B")} are the same token'),
+            ('twice-file',{},dict(A=valid,B=valid),f'operator tokens {name("A")} and {name("B")} are the same token'),
+            ('twice-across',dict(A=valid),dict(B=valid),f'operator tokens {name("A")} and {name("B")} are the same token')]:
+        for old in credentials.iterdir():old.unlink()
+        for key,value in file_tokens.items():(credentials/('operator-tokens_'+name(key))).write_bytes(value)
+        authority.write_text(json.dumps([dict(principal='operator-'+key.lower(),token_env=name(key),admin=True) for key in sorted({**env_tokens,**file_tokens})]))
+        p=run('startup-operator-'+label,dict(listen,CREDENTIALS_DIRECTORY=str(credentials),**{name(key):value for key,value in env_tokens.items()}))
+        assert p.poll()==1 and refusal in p.error.read_text(),(label,p.error.read_text())
+        assert not [v for v in (short,valid) if v in p.log.read_bytes()+p.error.read_bytes()],label
+    # One start with a token from each source: each authenticates, and a customer's does not.
+    authority.write_text(json.dumps([dict(principal='operator-a',token_env='TEST_STARTUP_OPERATOR',admin=True),
+                                     dict(principal='operator-b',token_env='TEST_STARTUP_VALID',admin=False)]))
+    for old in credentials.iterdir():old.unlink()
+    (credentials/credential).write_bytes(valid)
+    p=run('startup-operator-two-sources',dict(listen,CREDENTIALS_DIRECTORY=str(credentials),TEST_STARTUP_VALID=word+b'-0123456789'))
+    codes=[http(w.h.ports[7],'GET','/v1/operations',token=token)[0] for token in (valid.decode(),word.decode()+'-0123456789',customer['spending_token'])]
+    w.h.event('operator_token_sources_observed',exit_status=p.poll(),statuses=codes)
+    assert codes==[200,200,404],codes
+    p.terminate();p.wait(timeout=5);w.reserve_api_ports()
+    # OVR-10c, CNF-173: a provider account's credential delivered to the API, either way, stops its start.
+    named='TEST_PROVIDER_CREDENTIAL'
+    w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{\"credential_name\":\"{named}\"}}' WHERE account='sim-a'")
+    (credentials/named).write_bytes(word)
+    dangling=w.h.root/'dangling-credential';dangling.mkdir();(dangling/named).symlink_to(dangling/'gone')
+    for label,extra in [('environment',{named:word}),('file',dict(CREDENTIALS_DIRECTORY=str(credentials))),('dangling-link',dict(CREDENTIALS_DIRECTORY=str(dangling)))]:
+        p=run('startup-provider-credential-'+label,dict(base,**extra))
+        assert p.poll()==1 and f'the credential {named} of provider account sim-a was delivered to the API' in p.error.read_text()
+        assert word not in p.log.read_bytes()+p.error.read_bytes()
     env=dict(base)
     for var in ['PROVISIOND_LOCAL_PARAMETERS','PROVISIOND_API_LISTEN','PROVISIOND_RAIL_SIMULATOR']:env.pop(var,None)
     p=run('schema-only-without-service',env,['--check-schema']);assert p.wait(timeout=5)==0
     assert w.build_identity(w.h.target/'debug/api',w.builds['api']['features'])==w.builds['api']
-    w.launch_api();w.request('OPTIONS','/v1/machines')
-    w.h.results.append(dict(test='W4-required-startup-configuration',result='pass',default_binary=True,negative_cases=8,operator_token_cases=4,operator_credential_cases=2))
+    # CNF-173: the serving module reads its own environment. The planted start shows that it can find the word.
+    (w.control/'enumerate-environment').write_bytes(word)
+    for planted in [{'TEST_UNRELATED':b'x'+word+b'x'},{}]:
+        w.api=w.start('api',dict(w.api_env(),**planted))
+        eventually(lambda:any(e['event']=='api_listening' for e in api_events(w.api)))
+        w.request('OPTIONS','/v1/machines')
+        seen=w.events('api','test_environment')[-1]
+        w.h.event('api_environment_enumerated',planted=bool(planted),names=sorted(seen['names']),word=seen['word'])
+        assert 'PROVISIOND_API_LISTEN' in seen['names'] and named not in seen['names'],seen
+        assert seen['word']==bool(planted)==('TEST_UNRELATED' in seen['names']),'the customer-facing module holds no provider credential'
+        if planted:w.stop_api()
+    (w.control/'enumerate-environment').unlink()
+    w.h.results.append(dict(test='W4-required-startup-configuration',result='pass',default_binary=True,negative_cases=8,operator_token_cases=4,operator_credential_cases=10,provider_credential_cases=3))
 
 
 def clean_failure(w,p,assertion):

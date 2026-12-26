@@ -1,8 +1,10 @@
 //! OVR-10b/17, STO-30/31/46: funding-side simulated final settlement adapter.
+use super::auth;
 use crate::{
-    auth, http,
+    http,
+    ledger::Payment,
     local::Parameters,
-    store::{CommitOutcome, Component, Payment, Store},
+    store::{CommitOutcome, Component, Store},
     wire::Error,
 };
 use anyhow::{Context, Result, ensure};
@@ -134,16 +136,8 @@ pub(super) async fn credit(
 
 fn invalid_settlement(error: &anyhow::Error) -> bool {
     error.is::<InvalidSettlement>()
-        || error
-            .downcast_ref::<tokio_postgres::Error>()
-            .and_then(tokio_postgres::Error::code)
-            .is_some_and(|code| {
-                matches!(
-                    *code,
-                    tokio_postgres::error::SqlState::INVALID_DATETIME_FORMAT
-                        | tokio_postgres::error::SqlState::DATETIME_FIELD_OVERFLOW
-                )
-            })
+        // 22007 and 22008: a settlement instant PostgreSQL cannot read or hold.
+        || matches!(crate::store::sqlstate(error), Some("22007" | "22008"))
 }
 
 // LDG-48/51, STO-31: persist an admitted reference before attempting credit.
@@ -182,7 +176,7 @@ async fn remember(
             OR ($1='onchain' AND d.address=$2))
            AND d.expires_at+$5::bigint*interval '1 second' > statement_timestamp()
            AND ($6::text IS NULL OR $6::text::timestamptz IS NOT NULL)), 'null'::jsonb)::text";
-    let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
+    let args: &[crate::store::Param<'_>] = &[
         &rail,
         &destination,
         &reference,
@@ -563,7 +557,7 @@ pub(super) async fn recover(
     p: &Parameters,
     address: std::net::SocketAddr,
 ) -> Result<()> {
-    let incident = crate::recovery::current(&store).await?;
+    let incident = crate::store::incident::current(&store).await?;
     if incident.is_null() || incident["steps_completed"] == 3 {
         return Ok(());
     }
@@ -603,7 +597,7 @@ pub(super) async fn recover(
         }
     }
     let mut tx = component.begin().await?;
-    crate::recovery::lock(&mut tx).await?;
+    crate::store::incident::lock(&mut tx).await?;
     let rows=tx.rows("SELECT steps_completed,rederivation_seconds,derivation_gap FROM provisiond.recovery_incidents WHERE id=$1::text::uuid AND closed_at IS NULL FOR UPDATE", &[&id]).await?;
     ensure!(rows.len() == 1, "incident changed during rail replay");
     if rows[0].get::<_, i32>(0) == 2 {

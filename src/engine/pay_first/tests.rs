@@ -1,5 +1,5 @@
 use super::*;
-use crate::lnvps::invoice::tests::{TRIAL_HASH, at};
+use crate::engine::provider::lnvps::invoice::tests::{TRIAL_HASH, at};
 use chrono::TimeDelta;
 use k256::{elliptic_curve::rand_core::OsRng, schnorr::SigningKey};
 use std::sync::{Mutex, atomic::AtomicI64};
@@ -10,7 +10,7 @@ use tokio::{
 };
 
 struct Fixture {
-    provider: crate::provider::Driver,
+    provider: crate::engine::provider::Driver,
     steps: Mutex<Vec<(String, Value)>>,
     timestamp: AtomicI64,
     expire: bool,
@@ -333,14 +333,14 @@ async fn status_reply(mut stream: BufReader<tokio::net::TcpStream>, status: u16)
 }
 
 fn fixture(listener: &TcpListener, fault: Fault) -> Fixture {
-    let client = crate::lnvps::Client::new(
+    let client = crate::engine::provider::lnvps::Client::new(
         &format!("http://{}", listener.local_addr().unwrap()),
         "fixture".into(),
         SigningKey::random(&mut OsRng),
     )
     .unwrap();
     Fixture {
-        provider: crate::provider::Driver::Lnvps(Box::new(client)),
+        provider: crate::engine::provider::Driver::Lnvps(Box::new(client)),
         steps: Mutex::default(),
         timestamp: AtomicI64::new(Utc::now().timestamp()),
         expire: matches!(

@@ -6,12 +6,24 @@
 //! far the write went, so a route added later reaches the same emission point. The context holds
 //! identifiers and progress only, never a token, credential, idempotency key, body, invoice or
 //! address (SEC-3, DOM-6).
-use crate::store::CommitOutcome;
+use super::{
+    State,
+    routes::{self, Act, Listener},
+};
+use crate::store::{CommitOutcome, CommitReceipt, Component, Transaction};
+use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 
 /// The record's event name; the operator routes' record is `operator_decision`.
 pub(super) const EVENT: &str = "customer_audit";
+/// SEC-32/33 (D-131): the line written before the COMMIT is sent. It carries the fields of the
+/// record it announces, named by `record`, so a crash before the reply still leaves who asked and
+/// for what.
+const COMMITTING: &str = "audit_before_commit";
+/// How long a change waits for that line to be written, inside its transaction. The store ends a
+/// transaction left idle for one second.
+const COMMITTING_BOUND: Duration = Duration::from_millis(500);
 
 /// How far a request's write went. Each later mark replaces the earlier one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,31 +59,16 @@ pub(super) struct Audit {
     context: Mutex<Context>,
 }
 
-/// The changing customer routes the first slice serves, by the name the record gives them.
+/// The changing customer routes this build serves, by the name the record gives them.
 /// Any other method and path an identified caller sends is recorded with no verb.
 pub(super) fn verb(method: &str, path: &str) -> Option<&'static str> {
-    if method != "POST" {
-        return None;
-    }
-    match path {
-        "/v1/enrol" => Some("signup"),
-        "/v1/recovery/revoke" => Some("revoke"),
-        "/v1/deposits" => Some("deposit"),
-        "/v1/machines" => Some("create"),
-        _ if path
-            .strip_prefix("/v1/machines/")
-            .and_then(|s| s.strip_suffix("/actions/delete"))
-            .is_some() =>
-        {
-            Some("delete")
-        }
-        _ if path
-            .strip_prefix("/v1/machines/")
-            .and_then(|s| s.strip_suffix("/actions/extend-runway"))
-            .is_some() =>
-        {
-            Some("extend_runway")
-        }
+    match routes::act(method, path, Listener::Customer)?.0 {
+        Act::Enrol => Some("signup"),
+        Act::Revoke => Some("revoke"),
+        Act::Deposit => Some("deposit"),
+        Act::Create => Some("create"),
+        Act::Delete => Some("delete"),
+        Act::Extend => Some("extend_runway"),
         _ => None,
     }
 }
@@ -114,12 +111,9 @@ impl Audit {
             c.generation = generation;
         });
     }
-    /// A signup whose handler succeeded: the tenant it created, with no caller identity.
+    /// The tenant a signup is about to create. It has no caller identity.
     pub(super) fn signup(&self, tenant: &str) {
-        self.with(|c| {
-            c.tenant = Some(tenant.into());
-            c.stage = Stage::Acknowledged;
-        });
+        self.with(|c| c.tenant = Some(tenant.into()));
     }
     /// The machine a delete names, once it is known to be the caller's, or the one a replayed
     /// create's operation reached.
@@ -143,6 +137,9 @@ impl Audit {
             CommitOutcome::NotDispatched { .. } | CommitOutcome::Rejected { .. } => {
                 c.stage = Stage::Started;
                 c.operation = None;
+                if c.principal.is_none() {
+                    c.tenant = None;
+                }
             }
             CommitOutcome::Unresolved { .. } => c.stage = Stage::CommitSent,
         });
@@ -202,6 +199,57 @@ impl Audit {
             "status": status,
             "error_kind": error_kind,
         }))
+    }
+}
+
+impl State {
+    /// SEC-32/33 (D-131): sends a changing request's COMMIT only after its record is written. A
+    /// record that cannot be confirmed in time rolls the change back.
+    pub(super) async fn commit_recorded(
+        &self,
+        component: &Component,
+        tx: Transaction,
+        mut record: Value,
+    ) -> Result<CommitReceipt> {
+        record["record"] = record["event"].take();
+        record["event"] = json!(COMMITTING);
+        // The COMMIT is not sent yet: after a refused flush this line can still be written.
+        record["outcome"] = json!("intent");
+        (self.trace)(record);
+        let deadline = tokio::time::Instant::now() + COMMITTING_BOUND;
+        if !self.store.flush_trace_until(deadline).await {
+            tx.rollback().await?;
+            anyhow::bail!("audit record not confirmed; nothing was written");
+        }
+        component.commit(tx)
+    }
+    /// A customer request's one COMMIT, with its record before it and its observed result after.
+    pub(super) async fn commit_request(
+        &self,
+        component: &Component,
+        tx: Transaction,
+        audit: &Audit,
+        correlation: &str,
+    ) -> Result<()> {
+        let record = audit
+            .event(correlation, None, &Value::Null)
+            .context("changing request without an audit record")?;
+        let receipt = match self.commit_recorded(component, tx, record).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let reason = "not sent".into();
+                audit.committed(&CommitOutcome::NotDispatched { reason });
+                return Err(error);
+            }
+        };
+        audit.stage(Stage::CommitSent);
+        let committed = receipt.wait().await?;
+        audit.committed(&committed);
+        ensure!(
+            committed == CommitOutcome::Acknowledged,
+            "write unacknowledged"
+        );
+        Ok(())
     }
 }
 
@@ -331,6 +379,7 @@ mod tests {
     fn the_record_holds_sec_32_fields_and_nothing_from_the_body_but_ids_and_kind() {
         let signup = Audit::new("POST", "/v1/enrol");
         signup.signup("t1");
+        signup.stage(Stage::Acknowledged);
         let body = json!({"tenant_id": "t1", "spending_token": "pvd_s_secret", "recovery_credential": "pvd_r_secret"});
         let event = signup.event("c1", Some(200), &body).expect("signup record");
         assert_eq!(event["tenant"], "t1");

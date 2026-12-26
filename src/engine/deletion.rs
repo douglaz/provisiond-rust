@@ -1,6 +1,6 @@
 //! OPS-41/42/45, PRV-29/36: one immediate-destroy attempt, never a retry loop.
 use super::*;
-use crate::wire::Error;
+use crate::wire::{Error, Reason};
 impl Engine {
     /// LDG-13/16/64: the exhaustion sweep, then the sweep at an outage's bound. A currency with a rate
     /// has only the first and one without has only the second. Each machine is routed in its own
@@ -111,11 +111,10 @@ impl Engine {
                         .all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
             })
         {
-            return Err(Error::new(
-                "conflict",
+            return Err(Error::conflicting(
+                Reason::IncompleteRecord,
                 "incomplete delete record",
                 true,
-                json!({"reason":"incomplete_record"}),
             )
             .into());
         }

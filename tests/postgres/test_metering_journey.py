@@ -13,7 +13,7 @@ from test_cleanup_journey import alarms
 from test_lnvps_journey import iteration_only, journey_database
 from w6 import deletion, operation_state
 from w6_extension import NATIVE, at, buy, check_books, mark, priced, seconds, usage
-from workflow import Workflow
+from workflow import PARAMETERS, Workflow
 
 
 @contextmanager
@@ -31,6 +31,16 @@ def metering_workflow():
 
 def set_cadence(w, seconds):
     w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{\"meter_seconds\":{seconds}}}'")
+
+
+def start_and_sweep(w):
+    """An account pass writes what it saw under the tenant's lock, about a second after it asked. Both
+    accounts end the pass of the engine's start here and have no other, so that the waiters `tenant_lock`
+    counts are the postings of the test."""
+    w.parameters.write_text(json.dumps(dict(PARAMETERS, account_sweep_seconds=3600)))
+    ended = len(w.events('engine', 'account_pass_complete'))
+    w.start_engine()
+    eventually(lambda: len(w.events('engine', 'account_pass_complete')) == ended + 2)
 
 
 def rewind(w, op, seconds=0):
@@ -71,7 +81,7 @@ class MeteringJourneyTests(unittest.TestCase):
             self.assertEqual(usage(operation_state(w, op)), [], 'LDG-38: the prepaid unit is not charged again')
             w.stop_engine()
             before = rewind(w, op)
-            w.start_engine()
+            start_and_sweep(w)
             eventually(lambda: len(usage(operation_state(w, op))) >= 2)
             w.stop_engine()
             self.check_books(before, operation_state(w, op))
@@ -80,7 +90,7 @@ class MeteringJourneyTests(unittest.TestCase):
 
             # CNF-299: after a stop longer than two cadences the first pass is late, once.
             eventually(lambda: w.h.sql("SELECT count(*) FROM provisiond.meter_lateness") == '1')
-            w.start_engine()
+            start_and_sweep(w)
             eventually(lambda: len(usage(operation_state(w, op))) >= charged + 3)
             (alarm,) = alarms(w, 'meter_late')
             account = operation_state(w, op)['machine']['provider_account']
@@ -114,7 +124,7 @@ class MeteringJourneyTests(unittest.TestCase):
             before = rewind(w, op, 30)
             hold = w.h.root / 'provider/hold-delete'
             hold.touch()
-            w.start_engine()
+            start_and_sweep(w)
             delete = deletion(w, tenant, machine, 'two-postings-delete')
             eventually(lambda: any(e['stage'] == 'request_held' and e.get('path') == '/delete'
                                    for e in w.external()['events']))
@@ -131,7 +141,8 @@ class MeteringJourneyTests(unittest.TestCase):
             (row,) = final['deficiencies']
             self.assertEqual([at(row[k]) for k in ('absorbed_from', 'absorbed_until')], [started, at(final['machine']['meter_stopped_at'])])
             self.assertEqual(mark(final), at(row['absorbed_until']))
-            self.check_books(before, final, unbilled=seconds(started, mark(final)))
+            # Nothing was charged after the outage began, so the books are those of a meter that ended there.
+            self.check_books(before, dict(final, meter=[dict(final['meter'][0], high_water_mark=row['absorbed_from'])]))
 
     def test_one_subject_never_stops_another(self):
         with metering_workflow() as w:

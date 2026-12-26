@@ -2,22 +2,35 @@
 //! Independent create/delete dispatch and non-mutating evidence reconciliation.
 // Each wrapper copies an unboxed future, and a debug pay-first dispatch overflows its thread that way.
 #![warn(clippy::large_futures)]
+mod account;
 mod alarms;
+mod attach;
 mod credentials;
 mod deletion;
 mod dispatch;
+mod enqueue;
+mod episodes;
+mod keys;
 mod listing;
 mod metering;
 mod pay_first;
+mod provider;
+mod queue;
 mod rates;
 mod reconciliation;
+pub mod recovery;
+mod resolution;
+mod settings;
 mod startup;
-use crate::store::{
-    Claim, CommitOutcome, Component, EngineDatabase, FatalEngine, Store, Transaction,
-};
+use crate::store::{CommitOutcome, Component, EngineDatabase, FatalEngine, Store, Transaction};
 use anyhow::{Context, Result, ensure};
 use futures_util::future::BoxFuture;
+pub use queue::{Claim, CreateRequest};
+#[cfg(feature = "store-test-hooks")]
+pub use queue::{test_claim, test_step};
+pub use resolution::Resolution;
 use serde_json::{Value, json};
+pub use settings::{EngineSettings, local_engine_settings};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -254,7 +267,7 @@ impl Engine {
             Some(error) => format!("{reason}: {error:#}"),
             None => reason.to_owned(),
         };
-        crate::entry::alarm(
+        crate::alarm::alarm(
             "engine",
             &diagnostic,
             if reason.contains("retry exhausted") {
@@ -410,10 +423,7 @@ impl Engine {
                     {
                         return Err(error);
                     }
-                    let code = error
-                        .downcast_ref::<tokio_postgres::Error>()
-                        .and_then(|e| e.code())
-                        .map(|c| c.code());
+                    let code = crate::store::sqlstate(&error);
                     if code.is_some_and(|c| c.starts_with("23")) {
                         return Err(error);
                     }
@@ -446,6 +456,16 @@ impl Engine {
     async fn restart_pass(&self) -> Result<()> {
         let component = self.component();
         let mut count = 0;
+        // STO-10, CNF-58: no loop below reads such a row as any of the five, so the start says it.
+        let mut tx = self.begin_startup(&component).await?;
+        let odd=tx.rows("SELECT id::text FROM provisiond.operations WHERE status NOT IN ('queued','running','succeeded','failed','needs_reconciliation') LIMIT 1",&[]).await?;
+        tx.rollback().await?;
+        if let Some(row) = odd.first() {
+            anyhow::bail!(
+                "unrecognized status of operation {}",
+                row.get::<_, String>(0)
+            );
+        }
         loop {
             let mut tx = self.begin_startup(&component).await?;
             let recovering = !tx
@@ -521,7 +541,7 @@ impl Engine {
     async fn recovery_quarantine(&self) -> Result<()> {
         let component = self.component();
         let mut tx = self.begin_startup(&component).await?;
-        crate::recovery::lock(&mut tx).await?;
+        crate::store::incident::lock(&mut tx).await?;
         let incident = tx.rows("SELECT id::text,steps_completed FROM provisiond.recovery_incidents WHERE closed_at IS NULL FOR UPDATE", &[]).await?;
         if let Some(row) = incident.first() {
             let id: String = row.get(0);
@@ -631,10 +651,7 @@ impl Engine {
                     {
                         return Err(error);
                     }
-                    let code = error
-                        .downcast_ref::<tokio_postgres::Error>()
-                        .and_then(|e| e.code())
-                        .map(|c| c.code());
+                    let code = crate::store::sqlstate(&error);
                     if code == Some("40001") {
                         continue;
                     }
@@ -1314,26 +1331,8 @@ async fn apply_outcome(tx: &mut Transaction, c: &Claim, outcome: &Outcome) -> Re
     }
 }
 
-/// OVR-9/10a: API enqueue surface carries transactions and authorization, no credentials.
-pub trait Enqueue: Send + Sync {
-    fn enqueue<'a>(
-        &self,
-        tx: &'a mut Transaction,
-        request: &'a crate::store::CreateRequest,
-    ) -> BoxFuture<'a, Result<String>>;
-}
-pub struct Queue;
-impl Enqueue for Queue {
-    fn enqueue<'a>(
-        &self,
-        tx: &'a mut Transaction,
-        request: &'a crate::store::CreateRequest,
-    ) -> BoxFuture<'a, Result<String>> {
-        Box::pin(tx.admit_create(request))
-    }
-}
-
 pub use dispatch::Dispatcher;
+pub use enqueue::{DeleteRequest, Enqueue, EpisodeAction, Queue};
 pub use listing::{ListingRefresh, ListingSchedule};
 pub use rates::RateFeed;
 
@@ -1351,7 +1350,7 @@ pub async fn test_simulator_stop_cost(store: Store, account: &str, external: &st
         crate::pricing::has(&descriptor, "delete_machine"),
         "stop-cost capability absent"
     );
-    let response = crate::provider::Client::configured()?
+    let response = provider::Client::configured()?
         .call(
             &component,
             &descriptor,
@@ -1365,7 +1364,7 @@ pub async fn test_simulator_stop_cost(store: Store, account: &str, external: &st
     // The opt-in adapter probe also measures a separate read after an
     // acceptance-only response. Production execution reconciles that outcome.
     if response["accepted"] == true {
-        let observed = crate::provider::Client::configured()?
+        let observed = provider::Client::configured()?
             .call(
                 &component,
                 &descriptor,
@@ -1384,4 +1383,10 @@ pub async fn test_simulator_stop_cost(store: Store, account: &str, external: &st
         return Ok(observed.is_null() || observed["present"] == false);
     }
     Ok(false)
+}
+
+/// The `lnvps-probe` tool. Its arguments and its error carry no credential.
+#[cfg(feature = "store-test-hooks")]
+pub async fn test_lnvps_journey(args: Vec<String>) -> Result<()> {
+    provider::lnvps::journey::run(args).await
 }

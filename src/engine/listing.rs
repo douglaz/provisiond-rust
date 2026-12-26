@@ -26,7 +26,7 @@ impl ListingRefresh {
     pub fn from_profile() -> Result<Self> {
         Self::from_parameters(&crate::local::Parameters::load()?)
     }
-    pub(crate) fn from_parameters(p: &crate::local::Parameters) -> Result<Self> {
+    pub(in crate::engine) fn from_parameters(p: &crate::local::Parameters) -> Result<Self> {
         let seconds = p.n("listing_refresh_seconds");
         ensure!(
             seconds > 0 && seconds < p.n("listing_age_seconds"),
@@ -213,9 +213,9 @@ impl Engine {
             )
             .await?;
         // STO-60: `read_at` is the dispatch instant of the call; a read never sent has none.
-        let Some((dispatched, read_at)) = dispatched
-            .filter(|_| !matches!(&result, Err(error) if crate::provider::was_not_sent(error)))
-        else {
+        let Some((dispatched, read_at)) = dispatched.filter(
+            |_| !matches!(&result, Err(error) if crate::engine::provider::was_not_sent(error)),
+        ) else {
             let stopped = matches!(&result, Err(error) if error.0["kind"] == "authentication");
             component.trace(
                 json!({"event":"offer_listing_read_skipped","provider_account":account,
@@ -285,6 +285,12 @@ mod tests {
             ("read_limit", 1000),
             ("write_limit", 1000),
             ("created_limit", 100),
+            ("destroyed_limit", 100),
+            ("operator_resolution_limit", 100),
+            ("operator_retry_limit", 100),
+            ("operator_keep_limit", 100),
+            ("operator_account_status_limit", 100),
+            ("operator_billing_limit", 100),
             ("spend_limit", 1000000),
             ("ceiling_seconds", 3600),
             ("retention_seconds", 86400),

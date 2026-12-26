@@ -1,10 +1,10 @@
 //! OPS-43 ordered first-refusal dispatch and OPS-27 independent verification.
 use super::credentials::Credential;
+use super::provider::{Client, Driver};
 use super::*;
 use crate::{
     pricing,
-    provider::{self, Client, Driver},
-    wire::{self, Error},
+    wire::{self, Error, Reason},
 };
 use std::collections::BTreeSet;
 pub struct Dispatcher {
@@ -86,7 +86,7 @@ impl Engine {
         e: &Execution,
         site: &str,
         sql: &str,
-        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+        params: &[crate::store::Param<'_>],
     ) -> Result<Value> {
         let mut spent = Duration::ZERO;
         loop {
@@ -106,10 +106,7 @@ impl Engine {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
-            let code = error
-                .downcast_ref::<tokio_postgres::Error>()
-                .and_then(|error| error.code())
-                .map(|code| code.code());
+            let code = crate::store::sqlstate(&error);
             if error.downcast_ref::<FatalEngine>().is_some()
                 || code.is_some_and(|code| code.starts_with("23"))
             {
@@ -267,11 +264,20 @@ impl Engine {
         self.order_step(c, component, e, 1).await?;
         let data=self.preflight_value(c,component,e,"account","SELECT jsonb_build_object('request',o.request,'summary',o.request_summary,'account',o.provider_account,'status',s.status,'admitted_sats',o.admitted_sats)::text FROM provisiond.operations o LEFT JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id::text=$1",&[&c.id]).await?;
         if data["status"] != "healthy" {
-            return Err(Error::new("conflict","provider account unavailable",data["status"]!="terminated",json!({"reason":if data["status"]=="terminated"{"account_terminated"}else{"state"}})).into());
+            return Err(Error::conflicting(
+                if data["status"] == "terminated" {
+                    Reason::AccountTerminated
+                } else {
+                    Reason::State
+                },
+                "provider account unavailable",
+                data["status"] != "terminated",
+            )
+            .into());
         }
         let tenant_status=self.preflight_value(c,component,e,"tenant","SELECT COALESCE((SELECT to_jsonb(status) FROM provisiond.tenants WHERE id=$1),'null'::jsonb)::text",&[&c.tenant]).await?;
         if tenant_status == "suspended" {
-            return Err(Error::conflict("tenant_suspended").into());
+            return Err(Error::conflict(Reason::TenantSuspended).into());
         }
         let account = data["account"].as_str().context("account")?;
         let descriptor = d.catalog.get(account).context("configured descriptor")?;
@@ -291,11 +297,10 @@ impl Engine {
         let summary = &data["summary"];
         wire::validate_create(r, pricing::wind_seconds(descriptor)?)?;
         validate_admission_fields(summary, r, account, &data["admitted_sats"]).map_err(|_| {
-            Error::new(
-                "conflict",
+            Error::conflicting(
+                Reason::IncompleteRecord,
                 "incomplete admission record",
                 true,
-                json!({"reason":"incomplete_record"}),
             )
         })?;
         let accepted = &summary["offer"]["accepted_terms"]["offer"];
@@ -310,11 +315,10 @@ impl Engine {
             || !accepted["setup_fee"].is_string()
             || !accepted["billing_unit"].is_object()
         {
-            return Err(Error::new(
-                "conflict",
+            return Err(Error::conflicting(
+                Reason::IncompleteRecord,
                 "incomplete admission record",
                 true,
-                json!({"reason":"incomplete_record"}),
             )
             .into());
         }
@@ -370,7 +374,7 @@ impl Engine {
         if pricing::declared_traffic(current, descriptor)
             != pricing::declared_traffic(accepted, &terms["pricing_descriptor"])
         {
-            return Err(Error::conflict("state").into());
+            return Err(Error::conflict(Reason::State).into());
         }
         let pay_first = pricing::pay_first(descriptor);
         if pay_first
@@ -379,7 +383,7 @@ impl Engine {
                 .is_some_and(|id| id.starts_with("custom:"))
             && current["metadata"]["custom_spec"] != accepted["metadata"]["custom_spec"]
         {
-            return Err(Error::conflict("state").into());
+            return Err(Error::conflict(Reason::State).into());
         }
         if let Some(error) = Client::price_moved(
             current,
@@ -454,7 +458,7 @@ impl Engine {
             // provider acknowledged as this operation's, before any order. A fingerprint-only
             // provider may acknowledge ownership for pre-acceptance cleanup but cannot bind.
             let has_registration_ids = driver.has_key_registration_ids(descriptor);
-            let registration = crate::store::registration_id(&key["id"]);
+            let registration = super::keys::registration_id(&key["id"]);
             let owned = key["owned"] == true;
             if owned
                 && has_registration_ids
@@ -476,7 +480,7 @@ impl Engine {
                     )
                     .await?;
                 if !recorded {
-                    return Err(Error::conflict("state").into());
+                    return Err(Error::conflict(Reason::State).into());
                 }
             }
             owned.then(|| {
@@ -646,11 +650,10 @@ impl ProviderIdentifiers {
         }
         let mut error = error.downcast_ref::<Error>().cloned().unwrap_or_else(|| {
             if error.downcast_ref::<ExecutionStopped>().is_some() {
-                Error::new(
-                    "conflict",
+                Error::conflicting(
+                    Reason::CutOff,
                     "operation execution was cut off by a stop",
                     false,
-                    json!({"reason":"cut_off"}),
                 )
             } else {
                 Error::new(
@@ -742,21 +745,6 @@ fn validate_admission_fields(
             },
         "accepted native currency/price/period"
     );
-    let scale = u32::try_from(rate["minor_scale"].as_u64().context("native precision")?)?;
-    let recurring = pricing::minor(
-        accepted["recurring_price"]
-            .as_str()
-            .context("recurring price")?,
-        scale,
-    )?;
-    let setup = pricing::minor(
-        accepted["setup_fee"].as_str().context("setup price")?,
-        scale,
-    )?;
-    let period = accepted["period_seconds"]
-        .as_i64()
-        .filter(|n| *n > 0)
-        .context("native period")?;
     let seconds = accepted["billing_unit"]["seconds"]
         .as_i64()
         .filter(|n| *n >= 0)
@@ -770,26 +758,19 @@ fn validate_admission_fields(
             || accepted["billing_unit"]["native_floor"].is_string(),
         "accepted native floor"
     );
-    let floor = accepted["billing_unit"]["native_floor"]
-        .as_str()
-        .map(|v| pricing::minor(v, scale))
-        .transpose()?
-        .unwrap_or(0);
-    crate::store::validate_charge(&s["setup_fee"])?;
+    let (setup, unit_native) = pricing::native_charges(accepted, rate)?;
+    super::queue::validate_charge(&s["setup_fee"])?;
     ensure!(
         s["setup_fee"]["currency"] == accepted["currency"]
             && s["setup_fee"]["native_minor"].as_i64() == Some(setup),
         "accepted setup evidence"
     );
-    let unit_native =
-        (i128::from(recurring) * i128::from(seconds) + i128::from(period) - 1) / i128::from(period);
-    let unit_native = i64::try_from(unit_native.max(floor.into()))?;
     ensure!(
         s.get("first_unit").is_some() == (unit_native > 0),
         "first-unit presence"
     );
     if unit_native > 0 {
-        crate::store::validate_charge(&s["first_unit"])?;
+        super::queue::validate_charge(&s["first_unit"])?;
         ensure!(
             s["first_unit"]["sats"].as_i64().is_some_and(|n| n > 0)
                 && s["first_unit"]["native_minor"].as_i64() == Some(unit_native)

@@ -189,7 +189,8 @@ def original_receipt(w,t,key):
 def failed_attempt_release(w,p,pid,release=None):
     """OPS-49: application objects AND attributed server transaction end."""
     rows=events(p)
-    release=release or next(e for e in rows if e.get('event')=='transaction_resources_released' and e.get('session')==pid)
+    # The failed attempt ends its session, so its release is the session's last one. A rollback before it has one too.
+    release=release or [e for e in rows if e.get('event')=='transaction_resources_released' and e.get('session')==pid][-1]
     transaction=release['transaction']
     assert release['component_available']==1
     # This fixture has one worker and paused dispatch: spare capacity cannot
