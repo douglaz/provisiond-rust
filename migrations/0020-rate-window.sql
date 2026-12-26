@@ -23,9 +23,17 @@ ALTER TABLE provisiond.rate_observations DROP COLUMN sequence, DROP COLUMN value
     ADD CONSTRAINT rate_observation_complete CHECK (rate_num>0 AND rate_den>0 AND source<>''
         AND haircut_bps BETWEEN 0 AND 10000 AND minor_scale BETWEEN 0 AND 18 AND rounding_version<>''
         AND num_nulls(rate_num,rate_den,source,haircut_bps,minor_scale,rounding_version)=0) NOT VALID;
+-- STO-49: a later acceptance_order never has an earlier accepted_at, so this is also that order.
+CREATE INDEX rate_acceptance ON provisiond.rate_observations(currency,accepted_at,acceptance_order);
 -- A stamp is never rewritten: the application may add a row and prune one, and update none.
 GRANT SELECT,INSERT,DELETE ON provisiond.rate_observations TO app;
 
+-- LDG-59: the end of the bound of the newest observation accepted by an instant.
+CREATE FUNCTION provisiond.rate_fresh_until(c text, t timestamptz) RETURNS timestamptz
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT observed_at+staleness_bound_seconds*interval '1 second' FROM provisiond.rate_observations
+    WHERE currency=c AND accepted_at<=t ORDER BY observed_at DESC LIMIT 1
+$$;
 -- LDG-58/59, effective time: the rate at an instant is the verdict of the last pass accepted by then,
 -- while the newest observation accepted by then is inside its own stamped bound.
 CREATE FUNCTION provisiond.rate_at(c text, t timestamptz) RETURNS TABLE(value jsonb,available boolean)
@@ -33,29 +41,77 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
     SELECT jsonb_build_object('currency',c,'minor_scale',v.minor_scale,'rate_num',v.window_rate_num,
                'rate_den',v.window_rate_den,'haircut_bps',v.haircut_bps,'source',v.source,
                'observed_at',provisiond.wire_time(v.observed_at)),
-           v.window_rate_num IS NOT NULL AND f.observed_at+f.staleness_bound_seconds*interval '1 second'>t
-    FROM (SELECT * FROM provisiond.rate_observations WHERE currency=c AND accepted_at<=t
-          ORDER BY acceptance_order DESC LIMIT 1) v
-    CROSS JOIN LATERAL (SELECT observed_at,staleness_bound_seconds FROM provisiond.rate_observations
-          WHERE currency=c AND accepted_at<=t ORDER BY observed_at DESC LIMIT 1) f
+           v.window_rate_num IS NOT NULL AND provisiond.rate_fresh_until(c,t)>t
+    FROM provisiond.rate_observations v WHERE v.currency=c AND v.accepted_at<=t
+    ORDER BY v.acceptance_order DESC LIMIT 1
 $$;
--- Every instant at which that answer can change: an acceptance, or the end of a row's bound.
-CREATE FUNCTION provisiond.rate_boundaries(c text) RETURNS TABLE(t timestamptz)
+-- The first instant after another at which that answer can change: the next acceptance, or the end of
+-- the bound that holds now.
+CREATE FUNCTION provisiond.rate_next_change(c text, t timestamptz) RETURNS timestamptz
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
-    SELECT accepted_at FROM provisiond.rate_observations WHERE currency=c UNION
-    SELECT greatest(accepted_at,observed_at+staleness_bound_seconds*interval '1 second')
-    FROM provisiond.rate_observations WHERE currency=c
+    SELECT LEAST((SELECT min(accepted_at) FROM provisiond.rate_observations WHERE currency=c AND accepted_at>t),
+        (SELECT f FROM provisiond.rate_fresh_until(c,t) f WHERE f>t))
 $$;
 -- STO-37, LDG-64: the start of the outage that covers an instant, replayed from the stamps alone.
--- Null while there is a rate, and where no row was ever accepted.
+-- Null while there is a rate, and where no row was ever accepted. This and the next two functions
+-- walk the rows in acceptance order. The first two stop at the answer and always use the index: a
+-- history can hold months of passes, and every machine view and sweep asks. A row gives a rate from its acceptance until the next
+-- acceptance or until the newest observation accepted by then reaches its bound.
 CREATE FUNCTION provisiond.rate_outage_start(c text, instant timestamptz) RETURNS timestamptz
-LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
-    SELECT min(b.t) FROM provisiond.rate_boundaries(c) b
-    WHERE b.t<=instant AND b.t>COALESCE((
-        SELECT a.t FROM provisiond.rate_boundaries(c) a
-        WHERE a.t<=instant AND (SELECT r.available FROM provisiond.rate_at(c,a.t) r)
-        ORDER BY a.t DESC LIMIT 1),'-infinity')
-$$;
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog SET enable_seqscan=off SET enable_sort=off AS $$
+DECLARE o record; fresh timestamptz; later timestamptz;
+BEGIN
+    FOR o IN SELECT accepted_at,window_rate_num FROM provisiond.rate_observations
+        WHERE currency=c AND accepted_at<=instant ORDER BY accepted_at DESC,acceptance_order DESC
+    LOOP
+        IF o.window_rate_num IS NOT NULL AND o.accepted_at<COALESCE(later,'infinity') THEN
+            fresh:=provisiond.rate_fresh_until(c,o.accepted_at);
+            IF later IS NULL AND fresh>instant THEN
+                RETURN NULL;
+            ELSIF fresh>o.accepted_at THEN
+                RETURN LEAST(fresh,later);
+            END IF;
+        END IF;
+        later:=o.accepted_at;
+    END LOOP;
+    RETURN later;
+END $$;
+-- LDG-58/64: the first instant after another at which a pass gave a rate.
+CREATE FUNCTION provisiond.rate_return(c text, after timestamptz) RETURNS timestamptz
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog SET enable_seqscan=off SET enable_sort=off AS $$
+DECLARE o record;
+BEGIN
+    FOR o IN SELECT accepted_at FROM provisiond.rate_observations r
+        WHERE currency=c AND accepted_at>after AND window_rate_num IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM provisiond.rate_observations l
+              WHERE l.currency=c AND l.accepted_at=r.accepted_at AND l.acceptance_order>r.acceptance_order)
+        ORDER BY accepted_at,acceptance_order
+    LOOP
+        IF provisiond.rate_fresh_until(c,o.accepted_at)>o.accepted_at THEN
+            RETURN o.accepted_at;
+        END IF;
+    END LOOP;
+    RETURN NULL;
+END $$;
+-- OPS-41 step 3, STO-56: the seconds with a rate between two instants, as in 0004 but in one walk.
+CREATE OR REPLACE FUNCTION provisiond.recovery_rate_present(c text, lo timestamptz, hi timestamptz)
+RETURNS numeric LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE o record; newest timestamptz; fresh timestamptz; total numeric:=0;
+BEGIN
+    FOR o IN SELECT accepted_at,observed_at,window_rate_num,
+            observed_at+staleness_bound_seconds*interval '1 second' AS until,
+            lead(accepted_at,1,hi) OVER (ORDER BY acceptance_order) AS later
+        FROM provisiond.rate_observations WHERE currency=c AND accepted_at<hi ORDER BY acceptance_order
+    LOOP
+        IF newest IS NULL OR o.observed_at>newest THEN
+            newest:=o.observed_at; fresh:=o.until;
+        END IF;
+        IF o.window_rate_num IS NOT NULL THEN
+            total:=total+greatest(0,extract(epoch FROM LEAST(o.later,fresh)-greatest(o.accepted_at,lo)));
+        END IF;
+    END LOOP;
+    RETURN total;
+END $$;
 CREATE VIEW provisiond.current_rates AS SELECT c.currency,r.value,r.available
 FROM (SELECT DISTINCT currency FROM provisiond.rate_observations) c
 CROSS JOIN LATERAL provisiond.rate_at(c.currency,statement_timestamp()) r;
@@ -100,9 +156,7 @@ WHERE m.meter_stopped_at IS NULL AND m.native_terms IS NOT NULL AND t.mark IS NO
         SELECT 1 FROM provisiond.operator_deficiencies d
         WHERE d.subject_kind='machine' AND d.subject_id=m.id AND d.cause='rate_outage'
           AND d.absorbed_until IS NULL
-          AND EXISTS (SELECT 1 FROM provisiond.rate_boundaries(d.currency) b
-              WHERE b.t>d.absorbed_from AND b.t<=transaction_timestamp()
-                AND (SELECT r.available FROM provisiond.rate_at(d.currency,b.t) r)))
+          AND provisiond.rate_return(d.currency,d.absorbed_from)<=transaction_timestamp())
       ELSE s.stop IS NULL OR t.mark<s.stop END;
 CREATE VIEW provisiond.meter_lateness AS
 SELECT provider_account,jsonb_build_object('provider_account',provider_account,
@@ -160,17 +214,16 @@ GRANT SELECT,INSERT,UPDATE,DELETE ON provisiond.rate_source_exclusions TO app;
 CREATE VIEW provisiond.rate_conditions AS
 SELECT 'rate_outage' AS name,b.currency||'/'||COALESCE(provisiond.wire_time(s.start),'unknown') AS subject,
        jsonb_build_object('currency',b.currency,'started_at',provisiond.wire_time(s.start),
-           'machines',(SELECT count(*) FROM provisiond.outage_deadlines d JOIN provisiond.machines m
-               ON m.id=d.machine_id WHERE m.meter_stopped_at IS NULL AND m.native_terms->'offer'->>'currency'=b.currency),
-           'deadline',(SELECT provisiond.wire_time(min(d.deadline)) FROM provisiond.outage_deadlines d
-               JOIN provisiond.machines m ON m.id=d.machine_id WHERE m.meter_stopped_at IS NULL
-               AND m.native_terms->'offer'->>'currency'=b.currency)) AS details
+           'machines',e.machines,'deadline',provisiond.wire_time(e.deadline)) AS details
 FROM (SELECT p.descriptor->>'currency' AS currency FROM provisiond.provider_accounts p
       WHERE p.descriptor->>'provider_payment' IS DISTINCT FROM 'pay_first'
       UNION SELECT m.native_terms->'offer'->>'currency' FROM provisiond.machines m
       JOIN provisiond.provider_accounts p ON p.account=m.provider_account
       WHERE m.meter_stopped_at IS NULL AND p.descriptor->>'provider_payment' IS DISTINCT FROM 'pay_first') b
 CROSS JOIN LATERAL (SELECT provisiond.rate_outage_start(b.currency,statement_timestamp()) AS start) s
+CROSS JOIN LATERAL (SELECT count(d.machine_id) AS machines,min(d.deadline) AS deadline
+    FROM provisiond.outage_deadlines d JOIN provisiond.machines m ON m.id=d.machine_id
+    WHERE m.meter_stopped_at IS NULL AND m.native_terms->'offer'->>'currency'=b.currency) e
 WHERE b.currency<>'BTC' AND NOT COALESCE((SELECT r.available FROM provisiond.rate_at(b.currency,statement_timestamp()) r),false)
 UNION ALL
 SELECT 'rate_source_excluded',currency||'/'||source,jsonb_build_object('currency',currency,'source',source,

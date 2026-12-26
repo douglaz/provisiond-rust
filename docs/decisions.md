@@ -8652,6 +8652,9 @@ test builds. A build with no source has no rate and sells nothing.
 - **Start and bound.** `rate_outage_start` replays the stamped rows. The meter, the worker, the sweep
   and the machine view all use it. The deadline is that start plus `max_rate_outage_seconds`,
   computed when read. The engine refuses to start if two accounts state different values.
+- **Long histories.** A statement has half a second, and a page of machines or a sweep asks for the
+  start once a machine. The replay therefore walks back from the newest row, by index, and stops at the
+  answer. Judging every row took 1.5 seconds for one machine on one day of passes a minute apart.
 - **The worker at the bound.** It writes its machine's open row without changing it, then reads the
   rate again. A rate sends it back to the funding test. It never opens a row.
 - **Restore grace.** The sweep that cancels at the bound is frozen like the exhaustion sweep. The

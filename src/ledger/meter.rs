@@ -155,7 +155,15 @@ impl Transaction {
                 (Some(terms["rate"].clone()), None)
             } else {
                 let history=self.rows("SELECT value::text,available FROM provisiond.rate_at($1,$2::text::timestamptz)",&[&currency,&start.to_rfc3339()]).await?;
-                let next=self.rows("SELECT min(t)::text FROM provisiond.rate_boundaries($1) WHERE t>$2::text::timestamptz",&[&currency,&start.to_rfc3339()]).await?[0].get::<_,Option<&str>>(0).map(parse_pg_time).transpose()?;
+                let next = self
+                    .rows(
+                        "SELECT provisiond.rate_next_change($1,$2::text::timestamptz)::text",
+                        &[&currency, &start.to_rfc3339()],
+                    )
+                    .await?[0]
+                    .get::<_, Option<&str>>(0)
+                    .map(parse_pg_time)
+                    .transpose()?;
                 let rate = history.first().filter(|r| r.get::<_, bool>(1));
                 (
                     rate.map(|r| serde_json::from_str::<Value>(r.get(0)))
@@ -322,7 +330,14 @@ impl Transaction {
         currency: &str,
         from: &DateTime<Utc>,
     ) -> Result<Option<DateTime<Utc>>> {
-        self.rows("SELECT min(t)::text FROM provisiond.rate_boundaries($1) b WHERE t>$2::text::timestamptz AND EXISTS(SELECT 1 FROM provisiond.rate_at($1,b.t) r WHERE r.available)",&[&currency,&from.to_rfc3339()]).await?[0].get::<_,Option<&str>>(0).map(parse_pg_time).transpose()
+        self.rows(
+            "SELECT provisiond.rate_return($1,$2::text::timestamptz)::text",
+            &[&currency, &from.to_rfc3339()],
+        )
+        .await?[0]
+            .get::<_, Option<&str>>(0)
+            .map(parse_pg_time)
+            .transpose()
     }
     /// LDG-38/64: time without a rate is not charged. Its month's mark still moves over it.
     async fn advance_mark(

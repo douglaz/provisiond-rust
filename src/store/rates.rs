@@ -153,8 +153,7 @@ impl Transaction {
         let ends = self
             .rows(
                 "SELECT d.id::text,m.native_terms::text,d.absorbed_from::text,greatest(d.absorbed_from,LEAST(
-                    greatest((SELECT min(b.t) FROM provisiond.rate_boundaries($1) b WHERE b.t>d.absorbed_from
-                        AND (SELECT r.available FROM provisiond.rate_at($1,b.t) r)),
+                    greatest(provisiond.rate_return($1,d.absorbed_from),
                      (SELECT max(t.high_water_mark) FROM provisiond.meter_totals t
                         WHERE t.subject_kind='machine' AND t.subject_id=m.id)),
                     CASE WHEN m.state='cancellation_scheduled' THEN m.effective_cancellation_date END))::text
@@ -205,9 +204,9 @@ impl Transaction {
                      WHERE cause='rate_outage' AND currency=$1 AND absorbed_until IS NULL),
                     (SELECT min(grace_ends_at-rederivation_seconds*interval '1 second')
                      FROM provisiond.recovery_incidents WHERE closed_at IS NULL)) AS at),
-                 kept AS (SELECT o.acceptance_order,o.observed_at FROM provisiond.rate_observations o,edge
-                    WHERE o.currency=$1 AND o.accepted_at<=edge.at
-                      AND (SELECT r.available FROM provisiond.rate_at($1,o.accepted_at) r)
+                 outage AS MATERIALIZED (SELECT provisiond.rate_outage_start($1,at) AS start FROM edge),
+                 kept AS (SELECT o.acceptance_order,o.observed_at FROM provisiond.rate_observations o,edge,outage
+                    WHERE o.currency=$1 AND o.accepted_at<=edge.at AND o.accepted_at<COALESCE(outage.start,'infinity')
                     ORDER BY o.acceptance_order DESC LIMIT 1)
                  DELETE FROM provisiond.rate_observations o USING kept WHERE o.currency=$1
                     AND o.acceptance_order<kept.acceptance_order AND o.observed_at<kept.observed_at

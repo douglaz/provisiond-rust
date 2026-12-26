@@ -193,12 +193,22 @@ def instants(w, history):
     """Where the stamps' answer can change, from the first instant a meter still needs."""
     edge = (history.zero + min(history.marks.values())).isoformat()
     return json.loads(w.h.sql(f"""SELECT jsonb_agg(t ORDER BY t) FROM (SELECT '{edge}'::timestamptz AS t UNION
-        SELECT t FROM provisiond.rate_boundaries('{history.currency}') WHERE t BETWEEN '{edge}' AND clock_timestamp()) b"""))
+        SELECT t FROM provisiond.rate_observations,unnest(ARRAY[accepted_at,observed_at+staleness_bound_seconds*interval '1 second']) t
+        WHERE currency='{history.currency}' AND t BETWEEN '{edge}' AND clock_timestamp()) b"""))
 
 
 def replayed(w, wanted):
     return {currency: json.loads(w.h.sql(f"""SELECT jsonb_agg(jsonb_build_array(t,r.value,r.available,provisiond.rate_outage_start('{currency}',t)) ORDER BY t)
         FROM unnest('{{{','.join(times)}}}'::timestamptz[]) t,LATERAL provisiond.rate_at('{currency}',t) r""")) for currency, times in wanted.items()}
+
+
+# A day of passes, one a minute, that ended two hours ago. A page of machines and a waiting attempt ask
+# these of it, each inside the store's limit for one statement.
+DAY_OF_PASSES = """INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,staleness_bound_seconds,rate_num,rate_den,source,
+        haircut_bps,minor_scale,rounding_version,window_rate_num,window_rate_den) SELECT 'DAY',i,t,t,300,10,1,'stamped',0,2,'ceil-v1',10,1
+        FROM generate_series(1,1440) i,LATERAL (SELECT clock_timestamp()-interval '2 hours'-(1440-i)*interval '1 minute' AS t) p"""
+ANSWERS = """SET statement_timeout='500ms'; SELECT count(provisiond.rate_outage_start('DAY',clock_timestamp())),
+    min(provisiond.recovery_rate_present('DAY',clock_timestamp()-interval '3 hours',clock_timestamp()))::int FROM generate_series(1,100)"""
 
 
 def replay(w):
@@ -271,6 +281,8 @@ def replay(w):
             history.set_marks(history.ids)
         wanted = {history.currency: instants(w, history) for history in histories}
         before = replayed(w, wanted)
+        h.sql(DAY_OF_PASSES)
+        assert h.sql(ANSWERS).splitlines()[-1] == '100|3900', 'a long history must not slow its readers'
         currencies = {code: dict(window_seconds=300, quorum=3, minor_scale=2, haircut_bps=0) for code in [*wanted, *PRINTS]}
         for code, (honest_prices, _, _) in PRINTS.items():
             for order, price in enumerate(honest_prices, 1):
@@ -687,6 +699,7 @@ def grace(w):
         (w.control / 'hold-meter').unlink()
         eventually(lambda: all(any(until is None for _, until, _ in outages(w, arm.machine)) for arm in waiting[:2]))
         assert not any(until is None for arm in waiting[2:] for _, until, _ in outages(w, arm.machine))
+        eventually(lambda: now() > lost + timedelta(seconds=20), 30)
         for arm in waiting:
             arm.cancelled()
             written = at(arm.state()['operation']['write_started_at'])
