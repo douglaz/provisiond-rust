@@ -466,6 +466,11 @@ def main():
                         record('resolution_search_failed',**identity)
                         self.reply({'error':{'kind':'network','message':'controlled search failure','retryable':True,'details':{}}});return
                     with lock:found=[r for r in state['orders'].values() if r['account']==body['account'] and r['channel']==body['channel'] and r['correlator']==body['correlator']]
+                    if search == 'empty_404':
+                        record('resolution_empty_status', status=404, **identity)
+                        self.reply({'error': {'code': 'NOT_FOUND', 'message': 'no transactions found',
+                                              'kind': 'not_found', 'retryable': False, 'details': {}}}, status=404)
+                        return
                     if search=='empty':found=[]
                     if search=='wrong':found=[dict(r,correlator='unrelated') for r in found]
                     if search=='many':found=found+[dict(r,external_id=r['external_id']+'-duplicate') for r in found]

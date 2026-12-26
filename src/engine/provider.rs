@@ -410,7 +410,7 @@ impl Client {
         let sent = std::time::SystemTime::now();
         let started = std::time::Instant::now();
         let request = v;
-        let v = http::call_observing(
+        let (status, v) = http::call_with_status(
             self.address,
             if read { "GET" } else { "POST" },
             path,
@@ -445,6 +445,15 @@ impl Client {
                 json!({"accepted":null}),
             )
         })?;
+        // PRV-39: the transaction-listing 404 carries an authoritative empty result.
+        // A different 404 or the same words from a different endpoint is still an error.
+        if path == "/search"
+            && status == 404
+            && v["error"]["code"] == "NOT_FOUND"
+            && v["error"]["message"] == "no transactions found"
+        {
+            return Ok(json!({"authoritative":true,"resources":[],"in_progress":false}));
+        }
         if v["error"].is_object() {
             let mut error = wire::redact(v["error"].clone());
             if !matches!(
@@ -585,8 +594,12 @@ impl Client {
                 json!({"provider_account":null,"capability":"native_price_terms"}),
             )));
         }
+        // OPS-43: the current offer carries the billing unit resolved by the
+        // current descriptor. The accepted descriptor still supplies the priced waits and margin.
+        let mut costs = descriptor.clone();
+        costs["billing_unit"] = Value::Null;
         let shortfall =
-            pricing::native_coverage_shortfall(current, descriptor, rate, runway, admitted_sats)?;
+            pricing::native_coverage_shortfall(current, &costs, rate, runway, admitted_sats)?;
         Ok((shortfall > 0).then(|| Error::new(
             "conflict", "native price moved", true,
             json!({"reason":"price_moved","shortfall_native":shortfall,"currency":current["currency"]}),

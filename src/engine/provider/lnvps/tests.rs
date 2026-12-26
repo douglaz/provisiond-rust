@@ -721,7 +721,31 @@ fn dom16_disabled_account_keeps_read_and_delete_capabilities() {
         "call_seconds":1, "visibility_seconds":1, "resolution_seconds":1,
         "read_seconds":1, "hold_seconds":1, "margin_seconds":1
     });
-    assert_eq!(engine_descriptor("lab", &config).unwrap(), config);
+    let declared = engine_descriptor("lab", &config).unwrap();
+    assert_eq!(declared["capabilities"], config["capabilities"]);
+    assert_eq!(
+        declared["ordering_channels"],
+        json!([{
+            "name":"orders","provider_payment":"invoiced_later","correlator":"operation_id",
+            "offer_is_resource":false,"order_budget":{"limit":1,"per":60}
+        }])
+    );
+    for field in [
+        "billing_unit",
+        "traffic_bound",
+        "cancellation_bound",
+        "rescue_address_family",
+    ] {
+        assert_eq!(declared.get(field), Some(&Value::Null), "{field}");
+    }
+    assert_eq!(
+        declared["visibility_window"],
+        json!({"declared_seconds":1,"sample_size":0,"unmeasured":true})
+    );
+    assert_eq!(
+        declared["evidence_sources"],
+        json!({"delete":["write_goal_state","resource_read"]})
+    );
     config["allow_orders"] = json!(false);
     assert!(
         crate::pricing::validate_descriptor(&config).is_err(),
@@ -890,7 +914,7 @@ fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
     let quote = indicative_eur_rate("41218.25", observed).unwrap();
     let mut offer = json!({"id":"custom:fixture","kind":"virtual","currency":"EUR","recurring_price":"4.5",
         "setup_fee":"0","recurring_period":"month","period_seconds":MONTH_BOUND,
-        "billing_unit":{"seconds":MONTH_BOUND},"cancellation_bound":Utc::now().date_naive().to_string(),
+        "billing_unit":{"seconds":MONTH_BOUND,"native_floor":null},"cancellation_bound":Utc::now().date_naive().to_string(),
         "traffic_bound":{"throttled_no_overage_gb":500},"attachments":[],"sellable":true,
         "metadata":{"quote_rate":quote}});
     assert!(!sellable(&offer, &descriptor));

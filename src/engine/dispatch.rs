@@ -367,7 +367,11 @@ impl Engine {
             )
             .into());
         }
-        let current = current.context("current offer")?;
+        let mut current = current.context("current offer")?.clone();
+        current["billing_unit"] = pricing::declared_billing_unit(&current, descriptor)
+            .context("current billing unit")?
+            .clone();
+        let current = &current;
         self.order_step(c, component, e, 6).await?;
         let terms = &summary["offer"]["accepted_terms"];
         // OPS-43 / WIR-30: preserve the traffic bound disclosed at acceptance.
@@ -534,10 +538,11 @@ impl Engine {
         identifiers.remember("order_reply", &reply);
         let verification = async {
         let mut resources = BTreeMap::new();
-        for channel in descriptor["channels"]
+        for declared in descriptor["ordering_channels"]
             .as_array()
             .context("reachable ordering channels")?
         {
+            let channel = &declared["name"];
             let found=self.credential_read(component,d,descriptor,"/search",&json!({"account":account,"operation":c.id,"correlator":c.id,"channel":channel}),e.into()).await?.map_err(|mut error| {error.0["details"]["accepted"]=json!(true);error})?;
             if let Some(resources) = found["resources"].as_array() {
                 for resource in resources {
@@ -807,16 +812,18 @@ fn validate_admission_fields(
         s.get("first_unit") == expected.unit.as_ref(),
         "accepted unit conversion mismatch"
     );
-    let declared = accepted["cancellation_bound"]
+    let descriptor = &snapshot["accepted_terms"]["pricing_descriptor"];
+    let declared =
+        pricing::cancellation_date(accepted, descriptor)?.map(|date| format!("{date}T00:00:00Z"));
+    // Earlier workers copied the offer date when both date sources were set.
+    // Both had to pass the same v1 sale gate. Keep those admitted rows readable.
+    let earlier_copy = accepted["cancellation_bound"]
         .as_str()
-        .or_else(|| snapshot["accepted_terms"]["pricing_descriptor"]["cancellation_bound"].as_str())
-        .map(|date| {
-            chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
-            anyhow::Ok(format!("{date}T00:00:00Z"))
-        })
-        .transpose()?;
+        .filter(|_| descriptor["cancellation_bound"].is_string())
+        .map(|date| format!("{date}T00:00:00Z"));
     ensure!(
-        snapshot.get("declared_cancellation_bound") == Some(&json!(declared)),
+        snapshot.get("declared_cancellation_bound") == Some(&json!(declared))
+            || earlier_copy.is_some_and(|date| snapshot["declared_cancellation_bound"] == date),
         "accepted cancellation-bound copy"
     );
     Ok(())

@@ -591,6 +591,17 @@ impl Engine {
                     if gone {tx.record_gone(&id,&at).await?;} else if !pay_first && resource["present"]==true {
                         tx.rows("UPDATE provisiond.machines SET state=$2,state_observed_at=$3::text::timestamptz WHERE id=$1::text::uuid AND meter_stopped_at IS NULL AND (state_observed_at IS NULL OR state_observed_at<=$3::text::timestamptz) RETURNING id",&[&id,&resource["state"].as_str().unwrap_or("unknown"),&at.to_rfc3339()]).await?;
                     }
+                    // PRV-35: a successful mapped observation has its own provenance and time.
+                    // An action lock or an absent mapping leaves the last network reading alone.
+                    if !gone && resource["present"]==true
+                        && let Some(restricted)=resource["provider_restricted"].as_bool()
+                    {
+                        tx.rows("UPDATE provisiond.machines
+                            SET provider_restricted=$2,provider_observed_at=$3::text::timestamptz
+                            WHERE id=$1::text::uuid AND meter_stopped_at IS NULL
+                            AND (provider_observed_at IS NULL OR provider_observed_at<=$3::text::timestamptz)",
+                            &[&id,&restricted,&at.to_rfc3339()]).await?;
+                    }
                     Ok(())
                 })}).await?;
         }
@@ -819,14 +830,17 @@ impl Engine {
             }
         }
         if authoritative {
-            let channels = descriptor["channels"].as_array().context("channels")?;
+            let channels = descriptor["ordering_channels"]
+                .as_array()
+                .context("ordering channels")?;
             // CNF-281: isolate a driver that declares both channels but searches only the first.
             let channel_limit = if crate::store::test_defect("w6_one_channel") {
                 1
             } else {
                 channels.len()
             };
-            for channel in channels.iter().take(channel_limit) {
+            for declared in channels.iter().take(channel_limit) {
+                let channel = &declared["name"];
                 let channel_name = channel.as_str().context("ordering channel")?;
                 let found=self.reconciliation_call(component, d, descriptor,"/search",&json!({"account":account,"operation":id,"correlator":row["correlator_value"],"channel":channel,"resolution":true})).await?;
                 match found {

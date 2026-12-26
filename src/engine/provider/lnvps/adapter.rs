@@ -14,12 +14,28 @@ pub(in crate::engine) fn engine_offer(offer: Offer, descriptor: &Value) -> Value
     mapped["attachments"] = json!([]);
     mapped["period_seconds"] = json!(offer.billing_unit_seconds);
     if monthly {
-        // PRV-31 and D-104. The pinned provider's dates use UTC.
-        mapped["cancellation_bound"] = json!(chrono::Utc::now().date_naive().to_string());
+        // PRV-51 fixes the upper bound for the calendar month the provider reports.
+        // PRV-31's cancellation bound is supplied by the offer or descriptor.
         mapped["billing_unit"] = json!({"seconds": MONTH_BOUND, "native_floor": null});
         mapped["billing_unit_seconds"] = json!(MONTH_BOUND);
         mapped["period_seconds"] = json!(MONTH_BOUND);
-        mapped["sellable"] = json!(crate::pricing::lnvps_sale_terms(&mapped, descriptor));
+        // PRV-13b/13c: a reported quota cannot be sold against older throttle terms.
+        // The descriptor and dated evidence must apply to this exact threshold.
+        let mut traffic_matches = true;
+        if let Some(quota) = mapped["metadata"]
+            .get("transfer_gb")
+            .filter(|v| !v.is_null())
+        {
+            let bound = &descriptor["traffic_bound"][offer.id.as_str()];
+            traffic_matches = quota
+                .as_u64()
+                .is_some_and(|gb| gb > 0 && bound["throttled_no_overage_gb"].as_u64() == Some(gb));
+            if traffic_matches {
+                mapped["traffic_bound"] = json!({"throttled_no_overage_gb":quota});
+            }
+        }
+        mapped["sellable"] =
+            json!(traffic_matches && crate::pricing::lnvps_sale_terms(&mapped, descriptor));
     }
     mapped
 }

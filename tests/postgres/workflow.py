@@ -95,7 +95,10 @@ def wire_rules(method,path,code,value,headers):
     operations=value.get('operations',[value]) if isinstance(value,dict) else []
     for o in operations:
         # API-21/CNF-60: a view holds WIR-10's fields only, and nothing of the stored request.
-        if 'terminal' in o:assert set(o)<=OPERATION_VIEW and SSH_KEY not in json.dumps(o),('API-21',o)
+        if 'terminal' in o:
+            assert set(o)<=OPERATION_VIEW and SSH_KEY not in json.dumps(o),('API-21',o)
+            assert o['system_reason'] is None or (
+                o['requested_by']=='system' and o['system_reason'] in PINNED['enums']['system_reason']), ('WIR-10a',o)
     paces=[o.get('poll_after_ms') for o in operations if o.get('terminal') is False]
     assert all(type(p) is int and p>=1000 and p%1000==0 for p in paces),('API-49',value)
     if paces or 'operations' in value:

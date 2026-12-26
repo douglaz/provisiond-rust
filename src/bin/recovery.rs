@@ -66,6 +66,11 @@ async fn main() {
         match args.first().map(String::as_str) {
             Some("--check-schema") if args.len() == 1 => (),
             Some("report") if args.len() == 1 => print_result(incident::current(&store).await?),
+            Some("audit-ledger") if args.len() == 2 => {
+                ensure!(provisiond::wire::opaque(&args[1]), "invalid tenant identifier");
+                Arc::new(store).component().audit_ledger(&args[1]).await?;
+                print_result(serde_json::json!({"ledger_valid":true}));
+            }
             Some("prepare") if args.len() == 1 => {
                 ensure!(std::env::var("PROVISIOND_COMPONENTS_STOPPED").as_deref() == Ok("yes"), "pre-lock preparation requires stopped components");
                 let store = Arc::new(store);
@@ -111,7 +116,7 @@ async fn main() {
                 };
                 print_result(recovery::establish(&store, request).await?);
             }
-            _ => anyhow::bail!("usage: recovery --check-schema | report | establish EVENT_ID PREDECESSOR_ID_OR_none"),
+            _ => anyhow::bail!("usage: recovery --check-schema | report | audit-ledger TENANT_ID | establish EVENT_ID PREDECESSOR_ID_OR_none"),
         }
         Ok(())
     }.await;

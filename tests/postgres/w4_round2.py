@@ -253,7 +253,8 @@ def startup(w):
         eventually(lambda:any(e['event']=='api_listening' for e in api_events(w.api)))
         w.request('OPTIONS','/v1/machines')
         seen=w.events('api','test_environment')[-1]
-        w.h.event('api_environment_enumerated',planted=bool(planted),names=sorted(seen['names']),word=seen['word'])
+        names = sorted(name for name in seen['names'] if name.startswith('PROVISIOND_') or name == 'TEST_UNRELATED')
+        w.h.event('api_environment_enumerated',planted=bool(planted),names=names,word=seen['word'])
         assert 'PROVISIOND_API_LISTEN' in seen['names'] and named not in seen['names'],seen
         assert seen['word']==bool(planted)==('TEST_UNRELATED' in seen['names']),'the customer-facing module holds no provider credential'
         if planted:w.stop_api()
