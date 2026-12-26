@@ -1444,7 +1444,8 @@ enqueuer itself stays refused, `not run`. The panel had no majority on this poin
 
 ### D-46. The no-rate wait is not run
 
-Superseded for step 4 by [D-127](#d-127-the-end-of-a-runway). Step 5 stays `not run`.
+Superseded for step 4 by [D-127](#d-127-the-end-of-a-runway) and for step 5 by
+[D-130](#d-130-the-rate-window-and-time-without-a-rate).
 
 **Decided 2026-11-12 by the owner.** Asked whether W6 builds `OPS-41` steps 4-5, the branches
 taken when the machine's currency has no rate, the owner chose **"Leave out (Recommended)"**.
@@ -8567,13 +8568,13 @@ unit at creation and the rest when it left. Now the engine charges it while it e
   machine's charges and alarms (LDG-72). The full audits stay off the posting path.
 
 **Limit.** The stored `runway_until` moves at attachment, at a funded abort, at a keep and at an
-extension. The re-derivation interval of PRV-13e is not built (`pvr-maqz`). It must exist before a
-rate source is connected: until then only fixtures change a rate.
+extension. [D-130](#d-130-the-rate-window-and-time-without-a-rate) adds the re-derivation interval of PRV-13e.
 
 ### D-127. The end of a runway
 
 **LDG-13/14/16/65, OPS-39/41, STO-54, CNF-100.** This supersedes the part of D-46 that stopped the
-engine when a cancellation met no rate. `OPS-41` step 5, the outage bound, stays `not run`.
+engine when a cancellation met no rate. [D-130](#d-130-the-rate-window-and-time-without-a-rate) adds `OPS-41`
+step 5, the outage bound.
 
 - **The sweep** runs after each resolve pass. The view `provisiond.exhausted_machines` holds the test:
   the stored `runway_until` is now or earlier and the currency has a rate. It skips a machine whose
@@ -8654,7 +8655,13 @@ test builds. A build with no source has no rate and sells nothing.
 - **The worker at the bound.** It writes its machine's open row without changing it, then reads the
   rate again. A rate sends it back to the funding test. It never opens a row.
 - **Restore grace.** The sweep that cancels at the bound is frozen like the exhaustion sweep. The
-  worker reads the grace before anything else, as before. No accepting write reads or changes it.
+  worker reads the grace before anything else, as before. No accepting write reads or changes it. An
+  attempt that waits in the grace asks again after one second, like one that waits for a rate. It asked
+  every 50 ms, and a few waiting attempts could keep every worker from a later cancellation.
+- **Order of claims (SEC-31, OPS-24).** The workers claim the operation that has been ready longest, by
+  `available_at`, and no longer the oldest. By age, the cancellations that wait out an outage came
+  first each second and could keep every later operation of every tenant waiting for days. The core
+  case `claims` shows the turns; it failed on the old order.
 - **Pruning.** After a pass, in its own transaction. The oldest edge still needed is the earliest of
   now, each live machine's mark, each open row's start and step (3) of each open restore. Kept are
   the last row that yielded a rate at or before that edge, every row accepted since or observed

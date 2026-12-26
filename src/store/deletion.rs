@@ -149,8 +149,8 @@ impl Transaction {
             .await?
             .is_empty())
     }
-    /// OPS-8/41: requeue an attempt that has to wait. A second between its claims leaves the worker
-    /// free for the other operations, however many attempts wait.
+    /// OPS-8/41: requeue an attempt that has to wait. A second between its claims, and the
+    /// claim's order by readiness, leave the workers time for the other operations.
     async fn defer_briefly(&mut self, c: &Claim) -> Result<()> {
         self.defer(c).await?;
         self.rows("UPDATE provisiond.operations SET available_at=updated_at+interval '1 second' WHERE id=$1::text::uuid AND status='queued' AND claim_number=$2 RETURNING id", &[&c.id,&c.number]).await?;

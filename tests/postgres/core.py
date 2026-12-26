@@ -364,6 +364,7 @@ def core_scenarios(h,case=None,defect=None):
     if case=='queued_claim_pool': ownership.queued_claim(h,defect,only='pool')
     if case in (None,'money'): money(h,defect)
     if case in (None,'claims'):
+        claim_turns(h)
         claims(h,defect)
         settlement_loss(h)
         claim_loss(h)
@@ -399,6 +400,20 @@ def enqueue(h,tenant,key,**kwargs):
         assert 'whole pool checkout deadline' in result['error'],result
         h.event('fixture_admission_checkout_refused',attempt=attempt+1,request_replay=True,checkout_ms=250,engine_startup_repeated=False)
     raise AssertionError('fixture admission never acknowledged after three API requests')
+
+
+def claim_turns(h):
+    """SEC-31, OPS-24: an attempt that is deferred again and again takes its turn behind another tenant's."""
+    empty_queue(h)
+    waiting,later=(enqueue(h,name,name,resource=True,offer=name) for name in ('turns-waiting','turns-later'))
+    p=core_probe(h);p.command('engine_start');order=[]
+    for _ in range(4):
+        claim=p.command('claim')['value'];order.append(claim['id'])
+        assert command(p,'defer',claim)['value']['affected']
+        eventually(lambda:h.sql("SELECT count(*) FROM provisiond.operations WHERE status='queued' AND available_at<=clock_timestamp()")=='2')
+    p.finish()
+    assert order==[waiting,later]*2, 'SEC-31: an older waiting operation must not keep a later one from being claimed'
+    h.results.append(dict(test='claims-take-turns',result='pass'))
 
 
 def claims(h,defect=None):
