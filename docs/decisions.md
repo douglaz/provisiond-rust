@@ -1576,8 +1576,9 @@ continue. A confirming read followed by failed constraint authentication still s
 create with a null date under PRV-13c. Malformed successful keys replies and general throttle pacing
 retain their deferred behavior.
 
-SEC-39's provisional resolution allowance is `operator_resolution_limit` when supplied, otherwise
-`created_limit` (100 in the ordinary local fixture), per `ceiling_seconds` (3600 locally). A supplied
+SEC-39's provisional resolution allowance was `operator_resolution_limit` when supplied, otherwise
+`created_limit` (100 in the ordinary local fixture), per `ceiling_seconds` (3600 locally). Since
+[D-131](#d-131-the-credential-boundary-in-the-code) every operator verb states its own limit. A supplied
 allowance must be a positive wire-safe integer. Principal serialization spans target tenants; replay
 returns before allowance checks, and the consumed slot, resolution and receipt commit together.
 The regression uses two slots in a stated 86400-second fixture interval and verifies exhaustion,
@@ -8037,9 +8038,9 @@ tool still exits at once when its parent's pipe closes, so its last queued lines
 
 The API waits for that writer before it is heard from. After `api_listening` and before
 `api::serve` accepts a connection, and after each request's `http_response` line and before its
-reply is sent, it awaits `Store::flush_trace_until` for at most 1 s (`TRACE_FLUSH_BOUND`), so
-whoever has the reply finds the request's audit record (`SEC-32`) and access line already
-written. `api::reply`, the end of `connection`, is the only place that sends a reply, on both
+reply is sent, it awaits `Store::flush_trace_until` for at most 1 s (`TRACE_FLUSH_BOUND`). When that
+wait succeeds, whoever has the reply finds the request's audit record (`SEC-32`) and access line
+already written. When the bound expires or the writer has stopped, the reply is sent without them. `api::reply`, the end of `connection`, is the only place that sends a reply, on both
 listeners. The wait is asynchronous and holds no checkout, and checkouts still never wait for
 the output; an output that stalls delays each reply by the bound and does not withhold it.
 Without the wait a reply could overtake its own lines: a `workflow` run failed at "one access
@@ -8723,3 +8724,19 @@ none of the forbidden module edges, apart from building a transaction outside `s
   `operator_ceiling_override`: one principal, one incident reference and an end within a day. It is
   not a request field, because "a ceiling is something the caller cannot set for itself". Uses under
   it are still counted, and the event of each one past the limit carries `ceiling_override`.
+- **One routing table** (`API-48`, `CNF-149`, `CNF-151`). `src/api/routes.rs` is the only place that
+  names a customer or operator route, with whether its answer is synchronous and whether it is built.
+  A test compares it with `tools/pinned_surface.json`, an extract of the pinned tables made by
+  `tools/pinned_surface.py`, and compares the extract's source hashes with `spec-lock.json`. The attachment-release routes of `WIR-52` are not in the
+  specification's surface table. They are named here as an addition and answer `unsupported`.
+- **Conflict reasons** (`WIR-9a`). A `409` can only be built from `wire::Reason`, the closed list.
+- **The pace** (`API-49`). `poll_after_ms` follows the kind, the state and what the account declares, in
+  whole seconds, so that `Retry-After` says the same. A provider's own pacing stays in the
+  operation's `error` and no longer changes the header.
+- **Reads** (`API-54`). A `GET` runs inside `store::reading`, where asking for a write transaction is
+  refused and traced. Retention, expiry and pacing state are never written by a read.
+- **A provider credential delivered to the API** (`OVR-10c`). The API holds none, so it has nothing to
+  scrub. It refuses to start when a name that a provider account's descriptor gives as its
+  `credential_name` is in its environment or its credentials directory.
+- **One reader of a provider's price** (`LDG-23`). The decimal parser is private to `pricing`.
+- **An unrecognized stored status** (`STO-10`) fails the read in the API and stops the engine's start.

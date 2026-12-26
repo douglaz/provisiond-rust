@@ -812,6 +812,26 @@ P3 pvr-7ty and pvr-h0e additionally track an evidence-to-bead navigation key and
 The [additional fixture validation](../evidence/fixtures/rebase-validation.json) records the rebase onto `ebeada41b05b5a0e21a27566aa2d1b0e116585ed` and new checks at `22655c13635b6a81a08d739a4a7dfdfa4c2b89c8`. Both existing scope entries and all tracker records survive; `pvr-fk50` is P3 with label `review-nit`, and `pvr-aqm` is closed in the new base. All 44 stored-input tree files and the attribute line remain byte-identical. The prior failed runs stay recorded, and exact additional outcomes are in the linked record. The inherited W6 observation correction was already reviewed; new work is tracker, scope and evidence only.
 
 
+## The credential boundary and the operator's limits
+
+[D-131](decisions.md#d-131-the-credential-boundary-in-the-code) records the decisions and
+[one evidence page](../evidence/credential-boundary.md) the clauses.
+
+- **Module edges.** The provider drivers and their signing key are private to `engine`. The customer
+  surface, its credentials and the payment rail are compiled into the `api` program only. Only `store`
+  opens a transaction. The compiler refuses the forbidden edges, and `tools/boundary.py` refuses an
+  import, re-export or visibility change that would open one. Two directions are refused by that check
+  alone: an edge from `ledger` or `store` up to a sibling, and a second database client.
+- **Processes.** The API and the engine are two programs. The API refuses to start when a provider
+  account's credential was delivered to it.
+- **Operator ceilings.** Resolve, retry, keep, record-status and record-billing each have a stated limit
+  for each principal and interval. The [runbook](runbook.md#operator-ceilings) says how to pass one.
+- **The routes.** Every route is one row of `src/api/routes.rs`, which a test compares with the
+  specification's tables. The routes that are not built are named there and answer `unsupported`:
+  installation, rescue, power and reverse DNS, refresh, attachment release, tenant suspension and
+  resumption, deposit attribution, abuse cases, address resolution, recorded network restrictions and account
+  re-assignment.
+
 ## Customer request audit records (pvr-jehj)
 
 [D-83](decisions.md#d-83-every-changing-customer-request-leaves-one-audit-record) records the
@@ -822,8 +842,8 @@ decision and the runs. What a reader of the service's output can rely on:
   the outcome: accepted, succeeded, refused, replayed or uncertain. The caller is identified by its
   spending token, or, for `POST /v1/recovery/revoke`, by its recovery credential. A signup
   (`POST /v1/enrol`) gets one line naming the tenant it created, with no caller identity, and only
-  when its handler succeeded. The operator routes keep their own `operator_decision` lines,
-  unchanged.
+  when its handler succeeded. Each operator verb gets one `operator_decision` line with the same
+  fields, the target and the reason. A verb that is named but not built gets one too.
 - **Which stay on the generic access line** (`http_response`, with no audit line): a request with a
   wrong or missing token; a revocation whose recovery credential names no tenant; a refused signup,
   which has no caller identity and no created tenant yet, including a signup whose commit was not
@@ -836,11 +856,14 @@ decision and the runs. What a reader of the service's output can rely on:
   asks. It is not further protected: the file is on the same host and owned by the service's own
   account, so a compromise of that account or of the host can rewrite it, and how long it is kept is
   the deployment's choice. Nothing in this prototype ships it elsewhere.
-- **Known limit, to settle before any real deployment.** The line is printed after the request's
-  transaction ends, not in the same step as the change. If the process dies or is stopped between
-  the change and the print, or abandons requests still running when it shuts down, the change
-  stands and its record is lost. A record whose COMMIT was sent
-  but not acknowledged says `uncertain`, not `refused`.
+- **No change without a record** ([D-131](decisions.md#d-131-the-credential-boundary-in-the-code)). The
+  record is written once before the COMMIT is sent, as `audit_before_commit`, and once more with the
+  outcome. If the first line is not confirmed written within 500 ms, the change is rolled back and
+  the request answers a retryable `internal` error. So an output that takes nothing stops every
+  change and no read, and its writer starts again only with the API process. A process that dies
+  after the COMMIT leaves the first line. A record whose COMMIT was sent but not acknowledged says
+  `uncertain`, not `refused`. "Written" means accepted by the operating system: a whole machine that
+  stops can still lose lines that its journal had not stored.
 - **What it holds.** Identifiers and the outcome only: correlation id, tenant, the caller's identity
   (the tenant as principal, which credential, and the spending token's generation), the override
   field (always empty on the customer listener), the requested verb, the operation id and kind and

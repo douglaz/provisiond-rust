@@ -151,6 +151,9 @@ capacity, traffic budgets, durable principal ceilings, retention, floors, confir
 conversion and sequential wind-down inputs. Configuration validation admits the three fleet reads at
 the finest advertised cadence. These fixture settings do not settle production capacities or D-6.
 
+The API and the engine require every ceiling to be stated: `created_limit`, `spend_limit`,
+`destroyed_limit` and the five of the [operator's verbs](runbook.md#operator-ceilings).
+
 The engine also requires `rederivation_seconds` and the `rates` block ([D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate)):
 
 ```json
@@ -205,8 +208,7 @@ Demonstrating no duplicate purchase for the supported traces is not a proof of e
 The W6 continuation adds nine activated regression groups. Startup persists a stable negative-window
 origin; local money expiry runs independently of visibility and credential health. Interrupted
 cleanup episodes become uncertain in the startup transaction. Operator resolutions consume a durable
-principal allowance (local `operator_resolution_limit`, defaulting to `created_limit`, per
-`ceiling_seconds`) after keyed replay; resolve/retry/keep emit safe correlated decision events.
+principal allowance (`operator_resolution_limit`, stated, per `ceiling_seconds`) after keyed replay; resolve/retry/keep emit safe correlated decision events.
 Operator operation detail uses the shared retention horizon, including retained episode identities.
 The offline schema-2 upgrade fills the supported old cleanup target, and the delete worker repeats
 caller/API-field validation before fencing or dispatch. Production allowance selection remains open.
@@ -251,7 +253,7 @@ The optional separate loopback operator listener uses `PROVISIOND_OPERATOR_LISTE
 provide a distinct token of at least 24 bytes through that environment variable. Tokens are held as
 hashes and cannot coincide with customer/recovery credentials. This local authority is not a
 production credential-management design. Supported routes are operation list/detail/resolve, episode
-list/detail, stalled-episode retry and keep. Resolver identity, evidence and principal-scoped
+list/detail, stalled-episode retry and keep, and a provider account's status and billing. Resolver identity, evidence and principal-scoped
 receipts commit together; exact-key replay repeats no effects. Retry creates a fresh delete attempt;
 keep clears the stalled episode's fence without buying runway or moving money, so a machine that is
 still out of runway is cancelled again by the next pass.

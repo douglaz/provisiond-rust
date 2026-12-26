@@ -95,6 +95,29 @@ launching through a queue, pass the first request's Unix timestamp in
 In the recorded development runs, cold warm-up took 137.9 seconds and warm blocking took
 36.3 seconds end to end.
 
+## Module edges and the routing table
+
+`tools/check.sh` runs three checks of [D-131](decisions.md#d-131-the-credential-boundary-in-the-code):
+
+- `python3 -B tools/boundary.py` reads every file under `src/` and fails on an edge, an export, a
+  visibility or a module that its closed lists do not name. It then plants each violation it knows in
+  memory and fails if one is accepted. A new top-level module, periodic component or exported `engine`
+  name is added to its lists in the same change, after a look at the requirement the list names.
+- `python3 -B tools/boundary_compile.py` compiles the lines of `tools/boundary_cases.json`: each forbidden
+  line must give its stated compiler error, and its twin must compile. It checks all of them in a few
+  compiler runs and changes no file of the checkout.
+- The unit tests of `src/api/routes.rs` and `src/api/pacing.rs` compare the routing table, the conflict
+  reasons and the closed lists with `tools/pinned_surface.json`. They fail when the pin moves,
+  until `python3 -B tools/pinned_surface.py SPECIFICATION_CHECKOUT --write` has made the extract again.
+  Read its diff.
+
+`tests/postgres/test_boundary_gate.py` runs the same checks as tests, so that a recording can hold them.
+
+Every reply that any PostgreSQL case receives from the service passes `wire_rules` (`workflow.py`): the
+answer's status, the operation view's fields, the pace and the conflict reason. When a case ends,
+`audit_trail` checks the records of every API process of the run, and no read may have asked for a write
+transaction. A defect control is exempt from the audit check, because it breaks the product on purpose.
+
 ## Journeys
 
 Smoke boots the default binaries, enrols and funds a simulated tenant, settles one order,

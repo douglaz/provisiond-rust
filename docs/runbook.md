@@ -258,7 +258,58 @@ auth | curl -s -H @- "$OP/v1/episodes/$EPISODE" | jq
   `POST $OP/v1/episodes/$EPISODE/actions/retry`. The reason is 1 to 1,024 characters; only its
   digest is logged.
 
-Both need an `Idempotency-Key`.
+Both need an `Idempotency-Key`, and each has its own [ceiling](#operator-ceilings).
+
+## Operator ceilings
+
+Each verb that changes something has its own limit for each operator principal, counted over
+`ceiling_seconds` (SEC-39). All of them are stated in the local parameters file and none has a default,
+so the API and the engine do not start without them:
+
+| Parameter | Verb | `ceiling` in the refusal |
+|---|---|---|
+| `operator_resolution_limit` | resolve an operation | `operator_resolutions` |
+| `operator_retry_limit` | retry a delete episode | `operator_retries` |
+| `operator_keep_limit` | keep a machine | `operator_keeps` |
+| `operator_account_status_limit` | record a provider account's status | `operator_account_statuses` |
+| `operator_billing_limit` | record provider billing | `operator_billing_records` |
+
+`destroyed_limit`, the customer's limit on deletes, is stated the same way.
+
+A use past the limit answers `429`, `ceiling_exceeded`, with the ceiling, its limit, its interval and
+`retry_after_ms`. Nothing was written. A replay of an earlier key spends nothing. First ask why the
+limit was reached: a loop in a script is the case it exists for. Then wait for the interval to end, or
+state an override in the parameters file and restart the API:
+
+```json
+"operator_ceiling_override": {"principal": "local-operator", "incident": "incident-7", "until": "2027-01-05T18:00:00Z"}
+```
+
+It lets one principal pass every operator ceiling until that instant, which is at most one day ahead at
+the start. The principal must be one the operator authority names. Uses are still counted. Remove it
+when the incident ends: after `until` it has no effect, and an API that starts with it says so.
+
+## Records and events of the API
+
+The API writes one JSON line an event on its standard output:
+
+| `event` | Meaning |
+|---|---|
+| `audit_before_commit` | The record of a change, written before its COMMIT is sent. With no outcome line after it, read the operation or the row to learn whether the change landed. |
+| `customer_audit`, `operator_decision` | The one record of the request, with the observed `outcome`. An operator use past its limit has `ceiling_override` with the incident, the ceiling, the limit and the use. |
+| `operator_ceiling_override` | At the start: the stated override and whether it is `open`. |
+| `read_asked_for_write_transaction` | A `GET` asked for a write transaction and was refused. It is a defect: report it with the `http_response` lines around it. |
+
+- **Every change answers `500`, `internal`, retryable, and reads still work.** The API cannot write its
+  output, so it refuses changes: the disk that holds the events file is full, or whatever read the
+  output has gone. Free space or repair the destination, then restart the API. It does not try a
+  broken output again by itself. The refused changes were rolled back and the same keys can be sent.
+- **The API stops at its start with "the credential … was delivered to the API".** A provider account's
+  credential is in the API unit's environment or among its credentials. Remove it from that unit: only
+  the engine reads it. Treat it as exposed to the customer surface and replace it at the provider.
+- **"unrecognized status of operation …"**, from a read or from an engine that does not start. A stored
+  status is none of the five the release knows. Do not edit the row. Check that the running release
+  matches the schema, stop, and escalate.
 
 ## Deposit attribution and tenant suspend or resume
 
@@ -497,6 +548,9 @@ SELECT currency, source, reason, passes, since FROM provisiond.rate_source_exclu
 Never write to `provisiond.rate_observations`. Its rows decide what past time was charged.
 
 ## Profile parameters used here
+
+The five limits and the override of [operator ceilings](#operator-ceilings) are in the local parameters
+file, with `destroyed_limit`. Restart the API after changing one.
 
 `held_sats` in the local parameters file is the satoshis held for customer balances and provider
 payables. It is optional; when absent, the billing read reports `held_sats: 0` and the engine
