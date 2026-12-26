@@ -966,9 +966,11 @@ def runway(w):
             return value['at']
 
         for side in sides:
-            arm, stamp = a[f'rederived_{side}'], dated(a[f'rederived_{side}'])['at']
+            arm = a[f'rederived_{side}']
             arm.reserve(protected[arm.name] + 10)
-            eventually(lambda: dated(arm)['at'] > stamp)
+            # A pass already in flight can still have read the previous reservation.
+            reserve_recorded = at(h.sql('SELECT clock_timestamp()'))
+            eventually(lambda: at(dated(arm)['at']) >= reserve_recorded)
             ten(arm.name)
         with paused(w, 'hold-dispatch', 'test_dispatch_paused'):
             for writer in ('aborted', 'kept'):

@@ -23,7 +23,9 @@ def opening_rate(w,available):
     saved=json.loads(w.h.sql("SELECT value FROM provisiond.rates WHERE currency='USD'"))
     observed=w.h.sql("SELECT provisiond.wire_time(observed_at) FROM provisiond.rate_observations WHERE currency='USD' ORDER BY acceptance_order DESC LIMIT 1")
     current=dict(saved,rate_num=20)
-    w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark=clock_timestamp()-interval '2 hours' WHERE subject_id='{machine}'")
+    w.h.sql(f"""UPDATE provisiond.meter_totals
+        SET high_water_mark=clock_timestamp()-interval '2 hours', credit_num=0, credit_den=1, native_carry=0
+        WHERE subject_id='{machine}'""")
     w.h.sql("UPDATE provisiond.fixture_rate_history SET accepted_at=clock_timestamp()-interval '3 hours' WHERE currency='USD'")
     # The existing trigger retains this real fixture acceptance boundary. The old
     # interval remains at 10/1; only the small subsequent tail sees the new state.
@@ -33,6 +35,9 @@ def opening_rate(w,available):
     before=operation_state(w,op)
     w.h.proxy.exit_stop_machine=machine
     enumeration=w.h.root/'provider/hold-enumerate';enumeration.touch()
+    # Leave the injected interval for the exit writer to meter as a single tail.
+    meter_hold = w.control / 'hold-meter'
+    meter_hold.touch()
     statement=w.h.proxy.arm("SET state='deleted',state_observed_at=",'send')
     w.start_engine();connection=statement.wait()
     gate=w.h.proxy.arm('store COMMIT','commit_reply',session=connection['pid']);statement.release()
@@ -65,7 +70,10 @@ def opening_rate(w,available):
         tail=datetime.fromisoformat(stop_input[0]['observed_at'])-datetime.fromisoformat(boundary)
         tail_micros=(tail.days*86400+tail.seconds)*1000000+tail.microseconds
         exact=Fraction(11*micros,3600*1000000)+(Fraction(22*tail_micros,3600*1000000) if available else 0)
-        assert Fraction(int(state['meter'][0]['credit_num']),int(state['meter'][0]['credit_den']))==computed-exact,'F1 exact credit must use the entered exit instant at existing microsecond precision'
+        actual_credit = Fraction(int(state['meter'][0]['credit_num']), int(state['meter'][0]['credit_den']))
+        assert actual_credit == computed - exact, (
+            'F1 exact credit must use the entered exit instant at existing microsecond precision',
+            str(actual_credit), str(computed - exact), tail_micros)
         condition=json.loads(w.h.sql("SELECT jsonb_build_object('available',available,'value',value) FROM provisiond.rates WHERE currency='USD'"))
         assert condition==dict(available=available,value=current)
 
@@ -98,6 +106,7 @@ def opening_rate(w,available):
             ordinary_successor=True,customer_replay=replay)
     finally:
         statement.release();gate.release();enumeration.unlink(missing_ok=True)
+        meter_hold.unlink()
         w.h.proxy.exit_stop_machine=None
         w.h.sql("UPDATE provisiond.rates SET available=true,value='%s' WHERE currency='USD'"%json.dumps(saved))
 
