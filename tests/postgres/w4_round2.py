@@ -208,9 +208,24 @@ def startup(w):
         p=run('startup-operator-customer-'+source,dict(listen,**extra));p.wait(timeout=5)
         assert p.returncode==1 and 'operator authority must not contain a customer credential' in p.error.read_text()
         assert customer[held].encode() not in p.log.read_bytes()+p.error.read_bytes()
+    # A token below the floor, and one token for two identities, from each source and across the two.
+    short,name=word[:20],lambda n:f'TEST_STARTUP_{n}'
+    for label,env_tokens,file_tokens,refusal in [
+            ('short-environment',dict(A=short),{},f'operator token {name("A")} is shorter than 24 bytes'),
+            ('short-file',{},dict(A=short),f'operator token {name("A")} is shorter than 24 bytes'),
+            ('twice-environment',dict(A=valid,B=valid),{},f'operator tokens {name("A")} and {name("B")} are the same token'),
+            ('twice-file',{},dict(A=valid,B=valid),f'operator tokens {name("A")} and {name("B")} are the same token'),
+            ('twice-across',dict(A=valid),dict(B=valid),f'operator tokens {name("A")} and {name("B")} are the same token')]:
+        for old in credentials.iterdir():old.unlink()
+        for key,value in file_tokens.items():(credentials/('operator-tokens_'+name(key))).write_bytes(value)
+        authority.write_text(json.dumps([dict(principal='operator-'+key.lower(),token_env=name(key),admin=True) for key in sorted({**env_tokens,**file_tokens})]))
+        p=run('startup-operator-'+label,dict(listen,CREDENTIALS_DIRECTORY=str(credentials),**{name(key):value for key,value in env_tokens.items()}))
+        assert p.poll()==1 and refusal in p.error.read_text(),(label,p.error.read_text())
+        assert not [v for v in (short,valid) if v in p.log.read_bytes()+p.error.read_bytes()],label
     # One start with a token from each source: each authenticates, and a customer's does not.
     authority.write_text(json.dumps([dict(principal='operator-a',token_env='TEST_STARTUP_OPERATOR',admin=True),
                                      dict(principal='operator-b',token_env='TEST_STARTUP_VALID',admin=False)]))
+    for old in credentials.iterdir():old.unlink()
     (credentials/credential).write_bytes(valid)
     p=run('startup-operator-two-sources',dict(listen,CREDENTIALS_DIRECTORY=str(credentials),TEST_STARTUP_VALID=word+b'-0123456789'))
     codes=[http(w.h.ports[7],'GET','/v1/operations',token=token)[0] for token in (valid.decode(),word.decode()+'-0123456789',customer['spending_token'])]
@@ -241,7 +256,7 @@ def startup(w):
         assert seen['word']==bool(planted)==('TEST_UNRELATED' in seen['names']),'the customer-facing module holds no provider credential'
         if planted:w.stop_api()
     (w.control/'enumerate-environment').unlink()
-    w.h.results.append(dict(test='W4-required-startup-configuration',result='pass',default_binary=True,negative_cases=8,operator_token_cases=4,operator_credential_cases=5))
+    w.h.results.append(dict(test='W4-required-startup-configuration',result='pass',default_binary=True,negative_cases=8,operator_token_cases=4,operator_credential_cases=10))
 
 
 def clean_failure(w,p,assertion):

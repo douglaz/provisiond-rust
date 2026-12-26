@@ -1378,7 +1378,7 @@ def ledger_identifies_nobody(w,*kinds):
     known=json.loads(w.h.sql('SELECT jsonb_agg(address)||jsonb_agg(invoice) FROM provisiond.deposits'))
     text=json.dumps(rows)
     assert not [v for v in [*PAYER.values(),*known,'127.0.0.1'] if v in text],'LDG-21'
-    shapes=r'payment:(lightning:|onchain:)?[0-9a-f]{64}(:\d+)?|[a-z_]+:[0-9a-f-]{36}|usage:machine:[0-9a-f-]{36}:\d{4}-\d\d:.+'
+    shapes=r'payment:(lightning:|onchain:)?[0-9a-f]{64}(:\d+)?|[a-z_]+:[0-9a-f-]{36}|usage:machine:[0-9a-f-]{36}:\d{4}-\d\d:.+|earlier:\d+'  # The last are a case's own rows.
     odd=[r['idempotency_key'] for r in rows if not re.fullmatch(shapes,r['idempotency_key'])]
     assert not odd,odd
     w.h.event('ledger_text_observed',rows=len(rows),kinds=sorted({r['kind'] for r in rows}))

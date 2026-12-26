@@ -12,6 +12,7 @@ from harness import eventually
 from w5 import events
 from w6_extension import at, buy, mark, priced, seconds, usage
 from w6_settlement import DECREMENT, kill_at
+from workflow import ledger_identifies_nobody
 
 FIFTH = Fraction(1, 5)
 RESERVED = 1_000_000
@@ -226,6 +227,7 @@ def increments(w):
         w.stop_engine()
 
         constant_reads(w, bought['period'], previous, month)
+        ledger_identifies_nobody(w, 'topup', 'first_unit_debit', 'usage_debit')
     h.sql(usual % (1000, 1))
     h.sql("UPDATE provisiond.rates SET value=value WHERE currency='USD'")
 
