@@ -40,14 +40,15 @@ impl State {
     ) -> Result<(u16, Value)> {
         let body = wire::parse(&r.body).ok();
         let field = |name: &str| body.as_ref().map_or(Value::Null, |b| b[name].clone());
-        let mut event = json!({"event":"operator_decision","correlation_id":correlation,
-            "principal":principal,"tenant":null,"admin_override":null,"target":account,
-            "target_kind":"provider_account","verb":"record-status",
-            "reason":field("operator_ref").as_str().filter(|r| super::operator::opaque(r)),
-            "status_before":null,
-            "status_after":field("status").as_str().filter(|s| STATUSES.contains(s)),
-            "outcome":"intent"});
-        (self.trace)(event.clone());
+        let mut event = super::operator::account_decision(
+            correlation,
+            principal,
+            account,
+            "record-status",
+            &field("operator_ref"),
+        );
+        event["status_before"] = Value::Null;
+        event["status_after"] = json!(field("status").as_str().filter(|s| STATUSES.contains(s)));
         let (mut before, mut outcome) = (Value::Null, "refused");
         let result = async {
             let key = super::operator::idempotency_key(r)?;
@@ -64,15 +65,12 @@ impl State {
                 outcome = "replayed";
                 return Ok(response);
             }
+            self.operator_ceiling(&mut tx, principal, "record-status", &mut event).await?;
             let response = self.queue.account_status(&mut tx, account, &body, &mut before).await?;
             // WIR-24/STO-35: the status and the exact result receipt commit together.
             tx.rows("INSERT INTO provisiond.idempotency_records(scope_kind,scope_id,key,fingerprint,resource_kind,resource_id,status,response_body,expires_at) VALUES('operator',$1,$2,$3,'provider_account_status',gen_random_uuid(),200,$4::text::jsonb,transaction_timestamp()+$5::bigint*interval '1 second') RETURNING resource_id",&[&principal,&key,&fingerprint,&response.to_string(),&self.p.n("receipt_seconds")]).await?;
-            outcome = "uncertain";
-            ensure!(
-                component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
-                "account status record unacknowledged; resend same key"
-            );
-            outcome = "acknowledged";
+            event["status_before"] = before.clone();
+            self.commit_decision(&component, tx, &event, &mut outcome).await?;
             Ok((200, response))
         }
         .await;
@@ -86,15 +84,7 @@ impl State {
             };
         }
         event["status_before"] = before;
-        event["outcome"] = json!(outcome);
-        event["error_kind"] = json!(
-            result
-                .as_ref()
-                .err()
-                .and_then(|error: &anyhow::Error| error.downcast_ref::<Error>())
-                .map(|error| error.0["kind"].clone())
-        );
-        (self.trace)(event);
+        self.decided(event, outcome, &result);
         result
     }
 }

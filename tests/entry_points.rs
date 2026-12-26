@@ -1,4 +1,5 @@
 //! Unconfigured prototype entries fail closed without starting PostgreSQL.
+#![recursion_limit = "256"]
 
 use std::process::Command;
 
@@ -220,7 +221,9 @@ fn engine_refuses_invalid_intervals_and_rate_settings() {
         "tenant_seconds": 10800, "pending_limit": 64, "admission_delay_ms": 50,
         "admission_validity_seconds": 60, "admission_capacity": 256, "source_concurrency": 2,
         "rate_interval_ms": 1000, "read_limit": 1000, "write_limit": 1000,
-        "created_limit": 100, "spend_limit": 1000000, "ceiling_seconds": 3600,
+        "created_limit": 100, "destroyed_limit": 100, "operator_resolution_limit": 100,
+        "operator_retry_limit": 100, "operator_keep_limit": 100, "operator_account_status_limit": 100,
+        "operator_billing_limit": 100, "spend_limit": 1000000, "ceiling_seconds": 3600,
         "retention_seconds": 86400, "receipt_seconds": 86400, "listing_age_seconds": 3600,
         "listing_refresh_seconds": 1800, "lightning_floor_sats": 1, "onchain_floor_sats": 20,
         "confirmation_depth": 2
@@ -386,7 +389,9 @@ fn api_and_engine_refuse_missing_lean_abort_on_panic_before_postgres() {
         "tenant_seconds": 10800, "pending_limit": 64, "admission_delay_ms": 50,
         "admission_validity_seconds": 60, "admission_capacity": 256, "source_concurrency": 2,
         "rate_interval_ms": 1000, "read_limit": 1000, "write_limit": 1000,
-        "created_limit": 100, "spend_limit": 1000000, "ceiling_seconds": 3600,
+        "created_limit": 100, "destroyed_limit": 100, "operator_resolution_limit": 100,
+        "operator_retry_limit": 100, "operator_keep_limit": 100, "operator_account_status_limit": 100,
+        "operator_billing_limit": 100, "spend_limit": 1000000, "ceiling_seconds": 3600,
         "retention_seconds": 86400, "receipt_seconds": 86400, "listing_age_seconds": 3600,
         "listing_refresh_seconds": 1800, "account_sweep_seconds": 300, "lightning_floor_sats": 1,
         "onchain_floor_sats": 20, "confirmation_depth": 2, "rederivation_seconds": 3600,

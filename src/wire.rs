@@ -481,6 +481,14 @@ pub fn redact_operator_input(value: Value) -> Value {
     texts(redact(value))
 }
 
+/// An opaque reference: no spaces, names or contact strings (WIR-50's constraint).
+pub fn opaque(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

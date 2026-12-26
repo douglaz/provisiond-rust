@@ -27,6 +27,12 @@ impl Parameters {
             "read_limit",
             "write_limit",
             "created_limit",
+            "destroyed_limit",
+            "operator_resolution_limit",
+            "operator_retry_limit",
+            "operator_keep_limit",
+            "operator_account_status_limit",
+            "operator_billing_limit",
             "spend_limit",
             "ceiling_seconds",
             "retention_seconds",
@@ -90,14 +96,21 @@ impl Parameters {
         ] {
             ensure!(p.n(k) > 0, "invalid rail parameter {k}");
         }
-        // SEC-39: local provisional operator allowance; absent means the stated
-        // created_limit, as with the existing local operator retry allowance.
-        if let Some(limit) = p.value.get("operator_resolution_limit") {
+        // SEC-39 (D-131): the override path names one principal, one incident and an end no more
+        // than a day away. A principal cannot state it for itself: no request carries it.
+        if let Some(stated) = p.value.get("operator_ceiling_override") {
+            let reference = |name: &str| stated[name].as_str().is_some_and(crate::wire::opaque);
+            let end = stated["until"]
+                .as_str()
+                .filter(|t| t.ends_with('Z'))
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
             ensure!(
-                limit
-                    .as_i64()
-                    .is_some_and(|n| n > 0 && n <= crate::wire::SAFE_INTEGER),
-                "invalid operator_resolution_limit"
+                stated.as_object().is_some_and(|o| o.len() == 3)
+                    && reference("principal")
+                    && reference("incident")
+                    && end
+                        .is_some_and(|end| end <= chrono::Utc::now() + chrono::TimeDelta::days(1)),
+                "operator_ceiling_override needs principal, incident and an until within a day"
             );
         }
         // LDG-75/LDG-53: the operator's statement of held satoshis for the payables check.
@@ -115,6 +128,14 @@ impl Parameters {
     pub fn held_sats(&self) -> Option<i64> {
         self.value.get("held_sats").and_then(Value::as_i64)
     }
+    /// SEC-39: the incident under which `principal` may pass its ceilings now, if one is stated.
+    pub fn ceiling_override(&self, principal: &str) -> Option<&str> {
+        let stated = self.value.get("operator_ceiling_override")?;
+        let until = chrono::DateTime::parse_from_rfc3339(stated["until"].as_str()?).ok()?;
+        (stated["principal"] == principal && chrono::Utc::now() < until)
+            .then(|| stated["incident"].as_str())
+            .flatten()
+    }
     pub fn n(&self, k: &str) -> i64 {
         self.value[k].as_i64().unwrap_or(0)
     }
@@ -130,6 +151,8 @@ mod tests {
             "tenant_seconds":10800,"pending_limit":64,"admission_delay_ms":50,
             "admission_validity_seconds":60,"admission_capacity":256,"source_concurrency":2,
             "rate_interval_ms":1000,"read_limit":1000,"write_limit":1000,"created_limit":100,
+            "destroyed_limit":100,"operator_resolution_limit":100,"operator_retry_limit":100,
+            "operator_keep_limit":100,"operator_account_status_limit":100,"operator_billing_limit":100,
             "spend_limit":1000000,"ceiling_seconds":3600,"retention_seconds":86400,
             "receipt_seconds":86400,"listing_age_seconds":3600,"lightning_floor_sats":1,
             "onchain_floor_sats":20,"confirmation_depth":2});
@@ -168,6 +191,53 @@ mod tests {
         for valid in [1, 1800, 3599] {
             let p = Parameters::new(profile(Some(json!(valid)))).expect("valid");
             assert_eq!(p.n("listing_refresh_seconds"), valid);
+        }
+    }
+
+    /// SEC-39, OVR-19, CNF-253: every ceiling is stated, and the override is one principal's, for
+    /// one incident, until a stated instant within a day.
+    #[test]
+    fn ceilings_have_no_default_and_the_override_is_bounded() {
+        for name in [
+            "created_limit",
+            "destroyed_limit",
+            "spend_limit",
+            "ceiling_seconds",
+            "operator_resolution_limit",
+            "operator_retry_limit",
+            "operator_keep_limit",
+            "operator_account_status_limit",
+            "operator_billing_limit",
+        ] {
+            let mut p = profile(Some(json!(1800)));
+            p.as_object_mut().expect("object").remove(name);
+            let error = Parameters::new(p).err().expect("refused").to_string();
+            assert_eq!(error, format!("missing or invalid parameter {name}"));
+        }
+        let stated = |value: Value| {
+            let mut p = profile(Some(json!(1800)));
+            p["operator_ceiling_override"] = value;
+            Parameters::new(p)
+        };
+        let at = |hours: i64| {
+            let time = chrono::Utc::now() + chrono::TimeDelta::hours(hours);
+            time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        let value = |hours| json!({"principal":"operator-a","incident":"inc-1","until":at(hours)});
+        let open = stated(value(23)).expect("valid");
+        assert_eq!(open.ceiling_override("operator-a"), Some("inc-1"));
+        assert_eq!(open.ceiling_override("operator-b"), None);
+        let ended = stated(value(-1)).expect("an ended override does not stop a start");
+        assert_eq!(ended.ceiling_override("operator-a"), None);
+        let mut unnamed = value(1);
+        unnamed["incident"] = json!("has space");
+        for bad in [
+            value(25),
+            unnamed,
+            json!({"principal":"operator-a"}),
+            json!(true),
+        ] {
+            assert!(stated(bad.clone()).is_err(), "{bad}");
         }
     }
 }

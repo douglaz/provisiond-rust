@@ -4,7 +4,7 @@ import json
 
 from harness import eventually
 from w6_extension import buy
-from workflow import http
+from workflow import http, trace_events
 
 ACCOUNT = '/v1/provider-accounts/sim-a'
 RECORD, READ = ACCOUNT + '/actions/record-billing', ACCOUNT + '/billing'
@@ -59,6 +59,10 @@ def recording(w):
         after = rows(), receipts()
         assert [len(a) - len(b) for a, b in zip(after, before)] == [stored, stored], (key, before, after)
         assert after[1].keys() - before[1].keys() == ({key} if stored else set())
+        # SEC-32 (D-131): the change that stands without a reply left its record before the COMMIT.
+        dead = [c for c in w.children if getattr(c, 'name', None) == 'api'][-2]
+        last = [e for e in trace_events(dead.log) if e.get('verb') == 'record-billing'][-1:]
+        assert (last != [] and last[0]['event'] == 'audit_before_commit') == bool(stored), last
 
     def lost_reply(key, body):
         # The row and its receipt commit together or not at all.

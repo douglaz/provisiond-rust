@@ -167,8 +167,56 @@ def resolution_ceiling(w):
     w.restart_api(dict(PARAMETERS,operator_resolution_limit=2,ceiling_seconds=86400))
     assert operator(w,path(pairs[0][1]),body,'repair-ceiling-first')==first
     operator(w,path(pairs[3][1]),body,'repair-ceiling-exhausted',status=429)
+    operator_ceilings(w,path(pairs[3][1]),body)
     authority.write_text(original)
     w.restart_api()
+
+
+def operator_ceilings(w,path,body):
+    """CNF-253, SEC-39: the other verbs' own limits, then the stated override and its record. The caller
+    has spent both of operator-a's resolutions; `path` names one more."""
+    from w6 import create,operator
+    limits=dict(PARAMETERS,operator_resolution_limit=2,operator_retry_limit=1,operator_keep_limit=1,
+                operator_account_status_limit=1,operator_billing_limit=1,ceiling_seconds=86400)
+    w.restart_api(limits)
+    observed=w.h.sql("SELECT provisiond.wire_time(clock_timestamp())")
+    _,_,machine=create(w,'operator-ceilings')
+    # Four episodes that wait for an operator: two for each verb.
+    ids=[w.h.sql(f"INSERT INTO provisiond.episodes(machine_id,key,reasons,state) VALUES('{machine}','ceiling-{n}','[\"exhausted\"]','stalled') RETURNING id").splitlines()[0] for n in range(4)]
+    billing=lambda n:dict(kind='payment',currency='USD',amount_minor=1,provider_ref=f'ceiling-{n}',billing_period=None,occurred_at=observed,voids_row_id=None,operator_ref='ceiling')
+    status=lambda n:dict(status='healthy',observed_at=observed,operator_ref=f'ceiling-{n}')
+    calls={'operator_retries':[(f'/v1/episodes/{i}/actions/retry',dict(reason='ceiling')) for i in ids[:2]],
+           'operator_keeps':[(f'/v1/episodes/{i}/actions/keep',dict(operator_ref='ceiling')) for i in ids[2:]],
+           'operator_account_statuses':[('/v1/provider-accounts/sim-a/actions/record-status',status(n)) for n in (1,2)],
+           'operator_billing_records':[('/v1/provider-accounts/sim-a/actions/record-billing',billing(n)) for n in (1,2)]}
+    tables=('operations','episodes','provider_account_status','provider_billing','idempotency_records','ceiling_counters')
+    state=lambda:{t:w.h.sql(f'SELECT md5(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text)::text) FROM provisiond.{t} t') for t in tables}
+    for ceiling,((first,sent),(second,again)) in calls.items():
+        reply=operator(w,first,sent,ceiling+'-first')
+        before=state()
+        assert operator(w,first,sent,ceiling+'-first')==reply,'a replay spends nothing'
+        refusal=operator(w,second,again,ceiling+'-second',status=429)['error']
+        assert refusal['kind']=='ceiling_exceeded' and refusal['details'].pop('retry_after_ms')>0
+        assert refusal['details']==dict(ceiling=ceiling,limit=1,interval_seconds=86400),refusal
+        assert state()==before,'the refusal comes before every write'
+    calls['operator_resolutions']=[None,(path,body)]
+    until=w.h.sql("SELECT provisiond.wire_time(clock_timestamp()+interval '1 hour')")
+    principal=json.loads((w.h.root/'operator-authority.json').read_text())[0]['principal']
+    w.restart_api(dict(limits,operator_ceiling_override=dict(principal=principal,incident='incident-7',until=until)))
+    started=w.events('api','operator_ceiling_override')
+    assert [(e['principal'],e['incident'],e['open']) for e in started]==[(principal,'incident-7',True)],started
+    for ceiling,(_,(target,sent)) in calls.items():
+        operator(w,target,sent,ceiling+'-second')
+        event=[e for e in w.events('api','operator_decision') if e['outcome']=='acknowledged'][-1]
+        limit=2 if ceiling=='operator_resolutions' else 1
+        assert event['ceiling_override']==dict(incident='incident-7',ceiling=ceiling,limit=limit,used=limit+1),event
+        assert event['principal']==principal and event['target'] in target and event['reason'],event
+    w.h.event('w6_operator_ceilings',verbs=sorted(calls),override=started)
+    # The override is one principal's; the other keeps its own limits.
+    extra=dict(status(3));w.restart_api(dict(limits,operator_ceiling_override=dict(principal=principal,incident='incident-7',until=until)))
+    account='/v1/provider-accounts/sim-a/actions/record-status'
+    operator(w,account,extra,'other-first',token=w.operator_tokens[1])
+    operator(w,account,extra,'other-second',token=w.operator_tokens[1],status=429)
 
 
 def watch_sends(w):
@@ -382,7 +430,7 @@ def legacy_cleanup(w):
 
 
 def operator_events(w):
-    """SEC-32/39: intent, acknowledgment and replay are separate observations."""
+    """SEC-32/39: acknowledgment, uncertainty and replay are separate outcomes."""
     from w6 import operator,create,operation_state
     _,op=marked(w,'repair-events');w.start_engine();w.stop_engine()
     body={'resolution':'abandoned','operator_ref':'safe-evidence-reference'}
@@ -408,17 +456,40 @@ def operator_events(w):
         finally:gate.release();statement.release()
     operator(w,f'/v1/operations/{lost_op}/actions/resolve',body,'repair-event-lost-key')
     observed=[e for e in w.events('api','operator_decision') if e['target']==lost_op]
-    assert [e['outcome'] for e in observed]==['intent','uncertain','intent','replayed']
+    assert [e['outcome'] for e in observed]==['uncertain','replayed']
     assert operation_state(w,lost_op)==before
     w.h.event('w6_operator_commit_reply_lost',operation=lost_op,events=observed,state=before)
     # Existing episode lifecycle drives both verbs; verify their real events.
     from w6 import episodes
     episodes(w,'-audit')
+    unwritten_record(w)
     verbs={e.get('verb') for e in w.events('api','operator_decision') if e.get('outcome')=='acknowledged'}
     assert {'resolve','retry','keep'}<=verbs
     for e in w.events('api','operator_decision'):
         if e['verb']=='retry' and e['outcome']=='acknowledged':
             assert w.h.sql(f"SELECT requested_by='operator' AND episode_id='{e['target']}' FROM provisiond.operations WHERE id='{e['operation_id']}'")=='t'
+
+
+def unwritten_record(w):
+    """SEC-32, D-131: with an output that takes nothing, no change is made on either listener. Reads go on."""
+    from w4_regressions import funded
+    from w6 import operator
+    t=funded(w,'unwritten-record');_,op=marked(w,'unwritten-record-op');w.start_engine();w.stop_engine()
+    state=lambda:w.h.sql("SELECT (SELECT count(*) FROM provisiond.deposits)||':'||(SELECT count(*) FROM provisiond.idempotency_records)||':'||(SELECT count(*) FROM provisiond.tenants)||':'||(SELECT string_agg(status,',' ORDER BY id) FROM provisiond.operations)")
+    before=state();w.stop_api()
+    w.api=w.start('api',w.api_env(),output=Path('/dev/full'))
+    def balance():
+        try:return http(w.h.ports[4],'GET','/v1/balance',None,t['spending_token'])[0]
+        except OSError:return None
+    eventually(lambda:balance()==200)
+    deposit=lambda:http(w.h.ports[4],'POST','/v1/deposits',dict(amount_sats=500),t['spending_token'],'unwritten-deposit')
+    path,body=f'/v1/operations/{op}/actions/resolve',dict(resolution='abandoned',operator_ref='unwritten')
+    refused=[deposit(),http(w.h.ports[7],'POST',path,body,w.operator_tokens[0],'unwritten-resolve')]
+    assert [(r[0],r[1]['error']['kind'],r[1]['error']['retryable']) for r in refused]==[(500,'internal',True)]*2,refused
+    assert balance()==200 and state()==before,'a change without its record is rolled back'
+    w.h.event('w6_unwritten_record',replies=refused,state=before)
+    w.restart_api()
+    assert deposit()[0]==200 and operator(w,path,body,'unwritten-resolve')['status']=='failed'
 
 
 def delete_validation(w):

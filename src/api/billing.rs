@@ -23,7 +23,7 @@ fn billing_period(value: &str) -> bool {
 
 /// An opaque reference: no spaces, names or contact strings (`WIR-50`'s constraint).
 pub(super) fn reference(value: &Value) -> bool {
-    value.as_str().is_some_and(super::operator::opaque)
+    value.as_str().is_some_and(wire::opaque)
 }
 
 const FIELDS: [&str; 8] = [
@@ -176,38 +176,37 @@ impl State {
         principal: &str,
         account: &str,
     ) -> Result<(u16, Value)> {
-        // SEC-32/39: the authenticated intent and the observed outcome, without amounts.
+        // SEC-32/39: the decision and its observed outcome, without amounts.
         let body = wire::parse(&r.body).ok();
         let field = |name: &str| body.as_ref().map_or(Value::Null, |b| b[name].clone());
-        let audit = json!({"event":"operator_decision","correlation_id":correlation,
-            "principal":principal,"tenant":null,"admin_override":null,"target":account,
-            "target_kind":"provider_account","verb":"record-billing",
-            "reason":field("operator_ref").as_str().filter(|r| super::operator::opaque(r)),
-            "billing_kind":field("kind").as_str().filter(|k| matches!(*k, "invoice" | "payment" | "void")),
-            "currency":field("currency").as_str().filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()))});
-        let mut intent = audit.clone();
-        intent["outcome"] = json!("intent");
-        (self.trace)(intent);
+        let mut event = super::operator::account_decision(
+            correlation,
+            principal,
+            account,
+            "record-billing",
+            &field("operator_ref"),
+        );
+        event["billing_kind"] = json!(
+            field("kind")
+                .as_str()
+                .filter(|k| matches!(*k, "invoice" | "payment" | "void"))
+        );
+        event["currency"] = json!(
+            field("currency")
+                .as_str()
+                .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()))
+        );
         let mut outcome = "refused";
         let result = async {
-            let key = super::operator::idempotency_key(r)?;
+            super::operator::idempotency_key(r)?;
             self.configured_account(account).await?;
             let body = wire::parse(&r.body)?;
             validate(&body)?;
-            self.record_billing_transaction(r, principal, account, key, &body, &mut outcome)
+            self.record_billing_transaction(r, principal, account, &body, &mut event, &mut outcome)
                 .await
         }
         .await;
-        let mut event = audit;
-        event["outcome"] = json!(outcome);
-        event["error_kind"] = json!(
-            result
-                .as_ref()
-                .err()
-                .and_then(|error| error.downcast_ref::<Error>())
-                .map(|error| error.0["kind"].clone())
-        );
-        (self.trace)(event);
+        self.decided(event, outcome, &result);
         result
     }
 
@@ -216,10 +215,11 @@ impl State {
         r: &Request,
         principal: &str,
         account: &str,
-        key: &str,
         body: &Value,
+        event: &mut Value,
         outcome: &mut &'static str,
     ) -> Result<(u16, Value)> {
+        let key = super::operator::idempotency_key(r)?;
         let fingerprint = wire::fingerprint(&r.method, &r.target, body);
         let component = self.store.component();
         let mut tx = component.begin().await?;
@@ -230,17 +230,14 @@ impl State {
             *outcome = "replayed";
             return Ok(response);
         }
+        self.operator_ceiling(&mut tx, principal, "record-billing", event)
+            .await?;
         let recorded = billing::record(&mut tx, account, body, self.p.held_sats()).await?;
         let response = json!({"row":recorded.row,"true_up_minor":recorded.true_up});
         let id = recorded.id;
         // STO-35: the row and the exact result receipt commit together.
         tx.rows("INSERT INTO provisiond.idempotency_records(scope_kind,scope_id,key,fingerprint,resource_kind,resource_id,status,response_body,expires_at) VALUES('operator',$1,$2,$3,'provider_billing',$4::text::uuid,200,$5::text::jsonb,transaction_timestamp()+$6::bigint*interval '1 second') RETURNING resource_id",&[&principal,&key,&fingerprint,&id,&response.to_string(),&self.p.n("receipt_seconds")]).await?;
-        *outcome = "uncertain";
-        ensure!(
-            component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
-            "billing record unacknowledged; resend same key"
-        );
-        *outcome = "acknowledged";
+        self.commit_decision(&component, tx, event, outcome).await?;
         Ok((200, response))
     }
 }

@@ -17,6 +17,8 @@ RATES=dict(sources=[],staleness_seconds=3600,deviation_band_bps=500,cadence_seco
 PARAMETERS=dict(activation_sats=100,deposit_seconds=3600,finality_seconds=600,tenant_seconds=10800,
  pending_limit=64,admission_delay_ms=50,admission_validity_seconds=60,admission_capacity=256,
  source_concurrency=2,rate_interval_ms=1000,read_limit=1000,write_limit=1000,created_limit=100,
+ destroyed_limit=100,operator_resolution_limit=100,operator_retry_limit=100,operator_keep_limit=100,
+ operator_account_status_limit=100,operator_billing_limit=100,
  spend_limit=1000000,ceiling_seconds=3600,retention_seconds=86400,receipt_seconds=86400,
  listing_age_seconds=3600,listing_refresh_seconds=1800,account_sweep_seconds=1,rederivation_seconds=3600,rates=RATES,lightning_floor_sats=1,onchain_floor_sats=20,confirmation_depth=2)
 
@@ -97,6 +99,30 @@ def records_once(w):
     assert ids and len(ids)==len(set(ids)) and set(ids)<=access,('one audit record per request',len(ids),len(set(ids)))
 
 
+def audit_trail(w):
+    """SEC-32 (D-131), CNF-61: over every API process of the run, each changing request that was answered
+    with success left one record, and each record of a landed change follows the same record written
+    before its COMMIT."""
+    named=('correlation_id','principal','tenant','admin_override','verb','operation_id','operation_kind','machine_id')
+    landed=answered=0
+    for p in [c for c in w.children if getattr(c,'name',None)=='api']:
+        ahead,records={},{}
+        for e in trace_events(p.log):
+            kind,id=e.get('event'),e.get('correlation_id')
+            if kind=='audit_before_commit':ahead.setdefault(id,[]).append(e)
+            elif kind in ('customer_audit','operator_decision'):
+                assert named[1:]==tuple(k for k in named[1:] if k in e),('a record names every field',e)
+                records[id]=records.get(id,0)+1
+                if e['outcome'] in ('accepted','succeeded','acknowledged'):
+                    first=ahead.get(id) and ahead[id].pop(0)
+                    assert first and first['record']==kind and all(first[k]==e[k] for k in named),('no record before the COMMIT',e,first)
+                    landed+=1
+            elif kind=='http_response' and e['method'] not in ('GET','OPTIONS') and e['status']<400 and e['path']!='/v1/enrol/token':
+                assert records.get(id),('a changing request without a record',e)
+                records[id]-=1;answered+=1
+    w.h.event('audit_trail_observed',landed=landed,answered=answered)
+
+
 def secrets_unprinted(w,secrets):
     """SEC-3/DOM-6 (D-83): no secret of the run in any line any API process printed, nor in the
     audit records; reported by position only, never by value."""
@@ -171,7 +197,7 @@ class Workflow:
         log.close();err.close();h.extra.append(p);self.children.append(p)
         eventually(lambda:(h.root/(kind+'.stdout')).read_text())
         return p
-    def start(self,name,extra=None):
+    def start(self,name,extra=None,output=None):
         assert not self.quiesced or self.defect=='w7_no_ack' and not self.default_build, 'STO-54 component restart prevented by local deployment fence'
         h=self.h
         if name=='api':
@@ -185,7 +211,8 @@ class Workflow:
         if name=='engine':extra={'PROVISIOND_LOCAL_PARAMETERS':str(self.parameters),**(extra or {})}
         count=sum(1 for c in self.children if getattr(c,'name',None)==name)
         log=h.root/f'{name}-{count}.stdout';err=h.root/f'{name}-{count}.stderr'
-        with log.open('w') as out,err.open('w') as errors:
+        log.touch()
+        with (output or log).open('w') as out,err.open('w') as errors:
             p=subprocess.Popen([str(h.target/'debug'/name)],env={**h.env,**environment(h),**(extra or {})},stdout=out,stderr=errors,text=True)
         p.name=name;p.log=log;p.error=err;self.children.append(p);h.extra.append(p)
         return p
@@ -209,10 +236,12 @@ class Workflow:
         self.parameters.write_text(json.dumps(parameters or PARAMETERS))
         self.h.event('api_parameters_applied',parameters=parameters or PARAMETERS)
         self.launch_api()
+    def api_env(self):
+        return dict(**self.operator_env,PROVISIOND_API_LISTEN=f'{LOOPBACK}:{self.h.ports[4]}',PROVISIOND_RAIL_SIMULATOR=f'{LOOPBACK}:{self.h.ports[6]}',PROVISIOND_LOCAL_PARAMETERS=str(self.parameters),PROVISIOND_TEST_CONTROL=str(self.control))
     def launch_api(self):
         # STO-7 (D-119): every start is a single attempt. A startup checkout
         # refusal fails the case; the failed start is recorded first.
-        self.api=self.start('api',dict(**self.operator_env,PROVISIOND_API_LISTEN=f'{LOOPBACK}:{self.h.ports[4]}',PROVISIOND_RAIL_SIMULATOR=f'{LOOPBACK}:{self.h.ports[6]}',PROVISIOND_LOCAL_PARAMETERS=str(self.parameters),PROVISIOND_TEST_CONTROL=str(self.control)))
+        self.api=self.start('api',self.api_env())
         eventually(lambda:'api_listening' in self.api.log.read_text() or self.api.poll() is not None)
         if self.api.poll() is None:return
         deployment_exit(self.h,'api',self.api)
@@ -377,6 +406,7 @@ class Workflow:
                 raise
         assert all(p.poll() is not None for p in self.children)
         self.reserve_api_ports()
+        if not self.defect:audit_trail(self)
         selected={'api_listening','api_stopping','api_tasks_finished','api_background_task_failed','api_request_task_failed','http_business_begin','http_response','dispatch_step','dispatch_step_held','dispatch_license_acknowledged','provider_verified','execute_returned','settlement_finished','external_entry','rail_credit_acknowledged','rail_observation_processed','activation_without_healthy_assignment','whole_transaction_retry','generation_checked','worker_zero_row','destination_read','destination_exposed','token_request_held','token_issued','token_request_abandoned','funding_held','preflight_read_retry','preflight_read_exhausted'}
         selected.update({'claim_precommit_retry','test_commit_checkout','http_handler_cancelled','http_response_held','http_reply_lost','test_stop_requested','test_record_snapshot','test_later_stop_requested','test_dispatch_paused','engine_superseded','defect_provider_retry','defect_checkout_released','session_admitted','commit_classified','startup_lock_acquired','startup_lock_lost','claim_attempt_started','claim_registered','stop_record_started','stop_record_finished','commit_possible_dispatch','commit_owner_completed','engine_fatal'})
         selected.update({'recovery_startup_decision','recovery_loss_report','recovery_step_acknowledged','recovery_quarantine_prepared','recovery_watch_set_derived','restart_pass_complete','generation_advanced','delete_decision','account_pass_complete','unrecorded_provider_resource'})

@@ -8710,7 +8710,16 @@ none of the forbidden module edges, apart from building a transaction outside `s
   outside `store`. Nothing passes because the tool failed to understand it. A second database client
   is the one way to open a transaction that only this check refuses: the package has one dependency
   list, and `store` cannot be a crate of its own while `ledger` and `engine` add methods to its types.
-- **The audit record** (`SEC-32`). The record of a changing request is written to the journal before
-  its COMMIT is sent, with the outcome `commit_sent`, and the request does not commit if that write
-  cannot be confirmed. The outcome follows after the reply is known. A crash in between leaves the
-  first line, which names the request, so no committed change is without a record.
+- **The audit record** (`SEC-32`). The record of a changing request is written before its COMMIT is
+  sent, as `audit_before_commit`, and the request does not commit if that write is not confirmed
+  within 500 ms (the store ends a transaction idle for one second). The one `customer_audit` or
+  `operator_decision` line follows with the observed outcome. A crash in between leaves the first
+  line, so no committed change is without a record. An output that takes nothing therefore stops
+  every change and no read. Losing what the operating system had accepted when the whole machine
+  stops is the journal's own durability, which this program does not control.
+- **Operator ceilings** (`SEC-39`, `API-7` step 5c). Each verb that writes spends its own ceiling:
+  resolve, retry, keep, record-status, record-billing. The limits are stated parameters with no
+  default; `destroyed_limit` loses its default too. The override path is a parameter as well,
+  `operator_ceiling_override`: one principal, one incident reference and an end within a day. It is
+  not a request field, because "a ceiling is something the caller cannot set for itself". Uses under
+  it are still counted, and the event of each one past the limit carries `ceiling_override`.

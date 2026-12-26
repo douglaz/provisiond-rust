@@ -209,9 +209,6 @@ fn operator_route(method: &str, path: &str) -> bool {
 }
 impl State {
     fn rate(&self, principal: &str, write: bool) -> Result<()> {
-        self.rate_allowance(principal, write, true)
-    }
-    fn rate_allowance(&self, principal: &str, write: bool, consume: bool) -> Result<()> {
         let mut rates = self.rates.lock().expect("rates");
         let interval = Duration::from_millis(self.p.n("rate_interval_ms") as u64);
         rates.retain(|_, (start, _)| start.elapsed() < interval);
@@ -230,9 +227,7 @@ impl State {
         if entry.1 >= limit {
             return Err(Error::new("rate_limited","request pacing",true,json!({"retry_after_ms":(interval-entry.0.elapsed().min(interval)).as_millis().max(1) as u64})).into());
         }
-        if consume {
-            entry.1 += 1;
-        }
+        entry.1 += 1;
         Ok(())
     }
     async fn authenticate(&self, r: &Request) -> Result<Value> {
@@ -262,7 +257,13 @@ impl State {
     }
     /// API-56/WIR-38/API-7: recovery-only maintenance, serialized per tenant.
     /// No response containing a live bearer is retained for replay.
-    async fn revoke(&self, r: &Request, source: IpAddr, audit: &Audit) -> Result<(u16, Value)> {
+    async fn revoke(
+        &self,
+        r: &Request,
+        source: IpAddr,
+        correlation: &str,
+        audit: &Audit,
+    ) -> Result<(u16, Value)> {
         let token = r
             .headers
             .get("authorization")
@@ -342,14 +343,8 @@ impl State {
         let generation: i64 = row.get(0);
         let revoked_at: String = row.get(1);
         tx.rows("INSERT INTO provisiond.credential_replacements(tenant_id,key,fingerprint) VALUES($1,$2,$3) RETURNING key", &[&id,&key,&fingerprint]).await?;
-        let receipt = component.commit(tx)?;
-        audit.stage(Stage::CommitSent);
-        let committed = receipt.wait().await?;
-        audit.committed(&committed);
-        ensure!(
-            committed == CommitOutcome::Acknowledged,
-            "credential replacement unacknowledged; use recovery credential with a fresh key"
-        );
+        self.commit_request(&component, tx, audit, correlation)
+            .await?;
         Ok((
             200,
             json!({"spending_token":replacement,"credential_generation":generation,"revoked_at":revoked_at}),
@@ -537,13 +532,11 @@ impl State {
             .await?;
             tx.rows("INSERT INTO provisiond.tenants(id,credential_digest,recovery_digest,status) VALUES($1,$2,$3,'pending') RETURNING id",&[&id,&wire::digest(spending.as_bytes()),&wire::digest(recovery.as_bytes())]).await?;
             tx.rows("INSERT INTO provisiond.enrolments(handle,tenant_id,expires_at) VALUES($1::text::uuid,$2,$3::text::timestamptz) RETURNING handle",&[&handle,&id,&auth::time(expiry)]).await?;
-            ensure!(
-                component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
-                "enrolment unacknowledged"
-            );
-            // SEC-32 (D-83): only a signup whose handler succeeded is recorded, naming the
-            // tenant it created; there is no caller identity yet.
+            // SEC-32 (D-83): a signup is recorded once it writes, naming the tenant it creates;
+            // there is no caller identity yet.
             audit.signup(&id);
+            self.commit_request(&component, tx, audit, correlation)
+                .await?;
             // API-37/55, WIR-12: store_both_secrets is the pinned fixture's text,
             // which the implemented recovery route (API-56) makes true (D-82).
             return Ok((
@@ -567,7 +560,7 @@ impl State {
             return Err(Error::missing().into());
         }
         if path == "/v1/recovery/revoke" && r.method == "POST" {
-            return self.revoke(r, source, audit).await;
+            return self.revoke(r, source, correlation, audit).await;
         }
         // API-3/29/50: identify valid callers through the ordinary checked read
         // before consulting the failed-auth source allowance. That allowance
@@ -754,14 +747,8 @@ impl State {
         {
             audit.operation(operation);
         }
-        let receipt = component.commit(tx)?;
-        audit.stage(Stage::CommitSent);
-        let committed = receipt.wait().await?;
-        audit.committed(&committed);
-        ensure!(
-            committed == CommitOutcome::Acknowledged,
-            "HTTP write unacknowledged; resend same key"
-        );
+        self.commit_request(&component, tx, audit, correlation)
+            .await?;
         if path == "/v1/deposits" {
             return self
                 .receipt(id, key, &fingerprint, None)
@@ -838,7 +825,7 @@ impl State {
         amount: i64,
         limit: i64,
         write: bool,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let interval = self.p.n("ceiling_seconds");
         let start = auth::now() / interval * interval;
         let used:i64=tx.rows("SELECT COALESCE((SELECT used FROM provisiond.ceiling_counters WHERE principal=$1 AND ceiling=$2 AND interval_start=$3),0)",&[&tenant,&name,&start]).await?[0].get(0);
@@ -859,11 +846,9 @@ impl State {
         }
         if write {
             let rows=tx.rows("INSERT INTO provisiond.ceiling_counters(principal,ceiling,interval_start,used) VALUES($1,$2,$3,$4) ON CONFLICT(principal,ceiling,interval_start) DO UPDATE SET used=provisiond.ceiling_counters.used+EXCLUDED.used WHERE provisiond.ceiling_counters.used+EXCLUDED.used<=$5 RETURNING used",&[&tenant,&name,&start,&amount,&limit]).await?;
-            if rows.is_empty() {
-                return Err(error().into());
-            }
+            return Ok(rows.first().ok_or_else(error)?.get(0));
         }
-        Ok(())
+        Ok(used)
     }
     async fn create(
         &self,
@@ -1426,6 +1411,19 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     let operators = operator::Authority::load()?;
     if let Some(authority) = &operators {
         authority.exclude_customer_credentials(&store).await?;
+    }
+    // SEC-39 (D-131): an open override is announced at each start, and names a principal that exists.
+    if let Some(stated) = p.value.get("operator_ceiling_override") {
+        let principal = stated["principal"].as_str().context("override principal")?;
+        ensure!(
+            operators.as_ref().is_some_and(|a| a.names(principal)),
+            "operator_ceiling_override names no operator principal"
+        );
+        trace(
+            json!({"event":"operator_ceiling_override","principal":principal,
+            "incident":stated["incident"],"until":stated["until"],
+            "open":p.ceiling_override(principal).is_some()}),
+        );
     }
     let descriptors=store.value("SELECT COALESCE(jsonb_object_agg(account,descriptor),'{}'::jsonb)::text FROM provisiond.provider_accounts",&[]).await?;
     let catalog = descriptors
