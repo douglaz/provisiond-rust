@@ -103,7 +103,7 @@ condition has cleared. The operator verbs that attribute a deposit
 (`POST /v1/deposits/{id}/actions/attribute`) and suspend or resume a tenant
 (`POST /v1/tenants/{id}/actions/suspend` and `.../resume`) are hidden from customers and
 answer `unsupported` on the operator listener: they are not implemented. The [runbook](runbook.md) covers the loopback stack; the
-[rate-feed proposal](rate-feed-proposal.md) is unbuilt.
+[rate-feed proposal](rate-feed-proposal.md) is unbuilt: no real exchange-rate source exists.
 [D-114](decisions.md#d-114-operator-billing-payables-and-reconciliation-alarms).
 
 ## What exists
@@ -408,10 +408,11 @@ The first-unit debit reference exists only for a nonzero customer debit; paid-fi
 protected runway projections are implemented. If the current currency rate is unavailable, accepted
 settlement and the eligible seed still commit; runway re-derivation stops and the new machine's
 runway/rate/protection fields stay null until a rate returns, when the engine derives the date. A machine
-whose date has passed is cancelled ([D-127](decisions.md#d-127-the-end-of-a-runway)). General background
-re-derivation after a rate change and rate construction remain deferred. W6 implements re-derivation for delete
-decisions and keep, reached exit increments and late attach. Rate fixtures are controlled inputs,
-not a real market feed.
+whose date has passed is cancelled ([D-127](decisions.md#d-127-the-end-of-a-runway)). The engine derives every
+live machine's date again on a stated interval, so it follows the rate. The rate comes from a window over
+accepted observations, and an outage has a start, an end and a bound that cancels
+([D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate)). The only source is a simulator in test
+builds. An ordinary build has no source, so it has no rate and sells nothing in a billed currency.
 
 `tests/postgres/workflow.py` owns the disclosed local parameter fixture: activation 100 sats, a 3600 s
 deposit, 600 s finality allowance, 10800 s pending lifetime, 64 pending tenants, a 50 ms admission delay,
@@ -507,8 +508,7 @@ Caller deletion preserves meter evidence and closes only an existing outage. The
 billable attachment rows. The OPS-15 summary lists quarantined machines and reports the
 stored halt, with an explicit `none` for each empty entry.
 The same increment function serves the periodic meter, which charges each billable machine at its
-account's stated `meter_seconds` ([D-126](decisions.md#d-126-the-periodic-meter)). There is no real
-rate estimator.
+account's stated `meter_seconds` ([D-126](decisions.md#d-126-the-periodic-meter)).
 
 Optional environment-provisioned static operator authority runs on a separate loopback listener,
 without customer CORS. Only supported per-kind resolutions, operation list/detail, episode list/detail,
@@ -519,7 +519,7 @@ W7 supplies continuation, restore grace and exception suppression for establishe
 Unsupported legacy incidents still refuse startup. Suspension fan-out, scheduled
 cancellation, surviving attachments, other mutations and import/rescue remain `not run`, owned by
 deferred follow-on work. With no rate, a cancellation waits before its fence and tries again each second (OPS-41 step 4).
-The bound on that wait (step 5) is not built. Production D-6 policy remains open and local saturation/recovery implementation is W8.
+At the outage's bound it goes on without a rate (step 5, [D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate)). Production D-6 policy remains open and local saturation/recovery implementation is W8.
 The [W11 exposure worksheet](exposure.md#decisions-for-the-operator) records the fleet limit and admission stop rule, with escalation ownership and acceptable exposure still open.
 W9 and any real pilot still require authorization. Known P2/P3 and preexisting limits are retained in the W6 report.
 
@@ -572,8 +572,7 @@ The retired identity supplies the actual kind and machine for strict validation 
 audit events independently of any prior operator receipt. The two additional real-service arms
 cover normally completed customer creates and deletes with only tenant receipts: cross-target
 key mismatches stay 409 after actual retirement, wrong-kind bodies stay invalid_request, and
-a fresh key cannot mutate a retired identity. General rate construction and the
-bound on a no-rate wait (OPS-41 step 5) remain outside this reached caller-delete path.
+a fresh key cannot mutate a retired identity.
 
 
 ## Recovery incident subset
@@ -607,9 +606,8 @@ external effects remain operator-owned. Unrecorded machines are reported per acc
 
 The wall-clock freeze and incident lifetime are separate. System exposure-reducing attempts read
 the live claim gate before funding or suspension/retry exemptions; caller deletion remains usable.
-Only unfunded rate-present system decisions reach paused grace. Fixture rate inputs atomically
-retain stamps used by current reads, exit spans and recovery grace; no second independent history
-is fed by recovery tests. This is not a production median/quorum estimator. Close reads current
+Only unfunded rate-present system decisions reach paused grace. One stamped history of observations
+serves current reads, exit spans, outages and recovery grace. Close reads current
 machine disposition, every waiting parent, the second account pass and each currency's remaining
 grace. Settled parents can retire while their incident disposition and operation identity survive.
 
@@ -636,7 +634,7 @@ pvr-kin script sends one busy request and one paced resend, then a separate used
 no automatic HTTP retry loop.
 CNF-295's different-person and before-first-customer-payment obligations remain operator-owned
 `not run`. Suspension fan-out, scheduled
-cancellation, OPS-41 step 5, production alarms/fencing and W9 remain deferred. W8 completed validation
+cancellation, production alarms/fencing and W9 remain deferred. W8 completed validation
 and its separate focused W5 result are stated below. W11 supplies the local worksheet and no accepted pilot limits.
 
 Recovery CLI actions return one result row on stdout; diagnostics are quiet by default and can be

@@ -428,6 +428,8 @@ the next pass, is a new episode with a new `episode_id`.
 | `spend_window_ceiling` | A pay-first invoice was refused because it would cross the UTC day or month ceiling (`details.reason`). | Nothing was paid. Decide whether the order should proceed in the next window or be resolved `abandoned`. Change a ceiling only by a reviewed configuration change. |
 | `unowned_provider_key` | A complete account pass found a temporary key the store binds to no operation (`details.provider_account`, `details.registration`, `details.tag`, `details.fingerprint`): a tag alone, a fingerprint-only provider, a lost registration reply or a pruned operation row. The sweep never deletes it. | Check whether the key is still needed, for example by a live machine or an operator. Remove it at the provider by hand if it is not; the episode clears at the next complete pass that no longer lists it. |
 | `meter_late` | The usage meter of an account's machines is more than one cadence behind an increment that fell due (LDG-37). `details` has the account, its `cadence_seconds`, how many machines were behind and the oldest due time. Usage is not lost: the next pass charges the whole span, up to each machine's commitment. Past the commitment the cost is ours. An engine that was stopped for longer than two cadences writes this when it starts. | After a planned stop, none. Otherwise check that the engine runs and its passes complete (`meter_pass_complete`), then the database load. If it comes back, state a longer cadence. See [Metering cadence](#metering-cadence). |
+| `rate_outage` | A billing currency has no rate (LDG-64). `details` has the currency, when the outage started, how many machines are priced in it and the earliest `deadline`. Customers are charged nothing in that time and we carry the provider's cost. Sales and extensions in the currency are refused. At the deadline every one of those machines is cancelled and its disk destroyed. A `started_at` of `null` means the store holds no observation of that currency: there is no deadline and nothing will be cancelled until a person acts. | Find why no pass accepts: see [The exchange rate](#the-exchange-rate). With no source configured this alarm is expected, and it is written once. Act before the deadline. |
+| `rate_source_excluded` | One source was left out of three or more passes in a row (LDG-60). `details` has the source, the currency, the first pass's time, the count, and the last reason: `silent` (no usable answer), `stale` (its price is older than the bound, or dated in the future) or `deviating` (outside the band around the median). | Compare the source with the others. The source set can only be changed in the configuration, with a restart. It clears when the source counts again. |
 | `provider_credential_refused` | The provider refused the credential this account uses (`details.provider_account`). One line for each account configured with it. The engine sends nothing more on them. It is not an episode: each refusal writes its own line, with its own `episode_id`. | [Replace the credential](#replace-a-refused-provider-credential). |
 | `unrecorded_provider_resource` | A complete account pass listed a billable machine that no `machines` row records (`details.provider_account`, `details.external_id`). It is never auto-attached. | Identify the machine at the provider. Attach it to a tenant only as an operator action, or delete it at the provider; the episode clears when a complete pass no longer lists it unrecorded. |
 
@@ -448,6 +450,51 @@ SELECT * FROM provisiond.meter_lateness;
 
 While a machine's currency has no rate, its mark still moves and the customer is charged nothing.
 The span is one `rate_outage` row in `provisiond.operator_deficiencies`, open until the rate returns.
+
+## The exchange rate
+
+The engine reads its sources once every `cadence_seconds`, leaves out the stale and the deviating ones,
+and accepts the median if at least `quorum` sources remain. The rate is the lower median of the accepted
+observations inside the window, worked out at that pass and stored with it. A pass below the quorum
+changes nothing. When the newest observation passes its bound there is no rate, with or without a pass.
+
+**No exchange-rate source is built.** The [proposal](rate-feed-proposal.md) for one is unsigned. With no
+source there is no rate, nothing priced in a billed currency is sold, and the engine says so at startup
+with `rate_sources_absent`.
+
+These are in the local parameters file. The engine reads them once, at startup, and refuses to start if one
+is missing. None has a default.
+
+| Parameter | Meaning | What a change does |
+|---|---|---|
+| `rederivation_seconds` | The longest a live machine's `runway_until` may go without being worked out again (PRV-13e). Give the [recovery](recovery.md) commands the same number as `PROVISIOND_RECOVERY_INTERVAL_SECONDS`: it is the length of the grace after a restore. | A longer interval reacts later to a rising rate, so more of a machine's reservation can be spent before it is cancelled |
+| `rates.sources` | The fixed source set (LDG-61): an odd number, three or more, or none | |
+| `rates.cadence_seconds` | Time between passes. A window must hold at least three of them. | |
+| `rates.staleness_seconds` | How old a source's price may be to count, and how long an accepted observation gives a rate (LDG-59) | Applies to observations accepted from then on. A longer bound does not bring an ended rate back. |
+| `rates.deviation_band_bps` | How far from the median a source may be, in hundredths of a percent (LDG-60) | |
+| `rates.currencies.<code>.window_seconds` | The length of the window (LDG-58) | Takes effect at the next accepting pass. A larger one never ends an outage by itself. |
+| `rates.currencies.<code>.quorum` | How many sources must remain, three or more | |
+| `rates.currencies.<code>.minor_scale`, `haircut_bps` | The currency's decimal places, and the conversion margin stored with each observation (LDG-4) | |
+
+How long an outage may last is `max_rate_outage_seconds` in each provider account's descriptor. Customers
+see it in every offer. All accounts must state the same value or the engine refuses to start. A new value
+moves the deadline of an outage already running, so lowering it can cancel machines at once.
+
+Change this value, and any part of a descriptor that sets a price such as `margin_bps`, with the API and the
+engine stopped. Each reads the descriptors once, at startup, while the solvency check and the deadlines read
+the stored row. An API that keeps running sells at the old margin.
+
+What the rate is, and when each machine would be cancelled:
+
+```sql
+SELECT currency, available, value FROM provisiond.current_rates;
+SELECT accepted_at, observed_at, source, rate_num, rate_den, window_rate_num, window_rate_den
+FROM provisiond.rate_observations WHERE currency = 'USD' ORDER BY acceptance_order DESC LIMIT 5;
+SELECT machine_id, deadline FROM provisiond.outage_deadlines ORDER BY deadline;
+SELECT currency, source, reason, passes, since FROM provisiond.rate_source_exclusions;
+```
+
+Never write to `provisiond.rate_observations`. Its rows decide what past time was charged.
 
 ## Profile parameters used here
 
