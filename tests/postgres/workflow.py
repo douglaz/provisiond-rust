@@ -167,7 +167,7 @@ def secrets_unprinted(w,secrets):
 
 
 class Workflow:
-    def __init__(self,h,defect=None,default_build=False,parameters=None,operator=False,*,drain_provider=False):
+    def __init__(self,h,defect=None,default_build=False,parameters=None,operator=False,*,drain_provider=False,holdings_sats=None):
         self.defect=defect
         self.default_build=default_build
         self.quiesced=False
@@ -204,6 +204,8 @@ class Workflow:
         h.sql("INSERT INTO provisiond.rates VALUES('USD','%s',true)"%json.dumps(self.rate))
         self.provider=self.simulator('provider',5)
         self.rail=self.simulator('rail',6)
+        if holdings_sats is not None:
+            self.rail_holdings(holdings_sats)
         self.provider_control(offers={'sim-a':[self.offer],'sim-b':[self.offer]})
         h.config['workflow']=dict(parameters=parameters or PARAMETERS,descriptor=self.descriptor,offer=self.offer,rate=self.rate,listeners=dict(api=h.ports[4],provider=h.ports[5],rail=h.ports[6]),test_build_features=[] if default_build else ['store-test-hooks'])
         self.builds={name:self.build_identity(h.target/'debug'/name,[] if default_build else ['store-test-hooks']) for name in ['api','engine','migrate','recovery']}
@@ -220,6 +222,11 @@ class Workflow:
             h.release_port(h.ports[7])
         h.release_port(h.ports[4])
         self.launch_api()
+    def rail_holdings(self, sats):
+        return http(self.h.ports[6], 'POST', '/control', dict(holdings=dict(
+            channels=dict(local_sats=0, encumbered_sats=0),
+            outputs=[dict(amount_sats=sats, confirmations=PARAMETERS['confirmation_depth'])])))
+
     def simulator(self,kind,offset):
         h=self.h;h.release_port(h.ports[offset]);root=h.root/kind;root.mkdir()
         log=(h.root/(kind+'.stdout')).open('w');err=(h.root/(kind+'.stderr')).open('w')

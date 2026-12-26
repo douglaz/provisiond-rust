@@ -693,6 +693,7 @@ pub(crate) const FACTS: &str = "jsonb_build_object(
     'unvalued_exposure',EXISTS(SELECT FROM provisiond.pay_first_open_exposures)
         OR EXISTS(SELECT FROM provisiond.cleanup_reports WHERE resource_kind<>'key'),
     'halt',(SELECT solvency_halt FROM provisiond.funding_health WHERE singleton),
+    'holdings',(SELECT to_jsonb(h) FROM provisiond.current_holdings h),
     'now',to_jsonb(statement_timestamp()))";
 
 impl Pool {

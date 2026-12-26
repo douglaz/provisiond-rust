@@ -38,7 +38,8 @@ class StoredVerdicts(unittest.TestCase):
             h.sql("UPDATE provisiond.provider_account_status SET status='terminated' WHERE provider_account='sim-b'")
             halt = 'SELECT solvency_halt FROM provisiond.funding_health WHERE singleton'
             h.sql('UPDATE provisiond.funding_health SET solvency_halt=true')
-            w.restart_api(dict(PARAMETERS, held_sats=0))
+            w.rail_holdings(0)
+            w.restart_api(dict(PARAMETERS, channel_balance_treatment='exclude_encumbered'))
             coverage = operator(w, '/v1/provider-accounts/sim-a/billing', method='GET')['coverage']
             self.assertEqual((coverage['required_sats'], coverage['omitted_currencies']), (0, []))
             self.assertFalse(coverage['complete'])
@@ -129,7 +130,8 @@ class StoredVerdicts(unittest.TestCase):
                      dict(kind='invoice', currency='USD', amount_minor=2, provider_ref='bill',
                           billing_period='2026-10', occurred_at='2026-10-31T01:00:00Z',
                           voids_row_id=None, operator_ref='bill'), 'restart-invoice')
-            w.restart_api(dict(PARAMETERS, held_sats=10))
+            w.rail_holdings(10)
+            w.restart_api(dict(PARAMETERS, channel_balance_treatment='exclude_encumbered'))
             w.start_engine()
             eventually(lambda: alarms(w, 'payables_headroom_shortfall'))
             self.assertEqual(h.sql(halt), 't')
@@ -137,7 +139,8 @@ class StoredVerdicts(unittest.TestCase):
             eventually(lambda: view()['lightning']['cancelled'])
             w.stop_engine()
             h.sql("UPDATE provisiond.rates SET available=false WHERE currency='USD'")
-            w.restart_api(dict(PARAMETERS, held_sats=24))
+            w.rail_holdings(24)
+            w.restart_api(dict(PARAMETERS, channel_balance_treatment='exclude_encumbered'))
 
             def refused(key):
                 error = w.request('POST', '/v1/deposits', dict(amount_sats=60), tenant, key, status=503)['error']

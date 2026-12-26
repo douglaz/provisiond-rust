@@ -1371,6 +1371,8 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         operators,
     });
     funding::recover(store.clone(), &p, rail_address).await?;
+    let funding_store = Arc::new(store.periodic()?);
+    funding::refresh_holdings(&funding_store.component(), rail_address, &p).await?;
     let operator_listener = if let Some(authority) = &state.operators {
         Some(TcpListener::bind(authority.address).await?)
     } else {
@@ -1388,7 +1390,7 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         retry_queue,
     ));
     let mut funding = tokio::spawn(funding::watch(
-        Arc::new(store.periodic()?),
+        funding_store,
         p,
         rail_address,
         batches.clone(),

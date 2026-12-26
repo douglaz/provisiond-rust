@@ -138,10 +138,10 @@ def main():
         def log_message(self,*_):pass
         def do_GET(self):self.dispatch()
         def do_POST(self):self.dispatch()
-        def reply(self,value):
+        def reply(self,value,status=200):
             data=json.dumps(value).encode();started=time.monotonic_ns();delivered=None
             error=value.get('error') if self.path=='/order' and isinstance(value,dict) else None
-            status=error.get('details',{}).get('status',400) if isinstance(error,dict) else 200
+            status=error.get('details',{}).get('status',400) if isinstance(error,dict) else status
             try:
                 self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.send_header('Connection','close');self.end_headers()
                 try:late('reply');self.wfile.write(data);self.wfile.flush();delivered=True
@@ -185,6 +185,8 @@ def main():
                     if 'stale_keys' in body:state['stale_keys']=body['stale_keys']
                     if 'key_fault' in body:state['key_fault']=body['key_fault']
                     if 'cancel_fault' in body:state['cancel_fault']=body['cancel_fault']
+                    if args.kind == 'rail' and 'holdings' in body:
+                        state['holdings'] = body['holdings']
                     for setting in ('direct_read_fault', 'key_lists_remaining', 'key_list_fault',
                                     'unreachable_account', 'enumeration_delay', 'refused_accounts'):
                         if setting in body:
@@ -236,6 +238,13 @@ def main():
                 # LDG-20: return the payment that won the cancellation race.
                 self.reply({'cancelled':True} if settlement is None else
                            {'cancelled':False,'settlement':settlement});return
+            if args.kind == 'rail' and self.command == 'GET' and self.path in ('/channel-balance', '/watch-only-outputs'):
+                field = 'channels' if self.path == '/channel-balance' else 'outputs'
+                with lock:
+                    holdings = state.get('holdings', {}).get(field)
+                self.reply(holdings if holdings is not None else {'unavailable': field},
+                           status=200 if holdings is not None else 503)
+                return
             if self.path=='/settlements':
                 watch=body.get('watch')
                 follow=body.get('follow_onchain')

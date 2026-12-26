@@ -8763,3 +8763,25 @@ the instant (`pvr-znn7`).
 - **Refused.** Recording the later mark as the stop would make `state_observed_at` a time at which
   nothing was read, and charge for it. A stored reading in a transaction of its own leaves the same gap
   before that transaction. A credit for the part past the stop is what LDG-38 excludes in v1.
+
+### D-133. Observed holdings for the local solvency check
+
+LDG-17, LDG-53, LDG-20, SEC-48 and OVR-17 put the two holding reads on the API funding
+side and the verdict in the engine's ledger pass. The local rail simulator answers a
+channel-balance read and a watch-only output read. The funding side passes only the
+confirmed output total, the counted channel total and the read's start time through the
+store. Keys, addresses and rail capabilities never enter this handoff.
+
+A profile enabling this check states `channel_balance_treatment` explicitly. With
+`face_value` the local balance counts, including its encumbered portion. With
+`exclude_encumbered` that portion contributes zero. Remote balances and unconfirmed
+outputs contribute zero. At face value the resulting coverage does not establish
+withdrawal liquidity. The confirmed output feed covers the watch-only holdings; the
+profile's existing confirmation depth determines confirmation.
+
+A failed or invalid read clears the observation. A pair older than the two-second read
+deadline is unavailable. The engine records an unavailable-input alarm and halts on a
+missing pair in an enabled profile. A fresh shortfall halts, and only a fresh, complete,
+passing calculation can lift a halt. The billing read derives coverage using the same
+fresh observation. The engine checks on its existing resolution loop; the transport
+deadline bounds the age of the input, rather than specifying when solvency must be checked.

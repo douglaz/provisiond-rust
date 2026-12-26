@@ -147,7 +147,7 @@ impl State {
             time,
             id,
             limit + 1,
-            self.p.held_sats(),
+            self.p.channel_balance_treatment().is_some(),
         )
         .await?;
         let mut page = read.facts["page"]
@@ -232,7 +232,13 @@ impl State {
         }
         self.operator_ceiling(&mut tx, principal, "record-billing", event)
             .await?;
-        let recorded = billing::record(&mut tx, account, body, self.p.held_sats()).await?;
+        let recorded = billing::record(
+            &mut tx,
+            account,
+            body,
+            self.p.channel_balance_treatment().is_some(),
+        )
+        .await?;
         let response = json!({"row":recorded.row,"true_up_minor":recorded.true_up});
         let id = recorded.id;
         // STO-35: the row and the exact result receipt commit together.

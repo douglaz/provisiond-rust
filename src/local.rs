@@ -1,6 +1,13 @@
 //! OVR-19: explicit, validated parameters of the local simulator profile.
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
+/// LDG-53: the deployment states how to count the local, encumbered part of a channel.
+#[derive(Clone, Copy)]
+pub enum ChannelBalanceTreatment {
+    FaceValue,
+    ExcludeEncumbered,
+}
+
 #[derive(Clone)]
 pub struct Parameters {
     pub value: Value,
@@ -113,20 +120,24 @@ impl Parameters {
                 "operator_ceiling_override needs principal, incident and an until within a day"
             );
         }
-        // LDG-75/LDG-53: the operator's statement of held satoshis for the payables check.
-        // Absent, no headroom check runs and the billing read reports zero held.
-        if let Some(held) = p.value.get("held_sats") {
-            ensure!(
-                held.as_i64()
-                    .is_some_and(|n| (0..=crate::wire::SAFE_INTEGER).contains(&n)),
-                "invalid held_sats"
-            );
-        }
+        ensure!(
+            p.value.get("held_sats").is_none(),
+            "held_sats has been replaced by observed holdings"
+        );
+        ensure!(
+            p.value.get("channel_balance_treatment").is_none()
+                || p.channel_balance_treatment().is_some(),
+            "channel_balance_treatment must be face_value or exclude_encumbered"
+        );
         Ok(p)
     }
-    /// LDG-75: the stated held satoshis, if the profile states them.
-    pub fn held_sats(&self) -> Option<i64> {
-        self.value.get("held_sats").and_then(Value::as_i64)
+
+    pub fn channel_balance_treatment(&self) -> Option<ChannelBalanceTreatment> {
+        match self.value["channel_balance_treatment"].as_str()? {
+            "face_value" => Some(ChannelBalanceTreatment::FaceValue),
+            "exclude_encumbered" => Some(ChannelBalanceTreatment::ExcludeEncumbered),
+            _ => None,
+        }
     }
     /// SEC-39: the incident under which `principal` may pass its ceilings now, if one is stated.
     pub fn ceiling_override(&self, principal: &str) -> Option<&str> {

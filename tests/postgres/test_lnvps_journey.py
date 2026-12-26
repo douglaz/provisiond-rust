@@ -516,10 +516,10 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         path = h.root / 'fixture-signer'
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
             out.write(secrets.token_hex(32))
-        # LDG-75: the stated held satoshis the payables read and alarm compare against.
-        parameters = None if held_sats is None else dict(PARAMETERS, held_sats=held_sats)
+        # LDG-53/75: the simulator supplies the payables read and alarm with confirmed outputs.
+        parameters = None if held_sats is None else dict(PARAMETERS, channel_balance_treatment='exclude_encumbered')
         args = SimpleNamespace(smoke=False, key_file=path, run_dir=h.root, account_overrides=account_overrides,
-                               parameters=parameters)
+                               parameters=parameters, holdings_sats=held_sats)
         journey = journey_type(h, args)
         try:
             h.release_port(h.ports[5])

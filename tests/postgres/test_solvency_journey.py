@@ -9,6 +9,7 @@ import time
 import unittest
 
 from harness import eventually
+from test_cleanup_journey import alarms
 from test_lnvps_journey import iteration_only, journey_database
 from w4_regressions import funded
 from w5 import events
@@ -83,9 +84,10 @@ def coverage(w):
 
 
 def hold(w, held):
-    """The operator states a holding; nothing is checked until the engine runs."""
+    """The rail reports a holding. The next engine pass checks it."""
     w.stop_engine()
-    w.restart_api(dict(PARAMETERS, spend_limit=10_000_000, held_sats=held))
+    w.rail_holdings(held)
+    w.restart_api(dict(PARAMETERS, spend_limit=10_000_000, channel_balance_treatment='exclude_encumbered'))
 
 
 def check(w, held):
@@ -127,11 +129,43 @@ class SolvencyJourneyTests(unittest.TestCase):
         def ended(op):
             w.wait_status(op, 'succeeded')
             self.assertEqual(operation_state(w, op)['machine']['state'], 'deleted')
+        refused = w.request('POST', f'/v1/machines/{deleted}/actions/extend-runway',
+                            dict(additional_seconds=3600), tenant, 'solvency-extend', status=503)
+        self.assertEqual((refused['error']['kind'], refused['error']['details']['gate']),
+                         ('halted', 'solvency'))
         ended(deletion(w, tenant, deleted, 'solvency-delete'))
         # OPS-41: a funded tenant's cleanup would close without a cancellation; a suspended tenant's does not.
         w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant['tenant_id']}'")
         ended(seed_cleanup(w, tenant, cancelled, 'solvency-cancel')[0])
         self.assertEqual(w.h.sql(HALT), 't')
+
+    def test_read_only_holdings(self):
+        """CNF-126/134: both rails without a spending key, under both encumbrance treatments."""
+        with solvency_workflow() as w:
+            funded(w, 'holdings', 100)
+            legs = dict(channels=dict(local_sats=90, encumbered_sats=40, remote_sats=500),
+                        outputs=[dict(amount_sats=40, confirmations=2),
+                                 dict(amount_sats=500, confirmations=0)])
+            http(w.h.ports[6], 'POST', '/control', dict(holdings=legs))
+            for treatment, counted in (('face_value', 130), ('exclude_encumbered', 90)):
+                w.stop_engine()
+                w.restart_api(dict(PARAMETERS, channel_balance_treatment=treatment))
+                self.assertEqual(read(w)['coverage']['held_sats'], counted)
+                w.start_engine()
+                eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) >= 2)
+                self.assertEqual(w.h.sql(HALT), 't' if counted == 90 else 'f')
+            http(w.h.ports[6], 'POST', '/control', dict(holdings=dict(legs, channels=None)))
+            eventually(lambda: alarms(w, 'holdings_unavailable'))
+            self.assertFalse(read(w)['coverage']['complete'])
+            self.assertEqual(w.h.sql(HALT), 't')
+            http(w.h.ports[6], 'POST', '/control', dict(holdings=dict(
+                legs, outputs=[dict(amount_sats=100, confirmations=2)])))
+            eventually(lambda: w.h.sql(HALT) == 'f')
+            w.stop_api()
+            w.h.sql("UPDATE provisiond.holdings_observation SET read_at=read_at-interval '1 minute'")
+            eventually(lambda: w.h.sql(HALT) == 't')
+            w.launch_api()
+            eventually(lambda: w.h.sql(HALT) == 'f')
 
     def test_payable_floors_payment_and_omission(self):
         with solvency_workflow() as w:
