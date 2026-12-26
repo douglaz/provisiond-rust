@@ -6,7 +6,7 @@ The choices are in [D-126](../docs/decisions.md#d-126-the-periodic-meter),
 [D-127](../docs/decisions.md#d-127-the-end-of-a-runway) and
 [D-128](../docs/decisions.md#d-128-extend-runway).
 
-The [current recording](runs/m16e-credential-boundary/manifest.json) repeats every scenario of this page. The
+The [current recording](runs/m16e-maintenance/manifest.json) repeats every scenario of this page. The
 manifest in commit `e0df855` records 41 passing scenarios on clean commit
 `cf803715f1a058d072740b0aacaacfee81bb30c8`: the 34 of the previous recording, repeated because
 every machine is now metered, and seven more. The run started at `2026-12-25T13:48:23Z` and finished
