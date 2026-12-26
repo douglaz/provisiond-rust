@@ -12,6 +12,8 @@ from w6_extension import at
 FEE, UNIT, USE, CREDIT = 20, 11, 12, 115
 RESERVED = FEE + UNIT + USE
 DECREMENT = 'UPDATE provisiond.commitments SET reserved_sats=reserved_sats-$2'
+MACHINE = 'INSERT INTO provisiond.machines'
+DEBIT = 'INSERT INTO provisiond.ledger_entries'
 LOSS = 'INSERT INTO provisiond.operator_deficiencies'
 
 
@@ -166,24 +168,41 @@ def accepted(w):
     assert debits(state) == dict(setup_fee_debit=FEE, first_unit_debit=UNIT) and available(w, tenant) == CREDIT - RESERVED, state
     set_rate(w, 10)
 
-    tenant, _, op = admit(w, 'settled-create')
+    # OPS-27, CNF-251: the worker's one transaction carries the machine row, the fee's debit and the
+    # commitment's decrement. It dies between the first two, then between the last two.
     read = lambda: (operation_state(w, op), available(w, tenant))
     money = lambda: ({k: v for k, v in operation_state(w, op).items() if k != 'operation'}, available(w, tenant))
-    hold.touch()
-    gate = w.h.proxy.arm(DECREMENT, 'send')
-    before = money()
-    assert before[1] == CREDIT - RESERVED
-    w.start_engine()
-    reprice_before_acceptance(op)
-    try:
-        gate.wait()
-        w.engine.kill()
-        w.engine.wait(timeout=5)
-    finally:
-        gate.release()
-    w.engine = None
-    assert money() == before, 'CNF-162: the debit and its decrement commit together'
-    set_rate(w, 10)
+    for arm, statement, written in (('unposted', DEBIT, [MACHINE]), ('settled', DECREMENT, [MACHINE, DEBIT])):
+        tenant, _, op = admit(w, arm + '-create')
+        machines = lambda: w.h.sql('SELECT count(*) FROM provisiond.machines')
+        hold.touch()
+        gate = w.h.proxy.arm(statement, 'send')
+        before = money(), machines()
+        assert before[0][1] == CREDIT - RESERVED
+        start = len(w.h.events)
+        w.start_engine()
+        reprice_before_acceptance(op)
+        try:
+            session = gate.wait()['pid']
+            sent = [e.get('query', '') for e in w.h.events[start:] if e['event'] == 'bytes_transmitted' and e.get('session') == session]
+            begin = max(i for i, q in enumerate(sent) if q.startswith('BEGIN'))
+            assert [s for s in (MACHINE, DEBIT, DECREMENT) if any(s in q for q in sent[begin:])] == written, (statement, sent[begin:])
+            w.engine.kill()
+            w.engine.wait(timeout=5)
+        finally:
+            gate.release()
+        w.engine = None
+        assert (money(), machines()) == before, 'CNF-162, CNF-251: the machine, the debit and the decrement commit together'
+        w.h.event('w6_worker_settlement_killed', before_statement=statement, sent=written, state=before)
+        set_rate(w, 10)
+        if statement is DEBIT:
+            # The accepted order is found after the restart and lands once.
+            proof(w, op, search='normal')
+            eligible(w, op)
+            w.start_engine()
+            w.wait_status(op, 'succeeded')
+            w.stop_engine()
+            assert debits(operation_state(w, op)) == dict(setup_fee_debit=FEE, first_unit_debit=UNIT) and order_requests(w, op) == 1
     proof(w, op, search='normal')
     for statement, nth in ((DECREMENT, 1), (DECREMENT, 2), ('SET first_unit_debit_id=$2', 1), ('INSERT INTO provisiond.meter_totals', 1)):
         eligible(w, op)
@@ -196,7 +215,7 @@ def accepted(w):
     state, left = read()
     assert debits(state) == dict(setup_fee_debit=FEE, first_unit_debit=UNIT), state['ledger']
     assert all((e['rate_num'], e['rate_den']) == (10, 1) for e in state['ledger']), 'the authorized amount is not converted again'
-    assert left == before[1] and [c['reserved_sats'] for c in state['commitments']] == [USE] and not state['deficiencies']
+    assert left == before[0][1] and [c['reserved_sats'] for c in state['commitments']] == [USE] and not state['deficiencies']
     (unit,) = [e['id'] for e in state['ledger'] if e['kind'] == 'first_unit_debit']
     assert state['machine']['first_unit_debit_id'] == unit and order_requests(w, op) == 1
     assert at(state['meter'][0]['high_water_mark']) == at(state['machine']['created_at']) + timedelta(hours=1)
