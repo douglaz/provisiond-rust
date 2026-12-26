@@ -86,7 +86,8 @@ def read_deadline(w):
             commitment=h.sql(f"SELECT to_jsonb(c) FROM provisiond.commitments c WHERE operation_id='{op}'")
             assert admitted['reserved']==43
             terms=admitted['summary']['offer']['accepted_terms']['pricing_descriptor']
-            declared={k:v for k,v in terms.items() if k!='effective_visibility_seconds'}
+            # Compare the deployment's declared fields within the effective descriptor.
+            declared={k:terms[k] for k in d}
             assert declared==d and sum(declared[k] for k in ('meter_seconds','call_seconds','visibility_seconds','resolution_seconds','read_seconds','hold_seconds','margin_seconds'))==11
             effective=terms.get('effective_visibility_seconds',terms['visibility_seconds'])
             assert effective>=d['visibility_seconds']

@@ -187,9 +187,10 @@ class SolvencyJourneyTests(unittest.TestCase):
                     view = w.request('GET', '/v1/deposits/' + deposit['id'], tenant=tenant)
                     self.assertFalse(view['lightning']['cancelled'])
                     invoice = deposit['lightning']['invoice']
+                    rail_log = http(rail, 'GET', '/inspect')[1]
                     self.assertFalse(any(event['stage'] == 'cancel_requested' and
                                          event.get('destination') == invoice
-                                         for event in http(rail, 'GET', '/inspect')['events']))
+                                         for event in rail_log['events']))
             report(dict(legs, outputs=[dict(amount_sats=100, confirmations=2)]))
             eventually(lambda: w.h.sql(HALT) == 'f')
 
