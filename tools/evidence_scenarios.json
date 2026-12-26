@@ -34,6 +34,84 @@
   ],
   "whole_items": [
     {
+      "id": "CNF-126",
+      "arms": [
+        {
+          "requirement": "CNF-126",
+          "map_arm": "Distinct channel and chain legs, both stated encumbrance treatments, failed and aged reads.",
+          "scenario": "m16e_holdings",
+          "witnesses": [
+            "test_read_only_holdings"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-134",
+      "arms": [
+        {
+          "requirement": "CNF-134",
+          "map_arm": "The rail simulator completes the two read paths without a spending key.",
+          "scenario": "m16e_holdings",
+          "witnesses": [
+            "test_read_only_holdings"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-101",
+      "arms": [
+        {
+          "requirement": "CNF-101",
+          "map_arm": "A shortfall refuses mint, create and extend. The caller delete and system cancellation complete.",
+          "scenario": "m16e_halt",
+          "witnesses": [
+            "test_open_outage_cost_neither_starts_nor_hides_a_halt"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-92",
+      "arms": [
+        {
+          "requirement": "CNF-92",
+          "map_arm": "Refuse a mixed pair and add two amounts in the same currency.",
+          "scenario": "m16e_currency",
+          "witnesses": [
+            "test_mixed_currency_addition"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-219",
+      "arms": [
+        {
+          "requirement": "CNF-219",
+          "map_arm": "Read the latest entry without a write transaction. A seeded mismatch withholds both balance forms after audit.",
+          "scenario": "m16e_balance",
+          "witnesses": [
+            "test_balance_audit"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-282",
+      "arms": [
+        {
+          "requirement": "CNF-282",
+          "map_arm": "An authoritative empty status response resolves absent through the ordinary search, and releases the commitment.",
+          "scenario": "matched_absence_charges",
+          "witnesses": [
+            "w6_empty"
+          ]
+        }
+      ]
+    },
+    {
       "id": "CNF-25",
       "arms": [
         {
@@ -1471,6 +1549,141 @@
     }
   ],
   "scenarios": [
+    {
+      "id": "m16e_holdings",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "Distinct channel and chain legs, both stated encumbrance treatments, failed and aged reads.",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_solvency_journey.py -k test_read_only_holdings",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_read_only_holdings"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-126",
+          "map_arm": "Distinct channel and chain legs, both stated encumbrance treatments, failed and aged reads.",
+          "witnesses": [
+            "test_read_only_holdings"
+          ]
+        },
+        {
+          "id": "CNF-134",
+          "map_arm": "The rail simulator completes the two read paths without a spending key.",
+          "witnesses": [
+            "test_read_only_holdings"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "m16e_halt",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "A shortfall refuses mint, create and extend. The caller delete and system cancellation complete.",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_solvency_journey.py -k test_open_outage_cost_neither_starts_nor_hides_a_halt",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_open_outage_cost_neither_starts_nor_hides_a_halt"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-101",
+          "map_arm": "A shortfall refuses mint, create and extend. The caller delete and system cancellation complete.",
+          "witnesses": [
+            "test_open_outage_cost_neither_starts_nor_hides_a_halt"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "m16e_currency",
+      "lifecycle_class": "ledger_audit",
+      "title": "Refuse a mixed pair and add two amounts in the same currency.",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_amount_journey.py -k test_mixed_currency_addition",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_mixed_currency_addition"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-92",
+          "map_arm": "Refuse a mixed pair and add two amounts in the same currency.",
+          "witnesses": [
+            "test_mixed_currency_addition"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "m16e_balance",
+      "lifecycle_class": "ledger_audit",
+      "title": "Read the latest entry without a write transaction. A seeded mismatch withholds both balance forms after audit.",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_amount_journey.py -k test_balance_audit",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_balance_audit"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-219",
+          "map_arm": "Read the latest entry without a write transaction. A seeded mismatch withholds both balance forms after audit.",
+          "witnesses": [
+            "test_balance_audit"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
     {
       "id": "pay_first_and_spend_ceilings",
       "lifecycle_class": "payment_and_funding",
@@ -5363,6 +5576,13 @@
         "w6_empty"
       ],
       "partial_claims": [
+        {
+          "id": "CNF-282",
+          "map_arm": "An authoritative empty status response resolves absent through the ordinary search, and releases the commitment.",
+          "witnesses": [
+            "w6_empty"
+          ]
+        },
         {
           "id": "CNF-317",
           "map_arm": "records only the charge that the provider shows: the fee, the unit, or both",

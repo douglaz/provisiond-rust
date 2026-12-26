@@ -8775,13 +8775,30 @@ store. Keys, addresses and rail capabilities never enter this handoff.
 A profile enabling this check states `channel_balance_treatment` explicitly. With
 `face_value` the local balance counts, including its encumbered portion. With
 `exclude_encumbered` that portion contributes zero. Remote balances and unconfirmed
-outputs contribute zero. At face value the resulting coverage does not establish
-withdrawal liquidity. The confirmed output feed covers the watch-only holdings; the
-profile's existing confirmation depth determines confirmation.
+outputs contribute zero. Face-value coverage can exceed funds available immediately
+because force-closed channels return funds on a timelock. The profile's existing
+confirmation depth determines which watch-only outputs count.
 
 A failed or invalid read clears the observation. A pair older than the two-second read
 deadline is unavailable. The engine records an unavailable-input alarm and halts on a
 missing pair in an enabled profile. A fresh shortfall halts, and only a fresh, complete,
 passing calculation can lift a halt. The billing read derives coverage using the same
-fresh observation. The engine checks on its existing resolution loop; the transport
-deadline bounds the age of the input, rather than specifying when solvency must be checked.
+fresh observation. The engine checks on its existing resolution loop. The transport
+deadline bounds the age of the input. The check's cadence remains open in `pv-rkf3`.
+
+### D-134. Offer terms used for admission and dispatch
+
+PRV-44, PRV-13b, PRV-13c and WIR-30 make both catalogue routes and new creates read the same
+declared terms. A descriptor may supply a per-offer billing unit or the offer may report it.
+Conflicting values withhold the offer. The engine retains the accepted unit in the create and
+machine records. If both sources declare a cancellation date, the later date governs the
+sale gate. Earlier accepted records keep the date they copied.
+
+LNVPS maps the provider's calendar-month period to the upper bound specified by PRV-51.
+A cancellation date comes from the account's per-offer declaration. An absent transfer field
+leaves traffic undeclared. A numeric quota in the feed must agree with the corresponding
+declared throttle and its dated zero-overage evidence to sell. The worker reads the current
+feed before mutation, and checks its terms against the accepted offer.
+
+[The clause record](../evidence/m16e-cover-and-offers.md) names the simulator runs and the remaining
+launch-driver and case clauses.
