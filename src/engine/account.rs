@@ -55,11 +55,6 @@ impl Transaction {
         Ok(rows.iter().map(|row| row.get(0)).collect())
     }
     async fn terminate_account(&mut self, account: &str) -> Result<(Vec<String>, i64)> {
-        let at: String = self
-            .rows("SELECT transaction_timestamp()::text", &[])
-            .await?[0]
-            .get(0);
-        let at = parse_pg_time(&at)?;
         // The locked account row admits no further commitment, so this set can only shrink while
         // the tenant locks are taken. A machine being attached is either read below or, once these
         // locks are released, attached to an account that reads `terminated`.
@@ -73,6 +68,13 @@ impl Transaction {
         let locked = self.tenants(&locking, account).await?;
         let refs: Vec<&str> = locked.iter().map(String::as_str).collect();
         ledger::serialize(self, &refs).await?;
+        // API-63, LDG-38: the recording instant is read under the locks. A tick that won one of them
+        // first may have charged past the instant at which this transaction began.
+        let at = self
+            .rows("SELECT clock_timestamp()::text", &[])
+            .await?
+            .remove(0);
+        let at = parse_pg_time(at.get(0))?;
         let affected = self.tenants(AFFECTED, account).await?;
         // Nothing else opens or closes these tenants' commitments while their locks are held. The
         // commitments name their operations, but retention may have pruned those.

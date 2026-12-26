@@ -165,6 +165,10 @@ impl Engine {
             json!({"event":"delete_marker_acknowledged","operation":c.id,"claim_number":c.number}),
         );
         self.order_step(c, component, e, 103).await?;
+        let machine = data["machine_id"].as_str().context("delete machine")?;
+        e.exit_read
+            .set(self.begin_exit_read(machine))
+            .expect("one read in an execution");
         if crate::pricing::pay_first(descriptor) {
             return Ok(Some(
                 self.run_pay_first_delete(c, component, e, d, &data).await?,
@@ -182,6 +186,7 @@ impl Engine {
             .await?;
         let observed_at = chrono::Utc::now();
         if result["gone"] == true {
+            self.test_hold("hold-gone-write", &c.id).await?;
             return Ok(Some(Outcome::DeleteGone { observed_at }));
         }
         Err(Error::new("provider","delete outcome requires non-mutating evidence",false,json!({"accepted":if result["accepted"]==true{json!(true)}else{Value::Null},"attempted":"delete_machine"})).into())
