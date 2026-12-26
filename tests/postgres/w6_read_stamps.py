@@ -1,6 +1,6 @@
 """pvr-rjtp/pvr-apuu, OVR-19: a provider read made late on purpose is still refused at its 1 s bound,
 and the run's records carry every stamp that lays its time end to end: the engine's
-provider_read_failed (sent, gave up, client error kind; src/provider.rs) and the simulator's
+provider_read_failed (sent, gave up, client error kind; src/engine/provider.rs) and the simulator's
 timing.jsonl line (accepted, handler, each journal write, each reply write, closed)."""
 import json
 from harness import eventually

@@ -5,7 +5,7 @@ use lightning_invoice::{Bolt11Invoice, Currency};
 const DONATION: &str = "lnbc1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdpl2pkx2ctnv5sxxmmwwd5kgetjypeh2ursdae8g6twvus8g6rfwvs8qun0dfjkxaq9qrsgq357wnc5r2ueh7ck6q93dj32dlqnls087fxdwk8qakdyafkq3yap9us6v52vjjsrvywa6rt52cm9r9zqt8r2t7mlcwspyetp5h2tztugp9lfyql";
 const COFFEE: &str = "lnbc2500u1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpu9qrsgquk0rl77nj30yxdy8j9vdx85fkpmdla2087ne0xh8nhedh8w27kyke0lp53ut353s06fv3qfegext0eh0ymjpf39tuven09sam30g4vgpfna3rh";
 const TRIAL: &str = "lnbcrt100u1p43a5qupp5kmyryry7auq72sns77gmpmnx34yv5tyzajqcndrelwk69493ckqqdpl2d6kyumrwf5hqarfdahzqur4wf3ksctnv5azq4jdxys8xatzwd3hy6tsw35k7mscqzzsxqzjcsp5e5qm6zkyekw05qn8a42dswzd4nta6c497m0jhmn5f5zh996qlyfs9qxpqysgqcdvykfhn42h0d7f7a5kp3xxqrm0pkz9stm9ucas7ehqxyvzxx388xw8s3a6wg9w0r0ehevv225sj43g3jw9eep3f47x07mqec5k9wyspjnufyp";
-pub(crate) const TRIAL_HASH: &str =
+pub(in crate::engine) const TRIAL_HASH: &str =
     "b6c8320c9eef01e54270f791b0ee668d48ca2c82ec8189b479fbada2d4b1c580";
 
 #[test]
@@ -63,7 +63,7 @@ fn prv51_refuses_a_checksummed_invoice_without_a_description() {
     );
 }
 
-pub(crate) fn at(prefix: &str, timestamp: i64) -> String {
+pub(in crate::engine) fn at(prefix: &str, timestamp: i64) -> String {
     let trial = CheckedHrpstring::new::<Bolt11Checksum>(TRIAL).unwrap();
     let timestamp = (0..7)
         .rev()

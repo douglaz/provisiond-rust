@@ -248,11 +248,11 @@ impl Accounting {
                         .await;
                     backoff = (backoff * 2).min(Duration::from_secs(1));
                     if !alarmed && started.elapsed() >= Duration::from_millis(2000) {
-                        crate::entry::alarm("engine", &reason, 2000);
+                        crate::alarm::alarm("engine", &reason, 2000);
                         alarmed = true;
                     }
                     if started.elapsed() >= retry_bound {
-                        crate::entry::alarm("engine", &reason, 0);
+                        crate::alarm::alarm("engine", &reason, 0);
                         // STO-55 bounds reconnects; D-38 defers this accounting
                         // exit until every already registered sent receipt resolves.
                         let mut state = self.state.lock().expect("accounting");

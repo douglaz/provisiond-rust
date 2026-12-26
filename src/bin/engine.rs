@@ -1,5 +1,6 @@
 //! OPS-15/47/50, STO-13: supported-schema startup and lifetime lock monitor.
 use provisiond::{
+    alarm,
     engine::{Engine, ListingRefresh, ListingSchedule, RateFeed},
     entry,
     store::{Process, startup_milliseconds},
@@ -19,7 +20,7 @@ async fn main() {
         let wait = startup_milliseconds(&std::env::var("PROVISIOND_STARTUP_WAIT_MS")?)?;
         // OVR-19, OPS-51 (D-94): the profile's offer-listing refresh interval is validated with
         // the rest of the profile before the startup lock, the generation advance or any claim.
-        let settings = entry::local_engine_settings()?;
+        let settings = provisiond::engine::local_engine_settings()?;
         provisiond_guard_ffi::ensure_started()?;
         entry::continue_pre_lock(&store, trace).await?;
         let engine = Engine::start(
@@ -68,7 +69,7 @@ async fn main() {
             result = &mut rates => result,
         };
         eprintln!("provisiond engine loop stopped: {stopped:?}");
-        entry::alarm("engine", &format!("Engine stopped; database failure or ownership loss requires bounded supervisor recovery: {stopped:?}"), 0);
+        alarm::alarm("engine", &format!("Engine stopped; database failure or ownership loss requires bounded supervisor recovery: {stopped:?}"), 0);
         // Observe completion/failure of either required path. The lock observer
         // has already applied the original OPS-21 record bounds/exits. Exit
         // before either pinned future or any process-owned work can be dropped.
@@ -76,7 +77,7 @@ async fn main() {
     }
     .await;
     if let Err(error) = &result {
-        entry::alarm(
+        alarm::alarm(
             "engine",
             &format!("engine unavailable after fatal startup or service failure: {error:#}"),
             0,

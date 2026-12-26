@@ -24,11 +24,11 @@ impl Authority {
         let Some(address) = std::env::var("PROVISIOND_OPERATOR_LISTEN").ok() else {
             return Ok(None);
         };
-        let address = http::loopback(&address)?;
-        let path = crate::entry::var("PROVISIOND_OPERATOR_AUTHORITY")?;
+        let address = crate::address::loopback(&address)?;
+        let path = crate::environment::var("PROVISIOND_OPERATOR_AUTHORITY")?;
         let config: Value = serde_json::from_slice(&std::fs::read(path)?)?;
         // D-80 (pvr-qe54): the rule `entry::database_url` follows, also for the unnamed-file check.
-        let directory = crate::entry::credentials_directory();
+        let directory = crate::environment::credentials_directory();
         let principals = principals(&config, directory.as_deref(), &|name: &str| {
             std::env::var_os(name)
         })?;
@@ -174,7 +174,7 @@ fn environment_token(setting: &str, environment: Environment) -> Result<String> 
     environment(setting)
         .with_context(|| format!("missing operator token {setting}"))?
         .into_string()
-        .map_err(|_| crate::entry::not_unicode(setting))
+        .map_err(|_| crate::environment::not_unicode(setting))
 }
 
 fn setting_name(name: &str) -> bool {
@@ -631,7 +631,7 @@ impl State {
             self.ceiling(&mut tx,&format!("operator:{principal}"),"operator_resolutions",1,
                 self.p.value["operator_resolution_limit"].as_i64().unwrap_or(self.p.n("created_limit")),false).await?;
             let verb = body["resolution"].as_str().context("validated verb")?;
-            let resolution = crate::store::Resolution {
+            let resolution = crate::engine::Resolution {
                 id: id.into(),
                 tenant: tenant.into(),
                 verb: verb.into(),
@@ -645,7 +645,7 @@ impl State {
             // OPS-27/LDG-32: propagate the store's attachment conflict (WIR-9a
             // reason "state", D-81) as an operator refusal; this transaction
             // posts no debit.
-            if !tx.resolve(&resolution).await? {
+            if !self.queue.resolve(&mut tx, &resolution).await? {
                 return Err(Error::conflict("state").into());
             }
             self.ceiling(&mut tx,&format!("operator:{principal}"),"operator_resolutions",1,
@@ -675,7 +675,7 @@ impl State {
                     return Err(unsupported().into());
                 }
             }
-            tx.episode_action(id, tenant, verb, principal, &body)
+            self.queue.episode(&mut tx,&EpisodeAction{episode:id,tenant,verb,principal,body:&body})
                 .await?;
             if verb == "retry" {
                 self.ceiling(
@@ -838,8 +838,21 @@ impl State {
         {
             return Err(unsupported().into());
         }
-        // OPS-2: caller payload lives through execution, then settlement purges it.
-        let id:String=tx.rows("INSERT INTO provisiond.operations(tenant_id,idempotency_key,kind,status,machine_id,provider_account,request,request_summary,correlation_id) VALUES($1,$2,'delete','queued',$3::text::uuid,$4,$7::text::jsonb,jsonb_build_object('kind','delete','machine_id',$3::text,'provider_account',$4::text,'external_id',$5::text),$6) RETURNING id::text",&[&tenant,&key,&machine,&account,&external,&correlation,&body.to_string()]).await?[0].get(0);
+        let id = self
+            .queue
+            .delete(
+                tx,
+                &DeleteRequest {
+                    tenant,
+                    key,
+                    machine,
+                    account: &account,
+                    external: &external,
+                    correlation,
+                    body,
+                },
+            )
+            .await?;
         self.ceiling(
             tx,
             tenant,
@@ -867,7 +880,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entry::child;
+    use crate::environment::child;
     use std::{os::unix::ffi::OsStringExt, path::PathBuf};
 
     // Invented words, no credentials. Every token is at least the 24-byte floor.

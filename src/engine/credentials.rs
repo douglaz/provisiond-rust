@@ -2,7 +2,7 @@
 //! and on every provider account that uses it, until the process ends; its record outlives it.
 use super::dispatch::provider_io;
 use super::*;
-use crate::{provider, wire::Error};
+use crate::wire::Error;
 use std::future::Future;
 
 /// One provider credential of this process, shared by every account configured with it.
@@ -233,7 +233,7 @@ impl Engine {
             let mut evidence = execution.evidence.lock().expect("mutation evidence");
             match path {
                 "/keys" => {
-                    evidence.key = crate::store::registration_id(&reply["id"]);
+                    evidence.key = super::keys::registration_id(&reply["id"]);
                     evidence.fingerprint = reply["fingerprint"]
                         .as_str()
                         .filter(|value| {

@@ -1,5 +1,13 @@
 //! STO-13: schema compatibility precedes the explicit local HTTP service.
-use provisiond::{entry, store::Process};
+//! OVR-9/10b, D-131: the customer and operator surface is compiled here and nowhere else, so the
+//! library, with its engine and its provider drivers, cannot name it or the credentials it holds.
+#[path = "../api/mod.rs"]
+mod api;
+use provisiond::{
+    address, engine, entry, environment, http, ledger, local, pricing,
+    store::{self, Process},
+    terms, wire,
+};
 use std::{sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() {
@@ -13,13 +21,13 @@ async fn main() {
         if std::env::args().any(|a| a == "--check-schema") {
             Ok(())
         } else {
-            entry::report_meter_quarantines(&store, "api").await?;
-            provisiond::api::serve(store, trace).await
+            store::quarantine::report_meter_quarantines(&store, "api").await?;
+            api::serve(store, trace).await
         }
     }
     .await;
     if let Err(error) = &result {
-        entry::alarm(
+        provisiond::alarm::alarm(
             "api",
             &format!("api unavailable after fatal startup or service failure: {error:#}"),
             0,

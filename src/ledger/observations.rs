@@ -1,9 +1,9 @@
 //! LDG-58/59/60/64, STO-37/49: the transactions of a rate pass. One transaction for each currency
 //! stamps the accepted observation and closes the outage rows it ends; a later one prunes.
-use super::{Transaction, parse_pg_time};
+use super::rates::{Currency, Pass, Price, window_rate};
 use crate::{
     pricing,
-    rates::{Currency, Pass, Price, window_rate},
+    store::{Transaction, parse_pg_time},
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};

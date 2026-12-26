@@ -246,7 +246,7 @@ mod tests {
     }
 
     fn sink_store(process: &Arc<Process>, sink: Trace) -> Store {
-        let settings = super::super::tests::unreachable_settings(Duration::from_millis(250));
+        let settings = super::super::Settings::test_unreachable(Duration::from_millis(250));
         Store::new(settings, process.clone(), 1, 1, sink).unwrap()
     }
 

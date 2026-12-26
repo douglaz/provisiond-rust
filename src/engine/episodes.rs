@@ -1,21 +1,17 @@
 //! OPS-11/41/42/45/48, LDG-35/38/65/74: cancellation and gone-write transactions.
-use super::{Claim, Transaction};
+use super::{Claim, EpisodeAction, provider};
 use crate::{
     ledger::{self, meter::exit_boundary},
-    pricing,
+    store::{Transaction, parse_pg_time},
     wire::Error,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
-use provisiond_guard_ffi::BigNat;
 use serde_json::{Value, json};
-use tokio_postgres::types::{
-    FromSql, IsNull, ToSql, Type, accepts, private::BytesMut, to_sql_checked,
-};
 
 impl Transaction {
     /// OPS-48: a closed episode is permanent; only the current attempt drives it.
-    pub(crate) async fn delete_episode_state(
+    pub(in crate::engine) async fn delete_episode_state(
         &mut self,
         id: &str,
         status: &str,
@@ -29,7 +25,7 @@ impl Transaction {
         Ok(())
     }
     /// OPS-41's order is decided on this transaction's reads before capability.
-    pub(crate) async fn delete_decision(&mut self, c: &Claim) -> Result<String> {
+    pub(in crate::engine) async fn delete_decision(&mut self, c: &Claim) -> Result<String> {
         ensure!(
             self.engine_fenced,
             "delete worker requires generation fence"
@@ -69,7 +65,7 @@ impl Transaction {
         // funding test, which would close the episode as funded or stop without a rate, and the
         // episode waits as `stalled` for an operator.
         if row.get::<_, bool>(7) {
-            return Err(crate::provider::not_sent("conflict", "account_terminated").into());
+            return Err(provider::not_sent("conflict", "account_terminated").into());
         }
         if let Some(episode) = episode {
             let retry = row.get::<_, String>(2) == "operator"
@@ -159,7 +155,11 @@ impl Transaction {
     /// LDG-13/14/16, STO-54, OPS-39: open one cancellation for each machine whose stored runway has
     /// passed while its currency has a rate. An open episode is the deduplication. The worker's
     /// re-check and fence decide what happens (OPS-41, OPS-42); this pass only enqueues.
-    pub(crate) async fn route_exhausted(&mut self, machine: &str, tenant: &str) -> Result<bool> {
+    pub(in crate::engine) async fn route_exhausted(
+        &mut self,
+        machine: &str,
+        tenant: &str,
+    ) -> Result<bool> {
         ensure!(self.engine_fenced, "the sweep requires a generation fence");
         ledger::serialize(self, &[tenant]).await?;
         // The caller's list was read before this lock: an extension or an exit may have won it.
@@ -183,7 +183,11 @@ impl Transaction {
     }
     /// LDG-64/65: the bound's one cancellation for a machine, whether or not the meter opened a
     /// record. The worker decides again before it fences.
-    pub(crate) async fn route_outage_bound(&mut self, machine: &str, tenant: &str) -> Result<bool> {
+    pub(in crate::engine) async fn route_outage_bound(
+        &mut self,
+        machine: &str,
+        tenant: &str,
+    ) -> Result<bool> {
         ensure!(self.engine_fenced, "the sweep requires a generation fence");
         ledger::serialize(self, &[tenant]).await?;
         let routed = !self
@@ -198,108 +202,8 @@ impl Transaction {
         }
         Ok(routed)
     }
-    /// PRV-13e: the machines whose stored date is older than `oldest_ms`, or that have none, and
-    /// that a derivation can answer for now. A pay-first or scheduled end is a date of its own.
-    pub(crate) async fn due_runways(&mut self, oldest_ms: i64) -> Result<Vec<(String, String)>> {
-        let rows = self
-            .rows(
-                "SELECT m.id::text,m.tenant_id FROM provisiond.machines m
-                 JOIN provisiond.provider_accounts p ON p.account=m.provider_account
-                 JOIN provisiond.current_rates r ON r.currency=m.native_terms->'offer'->>'currency' AND r.available
-                 WHERE m.meter_stopped_at IS NULL AND NOT m.meter_quarantined
-                   AND m.effective_cancellation_date IS NULL
-                   AND p.descriptor->>'kind' IS DISTINCT FROM 'lnvps'
-                   AND COALESCE(m.runway_derived_at<=transaction_timestamp()-$1::bigint*interval '1 millisecond',true)
-                 ORDER BY m.runway_derived_at NULLS FIRST,m.id",
-                &[&oldest_ms],
-            )
-            .await?;
-        Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
-    }
-    /// PRV-13e: one machine's date at the current rate, under the lock its other writers take.
-    pub(crate) async fn rederive_runway(&mut self, machine: &str, tenant: &str) -> Result<()> {
-        ensure!(
-            self.engine_fenced,
-            "re-derivation requires a generation fence"
-        );
-        ledger::serialize(self, &[tenant]).await?;
-        // The list was read before the lock. An exit in between stopped the meter for good.
-        if !self
-            .rows(
-                "SELECT id FROM provisiond.machines WHERE id=$1::text::uuid
-                   AND meter_stopped_at IS NULL AND effective_cancellation_date IS NULL",
-                &[&machine],
-            )
-            .await?
-            .is_empty()
-        {
-            self.derive_runway(machine).await?;
-        }
-        Ok(())
-    }
-    /// LDG-33/65/72: quarantine or no rate leaves the stored date unchanged, never a stale reprice.
-    pub(crate) async fn derive_runway(&mut self, machine: &str) -> Result<Option<bool>> {
-        let rows=self.rows("SELECT m.native_terms::text,m.provider_account FROM provisiond.machines m JOIN provisiond.provider_accounts p ON p.account=m.provider_account WHERE m.id=$1::text::uuid AND m.native_terms IS NOT NULL AND NOT m.meter_quarantined",&[&machine]).await?;
-        let Some(row) = rows.first() else {
-            return Ok(None);
-        };
-        let terms: Value = serde_json::from_str(&row.get::<_, String>(0))?;
-        let account: String = row.get(1);
-        let descriptor = self.effective_descriptor(&account).await?;
-        let currency = &terms["offer"]["currency"];
-        // PRV-51 / D-109, LDG-4: retain the accepted conversion for the paid period. A BTC
-        // leg never reads an exchange-rate observation.
-        if pricing::pay_first(&descriptor) {
-            return Ok(None);
-        }
-        let rates = self
-            .rows(
-                "SELECT value::text FROM provisiond.current_rates WHERE currency=$1 AND available",
-                &[&currency.as_str()],
-            )
-            .await?;
-        let Some(rate) = rates.first() else {
-            return Ok(None);
-        };
-        let rate = serde_json::from_str(&rate.get::<_, String>(0))?;
-        let price = pricing::runway_price(&terms["offer"], &descriptor, &rate)?;
-        // LDG-33, LDG-16, OPS-41, ADR-0033: derive runway_until and abort_date via the compiled
-        // Lean guard inside the advisory-locked transaction using exact transaction_timestamp().
-        let runway_row = self
-            .rows(
-                "SELECT transaction_timestamp(),(SELECT max(high_water_mark) FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=m.id),COALESCE((SELECT reserved_sats FROM provisiond.commitments WHERE machine_id=m.id AND state='open'),0) FROM provisiond.machines m WHERE m.id=$1::text::uuid",
-                &[&machine],
-            )
-            .await?
-            .into_iter()
-            .next()
-            .context("machine missing during runway derivation")?;
-        let (runway_until, funded) = derive_runway_guard(
-            runway_row.get(0),
-            runway_row.get(1),
-            runway_row.get(2),
-            price.wind_sats,
-            price.per_second_num,
-            price.per_second_den,
-        )
-        .await?;
-        let updated = self
-            .rows(
-                "UPDATE provisiond.machines SET customer_rate_num=$2::bigint,customer_rate_den=$3::bigint,protected_sats=$4::bigint,runway_until=$5 WHERE id=$1::text::uuid RETURNING id",
-                &[
-                    &machine,
-                    &price.per_second_num,
-                    &price.per_second_den,
-                    &price.wind_sats,
-                    &runway_until,
-                ],
-            )
-            .await?;
-        ensure!(updated.len() == 1, "machine missing during runway update");
-        Ok(Some(funded))
-    }
     /// OPS-45: acknowledge this write-once marker before dispatch; no null guard.
-    pub(crate) async fn license_delete(&mut self, c: &Claim) -> Result<bool> {
+    pub(in crate::engine) async fn license_delete(&mut self, c: &Claim) -> Result<bool> {
         ensure!(
             self.engine_fenced,
             "delete worker requires generation fence"
@@ -309,10 +213,10 @@ impl Transaction {
         let status = account.first().map(|r| r.get::<_, String>(0));
         // PRV-41: the recorded stop answers with its own local error.
         if status.as_deref() == Some("credentials_rejected") {
-            return Err(crate::provider::credential_stopped().into());
+            return Err(provider::credential_stopped().into());
         }
         if status.as_deref() == Some("terminated") {
-            return Err(crate::provider::not_sent("conflict", "account_terminated").into());
+            return Err(provider::not_sent("conflict", "account_terminated").into());
         }
         if status.as_deref() != Some("healthy") {
             return Err(Error::new(
@@ -325,7 +229,11 @@ impl Transaction {
         }
         Ok(!self.rows("UPDATE provisiond.operations SET write_started_at=COALESCE(write_started_at,transaction_timestamp()),request_summary=request_summary||jsonb_build_object('write_started_at',COALESCE(write_started_at,transaction_timestamp()),'rescue_exited_cleanly',rescue_exited_cleanly),revision=revision+CASE WHEN write_started_at IS NULL THEN 1 ELSE 0 END WHERE id=$1::text::uuid AND status='running' AND claim_number=$2 AND kind='delete' RETURNING id",&[&c.id,&c.number]).await?.is_empty())
     }
-    pub(crate) async fn delete_failure(&mut self, c: &Claim, error: &Value) -> Result<bool> {
+    pub(in crate::engine) async fn delete_failure(
+        &mut self,
+        c: &Claim,
+        error: &Value,
+    ) -> Result<bool> {
         ensure!(
             self.engine_fenced,
             "delete worker requires generation fence"
@@ -336,8 +244,7 @@ impl Transaction {
         let row = row.first().context("delete attempt")?;
         let ambiguous = error["details"]["accepted"] == true
             || (row.get::<_, bool>(0) || row.get::<_, bool>(1))
-                && (crate::provider::uncertain_failure(error)
-                    || crate::provider::acceptance_unknown(error));
+                && (provider::uncertain_failure(error) || provider::acceptance_unknown(error));
         let mut error = error.clone();
         if ambiguous {
             // OPS-13/21, WIR-9a/10a: include stops classified here from the stored markers.
@@ -356,7 +263,7 @@ impl Transaction {
         )
         .await
     }
-    pub(crate) async fn settle_delete_gone(
+    pub(in crate::engine) async fn settle_delete_gone(
         &mut self,
         c: &Claim,
         observed: &DateTime<Utc>,
@@ -386,14 +293,17 @@ impl Transaction {
         Ok(true)
     }
     /// API-64/68: all effects and the caller's receipt share one transaction.
-    pub(crate) async fn episode_action(
+    pub(in crate::engine) async fn episode_action(
         &mut self,
-        id: &str,
-        tenant: &str,
-        verb: &str,
-        principal: &str,
-        body: &Value,
+        action: &EpisodeAction<'_>,
     ) -> Result<()> {
+        let EpisodeAction {
+            episode: id,
+            tenant,
+            verb,
+            principal,
+            body,
+        } = *action;
         ledger::serialize(self, &[tenant]).await?;
         let request = body.to_string();
         let rows=self.rows("UPDATE provisiond.episodes SET state=CASE WHEN $2='retry' THEN 'attempting' ELSE 'closed' END,closed_at=CASE WHEN $2='keep' THEN transaction_timestamp() ELSE NULL END,close_reason=CASE WHEN $2='keep' THEN 'kept' ELSE NULL END,kept_by=CASE WHEN $2='keep' THEN $3 ELSE NULL END,keep_evidence=CASE WHEN $2='keep' THEN $4::text::jsonb ELSE NULL END WHERE id=$1::text::uuid AND state='stalled' RETURNING machine_id::text",&[&id,&verb,&principal,&request]).await?;
@@ -410,7 +320,7 @@ impl Transaction {
         Ok(())
     }
     /// LDG-38/74, OPS-48: every gone writer closes its elapsed tail BEFORE release.
-    pub(crate) async fn record_gone(
+    pub(in crate::engine) async fn record_gone(
         &mut self,
         machine: &str,
         observed: &DateTime<Utc>,
@@ -445,143 +355,5 @@ impl Transaction {
         self.rows("UPDATE provisiond.episodes SET state='closed',close_reason='resource_gone',closed_at=transaction_timestamp() WHERE machine_id=$1::text::uuid AND state<>'closed' RETURNING id",&[&machine]).await?;
         self.rows("UPDATE provisiond.commitments SET state='closed',reserved_sats=0,version=version+1,closed_at=clock_timestamp() WHERE machine_id=$1::text::uuid AND state='open' RETURNING id",&[&machine]).await?;
         Ok(())
-    }
-}
-
-/// A `timestamptz` as PostgreSQL holds and sends it: signed microseconds from 2000-01-01 00:00:00
-/// UTC. The finite range runs from 4714 BC to the end of year 294276, which neither RFC 3339 text
-/// nor `chrono` covers. SQL's `extract(epoch FROM ...)` rounds away microseconds near its end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PgInstant(i64);
-
-impl PgInstant {
-    /// 294277-01-01 00:00:00 UTC, the first instant PostgreSQL refuses.
-    const END: i64 = 9_223_371_331_200_000_000;
-}
-
-impl<'a> FromSql<'a> for PgInstant {
-    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        i64::from_sql(&Type::INT8, raw).map(Self)
-    }
-    accepts!(TIMESTAMPTZ);
-}
-
-impl ToSql for PgInstant {
-    fn to_sql(
-        &self,
-        _: &Type,
-        out: &mut BytesMut,
-    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        self.0.to_sql(&Type::INT8, out)
-    }
-    accepts!(TIMESTAMPTZ);
-    to_sql_checked!();
-}
-
-/// LDG-33 / LDG-16 / OPS-41 / ADR-0033: compute `runway_until` and `abort_date` via the compiled
-/// Lean `Provisiond.Runway` guard.
-pub(super) async fn derive_runway_guard(
-    now: PgInstant,
-    mark: Option<PgInstant>,
-    reserved_sats: i64,
-    protected_sats: i64,
-    rate_num: i64,
-    rate_den: i64,
-) -> Result<(PgInstant, bool)> {
-    let reserved = u64::try_from(reserved_sats).context("negative commitment reserved_sats")?;
-    let protected = u64::try_from(protected_sats).context("negative protected_sats")?;
-    let rate_num = u64::try_from(rate_num).context("negative customer_rate_num")?;
-    let rate_den = u64::try_from(rate_den).context("negative customer_rate_den")?;
-    // The specification counts instants in `Nat`. Counting both from the earlier one keeps them
-    // nonnegative and changes neither their order nor any difference between them.
-    let origin = mark.map_or(now.0, |mark| mark.0.min(now.0));
-    let req = provisiond_guard_ffi::RunwayDeriveRequest::new(
-        now.0.abs_diff(origin),
-        mark.map(|mark| mark.0.abs_diff(origin)),
-        reserved,
-        protected,
-        BigNat::from_u64(rate_num),
-        BigNat::from_u64(rate_den),
-    );
-    let resp = provisiond_guard_ffi::derive_runway_async(&req).await?;
-    let runway_until = resp
-        .runway_until_us
-        .to_u128()
-        .ok()
-        .and_then(|us| i128::try_from(us).ok())
-        .and_then(|us| us.checked_add(i128::from(origin)))
-        .and_then(|us| i64::try_from(us).ok())
-        .filter(|us| *us < PgInstant::END)
-        .map(PgInstant)
-        .context("derived runway_until outside timestamptz range")?;
-    Ok((runway_until, resp.abort_date))
-}
-
-pub(crate) fn parse_pg_time(s: &str) -> Result<DateTime<Utc>> {
-    let mut s = s.replace(' ', "T");
-    if s.ends_with("+00") {
-        s.push_str(":00");
-    }
-    Ok(DateTime::parse_from_rfc3339(&s)?.with_timezone(&Utc))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn ldg33_ops41_derive_runway_guard_handles_subsecond_mark_and_loop_boundary() {
-        let now = PgInstant(753_315_200_000_000);
-        let mark = PgInstant(now.0 + 500_000);
-        let (until, abort) = derive_runway_guard(now, Some(mark), 100, 100, 2, 1)
-            .await
-            .unwrap();
-        assert_eq!(until, mark);
-        assert!(abort);
-
-        // OPS-41 loop boundary: reserved=1, prot=0, rate=2/1 -> runway=0, abort=false.
-        let (until, abort) = derive_runway_guard(now, None, 1, 0, 2, 1).await.unwrap();
-        assert_eq!(until, now);
-        assert!(!abort);
-    }
-
-    #[tokio::test]
-    async fn ldg33_derive_runway_guard_covers_the_whole_timestamptz_range() {
-        const NOW: i64 = 753_315_200_000_000;
-        const BEFORE_UNIX_EPOCH: i64 = -946_684_800_000_001; // 1969-12-31 23:59:59.999999
-        const FIRST: i64 = -211_813_488_000_000_000; // 4714-11-24 BC
-        const YEAR_294276: i64 = 9_223_339_708_800_000_000; // past chrono's year 262142
-        const LAST: i64 = PgInstant::END - 1; // 294276-12-31 23:59:59.999999
-        // One satoshi per second, nothing protected.
-        for (now, mark, reserved, until, funded) in [
-            // A passed mark, however old, leaves the derivation counting from now.
-            (NOW, BEFORE_UNIX_EPOCH, 0, NOW, false),
-            (NOW, BEFORE_UNIX_EPOCH, 5, NOW + 5_000_000, true),
-            (NOW, FIRST, 0, NOW, false),
-            (NOW, FIRST, 5, NOW + 5_000_000, true),
-            // Both instants before 2000, then the widest distance between two.
-            (FIRST, BEFORE_UNIX_EPOCH, 0, BEFORE_UNIX_EPOCH, true),
-            (FIRST, LAST, 0, LAST, true),
-            (NOW, YEAR_294276, 5, YEAR_294276 + 5_000_000, true),
-            (NOW, LAST - 1_000_000, 1, LAST, true),
-        ] {
-            let derived =
-                derive_runway_guard(PgInstant(now), Some(PgInstant(mark)), reserved, 0, 1, 1)
-                    .await
-                    .unwrap();
-            assert_eq!(derived, (PgInstant(until), funded), "{now} {mark}");
-        }
-        // The first instant PostgreSQL cannot store is refused, as is a runway beyond any integer.
-        for (mark, reserved, den) in [
-            (LAST - 999_999, 1, 1),
-            (i64::MAX, 0, 1),
-            (NOW, i64::MAX, i64::MAX),
-        ] {
-            let error =
-                derive_runway_guard(PgInstant(NOW), Some(PgInstant(mark)), reserved, 0, 1, den)
-                    .await
-                    .unwrap_err();
-            assert!(error.to_string().contains("outside timestamptz range"));
-        }
     }
 }

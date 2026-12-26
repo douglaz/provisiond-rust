@@ -1,6 +1,7 @@
 //! API-7/33/43/57, WIR-4/4a: local customer service; no provider dependency.
 mod accounts;
 mod audit;
+mod auth;
 mod billing;
 mod catalogue;
 mod correlation;
@@ -9,16 +10,16 @@ mod funding;
 mod operator;
 mod selection;
 use crate::{
-    auth::{self, Admission},
-    engine::{Enqueue, Queue},
+    engine::{CreateRequest, DeleteRequest, Enqueue, EpisodeAction, Queue},
     http::{self, Request},
     local::Parameters,
     pricing,
-    store::{CheckoutRefused, CommitOutcome, CreateRequest, Store, Trace, Transaction},
+    store::{CheckoutRefused, CommitOutcome, Store, Trace, Transaction},
     wire::{self, Error},
 };
 use anyhow::{Context, Result, ensure};
 use audit::{Audit, Stage};
+use auth::Admission;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -1039,7 +1040,7 @@ impl State {
             first_unit: price.unit.clone(),
             offer_snapshot: json!({"offer_id":offer_id,"machine_kind":o["kind"],"install_strategies":o["install_strategies"],"recurring_price":o["recurring_price"],"currency":o["currency"],"recurring_period":if pay_first {"month"} else {"hour"},"declared_cancellation_bound":declared,"billing_unit_seconds":o["billing_unit"]["seconds"],"accepted_terms":{"offer":o,"rate":accepted_rate,"pricing_descriptor":descriptor,"wind_sats":price.wind_sats,"customer_num":price.per_second_num,"customer_den":price.per_second_den,"channel":descriptor["channel"]}}),
         };
-        let id = self.queue.enqueue(tx, &request).await.map_err(|e| {
+        let id = self.queue.create(tx, &request).await.map_err(|e| {
             if e.to_string().contains("resource offer already") {
                 anyhow::Error::from(Error::conflict("state"))
             } else {
@@ -1401,7 +1402,7 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         read.periodic >= reads.periodic && write.periodic >= writes.periodic,
         "the store sets aside no checkout for the API's periodic components"
     );
-    let incident = crate::recovery::current(&store).await?;
+    let incident = crate::store::incident::current(&store).await?;
     trace(json!({"event":"recovery_startup_decision","component":"api","incident":incident}));
     ensure!(
         incident.is_null()
@@ -1412,12 +1413,13 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     let p = Parameters::load()?;
     // OVR-10b, STO-13: validate the whole local service configuration before
     // binding or reporting readiness. --check-schema never enters this path.
-    let address = http::loopback(
-        &crate::entry::var("PROVISIOND_API_LISTEN").context("missing PROVISIOND_API_LISTEN")?,
+    let address = crate::address::loopback(
+        &crate::environment::var("PROVISIOND_API_LISTEN")
+            .context("missing PROVISIOND_API_LISTEN")?,
     )
     .context("PROVISIOND_API_LISTEN must be a loopback socket address with a positive port")?;
-    let rail_address = http::loopback(
-        &crate::entry::var("PROVISIOND_RAIL_SIMULATOR")
+    let rail_address = crate::address::loopback(
+        &crate::environment::var("PROVISIOND_RAIL_SIMULATOR")
             .context("missing PROVISIOND_RAIL_SIMULATOR")?,
     )
     .context("PROVISIOND_RAIL_SIMULATOR must be a loopback socket address with a positive port")?;
@@ -1430,7 +1432,7 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         .as_object()
         .context("catalog")?
         .iter()
-        .map(|(k, v)| Ok((k.clone(), crate::lnvps::engine_descriptor(k, v)?)))
+        .map(|(k, v)| Ok((k.clone(), crate::terms::engine_descriptor(k, v)?)))
         .collect::<Result<_>>()?;
     let admission = Admission::new(
         p.n("admission_delay_ms") as u64,
@@ -1738,10 +1740,7 @@ async fn reply(
 
 /// STO-55 (D-93): a statement of housekeeping's transaction refused on a lock wait or deadlock.
 fn lock_wait(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<tokio_postgres::Error>()
-        .and_then(|error| error.code())
-        .is_some_and(|code| matches!(code.code(), "55P03" | "40P01"))
+    matches!(crate::store::sqlstate(error), Some("55P03" | "40P01"))
 }
 
 // API-34/42, STO-14/25: only expired pending credentials and settled request records.
@@ -1750,7 +1749,7 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         // STO-7/55: failed reads/checkouts skip this tick before business work.
-        match crate::recovery::frozen(&store).await {
+        match crate::store::incident::frozen(&store).await {
             Ok(false) => {}
             Ok(true) => continue,
             Err(error) => {
@@ -1784,7 +1783,7 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
         // the failed transaction's session is discarded and no COMMIT was sent.
         let pass: Result<bool> = async {
             // STO-54: serialize the live freeze check with new establishment/marks.
-            crate::recovery::lock(&mut tx).await?;
+            crate::store::incident::lock(&mut tx).await?;
             if !tx.rows("SELECT id FROM provisiond.recovery_incidents WHERE closed_at IS NULL AND (grace_ends_at IS NULL OR grace_ends_at>transaction_timestamp())", &[]).await?.is_empty() {
                 return Ok(false);
             }
@@ -1869,7 +1868,7 @@ mod reply_tests {
     }
 
     fn state(process: &Arc<Process>) -> Result<Arc<State>> {
-        let settings = crate::store::tests::unreachable_settings(Duration::from_millis(250));
+        let settings = crate::store::Settings::test_unreachable(Duration::from_millis(250));
         Ok(Arc::new(State {
             store: Arc::new(Store::new(
                 settings,

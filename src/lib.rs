@@ -3,11 +3,17 @@
 //! The specification pinned in `spec-lock.json` owns every behavioural rule. Nothing in this crate
 //! provides a conforming service yet; see `docs/scope.md` and `docs/conformance-map.md`.
 
+pub mod address;
+pub mod alarm;
 pub mod engine;
 pub mod entry;
+pub mod environment;
+pub mod http;
 pub mod ledger;
-pub mod lnvps;
+pub mod local;
+pub mod pricing;
 pub mod store;
+pub mod terms;
 pub mod wire;
 
 /// The specification commit this crate is written against.
@@ -39,17 +45,3 @@ mod tests {
         assert!(not_implemented("engine").starts_with("provisiond engine: not implemented"));
     }
 }
-
-mod payables;
-pub mod pricing;
-pub mod rates;
-pub mod recovery;
-
-mod auth;
-mod http;
-
-mod local;
-
-pub mod api;
-
-mod provider;

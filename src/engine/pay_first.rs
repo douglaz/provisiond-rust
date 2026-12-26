@@ -1,12 +1,14 @@
 //! PRV-51/OPS-43: pay-first steps after the worker's order licence.
 mod deletion;
+pub(super) mod record;
 mod resolution;
 
 use super::credentials::ReadTiming;
+use super::provider::lnvps::invoice;
 use super::*;
 use crate::{
-    lnvps::{self, OrderTemplate, invoice},
     pricing,
+    terms::{self, OrderTemplate},
     wire::Error,
 };
 use chrono::{DateTime, Utc};
@@ -40,20 +42,20 @@ impl<'a> Terms<'a> {
         };
         // D-109: a change in account configuration cannot raise a queued limit.
         let caps = [
-            lnvps::pilot_limit_msat(admitted)?,
-            lnvps::pilot_limit_msat(descriptor)?,
+            terms::pilot_limit_msat(admitted)?,
+            terms::pilot_limit_msat(descriptor)?,
         ];
         let mut basis =
             pricing::invoice_basis(current, &accepted["rate"], caps).map_err(|_| refuse())?;
         if accepted["rate"]["currency"] != "BTC" {
             // OVR-20: the basis stays approved for this offer at admission and dispatch.
-            let approval = lnvps::eur_basis(admitted, offer)
-                .filter(|_| lnvps::eur_basis(descriptor, offer).is_some())
+            let approval = terms::eur_basis(admitted, offer)
+                .filter(|_| terms::eur_basis(descriptor, offer).is_some())
                 .ok_or_else(refuse)?;
             basis["approval"] = json!(approval.approval);
         }
         Ok(Self {
-            template: lnvps::order_template(offer, descriptor)?,
+            template: terms::order_template(offer, descriptor)?,
             public_key: request["ssh_public_keys"][0]
                 .as_str()
                 .context("LNVPS key")?,
@@ -252,7 +254,7 @@ async fn record_call(
                     Err(local)
                 }
                 // PRV-5: unknown acceptance keeps the original mutation failure.
-                Err(local) if !crate::provider::acceptance_unknown(&error.0) => Err(
+                Err(local) if !crate::engine::provider::acceptance_unknown(&error.0) => Err(
                     retain_acceptance(local, error.0["details"].get("accepted").cloned(), false),
                 ),
                 _ => Err(error.into()),
@@ -698,7 +700,7 @@ fn unrecorded(error: &anyhow::Error) -> bool {
 fn not_sent(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<Error>()
-        .is_some_and(crate::provider::was_not_sent)
+        .is_some_and(crate::engine::provider::was_not_sent)
 }
 
 fn driver_failure(error: &anyhow::Error) -> Error {

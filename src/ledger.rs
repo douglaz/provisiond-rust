@@ -2,7 +2,15 @@
 use crate::store::Transaction;
 use anyhow::{Result, ensure};
 
+pub mod billing;
+mod credit;
 pub(crate) mod meter;
+mod observations;
+mod payables;
+pub mod rates;
+pub(crate) mod runway;
+pub(crate) mod solvency;
+pub use credit::Payment;
 
 /// Tenant IDs, rather than live tenant rows, define the primitive (LDG-35).
 pub(crate) async fn serialize(tx: &mut Transaction, tenants: &[&str]) -> Result<()> {
@@ -26,9 +34,9 @@ pub(crate) async fn serialize(tx: &mut Transaction, tenants: &[&str]) -> Result<
     }
     Ok(())
 }
-pub(crate) const BALANCE_QUERY: &str = "SELECT COALESCE((SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id=$1 ORDER BY seq DESC LIMIT 1),0)::bigint, COALESCE((SELECT sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id=$1 AND state='open'),0)::bigint";
+pub const BALANCE_QUERY: &str = "SELECT COALESCE((SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id=$1 ORDER BY seq DESC LIMIT 1),0)::bigint, COALESCE((SELECT sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id=$1 AND state='open'),0)::bigint";
 
-pub(crate) async fn balance(tx: &mut Transaction, tenant: &str) -> Result<(i64, i64)> {
+pub async fn balance(tx: &mut Transaction, tenant: &str) -> Result<(i64, i64)> {
     let row = tx.rows(BALANCE_QUERY, &[&tenant]).await?.remove(0);
     let balance: i64 = row.get(0);
     let reserved: i64 = row.get(1);

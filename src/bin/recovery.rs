@@ -1,6 +1,11 @@
 //! STO-13/54/56: separate operator entry; deployment owns stop/fence prerequisites.
 use anyhow::{Context, Result, ensure};
-use provisiond::{entry, recovery, store::Process};
+use provisiond::{
+    alarm,
+    engine::recovery,
+    entry,
+    store::{Process, incident},
+};
 use std::{
     fs::OpenOptions,
     io::Write,
@@ -60,20 +65,20 @@ async fn main() {
         let args = std::env::args().skip(1).collect::<Vec<_>>();
         match args.first().map(String::as_str) {
             Some("--check-schema") if args.len() == 1 => (),
-            Some("report") if args.len() == 1 => print_result(recovery::current(&store).await?),
+            Some("report") if args.len() == 1 => print_result(incident::current(&store).await?),
             Some("prepare") if args.len() == 1 => {
                 ensure!(std::env::var("PROVISIOND_COMPONENTS_STOPPED").as_deref() == Ok("yes"), "pre-lock preparation requires stopped components");
                 let store = Arc::new(store);
                 recovery::prepare(store.clone()).await?;
-                print_result(recovery::current(&store).await?);
+                print_result(incident::current(&store).await?);
             }
             Some("close") if args.len() == 2 => {
                 recovery::close(&store, &args[1]).await?;
-                print_result(recovery::incident(&store, &args[1]).await?);
+                print_result(incident::incident(&store, &args[1]).await?);
             }
             Some("parent") if args.len() == 4 => {
                 recovery::parent(&store, &args[1], &args[2], &args[3]).await?;
-                print_result(recovery::incident(&store, &args[1]).await?);
+                print_result(incident::incident(&store, &args[1]).await?);
             }
             Some("establish") if args.len() == 3 => {
                 ensure!(std::env::var("PROVISIOND_COMPONENTS_STOPPED").as_deref() == Ok("yes"), "deployment must stop components and prevent restart before establishment");
@@ -111,7 +116,7 @@ async fn main() {
         Ok(())
     }.await;
     if let Err(error) = &result {
-        entry::alarm("recovery", &format!("recovery unavailable: {error:#}"), 0);
+        alarm::alarm("recovery", &format!("recovery unavailable: {error:#}"), 0);
         eprintln!("provisiond recovery: {error:#}");
     }
     if Arc::strong_count(&process) > 1 {

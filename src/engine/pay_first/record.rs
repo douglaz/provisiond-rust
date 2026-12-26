@@ -1,11 +1,11 @@
 //! PRV-51: operation step evidence and the write-once invoice request licence.
-use super::Transaction;
+use crate::store::Transaction;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub(super) enum PayFirstResolution<'a> {
+pub(in crate::engine) enum PayFirstResolution<'a> {
     Observed {
         read: Value,
         observed_at: DateTime<Utc>,
@@ -16,7 +16,7 @@ pub(super) enum PayFirstResolution<'a> {
 /// PRV-51 steps 6 and 7: only the operator chooses the outcome. The payer's
 /// record remains the operator's external check and is referenced by operator_ref.
 /// OPS-33: a retained provisioning match bars paid absence even past the delivery bound.
-pub(super) fn check_resolution<'a>(
+pub(in crate::engine) fn check_resolution<'a>(
     history: &'a Value,
     verb: &str,
     external: &Value,
@@ -62,7 +62,7 @@ pub(super) fn check_resolution<'a>(
 
 /// PRV-51/LDG-39: the confirmed paid amount. A partial page can prove payment of
 /// the recorded invoice by its hash even when it cannot establish the page total.
-pub(super) fn paid_msat(history: &Value) -> Option<i64> {
+pub(in crate::engine) fn paid_msat(history: &Value) -> Option<i64> {
     let evidence = &history["resolution_read"];
     evidence["paid_msat"]
         .as_i64()
@@ -168,7 +168,7 @@ fn unpaid_expiry_proof(reads: &[Value]) -> Option<&Value> {
 
 impl Transaction {
     /// OPS-32/DOM-19/PRV-51: cache the reading under tenant serialization.
-    pub(crate) async fn record_pay_first_observation(
+    pub(in crate::engine) async fn record_pay_first_observation(
         &mut self,
         machine: &str,
         evidence: &Value,
@@ -187,7 +187,7 @@ impl Transaction {
         Ok(())
     }
 
-    pub(crate) async fn pay_first_step(
+    pub(in crate::engine) async fn pay_first_step(
         &mut self,
         id: &str,
         claim_number: Option<i64>,
@@ -250,8 +250,10 @@ impl Transaction {
         // identifier; the step record outlives the row and binds nothing once it is pruned.
         if recorded
             && step == "ssh_key"
-            && let (Some(claim), Some(registration)) =
-                (claim_number, super::registration_id(&outcome["id"]))
+            && let (Some(claim), Some(registration)) = (
+                claim_number,
+                crate::engine::keys::registration_id(&outcome["id"]),
+            )
         {
             ensure!(
                 self.record_temporary_key(id, claim, &registration).await?,
@@ -272,7 +274,7 @@ impl Transaction {
         Ok(recorded)
     }
 
-    pub(crate) async fn pay_first_history(&mut self, id: &str) -> Result<Value> {
+    pub(in crate::engine) async fn pay_first_history(&mut self, id: &str) -> Result<Value> {
         // OPS-13: a failed order step write can leave its projected reply in the operation error.
         let rows = self
             .rows(
@@ -314,7 +316,7 @@ impl Transaction {
         Ok(history)
     }
 
-    pub(super) async fn pay_first_expiry_proof(&mut self, id: &str) -> Result<Value> {
+    pub(in crate::engine) async fn pay_first_expiry_proof(&mut self, id: &str) -> Result<Value> {
         let reads = self.pay_first_payment_reads(id).await?;
         Ok(unpaid_expiry_proof(&reads).cloned().unwrap_or(Value::Null))
     }
@@ -334,7 +336,7 @@ impl Transaction {
         Ok(reads)
     }
 
-    pub(crate) async fn record_pay_first_resolution_read(
+    pub(in crate::engine) async fn record_pay_first_resolution_read(
         &mut self,
         id: &str,
         outcome: &Value,
@@ -391,7 +393,9 @@ impl Transaction {
 
     /// LDG-39: close the exposures retained evidence already settles. List the rest
     /// with whether their account can be read.
-    pub(crate) async fn pay_first_exposures(&mut self) -> Result<Vec<(String, String, bool)>> {
+    pub(in crate::engine) async fn pay_first_exposures(
+        &mut self,
+    ) -> Result<Vec<(String, String, bool)>> {
         let rows = self
             .rows(
                 "SELECT e.operation_id::text,e.provider_account,COALESCE(s.status NOT IN ('credentials_rejected','terminated'),false)
@@ -450,7 +454,7 @@ impl Transaction {
 
     /// LDG-39/66: record a pay-first loss in the offer's native unit from the STO-61
     /// basis, each component once per provider account and invoice hash.
-    pub(crate) async fn pay_first_deficiency(
+    pub(in crate::engine) async fn pay_first_deficiency(
         &mut self,
         id: &str,
         account: &str,

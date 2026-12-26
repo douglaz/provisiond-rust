@@ -184,7 +184,7 @@ impl Store {
                 // LDG-72: a previous invocation can lose its COMMIT reply after
                 // 0003 lands. Report the retained records before applying later DDL.
                 if current >= 3 && !reported_meter_quarantines {
-                    crate::entry::alarm_meter_quarantines("migrate", crate::entry::meter_quarantines(&mut tx).await?);
+                    crate::alarm::alarm_meter_quarantines("migrate", super::quarantine::meter_quarantines(&mut tx).await?);
                     reported_meter_quarantines = true;
                 }
                 if current == SCHEMA_VERSION {
@@ -197,7 +197,7 @@ impl Store {
                 tx.batch(sql).await?;
                 // LDG-72: only migration 0003 runs the meter audit.
                 let quarantines = if version == 3 {
-                    crate::entry::meter_quarantines(&mut tx).await?
+                    super::quarantine::meter_quarantines(&mut tx).await?
                 } else {
                     Vec::new()
                 };
@@ -221,7 +221,7 @@ impl Store {
                         "migrate release {SCHEMA_VERSION}: completion uncertain or rejected: {outcome:?}; inspect history on next invocation"
                     );
                     if version == 3 {
-                        crate::entry::alarm_meter_quarantines("migrate", quarantines);
+                        crate::alarm::alarm_meter_quarantines("migrate", quarantines);
                         reported_meter_quarantines = true;
                     }
                     (self.trace)(

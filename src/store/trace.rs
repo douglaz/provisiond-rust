@@ -52,7 +52,7 @@ impl Writer {
     }
 
     /// The trace that hands events to this writer. Every call returns the same trace.
-    pub(crate) fn trace(&self) -> Trace {
+    pub fn trace(&self) -> Trace {
         self.trace.clone()
     }
 

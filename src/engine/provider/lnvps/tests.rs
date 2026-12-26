@@ -1,4 +1,5 @@
 use super::*;
+use crate::terms::{engine_descriptor, eur_basis};
 use k256::elliptic_curve::rand_core::OsRng;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -28,7 +29,7 @@ fn client_with_key(address: SocketAddr, key: SigningKey) -> Client {
 
 #[tokio::test]
 async fn prv5_prv12_https_verifies_the_peer_binding_and_absence() {
-    const PEM: &[u8] = include_bytes!("../../tests/lnvps/fixtures/loopback-tls.pem");
+    const PEM: &[u8] = include_bytes!("../../../../tests/lnvps/fixtures/loopback-tls.pem");
     let mut certs = CertificateDer::pem_slice_iter(PEM);
     let server = certs.next().unwrap().unwrap();
     let mut roots = rustls::RootCertStore::empty();
@@ -303,7 +304,7 @@ fn monthly_price(currency: &str, amount: u64) -> Value {
 }
 
 fn catalogue_fixture(client: &mut Client, ids: &[&str], standard: bool) -> Value {
-    client.custom_offers = catalogue::custom_offers(&json!({"custom_offers": ids.iter().map(|id| {
+    client.custom_offers = custom_offers(&json!({"custom_offers": ids.iter().map(|id| {
         json!({"id":id, "name":id, "pricing_id":7, "cpu":1, "memory":1073741824_u64,
                "disk":10737418240_u64, "disk_type":"ssd", "disk_interface":"pcie", "transfer_gb":500})
     }).collect::<Vec<_>>()})).unwrap();
@@ -583,7 +584,7 @@ async fn prv52_failed_contact_prevents_the_operation_and_never_reports_absence()
             let reply = timeout(Duration::from_millis(150), second.order_unpaid(1, 1, 1))
                 .await
                 .expect("an authentication failure must stop later sends on the credential");
-            assert!(crate::provider::was_not_sent(&reply.err().unwrap()));
+            assert!(super::super::was_not_sent(&reply.err().unwrap()));
         }
     }
 }
@@ -975,7 +976,11 @@ fn prv6_loopback_prv44_declaration_and_dom16_refusal() {
         assert!(decimal_id(id).is_err(), "{id}");
     }
     let client = client("127.0.0.1:80".parse().unwrap());
-    let descriptor = serde_json::to_value(client.describe_capabilities()).unwrap();
+    let descriptor = serde_json::to_value(crate::terms::declaration(
+        &client.account,
+        client.allow_orders,
+    ))
+    .unwrap();
     assert_eq!(
         descriptor["capabilities"],
         json!(["list_offers", "delete_machine"])

@@ -1,12 +1,18 @@
 //! STO-54/56: operator incident entry, persisted progress and possible-loss reports.
 //! This actor never takes the engine startup lock or advances its generation.
-use crate::store::{CommitOutcome, Store, Transaction};
-use crate::{provider, wire};
+use super::provider;
+use crate::{
+    alarm::alarm_meter_quarantines,
+    store::{
+        CommitOutcome, Store,
+        incident::{current, lock},
+        quarantine,
+    },
+    wire,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-
-pub(crate) const INCIDENT_LOCK: i64 = 0x5052_4f56_5245_434f;
 
 pub struct Establish {
     pub id: String,
@@ -61,21 +67,6 @@ fn reporting_evidence(id: &str, evidence: &Value) -> Value {
         report["reporting_input"] = wire::redact_operator_input(input.clone());
     }
     report
-}
-
-pub(crate) async fn lock(tx: &mut Transaction) -> Result<()> {
-    tx.rows("SELECT pg_advisory_xact_lock($1)", &[&INCIDENT_LOCK])
-        .await?;
-    Ok(())
-}
-
-pub async fn current(store: &Store) -> Result<Value> {
-    store.value("SELECT COALESCE((SELECT to_jsonb(r) FROM provisiond.recovery_incidents r WHERE closed_at IS NULL),'null'::jsonb)::text", &[]).await
-}
-
-/// STO-56: report the retained incident, including after operator close.
-pub async fn incident(store: &Store, id: &str) -> Result<Value> {
-    store.value("SELECT COALESCE((SELECT to_jsonb(r) FROM provisiond.recovery_incidents r WHERE id=$1::text::uuid),'null'::jsonb)::text", &[&id]).await
 }
 
 /// STO-56: the retained event ID and predecessor identify one operator event.
@@ -160,14 +151,6 @@ pub async fn establish(store: &Store, request: Establish) -> Result<Value> {
     Ok(report)
 }
 
-/// STO-54: the five actors use a live read; an open record cannot prolong the
-/// wall-clock freeze. Unsupported legacy history stays unavailable.
-pub async fn frozen(store: &Store) -> Result<bool> {
-    let r = store.value("SELECT jsonb_build_object('legacy',EXISTS(SELECT 1 FROM provisiond.recovery_incidents WHERE closed_at IS NULL AND legacy),'frozen',EXISTS(SELECT 1 FROM provisiond.recovery_incidents WHERE closed_at IS NULL AND (grace_ends_at IS NULL OR grace_ends_at>statement_timestamp())))::text", &[]).await?;
-    ensure!(r["legacy"] == false, "unsupported legacy recovery incident");
-    Ok(r["frozen"] == true)
-}
-
 /// STO-54(1): a separate operator recovery actor re-establishes account status
 /// before an engine can take its startup lock. No engine-generation write occurs.
 pub async fn prepare(store: std::sync::Arc<Store>) -> Result<()> {
@@ -180,7 +163,7 @@ pub async fn prepare(store: std::sync::Arc<Store>) -> Result<()> {
     component.trace(json!({"event":"recovery_loss_report","incident":incident}));
     if incident["steps_completed"].as_i64().context("step marks")? >= 1 {
         // LDG-72: the audit may have committed before its reply was lost.
-        return crate::entry::report_meter_quarantines(&store, "recovery").await;
+        return quarantine::report_meter_quarantines(&store, "recovery").await;
     }
     let id = incident["id"].as_str().context("incident ID")?;
     let accounts = store.value("SELECT COALESCE(jsonb_agg(jsonb_build_object('account',p.account,'descriptor',p.descriptor,'status',s.status) ORDER BY p.account),'[]'::jsonb)::text FROM provisiond.provider_accounts p JOIN provisiond.provider_account_status s ON s.provider_account=p.account", &[]).await?;
@@ -249,12 +232,12 @@ pub async fn prepare(store: std::sync::Arc<Store>) -> Result<()> {
         }
         tx.rows("UPDATE provisiond.recovery_incidents SET steps_completed=1 WHERE id=$1::text::uuid AND steps_completed=0 RETURNING id", &[&id]).await?;
     }
-    let quarantines = crate::entry::meter_quarantines(&mut tx).await?;
+    let quarantines = quarantine::meter_quarantines(&mut tx).await?;
     ensure!(
         component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
         "pre-lock recovery unacknowledged"
     );
-    crate::entry::alarm_meter_quarantines("recovery", quarantines);
+    alarm_meter_quarantines("recovery", quarantines);
     component.trace(json!({"event":"recovery_step_acknowledged","incident":id,"step":1,"actor":"operator-recovery"}));
     Ok(())
 }
@@ -383,7 +366,7 @@ pub async fn parent(
 }
 
 /// SEC-3/4, DOM-6 (D-90): the evidence builder redacts what the operator supplies before
-/// anything keeps it. Every secret here is made up for the run (`auth::secret`).
+/// anything keeps it. Every secret here is made up for the run .
 #[cfg(test)]
 mod tests {
     use super::reporting_evidence;
@@ -393,7 +376,8 @@ mod tests {
     const MARK: &str = "[redacted]";
 
     fn made_up(prefix: &str) -> String {
-        crate::auth::secret(prefix).expect("random bytes")
+        let part = || uuid::Uuid::new_v4().simple();
+        format!("{prefix}{}{}", part(), part())
     }
 
     /// The evidence an operator's file gives, with the default reasons and reference.

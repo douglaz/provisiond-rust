@@ -1,6 +1,9 @@
 //! API-63, SEC-46, STO-47: one account's recorded status, and what a termination releases.
-use super::Transaction;
-use crate::{ledger, wire::Error};
+use crate::{
+    ledger,
+    store::{Transaction, parse_pg_time},
+    wire::Error,
+};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
@@ -16,7 +19,7 @@ const AFFECTED: &str = "SELECT t.tenant_id FROM (
 impl Transaction {
     /// The account row is locked first, as admission and dispatch lock it, then every affected
     /// tenant in ascending order. `before` is the status this call found.
-    pub(crate) async fn record_account_status(
+    pub(in crate::engine) async fn record_account_status(
         &mut self,
         account: &str,
         body: &Value,
@@ -56,7 +59,7 @@ impl Transaction {
             .rows("SELECT transaction_timestamp()::text", &[])
             .await?[0]
             .get(0);
-        let at = super::deletion::parse_pg_time(&at)?;
+        let at = parse_pg_time(&at)?;
         // The locked account row admits no further commitment, so this set can only shrink while
         // the tenant locks are taken. A machine being attached is either read below or, once these
         // locks are released, attached to an account that reads `terminated`.

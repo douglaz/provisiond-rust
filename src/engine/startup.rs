@@ -252,7 +252,7 @@ async fn append(log: Component, event: Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Process, Store, Trace, tests::unreachable_settings};
+    use crate::store::{Process, Store, Trace};
 
     /// OPS-15: an append completes only once its event is in the local log. A log whose writer
     /// died (a sink that panicked, as `println!` does on a closed stdout) never took the event,
@@ -262,7 +262,7 @@ mod tests {
         let process = Process::new(Arc::new(|_| {}));
         let closed: Trace = Arc::new(|_| panic!("local log closed"));
         let store = Store::new(
-            unreachable_settings(Duration::from_millis(250)),
+            crate::store::Settings::test_unreachable(Duration::from_millis(250)),
             process.clone(),
             1,
             1,

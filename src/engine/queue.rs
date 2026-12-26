@@ -1,6 +1,9 @@
-//! STO-1/3/23/27/30/31, OPS-6/8/22, LDG-11/31/39: narrow atomic writes.
-use super::{CommitOutcome, Component, Transaction};
-use crate::ledger::{self, Entry};
+//! STO-1/3/23/27, OPS-6/8/22, LDG-11/31/39: the operation queue's narrow atomic writes.
+use super::DeleteRequest;
+use crate::{
+    ledger::{self, Entry},
+    store::{self, CommitOutcome, Component, Transaction},
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
@@ -29,15 +32,6 @@ pub struct CreateRequest {
     pub first_unit: Option<Value>,
     pub offer_snapshot: Value,
 }
-#[derive(Clone)]
-pub struct Payment {
-    pub deposit: String,
-    pub rail: String,
-    pub reference: String,
-    pub amount_sats: i64,
-    pub observed_at: String,
-    pub settled_at: String,
-}
 impl Component {
     /// LDG-70: a measured mismatch latches spending closed in the acknowledged
     /// audit transaction. Repair/re-enable is an offline operator responsibility.
@@ -54,6 +48,7 @@ impl Component {
         ensure!(valid, "ledger audit mismatch; spending stopped");
         Ok(())
     }
+    #[cfg(feature = "store-test-hooks")]
     pub async fn admit_create(&self, request: &CreateRequest) -> Result<String> {
         let mut tx = self.begin().await?;
         let id = tx.admit_create(request).await?;
@@ -63,10 +58,11 @@ impl Component {
         );
         Ok(id)
     }
-    pub async fn credit_payment(&self, payment: &Payment) -> Result<String> {
+    #[cfg(feature = "store-test-hooks")]
+    pub async fn credit_payment(&self, payment: &ledger::Payment) -> Result<String> {
         let mut tx = self.begin().await?;
         let id = tx.credit_payment(payment).await?;
-        if super::test_defect("payment_atomic") {
+        if store::test_defect("payment_atomic") {
             // Isolated negative: omit payment persistence, durably commit the
             // credit alone, then simulate failure before payment persistence.
             ensure!(
@@ -86,18 +82,15 @@ impl Component {
     }
 }
 impl Transaction {
-    pub async fn serialize_tenants(&mut self, tenants: &[&str]) -> Result<()> {
-        let result = ledger::serialize(self, tenants).await;
-        self.failed |= result.is_err();
-        result
-    }
     /// STO-51/OPS-8: a refused re-acquire cannot steal another running hold.
-    pub async fn reacquire(&mut self, c: &Claim) -> Result<bool> {
+    #[cfg(feature = "store-test-hooks")]
+    pub(in crate::engine) async fn reacquire(&mut self, c: &Claim) -> Result<bool> {
         self.engine_only()?;
         let result = self.reacquire_inner(c).await;
-        self.failed |= result.is_err();
+        self.spoil(result.is_err());
         result
     }
+    #[cfg(feature = "store-test-hooks")]
     async fn reacquire_inner(&mut self, c: &Claim) -> Result<bool> {
         self.batch("SAVEPOINT machine_reacquire").await?;
         let result=self.rows("UPDATE provisiond.operations SET yielded_at=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND status='running' AND claim_number=$2 AND yielded_at IS NOT NULL RETURNING id",&[&c.id,&c.number]).await;
@@ -106,55 +99,45 @@ impl Transaction {
                 self.batch("RELEASE SAVEPOINT machine_reacquire").await?;
                 Ok(!rows.is_empty())
             }
-            Err(error)
-                if error
-                    .downcast_ref::<tokio_postgres::Error>()
-                    .is_some_and(|e| e.code().is_some_and(|c| c.code() == "23505")) =>
-            {
-                self.failed = false;
-                self.batch(
-                    "ROLLBACK TO SAVEPOINT machine_reacquire; RELEASE SAVEPOINT machine_reacquire",
-                )
-                .await?;
+            Err(error) if store::sqlstate(&error) == Some("23505") => {
+                self.undo_to("machine_reacquire").await?;
                 self.defer_inner(c).await?;
                 Ok(false)
             }
             Err(error) => Err(error),
         }
     }
-    pub async fn admit_create(&mut self, r: &CreateRequest) -> Result<String> {
+    pub(in crate::engine) async fn admit_create(&mut self, r: &CreateRequest) -> Result<String> {
         let result = self.admit_create_inner(r).await;
-        self.failed |= result.is_err();
-        result
-    }
-    pub async fn credit_payment(&mut self, p: &Payment) -> Result<String> {
-        let result = self.credit_payment_inner(p).await;
-        self.failed |= result.is_err();
+        self.spoil(result.is_err());
         result
     }
     // OPS-50: the runtime proof is installed only by Component::begin after its
     // first-statement generation check. API admission/payment remain unfenced.
     fn engine_only(&mut self) -> Result<()> {
-        if !self.engine_fenced && !super::test_defect("surface") {
-            self.failed = true;
+        if !self.engine_fenced && !store::test_defect("surface") {
+            self.spoil(true);
             anyhow::bail!("engine-only transaction requires generation fence");
         }
         Ok(())
     }
     /// OPS-15: `creates` names the accounts whose creates may be claimed; `None` applies no wait.
-    pub async fn claim(&mut self, creates: Option<&[String]>) -> Result<Option<Claim>> {
+    pub(in crate::engine) async fn claim(
+        &mut self,
+        creates: Option<&[String]>,
+    ) -> Result<Option<Claim>> {
         self.engine_only()?;
         let result = self.claim_inner(creates).await;
-        self.failed |= result.is_err();
+        self.spoil(result.is_err());
         result
     }
-    pub async fn defer(&mut self, c: &Claim) -> Result<bool> {
+    pub(in crate::engine) async fn defer(&mut self, c: &Claim) -> Result<bool> {
         self.engine_only()?;
         let result = self.defer_inner(c).await;
-        self.failed |= result.is_err();
+        self.spoil(result.is_err());
         result
     }
-    pub async fn settle(
+    pub(in crate::engine) async fn settle(
         &mut self,
         c: &Claim,
         target: &str,
@@ -170,16 +153,16 @@ impl Transaction {
             self.settle_inner(c, target, result, error).await
         }
         .await;
-        self.failed |= result.is_err();
+        self.spoil(result.is_err());
         result
     }
-    pub async fn license_create(&mut self, c: &Claim) -> Result<bool> {
+    pub(in crate::engine) async fn license_create(&mut self, c: &Claim) -> Result<bool> {
         self.engine_only()?;
         let result = self.license_create_inner(c).await;
-        self.failed |= result.is_err();
+        self.spoil(result.is_err());
         result
     }
-    pub async fn settle_verified_create(
+    pub(in crate::engine) async fn settle_verified_create(
         &mut self,
         c: &Claim,
         external_id: &str,
@@ -189,8 +172,15 @@ impl Transaction {
         let result = self
             .settle_verified_create_inner(c, external_id, earliest_date)
             .await;
-        self.failed |= result.is_err();
+        self.spoil(result.is_err());
         result
+    }
+    pub(in crate::engine) async fn admit_delete(
+        &mut self,
+        r: &DeleteRequest<'_>,
+    ) -> Result<String> {
+        let rows = self.rows("INSERT INTO provisiond.operations(tenant_id,idempotency_key,kind,status,machine_id,provider_account,request,request_summary,correlation_id) VALUES($1,$2,'delete','queued',$3::text::uuid,$4,$7::text::jsonb,jsonb_build_object('kind','delete','machine_id',$3::text,'provider_account',$4::text,'external_id',$5::text),$6) RETURNING id::text",&[&r.tenant,&r.key,&r.machine,&r.account,&r.external,&r.correlation,&r.body.to_string()]).await?;
+        Ok(rows[0].get(0))
     }
     async fn admit_create_inner(&mut self, r: &CreateRequest) -> Result<String> {
         ensure!(r.receipt_seconds > 0, "invalid receipt horizon");
@@ -289,51 +279,11 @@ impl Transaction {
         self.rows("INSERT INTO provisiond.idempotency_records(scope_kind,scope_id,key,fingerprint,resource_kind,resource_id,status,response_body,expires_at) VALUES($1,$2,$3,$4,'operation',$5::text::uuid,202,$6::text::jsonb,transaction_timestamp()+$7::bigint*interval '1 second') RETURNING resource_id",&[&r.scope_kind,&r.scope_id,&r.key,&r.fingerprint,&id,&receipt,&r.receipt_seconds]).await?;
         Ok(id)
     }
-    async fn credit_payment_inner(&mut self, p: &Payment) -> Result<String> {
-        ensure!(
-            p.amount_sats > 0 && matches!(p.rail.as_str(), "lightning" | "onchain"),
-            "invalid settled payment"
-        );
-        let rows=self.rows("SELECT COALESCE(attributed_tenant_id,tenant_id) FROM provisiond.deposits WHERE id=$1::text::uuid",&[&p.deposit]).await?;
-        let tenant: String = rows.first().context("unknown deposit")?.get(0);
-        ledger::serialize(self, &[&tenant]).await?;
-        let prior=self.rows("SELECT id::text,deposit_id::text,rail,amount_sats FROM provisiond.payments WHERE payment_ref=$1",&[&p.reference]).await?;
-        if let Some(row) = prior.first() {
-            ensure!(
-                row.get::<_, String>(1) == p.deposit
-                    && row.get::<_, String>(2) == p.rail
-                    && row.get::<_, i64>(3) == p.amount_sats,
-                "payment identity conflict"
-            );
-            return Ok(row.get(0));
-        }
-        let key = format!("payment:{}", p.reference);
-        let (entry, _) = ledger::append(
-            self,
-            Entry {
-                tenant: &tenant,
-                key: &key,
-                kind: "topup",
-                amount: p.amount_sats,
-                deposit: Some(&p.deposit),
-                operation: None,
-                machine: None,
-                commitment: None,
-                conversion: None,
-            },
-        )
-        .await?;
-        if super::test_defect("payment_atomic") {
-            return Ok(entry);
-        }
-        let rows=self.rows("INSERT INTO provisiond.payments(deposit_id,rail,payment_ref,amount_sats,ledger_entry_id,credited_tenant_id,observed_at,settled_at) VALUES($1::text::uuid,$2,$3,$4,$5::text::uuid,$6,$7::text::timestamptz,$8::text::timestamptz) RETURNING id::text",&[&p.deposit,&p.rail,&p.reference,&p.amount_sats,&entry,&tenant,&p.observed_at,&p.settled_at]).await?;
-        Ok(rows[0].get(0))
-    }
     /// STO-1/OPS-6: savepoint confines a per-machine unique refusal; the number
     /// increment is rolled back before the short queued defer, in this transaction.
     /// SEC-31, OPS-24: the one ready for longest goes first, so an attempt that is deferred again and
     /// again takes its turn and cannot keep the workers from a later operation.
-    pub(super) async fn claim_inner(
+    pub(in crate::engine) async fn claim_inner(
         &mut self,
         creates: Option<&[String]>,
     ) -> Result<Option<Claim>> {
@@ -355,14 +305,8 @@ impl Transaction {
                     number: row.get(2),
                 }))
             }
-            Err(error)
-                if error
-                    .downcast_ref::<tokio_postgres::Error>()
-                    .is_some_and(|e| e.code().is_some_and(|c| c.code() == "23505")) =>
-            {
-                self.failed = false;
-                self.batch("ROLLBACK TO SAVEPOINT machine_claim; RELEASE SAVEPOINT machine_claim")
-                    .await?;
+            Err(error) if store::sqlstate(&error) == Some("23505") => {
+                self.undo_to("machine_claim").await?;
                 self.rows("UPDATE provisiond.operations SET available_at=clock_timestamp()+interval '50 milliseconds',revision=revision+1,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND status='queued' RETURNING id",&[&id]).await?;
                 Ok(None)
             }
@@ -372,13 +316,13 @@ impl Transaction {
     async fn defer_inner(&mut self, c: &Claim) -> Result<bool> {
         let guard = c.number;
         ensure!(guard > 0, "invalid claim number");
-        let bypass = super::test_defect("claim_guard");
+        let bypass = store::test_defect("claim_guard");
         let rows=self.rows("UPDATE provisiond.operations SET status='queued',available_at=clock_timestamp()+interval '50 milliseconds',yielded_at=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND status='running' AND (claim_number=$2 OR $3) AND tenant_id=$4 AND kind=$5 RETURNING id",&[&c.id,&guard,&bypass,&c.tenant,&c.kind]).await?;
         Ok(!rows.is_empty())
     }
     /// STO-3: exact repeats preserve revision and timestamp. Status guard always
     /// precedes money. A zero row prevents every related effect.
-    pub(crate) async fn settle_inner(
+    pub(in crate::engine) async fn settle_inner(
         &mut self,
         c: &Claim,
         target: &str,
@@ -392,7 +336,7 @@ impl Transaction {
         ledger::serialize(self, &[&c.tenant]).await?;
         let guard = c.number;
         ensure!(guard > 0, "invalid claim number");
-        let bypass = super::test_defect("claim_guard");
+        let bypass = store::test_defect("claim_guard");
         let result = if result.is_null() {
             None
         } else {
@@ -416,14 +360,14 @@ impl Transaction {
         }
         if c.kind == "create"
             && target == "needs_reconciliation"
-            && super::test_defect("w6_release_timeout")
+            && store::test_defect("w6_release_timeout")
         {
             self.release_create(&c.id, row.get::<_, Option<String>>(1).as_deref())
                 .await?;
         }
         Ok(true)
     }
-    pub(crate) async fn release_create(
+    pub(in crate::engine) async fn release_create(
         &mut self,
         id: &str,
         commitment: Option<&str>,
@@ -460,7 +404,7 @@ impl Transaction {
         Ok(true)
     }
     /// OPS-27: shared effects after the caller has won its own status guard.
-    pub(crate) async fn land_create(
+    pub(in crate::engine) async fn land_create(
         &mut self,
         c: &Claim,
         external_id: &str,
@@ -519,7 +463,7 @@ impl Transaction {
             // LDG-39: no customer debit after release; value the confirmed payment. Observed
             // delivery needs this order's paid evidence, so the recorded invoice bounds it.
             let history = self.pay_first_history(&c.id).await?;
-            let paid = super::pay_first::paid_msat(&history)
+            let paid = super::pay_first::record::paid_msat(&history)
                 .or_else(|| history["invoice"]["decoded"]["amount_msat"].as_i64());
             if let Some(msat) = paid {
                 self.pay_first_deficiency(&c.id, &account, msat, Some(&machine))
@@ -613,7 +557,7 @@ impl Transaction {
         Ok(())
     }
 }
-pub(crate) fn validate_charge(c: &Value) -> Result<()> {
+pub(in crate::engine) fn validate_charge(c: &Value) -> Result<()> {
     ensure!(
         c.as_object().is_some_and(|o| o.keys().all(|k| matches!(
             k.as_str(),
@@ -647,4 +591,24 @@ pub(crate) fn validate_charge(c: &Value) -> Result<()> {
         "missing conversion evidence"
     );
     Ok(())
+}
+
+/// The queue's own steps on a caller's transaction, for the store cases that show the fence
+/// (`OPS-50`) and the claim guard. Production code reaches the queue only through `Enqueue`.
+#[cfg(feature = "store-test-hooks")]
+pub async fn test_step(tx: &mut Transaction, step: &str, claim: &Claim) -> Result<bool> {
+    match step {
+        "claim" => Ok(tx.claim(None).await?.is_some()),
+        "defer" => tx.defer(claim).await,
+        "license" => tx.license_create(claim).await,
+        "verified" => tx.settle_verified_create(claim, "unfenced", None).await,
+        "reacquire" => tx.reacquire(claim).await,
+        "settle" => tx.settle(claim, "failed", &Value::Null, &Value::Null).await,
+        _ => anyhow::bail!("unknown queue step"),
+    }
+}
+/// Claims in a transaction that holds the generation row without the fence.
+#[cfg(feature = "store-test-hooks")]
+pub async fn test_claim(tx: &mut Transaction) -> Result<Option<Claim>> {
+    tx.claim_inner(None).await
 }

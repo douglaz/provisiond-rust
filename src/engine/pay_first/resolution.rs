@@ -38,7 +38,10 @@ impl Engine {
                 ReadTiming::default(),
             )
             .await?;
-        if read.as_ref().is_err_and(crate::provider::was_not_sent) {
+        if read
+            .as_ref()
+            .is_err_and(crate::engine::provider::was_not_sent)
+        {
             return Ok(());
         }
         // STO-61: a payment the page confirms is confirmed when the provider's reply arrives.

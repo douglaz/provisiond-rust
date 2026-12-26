@@ -1,9 +1,13 @@
 //! Real Rust business/startup paths. External entry observations are simulators.
 use anyhow::{Context, Result};
 use provisiond::{
-    engine::{Engine, ListingRefresh, ListingSchedule, Outcome},
+    engine::{
+        Claim, CreateRequest, Engine, ListingRefresh, ListingSchedule, Outcome, test_claim,
+        test_step,
+    },
     entry,
-    store::{Claim, CreateRequest, ExternalKind, Payment, Process, Trace},
+    ledger::Payment,
+    store::{ExternalKind, Process, Trace},
 };
 use serde_json::{Value, json};
 use std::{
@@ -83,7 +87,7 @@ async fn main() -> Result<()> {
                 "unfenced"=> {
                     let c=Claim {id:"00000000-0000-0000-0000-000000000001".into(),tenant:"unfenced".into(),kind:"create".into(),number:1};
                     let mut t=api.begin().await?;
-                    let r=match arg {"claim"=>t.claim(None).await.map(|_|()),"defer"=>t.defer(&c).await.map(|_|()),"license"=>t.license_create(&c).await.map(|_|()),"verified"=>t.settle_verified_create(&c,"unfenced",None).await.map(|_|()),"reacquire"=>t.reacquire(&c).await.map(|_|()),_=>t.settle(&c,"failed",&Value::Null,&Value::Null).await.map(|_|())};
+                    let r=test_step(&mut t,arg,&c).await;
                     let refused=r.as_ref().err().is_some_and(|e|e.to_string().contains("engine-only transaction requires generation fence"));
                     t.rollback().await?;Ok(json!({"refused":refused}))
                 }
@@ -112,7 +116,7 @@ async fn main() -> Result<()> {
                 "listing_refresh_join"=> {pending_listing.take().context("no refresh pass")?.await??;Ok(json!({}))}
                 "periodic_free"=>Ok(json!(engine.as_ref().context("no engine")?.test_periodic_free())),
                 "dispatch_provider"=> {let e=engine.as_ref().context("no engine")?;let dispatcher=std::sync::Arc::new(provisiond::engine::Dispatcher::load(e).await?);e.dispatch_next(&dispatcher).await?;Ok(json!({}))}
-                "generation_holder"=> {let (t,c)=store.test_generation_holder().await?;tx=Some(t);Ok(match c {Some(c)=>json!({"id":c.id,"number":c.number}),None=>Value::Null})}
+                "generation_holder"=> {let mut t=store.test_generation_holder().await?;let c=test_claim(&mut t).await?;tx=Some(t);Ok(match c {Some(c)=>json!({"id":c.id,"number":c.number}),None=>Value::Null})}
                 "pair_hold"=> {let tenants:Vec<String>=serde_json::from_str(arg)?;let refs:Vec<_>=tenants.iter().map(String::as_str).collect();let mut t=component.begin().await?;t.serialize_tenants(&refs).await?;tx=Some(t);Ok(json!({}))}
                 "begin"=> {tx=Some(component.begin().await?);Ok(json!({"session":tx.as_ref().unwrap().session_id()}))}
                 "commit"=> {receipt=Some(component.commit(tx.take().context("no tx")?)?);Ok(json!({}))}
@@ -161,13 +165,13 @@ async fn main() -> Result<()> {
                     let outcome=if v.get("external_id").is_some() {Outcome::VerifiedCreate {external_id:v["external_id"].as_str().unwrap().into(),earliest_date:None}}else {Outcome::Settled {status:v["status"].as_str().unwrap_or("failed").into(),result:Value::Null,error:json!({"kind":"conflict","retryable":true})}};
                     let e=engine.as_ref().context("no engine")?;
                     match cmd {
-                        "reacquire"=> {let mut t=component.begin().await?;let affected=t.reacquire(&c).await?;let outcome=component.commit(t)?.wait().await?;Ok(json!({"affected":affected,"outcome":outcome.label()}))}
+                        "reacquire"=> {let mut t=component.begin().await?;let affected=test_step(&mut t,"reacquire",&c).await?;let outcome=component.commit(t)?.wait().await?;Ok(json!({"affected":affected,"outcome":outcome.label()}))}
                         "defer"=>Ok(json!({"affected":e.defer(&c).await?})),
                         "defer_start"=> {let e=e.clone();pending_defer=Some(tokio::spawn(async move {e.defer(&c).await}));Ok(json!({}))}
                         "defer_unpolled"=> {let e=e.clone();let mut waiter: futures_util::future::BoxFuture<'static,Result<bool>>=Box::pin(async move {e.defer(&c).await});anyhow::ensure!(futures_util::poll!(&mut waiter).is_pending(),"defer unexpectedly completed on first poll");unpolled_defer=Some(waiter);Ok(json!({}))}
                         "settle"|"verified"=>Ok(json!({"affected":e.settle(&c,&outcome).await?})),
                         "outcome"=> {e.outcome(&c,outcome)?;Ok(json!({}))}
-                        "license"=> {let mut t=component.begin().await?;let affected=t.license_create(&c).await?;let outcome=component.commit(t)?.wait().await?;Ok(json!({"affected":affected,"outcome":outcome.label()}))}
+                        "license"=> {let mut t=component.begin().await?;let affected=test_step(&mut t,"license",&c).await?;let outcome=component.commit(t)?.wait().await?;Ok(json!({"affected":affected,"outcome":outcome.label()}))}
                         _=>unreachable!()
                     }
                 }

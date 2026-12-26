@@ -1,9 +1,9 @@
 //! OPS-43 ordered first-refusal dispatch and OPS-27 independent verification.
 use super::credentials::Credential;
+use super::provider::{Client, Driver};
 use super::*;
 use crate::{
     pricing,
-    provider::{self, Client, Driver},
     wire::{self, Error},
 };
 use std::collections::BTreeSet;
@@ -86,7 +86,7 @@ impl Engine {
         e: &Execution,
         site: &str,
         sql: &str,
-        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+        params: &[crate::store::Param<'_>],
     ) -> Result<Value> {
         let mut spent = Duration::ZERO;
         loop {
@@ -106,10 +106,7 @@ impl Engine {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
-            let code = error
-                .downcast_ref::<tokio_postgres::Error>()
-                .and_then(|error| error.code())
-                .map(|code| code.code());
+            let code = crate::store::sqlstate(&error);
             if error.downcast_ref::<FatalEngine>().is_some()
                 || code.is_some_and(|code| code.starts_with("23"))
             {
@@ -454,7 +451,7 @@ impl Engine {
             // provider acknowledged as this operation's, before any order. A fingerprint-only
             // provider may acknowledge ownership for pre-acceptance cleanup but cannot bind.
             let has_registration_ids = driver.has_key_registration_ids(descriptor);
-            let registration = crate::store::registration_id(&key["id"]);
+            let registration = super::keys::registration_id(&key["id"]);
             let owned = key["owned"] == true;
             if owned
                 && has_registration_ids
@@ -775,7 +772,7 @@ fn validate_admission_fields(
         .map(|v| pricing::minor(v, scale))
         .transpose()?
         .unwrap_or(0);
-    crate::store::validate_charge(&s["setup_fee"])?;
+    super::queue::validate_charge(&s["setup_fee"])?;
     ensure!(
         s["setup_fee"]["currency"] == accepted["currency"]
             && s["setup_fee"]["native_minor"].as_i64() == Some(setup),
@@ -789,7 +786,7 @@ fn validate_admission_fields(
         "first-unit presence"
     );
     if unit_native > 0 {
-        crate::store::validate_charge(&s["first_unit"])?;
+        super::queue::validate_charge(&s["first_unit"])?;
         ensure!(
             s["first_unit"]["sats"].as_i64().is_some_and(|n| n > 0)
                 && s["first_unit"]["native_minor"].as_i64() == Some(unit_native)

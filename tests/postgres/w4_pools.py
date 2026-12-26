@@ -91,7 +91,7 @@ def engine_probe(w, case):
     w.stop_engine()
     # In the whole workflow phase these cases share the database with every earlier case, and the
     # real reconciliation pass reads all of it. The product writes a machine's meter seed in the same
-    # transaction as the machine (src/store/business.rs); a machine row copied by test SQL has none
+    # transaction as the machine (src/engine/queue.rs); a machine row copied by test SQL has none
     # (w4_balance_snapshot's copies), and a pass that finds such a copy gone stops at "billable machine
     # must have a seed". Give any such row the seed the product would have written, so the pass meets
     # only states the product can make.

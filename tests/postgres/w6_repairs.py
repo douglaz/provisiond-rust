@@ -236,7 +236,7 @@ def auth_stop(w):
         def lost_rejection(message):
             """pvr-apuu: when the engine traced fewer rejections for the credential than the simulator
             journalled (credential_result traces each one it receives), name that condition, with the
-            engine's failed reads of the site (provider_read_failed, src/provider.rs) as evidence."""
+            engine's failed reads of the site (provider_read_failed, src/engine/provider.rs) as evidence."""
             trace=events(p)
             got=sum(e.get('event')=='provider_credentials_rejected' and e.get('provider_account')==account for e in trace)
             journalled=sum(e['stage']=='authentication_rejected' and e['account']==account for e in w.external()['events'][before:])

@@ -119,7 +119,7 @@ impl Component {
             let matches = rows.len() == 1 && rows[0].get::<_, String>(0) == fence.generation;
             if !matches && !super::test_defect("generation") {
                 // OVR-18/19, STO-55: a superseded engine may exit directly; alarm on stderr first.
-                crate::entry::alarm(
+                crate::alarm::alarm(
                     "engine",
                     &format!(
                         "engine superseded: startup generation {} is no longer current",
@@ -160,7 +160,7 @@ impl Component {
     pub fn commit(&self, tx: Transaction) -> Result<super::CommitReceipt> {
         self.store.commit(tx)
     }
-    pub(crate) fn trace(&self, value: serde_json::Value) {
+    pub fn trace(&self, value: serde_json::Value) {
         (self.store.trace)(value);
     }
     /// Traces `value` and returns once the sink has taken it, however long that takes: the
@@ -287,7 +287,7 @@ impl EngineDatabase {
         // A distinct operator recovery actor owns the pre-lock status writes;
         // OPS-15's first engine write remains the generation-only transaction.
         if !super::test_defect("startup_order") {
-            let incident = crate::recovery::current(&store).await?;
+            let incident = super::incident::current(&store).await?;
             (store.trace)(
                 json!({"event":"recovery_startup_decision","component":"engine","incident":incident}),
             );
@@ -297,7 +297,7 @@ impl EngineDatabase {
                         && incident["steps_completed"].as_i64().unwrap_or(0) >= 1,
                 "open recovery incident unsupported or pre-lock preparation unacknowledged"
             );
-            crate::entry::report_meter_quarantines(&store, "engine").await?;
+            super::quarantine::report_meter_quarantines(&store, "engine").await?;
         }
         let keepalives = StartupKeepalives::local_profile(&store.settings)?;
         let lock = keepalives.connect(&store).await?;
@@ -456,14 +456,14 @@ impl EngineDatabase {
     }
     pub fn fatal(&self, reason: &str) {
         // OVR-18/19, STO-55: direct process exits bypass the entry-point alarm.
-        crate::entry::alarm("engine", reason, 0);
+        crate::alarm::alarm("engine", reason, 0);
         self.fence.fatal.store(true, Ordering::Release);
         (self.store.trace)(json!({"event":"engine_fatal","reason":reason}));
     }
 }
 
 impl Component {
-    pub(crate) async fn value(
+    pub async fn value(
         &self,
         sql: &str,
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],

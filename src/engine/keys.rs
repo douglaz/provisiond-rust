@@ -2,13 +2,13 @@
 //! store and never from a key's name: a listed key is bound only where its tag's operation row is
 //! present, belongs to the swept provider account and records that registration's identifier in
 //! `request_summary.temporary_key_ids`.
-use super::Transaction;
+use crate::store::Transaction;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
 /// A provider registration identifier as the store records it. A fingerprint is not one: only an
 /// `id` the provider gave the registration names it (`PRV-9`: "a fingerprint binds nothing").
-pub(crate) fn registration_id(value: &Value) -> Option<String> {
+pub(in crate::engine) fn registration_id(value: &Value) -> Option<String> {
     match value {
         Value::String(id) if !id.is_empty() && id.len() <= 200 => Some(id.clone()),
         Value::Number(id) if id.is_u64() => Some(id.to_string()),
@@ -19,7 +19,7 @@ pub(crate) fn registration_id(value: &Value) -> Option<String> {
 impl Transaction {
     /// PRV-9/STO-50: record the identifier the provider gave this create's key registration,
     /// under its running claim, before any order is sent. False when the claim is gone.
-    pub(crate) async fn record_temporary_key(
+    pub(in crate::engine) async fn record_temporary_key(
         &mut self,
         id: &str,
         claim_number: i64,
@@ -44,7 +44,7 @@ impl Transaction {
     /// for each, `bound` (the store binds that registration to that operation on this account),
     /// `settled` (that operation succeeded or failed) and `provisioning` (a machine it produced
     /// reads `provisioning` in the store, or in this pass's `listing` of external states).
-    pub(crate) async fn key_bindings(
+    pub(in crate::engine) async fn key_bindings(
         &mut self,
         account: &str,
         keys: &Value,
@@ -83,7 +83,7 @@ impl Transaction {
 
     /// PRV-9/OPS-32: a complete pass replaces its account's reports of the given kinds with what
     /// it kept and reported. A report already present keeps its first observation.
-    pub(crate) async fn replace_cleanup_reports(
+    pub(in crate::engine) async fn replace_cleanup_reports(
         &mut self,
         account: &str,
         kinds: &[&str],

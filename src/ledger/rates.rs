@@ -1,6 +1,6 @@
 //! LDG-58/59/60/61, OVR-19: the stated rate settings and the exact arithmetic of a rate pass. The
 //! engine's loop reads the sources and stores the result; nothing here reads a clock or the store.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use std::{
@@ -215,54 +215,6 @@ impl Settings {
     pub fn sources(&self) -> &[String] {
         &self.sources
     }
-}
-
-/// LDG-61: a member of the source set. The only kind is the simulator, and only in a test build:
-/// any other build refuses to start with a source named.
-#[derive(Debug)]
-pub enum Source {
-    #[cfg(feature = "store-test-hooks")]
-    Simulator(String),
-}
-
-impl Source {
-    pub fn configured(name: &str) -> Result<Self> {
-        #[cfg(feature = "store-test-hooks")]
-        if name.starts_with("simulator-") {
-            return Ok(Self::Simulator(name.to_owned()));
-        }
-        bail!("this build has no exchange-rate source named {name}")
-    }
-    pub fn name(&self) -> &str {
-        match *self {
-            #[cfg(feature = "store-test-hooks")]
-            Self::Simulator(ref name) => name,
-        }
-    }
-    /// LDG-59: this source's answer for one currency. Any failure is silence.
-    pub async fn read(&self, currency: &str) -> Option<Quote> {
-        let _ = currency;
-        match *self {
-            #[cfg(feature = "store-test-hooks")]
-            Self::Simulator(ref name) => simulated(name, currency),
-        }
-    }
-}
-
-/// The simulator's answer: `rates/<source>.json` in the test control directory, by currency.
-#[cfg(feature = "store-test-hooks")]
-fn simulated(name: &str, currency: &str) -> Option<Quote> {
-    let root = std::env::var("PROVISIOND_TEST_CONTROL").ok()?;
-    let path = std::path::Path::new(&root).join(format!("rates/{name}.json"));
-    let answers: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let answer = answers.get(currency)?;
-    Some(Quote {
-        price: Price::new(answer["rate_num"].as_i64()?, answer["rate_den"].as_i64()?).ok()?,
-        observed_at: match answer.get("observed_at") {
-            None => Utc::now(),
-            Some(at) => at.as_str()?.parse().ok()?,
-        },
-    })
 }
 
 #[cfg(test)]

@@ -241,7 +241,7 @@ pub fn validate_create(v: &Value, min_runway: i64) -> Result<(), Error> {
     validate_create_fields(v, Some(min_runway))
 }
 
-pub(crate) fn validate_create_fields(v: &Value, min_runway: Option<i64>) -> Result<(), Error> {
+pub fn validate_create_fields(v: &Value, min_runway: Option<i64>) -> Result<(), Error> {
     let mut bad = unknown(
         v,
         &[
@@ -372,7 +372,7 @@ pub const REDACTED: &str = "[redacted]";
 
 /// The stem every credential the service issues starts with: spending tokens `pvd_s_`, recovery
 /// credentials `pvd_r_` and admission tokens `pvd_a_` (`auth::secret`, `Admission::issue`; D-87).
-pub(crate) const CREDENTIAL_STEM: &str = "pvd_";
+pub const CREDENTIAL_STEM: &str = "pvd_";
 
 /// The hex digits of each secret part of an issued credential (`auth::secret`, `Admission::issue`).
 const CREDENTIAL_HEX: usize = 64;

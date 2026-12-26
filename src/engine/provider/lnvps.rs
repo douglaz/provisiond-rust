@@ -1,14 +1,22 @@
 //! LNVPS client for HTTPS and loopback HTTP.
 mod adapter;
 mod catalogue;
-pub(crate) mod invoice;
-use crate::{http, wire};
-pub(crate) use adapter::{
-    MONTH_BOUND, OrderTemplate, engine_descriptor, engine_offer, eur_basis, order_template,
-    pilot_limit_msat, validate_create,
+mod credential;
+pub(in crate::engine) mod invoice;
+#[cfg(feature = "store-test-hooks")]
+pub(in crate::engine) mod journey;
+use crate::{
+    http,
+    terms::{
+        BillingUnit, CustomOffer, MONTH_BOUND, TrafficBound, custom_offers, decimal_id,
+        order_template, pilot_limit_msat,
+    },
+    wire,
 };
+pub(in crate::engine) use adapter::{engine_offer, validate_create};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-pub use catalogue::{ExchangeRates, PublicCatalogue, read_public_catalogue};
+#[cfg(feature = "store-test-hooks")]
+use catalogue::read_public_catalogue;
 use chrono::{DateTime, SubsecRound, Utc};
 use k256::schnorr::SigningKey;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -42,7 +50,7 @@ const SAVED_PAYMENT_METHODS_PATH: &str = "/api/v1/payment-methods";
 const CUSTOM_ORDER_PATH: &str = "/api/v1/vm/custom-template";
 static FIRST_CONTACTS: Mutex<BTreeMap<Credential, FirstContact>> = Mutex::new(BTreeMap::new());
 
-pub struct Client {
+pub(in crate::engine) struct Client {
     endpoint: http::Endpoint,
     account: String,
     key: SigningKey,
@@ -51,7 +59,7 @@ pub struct Client {
     call_bound: Option<Duration>,
     allow_orders: bool,
     internal_pilot: bool,
-    custom_offers: Vec<catalogue::CustomOffer>,
+    custom_offers: Vec<CustomOffer>,
     observer: Option<Box<dyn Fn(RequestEvidence) + Send + Sync>>,
 }
 
@@ -65,14 +73,14 @@ impl fmt::Debug for Client {
 
 impl Client {
     /// PRV-41: identify the endpoint and public key across account labels. Never stored.
-    pub(crate) fn credential_id(&self) -> String {
+    pub(in crate::engine) fn credential_id(&self) -> String {
         let mut digest = Sha256::new();
         digest.update(self.endpoint.origin());
         digest.update(self.key.verifying_key().to_bytes());
         format!("{:x}", digest.finalize())
     }
 
-    pub fn new(base_url: &str, account: String, key: SigningKey) -> Result<Self> {
+    pub(in crate::engine) fn new(base_url: &str, account: String, key: SigningKey) -> Result<Self> {
         let endpoint = endpoint(base_url)?;
         let credential = (endpoint.origin(), key.verifying_key().to_bytes().into());
         let contact = FIRST_CONTACTS
@@ -95,13 +103,13 @@ impl Client {
         })
     }
 
-    pub(crate) fn configured(
+    pub(in crate::engine) fn configured(
         descriptor: &Value,
         observer: impl Fn(RequestEvidence) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
         use anyhow::Context as _;
 
-        let key = crate::entry::lnvps_signing_key(
+        let key = credential::signing_key(
             descriptor["credential_name"]
                 .as_str()
                 .context("LNVPS credential setting")?,
@@ -117,7 +125,7 @@ impl Client {
         .with_observer(observer);
         client.allow_orders = descriptor["allow_orders"] == true;
         client.internal_pilot = pilot_limit_msat(descriptor)?.is_some();
-        client.custom_offers = catalogue::custom_offers(descriptor)?;
+        client.custom_offers = custom_offers(descriptor)?;
         client.bound = Duration::from_secs(
             descriptor["read_seconds"]
                 .as_u64()
@@ -131,7 +139,7 @@ impl Client {
         Ok(client)
     }
 
-    pub fn with_observer(
+    pub(in crate::engine) fn with_observer(
         mut self,
         observer: impl Fn(RequestEvidence) + Send + Sync + 'static,
     ) -> Self {
@@ -139,16 +147,12 @@ impl Client {
         self
     }
 
-    /// PRV-4/33/40/44/51, DOM-16. The order budget is the upstream account limit.
-    pub fn describe_capabilities(&self) -> Descriptor<'_> {
-        declaration(&self.account, self.allow_orders)
-    }
-
-    pub async fn list_images(&self) -> Result<Vec<Image>> {
+    #[cfg(any(test, feature = "store-test-hooks"))]
+    pub(in crate::engine) async fn list_images(&self) -> Result<Vec<Image>> {
         Ok(self.request("GET", "/api/v1/image", None).await?.data)
     }
 
-    pub async fn list_machines(&self) -> Result<Vec<Machine<'_>>> {
+    pub(in crate::engine) async fn list_machines(&self) -> Result<Vec<Machine<'_>>> {
         let reply = self.request::<Vec<Vm>>("GET", "/api/v1/vm", None).await?;
         reply.map(|vms| {
             vms.into_iter()
@@ -158,7 +162,7 @@ impl Client {
     }
 
     /// PRV-3/12. Require a response for the machine requested on this account.
-    pub async fn get_machine(&self, id: &str) -> Result<Machine<'_>> {
+    pub(in crate::engine) async fn get_machine(&self, id: &str) -> Result<Machine<'_>> {
         let id = decimal_id(id)?;
         let reply = self
             .request::<Vm>("GET", &format!("/api/v1/vm/{id}"), None)
@@ -167,7 +171,7 @@ impl Client {
     }
 
     /// PRV-13/OPS-11: a queued delete or an already absent VM needs a direct read.
-    pub(crate) async fn delete_machine_observing(
+    pub(in crate::engine) async fn delete_machine_observing(
         &self,
         id: &str,
         on_accepted: http::StatusObserver<'_>,
@@ -184,7 +188,7 @@ impl Client {
     }
 
     /// PRV-51: read credit in provider minor units, including the opt-in setting.
-    pub(crate) async fn account_credit(&self) -> Result<AccountCredit> {
+    pub(in crate::engine) async fn account_credit(&self) -> Result<AccountCredit> {
         Ok(self
             .request("GET", "/api/v1/account/credit", None)
             .await?
@@ -192,7 +196,7 @@ impl Client {
     }
 
     /// PRV-51: only the emptiness of the saved-method list is retained.
-    pub(crate) async fn saved_payment_methods_empty(&self) -> Result<bool> {
+    pub(in crate::engine) async fn saved_payment_methods_empty(&self) -> Result<bool> {
         self.exchange::<Value>("GET", SAVED_PAYMENT_METHODS_PATH, None)
             .await?
             .map(|reply| {
@@ -203,13 +207,14 @@ impl Client {
             })
     }
 
-    pub async fn list_ssh_keys(&self) -> Result<Vec<SshKey>> {
+    #[cfg(any(test, feature = "store-test-hooks"))]
+    pub(in crate::engine) async fn list_ssh_keys(&self) -> Result<Vec<SshKey>> {
         Ok(self.request("GET", SSH_KEYS_PATH, None).await?.data)
     }
 
     /// PRV-9: every registration, each with whether a VM may still use it. The provider refuses
     /// removal while a VM uses the registration; a reply without the usage list counts as in use.
-    pub(crate) async fn ssh_key_usage(&self) -> Result<Vec<(SshKey, bool)>> {
+    pub(in crate::engine) async fn ssh_key_usage(&self) -> Result<Vec<(SshKey, bool)>> {
         let reply = self
             .request::<Vec<SshKeyUsage>>("GET", SSH_KEYS_PATH, None)
             .await?;
@@ -223,7 +228,7 @@ impl Client {
             .collect())
     }
 
-    pub(crate) async fn delete_ssh_key(&self, id: u64) -> Result<()> {
+    pub(in crate::engine) async fn delete_ssh_key(&self, id: u64) -> Result<()> {
         match self
             .request::<()>("DELETE", &format!("{SSH_KEYS_PATH}/{id}"), None)
             .await
@@ -234,7 +239,7 @@ impl Client {
         }
     }
 
-    pub async fn get_subscription(&self, id: &str) -> Result<Subscription> {
+    pub(in crate::engine) async fn get_subscription(&self, id: &str) -> Result<Subscription> {
         let id = decimal_id(id)?;
         self.request::<Subscription>("GET", &format!("/api/v1/subscriptions/{id}"), None)
             .await?
@@ -242,7 +247,7 @@ impl Client {
     }
 
     /// One provider page, including its total. Payment credentials are discarded.
-    pub async fn list_payments(&self, id: &str) -> Result<PaymentPage> {
+    pub(in crate::engine) async fn list_payments(&self, id: &str) -> Result<PaymentPage> {
         let id = decimal_id(id)?;
         let page = self
             .exchange("GET", &format!("/api/v1/subscriptions/{id}/payments"), None)
@@ -255,12 +260,17 @@ impl Client {
         })
     }
 
-    pub async fn register_ssh_key(&self, name: &str, public_key: &str) -> Result<SshKey> {
+    #[cfg(any(test, feature = "store-test-hooks"))]
+    pub(in crate::engine) async fn register_ssh_key(
+        &self,
+        name: &str,
+        public_key: &str,
+    ) -> Result<SshKey> {
         self.register_ssh_key_observing(name, public_key, None)
             .await
     }
 
-    pub(crate) async fn register_ssh_key_observing(
+    pub(in crate::engine) async fn register_ssh_key_observing(
         &self,
         name: &str,
         public_key: &str,
@@ -285,7 +295,8 @@ impl Client {
     }
 
     /// PRV-51 step 1. A successful response must describe an unpaid order for these inputs.
-    pub async fn order_unpaid(
+    #[cfg(any(test, feature = "store-test-hooks"))]
+    pub(in crate::engine) async fn order_unpaid(
         &self,
         template_id: u64,
         image_id: u64,
@@ -295,7 +306,7 @@ impl Client {
             .await
     }
 
-    pub(crate) async fn order_unpaid_observing(
+    pub(in crate::engine) async fn order_unpaid_observing(
         &self,
         template_id: u64,
         image_id: u64,
@@ -317,7 +328,7 @@ impl Client {
     }
 
     /// PRV-51 step 1, D-109: order the exact configuration used for the custom quote.
-    pub(crate) async fn order_custom_unpaid_observing(
+    pub(in crate::engine) async fn order_custom_unpaid_observing(
         &self,
         offer_id: &str,
         image_id: u64,
@@ -342,7 +353,7 @@ impl Client {
     }
 
     /// PRV-51 step 2 starts here. The caller reads back the subscription independently.
-    pub async fn disable_renewal(&self, id: &str) -> Result<Subscription> {
+    pub(in crate::engine) async fn disable_renewal(&self, id: &str) -> Result<Subscription> {
         let id = decimal_id(id)?;
         self.request::<Subscription>(
             "PATCH",
@@ -354,7 +365,7 @@ impl Client {
     }
 
     /// PRV-51 step 3. This GET creates an interactive Lightning invoice.
-    pub(crate) async fn request_invoice(&self, id: &str) -> Result<InvoiceReply> {
+    pub(in crate::engine) async fn request_invoice(&self, id: &str) -> Result<InvoiceReply> {
         let id = decimal_id(id)?;
         let path = format!("/api/v1/vm/{id}/renew");
         let reply = self.request::<InvoiceReply>("GET", &path, None).await?;
@@ -452,7 +463,7 @@ impl Client {
                 )
             })?;
         if matches!(&*contact, Some(Contact::Refused)) {
-            return Err(crate::provider::credential_stopped());
+            return Err(super::credential_stopped());
         }
         if contact.is_none() {
             // PRV-52: the first authenticated request is always a separate key list.
@@ -685,14 +696,6 @@ fn invalid_request(message: &str) -> wire::Error {
     error("invalid_request", message, None, Some(false))
 }
 
-fn decimal_id(id: &str) -> Result<u64> {
-    // PRV-6. Only decimal digits are accepted. Digits are unreserved in a percent-encoded path.
-    id.parse()
-        .ok()
-        .filter(|_| id.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| invalid_request("expected a decimal LNVPS id"))
-}
-
 #[derive(Deserialize)]
 struct Envelope<T> {
     data: T,
@@ -797,17 +800,17 @@ impl Event {
 
 /// Safe evidence decoded from the authorization header on the same request the transport uses.
 #[derive(Serialize)]
-pub struct RequestEvidence {
-    pub method: String,
-    pub url: String,
-    pub status: Option<u16>,
+pub(in crate::engine) struct RequestEvidence {
+    pub(in crate::engine) method: String,
+    pub(in crate::engine) url: String,
+    pub(in crate::engine) status: Option<u16>,
     #[serde(skip)]
-    pub(crate) reply_observed_at: DateTime<Utc>,
-    pub event_id: Option<String>,
-    pub kind: Option<u16>,
-    pub tag_names: Vec<String>,
-    pub payload_digest: Option<String>,
-    pub binding_matches: bool,
+    pub(in crate::engine) reply_observed_at: DateTime<Utc>,
+    pub(in crate::engine) event_id: Option<String>,
+    pub(in crate::engine) kind: Option<u16>,
+    pub(in crate::engine) tag_names: Vec<String>,
+    pub(in crate::engine) payload_digest: Option<String>,
+    pub(in crate::engine) binding_matches: bool,
 }
 
 impl RequestEvidence {
@@ -865,81 +868,6 @@ impl RequestEvidence {
     }
 }
 
-#[derive(Serialize)]
-pub struct Descriptor<'a> {
-    pub account: &'a str,
-    pub kind: &'static str,
-    pub capabilities: &'static [&'static str],
-    pub ordering_channels: [OrderingChannel; 1],
-    pub allow_orders: bool,
-    pub evidence_sources: [&'static str; 0],
-    pub visibility_window: Visibility,
-    pub cancellation_bound: Option<String>,
-    pub traffic_bound: Option<TrafficBound>,
-    pub billing_unit: Option<BillingUnit>,
-    pub rescue_address_family: Option<&'static str>,
-    pub stop_cost: bool,
-    pub delete_shape: &'static str,
-    pub surviving_attachments: [&'static str; 0],
-}
-
-fn declaration(account: &str, allow_orders: bool) -> Descriptor<'_> {
-    Descriptor {
-        account,
-        kind: "lnvps",
-        capabilities: if allow_orders {
-            &["list_offers", "provision_virtual", "delete_machine"]
-        } else {
-            &["list_offers", "delete_machine"]
-        },
-        ordering_channels: [OrderingChannel {
-            correlator: "none",
-            offer_is_resource: false,
-            provider_payment: "pay_first",
-            order_budget: OrderBudget {
-                limit: 20,
-                per: 3600,
-            },
-        }],
-        allow_orders,
-        evidence_sources: [],
-        visibility_window: Visibility {
-            declared_seconds: None,
-            sample_size: 0,
-            unmeasured: true,
-        },
-        cancellation_bound: None,
-        traffic_bound: None,
-        billing_unit: None,
-        rescue_address_family: None,
-        // PRV-13/13a/13b: absent read completes the queued immediate destroy.
-        stop_cost: true,
-        delete_shape: "immediate_destroy",
-        surviving_attachments: [],
-    }
-}
-
-#[derive(Serialize)]
-pub struct OrderingChannel {
-    pub correlator: &'static str,
-    pub offer_is_resource: bool,
-    pub provider_payment: &'static str,
-    pub order_budget: OrderBudget,
-}
-
-#[derive(Serialize)]
-pub struct OrderBudget {
-    pub limit: u64,
-    pub per: u64,
-}
-
-#[derive(Serialize)]
-pub struct Visibility {
-    pub declared_seconds: Option<u64>,
-    pub sample_size: u64,
-    pub unmeasured: bool,
-}
-
 #[derive(Deserialize)]
 struct CostPlan {
     currency: String,
@@ -958,42 +886,28 @@ struct Template {
 }
 
 #[derive(Serialize)]
-pub struct Offer {
-    pub id: String,
-    pub name: String,
-    pub kind: &'static str,
-    pub regions: [String; 1],
-    pub currency: String,
-    pub recurring_price: String,
-    pub recurring_period: &'static str,
-    pub setup_fee: &'static str,
-    pub install_strategies: [&'static str; 0],
-    pub max_image_bytes: Option<u64>,
-    pub guest_requirements: Option<&'static str>,
-    pub setup_fee_sats: u64,
-    pub first_unit_sats: Option<u64>,
-    pub min_runway_seconds: Option<u64>,
-    pub max_rate_outage_seconds: Option<u64>,
-    pub billing_unit: Option<BillingUnit>,
-    pub billing_unit_seconds: Option<u64>,
-    pub cancellation_bound: Option<String>,
-    pub traffic_bound: Option<TrafficBound>,
-    pub sellable: bool,
-    pub metadata: Value,
-}
-
-#[derive(Serialize)]
-pub struct BillingUnit {
-    pub seconds: u64,
-    pub native_floor: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrafficBound {
-    Unlimited,
-    #[serde(rename = "throttled_no_overage_gb")]
-    ThrottledNoOverage(u32),
+pub(in crate::engine) struct Offer {
+    pub(in crate::engine) id: String,
+    pub(in crate::engine) name: String,
+    pub(in crate::engine) kind: &'static str,
+    pub(in crate::engine) regions: [String; 1],
+    pub(in crate::engine) currency: String,
+    pub(in crate::engine) recurring_price: String,
+    pub(in crate::engine) recurring_period: &'static str,
+    pub(in crate::engine) setup_fee: &'static str,
+    pub(in crate::engine) install_strategies: [&'static str; 0],
+    pub(in crate::engine) max_image_bytes: Option<u64>,
+    pub(in crate::engine) guest_requirements: Option<&'static str>,
+    pub(in crate::engine) setup_fee_sats: u64,
+    pub(in crate::engine) first_unit_sats: Option<u64>,
+    pub(in crate::engine) min_runway_seconds: Option<u64>,
+    pub(in crate::engine) max_rate_outage_seconds: Option<u64>,
+    pub(in crate::engine) billing_unit: Option<BillingUnit>,
+    pub(in crate::engine) billing_unit_seconds: Option<u64>,
+    pub(in crate::engine) cancellation_bound: Option<String>,
+    pub(in crate::engine) traffic_bound: Option<TrafficBound>,
+    pub(in crate::engine) sellable: bool,
+    pub(in crate::engine) metadata: Value,
 }
 
 fn decimal_price(amount: u64, scale: usize) -> String {
@@ -1074,7 +988,7 @@ struct Id {
 }
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct AccountCredit {
+pub(in crate::engine) struct AccountCredit {
     auto_apply: bool,
     balances: Vec<CreditBalance>,
 }
@@ -1085,19 +999,20 @@ struct CreditBalance {
     balance: u64,
 }
 
+#[cfg(any(test, feature = "store-test-hooks"))]
 #[derive(Serialize, Deserialize)]
-pub struct Image {
-    pub id: u64,
-    pub distribution: String,
-    pub flavour: String,
-    pub version: String,
-    pub cpu_arch: Option<String>,
+pub(in crate::engine) struct Image {
+    pub(in crate::engine) id: u64,
+    pub(in crate::engine) distribution: String,
+    pub(in crate::engine) flavour: String,
+    pub(in crate::engine) version: String,
+    pub(in crate::engine) cpu_arch: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
-pub struct SshKey {
-    pub id: u64,
-    pub name: String,
+pub(in crate::engine) struct SshKey {
+    pub(in crate::engine) id: u64,
+    pub(in crate::engine) name: String,
 }
 
 #[derive(Deserialize)]
@@ -1108,34 +1023,34 @@ struct SshKeyUsage {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Subscription {
-    pub id: u64,
+pub(in crate::engine) struct Subscription {
+    pub(in crate::engine) id: u64,
     #[serde(deserialize_with = "nullable")]
-    pub expires: Option<String>,
-    pub is_active: bool,
-    pub auto_renewal_enabled: bool,
+    pub(in crate::engine) expires: Option<String>,
+    pub(in crate::engine) is_active: bool,
+    pub(in crate::engine) auto_renewal_enabled: bool,
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct PaymentPage {
-    pub data: Vec<Payment>,
-    pub total: u64,
-    pub limit: u64,
-    pub offset: u64,
+pub(in crate::engine) struct PaymentPage {
+    pub(in crate::engine) data: Vec<Payment>,
+    pub(in crate::engine) total: u64,
+    pub(in crate::engine) limit: u64,
+    pub(in crate::engine) offset: u64,
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Payment {
-    pub id: String,
-    pub subscription_id: u64,
-    pub expires: String,
-    pub is_paid: bool,
+pub(in crate::engine) struct Payment {
+    pub(in crate::engine) id: String,
+    pub(in crate::engine) subscription_id: u64,
+    pub(in crate::engine) expires: String,
+    pub(in crate::engine) is_paid: bool,
     #[serde(default, rename = "data", skip_serializing)]
     invoice: Value,
 }
 
 impl Payment {
-    pub(crate) fn decoded_invoice(&self) -> Option<invoice::InvoiceFields> {
+    pub(in crate::engine) fn decoded_invoice(&self) -> Option<invoice::InvoiceFields> {
         let encoded = self.invoice["lightning"].as_str()?;
         let fields = if self.is_paid {
             invoice::paid_invoice_fields(encoded)?
@@ -1147,16 +1062,16 @@ impl Payment {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct InvoiceReply {
-    pub id: String,
+pub(in crate::engine) struct InvoiceReply {
+    pub(in crate::engine) id: String,
     vm_id: u64,
     #[serde(default)]
-    pub data: Value,
+    pub(in crate::engine) data: Value,
 }
 
 #[derive(Serialize, Debug, Copy, Clone, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum MachineState {
+pub(in crate::engine) enum MachineState {
     Requested,
     Provisioning,
     Running,
@@ -1165,22 +1080,22 @@ pub enum MachineState {
 }
 
 #[derive(Serialize)]
-pub struct Machine<'a> {
-    pub provider_account: &'a str,
-    pub external_id: String,
-    pub kind: &'static str,
-    pub name: Option<String>,
-    pub region: String,
-    pub state: MachineState,
-    pub public_ips: Vec<IpAddr>,
-    pub reverse_dns: BTreeMap<IpAddr, String>,
-    pub created_at: String,
-    pub metadata: Value,
-    pub expires: Option<String>,
-    pub subscription_id: Option<u64>,
-    pub template_id: u64,
-    pub image_id: u64,
-    pub ssh_key_id: u64,
+pub(in crate::engine) struct Machine<'a> {
+    pub(in crate::engine) provider_account: &'a str,
+    pub(in crate::engine) external_id: String,
+    pub(in crate::engine) kind: &'static str,
+    pub(in crate::engine) name: Option<String>,
+    pub(in crate::engine) region: String,
+    pub(in crate::engine) state: MachineState,
+    pub(in crate::engine) public_ips: Vec<IpAddr>,
+    pub(in crate::engine) reverse_dns: BTreeMap<IpAddr, String>,
+    pub(in crate::engine) created_at: String,
+    pub(in crate::engine) metadata: Value,
+    pub(in crate::engine) expires: Option<String>,
+    pub(in crate::engine) subscription_id: Option<u64>,
+    pub(in crate::engine) template_id: u64,
+    pub(in crate::engine) image_id: u64,
+    pub(in crate::engine) ssh_key_id: u64,
 }
 
 #[derive(Deserialize)]

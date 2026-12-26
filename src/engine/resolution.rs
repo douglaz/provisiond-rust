@@ -1,12 +1,12 @@
 //! OPS-27/29/30/33/36, STO-3/19: evidence transitions, never worker claims.
-use super::pay_first::{PayFirstResolution, check_resolution};
-use super::{Claim, Transaction};
-use crate::{ledger, pricing};
+use super::Claim;
+use super::pay_first::record::{PayFirstResolution, check_resolution};
+use crate::{ledger, pricing, store::Transaction};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 #[derive(Clone)]
-pub(crate) struct Resolution {
+pub struct Resolution {
     pub id: String,
     pub tenant: String,
     pub verb: String,
@@ -18,16 +18,12 @@ pub(crate) struct Resolution {
     pub observed_at: chrono::DateTime<chrono::Utc>,
 }
 impl Transaction {
-    pub(crate) async fn effective_descriptor(&mut self, account: &str) -> Result<Value> {
-        let row=self.rows("SELECT descriptor::text,ceil(greatest((descriptor->>'visibility_seconds')::numeric,COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0)))::bigint FROM provisiond.provider_accounts WHERE account=$1",&[&account]).await?.remove(0);
-        let mut descriptor: Value = serde_json::from_str(&row.get::<_, String>(0))?;
-        if descriptor["kind"] == "lnvps" {
-            descriptor = crate::lnvps::engine_descriptor(account, &descriptor)?;
-        }
-        Ok(pricing::with_visibility(&descriptor, row.get(1)))
-    }
     /// STO-52/OPS-39: insert/index arbitration is the dedup; joining adds a set member.
-    pub(crate) async fn enqueue_cleanup(&mut self, machine: &str, reason: &str) -> Result<String> {
+    pub(in crate::engine) async fn enqueue_cleanup(
+        &mut self,
+        machine: &str,
+        reason: &str,
+    ) -> Result<String> {
         let rows=self.rows("INSERT INTO provisiond.episodes(machine_id,key,reasons,state) VALUES($1::text::uuid,'delete',jsonb_build_array($2::text),'attempting') ON CONFLICT(machine_id,key) WHERE state<>'closed' DO NOTHING RETURNING id::text",&[&machine,&reason]).await?;
         let Some(row) = rows.first() else {
             return Ok(self.rows("UPDATE provisiond.episodes SET reasons=CASE WHEN reasons ? $2 THEN reasons ELSE reasons||jsonb_build_array($2::text) END WHERE machine_id=$1::text::uuid AND key='delete' AND state<>'closed' RETURNING id::text",&[&machine,&reason]).await?.first().context("open cleanup episode")?.get(0));
@@ -38,7 +34,11 @@ impl Transaction {
         Ok(episode)
     }
     /// OPS-33: release money only. STO-58's exclusion survives an unresolved outcome.
-    pub(crate) async fn release_negative(&mut self, id: &str, tenant: &str) -> Result<bool> {
+    pub(in crate::engine) async fn release_negative(
+        &mut self,
+        id: &str,
+        tenant: &str,
+    ) -> Result<bool> {
         ensure!(
             self.engine_fenced,
             "engine resolution requires generation fence"
@@ -74,9 +74,9 @@ impl Transaction {
     }
     /// OPS-27/STO-19: caller already owns an engine fence or API receipt transaction.
     /// A lost-reply repeat short-circuits before money; no claim-number predicate.
-    pub(crate) async fn resolve(&mut self, r: &Resolution) -> Result<bool> {
+    pub(in crate::engine) async fn resolve(&mut self, r: &Resolution) -> Result<bool> {
         let result = self.resolve_inner(r).await;
-        self.failed |= result.is_err();
+        self.spoil(result.is_err());
         result
     }
     async fn resolve_inner(&mut self, r: &Resolution) -> Result<bool> {
@@ -234,7 +234,7 @@ impl Transaction {
         }
         Ok(true)
     }
-    pub(crate) async fn record_visibility(
+    pub(in crate::engine) async fn record_visibility(
         &mut self,
         id: &str,
         observed: &chrono::DateTime<chrono::Utc>,
@@ -243,11 +243,7 @@ impl Transaction {
         // PRV-36: a declaration breach widens sizing and remains visible to operators.
         let breach=self.rows("SELECT p.provider_account,extract(epoch FROM p.observed_at-p.dispatched_at)::text FROM provisiond.provider_observations p JOIN provisiond.provider_accounts a ON a.account=p.provider_account WHERE p.operation_id=$1::text::uuid AND extract(epoch FROM p.observed_at-p.dispatched_at)>(a.descriptor->>'visibility_seconds')::numeric",&[&id]).await?;
         if let Some(row) = breach.first() {
-            (self
-                .checkout
-                .as_ref()
-                .context("live observation transaction")?
-                .trace)(
+            self.trace(
                 json!({"event":"provider_visibility_declaration_breached","operation":id,"provider_account":row.get::<_,String>(0),"observed_seconds":row.get::<_,String>(1)}),
             );
         }

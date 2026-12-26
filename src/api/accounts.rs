@@ -64,7 +64,7 @@ impl State {
                 outcome = "replayed";
                 return Ok(response);
             }
-            let response = tx.record_account_status(account, &body, &mut before).await?;
+            let response = self.queue.account_status(&mut tx, account, &body, &mut before).await?;
             // WIR-24/STO-35: the status and the exact result receipt commit together.
             tx.rows("INSERT INTO provisiond.idempotency_records(scope_kind,scope_id,key,fingerprint,resource_kind,resource_id,status,response_body,expires_at) VALUES('operator',$1,$2,$3,'provider_account_status',gen_random_uuid(),200,$4::text::jsonb,transaction_timestamp()+$5::bigint*interval '1 second') RETURNING resource_id",&[&principal,&key,&fingerprint,&response.to_string(),&self.p.n("receipt_seconds")]).await?;
             outcome = "uncertain";

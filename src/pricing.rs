@@ -108,7 +108,7 @@ pub fn wind_seconds(d: &Value) -> Result<i64> {
     Ok(n)
 }
 /// PRV-36/STO-53: declaration stays immutable; effective sizing only widens.
-pub(crate) fn with_visibility(d: &Value, seconds: i64) -> Value {
+pub fn with_visibility(d: &Value, seconds: i64) -> Value {
     let mut effective = d.clone();
     if seconds > d["visibility_seconds"].as_i64().unwrap_or(0) {
         effective["effective_visibility_seconds"] = json!(seconds);
@@ -119,12 +119,12 @@ pub fn sellable(o: &Value, d: &Value) -> bool {
     sellable_at(o, d, chrono::Utc::now().date_naive())
 }
 
-pub(crate) fn sellable_at(o: &Value, d: &Value, today: chrono::NaiveDate) -> bool {
+pub fn sellable_at(o: &Value, d: &Value, today: chrono::NaiveDate) -> bool {
     // PRV-13b/31/51: both products need a provider cost stop and delete path.
     let product = if pay_first(d) {
         o["kind"] == "virtual"
             && o["recurring_period"] == "month"
-            && o["period_seconds"] == crate::lnvps::MONTH_BOUND
+            && o["period_seconds"] == crate::terms::MONTH_BOUND
             && o["period_seconds"] == o["billing_unit"]["seconds"]
             && o["setup_fee"] == "0"
             && o["cancellation_bound"] == today.to_string()
@@ -149,11 +149,11 @@ pub(crate) fn sellable_at(o: &Value, d: &Value, today: chrono::NaiveDate) -> boo
             })
         && (o["cancellation_bound"].is_string() || d["cancellation_bound"].is_string())
 }
-pub(crate) fn pay_first(descriptor: &Value) -> bool {
+pub fn pay_first(descriptor: &Value) -> bool {
     descriptor["kind"] == "lnvps" && descriptor["provider_payment"] == "pay_first"
 }
 
-pub(crate) fn lnvps_currency(descriptor: &Value) -> Option<&str> {
+pub fn lnvps_currency(descriptor: &Value) -> Option<&str> {
     match descriptor.get("currency") {
         None => Some("BTC"),
         Some(value) => value.as_str().filter(|code| matches!(*code, "BTC" | "EUR")),
@@ -164,7 +164,7 @@ pub(crate) fn lnvps_currency(descriptor: &Value) -> Option<&str> {
 pub(crate) fn lnvps_sale_terms(offer: &Value, descriptor: &Value) -> bool {
     offer["id"]
         .as_str()
-        .is_some_and(|id| crate::lnvps::order_template(id, descriptor).is_ok())
+        .is_some_and(|id| crate::terms::order_template(id, descriptor).is_ok())
         && approved_pair(offer, descriptor).is_some_and(|scale| {
             offer["recurring_price"]
                 .as_str()
@@ -175,11 +175,11 @@ pub(crate) fn lnvps_sale_terms(offer: &Value, descriptor: &Value) -> bool {
 /// PRV-51 step 3, OVR-20: BTC pays BTC; EUR needs the pilot's basis for this offer.
 /// The claim re-check uses the accepted rate, so sale does not need a current one.
 fn approved_pair(offer: &Value, descriptor: &Value) -> Option<u32> {
-    let pilot = crate::lnvps::pilot_limit_msat(descriptor).ok()?;
+    let pilot = crate::terms::pilot_limit_msat(descriptor).ok()?;
     match (lnvps_currency(descriptor)?, offer["currency"].as_str()?) {
         ("BTC", "BTC") => Some(BTC_SCALE),
         ("EUR", "EUR") if pilot.is_some() => {
-            crate::lnvps::eur_basis(descriptor, offer["id"].as_str()?).map(|_| 2)
+            crate::terms::eur_basis(descriptor, offer["id"].as_str()?).map(|_| 2)
         }
         _ => None,
     }
@@ -281,7 +281,7 @@ pub(crate) fn traffic_sellable(offer: &Value, descriptor: &Value) -> bool {
 }
 
 /// WIR-30: the listed bound and its before-purchase disclosure for a sellable offer.
-pub(crate) fn traffic_disclosure(offer: &Value, descriptor: &Value) -> (Value, Value) {
+pub fn traffic_disclosure(offer: &Value, descriptor: &Value) -> (Value, Value) {
     match declared_traffic(offer, descriptor) {
         Some(Traffic::Throttled(gb)) => (
             json!({"throttled_no_overage_gb": gb}),
@@ -314,7 +314,7 @@ pub(crate) fn pay_first_rate(offer: &Value, descriptor: &Value) -> Option<Value>
 }
 
 /// OVR-20: quotes and acceptance need a positive observation within the approved age.
-pub(crate) fn fresh_pay_first_rate(
+pub fn fresh_pay_first_rate(
     offer: &Value,
     descriptor: &Value,
     now: chrono::DateTime<chrono::Utc>,
@@ -323,7 +323,7 @@ pub(crate) fn fresh_pay_first_rate(
     if rate["currency"] == "BTC" {
         return Some(rate);
     }
-    let basis = crate::lnvps::eur_basis(descriptor, offer["id"].as_str()?)?;
+    let basis = crate::terms::eur_basis(descriptor, offer["id"].as_str()?)?;
     let observed = chrono::DateTime::parse_from_rfc3339(rate["observed_at"].as_str()?).ok()?;
     let age = now.signed_duration_since(observed);
     let bound = basis.max_age()?;
@@ -521,7 +521,7 @@ pub(crate) fn native_usage(
 pub(crate) const BTC_SCALE: u32 = 11;
 
 /// LDG-4: a millisatoshi is exactly 1/1000 satoshi, with no feed and no haircut.
-pub(crate) fn btc_rate() -> Value {
+pub fn btc_rate() -> Value {
     json!({"currency":"BTC","minor_scale":BTC_SCALE,"rate_num":1,"rate_den":1000,"haircut_bps":0,
            "source":"btc_unit_identity","observed_at":"1970-01-01T00:00:00Z"})
 }
@@ -555,7 +555,7 @@ pub fn has(d: &Value, cap: &str) -> bool {
         .is_some_and(|a| a.iter().any(|v| v == cap))
 }
 /// WIR-30, API-7 and PRV-51: price customer quotes and verify pay-first conversion.
-pub(crate) fn customer_quote(
+pub fn customer_quote(
     offer: &Value,
     descriptor: &Value,
     rate: &Value,
@@ -570,7 +570,7 @@ pub(crate) fn customer_quote(
 
 /// API-69: rank using the requested runway and the account's winding costs.
 /// WIR-17 validates the runway floor on the chosen account.
-pub(crate) fn customer_quote_at_runway(
+pub fn customer_quote_at_runway(
     offer: &Value,
     descriptor: &Value,
     rate: &Value,
@@ -578,7 +578,7 @@ pub(crate) fn customer_quote_at_runway(
 ) -> Result<Price> {
     let price = calculate_at_runway(offer, descriptor, rate, runway, wind_seconds(descriptor)?)?;
     if pay_first(descriptor) {
-        let cap = crate::lnvps::pilot_limit_msat(descriptor)?;
+        let cap = crate::terms::pilot_limit_msat(descriptor)?;
         invoice_basis(offer, rate, [cap; 2])?;
     }
     Ok(price)
@@ -626,7 +626,7 @@ pub(crate) fn wind_down_sats(o: &Value, d: &Value, r: &Value) -> Result<i64> {
     i64::try_from(floor.whole_ceil()).context("wind-down floor range")
 }
 
-pub(crate) struct RunwayPrice {
+pub struct RunwayPrice {
     pub wind_sats: i64,
     pub per_second_num: i64,
     pub per_second_den: i64,
@@ -635,7 +635,7 @@ pub(crate) struct RunwayPrice {
 impl RunwayPrice {
     /// LDG-62: what an extension by `seconds` reserves, rounded up. One that opens the commitment
     /// also covers the wind-down. `None` is an amount past the wire's integers.
-    pub(crate) fn extension_sats(&self, seconds: i64, opening: bool) -> Option<i64> {
+    pub fn extension_sats(&self, seconds: i64, opening: bool) -> Option<i64> {
         let (num, den) = (
             i128::from(self.per_second_num),
             i128::from(self.per_second_den),
@@ -649,7 +649,7 @@ impl RunwayPrice {
 }
 
 /// LDG-33, OPS-41: reprice the stored runway using only its rate and wind-down floor.
-pub(crate) fn runway_price(o: &Value, d: &Value, r: &Value) -> Result<RunwayPrice> {
+pub fn runway_price(o: &Value, d: &Value, r: &Value) -> Result<RunwayPrice> {
     let rates = rates(o, d, r)?;
     let (per_second_num, per_second_den) = rates.per_second()?;
     let floor = rates.wind_down(wind_seconds(d)?)?;
@@ -1102,7 +1102,7 @@ mod tests {
 
     #[test]
     fn ldg4_btc_amounts_are_exact_millisatoshis_under_either_identity() {
-        let month = crate::lnvps::MONTH_BOUND;
+        let month = crate::terms::MONTH_BOUND;
         let offer = |price: &str| {
             json!({"currency":"BTC","recurring_price":price,"setup_fee":"0",
                 "billing_unit":{"seconds":month},"period_seconds":month})
@@ -1174,7 +1174,7 @@ mod tests {
         let observed_at = "2026-12-17T00:26:00Z".parse().unwrap();
         let rate = indicative_eur_rate("4.121825e4", observed_at).unwrap();
         let offer = json!({"currency":"EUR","recurring_price":"4.5","setup_fee":"0",
-            "billing_unit":{"seconds":crate::lnvps::MONTH_BOUND},"period_seconds":crate::lnvps::MONTH_BOUND});
+            "billing_unit":{"seconds":crate::terms::MONTH_BOUND},"period_seconds":crate::terms::MONTH_BOUND});
         let descriptor = json!({"margin_bps":0,"meter_seconds":1,"call_seconds":1,
             "visibility_seconds":1,"resolution_seconds":1,"read_seconds":1,"hold_seconds":1,"margin_seconds":1});
         let price = calculate(&offer, &descriptor, &rate, 7).unwrap();

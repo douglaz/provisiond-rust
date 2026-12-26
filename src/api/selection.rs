@@ -60,7 +60,7 @@ impl CreateOffer {
             Some("BTC") if pricing::pay_first(&descriptor) => pricing::btc_rate(),
             Some("EUR")
                 if pricing::pay_first(&descriptor)
-                    && crate::lnvps::pilot_limit_msat(&descriptor)?.is_some() =>
+                    && crate::terms::pilot_limit_msat(&descriptor)?.is_some() =>
             {
                 pricing::fresh_pay_first_rate(offer, &descriptor, now).unwrap_or(Value::Null)
             }

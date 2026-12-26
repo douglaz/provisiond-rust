@@ -8685,11 +8685,12 @@ none of the forbidden module edges, apart from building a transaction outside `s
   clause ("`engine` MUST NOT depend on `api`") is the only one that needs a crate. `src/api/` is
   therefore compiled into the `api` program alone, and the library has no such module. Customer
   credentials (`auth`) and the payment rail live there, so `engine` cannot name them either.
-- **Modules and allowed edges.** *core* (`wire`, `pricing`, `http`, `alarm`, `local`, `terms`) names
-  only core. `store` names core. `entry`, which opens a program's store, names core and `store`.
-  `ledger` names core and `store`. `engine` names core, `store`, `entry` and `ledger`, and owns
-  `engine::provider`. `api` names core, `store`, `entry` and `ledger`, and of `engine` only the trait
-  `Enqueue` and its one implementation. No signature of that trait names a credential type.
+- **Modules and allowed edges.** *core* (`address`, `alarm`, `environment`, `local`, `pricing`, `terms`,
+  `wire`) names only core: no HTTP, no database. `http` and `store` each name core. `entry`, which
+  opens a program's store, names core and `store`. `ledger` names core and `store`.
+  `engine::provider` names core, `http` and `store`. `engine` names core, `store`, `entry`, `ledger`
+  and its drivers. `api` names core, `http`, `store`, `entry` and `ledger`, and of `engine` only the
+  trait `Enqueue`, its one implementation and the plain values its signatures carry.
 - **Owners of what runs without a caller.** `ledger`: the meter, rate derivation and re-derivation,
   provider billing, the solvency check. `engine`: the exhaustion sweep, the outage canceller, the
   resolution and account sweeps, the offer-listing refresh, the startup pass and the workers. `api`:
@@ -8698,7 +8699,7 @@ none of the forbidden module edges, apart from building a transaction outside `s
 - **How the compiler refuses.** `engine::provider` is a private module that owns the clients, the
   signing key and the function that reads it. The queue's and the workers' transaction methods are
   visible in the library only. A transaction's fields are private to `store`, so no other module can
-  build one. `tools/boundary_cases.json` holds one forbidden line for each edge, the error it must
+  build one. `tools/boundary_cases.json` holds a forbidden line for each edge, the error it must
   give, and a twin that must compile.
 - **What the compiler cannot refuse** is the reverse of an allowed edge between siblings (`ledger`
   naming `engine`, `store` naming `ledger`), and an edit that opens a door. `tools/boundary.py`
@@ -8706,7 +8707,9 @@ none of the forbidden module edges, apart from building a transaction outside `s
   compares it with a closed list of modules, edges, periodic components and exported engine names.
   It fails on what it does not know: a new file or top-level module, a macro definition, a `#[path]`,
   an `include!`, an alias or glob of a listed module, a wider visibility, a database client named
-  outside `store`. Nothing passes because the tool failed to understand it.
+  outside `store`. Nothing passes because the tool failed to understand it. A second database client
+  is the one way to open a transaction that only this check refuses: the package has one dependency
+  list, and `store` cannot be a crate of its own while `ledger` and `engine` add methods to its types.
 - **The audit record** (`SEC-32`). The record of a changing request is written to the journal before
   its COMMIT is sent, with the outcome `commit_sent`, and the request does not commit if that write
   cannot be confirmed. The outcome follows after the reply is known. A crash in between leaves the

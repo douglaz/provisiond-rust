@@ -1,13 +1,14 @@
 //! PRV-44/47/50: independent local simulator driver, private to engine.
+pub(in crate::engine) mod lnvps;
 use crate::{
-    http, lnvps, pricing,
+    http, pricing,
     store::{Component, ExternalKind, Transaction},
     wire::{self, Error},
 };
 use serde_json::{Value, json};
 use std::{borrow::Cow, net::SocketAddr, time::Duration};
 
-pub(crate) enum Driver {
+pub(in crate::engine) enum Driver {
     Simulator(Client),
     Lnvps(Box<lnvps::Client>),
 }
@@ -16,7 +17,7 @@ const NOT_SENT: &str = "provider request not sent";
 
 /// PRV-41: a local error for a request the engine decided not to send. The provider never saw it,
 /// so it is no refusal and no evidence about the operation that wanted it.
-pub(crate) fn not_sent(kind: &str, reason: &str) -> Error {
+pub(in crate::engine) fn not_sent(kind: &str, reason: &str) -> Error {
     Error::new(
         kind,
         NOT_SENT,
@@ -24,20 +25,20 @@ pub(crate) fn not_sent(kind: &str, reason: &str) -> Error {
         json!({"reason":reason,"accepted":false}),
     )
 }
-pub(crate) fn credential_stopped() -> Error {
+pub(in crate::engine) fn credential_stopped() -> Error {
     not_sent("authentication", "token")
 }
-pub(crate) fn was_not_sent(error: &Error) -> bool {
+pub(in crate::engine) fn was_not_sent(error: &Error) -> bool {
     error.0["message"] == NOT_SENT
 }
 
 /// PRV-5: distinguish reported unknown acceptance from errors without an acceptance fact.
-pub(crate) fn acceptance_unknown(error: &Value) -> bool {
+pub(in crate::engine) fn acceptance_unknown(error: &Value) -> bool {
     error["details"].get("accepted").is_some_and(Value::is_null)
 }
 
 /// OPS-11: failure kinds that can hide an effect after dispatch.
-pub(crate) fn uncertain_failure(error: &Value) -> bool {
+pub(in crate::engine) fn uncertain_failure(error: &Value) -> bool {
     matches!(
         error["kind"].as_str(),
         Some("network" | "timeout" | "internal")
@@ -49,7 +50,7 @@ pub(crate) fn uncertain_failure(error: &Value) -> bool {
 }
 
 /// PRV-41, STO-47: the account's recorded status.
-pub(crate) async fn account_status(
+pub(in crate::engine) async fn account_status(
     tx: &mut Transaction,
     account: &str,
     path: &str,
@@ -68,7 +69,7 @@ pub(crate) async fn account_status(
 
 /// PRV-41: record the stop on every account configured with the refused credential. The rows lock
 /// in account order, a `terminated` one is left alone, and nothing about the credential is stored.
-pub(crate) async fn record_stop(
+pub(in crate::engine) async fn record_stop(
     tx: &mut Transaction,
     accounts: &[String],
     refused_at: &chrono::DateTime<chrono::Utc>,
@@ -87,8 +88,8 @@ pub(crate) async fn record_stop(
     Ok(())
 }
 
-pub(crate) fn refusal_alarm(component: &str, account: &str) {
-    crate::entry::named_alarm(
+pub(in crate::engine) fn refusal_alarm(component: &str, account: &str) {
+    crate::alarm::named_alarm(
         component,
         "provider_credential_refused",
         &uuid::Uuid::new_v4().to_string(),
@@ -100,12 +101,12 @@ pub(crate) fn refusal_alarm(component: &str, account: &str) {
 
 impl Driver {
     /// PRV-44/STO-54: ordinary dispatch and recovery use the same account configuration.
-    pub(crate) fn configured(
+    pub(in crate::engine) fn configured(
         component: &Component,
         account: &str,
         config: &Value,
     ) -> anyhow::Result<(Value, Self)> {
-        let descriptor = lnvps::engine_descriptor(account, config)?;
+        let descriptor = crate::terms::engine_descriptor(account, config)?;
         let driver = if pricing::pay_first(&descriptor) {
             let component = component.clone();
             let account = account.to_owned();
@@ -125,7 +126,7 @@ impl Driver {
     }
 
     /// PRV-9: fingerprint-only providers cannot identify an individual registration.
-    pub(crate) fn has_key_registration_ids(&self, descriptor: &Value) -> bool {
+    pub(in crate::engine) fn has_key_registration_ids(&self, descriptor: &Value) -> bool {
         match self {
             Self::Lnvps(_) => true,
             Self::Simulator(_) => descriptor["key_identity"] != "fingerprint",
@@ -134,7 +135,7 @@ impl Driver {
 
     /// PRV-41: which accounts share a credential, compared only in this process's memory. The
     /// simulator has no credential, so a descriptor label stands for one.
-    pub(crate) fn credential_id(&self, account: &str, descriptor: &Value) -> String {
+    pub(in crate::engine) fn credential_id(&self, account: &str, descriptor: &Value) -> String {
         match self {
             Self::Lnvps(client) => format!("lnvps:{}", client.credential_id()),
             Self::Simulator(_) => format!(
@@ -146,7 +147,7 @@ impl Driver {
         }
     }
 
-    pub(crate) async fn call(
+    pub(in crate::engine) async fn call(
         &self,
         component: &Component,
         descriptor: &Value,
@@ -169,7 +170,7 @@ impl Driver {
         }
     }
 
-    pub(crate) async fn call_entered(
+    pub(in crate::engine) async fn call_entered(
         &self,
         descriptor: &Value,
         path: &str,
@@ -179,7 +180,7 @@ impl Driver {
             .await
     }
 
-    pub(crate) async fn call_entered_observing(
+    pub(in crate::engine) async fn call_entered_observing(
         &self,
         descriptor: &Value,
         path: &str,
@@ -196,7 +197,7 @@ impl Driver {
         }
     }
 
-    pub(crate) fn validate(
+    pub(in crate::engine) fn validate(
         &self,
         request: &Value,
         descriptor: &Value,
@@ -354,16 +355,16 @@ async fn lnvps_call(
 }
 
 #[derive(Clone)]
-pub(crate) struct Client {
+pub(in crate::engine) struct Client {
     address: SocketAddr,
 }
 impl Client {
-    pub(crate) fn configured() -> anyhow::Result<Self> {
+    pub(in crate::engine) fn configured() -> anyhow::Result<Self> {
         Ok(Self {
-            address: http::loopback(&std::env::var("PROVISIOND_PROVIDER_SIMULATOR")?)?,
+            address: crate::address::loopback(&std::env::var("PROVISIOND_PROVIDER_SIMULATOR")?)?,
         })
     }
-    pub(crate) async fn call(
+    pub(in crate::engine) async fn call(
         &self,
         component: &Component,
         d: &Value,
@@ -496,7 +497,7 @@ impl Client {
         Ok(v)
     }
     /// PRV-47 category selection precedes least caller pointer selection.
-    pub(crate) fn validate(
+    pub(in crate::engine) fn validate(
         &self,
         r: &Value,
         d: &Value,
@@ -566,7 +567,7 @@ impl Client {
         }
         Ok(())
     }
-    pub(crate) fn price_moved(
+    pub(in crate::engine) fn price_moved(
         current: &Value,
         accepted: &Value,
         descriptor: &Value,
@@ -592,7 +593,7 @@ impl Client {
         )))
     }
 }
-pub(crate) fn is_ed25519(text: &str) -> bool {
+pub(in crate::engine) fn is_ed25519(text: &str) -> bool {
     use base64::{
         Engine as _,
         engine::general_purpose::{STANDARD, STANDARD_NO_PAD},

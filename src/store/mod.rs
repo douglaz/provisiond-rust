@@ -1,26 +1,18 @@
 //! OVR-9/STO-7/STO-55: sole transaction entry, admission, pools and COMMIT ownership.
-mod account;
 mod accounting;
-mod business;
-mod cleanup;
 mod commit;
 mod component;
 mod customer;
-mod deletion;
-pub(crate) use deletion::parse_pg_time;
 mod message;
-mod reconciliation;
-pub(crate) use business::validate_charge;
-pub use business::{Claim, CreateRequest, Payment};
-pub(crate) use cleanup::registration_id;
 pub use component::{
     Component, EngineDatabase, ExternalCall, ExternalKind, FatalEngine, startup_milliseconds,
 };
-pub(crate) use reconciliation::Resolution;
+pub mod incident;
+mod instant;
+pub(crate) use instant::{PgInstant, parse_pg_time};
 pub mod migration;
-mod pay_first;
 mod process;
-mod rates;
+pub mod quarantine;
 mod trace;
 use trace::at_ns;
 /// D-119: the process-wide time the store's events carry as `at_ns`, so the test build's probe
@@ -48,6 +40,9 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::{AsyncMessage, Client, Config, NoTls, SimpleQueryMessage};
 
+/// One parameter of a statement. Other modules name it here and never the database client.
+pub type Param<'a> = &'a (dyn tokio_postgres::types::ToSql + Sync);
+
 /// Structured observations. Callbacks must not panic; never log credentials. A store calls its
 /// sink only from its trace writer's thread (D-119).
 pub type Trace = Arc<dyn Fn(Value) + Send + Sync>;
@@ -70,6 +65,29 @@ pub struct Settings {
     pub keepalive_count: u32,
 }
 impl Settings {
+    /// For tests that need a store and no database.
+    #[cfg(any(test, feature = "store-test-hooks"))]
+    pub fn test_unreachable(checkout_bound: Duration) -> Self {
+        Self {
+            // Nothing listens on port 1: a checkout that passes its share fails to connect.
+            connection: "host=127.0.0.1 port=1 user=nobody dbname=none sslmode=disable"
+                .parse()
+                .expect("configuration"),
+            designated_name: "standby".into(),
+            designated_role: "replicator".into(),
+            designated_address: "127.0.0.1".into(),
+            statement_ms: 1000,
+            lock_ms: 500,
+            idle_transaction_ms: 1000,
+            call_bound: Duration::from_secs(2),
+            check_bound: Duration::from_secs(3),
+            checkout_bound,
+            keepalive_idle: Duration::from_secs(2),
+            keepalive_interval: Duration::from_secs(1),
+            keepalive_count: 2,
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         let max = self
             .statement_ms
@@ -368,7 +386,7 @@ impl Store {
     }
     /// D-119: waits until `deadline` at the latest for this store's trace writer to write every
     /// event traced before this call. It holds no checkout and blocks no thread.
-    pub(crate) async fn flush_trace_until(&self, deadline: tokio::time::Instant) -> bool {
+    pub async fn flush_trace_until(&self, deadline: tokio::time::Instant) -> bool {
         self.writer.flush_until(deadline).await
     }
     /// STO-55: the read and write pool sizes, stated concurrency and reservation.
@@ -435,7 +453,7 @@ impl Store {
                         .and_then(|p| p.file_name())
                         .and_then(|n| n.to_str())
                         .unwrap_or("component");
-                    crate::entry::alarm(
+                    crate::alarm::alarm(
                         component,
                         "No successful database checkout observed for 2000 ms after a failure; possible database outage or connection exhaustion: follow the saturation recovery runbook",
                         2000,
@@ -847,7 +865,7 @@ impl Drop for DiscardUnlessFinished {
 
 /// STO-55: a failed whole checkout, before request BEGIN is submitted.
 #[derive(Debug)]
-pub(crate) struct CheckoutRefused;
+pub struct CheckoutRefused;
 impl std::fmt::Display for CheckoutRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("pool checkout refused before BEGIN")
@@ -914,6 +932,13 @@ impl Store {
         Ok(transaction)
     }
 }
+/// The server's error code in `error`, so that no other module names the database client.
+pub fn sqlstate(error: &anyhow::Error) -> Option<&str> {
+    error
+        .downcast_ref::<tokio_postgres::Error>()?
+        .code()
+        .map(tokio_postgres::error::SqlState::code)
+}
 fn next_transaction() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -921,6 +946,9 @@ fn next_transaction() -> u64 {
 impl Transaction {
     pub(crate) fn identity(&self) -> u64 {
         self.id
+    }
+    pub fn trace(&self, value: Value) {
+        (self.checkout.as_ref().expect("live transaction").trace)(value);
     }
     pub fn session_id(&self) -> i32 {
         self.checkout.as_ref().expect("live transaction").pid
@@ -1042,7 +1070,7 @@ impl Diagnostics {
         self.commit_warning = false;
     }
 }
-pub(crate) fn test_defect(name: &str) -> bool {
+pub fn test_defect(name: &str) -> bool {
     #[cfg(feature = "store-test-hooks")]
     {
         std::env::var("STORE_TEST_DEFECT").as_deref() == Ok(name)
@@ -1083,7 +1111,7 @@ impl Store {
     /// CNF-368/369 isolated fault holder, outside ordinary pools. This deliberately
     /// disables server timeouts only for the test's independently owned session.
     #[cfg(feature = "store-test-hooks")]
-    pub async fn test_generation_holder(&self) -> Result<(Transaction, Option<Claim>)> {
+    pub async fn test_generation_holder(&self) -> Result<Transaction> {
         let session = self.dedicated().await?;
         session
             .query("SET statement_timeout=0; SET idle_in_transaction_session_timeout=0")
@@ -1094,8 +1122,7 @@ impl Store {
             &[],
         )
         .await?;
-        let claim = tx.claim_inner(None).await?;
-        Ok((tx, claim))
+        Ok(tx)
     }
     async fn dedicated(&self) -> Result<Session> {
         use deadpool::managed::Manager as _;
@@ -1118,10 +1145,10 @@ impl Store {
 }
 impl Transaction {
     /// Internal parameterized statements only; never a production caller-SQL API.
-    pub(crate) async fn rows(
+    pub async fn rows(
         &mut self,
         sql: &str,
-        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+        params: &[Param<'_>],
     ) -> Result<Vec<tokio_postgres::Row>> {
         let bound = self
             .checkout
@@ -1134,7 +1161,7 @@ impl Transaction {
     async fn rows_bound(
         &mut self,
         sql: &str,
-        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+        params: &[Param<'_>],
         bound: Duration,
     ) -> Result<Vec<tokio_postgres::Row>> {
         ensure!(!self.failed, "transaction has a failed/cancelled statement");
@@ -1155,7 +1182,19 @@ impl Transaction {
             }
         }
     }
-    async fn batch(&mut self, sql: &str) -> Result<()> {
+    /// Marks the transaction as one that cannot commit, as a failed statement does.
+    pub(crate) fn spoil(&mut self, failed: bool) {
+        self.failed |= failed;
+    }
+    /// Rolls back to a savepoint, which clears the failure that followed it.
+    pub(crate) async fn undo_to(&mut self, savepoint: &'static str) -> Result<()> {
+        self.failed = false;
+        self.batch(&format!(
+            "ROLLBACK TO SAVEPOINT {savepoint}; RELEASE SAVEPOINT {savepoint}"
+        ))
+        .await
+    }
+    pub(crate) async fn batch(&mut self, sql: &str) -> Result<()> {
         ensure!(!self.failed, "transaction has a failed/cancelled statement");
         self.failed = true;
         self.checkout
@@ -1239,27 +1278,6 @@ pub(crate) mod tests {
         assert!(quiet.alarms(started, free) && quiet.alarms(started, exhausted));
     }
 
-    pub(crate) fn unreachable_settings(checkout_bound: Duration) -> Settings {
-        Settings {
-            // Nothing listens on port 1: a checkout that passes its share fails to connect.
-            connection: "host=127.0.0.1 port=1 user=nobody dbname=none sslmode=disable"
-                .parse()
-                .expect("configuration"),
-            designated_name: "standby".into(),
-            designated_role: "replicator".into(),
-            designated_address: "127.0.0.1".into(),
-            statement_ms: 1000,
-            lock_ms: 500,
-            idle_transaction_ms: 1000,
-            call_bound: Duration::from_secs(2),
-            check_bound: Duration::from_secs(3),
-            checkout_bound,
-            keepalive_idle: Duration::from_secs(2),
-            keepalive_interval: Duration::from_secs(1),
-            keepalive_count: 2,
-        }
-    }
-
     /// A held share can time out at either the slot wait or the whole checkout deadline.
     fn share_refused(error: &anyhow::Error) -> bool {
         error.is::<tokio::time::error::Elapsed>()
@@ -1276,7 +1294,7 @@ pub(crate) mod tests {
         let bound = Duration::from_millis(100);
         let checked = async {
             let store = Store::sized(
-                unreachable_settings(bound),
+                Settings::test_unreachable(bound),
                 process.clone(),
                 PoolSize::new(1, 2),
                 PoolSize::new(3, 1),
@@ -1327,7 +1345,13 @@ pub(crate) mod tests {
                     );
                 }
             }
-            let tool = Store::new(unreachable_settings(bound), process.clone(), 1, 1, trace)?;
+            let tool = Store::new(
+                Settings::test_unreachable(bound),
+                process.clone(),
+                1,
+                1,
+                trace,
+            )?;
             ensure!(
                 tool.pool_sizes() == (PoolSize::new(1, 0), PoolSize::new(1, 0))
                     && tool.periodic().is_err(),

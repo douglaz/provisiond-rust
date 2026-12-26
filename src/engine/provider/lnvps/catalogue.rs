@@ -1,8 +1,8 @@
 //! DOM-9, PRV-44/50: public catalogue reads and operator-pinned custom quotes.
 use super::*;
-use anyhow::{Context, ensure};
+use crate::terms::{CustomOffer, DiskInterface, DiskType};
+use anyhow::Context;
 use serde_json::value::RawValue;
-use std::collections::BTreeSet;
 
 const CATALOGUE_PATH: &str = "/api/v1/vm/templates";
 const IMAGES_PATH: &str = "/api/v1/image";
@@ -25,94 +25,11 @@ impl Catalogue {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum DiskType {
-    Hdd,
-    Ssd,
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum DiskInterface {
-    Sata,
-    Scsi,
-    Pcie,
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct CustomOffer {
-    id: String,
-    name: String,
-    pricing_id: u64,
-    cpu: u16,
-    memory: u64,
-    disk: u64,
-    disk_type: DiskType,
-    disk_interface: DiskInterface,
-    transfer_gb: u32,
-    #[serde(default = "one_address")]
-    ip4_count: u16,
-    #[serde(default = "one_address")]
-    ip6_count: u16,
-}
-
-fn one_address() -> u16 {
-    1
-}
-
-pub(super) fn valid_offer_name(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 249
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-}
-
-pub(super) fn custom_offers(config: &Value) -> anyhow::Result<Vec<CustomOffer>> {
-    let Some(settings) = config.get("custom_offers") else {
-        return Ok(Vec::new());
-    };
-    let offers: Vec<CustomOffer> = serde_json::from_value(settings.clone())
-        .map_err(|_| anyhow::anyhow!("invalid LNVPS custom_offers"))?;
-    let mut ids = BTreeSet::new();
-    for offer in &offers {
-        ensure!(
-            valid_offer_name(&offer.id)
-                && ids.insert(offer.id.as_str())
-                && !offer.name.trim().is_empty()
-                && !offer.name.chars().any(char::is_control)
-                && offer.pricing_id > 0
-                && offer.cpu > 0
-                && offer.memory > 0
-                && offer.disk > 0
-                && offer.disk_type != DiskType::Unknown
-                && offer.disk_interface != DiskInterface::Unknown
-                && offer.transfer_gb > 0,
-            "invalid or duplicate LNVPS custom offer"
-        );
-    }
-    Ok(offers)
-}
-
-impl CustomOffer {
-    fn spec(&self) -> Value {
-        json!({
-            "pricing_id":self.pricing_id, "cpu":self.cpu, "memory":self.memory, "disk":self.disk,
-            "disk_type":self.disk_type, "disk_interface":self.disk_interface, "transfer_gb":self.transfer_gb,
-            "ip4_count":self.ip4_count, "ip6_count":self.ip6_count,
-        })
-    }
-}
-
 #[derive(Deserialize)]
 struct CustomTemplate {
     id: u64,
+    // Read by the `lnvps-probe` tool alone.
+    #[cfg_attr(not(feature = "store-test-hooks"), allow(dead_code))]
     name: String,
     region: Id,
     interval_type: String,
@@ -165,6 +82,7 @@ impl CustomTemplate {
             })
     }
 
+    #[cfg(feature = "store-test-hooks")]
     fn minimum(&self) -> Option<CustomOffer> {
         let disk = self
             .disks
@@ -190,22 +108,24 @@ impl CustomTemplate {
 }
 
 #[derive(Deserialize, Serialize)]
-pub struct ExchangeRates {
-    pub base: String,
-    pub updated: DateTime<Utc>,
+pub(in crate::engine) struct ExchangeRates {
+    pub(in crate::engine) base: String,
+    pub(in crate::engine) updated: DateTime<Utc>,
     // Keep the wire decimal text for exact rational conversion.
-    pub rates: BTreeMap<String, Box<RawValue>>,
+    pub(in crate::engine) rates: BTreeMap<String, Box<RawValue>>,
 }
 
+#[cfg(feature = "store-test-hooks")]
 #[derive(Serialize)]
-pub struct PublicCatalogue {
-    pub offers: Vec<Offer>,
-    pub images: Vec<Image>,
-    pub exchange_rates: ExchangeRates,
+pub(in crate::engine) struct PublicCatalogue {
+    pub(in crate::engine) offers: Vec<Offer>,
+    pub(in crate::engine) images: Vec<Image>,
+    pub(in crate::engine) exchange_rates: ExchangeRates,
 }
 
 /// PRV-50: the public probe has no signer or path to authenticated requests.
-pub async fn read_public_catalogue(base_url: &str) -> Result<PublicCatalogue> {
+#[cfg(feature = "store-test-hooks")]
+pub(in crate::engine) async fn read_public_catalogue(base_url: &str) -> Result<PublicCatalogue> {
     let endpoint = endpoint(base_url)?;
     if !endpoint.is_https() {
         return Err(invalid_request("public catalogue requires HTTPS"));
@@ -250,7 +170,7 @@ impl Client {
     }
 
     /// PRV-50, DOM-9: internal catalogue, including native custom quotes.
-    pub async fn list_offers(&self) -> Result<Vec<Offer>> {
+    pub(in crate::engine) async fn list_offers(&self) -> Result<Vec<Offer>> {
         let deadline = Instant::now() + self.bound;
         let (mut offers, templates) = self
             .exchange_until::<Envelope<Catalogue>>(
@@ -287,12 +207,6 @@ impl Client {
         }
         offers.extend(custom);
         Ok(offers)
-    }
-
-    pub async fn exchange_rates(&self) -> Result<ExchangeRates> {
-        self.public_reads()
-            .exchange_rates(Instant::now() + self.bound)
-            .await
     }
 
     fn public_reads(&self) -> PublicReads<'_> {

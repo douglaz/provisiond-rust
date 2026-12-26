@@ -5,8 +5,6 @@ use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-pub(super) const NETWORKS: &[&str] = &["bitcoin", "regtest", "testnet", "signet", "simnet"];
-
 // BOLT11 permits invoices longer than the address checksum's code length.
 struct Bolt11Checksum;
 impl Checksum for Bolt11Checksum {
@@ -18,23 +16,23 @@ impl Checksum for Bolt11Checksum {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Invoice {
+pub(in crate::engine) struct Invoice {
     #[serde(flatten)]
-    pub fields: InvoiceFields,
-    pub payee_pubkey: String,
+    pub(in crate::engine) fields: InvoiceFields,
+    pub(in crate::engine) payee_pubkey: String,
 }
 
 #[derive(Serialize)]
-pub(crate) struct InvoiceFields {
-    pub payment_hash: String,
-    pub amount_msat: Option<u64>,
-    pub currency: &'static str,
-    pub network: &'static str,
-    pub timestamp: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+pub(in crate::engine) struct InvoiceFields {
+    pub(in crate::engine) payment_hash: String,
+    pub(in crate::engine) amount_msat: Option<u64>,
+    pub(in crate::engine) currency: &'static str,
+    pub(in crate::engine) network: &'static str,
+    pub(in crate::engine) timestamp: DateTime<Utc>,
+    pub(in crate::engine) expires_at: DateTime<Utc>,
 }
 
-pub(crate) fn decode(encoded: &str) -> Option<Invoice> {
+pub(in crate::engine) fn decode(encoded: &str) -> Option<Invoice> {
     let checked = parse(encoded)?;
     let (payload, signature) = checked.words.split_at(checked.signature_start);
     let payee = recover_payee(&checked.hrp, payload, signature)?.to_encoded_point(true);
@@ -216,4 +214,4 @@ fn parse_amount(amount: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+pub(in crate::engine) mod tests;

@@ -321,7 +321,7 @@ impl Transaction {
             &[&machine, &reason],
         )
         .await?;
-        crate::entry::alarm_meter_quarantines("engine", vec![(machine.into(), reason.into())]);
+        crate::alarm::alarm_meter_quarantines("engine", vec![(machine.into(), reason.into())]);
         Ok(())
     }
     /// LDG-58/64: the first instant after `from` at which the currency has a rate again.

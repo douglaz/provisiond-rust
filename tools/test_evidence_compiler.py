@@ -2851,7 +2851,7 @@ class RecordedRuns(RepoCase):
             COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 11, "startup_lock_loss": 5, ISOLATION: 2,
             "single_row_claim_race": 4, "meter_edges": 1, "create_interruptions": 1})
         # Each fragment comes from the product, its dependencies or PostgreSQL.
-        source = "".join(path.read_text() for folder in ("src/store", "src/engine.rs") for path in (
+        source = "".join(path.read_text() for folder in ("src/store", "src/engine", "src/ledger", "src/engine.rs") for path in (
             sorted((ROOT / folder).glob("*.rs")) or [ROOT / folder]))
         outside = {"deadline has elapsed", "no permits available", "db error", "ERROR", "FATAL", "SQLSTATE 28P01",
                    "permission denied for schema store_guard", 'password authentication failed for user "app"',
