@@ -4,7 +4,7 @@ M16d serves the P1 scenario batches. The checklist pin is
 `8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc`.
 
 The batch 2 manifest in commit `e5b1719` records 25 passing scenarios on clean commit
-`098508473604b5a02377d2f0ea90b874815544a7`. The [current recording](runs/m16e-rate-window/manifest.json)
+`098508473604b5a02377d2f0ea90b874815544a7`. The [current recording](runs/m16e-credential-boundary/manifest.json)
 repeats all 25 scenarios.
 The batch 2 run began at `2026-12-24T13:45:15Z` and finished at `2026-12-24T14:18:58Z` using 18.6 for PostgreSQL and Rust 1.97.1. The manifest SHA-256 is
 `488b982992a15c51518a60d03ef9e05698f033b685b5575099354d64a66d6bdd`.

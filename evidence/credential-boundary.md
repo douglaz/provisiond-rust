@@ -4,7 +4,12 @@ Stage served is M16e of P1, part 3. The clause tables refer to the
 [pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
 The choices are in [D-131](../docs/decisions.md#d-131-the-credential-boundary-in-the-code).
 
-The recording is made on the commit that declares these items. The commit after it links it here.
+The [manifest](runs/m16e-credential-boundary/manifest.json) records 66 passing scenarios on clean commit
+`bb219894d279dfa65da1263de324193b70e37cb8`: the 59 of the previous recording, repeated because one
+manifest covers all whole items, and seven more. The run started at `2026-12-26T13:26:04Z` and finished
+at `2026-12-26T14:01:15Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
+`b3ae0e82c465ff895f89e613c59c6f2e784e9ba45a12de058f28a134809f70d3`. The previous recording is
+in commit `95fce64`.
 
 CNF-58, CNF-60, CNF-61, CNF-71, CNF-72, CNF-73, CNF-81, CNF-102, CNF-104, CNF-142, CNF-151, CNF-153,
 CNF-157 and CNF-173 are new as whole items. CNF-149, CNF-248, CNF-251 and CNF-253 are partial. Each

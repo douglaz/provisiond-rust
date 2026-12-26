@@ -4,7 +4,8 @@ Stage served is M16e of P1, part 2. The clause tables refer to the
 [pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
 The choices are in [D-130](../docs/decisions.md#d-130-the-rate-window-and-time-without-a-rate).
 
-The [manifest](runs/m16e-rate-window/manifest.json) records 59 passing scenarios on clean commit
+The [current recording](runs/m16e-credential-boundary/manifest.json) repeats every scenario of this page. The
+manifest in commit `95fce64` records 59 passing scenarios on clean commit
 `967013e8758d98451bd53e9d1a0bc68877315ec7`: the 49 of the previous recording, repeated because one
 manifest covers all whole items, and ten more. The run started at `2026-12-26T05:39:25Z` and finished
 at `2026-12-26T06:23:38Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
