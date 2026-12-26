@@ -115,6 +115,7 @@ def api_events(p):
 
 def startup(w):
     # Default binary, no retry for negative startup. Schema-only needs no service values.
+    customer=w.enrol()
     w.stop_api()
     target=w.h.root/'default-startup-target'
     assert not target.exists(),'startup target must belong to this invocation'
@@ -198,6 +199,24 @@ def startup(w):
         assert p.returncode==1 and not exposed,'SEC-3 operator token credential must not appear in a startup diagnostic'
         assert any(line.startswith(b'provisiond api: ') and line.endswith(expected.encode())
                    for line in p.error.read_bytes().splitlines()),label
+    # CNF-81, API-4: an issued customer credential cannot become an operator's, from either source.
+    listen=dict(base,PROVISIOND_OPERATOR_LISTEN=f'127.0.0.1:{w.h.ports[7]}',PROVISIOND_OPERATOR_AUTHORITY=str(authority))
+    authority.write_text(json.dumps([dict(principal='operator-a',token_env='TEST_STARTUP_OPERATOR',admin=True)]))
+    for source,held in [('environment','spending_token'),('file','recovery_credential')]:
+        (credentials/credential).write_text(customer[held]);(credentials/'operator-tokens_TEST_STARTUP_VALID').unlink(missing_ok=True)
+        extra={'TEST_STARTUP_OPERATOR':customer[held]} if source=='environment' else dict(CREDENTIALS_DIRECTORY=str(credentials))
+        p=run('startup-operator-customer-'+source,dict(listen,**extra));p.wait(timeout=5)
+        assert p.returncode==1 and 'operator authority must not contain a customer credential' in p.error.read_text()
+        assert customer[held].encode() not in p.log.read_bytes()+p.error.read_bytes()
+    # One start with a token from each source: each authenticates, and a customer's does not.
+    authority.write_text(json.dumps([dict(principal='operator-a',token_env='TEST_STARTUP_OPERATOR',admin=True),
+                                     dict(principal='operator-b',token_env='TEST_STARTUP_VALID',admin=False)]))
+    (credentials/credential).write_bytes(valid)
+    p=run('startup-operator-two-sources',dict(listen,CREDENTIALS_DIRECTORY=str(credentials),TEST_STARTUP_VALID=word+b'-0123456789'))
+    codes=[http(w.h.ports[7],'GET','/v1/operations',token=token)[0] for token in (valid.decode(),word.decode()+'-0123456789',customer['spending_token'])]
+    w.h.event('operator_token_sources_observed',exit_status=p.poll(),statuses=codes)
+    assert codes==[200,200,404],codes
+    p.terminate();p.wait(timeout=5);w.reserve_api_ports()
     # OVR-10c, CNF-173: a provider account's credential delivered to the API, either way, stops its start.
     named='TEST_PROVIDER_CREDENTIAL'
     w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{\"credential_name\":\"{named}\"}}' WHERE account='sim-a'")
@@ -222,7 +241,7 @@ def startup(w):
         assert seen['word']==bool(planted)==('TEST_UNRELATED' in seen['names']),'the customer-facing module holds no provider credential'
         if planted:w.stop_api()
     (w.control/'enumerate-environment').unlink()
-    w.h.results.append(dict(test='W4-required-startup-configuration',result='pass',default_binary=True,negative_cases=8,operator_token_cases=4,operator_credential_cases=2))
+    w.h.results.append(dict(test='W4-required-startup-configuration',result='pass',default_binary=True,negative_cases=8,operator_token_cases=4,operator_credential_cases=5))
 
 
 def clean_failure(w,p,assertion):

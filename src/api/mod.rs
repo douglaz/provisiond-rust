@@ -1566,19 +1566,18 @@ async fn connection(
                 }
             }
         };
-        match result {
-            Ok(v) => v,
-            Err(e) => {
-                let e = as_error(e);
-                (
-                    e.status(),
-                    json!({"error":e.0,"correlation_id":correlation}),
-                )
-            }
-        }
+        let paced = result.and_then(|(status, mut body)| {
+            pacing::pace(&mut body, &state.catalog)?;
+            Ok((status, body))
+        });
+        paced.unwrap_or_else(|e| {
+            let e = as_error(e);
+            (
+                e.status(),
+                json!({"error":e.0,"correlation_id":correlation}),
+            )
+        })
     };
-    let mut body = body;
-    pacing::pace(&mut body, &state.catalog);
     // API-49: an operation's own pace, also when the operation records a provider's rate limit.
     let pacing = body["poll_after_ms"]
         .as_u64()

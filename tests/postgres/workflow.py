@@ -76,6 +76,13 @@ PINNED=json.loads((Path(__file__).parents[2]/'tools/pinned_surface.json').read_t
 LATER=[re.compile(re.sub(r'\{\w+\}','[^/]+',path)) for method,path,now,_ in PINNED['surface'] if not now]
 
 
+OPERATION_VIEW=set("""id kind tenant status terminal revision retryable requested_by system_reason episode_id machine_id
+    provider_account idempotency_key committed_sats result error poll_after_ms created_at updated_at correlation_id""".split())
+SSH_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+# LDG-21/CNF-102: what a rail may add to a settlement and the ledger must never hold.
+PAYER=dict(payer='counterparty-marker@192.0.2.7',preimage='preimage-marker',token='cashuAmarker')
+
+
 def wire_rules(method,path,code,value,headers):
     """Every reply of the service that any case receives. API-48/CNF-151: a change answers 202 with an
     operation exactly on the pinned asynchronous routes. API-49/CNF-153: an unfinished operation has its
@@ -85,6 +92,9 @@ def wire_rules(method,path,code,value,headers):
         assert code==(202 if any(p.fullmatch(path) for p in LATER) else 200),('API-48',path,code)
         assert code==200 or value['id'] and value['status'],('API-1',value)
     operations=value.get('operations',[value]) if isinstance(value,dict) else []
+    for o in operations:
+        # API-21/CNF-60: a view holds WIR-10's fields only, and nothing of the stored request.
+        if 'terminal' in o:assert set(o)<=OPERATION_VIEW and SSH_KEY not in json.dumps(o),('API-21',o)
     paces=[o.get('poll_after_ms') for o in operations if o.get('terminal') is False]
     assert all(type(p) is int and p>=1000 and p%1000==0 for p in paces),('API-49',value)
     if paces or 'operations' in value:
@@ -371,7 +381,9 @@ class Workflow:
         # this fixture's settled history during unrelated later fault windows.
         http(self.h.ports[6],'POST','/control',{'clear':True})
         return deposit,lightning,onchain
-    def settlement(self,v):return http(self.h.ports[6],'POST','/control',{'settlement':v})
+    def settlement(self,v):
+        v.update(PAYER)
+        return http(self.h.ports[6],'POST','/control',{'settlement':v})
     def processed(self,v,credit_path):
         digest=hashlib.sha256(json.dumps(v,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
         eventually(lambda:any(e.get('observation_digest')==digest and e.get('credit_path')==credit_path for e in self.events('api','rail_observation_processed')))
@@ -379,7 +391,7 @@ class Workflow:
 
     def create_body(self,t,**changes):
         return dict(provider_account=t['account'],offer='test-small',hostname='worker-test',region='test',image=None,
-            ssh_public_keys=['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'],
+            ssh_public_keys=[SSH_KEY],
             user_data=None,labels={},provider_options={},runway_seconds=3600,max_commitment_sats=100,acknowledge_purchase=True,**changes)
     def status(self,id):return self.h.sql(f"SELECT status FROM provisiond.operations WHERE id='{id}'")
     def wait_status(self,id,value,seconds=20):eventually(lambda:self.status(id)==value,seconds)
@@ -1354,6 +1366,45 @@ def error_redaction(w):
     restore_accounts(w,saved)
     w.provider_control(mode='normal')
     w.h.results.append(dict(test='W4-provider-error-redaction',result='pass'))
+    stored_text(w)
+
+
+def ledger_identifies_nobody(w,*kinds):
+    """CNF-102, LDG-21: every text the ledger holds, over the entry kinds named here at least."""
+    columns=w.h.sql("SELECT string_agg(column_name,' ' ORDER BY column_name) FROM information_schema.columns WHERE table_schema='provisiond' AND table_name='ledger_entries' AND data_type NOT IN ('uuid','bigint','numeric','timestamp with time zone')")
+    assert columns=='billing_period idempotency_key kind native_currency rate_source rounding_rule_version tenant_id',columns
+    rows=json.loads(w.h.sql('SELECT jsonb_agg(to_jsonb(l)) FROM provisiond.ledger_entries l'))
+    assert {r['kind'] for r in rows}>=set(kinds),{r['kind'] for r in rows}
+    known=json.loads(w.h.sql('SELECT jsonb_agg(address)||jsonb_agg(invoice) FROM provisiond.deposits'))
+    text=json.dumps(rows)
+    assert not [v for v in [*PAYER.values(),*known,'127.0.0.1'] if v in text],'LDG-21'
+    shapes=r'payment:(lightning:|onchain:)?[0-9a-f]{64}(:\d+)?|[a-z_]+:[0-9a-f-]{36}|usage:machine:[0-9a-f-]{36}:\d{4}-\d\d:.+'
+    odd=[r['idempotency_key'] for r in rows if not re.fullmatch(shapes,r['idempotency_key'])]
+    assert not odd,odd
+    w.h.event('ledger_text_observed',rows=len(rows),kinds=sorted({r['kind'] for r in rows}))
+
+
+def stored_text(w):
+    """CNF-60, CNF-102 and CNF-58 on one create."""
+    t=w.enrol();w.fund(t,'stored-text');w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]})
+    body=dict(w.create_body(t),hostname='request-only-marker')
+    op=w.request('POST','/v1/machines',body,t,'stored-text',status=202)['id']
+    reads=lambda:json.dumps([w.request('GET',path,tenant=t) for path in ('/v1/operations/'+op,'/v1/operations')]+[w.request('POST','/v1/machines',body,t,'stored-text',status=202)])
+    assert 'request-only-marker' in w.h.sql(f"SELECT request::text FROM provisiond.operations WHERE id='{op}'")
+    queued=reads();w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
+    assert 'request-only-marker' not in queued+reads(),'API-21: the view never holds the stored request'
+    ledger_identifies_nobody(w,'topup','setup_fee_debit','first_unit_debit')
+    # STO-10: the schema refuses the value, so only a store without that check can hold it.
+    w.h.sql(f"ALTER TABLE provisiond.operations DROP CONSTRAINT operations_status_check;UPDATE provisiond.operations SET status='paused' WHERE id='{op}'")
+    for path in ('/v1/operations/'+op,'/v1/operations'):
+        assert w.request('GET',path,tenant=t,status=500)['error']['kind']=='internal'
+    engine=w.start('engine',dict(PROVISIOND_TEST_CONTROL=str(w.control)))
+    eventually(lambda:engine.poll() is not None)
+    assert engine.returncode==1 and f'unrecognized status of operation {op}' in engine.error.read_text(),engine.error.read_text()
+    assert w.status(op)=='paused','nothing reads it as another status'
+    w.h.sql(f"UPDATE provisiond.operations SET status='succeeded' WHERE id='{op}';ALTER TABLE provisiond.operations ADD CONSTRAINT operations_status_check CHECK(status IN ('queued','running','succeeded','failed','needs_reconciliation'))")
+    w.request('GET','/v1/operations/'+op,tenant=t)
+    w.h.results.append(dict(test='W4-stored-text',result='pass'))
 
 
 def halt_invoice(w):

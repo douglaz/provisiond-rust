@@ -456,6 +456,16 @@ impl Engine {
     async fn restart_pass(&self) -> Result<()> {
         let component = self.component();
         let mut count = 0;
+        // STO-10, CNF-58: no loop below reads such a row as any of the five, so the start says it.
+        let mut tx = self.begin_startup(&component).await?;
+        let odd=tx.rows("SELECT id::text FROM provisiond.operations WHERE status NOT IN ('queued','running','succeeded','failed','needs_reconciliation') LIMIT 1",&[]).await?;
+        tx.rollback().await?;
+        if let Some(row) = odd.first() {
+            anyhow::bail!(
+                "unrecognized status of operation {}",
+                row.get::<_, String>(0)
+            );
+        }
         loop {
             let mut tx = self.begin_startup(&component).await?;
             let recovering = !tx

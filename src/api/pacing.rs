@@ -1,4 +1,5 @@
 //! API-49, CNF-153: the pace of every response that describes an unfinished operation.
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -32,24 +33,41 @@ fn seconds(kind: &str, status: &str, account: &Value) -> i64 {
 }
 
 /// Paces the operation `body` describes, or each operation of a list and the list by its earliest.
-pub(super) fn pace(body: &mut Value, accounts: &BTreeMap<String, Value>) {
-    let one = |operation: &mut Value| {
-        if operation["terminal"] != false {
-            return None;
+/// STO-10, CNF-58: every operation a caller is shown passes here, and a stored status that is not one
+/// of the five is an error, not an answer.
+pub(super) fn pace(body: &mut Value, accounts: &BTreeMap<String, Value>) -> Result<()> {
+    let one = |operation: &mut Value| -> Result<Option<i64>> {
+        let Some(terminal) = operation["terminal"].as_bool() else {
+            return Ok(None);
+        };
+        let status = operation["status"].as_str().unwrap_or("");
+        ensure!(
+            super::STATUSES.contains(&status),
+            "unrecognized status of operation {}",
+            operation["id"]
+        );
+        if terminal {
+            return Ok(None);
         }
         let account = operation["provider_account"].as_str().unwrap_or("");
         let account = accounts.get(account).unwrap_or(&Value::Null);
-        let kind = operation["kind"].as_str()?;
-        let ms = seconds(kind, operation["status"].as_str()?, account) * 1000;
+        let kind = operation["kind"].as_str().unwrap_or("");
+        let ms = seconds(kind, status, account) * 1000;
         operation["poll_after_ms"] = json!(ms);
-        Some(ms)
+        Ok(Some(ms))
     };
     if let Some(operations) = body.get_mut("operations").and_then(Value::as_array_mut) {
-        let earliest = operations.iter_mut().filter_map(one).min();
+        let paces = operations.iter_mut().map(one);
+        let earliest = paces
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .min();
         body["poll_after_ms"] = json!(earliest.unwrap_or(FLOOR_MS));
     } else if body.is_object() {
-        one(body);
+        one(body)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -79,25 +97,29 @@ mod tests {
     #[test]
     fn a_response_without_an_unfinished_operation_is_not_paced() {
         let view = |kind: &str, status: &str, terminal: bool| json!({"kind":kind,"status":status,"terminal":terminal});
-        let paced = |mut body: Value| {
-            pace(&mut body, &BTreeMap::new());
-            body
-        };
+        let paced = |mut body: Value| pace(&mut body, &BTreeMap::new()).map(|()| body);
         let done = view("create_machine", "succeeded", true);
-        assert_eq!(paced(done.clone()), done);
+        assert_eq!(paced(done.clone()).unwrap(), done);
         for body in [
             json!({"error":{"kind":"conflict"}}),
             json!({"status":"pending"}),
             json!([1]),
         ] {
-            assert_eq!(paced(body.clone()), body);
+            assert_eq!(paced(body.clone()).unwrap(), body);
         }
         let open = view("create_machine", "queued", false);
         let list =
-            paced(json!({"operations":[done, open, view("delete_machine", "running", false)]}));
+            paced(json!({"operations":[done, open, view("delete_machine", "running", false)]}))
+                .unwrap();
         assert_eq!(list["poll_after_ms"], 2000);
         assert_eq!(list["operations"][1]["poll_after_ms"], 2000);
         assert_eq!(list["operations"][0].get("poll_after_ms"), None);
-        assert_eq!(paced(json!({"operations":[]}))["poll_after_ms"], FLOOR_MS);
+        let empty = paced(json!({"operations":[]})).unwrap();
+        assert_eq!(empty["poll_after_ms"], FLOOR_MS);
+        // STO-10, CNF-58: whatever the view says about its end.
+        for terminal in [true, false] {
+            let odd = view("create_machine", "paused", terminal);
+            assert!(paced(json!({"operations":[odd]})).is_err() && paced(odd).is_err());
+        }
     }
 }
