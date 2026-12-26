@@ -1321,6 +1321,19 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     }
     let descriptors=store.value("SELECT COALESCE(jsonb_object_agg(account,descriptor),'{}'::jsonb)::text FROM provisiond.provider_accounts",&[]).await?;
     let descriptors = descriptors.as_object().context("catalog")?;
+    // OVR-10c, CNF-173: the engine alone receives a provider credential. One that a deployment also
+    // gives this process, in its environment or its credentials directory, stops the start.
+    let delivered = crate::environment::credentials_directory();
+    for (account, name) in descriptors
+        .iter()
+        .filter_map(|(account, d)| Some((account, d["credential_name"].as_str()?)))
+    {
+        ensure!(
+            std::env::var_os(name).is_none()
+                && !delivered.as_ref().is_some_and(|d| d.join(name).exists()),
+            "the credential {name} of provider account {account} was delivered to the API"
+        );
+    }
     let catalog = descriptors
         .iter()
         .map(|(k, v)| Ok((k.clone(), crate::terms::engine_descriptor(k, v)?)))
@@ -1572,6 +1585,19 @@ async fn connection(
         .or_else(|| body["error"]["details"]["retry_after_ms"].as_u64());
     if let Some(ms) = pacing {
         headers.push(("Retry-After".into(), ms.div_ceil(1000).to_string()));
+    }
+    // CNF-173: with the control file present, a test-hook build reads its whole environment here,
+    // while it serves, and says which names it found and whether any value holds the file's word.
+    #[cfg(feature = "store-test-hooks")]
+    if let Some(word) = std::env::var("PROVISIOND_TEST_CONTROL")
+        .ok()
+        .and_then(|root| std::fs::read(format!("{root}/enumerate-environment")).ok())
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let held = |v: &std::ffi::OsStr| v.as_bytes().windows(word.len()).any(|w| w == word);
+        (state.trace)(json!({"event":"test_environment",
+            "names":std::env::vars_os().map(|(k,_)|k.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "word":std::env::vars_os().any(|(_,v)|held(&v))}));
     }
     // D-88: with the control file present, a test-hook build prints how many strict parses the
     // request caused (exact while requests do not overlap, as in the focused case that reads it).

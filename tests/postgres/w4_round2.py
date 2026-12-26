@@ -198,11 +198,30 @@ def startup(w):
         assert p.returncode==1 and not exposed,'SEC-3 operator token credential must not appear in a startup diagnostic'
         assert any(line.startswith(b'provisiond api: ') and line.endswith(expected.encode())
                    for line in p.error.read_bytes().splitlines()),label
+    # OVR-10c, CNF-173: a provider account's credential delivered to the API, either way, stops its start.
+    named='TEST_PROVIDER_CREDENTIAL'
+    w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{\"credential_name\":\"{named}\"}}' WHERE account='sim-a'")
+    (credentials/named).write_bytes(word)
+    for label,extra in [('environment',{named:word}),('file',dict(CREDENTIALS_DIRECTORY=str(credentials)))]:
+        p=run('startup-provider-credential-'+label,dict(base,**extra));p.wait(timeout=5)
+        assert p.returncode==1 and f'the credential {named} of provider account sim-a was delivered to the API' in p.error.read_text()
+        assert word not in p.log.read_bytes()+p.error.read_bytes()
     env=dict(base)
     for var in ['PROVISIOND_LOCAL_PARAMETERS','PROVISIOND_API_LISTEN','PROVISIOND_RAIL_SIMULATOR']:env.pop(var,None)
     p=run('schema-only-without-service',env,['--check-schema']);assert p.wait(timeout=5)==0
     assert w.build_identity(w.h.target/'debug/api',w.builds['api']['features'])==w.builds['api']
-    w.launch_api();w.request('OPTIONS','/v1/machines')
+    # CNF-173: the serving module reads its own environment. The planted start shows that it can find the word.
+    (w.control/'enumerate-environment').write_bytes(word)
+    for planted in [{'TEST_UNRELATED':b'x'+word+b'x'},{}]:
+        w.api=w.start('api',dict(w.api_env(),**planted))
+        eventually(lambda:any(e['event']=='api_listening' for e in api_events(w.api)))
+        w.request('OPTIONS','/v1/machines')
+        seen=w.events('api','test_environment')[-1]
+        w.h.event('api_environment_enumerated',planted=bool(planted),names=sorted(seen['names']),word=seen['word'])
+        assert 'PROVISIOND_API_LISTEN' in seen['names'] and named not in seen['names'],seen
+        assert seen['word']==bool(planted)==('TEST_UNRELATED' in seen['names']),'the customer-facing module holds no provider credential'
+        if planted:w.stop_api()
+    (w.control/'enumerate-environment').unlink()
     w.h.results.append(dict(test='W4-required-startup-configuration',result='pass',default_binary=True,negative_cases=8,operator_token_cases=4,operator_credential_cases=2))
 
 
