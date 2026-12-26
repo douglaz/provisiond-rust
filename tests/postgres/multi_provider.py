@@ -39,7 +39,7 @@ class MultiProviderWorkflow(Workflow):
             descriptor = dict(self.descriptor, kind='lnvps', account=LNVPS, currency='BTC',
                               base_url=f'http://{self.lnvps.server_address[0]}:{self.lnvps.server_port}',
                               network='regtest', credential_name='fixture', image_id=1,
-                              cancellation_bound={'1': self.descriptor['cancellation_bound']},
+                              cancellation_bound={'1': time.strftime('%Y-%m-%d', time.gmtime())},
                               delivery_seconds=10, delete_seconds=5)
             self.add_account(descriptor)
             self.offer = dict(self.offer, id='1')
