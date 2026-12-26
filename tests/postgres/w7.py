@@ -27,6 +27,7 @@ CASES.append('w7_lossy_widened')
 CASES.append('w7_lossy_late_poll')
 CASES.extend(['w7_meter_audit_alarms','w7_meter_audit_startup'])
 CASES.append('w7_close_terminated')
+CASES.append('w7_close_outage')
 
 def record(w):
     return json.loads(w.h.sql("SELECT COALESCE((SELECT to_jsonb(r) FROM provisiond.recovery_incidents r WHERE closed_at IS NULL),'null'::jsonb)::text"))
@@ -555,10 +556,10 @@ def lossy(w,widen=False,late=False):
         second_pass_recorded_absence=True,restored_create_resolved_observed=True,known_correlator_operation=known_op,
         missing_correlator_operation=op,missing_correlator_requires_operator=True,no_duplicate_purchase=True,unrecorded_per_account=unrecorded)
 
-def new_incident(w,api=True):
+def new_incident(w,api=True,interval=3):
     predecessor=record(w)
     promote(w);bootstrap(w)
-    id,_=establish(w,predecessor=predecessor['id'] if predecessor else None)
+    id,_=establish(w,predecessor=predecessor['id'] if predecessor else None,extra=dict(PROVISIOND_RECOVERY_INTERVAL_SECONDS=str(interval)))
     operator(w,'prepare');w.quiesced=False
     w.start_engine();eventually(lambda:record(w)['steps_completed']==2)
     if api:w.launch_api();eventually(lambda:record(w)['steps_completed']==3)
@@ -607,9 +608,9 @@ def grace(w):
     suspended_op,_=seed_cleanup(w,suspended,suspended_machine,'grace-suspension-cleanup')
     retry_op,retry_episode=seed_cleanup(w,retrying,retry_machine,'grace-inherited-retry')
     unfenced_op,_=seed_cleanup(w,unfenced,unfenced_machine,'grace-unfenced-retry')
-    h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{suspended['tenant_id']}'; UPDATE provisiond.operations SET requested_by='operator',system_reason=NULL WHERE id IN ('{retry_op}','{unfenced_op}'); UPDATE provisiond.machines SET destroy_committed='{retry_episode}' WHERE id='{retry_machine}'; UPDATE provisiond.commitments SET reserved_sats=70,version=version+1 WHERE machine_id IN ('{retry_machine}','{unfenced_machine}') AND state='open'")
+    h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{suspended['tenant_id']}'; UPDATE provisiond.operations SET requested_by='operator',system_reason=NULL WHERE id IN ('{retry_op}','{unfenced_op}'); UPDATE provisiond.machines SET destroy_committed='{retry_episode}' WHERE id='{retry_machine}'; UPDATE provisiond.commitments SET reserved_sats=70,version=version+1 WHERE machine_id='{retry_machine}' AND state='open'")
     pending=w.enrol()
-    id=new_incident(w,api=False)
+    id=new_incident(w,api=False,interval=12)
     eventually(lambda:any(e.get('event')=='delete_decision' and e.get('operation')==op and e.get('decision')=='deferred' for e in w.events('engine')))
     assert record(w)['grace_ends_at'] is None
     for candidate in (op,suspended_op,retry_op,unfenced_op):
@@ -621,6 +622,12 @@ def grace(w):
     for candidate in (op,suspended_op,retry_op,unfenced_op):
         eventually(lambda:h.sql(f"SELECT available_at=grace_ends_at FROM provisiond.operations,provisiond.recovery_incidents WHERE operations.id='{candidate}' AND recovery_incidents.id='{id}'")=='t')
     assert h.sql(f"SELECT destroy_committed IS NULL FROM provisiond.machines WHERE id='{machine}'")=='t'
+    # CNF-99: an extension is admitted inside the grace, but not past a fence that the grace found.
+    for owner,extended,status in ((unfenced,unfenced_machine,200),(retrying,retry_machine,409)):
+        reissue(w,owner,f'grace-token-{status}')
+        reply=w.request('POST',f'/v1/machines/{extended}/actions/extend-runway',dict(additional_seconds=60),owner,f'grace-extend-{status}',status=status)
+        assert status==200 or reply['error']['details']['reason']=='cancellation_committed',reply
+    assert h.sql('SELECT min(grace_ends_at)>clock_timestamp() FROM provisiond.recovery_incidents WHERE closed_at IS NULL')=='t'
     time.sleep(1.1)
     assert h.sql(f"SELECT count(*) FROM provisiond.tenants WHERE id='{pending['tenant_id']}'")=='1'
     assert h.sql(f"SELECT count(*) FROM provisiond.operations WHERE id='{retired}'")=='1'
@@ -628,6 +635,7 @@ def grace(w):
     w.stop_engine()
     assert h.sql(f"SELECT result->>'no_mutation_required' FROM provisiond.operations WHERE id='{unfenced_op}'")=='true'
     assert h.sql(f"SELECT state='deleted' FROM provisiond.machines WHERE id='{retry_machine}'")=='t'
+    assert h.sql(f"SELECT string_agg(state||'/'||close_reason,',') FROM provisiond.episodes WHERE machine_id='{unfenced_machine}'")=='closed/funded'
     eventually(lambda:h.sql(f"SELECT count(*) FROM provisiond.tenants WHERE id='{pending['tenant_id']}'")=='0')
     eventually(lambda:h.sql(f"SELECT count(*) FROM provisiond.operations WHERE id='{retired}'")=='0')
     assert record(w)['closed_at'] is None and record(w)['grace_ends_at']==end
@@ -1718,6 +1726,84 @@ def attachment_order(w):
         actual_operator_attachments=True,preclose_attachment_refused_close=True,postclose_attachment_did_not_reopen=True,
         seeded_fence=True,provider=effects,no_rate_cancellation_arm='not run; D-46')
 
+def close_outage(w):
+    """CNF-218, STO-56: the bound of an outage discharges no currency. Its machines must be gone or fenced."""
+    from w5 import external
+    from w6 import proof
+    from w6_extension import cancellations
+    from w6_rates import LOST,PAST_BOUND,RATED,arms,fifth,funded,paused,rest,tolerate
+    h=w.h
+    def refused():
+        blocked=operator(w,'close',id,ok=False)
+        assert blocked.returncode==1 and 'per-currency grace remains unsatisfied' in blocked.stderr and record(w)['id']==id,blocked.stderr
+    def past_bound(*names,returned=False):
+        for name in names:a[name].history([*PAST_BOUND,(0,10)] if returned else PAST_BOUND)
+    def discharge(arm):
+        # Its currency has had a rate since step (3), so that it blocks nothing in what follows.
+        arm.history(RATED)
+        arm.cancelled()
+    with fifth(w):
+        tolerate(w,600)
+        w.start_engine()
+        tenant=funded(w,'close-outage',1_000_000)
+        a=arms(w,(tenant,['claimed','routed','fenced','spent','funded','rated']))
+        for name in ('spent','funded'):
+            a[name].__init__(w,name,a['fenced'].currency,a[name].machine,tenant)
+        (w.control/'hold-meter').touch()
+        with paused(w,'hold-dispatch','test_dispatch_paused'):
+            a['claimed'].lapse();a['claimed'].queued()
+            a['claimed'].history(LOST)
+        rest(w)
+        id=new_incident(w,interval=30)
+        eventually(lambda:h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents WHERE id='{id}'")=='t',60)
+        eventually(lambda:h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{id}' AND second_completed_at IS NOT NULL")=='2')
+        # Every other obligation is met and every other currency has had its rate: this one blocks.
+        a['claimed'].waits('no_rate')
+        with paused(w,'hold-dispatch','test_dispatch_paused'):
+            past_bound('claimed')
+            refused()
+            past_bound('claimed',returned=True)
+        a['claimed'].waits('deferred')
+        discharge(a['claimed'])
+
+        # Nothing is queued for this one when the bound passes, and the rate is back before a sweep.
+        with paused(w,'hold-resolution-sweep','test_held'):
+            past_bound('routed')
+            a['routed'].lapse()
+            refused()
+            assert not cancellations(w,a['routed'].machine)
+            past_bound('routed',returned=True)
+        a['routed'].queued()
+        a['routed'].waits('deferred')
+        discharge(a['routed'])
+
+        # No rate returns: the bound cancels each machine, and the currency blocks until the last.
+        rest_of=[a[name] for name in ('fenced','spent','funded')]
+        with paused(w,'hold-dispatch','test_dispatch_paused'):
+            with paused(w,'hold-resolution-sweep','test_held'):
+                past_bound('fenced')
+                assert all(not cancellations(w,arm.machine) for arm in rest_of)
+                assert h.sql("SELECT count(*) FROM provisiond.operator_deficiencies WHERE cause='rate_outage'")=='0'
+                refused()
+            for arm in rest_of:arm.queued()
+            proof(w,a['fenced'].op,delete='reject')
+            h.sql(f"UPDATE provisiond.operations SET available_at=clock_timestamp()+interval '1 day' WHERE id='{a['funded'].op}'")
+        w.wait_status(a['fenced'].op,'failed')
+        a['spent'].cancelled('rate_outage_bound')
+        state=a['fenced'].state();(episode,)=state['episodes']
+        assert (episode['state'],state['machine']['destroy_committed'],state['machine']['state'])==('stalled',episode['id'],'running'),state
+        refused()
+        h.sql(f"UPDATE provisiond.operations SET available_at=clock_timestamp() WHERE id='{a['funded'].op}'")
+        a['funded'].cancelled('rate_outage_bound')
+        # The grace is as unspent as before, and nothing blocks any more: the last live machine is
+        # priced in a currency that had a rate for the whole interval.
+        operator(w,'close',id)
+        assert record(w) is None
+        assert h.sql("SELECT string_agg(id::text,',') FROM provisiond.machines WHERE state='running' AND destroy_committed IS NULL")==a['rated'].machine
+        w.stop_engine();(w.control/'hold-meter').unlink()
+    h.event('w7_causal_trace',scenario=w.case,incident=id,decisions={name:arm.decisions() for name,arm in a.items() if name!='rated'},
+        bound_alone_refused=['claimed','routed','undisposed'],fenced_after_refused_cancellation=a['fenced'].op)
+
 def expired_replay(w):
     """STO-54(3)/29/30/31/32: retained settled history is not an active watch."""
     h=w.h;tenant=w.enrol();w.fund(tenant,'expired-replay-baseline')
@@ -1833,7 +1919,7 @@ def w7(h,case=None,defect=None):
              'w7_markers':markers,'w7_grace':grace,'w7_paused':paused,'w7_close':close_case,'w7_reporting':reporting,'w7_default_hooks':default_hooks,'w7_interruptions':interruptions,'w7_credentials':credentials,'w7_legacy_upgrade':legacy_upgrade,'w7_parent_retirement':parent_retirement,'w7_caller_grace':caller_grace,'w7_coherent_rates':coherent_rates,'w7_attachment_order':attachment_order,'w7_expired_replay':expired_replay,'w7_reporting_progress':reporting_progress,
              'w7_lossy_widened':lambda w:lossy(w,widen=True),'w7_lossy_late_poll':lambda w:lossy(w,late=True),
              'w7_meter_audit_alarms':meter_audit_alarms,'w7_meter_audit_startup':meter_audit_startup,
-             'w7_close_terminated':close_terminated}[name](w)
+             'w7_close_terminated':close_terminated,'w7_close_outage':close_outage}[name](w)
             h.results.append(dict(test=name,result='pass'))
         expected=[case] if case else CASES
         h.event('w7_inventory_complete',required=expected,observed=[r['test'] for r in h.results if r['test'] in CASES])

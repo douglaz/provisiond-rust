@@ -66,6 +66,12 @@ TIMED = dict(
 )
 
 
+# CNF-99: a window of honest observations, the price one more pass accepts, and the rate it must give.
+# The poisoned prints leave the rate between the honest prices, and half of a window sets it.
+PRINTS = dict(PTA=([106, 100, 104, 102], 1, 102), PTB=([106, 100, 104, 102], 1000, 104),
+              PTC=([100, 104], Fraction(203, 2), Fraction(203, 2)), PTD=([104, 1, 100], 1, 1))
+
+
 def minutes(clock):
     hour, minute = clock.split(':')
     return timedelta(hours=int(hour), minutes=int(minute))
@@ -88,7 +94,7 @@ def quote(w, sources=SOURCES, **prices):
     """What each of these simulated sources answers from now on. A currency not named gets silence."""
     (w.control / 'rates').mkdir(exist_ok=True)
     for source in sources:
-        answer = {c: dict(rate_num=p, rate_den=1) for c, p in prices.items()}
+        answer = {c: dict(zip(('rate_num', 'rate_den'), Fraction(p).as_integer_ratio())) for c, p in prices.items()}
         publish_control(w.control / 'rates' / f'{source}.json', json.dumps(answer))
 
 
@@ -126,6 +132,11 @@ class Timed:
         self.stages, self.rates = TIMED[name]['stages'], [(minutes(t), p) for t, p in TIMED[name]['rates']]
         self.first = {m: minutes(t) for m, t in TIMED[name]['marks'].items()}
         self.ids, self.marks, self.zero = dict(zip(self.first, ids)), dict(self.first), now()
+        # What the meter charged before it was held, and the credit that leaves, are not the history's.
+        self.before = {m: (self.debited(m), Fraction(w.h.sql(f"SELECT credit_num||'/'||credit_den FROM provisiond.meter_totals WHERE subject_id='{m}' ORDER BY billing_period DESC LIMIT 1"))) for m in ids}
+
+    def debited(self, machine):
+        return -int(self.w.h.sql(f"SELECT COALESCE(sum(amount_sats),0) FROM provisiond.ledger_entries WHERE machine_id='{machine}' AND kind='usage_debit'"))
 
     def move(self, clock, rows=()):
         """The clock now shows `clock`: every stored instant of this history moves with it."""
@@ -172,7 +183,8 @@ class Timed:
             assert outages(self.w, machine) == wanted, (self.name, name, outages(self.w, machine), wanted)
             # LDG-38: each second is charged at the rate in force then, and none of an outage is.
             cost = sum(seconds(start, min(end or self.marks[name], self.marks[name])) * price / 50 for start, end, price in spans if price)
-            debited = -int(self.w.h.sql(f"SELECT COALESCE(sum(amount_sats),0) FROM provisiond.ledger_entries WHERE machine_id='{machine}' AND kind='usage_debit'"))
+            paid, credit = self.before[machine]
+            debited, cost = self.debited(machine) - paid, cost - credit
             crossed = (self.zero + self.first[name]).month != (self.zero + self.marks[name]).month
             assert ceil(cost) <= debited <= ceil(cost) + len(self.stages) * crossed, (self.name, name, debited, float(cost))
 
@@ -259,15 +271,22 @@ def replay(w):
             history.set_marks(history.ids)
         wanted = {history.currency: instants(w, history) for history in histories}
         before = replayed(w, wanted)
-        currencies = {history.currency: dict(window_seconds=300, quorum=3, minor_scale=2, haircut_bps=0) for history in histories}
+        currencies = {code: dict(window_seconds=300, quorum=3, minor_scale=2, haircut_bps=0) for code in [*wanted, *PRINTS]}
+        for code, (honest_prices, _, _) in PRINTS.items():
+            for order, price in enumerate(honest_prices, 1):
+                h.sql(f"""INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,staleness_bound_seconds,rate_num,rate_den,source,
+                    haircut_bps,minor_scale,rounding_version) SELECT '{code}',{order},t,t,3600,{price},1,'stamped',0,2,'ceil-v1' FROM (SELECT clock_timestamp()-interval '{60 - order} seconds' AS t) i""")
         configure(w, dict(sources=SOURCES, cadence_seconds=1, currencies=currencies))
-        quote(w, **{currency: 10 for currency in currencies})
+        quote(w, **{currency: 10 for currency in wanted}, **{code: price for code, (_, price, _) in PRINTS.items()})
         opened = int(h.sql("SELECT count(*) FROM provisiond.operator_deficiencies WHERE cause='rate_outage' AND absorbed_until IS NULL"))
         w.start_engine()
         passes = {history.currency: [] for history in histories}
         eventually(lambda: [passes.update({c: [e for e in events(w.engine, 'rate_pass') if e['currency'] == c]}) for c in passes]
                    and all(len(p) >= 4 for p in passes.values()), 60)
         assert all([e['window_rate'] for e in p[:4]] == [None, None, [10, 1], [10, 1]] for p in passes.values()), passes
+        for code, (_, _, rate) in PRINTS.items():
+            (first, *_) = [e for e in events(w.engine, 'rate_pass') if e['currency'] == code]
+            assert first['window_rate'] == list(Fraction(rate).as_integer_ratio()), (code, first)
         assert opened and sum(e['closed_outages'] for p in passes.values() for e in p) == opened == sum(p[2]['closed_outages'] for p in passes.values())
         pruned = {e['currency'] for e in events(w.engine, 'rate_history_pruned')}
         assert pruned and replayed(w, wanted) == before, 'STO-49: pruning changed an answer'
@@ -296,6 +315,8 @@ class Arm:
 
     def __init__(self, w, name, currency, machine, tenant):
         self.w, self.name, self.currency, self.machine, self.tenant = w, name, currency, machine, tenant
+        # The rate first: a meter tick between the two would open an outage.
+        self.history(RATED)
         w.h.sql(f"UPDATE provisiond.machines SET native_terms=jsonb_set(native_terms,'{{offer,currency}}','\"{currency}\"') WHERE id='{machine}'")
 
     def history(self, rows):
@@ -384,7 +405,6 @@ def arms(w, *owned):
         for name, machine in zip(names, machines(w, tenant, len(names))):
             number = len(result)
             result[name] = Arm(w, name, 'A' + chr(65 + number // 26) + chr(65 + number % 26), machine, tenant)
-            result[name].history(RATED)
     return result
 
 
@@ -393,15 +413,16 @@ def tolerate(w, maximum):
 
 
 def feed(w, *currencies, window=3600):
-    configure(w, dict(sources=SOURCES, cadence_seconds=1, currencies={
+    """No account pass runs beside these: it waits for a tenant's lock with the database turn a race needs."""
+    configure(w, account_sweep_seconds=3600, rates=dict(sources=SOURCES, cadence_seconds=1, currencies={
         c: dict(window_seconds=window, quorum=3, minor_scale=2, haircut_bps=0) for c in currencies}))
 
 
 def race(w, arm, history, recorded, direction='send'):
     """OPS-41 step 5: a pass accepts a returning rate after the worker's fence transaction read none and
     before its conditional write, or, with `execute_reply`, after that write and before its commit. The held
-    statement has half a second, so the pass has read its sources before and only has to write. The
-    sweeps wait meanwhile: they share the pass's database turn and would ask for the tenant's lock."""
+    transaction has a second, so the pass has read its sources before and only has to write. The sweeps
+    and the meter stand still: they share the pass's database turn and would ask for the tenant's lock."""
     acceptance, meter = w.control / 'hold-rate-acceptance', w.control / 'hold-meter'
     ran = lambda: [e for e in events(w.engine, 'rate_pass') if e['currency'] == arm.currency]
     mark = "UPDATE provisiond.meter_totals SET high_water_mark=clock_timestamp()%s WHERE subject_id='" + arm.machine + "'"
@@ -412,7 +433,10 @@ def race(w, arm, history, recorded, direction='send'):
         arm.history(history)
         arm.queued()
         eventually(lambda: bool(outages(w, arm.machine)) == recorded)
+        stops = lambda: len([e for e in events(w.engine, 'test_held') if e['hold'] == meter.name])
+        stopped = stops()
         meter.touch()
+        eventually(lambda: stops() > stopped)
         if not recorded:
             w.h.sql(mark % '')
         gate = w.h.proxy.arm(STEP_5, direction)
@@ -423,13 +447,16 @@ def race(w, arm, history, recorded, direction='send'):
                 done = len(ran())
             eventually(lambda: len(ran()) > done)
             with paused(w, acceptance.name, 'test_held'):
-                done, retried = len(ran()), len(events(w.engine, 'whole_transaction_retry'))
+                done = len(ran())
+                seen = w.engine.log.stat().st_size
                 (w.control / 'hold-dispatch').unlink()
                 try:
                     session = gate.wait()['pid']
                     acceptance.unlink()
                     if direction == 'send':
-                        eventually(lambda: len(ran()) > done)
+                        # Only the new part of the trace: reading all of it takes too much of that second.
+                        fresh = lambda: w.engine.log.read_bytes()[seen:].split(b'\n')[:-1]
+                        eventually(lambda: any(b'"rate_pass"' in line and arm.currency.encode() in line for line in fresh()))
                     else:
                         eventually(lambda: w.h.sql(f"SELECT {session}=ANY(pg_blocking_pids(pid)) FROM pg_stat_activity WHERE query LIKE '%ORDER BY id FOR UPDATE%' AND wait_event_type='Lock'") == 't')
                         assert len(ran()) == done
@@ -440,7 +467,11 @@ def race(w, arm, history, recorded, direction='send'):
                 if direction == 'send':
                     accepted = ran()[done]
                     assert accepted['window_rate'] == [10, 1] and accepted['closed_outages'] == recorded, accepted
-                    assert len(events(w.engine, 'whole_transaction_retry')) == retried, 'the held transaction itself went on'
+                    # The held transaction itself went on: no other began on its session before this COMMIT.
+                    sent = lambda: [e['query'] for e in w.h.events if e['event'] == 'send_requested' and e['session'] == session]
+                    after = lambda: (lambda q: q[max(i for i, text in enumerate(q) if STEP_5 in text) + 1:])(sent())
+                    eventually(lambda: any('store COMMIT' in text for text in after()))
+                    assert next(text for text in after() if text.startswith(('BEGIN', 'ROLLBACK')) or 'store COMMIT' in text).count('store COMMIT'), after()[:9]
 
 
 def worker(w):
@@ -451,7 +482,7 @@ def worker(w):
         w.start_engine()
         tenant, other = funded(w, 'orders', 1_000_000), funded(w, 'orders-suspended', 1_000_000)
         lapsed = 'extended cut fresh fresh_funded gone lowered suspended'.split()
-        bound = 'returned returned_spent bound_recorded bound_live bound_quarantined'.split()
+        bound = 'returned returned_spent bound_recorded bound_live bound_quarantined bound_scheduled'.split()
         late = 'between lost raced raced_unrecorded raced_late'.split()
         a = arms(w, (tenant, [n for n in lapsed if n != 'suspended'] + bound + late), (other, ['suspended']))
         with paused(w, 'hold-dispatch', 'test_dispatch_paused'):
@@ -463,6 +494,8 @@ def worker(w):
             for name in lapsed:
                 a[name].lapse(100 if name == 'cut' else 0)
             h.sql(f"UPDATE provisiond.machines SET meter_quarantined=true WHERE id='{a['bound_quarantined'].machine}'")
+            # LDG-64: a machine with a scheduled end is not gone.
+            h.sql(f"UPDATE provisiond.machines SET state='cancellation_scheduled',effective_cancellation_date=clock_timestamp()+interval '1 day' WHERE id='{a['bound_scheduled'].machine}'")
             for name in bound:
                 a[name].history(PAST_BOUND)
             for name in lapsed + bound:
@@ -587,7 +620,7 @@ def grace(w):
         w.start_engine()
         tenant, other = funded(w, 'grace', 1_000_000), funded(w, 'grace-suspended', 1_000_000)
         suspended = [name for name in GRACE if name.startswith('suspended')]
-        a = arms(w, (tenant, [n for n in GRACE if n not in suspended] + ['raced', 'raced_recorded']), (other, suspended))
+        a = arms(w, (tenant, [n for n in GRACE if n not in suspended] + ['raced', 'raced_recorded', 'between']), (other, suspended))
         with paused(w, 'hold-meter', 'test_held'):
             with paused(w, 'hold-dispatch', 'test_dispatch_paused'):
                 a['returned_cut'].history([(1000, 5000)])
@@ -641,22 +674,45 @@ def grace(w):
 
         # The rate goes again. The new outage's bound cancels, with most of the interval still unspent.
         # The incident's other cancellations without a rate passed that bound long ago.
-        tolerate(w, 5)
+        # Two of the machines have a record of it, and the marks of the others lie ahead.
+        tolerate(w, 20)
         lost = now()
         for arm in waiting:
             h.sql(f"""INSERT INTO provisiond.rate_observations SELECT (jsonb_populate_record(o,jsonb_build_object('acceptance_order',o.acceptance_order+1,
                 'observed_at',clock_timestamp(),'accepted_at',clock_timestamp(),'window_rate_num',NULL,'window_rate_den',NULL))).*
                 FROM provisiond.rate_observations o WHERE currency='{arm.currency}' ORDER BY acceptance_order DESC LIMIT 1""")
+        # Only now: while there is a rate, a mark ahead funds its machine.
+        ahead = ','.join(repr(arm.machine) for arm in waiting[2:])
+        h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark=clock_timestamp()+interval '1 day' WHERE subject_id IN ({ahead})")
+        (w.control / 'hold-meter').unlink()
+        eventually(lambda: all(any(until is None for _, until, _ in outages(w, arm.machine)) for arm in waiting[:2]))
+        assert not any(until is None for arm in waiting[2:] for _, until, _ in outages(w, arm.machine))
         for arm in waiting:
             arm.cancelled()
             written = at(arm.state()['operation']['write_started_at'])
-            assert timedelta(seconds=5) <= written - lost < timedelta(seconds=60), (arm.name, written - lost)
+            assert timedelta(seconds=20) <= written - lost < timedelta(seconds=70), (arm.name, written - lost)
             assert 'no_rate' in arm.decisions(), arm.decisions()
         for name in ('thin_return', 'absent'):
             a[name].cancelled()
+
+        # A return after the claim and before the fence transaction, which reads it and its grace.
+        tolerate(w, 7200)
+        with paused(w, 'hold-dispatch', 'test_dispatch_paused'):
+            a['between'].lapse()
+            a['between'].queued()
+            a['between'].history(BEFORE + [(1900, None)])
+        a['between'].waits('no_rate')
+        with paused(w, 'hold-dispatch', 'test_dispatch_paused'):
+            # The other waiting attempts would fill the workers at the step where this one is held.
+            h.sql(f"UPDATE provisiond.operations SET available_at=clock_timestamp()+interval '1 day' WHERE status='queued' AND id<>'{a['between'].op}'")
+            claimed = w.control / 'hold-step-101'
+            claimed.touch()
+        eventually(lambda: any((e['operation'], e['step']) == (a['between'].op, 101) for e in events(w.engine, 'dispatch_step_held')))
+        a['between'].history(BEFORE + [(1900, None), (0, 10)])
+        claimed.unlink()
+        a['between'].waits('deferred')
         assert h.sql('SELECT to_jsonb(r) FROM provisiond.recovery_incidents r') == incident, 'STO-56: the incident is never rewritten'
         w.stop_engine()
-        (w.control / 'hold-meter').unlink()
         configure(w)
         h.event('w6_grace_orders', decisions={name: arm.decisions() for name, arm in a.items() if hasattr(arm, 'op')})
 
@@ -718,7 +774,8 @@ def passes(w):
         assert steady == [True, 2], ('LDG-59: thinness is tested at the pass and not between passes', steady)
         (w.control / 'hold-meter').unlink()
         rows = lambda: [outages(w, machine) for machine in (first, second)]
-        started = lambda: alarms(w, 'rate_outage')
+        # A stop between an alarm's line and its mark repeats the line with the same episode.
+        started = lambda: list({a['episode_id']: a for a in alarms(w, 'rate_outage')}.values())
 
         # A pass below the quorum moves nothing: a purchase is still priced and no outage opens.
         wide = dict(exact, window_seconds=3600)
@@ -765,7 +822,7 @@ def passes(w):
         assert not any(e['accepted'] for e in passes_since(w, 2))
         refused('larger-settings')
         assert rows() == [[*r, (expires, None, 0)] for r in early] and at(last()['observed_at']) == newest
-        assert len(started()) == known + 1, 'one alarm for one outage'
+        assert len(started()) == known + 1, ('one alarm for one outage', started()[known:])
 
         # LDG-64: the pass that gives a rate closes both rows. STO-49: its time is not before the last.
         ahead = now() + timedelta(seconds=8)
@@ -793,7 +850,7 @@ def runway(w):
     derived again on the deployment's own interval."""
     from w6 import operator, proof
     h, interval = w.h, 8
-    writers = ('rederived', 'extended', 'aborted', 'kept')
+    writers, sides = ('rederived', 'extended', 'aborted', 'kept'), ('ahead', 'behind', 'unseeded')
     price = 50  # one satoshi a second
     with fifth(w):
         w.start_engine()
@@ -808,18 +865,17 @@ def runway(w):
         assert h.sql(f"""SELECT bool_and(m.first_unit_debit_id IS NOT NULL AND t.high_water_mark>m.created_at+interval '59 minutes')
             FROM provisiond.machines m JOIN provisiond.meter_totals t ON t.subject_id=m.id WHERE m.id IN ({','.join(repr(a.machine) for a in ahead.values())})""") == 't'
         sell(1)
-        others = arms(w, (tenant, [*(f'{writer}_behind' for writer in writers), 'raised', 'unrated', 'quarantined', 'gone']))
+        others = arms(w, (tenant, [*(f'{writer}_{side}' for writer in writers for side in sides[1:]), 'raised', 'unrated', 'quarantined', 'gone']))
         for number, arm in enumerate(others.values()):
             arm.__init__(w, arm.name, 'B' + chr(65 + number) + 'A', arm.machine, tenant)
-            arm.history(RATED)
         a = {**ahead, **others}
-        four = [a[f'{writer}_{side}'] for writer in writers for side in ('ahead', 'behind')]
+        written = [a[f'{writer}_{side}'] for writer in writers for side in sides]
         dated = lambda arm: json.loads(h.sql(f"""SELECT jsonb_build_object('until',m.runway_until,'at',m.runway_derived_at,'protected',m.protected_sats,
-            'mark',(SELECT max(high_water_mark) FROM provisiond.meter_totals WHERE subject_id=m.id),'num',m.customer_rate_num,'den',m.customer_rate_den)
+            'mark',(SELECT max(high_water_mark) FROM provisiond.meter_totals WHERE subject_kind='machine' AND subject_id=m.id),'num',m.customer_rate_num,'den',m.customer_rate_den)
             FROM provisiond.machines m WHERE id='{arm.machine}'"""))
         w.stop_engine()
         (w.control / 'hold-meter').touch()
-        for arm in four:
+        for arm in written:
             arm.history([(1000, price)])
             if arm.name.endswith('behind'):
                 h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark=clock_timestamp()-interval '50 seconds' WHERE subject_id='{arm.machine}'")
@@ -828,13 +884,15 @@ def runway(w):
         a['gone'].op = w.request('POST', f"/v1/machines/{a['gone'].machine}/actions/delete", dict(acknowledge_destruction=True), tenant, 'runway-gone', status=202)['id']
         configure(w, rederivation_seconds=interval)
         w.start_engine()
+        # A machine that no meter seeded counts from now. A mark that is not a machine's says nothing.
+        h.sql(f"UPDATE provisiond.meter_totals SET subject_kind='attachment',high_water_mark=clock_timestamp()+interval '1 day' WHERE subject_id IN ({','.join(repr(arm.machine) for arm in written if arm.name.endswith('unseeded'))})")
         w.wait_status(a['gone'].op, 'succeeded')
         still = {name: dated(a[name]) for name in ('unrated', 'quarantined', 'gone')}
-        eventually(lambda: all(dated(arm)['num'] == dated(arm)['den'] for arm in four))
-        protected = {arm.name: dated(arm)['protected'] for arm in four}
+        eventually(lambda: all(dated(arm)['num'] == dated(arm)['den'] for arm in written))
+        protected = {arm.name: dated(arm)['protected'] for arm in written}
 
         # CNF-275: no live machine's date is ever older than the interval.
-        live = ','.join(repr(arm.machine) for arm in [*four, a['raised']])
+        live = ','.join(repr(arm.machine) for arm in [*written, a['raised']])
         samples, end = [], now() + timedelta(seconds=3 * interval)
         while now() < end:
             samples.append(float(h.sql(f'SELECT max(extract(epoch FROM clock_timestamp()-runway_derived_at)) FROM provisiond.machines WHERE id IN ({live})')))
@@ -844,23 +902,24 @@ def runway(w):
         # CNF-319: ten satoshis over the wind-down buy ten seconds after the later of now and the mark.
         def ten(name):
             value = dated(a[name])
-            start = max(at(value['at']), at(value['mark']))
+            mark = at(value['mark']) if value['mark'] else at(value['at'])
+            start = max(at(value['at']), mark)
             assert (value['num'], value['protected']) == (value['den'], protected[name]), (name, value)
             assert at(value['until']) == start + timedelta(seconds=10), (name, value)
-            assert (at(value['mark']) > at(value['at'])) == name.endswith('ahead'), (name, value)
+            assert (mark > at(value['at']), value['mark'] is None) == (name.endswith('ahead'), name.endswith('unseeded')), (name, value)
             return value['at']
 
-        for side in ('ahead', 'behind'):
+        for side in sides:
             arm, stamp = a[f'rederived_{side}'], dated(a[f'rederived_{side}'])['at']
             arm.reserve(protected[arm.name] + 10)
             eventually(lambda: dated(arm)['at'] > stamp)
             ten(arm.name)
         with paused(w, 'hold-dispatch', 'test_dispatch_paused'):
             for writer in ('aborted', 'kept'):
-                for side in ('ahead', 'behind'):
+                for side in sides:
                     a[f'{writer}_{side}'].lapse()
                     a[f'{writer}_{side}'].queued()
-            for side in ('ahead', 'behind'):
+            for side in sides:
                 proof(w, a[f'kept_{side}'].op, delete='reject')
             # A paid mark ahead funds the machine. It comes back after an unfunded attempt has stalled.
             paid = dated(a['kept_ahead'])['mark']
@@ -868,10 +927,10 @@ def runway(w):
             h.sql(marked % 'clock_timestamp()')
             # From here on nothing derives a date but the writer under test.
             with paused(w, 'hold-resolution-sweep', 'test_held'):
-                for side in ('ahead', 'behind'):
+                for side in sides:
                     a[f'aborted_{side}'].reserve(protected[f'aborted_{side}'] + 10)
                 (w.control / 'hold-dispatch').unlink()
-                for side in ('ahead', 'behind'):
+                for side in sides:
                     aborted, stalled, extended = (a[f'{writer}_{side}'] for writer in ('aborted', 'kept', 'extended'))
                     aborted.kept()
                     ten(aborted.name)
