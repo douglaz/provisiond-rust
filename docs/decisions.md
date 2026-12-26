@@ -8553,6 +8553,7 @@ unit at creation and the rest when it left. Now the engine charges it while it e
   which replaces `exit_increment`. State, stop boundary and mark are read again under the lock, and
   the debit, the commitment and the mark commit together. A tick that waited behind an exit finds
   the meter stopped. A span that ends at or before the mark writes nothing.
+  [D-132](#d-132-a-charge-never-passes-an-unwritten-reading) adds the reading that is not written yet.
 - **Restart.** The next pass reads the stored marks, so it neither repeats nor skips a second.
 - **Lateness.** The meter is late when now is more than one cadence past the due instant
   (`provisiond.meter_lateness`). It opens one `meter_late` episode for each provider account. The
@@ -8740,3 +8741,25 @@ none of the forbidden module edges, apart from building a transaction outside `s
   `credential_name` is in its environment or its credentials directory.
 - **One reader of a provider's price** (`LDG-23`). The decimal parser is private to `pricing`.
 - **An unrecognized stored status** (`STO-10`) fails the read in the API and stops the engine's start.
+
+### D-132. A charge never passes an unwritten reading
+
+**LDG-38, LDG-69, LDG-74, STO-48, API-63.** Billing stops at the instant a reading shows the machine
+gone ("the observation instant", LDG-74). No provider call may run under the tenant's lock (LDG-69), so
+that reading is written later, in a transaction of its own. A tick that committed in between charged past
+the instant (`pvr-znn7`).
+
+- **The hold.** Every read that can find a machine gone is registered before it is sent (`ExitRead`):
+  a delete's own call and reads, the reconciliation of an unresolved delete, and the account sweep's
+  direct read of a machine missing from the list. It ends when the write commits, or when there is
+  nothing to write. Until then a tick charges that machine at most to the instant the read began. The
+  write then charges the rest, up to the reading.
+- **A crash** loses the reading and the hold together, since both are in the engine process, which
+  alone runs the meter. The next reading is the observation.
+- **One clock.** A tick is also held to the engine's own clock, which gives a reading its instant. A
+  database clock that runs ahead can no longer put the mark past a reading.
+- **Termination** has no reading: its instant is the recording (API-63). That instant is now taken after
+  the tenants' locks, so a tick that won a lock is behind it.
+- **Refused.** Recording the later mark as the stop would make `state_observed_at` a time at which
+  nothing was read, and charge for it. A stored reading in a transaction of its own leaves the same gap
+  before that transaction. A credit for the part past the stop is what LDG-38 excludes in v1.

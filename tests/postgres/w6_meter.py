@@ -2,6 +2,7 @@
 
 The offer costs 0.72 an hour without a margin: a fifth of a satoshi a second. A scheduled end in the
 past fixes the length of an increment, so each expected amount is exact."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 import json
@@ -10,7 +11,7 @@ import re
 
 from harness import eventually
 from w5 import events
-from w6_extension import at, buy, mark, priced, seconds, usage
+from w6_extension import at, buy, check_books, mark, priced, seconds, usage
 from w6_settlement import DECREMENT, kill_at
 from workflow import ledger_identifies_nobody
 
@@ -299,4 +300,76 @@ def posting_reads(log, offset):
     return postings
 
 
-METER = dict(w6_increments=increments)
+def gone_observation(w):
+    """LDG-38, LDG-74, API-63: nothing is charged past the instant at which a machine was read as gone,
+    however long the write of that reading waits and however many ticks run meanwhile."""
+    from w6 import deletion, operation_state
+    from w6_startup import record_status
+    h, hold = w.h, w.control / 'hold-gone-write'
+    clock = lambda: at(h.sql('SELECT clock_timestamp()'))
+
+    def ticks():
+        """Several cadences pass, so a tick begins after whatever is held now."""
+        begun = clock()
+        eventually(lambda: clock() > begun + timedelta(seconds=4))
+
+    def ended(op):
+        state = eventually(lambda: (lambda s: s if s['machine']['state'] == 'deleted' else None)(operation_state(w, op)), 40)
+        stop, ends = at(state['machine']['meter_stopped_at']), [at(e['increment_end']) for e in usage(state)]
+        assert ends and max(ends) <= stop == mark(state), ('LDG-74: charged past the observation', stop, ends)
+        assert stop == at(state['machine']['state_observed_at'])
+        assert [(c['state'], c['reserved_sats']) for c in state['commitments']] == [('closed', 0)], state['commitments']
+        check_books(at(state['machine']['meter_seed_at']), state)
+        return stop
+
+    with priced(w):
+        w.start_engine()
+        names = ('delete', 'crash', 'sweep', 'terminated')
+        sales = {name: buy(w, 'gone-' + name) for name in names}
+        for name in names[:3]:
+            tenant, op, machine = sales[name]
+            hold.touch()
+            # The account's sweep reads the machine too. Its reading is held as well, and either may be
+            # written first.
+            readings = {machine}
+            if name == 'sweep':
+                w.provider_control(remove_resource=operation_state(w, op)['machine']['external_id'])
+            else:
+                readings.add(deletion(w, tenant, machine, 'gone-delete-' + name))
+            eventually(lambda: readings <= {e['subject'] for e in events(w.engine, 'test_held')}, 40)
+            read = clock()
+            ticks()
+            if name == 'crash':
+                # The reading dies with its process. The next one is the observation (LDG-74).
+                w.engine.kill()
+                w.engine.wait(timeout=5)
+                hold.unlink()
+                w.start_engine()
+                assert ended(op) > read
+            else:
+                hold.unlink()
+                assert ended(op) < read, 'the instant of the reading, not of its write'
+        # API-63: a tick begins after the recording's transaction and takes the tenant's lock first. The
+        # store ends a transaction that is idle for a second, so the held meter has its increment due.
+        tenant, op, _ = sales['terminated']
+        meter_hold = w.control / 'hold-meter'
+        meter_hold.touch()
+        eventually(lambda: events(w.engine, 'test_held')[-1]['hold'] == meter_hold.name)
+        ticks()
+        passes = lambda: len(events(w.engine, 'meter_pass_complete'))
+        before = passes()
+        gate = h.proxy.arm('UNION SELECT tenant_id FROM provisiond.operations', 'send')
+        with ThreadPoolExecutor() as pool:
+            recorded = pool.submit(record_status, w, tenant['account'], 'terminated', 'gone-terminated')
+            try:
+                gate.wait()
+                meter_hold.unlink()
+                eventually(lambda: passes() > before)
+            finally:
+                gate.release()
+            recorded.result()
+        ended(op)
+        w.stop_engine()
+
+
+METER = dict(w6_increments=increments, w6_gone_observation=gone_observation)

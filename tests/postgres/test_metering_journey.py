@@ -125,11 +125,13 @@ class MeteringJourneyTests(unittest.TestCase):
             hold = w.h.root / 'provider/hold-delete'
             hold.touch()
             start_and_sweep(w)
+            # The outage comes before the delete's call, which is as far as a tick beside it may charge
+            # (D-132), so that each of the two postings reaches into it.
+            w.h.sql("UPDATE provisiond.rates SET available=false WHERE currency='USD'")
+            started = at(w.h.sql("SELECT to_json(provisiond.rate_outage_start('USD',clock_timestamp()))#>>'{}'"))
             delete = deletion(w, tenant, machine, 'two-postings-delete')
             eventually(lambda: any(e['stage'] == 'request_held' and e.get('path') == '/delete'
                                    for e in w.external()['events']))
-            w.h.sql("UPDATE provisiond.rates SET available=false WHERE currency='USD'")
-            started = at(w.h.sql("SELECT to_json(provisiond.rate_outage_start('USD',clock_timestamp()))#>>'{}'"))
             with tenant_lock(w, tenant) as waiting:
                 set_cadence(w, 1)
                 eventually(lambda: waiting() == 1)

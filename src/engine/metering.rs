@@ -2,10 +2,43 @@
 //! decides when each machine's next increment is due and runs it in the engine process.
 use super::*;
 
+/// LDG-38/74: a provider read that can find a machine gone, from before it is sent until its owner
+/// drops it: after the gone-write commits, or when the read ends with nothing to record.
+#[derive(Debug)]
+pub(super) struct ExitRead {
+    machine: String,
+    began: chrono::DateTime<chrono::Utc>,
+}
+
 /// The longest sleep between two passes, so that a new machine is noticed.
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
 
 impl Engine {
+    /// LDG-38/74: a reading that shows a machine gone stops its meter at the reading's instant, but is
+    /// written later. Until then no tick may charge past the instant this returns with, so the stop
+    /// can never be behind the mark. It lives in this process because the reading does: a restart
+    /// loses both, and the next reading is the observation.
+    pub(super) fn begin_exit_read(&self, machine: &str) -> Arc<ExitRead> {
+        let mut reads = self.exit_reads.lock().expect("exit reads");
+        let read = Arc::new(ExitRead {
+            machine: machine.to_owned(),
+            began: chrono::Utc::now(),
+        });
+        reads.retain(|read| read.strong_count() > 0);
+        reads.push(Arc::downgrade(&read));
+        read
+    }
+    /// The latest instant a tick may charge to now. A read that begins after this call observes later
+    /// than the instant returned, and both are taken from this process's clock.
+    fn meter_ceiling(&self, machine: &str) -> chrono::DateTime<chrono::Utc> {
+        let reads = self.exit_reads.lock().expect("exit reads");
+        reads
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|read| read.machine == machine)
+            .map(|read| read.began)
+            .fold(chrono::Utc::now(), std::cmp::min)
+    }
     /// Charge every machine whose increment is due, each in its own transaction, so one tenant's
     /// lock or one machine's stopped meter delays no other charge. What is due is read from the
     /// stored marks: a restart neither repeats nor skips an increment. Returns how long the pass
@@ -46,9 +79,10 @@ impl Engine {
         for (machine, tenant, _) in due {
             self.database.ensure_new_work()?;
             let (machine, tenant) = (machine.clone(), tenant.clone());
+            let ceiling = self.meter_ceiling(&machine);
             self.transaction(&component, move |tx| {
                 let (machine, tenant) = (machine.clone(), tenant.clone());
-                Box::pin(async move { tx.meter_tick(&machine, &tenant).await })
+                Box::pin(async move { tx.meter_tick(&machine, &tenant, ceiling).await })
             })
             .await?;
             charged += 1;

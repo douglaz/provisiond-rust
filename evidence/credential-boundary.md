@@ -4,7 +4,8 @@ Stage served is M16e of P1, part 3. The clause tables refer to the
 [pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
 The choices are in [D-131](../docs/decisions.md#d-131-the-credential-boundary-in-the-code).
 
-The [manifest](runs/m16e-credential-boundary/manifest.json) records 66 passing scenarios on clean commit
+The [current recording](runs/m16e-maintenance/manifest.json) repeats every scenario of this page. The
+manifest in commit `8214b97` records 66 passing scenarios on clean commit
 `bb219894d279dfa65da1263de324193b70e37cb8`: the 59 of the previous recording, repeated because one
 manifest covers all whole items, and seven more. The run started at `2026-12-26T13:26:04Z` and finished
 at `2026-12-26T14:01:15Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is

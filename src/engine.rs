@@ -82,6 +82,8 @@ struct Execution {
     done: AtomicBool,
     dispatched: AtomicBool,
     evidence: Mutex<MutationEvidence>,
+    /// LDG-74: a delete's own reading. The worker keeps this execution until its settlement commits.
+    exit_read: std::sync::OnceLock<Arc<metering::ExitRead>>,
 }
 
 /// OPS-13/21, WIR-9a. This copy belongs to one execution and survives a
@@ -136,6 +138,8 @@ pub struct Engine {
     // current operation-id worker. Entries end with their terminal result.
     records: Mutex<BTreeMap<(String, i64), Arc<Record>>>,
     worker_slots: Arc<tokio::sync::Semaphore>,
+    /// LDG-38/74: the reads the meter must not charge past.
+    exit_reads: Mutex<Vec<std::sync::Weak<metering::ExitRead>>>,
     lock_observation: tokio::sync::Mutex<()>,
     #[cfg(feature = "store-test-hooks")]
     test_hold: AtomicBool,
@@ -163,6 +167,7 @@ impl Engine {
             startup: Arc::default(),
             records: Mutex::new(BTreeMap::new()),
             worker_slots,
+            exit_reads: Mutex::default(),
             lock_observation: tokio::sync::Mutex::new(()),
             #[cfg(feature = "store-test-hooks")]
             test_hold: AtomicBool::new(true),

@@ -20,8 +20,14 @@ struct OpenOutage {
 impl Transaction {
     /// LDG-37/38: charge one machine up to now, or to the end of a scheduled cancellation. The
     /// state and the boundary are read under the lock that also orders the gone-write, so a tick
-    /// that waited behind an exit finds the meter stopped. It posts and enqueues nothing else.
-    pub(crate) async fn meter_tick(&mut self, machine: &str, tenant: &str) -> Result<()> {
+    /// that waited behind an exit finds the meter stopped. A reading that is not yet written is not
+    /// in the store, so the caller gives the `ceiling` before it. It posts and enqueues nothing else.
+    pub(crate) async fn meter_tick(
+        &mut self,
+        machine: &str,
+        tenant: &str,
+        ceiling: DateTime<Utc>,
+    ) -> Result<()> {
         ensure!(self.engine_fenced, "the meter requires a generation fence");
         super::serialize(self, &[tenant]).await?;
         let rows = self
@@ -34,7 +40,7 @@ impl Transaction {
         let Some(row) = rows.first() else {
             return Ok(());
         };
-        let now = parse_pg_time(row.get(2))?;
+        let now = parse_pg_time(row.get(2))?.min(ceiling);
         let end = row
             .get::<_, Option<&str>>(1)
             .map(parse_pg_time)

@@ -190,6 +190,8 @@ impl Engine {
         let external = row["request_summary"]["external_id"]
             .as_str()
             .context("retained delete identity")?;
+        let machine = row["machine_id"].as_str().context("delete machine")?;
+        let _exit_read = self.begin_exit_read(machine);
         let (verb, observed_at) = if crate::pricing::pay_first(descriptor) {
             let at = self
                 .read_pay_first_delete_resolution(component, d, row)
@@ -495,6 +497,7 @@ impl Engine {
         let mut known = std::collections::BTreeSet::new();
         let pay_first = crate::pricing::pay_first(descriptor);
         let mut observations = Vec::new();
+        let mut exit_reads = Vec::new();
         for machine in managed.as_array().context("managed account machines")? {
             let external = machine["external_id"]
                 .as_str()
@@ -509,6 +512,9 @@ impl Engine {
                 if machine["past_window"] != true {
                     continue;
                 }
+                // LDG-74: an absence found here is written only once the whole pass is complete.
+                exit_reads
+                    .push(self.begin_exit_read(machine["id"].as_str().context("machine id")?));
                 let mut get = json!({"account":account,"external_id":external,"resolution":true});
                 if pay_first {
                     get["observe_absence"] = json!(true);
@@ -562,6 +568,9 @@ impl Engine {
                 continue;
             }
             let id = machine["id"].as_str().context("machine id")?.to_owned();
+            if gone {
+                self.test_hold("hold-gone-write", &id).await?;
+            }
             let tenant = machine["tenant_id"]
                 .as_str()
                 .context("machine tenant")?
@@ -585,6 +594,7 @@ impl Engine {
                     Ok(())
                 })}).await?;
         }
+        drop(exit_reads);
         let mut unowned = Vec::new();
         for (external, resource) in resources.iter().filter(|(id, _)| !known.contains(*id)) {
             unowned.push(Unowned::new("machine", resource));
