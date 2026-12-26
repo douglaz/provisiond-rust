@@ -8674,3 +8674,40 @@ test builds. A build with no source has no rate and sells nothing.
 - **Readings taken where the text is open.** With no row at all for a currency the outage has no
   start, so no deadline: nothing is cancelled and an alarm asks for a person. A pay-first machine
   is paid for its whole period at an accepted conversion, so the bound does not reach it.
+
+### D-131. The credential boundary in the code
+
+`OVR-9`, `OVR-10a`, `OVR-10b`, `OVR-17`, `CNF-71`–`CNF-73`, `CNF-251`. Until now the compiler refused
+none of the forbidden module edges, apart from building a transaction outside `store`.
+
+- **One package, one split.** A private module is closed to its siblings, so the drivers move under
+  `engine`. Privacy cannot stop `engine` from naming `api`: the two are siblings in one crate. That
+  clause ("`engine` MUST NOT depend on `api`") is the only one that needs a crate. `src/api/` is
+  therefore compiled into the `api` program alone, and the library has no such module. Customer
+  credentials (`auth`) and the payment rail live there, so `engine` cannot name them either.
+- **Modules and allowed edges.** *core* (`wire`, `pricing`, `http`, `alarm`, `local`, `terms`) names
+  only core. `store` names core. `entry`, which opens a program's store, names core and `store`.
+  `ledger` names core and `store`. `engine` names core, `store`, `entry` and `ledger`, and owns
+  `engine::provider`. `api` names core, `store`, `entry` and `ledger`, and of `engine` only the trait
+  `Enqueue` and its one implementation. No signature of that trait names a credential type.
+- **Owners of what runs without a caller.** `ledger`: the meter, rate derivation and re-derivation,
+  provider billing, the solvency check. `engine`: the exhaustion sweep, the outage canceller, the
+  resolution and account sweeps, the offer-listing refresh, the startup pass and the workers. `api`:
+  the settlement watcher, the time-to-live sweep and retention. The meter and the rate pass still run
+  in the engine process, which calls them.
+- **How the compiler refuses.** `engine::provider` is a private module that owns the clients, the
+  signing key and the function that reads it. The queue's and the workers' transaction methods are
+  visible in the library only. A transaction's fields are private to `store`, so no other module can
+  build one. `tools/boundary_cases.json` holds one forbidden line for each edge, the error it must
+  give, and a twin that must compile.
+- **What the compiler cannot refuse** is the reverse of an allowed edge between siblings (`ledger`
+  naming `engine`, `store` naming `ledger`), and an edit that opens a door. `tools/boundary.py`
+  refuses those. It reads every Rust file under `src/` as tokens, resolves each path to a module and
+  compares it with a closed list of modules, edges, periodic components and exported engine names.
+  It fails on what it does not know: a new file or top-level module, a macro definition, a `#[path]`,
+  an `include!`, an alias or glob of a listed module, a wider visibility, a database client named
+  outside `store`. Nothing passes because the tool failed to understand it.
+- **The audit record** (`SEC-32`). The record of a changing request is written to the journal before
+  its COMMIT is sent, with the outcome `commit_sent`, and the request does not commit if that write
+  cannot be confirmed. The outcome follows after the reply is known. A crash in between leaves the
+  first line, which names the request, so no committed change is without a record.
