@@ -1548,7 +1548,8 @@ COMMIT /* store COMMIT */;
             valid['metadata']['quote_rate'].update(
                 rate_num=rate.numerator, rate_den=rate.denominator,
                 observed_at=datetime.now(timezone.utc).isoformat())
-            invalid = dict(valid, id='custom:unpriceable', recurring_price='4.51')
+            invalid = dict(valid, id='custom:unpriceable', recurring_price='4.51',
+                           cancellation_bound=w.account['cancellation_bound'][valid['id']])
             w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor ||
                 jsonb_build_object(
                     'internal_pilot', jsonb_set(descriptor->'internal_pilot', '{eur_rate,offers}',

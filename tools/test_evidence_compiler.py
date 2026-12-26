@@ -56,7 +56,8 @@ PERIODIC_METERING = {"CNF-100", "CNF-260", "CNF-299", "CNF-307"}
 FOURTH_BATCH = {f"CNF-{n}" for n in (159, 160, 161, 162, 211, 212, 216, 235, 262, 291, 304, 309, 315, 317)}
 RATE_WINDOW = {"CNF-99", "CNF-218", "CNF-308", "CNF-319"}
 CREDENTIAL_BOUNDARY = {f"CNF-{n}" for n in (58, 60, 61, 71, 72, 73, 81, 102, 104, 142, 151, 153, 157, 173)}
-SCENARIO_COUNT = 84
+COVER_AND_OFFERS = {f"CNF-{n}" for n in (92, 101, 126, 134, 219, 282)}
+SCENARIO_COUNT = 88
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -685,7 +686,7 @@ class RealRepository(unittest.TestCase):
         self.assertEqual([s.id for s in scenarios.values() if "CNF-386" in s.claims], [CANARY])
         self.assertEqual(set(scenarios.whole_items),
                          FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS | PERIODIC_METERING | FOURTH_BATCH |
-                         RATE_WINDOW | CREDENTIAL_BOUNDARY)
+                         RATE_WINDOW | CREDENTIAL_BOUNDARY | COVER_AND_OFFERS)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
@@ -1714,7 +1715,7 @@ class Accounting(RepoCase):
         open_items = self.root / ec.OPEN_ITEMS
         text = open_items.read_text()
         # CNF-8 is promoted to named and CNF-55 is demoted to cited-only in this fixture.
-        edit(open_items, "CNF-55,\nCNF-56,", "CNF-8,\nCNF-56,")
+        edit(open_items, "CNF-55, CNF-56,", "CNF-8, CNF-56,")
         edit(open_items, "\nCNF-8, CNF-23,", "\nCNF-55, CNF-23,")
         self.assertIn("CNF-8:", self.refused("status_drift", self.compile))
         open_items.write_text(text)

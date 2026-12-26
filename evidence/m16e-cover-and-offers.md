@@ -1,7 +1,8 @@
 # M16e part 4. Cover and sellable offers
 
-The acceptance set uses the pinned checklist and loopback rails and providers. Each result below
-names the witness or the clause that remains open.
+The acceptance set uses the pinned checklist and loopback rails and providers, with PostgreSQL
+18.6, Rust 1.97.1, Cargo 1.97.0 and Python 3.14.7. Each result below names the witness or the
+clause that remains open.
 
 ## CNF-126
 
@@ -51,7 +52,7 @@ names the witness or the clause that remains open.
 |---|---|
 | List unlimited terms and reach admission, disclose price and install eligibility, omit allowance and missing-bound cases on both routes | Pass on the simulator in `test_declared_offer_terms`. |
 | Reject every remembered withheld ID before provider work or money writes | Pass in the same case. It checks the offer tail, provider journal, operations, commitments and receipts. |
-| Use changed provider terms and require dated proof of a throttle without overage | The LNVPS loopback cases cover changed standard and custom throttle terms. Recording on this candidate is pending. |
+| Use changed provider terms and require dated proof of a throttle without overage | Pass in `test_standard_throttle_change_refuses_claim_before_mutation`. A new provider quota appears after refresh with matching dated terms. A further changed quota with stale terms withholds the offer. |
 | Demonstrate the named Cloud, Robot and DigitalOcean products and future allowance readmission | Missing. Their drivers and the live counter and current overage-price gate are outside this build. This item stays partial. |
 
 ## CNF-18
