@@ -295,7 +295,7 @@ The API writes one JSON line an event on its standard output:
 
 | `event` | Meaning |
 |---|---|
-| `audit_before_commit` | The record of a change, written before its COMMIT is sent. With no outcome line after it, read the operation or the row to learn whether the change landed. |
+| `audit_before_commit` | The record of a change with the outcome `intent`, written before its COMMIT is sent. This line alone does not show that a COMMIT was sent: a change that was rolled back because the line was late can still leave one. With no outcome line after it, read the operation or the row to learn whether the change landed. |
 | `customer_audit`, `operator_decision` | The one record of the request, with the observed `outcome`. An operator use past its limit has `ceiling_override` with the incident, the ceiling, the limit and the use. |
 | `operator_ceiling_override` | At the start: the stated override and whether it is `open`. |
 | `read_asked_for_write_transaction` | A `GET` asked for a write transaction and was refused. It is a defect: report it with the `http_response` lines around it. |

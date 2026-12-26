@@ -1336,9 +1336,17 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         .iter()
         .filter_map(|(account, d)| Some((account, d["credential_name"].as_str()?)))
     {
+        // The entry itself counts, whether or not this process can read what it links to.
+        let absent = match delivered.as_ref().map(|d| d.join(name).symlink_metadata()) {
+            None => true,
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Some(Err(_)) => anyhow::bail!(
+                "cannot tell whether the credential {name} of provider account {account} was delivered to the API"
+            ),
+            Some(Ok(_)) => false,
+        };
         ensure!(
-            std::env::var_os(name).is_none()
-                && !delivered.as_ref().is_some_and(|d| d.join(name).exists()),
+            std::env::var_os(name).is_none() && absent,
             "the credential {name} of provider account {account} was delivered to the API"
         );
     }

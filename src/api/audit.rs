@@ -213,7 +213,8 @@ impl State {
     ) -> Result<CommitReceipt> {
         record["record"] = record["event"].take();
         record["event"] = json!(COMMITTING);
-        record["outcome"] = json!("commit_sent");
+        // The COMMIT is not sent yet: after a refused flush this line can still be written.
+        record["outcome"] = json!("intent");
         (self.trace)(record);
         let deadline = tokio::time::Instant::now() + COMMITTING_BOUND;
         if !self.store.flush_trace_until(deadline).await {

@@ -47,7 +47,7 @@ the old code by the new rule: after a throttled provider call, `Retry-After` dif
 
 | Clause | Witness |
 |---|---|
-| A new import, a re-export or a wider visibility fails the gate | `test_the_source_check_refuses_each_planted_change`: 34 planted changes, among them grouped, renamed and relative imports, `pub use`, `pub(crate) use` and a public alias |
+| A new import, a re-export or a wider visibility fails the gate | `test_the_source_check_refuses_each_planted_change`: 42 planted changes, among them grouped, renamed and relative imports, paths that start with `::`, `pub use`, `pub(crate) use` and a public alias |
 | It fails closed as the code grows | A new top-level file, macro, `#[path]`, `include!`, glob or renamed module fails until its list names it |
 | It runs in CI | `tools/check.sh` runs it first, and CI runs that script |
 
@@ -79,7 +79,7 @@ by the source check and not by the compiler.
 |---|---|
 | The customer-facing module reads its environment at run time and finds no provider credential | `w4_api_startup`: the running API lists its own environment. The account's credential name is not in it, nor is its word in any value. |
 | The reading can find one | The same start with the word under an unrelated name finds it |
-| A credential delivered to the API | It refuses to start, for the environment and for a credential file, and names the setting without its value |
+| A credential delivered to the API | It refuses to start, for the environment, for a credential file and for a link whose target is not there, and names the setting without its value |
 
 ## CNF-61
 

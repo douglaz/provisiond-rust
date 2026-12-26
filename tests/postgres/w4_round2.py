@@ -237,7 +237,8 @@ def startup(w):
     named='TEST_PROVIDER_CREDENTIAL'
     w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{\"credential_name\":\"{named}\"}}' WHERE account='sim-a'")
     (credentials/named).write_bytes(word)
-    for label,extra in [('environment',{named:word}),('file',dict(CREDENTIALS_DIRECTORY=str(credentials)))]:
+    dangling=w.h.root/'dangling-credential';dangling.mkdir();(dangling/named).symlink_to(dangling/'gone')
+    for label,extra in [('environment',{named:word}),('file',dict(CREDENTIALS_DIRECTORY=str(credentials))),('dangling-link',dict(CREDENTIALS_DIRECTORY=str(dangling)))]:
         p=run('startup-provider-credential-'+label,dict(base,**extra))
         assert p.poll()==1 and f'the credential {named} of provider account sim-a was delivered to the API' in p.error.read_text()
         assert word not in p.log.read_bytes()+p.error.read_bytes()
@@ -257,7 +258,7 @@ def startup(w):
         assert seen['word']==bool(planted)==('TEST_UNRELATED' in seen['names']),'the customer-facing module holds no provider credential'
         if planted:w.stop_api()
     (w.control/'enumerate-environment').unlink()
-    w.h.results.append(dict(test='W4-required-startup-configuration',result='pass',default_binary=True,negative_cases=8,operator_token_cases=4,operator_credential_cases=10))
+    w.h.results.append(dict(test='W4-required-startup-configuration',result='pass',default_binary=True,negative_cases=8,operator_token_cases=4,operator_credential_cases=10,provider_credential_cases=3))
 
 
 def clean_failure(w,p,assertion):

@@ -111,9 +111,23 @@ class File:
                                                     for p in LAYERS) else None
 
 
+# After one of these a `::` starts a path; after any other name it continues one.
+KEYWORDS = set('as async await break const continue dyn else enum extern false for if impl in let loop match move mut pub '
+               'ref return static struct true type unsafe use where while yield'.split())
+
+
+class Unreadable(Exception):
+    """A path or use-tree that `tree` does not know how to read. It is refused, never passed over."""
+
+
 def tree(tokens, i, prefix):
-    """The paths of the use-tree or path at `i`: (segments, alias), and where it ends."""
+    """The paths of the use-tree or path at `i`: (segments, alias), and where it ends. A path that starts with
+    `::` has an empty first segment: its next one is a crate, whatever this file calls by that name."""
     path, out = list(prefix), []
+    if tokens[i][1] == '::':
+        if path:
+            raise Unreadable
+        path, i = [''], i+1
     while i < len(tokens):
         kind, value, _ = tokens[i]
         if value == '{':
@@ -123,11 +137,13 @@ def tree(tokens, i, prefix):
                 out += inner
                 if tokens[i][1] == ',':
                     i += 1
+                elif tokens[i][1] != '}':
+                    raise Unreadable
             return out, i+1
         if value == '*' or kind == 'id':
             path.append(value)
         else:
-            return out, i
+            raise Unreadable
         i += 1
         if i < len(tokens) and tokens[i][1] == 'as':
             return out+[(path, tokens[i+1][1])], i+2
@@ -135,7 +151,7 @@ def tree(tokens, i, prefix):
             i += 1
             continue
         return out+[(path, None)], i
-    return out, i
+    raise Unreadable
 
 
 def check(files):
@@ -176,7 +192,10 @@ def check(files):
                     bad('transaction', line, 'a transaction statement outside `store`')
                 if f.layer in ('engine', 'provider', 'ledger') and CUSTOMER.search(body):
                     bad('customer', line, f'names {CUSTOMER.search(body)[0]}')
-            if kind != 'id':
+            # A leading `::`. After `>` it can also end `<T as Trait>::name`, so there only a crate's name counts.
+            leading = value == '::' and (before not in ('>', '') and (not IDENT.fullmatch(before) or before in KEYWORDS)
+                                         or before == '>' and after in set(CRATES) | OPEN_CRATES | {'provisiond'})
+            if kind != 'id' and not leading:
                 if value == '#' and after in ('[', '!') and 'path' in words[i+1:i+4] and (
                         f.name != 'bin/api.rs' or words[i:i+7] != ['#', '[', 'path', '=', '"../api/mod.rs"', ']', 'mod']):
                     bad('path', line, 'a `#[path]` module')
@@ -215,7 +234,11 @@ def check(files):
                         end += 1
                 if f.name == 'engine.rs' and not scope and not inside:
                     if after == 'use':
-                        for path, alias in tree(t, i+2, [])[0]:
+                        try:
+                            exported = tree(t, i+2, [])[0]
+                        except (Unreadable, IndexError):
+                            exported = [(['?'], None)]
+                        for path, alias in exported:
                             if alias or path[-1] not in EXPORTS:
                                 bad('export', line, f'exports `{"::".join(path)}`')
                     elif depth == 0:
@@ -231,20 +254,31 @@ def check(files):
                 bad('customer', line, f'names {value}')
             if f.layer == 'ledger' and value in ('begin', 'commit') and before == '.':
                 bad('transaction', line, f'the ledger calls `{value}` on a store')
-            if before in ('::', '.') or kind != 'id':
+            if before in ('::', '.') and not leading:
                 i += 1
                 continue
-            is_use = value == 'use'
-            if is_use:
-                paths, end = tree(t, i+1, [])
-            elif after == '::':
-                paths, end = tree(t, i, [])
-            else:
+            is_use = value == 'use' and after != '<'     # `use<'a>` names what an `impl Trait` captures
+            if not (is_use or leading or after == '::' and value not in KEYWORDS):
+                i += 1
+                continue
+            try:
+                paths, end = tree(t, i+is_use, [])
+                if is_use and words[end] != ';':
+                    raise Unreadable
+            except (Unreadable, IndexError):
+                bad('unreadable', line, 'a path or use-tree that this check cannot read')
                 i += 1
                 continue
             for path, alias in paths:
                 base, rest = list(here), list(path)
                 name = '::'.join(path)
+                outside = rest[0] == ''
+                if outside:
+                    rest.pop(0)
+                    if rest[0] not in set(CRATES) | OPEN_CRATES | {'std', 'core', 'alloc'} and not (
+                            rest[0] == 'provisiond' and f.layer in ('api', 'program')):
+                        bad('path-root', line, f'`{name}` starts at an unknown crate')
+                        continue
                 if rest[0] == 'provisiond' and f.layer in ('api', 'program'):
                     base, rest = [], rest[1:]
                 elif rest[0] == 'crate':
@@ -363,6 +397,14 @@ PLANTS = [
     ('path', 'ledger.rs', '#[path = "engine/provider.rs"] mod p;'),
     ('crate', 'ledger.rs', 'use tokio_postgres::Client;'),
     ('crate', 'engine/queue.rs', 'fn p() { let _ = deadpool::managed::Pool::builder; }'),
+    ('crate', 'ledger/meter.rs', 'use ::tokio_postgres::Client;'),
+    ('crate', 'ledger/meter.rs', 'fn p(c: ::tokio_postgres::Client) {}'),
+    ('crate', 'ledger/meter.rs', 'use {::tokio_postgres::Client};'),
+    ('crate', 'ledger/meter.rs', "fn p<'a>(a: u8, c: &'a ::tokio_postgres::Client) -> bool { a > ::tokio_postgres::NoTls as u8 }"),
+    ('edge', 'api/mod.rs', 'use ::provisiond::engine::Dispatcher;'),
+    ('edge', 'api/mod.rs', 'fn p() { let _ = ::provisiond::engine::Dispatcher::load; }'),
+    ('path-root', 'ledger/meter.rs', 'use ::unlisted::Name;'),
+    ('unreadable', 'ledger/meter.rs', 'use {crate::wire ::};'),
     ('transaction', 'engine/queue.rs', 'const P: &str = "BEGIN READ WRITE";'),
     ('transaction', 'ledger/meter.rs', 'async fn p(s: &crate::store::Store) { let _ = s.begin().await; }'),
     ('customer', 'engine/queue.rs', 'const P: &str = "SELECT credential_digest FROM provisiond.tenants";'),
