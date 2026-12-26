@@ -222,8 +222,8 @@ def startup(w):
     w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{\"credential_name\":\"{named}\"}}' WHERE account='sim-a'")
     (credentials/named).write_bytes(word)
     for label,extra in [('environment',{named:word}),('file',dict(CREDENTIALS_DIRECTORY=str(credentials)))]:
-        p=run('startup-provider-credential-'+label,dict(base,**extra));p.wait(timeout=5)
-        assert p.returncode==1 and f'the credential {named} of provider account sim-a was delivered to the API' in p.error.read_text()
+        p=run('startup-provider-credential-'+label,dict(base,**extra))
+        assert p.poll()==1 and f'the credential {named} of provider account sim-a was delivered to the API' in p.error.read_text()
         assert word not in p.log.read_bytes()+p.error.read_bytes()
     env=dict(base)
     for var in ['PROVISIOND_LOCAL_PARAMETERS','PROVISIOND_API_LISTEN','PROVISIOND_RAIL_SIMULATOR']:env.pop(var,None)

@@ -1399,8 +1399,8 @@ def stored_text(w):
     for path in ('/v1/operations/'+op,'/v1/operations'):
         assert w.request('GET',path,tenant=t,status=500)['error']['kind']=='internal'
     engine=w.start('engine',dict(PROVISIOND_TEST_CONTROL=str(w.control)))
-    eventually(lambda:engine.poll() is not None)
-    assert engine.returncode==1 and f'unrecognized status of operation {op}' in engine.error.read_text(),engine.error.read_text()
+    eventually(lambda:engine.poll() is not None or 'restart_pass_complete' in engine.log.read_text())
+    assert engine.poll()==1 and f'unrecognized status of operation {op}' in engine.error.read_text(),engine.error.read_text()
     assert w.status(op)=='paused','nothing reads it as another status'
     w.h.sql(f"UPDATE provisiond.operations SET status='succeeded' WHERE id='{op}';ALTER TABLE provisiond.operations ADD CONSTRAINT operations_status_check CHECK(status IN ('queued','running','succeeded','failed','needs_reconciliation'))")
     w.request('GET','/v1/operations/'+op,tenant=t)

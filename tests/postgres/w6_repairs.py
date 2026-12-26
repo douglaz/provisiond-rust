@@ -485,7 +485,7 @@ def unwritten_record(w):
     deposit=lambda:http(w.h.ports[4],'POST','/v1/deposits',dict(amount_sats=500),t['spending_token'],'unwritten-deposit')
     path,body=f'/v1/operations/{op}/actions/resolve',dict(resolution='abandoned',operator_ref='unwritten')
     refused=[deposit(),http(w.h.ports[7],'POST',path,body,w.operator_tokens[0],'unwritten-resolve')]
-    assert [(r[0],r[1]['error']['kind'],r[1]['error']['retryable']) for r in refused]==[(500,'internal',True)]*2,refused
+    assert [r[0] for r in refused]==[500]*2 and all(r[1]['error']['kind']=='internal' and r[1]['error']['retryable'] for r in refused),refused
     assert balance()==200 and state()==before,'a change without its record is rolled back'
     w.h.event('w6_unwritten_record',replies=refused,state=before)
     w.restart_api()
