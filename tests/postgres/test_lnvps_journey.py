@@ -1746,6 +1746,17 @@ COMMIT /* store COMMIT */;
             after = operation_state(w, op)['machine']
             self.assertEqual(tuple(after[field] for field in fields), runway)
 
+            # PRV-51, LDG-64: its period is paid. An outage of its currency, however long, neither
+            # cancels it nor gives it a deadline, and raises no alarm on its account's behalf.
+            w.h.sql("UPDATE provisiond.rate_observations SET observed_at=observed_at-interval '2 hours',"
+                    "accepted_at=accepted_at-interval '2 hours'", role='migrator')
+            self.assertEqual(w.h.sql("SELECT provisiond.rate_outage_start('EUR',clock_timestamp())"
+                                     "<clock_timestamp()-interval '600 seconds'"), 't')
+            account_passes(w)
+            self.assertEqual([e['close_reason'] for e in operation_state(w, op)['episodes']], ['kept'])
+            self.assertEqual(w.h.sql("SELECT body->>'rate_outage_deadline' IS NULL FROM provisiond.machine_views"), 't')
+            self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.rate_conditions"), '0')
+
     @iteration_only
     def test_internal_pilot_custom_eur_refuses_invoice_above_either_cap(self):
         # CNF-379: the two cases isolate the operator cap and the exact converted ceiling.

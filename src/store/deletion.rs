@@ -208,7 +208,7 @@ impl Transaction {
                  JOIN provisiond.current_rates r ON r.currency=m.native_terms->'offer'->>'currency' AND r.available
                  WHERE m.meter_stopped_at IS NULL AND NOT m.meter_quarantined
                    AND m.effective_cancellation_date IS NULL
-                   AND p.descriptor->>'provider_payment' IS DISTINCT FROM 'pay_first'
+                   AND p.descriptor->>'kind' IS DISTINCT FROM 'lnvps'
                    AND COALESCE(m.runway_derived_at<=transaction_timestamp()-$1::bigint*interval '1 millisecond',true)
                  ORDER BY m.runway_derived_at NULLS FIRST,m.id",
                 &[&oldest_ms],

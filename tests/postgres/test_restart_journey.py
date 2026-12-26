@@ -738,21 +738,15 @@ class StartupTests(unittest.TestCase):
 
             def upgraded(digest):
                 """Migrate a schema-13 store whose first LNVPS account met the refusal, if any."""
-                h.sql("""ALTER TABLE provisiond.provider_account_status
-                        ADD COLUMN rejected_lnvps_credentials text[] NOT NULL DEFAULT '{}';
-                    DROP TRIGGER recovery_attestations_guarded ON provisiond.recovery_incidents;
-                    DROP FUNCTION provisiond.guard_recovery_attestations();
-                    DROP FUNCTION provisiond.recovery_attestation_has_reference(jsonb);
-                    ALTER TABLE provisiond.operator_deficiencies
-                        DROP CONSTRAINT operator_deficiencies_clamped_sats_whole,
-                        DROP CONSTRAINT operator_deficiencies_native_minor_whole,
-                        ALTER COLUMN clamped_sats TYPE bigint;
-                    ALTER TABLE provisiond.ledger_entries DROP CONSTRAINT ledger_entries_native_minor_whole;
-                    DROP VIEW provisiond.meter_lateness, provisiond.meter_schedule, provisiond.exhausted_machines;
-                    ALTER TABLE provisiond.meter_totals DROP COLUMN native_carry;
-                    DELETE FROM provisiond.schema_migrations WHERE version>=14""")
-                h.sql(f"""DELETE FROM provisiond.offer_listings;
-                    DELETE FROM provisiond.provider_account_status; DELETE FROM provisiond.provider_accounts;
+                releases = h.sql("""SELECT jsonb_agg(to_jsonb(m)) FROM provisiond.schema_migrations m
+                    WHERE version<=13""")
+                h.sql('DROP SCHEMA provisiond CASCADE; CREATE SCHEMA provisiond AUTHORIZATION migrator')
+                h.sql("""CREATE TABLE provisiond.schema_migrations(version bigint PRIMARY KEY,
+                    semantics bigint NOT NULL, completed_at timestamptz NOT NULL DEFAULT transaction_timestamp());
+                    """ + '\n'.join(path.read_text() for path in sorted(Path('migrations').glob('*.sql'))[:13]),
+                      role='migrator')
+                h.sql(f"""INSERT INTO provisiond.schema_migrations SELECT *
+                      FROM jsonb_populate_recordset(NULL::provisiond.schema_migrations,'{releases}');
                     INSERT INTO provisiond.provider_accounts(account,assignable,descriptor)
                       SELECT a,false,jsonb_build_object('kind',k) FROM (VALUES('label-a','lnvps'),('label-b','lnvps'),
                         ('lost','lnvps'),('other','simulator')) v(a,k);

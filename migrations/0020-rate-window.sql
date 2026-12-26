@@ -118,7 +118,9 @@ CROSS JOIN LATERAL provisiond.rate_at(c.currency,statement_timestamp()) r;
 
 -- LDG-64, WIR-11: when each machine's outage reaches the maximum the operator tolerates. It is
 -- computed at every read and stored nowhere. A pay-first machine has none: its whole period is paid
--- at the conversion it accepted (PRV-51). A century bounds the sum so that the instant exists.
+-- at the conversion it accepted (PRV-51). That is each machine of an `lnvps` account: the stored
+-- account names its kind, and the driver declares the payment. A century bounds the sum so that the
+-- instant exists.
 CREATE VIEW provisiond.outage_deadlines AS
 SELECT m.id AS machine_id,m.tenant_id,o.start+LEAST((p.descriptor->>'max_rate_outage_seconds')::bigint,3155760000)
            *interval '1 second' AS deadline
@@ -126,7 +128,7 @@ FROM provisiond.machines m
 JOIN provisiond.provider_accounts p ON p.account=m.provider_account
 CROSS JOIN LATERAL (SELECT provisiond.rate_outage_start(
     m.native_terms->'offer'->>'currency',statement_timestamp()) AS start) o
-WHERE p.descriptor->>'provider_payment' IS DISTINCT FROM 'pay_first' AND o.start IS NOT NULL;
+WHERE p.descriptor->>'kind' IS DISTINCT FROM 'lnvps' AND o.start IS NOT NULL;
 CREATE OR REPLACE VIEW provisiond.machine_views AS SELECT m.id,m.tenant_id,m.created_at,
  jsonb_build_object('id',m.id,'name',m.name,'kind',m.kind,'state',m.state,'state_observed_at',provisiond.wire_time(m.state_observed_at),
  'region',m.region,'public_ips',m.public_ips,'provider_account',m.provider_account,
@@ -216,10 +218,10 @@ SELECT 'rate_outage' AS name,b.currency||'/'||COALESCE(provisiond.wire_time(s.st
        jsonb_build_object('currency',b.currency,'started_at',provisiond.wire_time(s.start),
            'machines',e.machines,'deadline',provisiond.wire_time(e.deadline)) AS details
 FROM (SELECT p.descriptor->>'currency' AS currency FROM provisiond.provider_accounts p
-      WHERE p.descriptor->>'provider_payment' IS DISTINCT FROM 'pay_first'
+      WHERE p.descriptor->>'kind' IS DISTINCT FROM 'lnvps'
       UNION SELECT m.native_terms->'offer'->>'currency' FROM provisiond.machines m
       JOIN provisiond.provider_accounts p ON p.account=m.provider_account
-      WHERE m.meter_stopped_at IS NULL AND p.descriptor->>'provider_payment' IS DISTINCT FROM 'pay_first') b
+      WHERE m.meter_stopped_at IS NULL AND p.descriptor->>'kind' IS DISTINCT FROM 'lnvps') b
 CROSS JOIN LATERAL (SELECT provisiond.rate_outage_start(b.currency,statement_timestamp()) AS start) s
 CROSS JOIN LATERAL (SELECT count(d.machine_id) AS machines,min(d.deadline) AS deadline
     FROM provisiond.outage_deadlines d JOIN provisiond.machines m ON m.id=d.machine_id

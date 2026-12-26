@@ -577,7 +577,8 @@ class BillingJourneyTests(unittest.TestCase):
             self.assertEqual((len(ids), ids[0]), (2, pending), ids)
             self.assertNotEqual(ids[1], pending)
             self.assertEqual(len(reconciliation_alarms(w)), count + 2)
-            self.assertEqual(h.sql('SELECT count(*) FROM provisiond.alarm_episodes'), str(len(expected) + 1))
+            self.assertEqual(h.sql("SELECT string_agg(name,',' ORDER BY name COLLATE \"C\") FROM provisiond.alarm_episodes"),
+                             ','.join(sorted([*expected, 'spend_window_ceiling'])))
 
 if __name__ == '__main__':
     unittest.main()

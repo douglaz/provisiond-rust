@@ -556,10 +556,10 @@ def lossy(w,widen=False,late=False):
         second_pass_recorded_absence=True,restored_create_resolved_observed=True,known_correlator_operation=known_op,
         missing_correlator_operation=op,missing_correlator_requires_operator=True,no_duplicate_purchase=True,unrecorded_per_account=unrecorded)
 
-def new_incident(w,api=True,interval=3):
+def new_incident(w,api=True,**extra):
     predecessor=record(w)
     promote(w);bootstrap(w)
-    id,_=establish(w,predecessor=predecessor['id'] if predecessor else None,extra=dict(PROVISIOND_RECOVERY_INTERVAL_SECONDS=str(interval)))
+    id,_=establish(w,predecessor=predecessor['id'] if predecessor else None,extra=extra)
     operator(w,'prepare');w.quiesced=False
     w.start_engine();eventually(lambda:record(w)['steps_completed']==2)
     if api:w.launch_api();eventually(lambda:record(w)['steps_completed']==3)
@@ -610,7 +610,7 @@ def grace(w):
     unfenced_op,_=seed_cleanup(w,unfenced,unfenced_machine,'grace-unfenced-retry')
     h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{suspended['tenant_id']}'; UPDATE provisiond.operations SET requested_by='operator',system_reason=NULL WHERE id IN ('{retry_op}','{unfenced_op}'); UPDATE provisiond.machines SET destroy_committed='{retry_episode}' WHERE id='{retry_machine}'; UPDATE provisiond.commitments SET reserved_sats=70,version=version+1 WHERE machine_id='{retry_machine}' AND state='open'")
     pending=w.enrol()
-    id=new_incident(w,api=False,interval=12)
+    id=new_incident(w,api=False,PROVISIOND_RECOVERY_INTERVAL_SECONDS='12')
     eventually(lambda:any(e.get('event')=='delete_decision' and e.get('operation')==op and e.get('decision')=='deferred' for e in w.events('engine')))
     assert record(w)['grace_ends_at'] is None
     for candidate in (op,suspended_op,retry_op,unfenced_op):
@@ -1754,7 +1754,7 @@ def close_outage(w):
             a['claimed'].lapse();a['claimed'].queued()
             a['claimed'].history(LOST)
         rest(w)
-        id=new_incident(w,interval=30)
+        id=new_incident(w,PROVISIOND_RECOVERY_INTERVAL_SECONDS='30')
         eventually(lambda:h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents WHERE id='{id}'")=='t',60)
         eventually(lambda:h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{id}' AND second_completed_at IS NOT NULL")=='2')
         # Every other obligation is met and every other currency has had its rate: this one blocks.
