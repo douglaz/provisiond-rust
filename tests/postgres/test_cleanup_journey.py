@@ -378,6 +378,7 @@ class CleanupJourneyTests(unittest.TestCase):
                 with self.subTest(fault=fault):
                     op, machine, external = settled[fault]
                     (key,) = registrations(w, op)
+                    past_window(w, op)
                     w.stop_engine()
                     w.provider_control(remove_resource=external, key_list_fault=fault,
                                        fixture_resource=dict(actual, state=state))

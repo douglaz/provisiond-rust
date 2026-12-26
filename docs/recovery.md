@@ -62,7 +62,7 @@ there is no asynchronous fallback, automatic promotion, connection authority or 
 6. **Close backup sessions; migrate offline if necessary.** Wait for backup and verification to
    finish before component recovery. On the verified replacement topology, run the deployable
    `migrate` binary as the migrator, following [release.md](release.md), including disabled
-   application login and zero old backends. This release requires schema 17 with semantics 5. The runner
+   application login and zero old backends. This release requires schema 20 with semantics 5. The runner
    records one acknowledged migration per transaction and never runs in API/engine startup.
    Unsupported schema/semantic history and legacy incident prerequisites refuse startup. There
    is no down-migration or mixed-release service.
@@ -173,8 +173,10 @@ retain their OPS-41 order. A rate-present funded machine aborts before paused gr
 otherwise unfunded funding cancellation consumes rate-present time since step 3, computed from
 retained acceptance-order/verdict/freshness stamps per currency. Outages pause without resetting
 that sum. Neither the sum nor a moving grace end is persisted. With no rate a
-cancellation waits before its fence (step 4, [D-127](decisions.md#d-127-the-end-of-a-runway)). The bound on
-that wait (step 5) is not built; a fixture must not stand in for it to complete a rehearsal.
+cancellation waits before its fence (step 4, [D-127](decisions.md#d-127-the-end-of-a-runway)). Once the
+outage's deadline and the wall end have both passed, it goes on without a rate (step 5,
+[D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate)). The deadline alone does not let the incident
+close: every machine priced in the currency must be gone or fenced.
 
 `recovery close INCIDENT_ID` refuses until step 3 is marked, wall grace has passed, every parent
 has a disposition and every configured account satisfies STO-56's account-pass condition.

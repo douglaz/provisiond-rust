@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import time
-from w5 import admit, snapshot, external, orders, events, restore_resource
+from w5 import admit, snapshot, unchanged, external, orders, events, restore_resource
 
 CASES=['w6_measurement','w6_positive','w6_empty','w6_delayed','w6_conflicting','w6_multiple',
        'w6_startup','w6_operator','w6_delete','w6_delete_evidence','w6_episodes','w6_late_attach','w6_gone_reply','w6_exact',
@@ -84,7 +84,7 @@ def positive(w):
     checkpoint(w,op,'independent exact search and direct present after real successor',resolution=result['operation']['resolution'])
     one_purchase(w,op)
     w.start_engine();w.stop_engine()
-    assert snapshot(w,op)==result,'resolution settlement is immutable across successor'
+    assert unchanged(w,op,result),'resolution settlement is immutable across successor'
     assert w.request('POST','/v1/machines',body,t,'reconcile-positive',status=202)['id']==op
 
 def empty(w):
@@ -1198,7 +1198,8 @@ from w6_meter import METER
 from w6_settlement import SETTLEMENT
 from w6_endings import ENDINGS
 from w6_payables import PAYABLES
-for added in (METER,SETTLEMENT,ENDINGS,PAYABLES):
+from w6_rates import RATE_CASES
+for added in (METER,SETTLEMENT,ENDINGS,PAYABLES,RATE_CASES):
     CASES[CASES.index('w6_cleanup_pricing'):CASES.index('w6_cleanup_pricing')]=list(added)
     SCENARIOS.update(added)
 from w6_repairs import REPAIRS

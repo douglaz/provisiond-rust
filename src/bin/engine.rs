@@ -1,6 +1,6 @@
 //! OPS-15/47/50, STO-13: supported-schema startup and lifetime lock monitor.
 use provisiond::{
-    engine::{Engine, ListingRefresh, ListingSchedule},
+    engine::{Engine, ListingRefresh, ListingSchedule, RateFeed},
     entry,
     store::{Process, startup_milliseconds},
 };
@@ -19,7 +19,7 @@ async fn main() {
         let wait = startup_milliseconds(&std::env::var("PROVISIOND_STARTUP_WAIT_MS")?)?;
         // OVR-19, OPS-51 (D-94): the profile's offer-listing refresh interval is validated with
         // the rest of the profile before the startup lock, the generation advance or any claim.
-        let (refresh, sweep_interval, held_sats) = entry::local_engine_intervals()?;
+        let settings = entry::local_engine_settings()?;
         provisiond_guard_ffi::ensure_started()?;
         entry::continue_pre_lock(&store, trace).await?;
         let engine = Engine::start(
@@ -35,10 +35,16 @@ async fn main() {
         // claim COMMIT. Keep both futures alive until whole-process exit: neither
         // a pending claim receipt nor its sent transaction is a shutdown lever.
         let dispatch = dispatch(engine.clone(), dispatcher.clone());
-        let resolution = resolve_operations(engine.clone(), dispatcher.clone(), held_sats);
-        let sweeps = sweep_accounts(engine.clone(), dispatcher.clone(), sweep_interval);
-        let listings = refresh_listings(engine.clone(), dispatcher, refresh);
+        let resolution = resolve_operations(
+            engine.clone(),
+            dispatcher.clone(),
+            settings.held_sats,
+            settings.rederivation,
+        );
+        let sweeps = sweep_accounts(engine.clone(), dispatcher.clone(), settings.account_sweep);
+        let listings = refresh_listings(engine.clone(), dispatcher, settings.listings);
         let meter = meter_machines(engine.clone());
+        let rates = read_rates(engine.clone(), settings.rates);
         let observation = observe(engine.clone());
         let controls = test_stops(engine);
         tokio::pin!(
@@ -48,7 +54,8 @@ async fn main() {
             resolution,
             sweeps,
             listings,
-            meter
+            meter,
+            rates
         );
         let stopped = tokio::select! {
             result = &mut dispatch => result,
@@ -58,6 +65,7 @@ async fn main() {
             result = &mut sweeps => result,
             result = &mut listings => result,
             result = &mut meter => result,
+            result = &mut rates => result,
         };
         eprintln!("provisiond engine loop stopped: {stopped:?}");
         entry::alarm("engine", &format!("Engine stopped; database failure or ownership loss requires bounded supervisor recovery: {stopped:?}"), 0);
@@ -94,11 +102,14 @@ async fn resolve_operations(
     engine: Arc<Engine>,
     dispatcher: Arc<provisiond::engine::Dispatcher>,
     held_sats: Option<i64>,
+    rederivation: Duration,
 ) -> anyhow::Result<()> {
     loop {
         let result = async {
             engine.reconcile_operations(&dispatcher).await?;
-            engine.route_exhausted_machines().await?;
+            // PRV-13e: the dates follow the rate before the sweep reads them.
+            engine.rederive_runways(rederivation).await?;
+            engine.route_cancellations().await?;
             // After this pass's evidence is retained, alarm each new disagreement once.
             engine.reconciliation_alarms(held_sats).await
         }
@@ -166,6 +177,12 @@ async fn meter_machines(engine: Arc<Engine>) -> anyhow::Result<()> {
             }
         }
     }
+}
+/// LDG-58: the periodic rate pass, on its own schedule beside the other loops.
+async fn read_rates(engine: Arc<Engine>, feed: RateFeed) -> anyhow::Result<()> {
+    let result = engine.read_rates(&feed).await;
+    engine.observe_lock().await?;
+    result
 }
 // OPS-21: opt-in fixture requests use the executable's real record arbitration.
 // Default builds cannot request stops through files or environment variables.

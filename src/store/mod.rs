@@ -20,6 +20,7 @@ pub(crate) use reconciliation::Resolution;
 pub mod migration;
 mod pay_first;
 mod process;
+mod rates;
 mod trace;
 use trace::at_ns;
 /// D-119: the process-wide time the store's events carry as `at_ns`, so the test build's probe

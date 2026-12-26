@@ -54,7 +54,8 @@ THIRD_BATCH = {f"CNF-{n}" for n in (
 FORWARD_STRESS = {"CNF-311"}
 PERIODIC_METERING = {"CNF-100", "CNF-260", "CNF-299", "CNF-307"}
 FOURTH_BATCH = {f"CNF-{n}" for n in (159, 160, 161, 162, 211, 212, 216, 235, 262, 291, 304, 309, 315, 317)}
-SCENARIO_COUNT = 71
+RATE_WINDOW = {"CNF-99", "CNF-218", "CNF-308", "CNF-319"}
+SCENARIO_COUNT = 78
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -587,12 +588,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 65, "partial": 98, "partial_named": 28,
-            "partial_cited": 70, "unrecorded": 41, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 69, "partial": 94, "partial_named": 26,
+            "partial_cited": 68, "unrecorded": 41, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
             "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 163, "partial_named": 93,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 163, "partial_named": 95,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
 
@@ -682,7 +683,8 @@ class RealRepository(unittest.TestCase):
         self.assertEqual(scenarios["meter_quarantine_reporting"].claims, ())
         self.assertEqual([s.id for s in scenarios.values() if "CNF-386" in s.claims], [CANARY])
         self.assertEqual(set(scenarios.whole_items),
-                         FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS | PERIODIC_METERING | FOURTH_BATCH)
+                         FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS | PERIODIC_METERING | FOURTH_BATCH |
+                         RATE_WINDOW)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 

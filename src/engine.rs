@@ -9,6 +9,7 @@ mod dispatch;
 mod listing;
 mod metering;
 mod pay_first;
+mod rates;
 mod reconciliation;
 mod startup;
 use crate::store::{
@@ -1334,6 +1335,7 @@ impl Enqueue for Queue {
 
 pub use dispatch::Dispatcher;
 pub use listing::{ListingRefresh, ListingSchedule};
+pub use rates::RateFeed;
 
 /// Test tooling only; no customer route or production cancellation workflow.
 #[cfg(feature = "store-test-hooks")]

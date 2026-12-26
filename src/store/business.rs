@@ -331,11 +331,13 @@ impl Transaction {
     }
     /// STO-1/OPS-6: savepoint confines a per-machine unique refusal; the number
     /// increment is rolled back before the short queued defer, in this transaction.
+    /// SEC-31, OPS-24: the one ready for longest goes first, so an attempt that is deferred again and
+    /// again takes its turn and cannot keep the workers from a later operation.
     pub(super) async fn claim_inner(
         &mut self,
         creates: Option<&[String]>,
     ) -> Result<Option<Claim>> {
-        let rows=self.rows("SELECT o.id::text FROM provisiond.operations o WHERE status='queued' AND kind NOT IN ('install','rescue_inventory','suspend_tenant') AND available_at<=clock_timestamp() AND (kind<>'create' OR $1::text[] IS NULL OR provider_account=ANY($1)) AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_waiting_parents p JOIN provisiond.recovery_incidents r ON r.id=p.incident_id WHERE p.operation_id=o.id AND p.disposition IS NULL AND r.closed_at IS NULL) ORDER BY created_at,id FOR UPDATE OF o SKIP LOCKED LIMIT 1",&[&creates]).await?;
+        let rows=self.rows("SELECT o.id::text FROM provisiond.operations o WHERE status='queued' AND kind NOT IN ('install','rescue_inventory','suspend_tenant') AND available_at<=clock_timestamp() AND (kind<>'create' OR $1::text[] IS NULL OR provider_account=ANY($1)) AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_waiting_parents p JOIN provisiond.recovery_incidents r ON r.id=p.incident_id WHERE p.operation_id=o.id AND p.disposition IS NULL AND r.closed_at IS NULL) ORDER BY available_at,created_at,id FOR UPDATE OF o SKIP LOCKED LIMIT 1",&[&creates]).await?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };

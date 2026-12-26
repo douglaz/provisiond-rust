@@ -366,8 +366,8 @@ UNFUNDED, FUNDED = 20, 5  # satoshis a minor unit
 
 
 def reprice(w, machine, rate):
-    """Change the rate and store the date it gives. The pass that would re-derive it (PRV-13e) is not
-    built, so the test writes the date; the worker derives its own."""
+    """Change the rate and store the date it gives. The engine re-derives a date
+    within its stated hour (PRV-13e), so the test writes it now; the worker derives its own."""
     w.h.sql(f"""UPDATE provisiond.rates SET value=jsonb_set(value,'{{rate_num}}','{rate}') WHERE currency='USD';
         UPDATE provisiond.machines SET runway_until=clock_timestamp()+interval '{900 if rate == FUNDED else 0} seconds' WHERE id='{machine}'""")
 

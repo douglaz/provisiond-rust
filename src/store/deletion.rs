@@ -40,7 +40,7 @@ impl Transaction {
         // deletion remains usable throughout the selective restore freeze.
         let incident=self.rows("SELECT r.id::text,r.grace_ends_at::text FROM provisiond.recovery_incidents r WHERE r.closed_at IS NULL AND (r.grace_ends_at IS NULL OR r.grace_ends_at>transaction_timestamp()) AND EXISTS(SELECT 1 FROM provisiond.operations o WHERE o.id=$1::text::uuid AND o.status='running' AND o.claim_number=$2 AND o.episode_id IS NOT NULL)", &[&c.id,&c.number]).await?;
         if let Some(row) = incident.first() {
-            self.defer(c).await?;
+            self.defer_briefly(c).await?;
             let end: Option<String> = row.get(1);
             if let Some(end) = end {
                 self.rows("UPDATE provisiond.operations SET available_at=$3::text::timestamptz WHERE id=$1::text::uuid AND status='queued' AND claim_number=$2 RETURNING id", &[&c.id,&c.number,&end]).await?;
@@ -76,19 +76,23 @@ impl Transaction {
                 && row.get::<_, Option<String>>(4).as_deref() == Some(&episode);
             let suspended = row.get::<_, String>(6) == "suspended";
             if !retry && !suspended {
-                // LDG-72, OPS-41: a queued exhaustion check cannot decide from a
-                // quarantined meter. Caller deletion and step 2 need no funding test.
-                if row.get::<_, bool>(8) {
-                    self.defer_briefly(c).await?;
-                    return Ok("deferred".into());
-                }
-                // OPS-41 step 4, LDG-65: with no rate the funding test has no answer. The attempt
-                // waits, writes no fence and calls no provider.
-                let Some(funded) = self.derive_runway(&machine).await? else {
-                    self.defer_briefly(c).await?;
-                    return Ok("no_rate".into());
+                // OPS-41 steps 3 to 5. `None` is a machine the outage's bound cancels unfunded.
+                let funded = match self.derive_runway(&machine).await? {
+                    Some(funded) => Some(funded),
+                    None if self.outage_bound_reached(&machine).await? => {
+                        // Step 5: contend with the accepting write that closes this machine's row.
+                        // It writes nothing new and opens no row. The rate read after it is no older
+                        // than a closure that came first (LDG-64).
+                        self.rows("UPDATE provisiond.operator_deficiencies SET absorbed_until=absorbed_until WHERE subject_kind='machine' AND subject_id=$1::text::uuid AND cause='rate_outage' AND absorbed_until IS NULL RETURNING id /* OPS-41 step 5 */",&[&machine]).await?;
+                        match self.derive_runway(&machine).await? {
+                            Some(funded) => Some(funded),
+                            None if self.outage_bound_reached(&machine).await? => None,
+                            None => return self.undecided(c, row.get(8)).await,
+                        }
+                    }
+                    None => return self.undecided(c, row.get(8)).await,
                 };
-                if funded {
+                if funded == Some(true) {
                     self.settle_inner(
                         c,
                         "succeeded",
@@ -102,9 +106,13 @@ impl Transaction {
                 }
                 // OPS-41 step 3: only an otherwise unfunded rate-present
                 // decision spends the historical paused-grace measure.
-                let paused=self.rows("SELECT r.id FROM provisiond.recovery_incidents r JOIN provisiond.machines m ON m.id=$1::text::uuid WHERE r.closed_at IS NULL AND r.grace_ends_at<=transaction_timestamp() AND provisiond.recovery_rate_present(m.native_terms->'offer'->>'currency',r.grace_ends_at-r.rederivation_seconds*interval '1 second',transaction_timestamp())<r.rederivation_seconds", &[&machine]).await?;
+                let paused = if funded.is_none() {
+                    Vec::new()
+                } else {
+                    self.rows("SELECT r.id FROM provisiond.recovery_incidents r JOIN provisiond.machines m ON m.id=$1::text::uuid WHERE r.closed_at IS NULL AND r.grace_ends_at<=transaction_timestamp() AND provisiond.recovery_rate_present(m.native_terms->'offer'->>'currency',r.grace_ends_at-r.rederivation_seconds*interval '1 second',transaction_timestamp())<r.rederivation_seconds", &[&machine]).await?
+                };
                 if !paused.is_empty() {
-                    self.defer(c).await?;
+                    self.defer_briefly(c).await?;
                     return Ok("deferred".into());
                 }
             }
@@ -124,7 +132,25 @@ impl Transaction {
         }
         Ok("dispatch".into())
     }
-    /// OPS-41: requeue an attempt whose funding test cannot be decided yet.
+    /// OPS-41 step 4, LDG-65/72: with no rate, or with a meter that cannot be trusted, the funding
+    /// test has no answer. The attempt waits, writes no fence and calls no provider.
+    async fn undecided(&mut self, c: &Claim, quarantined: bool) -> Result<String> {
+        self.defer_briefly(c).await?;
+        Ok(if quarantined { "deferred" } else { "no_rate" }.into())
+    }
+    /// LDG-64: whether the outage of this machine's currency has reached the stated maximum.
+    async fn outage_bound_reached(&mut self, machine: &str) -> Result<bool> {
+        Ok(!self
+            .rows(
+                "SELECT machine_id FROM provisiond.outage_deadlines
+                 WHERE machine_id=$1::text::uuid AND deadline<=statement_timestamp()",
+                &[&machine],
+            )
+            .await?
+            .is_empty())
+    }
+    /// OPS-8/41: requeue an attempt that has to wait. A second between its claims, and the
+    /// claim's order by readiness, leave the workers time for the other operations.
     async fn defer_briefly(&mut self, c: &Claim) -> Result<()> {
         self.defer(c).await?;
         self.rows("UPDATE provisiond.operations SET available_at=updated_at+interval '1 second' WHERE id=$1::text::uuid AND status='queued' AND claim_number=$2 RETURNING id", &[&c.id,&c.number]).await?;
@@ -154,6 +180,62 @@ impl Transaction {
             self.enqueue_cleanup(machine, "exhausted").await?;
         }
         Ok(routed)
+    }
+    /// LDG-64/65: the bound's one cancellation for a machine, whether or not the meter opened a
+    /// record. The worker decides again before it fences.
+    pub(crate) async fn route_outage_bound(&mut self, machine: &str, tenant: &str) -> Result<bool> {
+        ensure!(self.engine_fenced, "the sweep requires a generation fence");
+        ledger::serialize(self, &[tenant]).await?;
+        let routed = !self
+            .rows(
+                "SELECT machine_id FROM provisiond.outage_bound_machines WHERE machine_id=$1::text::uuid",
+                &[&machine],
+            )
+            .await?
+            .is_empty();
+        if routed {
+            self.enqueue_cleanup(machine, "rate_outage_bound").await?;
+        }
+        Ok(routed)
+    }
+    /// PRV-13e: the machines whose stored date is older than `oldest_ms`, or that have none, and
+    /// that a derivation can answer for now. A pay-first or scheduled end is a date of its own.
+    pub(crate) async fn due_runways(&mut self, oldest_ms: i64) -> Result<Vec<(String, String)>> {
+        let rows = self
+            .rows(
+                "SELECT m.id::text,m.tenant_id FROM provisiond.machines m
+                 JOIN provisiond.provider_accounts p ON p.account=m.provider_account
+                 JOIN provisiond.current_rates r ON r.currency=m.native_terms->'offer'->>'currency' AND r.available
+                 WHERE m.meter_stopped_at IS NULL AND NOT m.meter_quarantined
+                   AND m.effective_cancellation_date IS NULL
+                   AND p.descriptor->>'kind' IS DISTINCT FROM 'lnvps'
+                   AND COALESCE(m.runway_derived_at<=transaction_timestamp()-$1::bigint*interval '1 millisecond',true)
+                 ORDER BY m.runway_derived_at NULLS FIRST,m.id",
+                &[&oldest_ms],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+    }
+    /// PRV-13e: one machine's date at the current rate, under the lock its other writers take.
+    pub(crate) async fn rederive_runway(&mut self, machine: &str, tenant: &str) -> Result<()> {
+        ensure!(
+            self.engine_fenced,
+            "re-derivation requires a generation fence"
+        );
+        ledger::serialize(self, &[tenant]).await?;
+        // The list was read before the lock. An exit in between stopped the meter for good.
+        if !self
+            .rows(
+                "SELECT id FROM provisiond.machines WHERE id=$1::text::uuid
+                   AND meter_stopped_at IS NULL AND effective_cancellation_date IS NULL",
+                &[&machine],
+            )
+            .await?
+            .is_empty()
+        {
+            self.derive_runway(machine).await?;
+        }
+        Ok(())
     }
     /// LDG-33/65/72: quarantine or no rate leaves the stored date unchanged, never a stale reprice.
     pub(crate) async fn derive_runway(&mut self, machine: &str) -> Result<Option<bool>> {

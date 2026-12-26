@@ -83,7 +83,8 @@ retained evidence.
 
 The engine charges each machine at its account's cadence, powered off included, and takes the charge
 from the balance reserved for that machine. `runway_until` in the machine view says how long the
-reservation lasts at the current rate, less what the cancellation itself needs.
+reservation lasts at the current rate, less what the cancellation itself needs. The engine works it out
+again when the rate changes: no live machine's date is older than `rederivation_seconds`.
 
 **When that date passes, the machine is cancelled and its disk is destroyed.** There is no grace
 period and no warning. The cancellation is an ordinary delete operation with `requested_by` `system`
@@ -93,8 +94,15 @@ that operation runs, as after an extension, it settles `succeeded` with
 
 **While the machine's currency has no rate, that cancellation waits** ([LDG-65](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1636)).
 Use in that time is not charged, then or later. When a rate returns, the machine's date is worked out
-again at that rate and the machine is cancelled if it has passed. The wait has no upper limit yet. The
-[customer terms](customer-terms.md) state the same.
+again at that rate and the machine is cancelled if it has passed.
+
+**The wait has a limit** ([LDG-64](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1541)).
+Each offer states it as `max_rate_outage_seconds`. While there is no rate, `rate_outage_deadline` in the
+machine view is the start of the outage plus that limit, and it is `null` otherwise. When that instant
+passes without a rate, every machine priced in the currency is cancelled, whatever its runway, with
+`system_reason` `rate_outage_bound`. A machine sold for a prepaid term is the exception: its price does
+not depend on a later rate, so it has no such deadline. The [customer terms](customer-terms.md) state the
+same.
 
 ### Extending a runway
 
@@ -142,6 +150,20 @@ The complete local parameter and descriptor fixtures live in
 capacity, traffic budgets, durable principal ceilings, retention, floors, confirmation depth, margin,
 conversion and sequential wind-down inputs. Configuration validation admits the three fleet reads at
 the finest advertised cadence. These fixture settings do not settle production capacities or D-6.
+
+The engine also requires `rederivation_seconds` and the `rates` block ([D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate)):
+
+```json
+{"rederivation_seconds": 3600,
+ "rates": {"sources": [], "staleness_seconds": 3600, "deviation_band_bps": 500, "cadence_seconds": 300,
+           "currencies": {"USD": {"window_seconds": 86400, "quorum": 3, "minor_scale": 2, "haircut_bps": 0}}}}
+```
+
+Every value must be stated and none has a default. **`sources` is empty in every ordinary build, because no
+exchange-rate source is built.** The engine then writes one `rate_sources_absent` line at startup, there is
+no rate, and purchases in a billed currency are refused. A name in `sources` stops an ordinary engine at
+startup. Only a test build has a source, a simulator that reads a local file. The numbers above are the test
+fixture's and recommend nothing. The [runbook](runbook.md#the-exchange-rate) explains each one.
 
 ### Operation replay and retention
 

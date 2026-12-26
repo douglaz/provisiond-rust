@@ -92,6 +92,11 @@ const MIGRATIONS: &[(&str, i64, bool)] = &[
         5,
         false,
     ),
+    (
+        include_str!("../../migrations/0020-rate-window.sql"),
+        5,
+        true,
+    ),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub const SEMANTIC_VERSION: i64 = 5;
@@ -258,7 +263,7 @@ impl Store {
             (
                 MIN_SCHEMA_VERSION,
                 SCHEMA_VERSION,
-                "1..=5, 9..=11, 14..=16 and 18",
+                "1..=5, 9..=11, 14..=16, 18 and 20",
             )
         };
         let migrations = &MIGRATIONS[..max as usize];

@@ -2,8 +2,48 @@
 use super::*;
 use crate::wire::Error;
 impl Engine {
-    /// LDG-13/16: the exhaustion sweep. Each machine is routed in its own transaction.
-    pub async fn route_exhausted_machines(&self) -> Result<()> {
+    /// LDG-13/16/64: the exhaustion sweep, then the sweep at an outage's bound. A currency with a rate
+    /// has only the first and one without has only the second. Each machine is routed in its own
+    /// transaction.
+    pub async fn route_cancellations(&self) -> Result<()> {
+        self.route_exhausted_machines().await?;
+        self.route_outage_bound().await
+    }
+    async fn route_outage_bound(&self) -> Result<()> {
+        self.database.ensure_new_work()?;
+        let component = self.database.reconciliation_component();
+        let reached = self
+            .transaction(&component, |tx| {
+                Box::pin(async move {
+                    let rows = tx
+                        .rows(
+                            "SELECT machine_id::text,tenant_id FROM provisiond.outage_bound_machines
+                             ORDER BY deadline,machine_id",
+                            &[],
+                        )
+                        .await?;
+                    Ok(rows
+                        .iter()
+                        .map(|row| (row.get(0), row.get(1)))
+                        .collect::<Vec<(String, String)>>())
+                })
+            })
+            .await?;
+        for (machine, tenant) in reached {
+            let id = machine.clone();
+            let routed = self
+                .transaction(&component, move |tx| {
+                    let (machine, tenant) = (machine.clone(), tenant.clone());
+                    Box::pin(async move { tx.route_outage_bound(&machine, &tenant).await })
+                })
+                .await?;
+            if routed {
+                component.trace(json!({"event":"outage_bound_machine_routed","machine":id}));
+            }
+        }
+        Ok(())
+    }
+    async fn route_exhausted_machines(&self) -> Result<()> {
         self.database.ensure_new_work()?;
         let component = self.database.reconciliation_component();
         let exhausted = self

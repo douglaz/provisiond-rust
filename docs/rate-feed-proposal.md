@@ -1,6 +1,9 @@
 # Rate-feed proposal (for sign-off; nothing is built)
 
-**Status:** proposal only. No code, configuration or dependency in this repository implements it.
+**Status:** proposal only. No code, configuration or dependency in this repository implements it. The
+rules it relies on (the window, the quorum, the outage and its bound) are built against a simulator with
+stated parameters and none of the numbers below
+([D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate)).
 The owner signs off, amends or rejects it before any ingestion work starts.
 
 ## Problem

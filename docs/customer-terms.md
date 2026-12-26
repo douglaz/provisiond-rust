@@ -10,13 +10,22 @@ The operator who sells machines publishes them with the rest of the terms.
   it. Deleting it early returns what was not used.
 - **When the runway ends, the machine is cancelled and its disk is destroyed with it.** There is no
   grace period after that and no copy of the disk is kept. Nothing is sent as a warning.
-  `runway_until` in the machine view is the date, and it moves when the exchange rate moves.
+  `runway_until` in the machine view is the date. It is worked out again at least once every
+  re-derivation interval the operator states, so it moves when the exchange rate moves: a higher rate
+  brings it closer.
 - **Extending in time keeps the machine.** Once a cancellation has committed, an extension is refused
   and no balance is taken.
 - **While there is no exchange rate for the machine's currency,** use is not charged, now or later.
   A machine whose runway ends in that time is not cancelled then: the cancellation waits for the rate
   to return and is decided at the new rate. Extensions and purchases are refused until it returns.
   You can still delete the machine.
+- **That time has a limit, and at the limit the machine is cancelled and its disk destroyed, however
+  much runway it has.** Nothing you pay prevents it, because extensions are refused until a rate
+  returns. The limit is `max_rate_outage_seconds` in each offer. It is the operator's current limit
+  and not a term of the purchase: it can change, also during an outage. While there is no rate,
+  `rate_outage_deadline` in the machine view is the instant the limit is reached. It is `null` while
+  there is a rate, and it goes back to `null` if a rate returns first.
 
-A limit on how long that wait can last is required ([LDG-64](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1541)) and is not built yet. When it is, a machine that
-reaches the limit is cancelled without a rate, and this page must say so with the number.
+The operator who publishes these terms states the number behind `max_rate_outage_seconds`
+([LDG-64](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1541)) and the
+re-derivation interval. The software has no default for either.

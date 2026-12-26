@@ -105,6 +105,34 @@ class MeteringJourneyTests(unittest.TestCase):
             self.check_books(before, final)
             self.assertEqual(mark(final), at(final['machine']['meter_stopped_at']))
 
+    def test_two_postings_of_one_subject_open_one_outage(self):
+        """CNF-99, STO-37: a tick and the exit's posting both start with no rate and no row of the machine."""
+        with metering_workflow() as w:
+            tenant, op, machine = buy(w, 'two-postings')
+            w.stop_engine()
+            set_cadence(w, 3600)
+            before = rewind(w, op, 30)
+            hold = w.h.root / 'provider/hold-delete'
+            hold.touch()
+            w.start_engine()
+            delete = deletion(w, tenant, machine, 'two-postings-delete')
+            eventually(lambda: any(e['stage'] == 'request_held' and e.get('path') == '/delete'
+                                   for e in w.external()['events']))
+            w.h.sql("UPDATE provisiond.rates SET available=false WHERE currency='USD'")
+            started = at(w.h.sql("SELECT to_json(provisiond.rate_outage_start('USD',clock_timestamp()))#>>'{}'"))
+            with tenant_lock(w, tenant) as waiting:
+                set_cadence(w, 1)
+                eventually(lambda: waiting() == 1)
+                hold.unlink()
+                eventually(lambda: waiting() == 2)
+                self.assertEqual(operation_state(w, op)['deficiencies'], [])
+            w.wait_status(delete, 'succeeded')
+            final = operation_state(w, delete)
+            (row,) = final['deficiencies']
+            self.assertEqual([at(row[k]) for k in ('absorbed_from', 'absorbed_until')], [started, at(final['machine']['meter_stopped_at'])])
+            self.assertEqual(mark(final), at(row['absorbed_until']))
+            self.check_books(before, final, unbilled=seconds(started, mark(final)))
+
     def test_one_subject_never_stops_another(self):
         with metering_workflow() as w:
             spent, broken, healthy = [buy(w, key) for key in ('spent', 'broken', 'healthy')]

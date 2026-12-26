@@ -17,7 +17,7 @@ RELEASE_HISTORY = [
     [1, 1], [2, 2], [3, 3], [4, 4], [5, 5],
     [6, 5], [7, 5], [8, 5], [9, 5], [10, 5],
     [11, 5], [12, 5], [13, 5], [14, 5], [15, 5],
-    [16, 5], [17, 5], [18, 5], [19, 5],
+    [16, 5], [17, 5], [18, 5], [19, 5], [20, 5],
 ]
 RELEASE_VERSION, RELEASE_SEMANTICS = RELEASE_HISTORY[-1]
 
@@ -60,14 +60,22 @@ def offline_migration(h):
         if login:h.sql('ALTER ROLE app LOGIN')
 
 
+def rate_fixture(h):
+    """Install the tests' rate input on a schema that has the accepted observations and not yet the input."""
+    if h.sql("SELECT to_regclass('provisiond.rate_source_exclusions') IS NOT NULL AND to_regclass('provisiond.rates') IS NULL")=='t':
+        h.sql(Path(__file__).with_name('rate_fixture.sql').read_text())
+
+
 def binary(h,name,*args,role='app',ok=True,defect=None,offline=True):
     old=h.env
     h.env=dict(old,**environment(h,role,defect),**(engine_profile(h) if name=='engine' else {}))
     try:
         with offline_migration(h) if name=='migrate' and offline else nullcontext():
-            return h.run([str(h.target/'debug'/name),*args],ok=ok,timeout=12)
+            result=h.run([str(h.target/'debug'/name),*args],ok=ok,timeout=12)
     finally:
         h.env=old
+    if name=='migrate':rate_fixture(h)
+    return result
 
 
 def charge(sats):
@@ -356,6 +364,7 @@ def core_scenarios(h,case=None,defect=None):
     if case=='queued_claim_pool': ownership.queued_claim(h,defect,only='pool')
     if case in (None,'money'): money(h,defect)
     if case in (None,'claims'):
+        claim_turns(h)
         claims(h,defect)
         settlement_loss(h)
         claim_loss(h)
@@ -391,6 +400,20 @@ def enqueue(h,tenant,key,**kwargs):
         assert 'whole pool checkout deadline' in result['error'],result
         h.event('fixture_admission_checkout_refused',attempt=attempt+1,request_replay=True,checkout_ms=250,engine_startup_repeated=False)
     raise AssertionError('fixture admission never acknowledged after three API requests')
+
+
+def claim_turns(h):
+    """SEC-31, OPS-24: an attempt that is deferred again and again takes its turn behind another tenant's."""
+    empty_queue(h)
+    waiting,later=(enqueue(h,name,name,resource=True,offer=name) for name in ('turns-waiting','turns-later'))
+    p=core_probe(h);p.command('engine_start');order=[]
+    for _ in range(4):
+        claim=p.command('claim')['value'];order.append(claim['id'])
+        assert command(p,'defer',claim)['value']['affected']
+        eventually(lambda:h.sql("SELECT count(*) FROM provisiond.operations WHERE status='queued' AND available_at<=clock_timestamp()")=='2')
+    p.finish()
+    assert order==[waiting,later]*2, 'SEC-31: an older waiting operation must not keep a later one from being claimed'
+    h.results.append(dict(test='claims-take-turns',result='pass'))
 
 
 def claims(h,defect=None):
