@@ -291,16 +291,7 @@ impl Transaction {
             self.rows("INSERT INTO provisiond.commitments(tenant_id,machine_id,operation_id,reserved_sats,state) VALUES($1,$2::text::uuid,$3::text::uuid,$4,'open') RETURNING id",&[&tenant,&machine,&id,&floor]).await?;
         } else {
             let basis = &summary["offer"]["accepted_terms"]["rate"];
-            let native = pricing::minor(
-                offer["recurring_price"].as_str().context("price")?,
-                basis["minor_scale"].as_u64().context("precision")? as u32,
-            )?;
-            let wind = pricing::wind_seconds(&descriptor)?;
-            let period = offer["period_seconds"].as_i64().context("period")?;
-            let cost = i64::try_from(
-                (i128::from(native) * i128::from(wind) + i128::from(period) - 1)
-                    / i128::from(period),
-            )?;
+            let cost = pricing::wind_down_native(offer, &descriptor, basis)?;
             self.rows("INSERT INTO provisiond.operator_deficiencies(provider_account,machine_id,subject_kind,subject_id,absorbed_seconds,operation_id,cause,native_minor,currency,clamped_sats,rate_num,rate_den,idempotency_key) SELECT $1,$2::text::uuid,'machine',$2::text::uuid,0,$3::text::uuid,'late_attach_cleanup',$4::bigint,$5,NULL,(value->>'rate_num')::bigint,(value->>'rate_den')::bigint,$6 FROM (VALUES(1)) one(n) LEFT JOIN provisiond.current_rates ON currency=$5 AND available ON CONFLICT(idempotency_key) DO NOTHING RETURNING id",&[&account,&machine,&id,&cost,&offer["currency"].as_str(),&format!("late_attach_cleanup:{id}")]).await?;
         }
         self.enqueue_cleanup(&machine, "late_attach_cleanup")

@@ -9,9 +9,7 @@ pub(in crate::engine) fn engine_offer(offer: Offer, descriptor: &Value) -> Value
     };
     let monthly = offer.recurring_period == "month"
         && offer.setup_fee == "0"
-        && scale.is_some_and(|scale| {
-            crate::pricing::minor(&offer.recurring_price, scale).is_ok_and(|price| price > 0)
-        });
+        && scale.is_some_and(|scale| crate::pricing::positive(&offer.recurring_price, scale));
     let mut mapped = json!(offer);
     mapped["attachments"] = json!([]);
     mapped["period_seconds"] = json!(offer.billing_unit_seconds);

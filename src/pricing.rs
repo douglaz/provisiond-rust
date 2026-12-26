@@ -40,7 +40,9 @@ impl Q {
         Ok(x)
     }
 }
-pub fn minor(s: &str, scale: u32) -> Result<i64> {
+/// LDG-23, CNF-104: the one reader of a provider price string. It is private, so a caller outside this
+/// module gets a customer price only from [`rates`], through one of the functions below.
+fn minor(s: &str, scale: u32) -> Result<i64> {
     ensure!(
         scale <= BTC_SCALE && !s.is_empty(),
         "unsupported native precision"
@@ -618,6 +620,38 @@ impl Rates {
         let rate = self.convert(self.customer)?;
         Ok((i64::try_from(rate.n)?, i64::try_from(rate.d)?))
     }
+}
+
+/// Whether a driver's price string is an exact amount above zero.
+pub(crate) fn positive(price: &str, scale: u32) -> bool {
+    minor(price, scale).is_ok_and(|price| price > 0)
+}
+
+/// The provider's own setup fee and first billing unit in minor units, before any margin.
+pub(crate) fn native_charges(offer: &Value, rate: &Value) -> Result<(i64, i64)> {
+    let scale = u32::try_from(rate["minor_scale"].as_u64().context("native precision")?)?;
+    let price = |value: &Value| minor(value.as_str().context("native price")?, scale);
+    let unit = &offer["billing_unit"];
+    let period = offer["period_seconds"].as_i64().filter(|n| *n > 0);
+    let period = i128::from(period.context("native period")?);
+    let seconds = unit["seconds"].as_i64().filter(|n| *n >= 0);
+    let elapsed = i128::from(price(&offer["recurring_price"])?)
+        * i128::from(seconds.context("billing duration")?);
+    let floor = match &unit["native_floor"] {
+        Value::Null => 0,
+        floor => price(floor)?,
+    };
+    let unit = i64::try_from(((elapsed + period - 1) / period).max(floor.into()))?;
+    Ok((price(&offer["setup_fee"])?, unit))
+}
+
+/// What the provider charges the operator for the wind-down, in minor units, before any margin.
+pub(crate) fn wind_down_native(o: &Value, d: &Value, basis: &Value) -> Result<i64> {
+    let scale = basis["minor_scale"].as_u64().context("precision")? as u32;
+    let native = minor(o["recurring_price"].as_str().context("price")?, scale)?;
+    let period = i128::from(o["period_seconds"].as_i64().context("period")?);
+    let cost = i128::from(native) * i128::from(wind_seconds(d)?) + period - 1;
+    Ok(i64::try_from(cost / period)?)
 }
 
 /// OPS-36: price only the wind-down floor against available balance.

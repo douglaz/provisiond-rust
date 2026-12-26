@@ -745,21 +745,6 @@ fn validate_admission_fields(
             },
         "accepted native currency/price/period"
     );
-    let scale = u32::try_from(rate["minor_scale"].as_u64().context("native precision")?)?;
-    let recurring = pricing::minor(
-        accepted["recurring_price"]
-            .as_str()
-            .context("recurring price")?,
-        scale,
-    )?;
-    let setup = pricing::minor(
-        accepted["setup_fee"].as_str().context("setup price")?,
-        scale,
-    )?;
-    let period = accepted["period_seconds"]
-        .as_i64()
-        .filter(|n| *n > 0)
-        .context("native period")?;
     let seconds = accepted["billing_unit"]["seconds"]
         .as_i64()
         .filter(|n| *n >= 0)
@@ -773,20 +758,13 @@ fn validate_admission_fields(
             || accepted["billing_unit"]["native_floor"].is_string(),
         "accepted native floor"
     );
-    let floor = accepted["billing_unit"]["native_floor"]
-        .as_str()
-        .map(|v| pricing::minor(v, scale))
-        .transpose()?
-        .unwrap_or(0);
+    let (setup, unit_native) = pricing::native_charges(accepted, rate)?;
     super::queue::validate_charge(&s["setup_fee"])?;
     ensure!(
         s["setup_fee"]["currency"] == accepted["currency"]
             && s["setup_fee"]["native_minor"].as_i64() == Some(setup),
         "accepted setup evidence"
     );
-    let unit_native =
-        (i128::from(recurring) * i128::from(seconds) + i128::from(period) - 1) / i128::from(period);
-    let unit_native = i64::try_from(unit_native.max(floor.into()))?;
     ensure!(
         s.get("first_unit").is_some() == (unit_native > 0),
         "first-unit presence"
