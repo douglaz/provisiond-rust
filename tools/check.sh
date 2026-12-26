@@ -26,9 +26,13 @@ for expected, rel in rows:
     assert actual == expected, f"lean/{rel}: expected {expected}, got {actual}"
 PY
 
+# OVR-9/10a, D-131: the module edges, read from the source.
+python3 -B tools/boundary.py
 cargo fmt --all --check
 # The guard crate must also build alone, without features another workspace member turns on.
 cargo check -p provisiond-guard-ffi --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+# The same edges, refused by the compiler.
+python3 -B tools/boundary_compile.py
 cargo test --workspace --all-targets --all-features --locked
 echo "check.sh: all checks passed"
