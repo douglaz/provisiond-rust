@@ -324,6 +324,7 @@ RATED, LOST, PAST_BOUND = [(1000, 10)], [(400, 10), (300, None)], [(1000, 10), (
 
 class Arm:
     """One machine priced in a currency of its own, and the cancellation that ends it or does not."""
+    fence = None
 
     def __init__(self, w, name, currency, machine, tenant):
         self.w, self.name, self.currency, self.machine, self.tenant = w, name, currency, machine, tenant
@@ -354,6 +355,11 @@ class Arm:
         self.op = eventually(lambda: cancellations(self.w, self.machine))[-1]
         return self.op
 
+    def fenced(self):
+        """A machine that came back from a restore with this attempt's fence on it."""
+        self.fence = self.state()['episodes'][0]['id']
+        self.w.h.sql(f"UPDATE provisiond.machines SET destroy_committed='{self.fence}' WHERE id='{self.machine}'")
+
     def state(self):
         from w6 import operation_state
         return operation_state(self.w, self.op)
@@ -362,13 +368,13 @@ class Arm:
         return [e['decision'] for e in self.w.events('engine', 'delete_decision') if e['operation'] == self.op]
 
     def waits(self, decision):
-        """OPS-41 steps 3 and 4: queued again after a short delay, with no fence, provider call or settlement."""
+        """OPS-41 steps 3 and 4: queued again after a short delay, with no new fence, provider call or settlement."""
         seen = len(self.decisions())
         eventually(lambda: self.decisions()[seen:].count(decision) >= 2)
         assert set(self.decisions()[seen:]) == {decision}, (self.name, self.decisions())
         state = self.state()
         assert state['operation']['status'] in ('queued', 'running') and state['operation']['write_started_at'] is None, (self.name, state)
-        assert state['machine']['destroy_committed'] is None and not external(self.w, self.op), (self.name, state)
+        assert state['machine']['destroy_committed'] == self.fence and not external(self.w, self.op), (self.name, state)
         assert [e['state'] for e in state['episodes']] == ['attempting'], (self.name, state)
         delay = at(state['operation']['available_at']) - at(state['operation']['updated_at'])
         assert state['operation']['status'] == 'running' or delay <= timedelta(seconds=1.1), (self.name, delay)
@@ -617,6 +623,9 @@ GRACE = dict(
     flapped_done=('cancelled', [(1500, None), (1000, 10), (850, None), (200, 10)]),
     returned_funded=('deferred', [(1900, None), (100, 10)]),
     returned_cut=('deferred', [(1900, None), (100, 5000)]),
+    # OPS-41 step 2: an operator's retry of its own fence needs no funding test, so no paused grace.
+    fenced=('deferred', [(1900, None), (100, 10)]),
+    retried=('cancelled', [(1900, None), (100, 10)]),
     # The outage passed the maximum of 7200 seconds, and this grace was never spent.
     bound=('cancelled', [(8000, None)]),
     suspended_rated=('deferred', [(1900, None), (100, 10)]),
@@ -647,8 +656,13 @@ def grace(w):
                     derivation_gap,steps_completed,grace_ends_at) VALUES(gen_random_uuid(),false,clock_timestamp()-interval '1 hour','fixture:unknown-loss-endpoints',
                     '{"loss_endpoints":"unknown"}',600,10000,3,clock_timestamp()-interval '1200 seconds')""")
                 incident = h.sql('SELECT to_jsonb(r) FROM provisiond.recovery_incidents r')
+                h.sql(f"UPDATE provisiond.operations SET requested_by='operator',system_reason=NULL WHERE id='{a['retried'].op}'")
+                for name in ('fenced', 'retried'):
+                    a[name].fenced()
+                    error = w.request('POST', f'/v1/machines/{a[name].machine}/actions/extend-runway', dict(additional_seconds=3600), tenant, f'grace-{name}', status=409)
+                    assert error['error']['details']['reason'] == 'cancellation_committed', error
             for name, (decision, _) in GRACE.items():
-                a[name].cancelled() if decision == 'cancelled' else a[name].waits(decision)
+                a[name].cancelled(None if name == 'retried' else 'exhausted') if decision == 'cancelled' else a[name].waits(decision)
 
             # Before the interval completes: an extension, a price cut, and a suspension that joins.
             w.request('POST', f"/v1/machines/{a['returned_funded'].machine}/actions/extend-runway", dict(additional_seconds=3600), tenant, 'grace-extend')

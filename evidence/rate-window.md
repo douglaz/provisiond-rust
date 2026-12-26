@@ -65,7 +65,7 @@ reason a case may move a stored history back in time instead of waiting.
 | New routing after the bound | `w7_close_outage`, `routed` |
 | No return through disposition | `w7_close_outage`: close is refused before disposition, and while one machine is left. A refused provider call leaves its machine fenced, and that is enough. Then the close succeeds with the grace unspent. |
 | The bound while the grace is unfinished; a deadline before the original end | `bound`; `w6_late_no_rate`, `restore` |
-| An inherited fence | `w7_grace`; [CNF-307](periodic-metering.md#cnf-307) refuses its extension |
+| The rate returns with an inherited fence: the extension is refused, and a retry observes its grace | `w6_outage_grace`, `fenced` and `retried`: both extensions are refused `cancellation_committed`. The system's attempt waits with its fence unchanged while the grace is unspent. An operator's retry of that fence is past the restore's end and proceeds (OPS-41 step 2). `w7_grace`: before that end a retry waits for it. |
 
 ## CNF-275
 
