@@ -640,13 +640,15 @@ def retained_checkouts(w):
     from harness import eventually
     from scenarios import pause_standby,resume_standby
     from w4_regressions import funded
-    from workflow import commit_owner, http
+    from workflow import BALANCE_READ, commit_owner, http
     h=w.h;t=funded(w,'w5-retained');body=w.create_body(t);key='w5-retained-key';correlation='w5-retained'
     # D-93 reserves one request slot in each pool alongside periodic slots.
     # Establish a checked read connection before the pause. Any checked session
     # can serve the later read while the sent write retains its request slot.
     w.request('GET','/v1/balance',tenant=t)
+    held_before = len(events(w.api, 'funding_held'))
     hold=w.control/'hold-funding';hold.touch()
+    eventually(lambda: len(events(w.api, 'funding_held')) > held_before)
     cancel=w.control/'cancel-disconnected';cancel.touch()
     gate=h.proxy.arm('store COMMIT','send');conn=None;paused=False
     try:
@@ -682,7 +684,8 @@ def retained_checkouts(w):
                 # A periodic actor may briefly own an established read session.
                 return False
             assert code==200, (code,value)
-            actual=[e['session'] for e in h.events[marker:] if e['event']=='bytes_transmitted' and e.get('query','').startswith("SELECT jsonb_build_object('balance_sats'")]
+            actual = [e['session'] for e in h.events[marker:]
+                      if e['event'] == 'bytes_transmitted' and BALANCE_READ in e.get('query', '')]
             assert len(actual)==1 and actual[0] in admitted_sessions, (
                 'CNF-296 read must use an established checked physical session')
             return actual[0]

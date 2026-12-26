@@ -9,7 +9,7 @@ statements the proxy saw, the rows they changed and the lines the processes prin
 import concurrent.futures
 import time
 import uuid
-from workflow import http
+from workflow import BALANCE_READ, http
 from core import core_probe
 from w4_regressions import funded
 from w4_round2 import api_events
@@ -20,7 +20,6 @@ HOUSEKEEPING_WRITE = "DELETE FROM provisiond.tenants WHERE id=$1 AND status='pen
 HOUSEKEEPING_FREEZE_READ = "SELECT jsonb_build_object('legacy'"
 HOUSEKEEPING_PROBE_READ = 'SELECT to_json(EXISTS(SELECT 1 FROM provisiond.enrolments'
 FUNDING_READ = 'h.solvency_halt'
-BALANCE_READ = "SELECT jsonb_build_object('balance_sats'"
 RECONCILIATION_FIRST = "mutation_wait_ended_at IS NULL ORDER BY tenant_id,id"
 
 

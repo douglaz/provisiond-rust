@@ -10,13 +10,7 @@ pub(crate) use super::payables::FACTS;
 
 pub(crate) async fn check(tx: &mut Transaction, facts: &Value) -> Result<Option<Value>> {
     let Some(held) = facts["holdings"]["held_sats"].as_i64() else {
-        if facts["halt"] == false {
-            tx.rows(
-                "UPDATE provisiond.funding_health SET solvency_halt=true WHERE singleton",
-                &[],
-            )
-            .await?;
-        }
+        // LDG-40: an incomplete check preserves the stored verdict.
         return Ok(Some(
             json!({"name":"holdings_unavailable","subject":"deployment","details":{}}),
         ));

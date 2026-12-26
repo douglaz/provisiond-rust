@@ -142,29 +142,55 @@ class SolvencyJourneyTests(unittest.TestCase):
     def test_read_only_holdings(self):
         """CNF-126/134: both rails without a spending key, under both encumbrance treatments."""
         with solvency_workflow() as w:
-            funded(w, 'holdings', 100)
+            tenant = funded(w, 'holdings', 100)
+            rail = w.h.ports[6]
             legs = dict(channels=dict(local_sats=90, encumbered_sats=40, remote_sats=500),
                         outputs=[dict(amount_sats=40, confirmations=2),
                                  dict(amount_sats=500, confirmations=0)])
-            http(w.h.ports[6], 'POST', '/control', dict(holdings=legs))
-            for treatment, counted in (('face_value', 130), ('exclude_encumbered', 90)):
+
+            def report(holdings):
+                http(rail, 'POST', '/control', dict(holdings=holdings))
+
+            def alarm_count():
+                return len(alarms(w, 'holdings_unavailable'))
+
+            def recovered():
+                return w.h.sql("SELECT count(*) FROM provisiond.alarm_episodes "
+                               "WHERE name='holdings_unavailable'") == '0'
+
+            report(legs)
+            for treatment, counted, verdict in (('face_value', 130, 'f'), ('exclude_encumbered', 90, 't')):
                 w.stop_engine()
                 w.restart_api(dict(PARAMETERS, channel_balance_treatment=treatment))
                 self.assertEqual(read(w)['coverage']['held_sats'], counted)
                 w.start_engine()
                 eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) >= 2)
-                self.assertEqual(w.h.sql(HALT), 't' if counted == 90 else 'f')
-            http(w.h.ports[6], 'POST', '/control', dict(holdings=dict(legs, channels=None)))
-            eventually(lambda: alarms(w, 'holdings_unavailable'))
-            self.assertFalse(read(w)['coverage']['complete'])
-            self.assertEqual(w.h.sql(HALT), 't')
-            http(w.h.ports[6], 'POST', '/control', dict(holdings=dict(
-                legs, outputs=[dict(amount_sats=100, confirmations=2)])))
-            eventually(lambda: w.h.sql(HALT) == 'f')
-            w.stop_api()
-            w.h.sql("UPDATE provisiond.holdings_observation SET read_at=read_at-interval '1 minute'")
-            eventually(lambda: w.h.sql(HALT) == 't')
-            w.launch_api()
+                self.assertEqual(w.h.sql(HALT), verdict)
+                deposit = mint(w, tenant, 'missing-holdings') if verdict == 'f' else None
+                # LDG-40: losing a leg or aging out the pair leaves either verdict in force.
+                before = alarm_count()
+                report(dict(legs, channels=None))
+                eventually(lambda: alarm_count() > before)
+                self.assertFalse(read(w)['coverage']['complete'])
+                self.assertEqual(w.h.sql(HALT), verdict)
+                report(legs)
+                eventually(recovered)
+
+                before = alarm_count()
+                w.stop_api()
+                eventually(lambda: alarm_count() > before)
+                self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.current_holdings"), '0')
+                self.assertEqual(w.h.sql(HALT), verdict)
+                w.launch_api()
+                eventually(recovered)
+                if deposit:
+                    view = w.request('GET', '/v1/deposits/' + deposit['id'], tenant=tenant)
+                    self.assertFalse(view['lightning']['cancelled'])
+                    invoice = deposit['lightning']['invoice']
+                    self.assertFalse(any(event['stage'] == 'cancel_requested' and
+                                         event.get('destination') == invoice
+                                         for event in http(rail, 'GET', '/inspect')['events']))
+            report(dict(legs, outputs=[dict(amount_sats=100, confirmations=2)]))
             eventually(lambda: w.h.sql(HALT) == 'f')
 
     def test_payable_floors_payment_and_omission(self):

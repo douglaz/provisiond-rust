@@ -10,7 +10,7 @@ clause that remains open.
 |---|---|
 | Count local channel balances and confirmed watch-only outputs together | Pass in `test_read_only_holdings`. The 90-sat local channel balance and 40-sat confirmed output give 130. Remote channel funds and an unconfirmed output contribute zero. |
 | Follow the stated treatment of encumbrance | Pass in the same case. The 40-sat encumbrance counts at face value and contributes zero under `exclude_encumbered`. The resulting 90 sats fail coverage. |
-| Avoid clearing a halt with old or unavailable holdings | Pass in the same case with a refused channel read, an aged observation, and recovery from both. |
+| Preserve the stored verdict with old or unavailable holdings | Pass in the same case. A refused channel read and a stopped funding API each raise an alarm with either verdict in force. An unsettled invoice stays payable while the passing verdict is preserved. A complete check clears a computed halt after enough current holdings return. |
 
 ## CNF-134
 

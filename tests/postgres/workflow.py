@@ -13,6 +13,8 @@ from core import environment, binary
 from scenarios import prepare
 from harness import LOOPBACK, eventually
 
+BALANCE_READ = "jsonb_build_object('balance_sats'"
+
 # LDG-61: most cases state no source and set the rate through the harness's input (rate_fixture.sql).
 RATES=dict(sources=[],staleness_seconds=3600,deviation_band_bps=500,cadence_seconds=300,
  currencies=dict(USD=dict(window_seconds=86400,quorum=3,minor_scale=2,haircut_bps=0)))
@@ -854,7 +856,7 @@ def overload(w,t):
         w.h.event('old_key_first_reply_lost',operation=op,observed_http_status=failed_status)
         # Saturate the read checkout used by authentication/receipt discovery only
         # after the first caller has observed its lost acknowledgement.
-        read_gate=w.h.proxy.arm("SELECT jsonb_build_object('balance_sats'",'reply')
+        read_gate=w.h.proxy.arm(BALANCE_READ,'reply')
         reading=pool.submit(http,w.h.ports[4],'GET','/v1/balance',None,t['spending_token'])
         read_gate.wait()
         snapshot_sql=f"SELECT jsonb_build_object('operations',(SELECT count(*) FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}'),'commitments',(SELECT count(*) FROM provisiond.commitments WHERE tenant_id='{t['tenant_id']}'),'receipts',(SELECT count(*) FROM provisiond.idempotency_records WHERE scope_id='{t['tenant_id']}'),'reserved',(SELECT sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id='{t['tenant_id']}'),'money',(SELECT sum(amount_sats) FROM provisiond.ledger_entries WHERE tenant_id='{t['tenant_id']}'))::text"

@@ -90,10 +90,10 @@ The operator listener records provider invoices, payments and voids and reads ea
 account's billing: derived balance, accrual by UTC month, deployment headroom, and every
 retained pay-first order's attribution. An explicit `channel_balance_treatment` in the local
 profile enables the holdings check. The API funding side reads the simulator's local channel
-balances and watch-only outputs. The engine sets the stored halt on a shortfall or unavailable
-holdings. The check includes LDG-76's forward stress term for each account declared `bitcoin_direct`.
-Only a complete passing check on current holdings lifts the halt. An incomplete rate or stress
-leg can leave the previous verdict in force. See [D-133](decisions.md#d-133-observed-holdings-for-the-local-solvency-check)
+balances and watch-only outputs. A computed shortfall sets the stored halt. Unavailable holdings
+raise an alarm and preserve the stored verdict. The check includes LDG-76's forward stress term
+for each account declared `bitcoin_direct`. Only a complete passing check on current holdings
+lifts the halt. See [D-133](decisions.md#d-133-observed-holdings-for-the-local-solvency-check)
 and [D-124](decisions.md#d-124-allowed-repeats-and-the-forward-stress-term).
 The simulator listing and create gate require a billing unit, traffic bound and cancellation
 bound from the offer or descriptor. The LNVPS driver reports calendar-month units under PRV-51.

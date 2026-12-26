@@ -8780,9 +8780,9 @@ because force-closed channels return funds on a timelock. The profile's existing
 confirmation depth determines which watch-only outputs count.
 
 A failed or invalid read clears the observation. A pair older than the two-second read
-deadline is unavailable. The engine records an unavailable-input alarm and halts on a
-missing pair in an enabled profile. A fresh shortfall halts, and only a fresh, complete,
-passing calculation can lift a halt. The billing read derives coverage using the same
+deadline is unavailable. The engine records an unavailable-input alarm and preserves the
+stored verdict under LDG-40. A computed shortfall starts a halt. A complete passing check
+on current holdings lifts it. The billing read derives coverage using the same
 fresh observation. The engine checks on its existing resolution loop. The transport
 deadline bounds the age of the input. The check's cadence remains open in `pv-rkf3`.
 
