@@ -3,7 +3,8 @@
 Stage served is M16d of P1. The clause tables refer to the
 [pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
 
-The [manifest](runs/m16d-batch4/manifest.json) records 49 passing scenarios on clean commit
+The [current recording](runs/m16e-rate-window/manifest.json) repeats every scenario of this page. The
+manifest in commit `7a5b4b8` records 49 passing scenarios on clean commit
 `713ec74919d9e8bbf51dd2a8fff48a4ff62bf0a4`: the 41 of the previous recording, repeated because one
 manifest covers all whole items, and eight more. The run started at `2026-12-25T19:40:27Z` and finished
 at `2026-12-25T20:20:13Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is

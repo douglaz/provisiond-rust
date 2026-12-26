@@ -4,7 +4,12 @@ Stage served is M16e of P1, part 2. The clause tables refer to the
 [pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
 The choices are in [D-130](../docs/decisions.md#d-130-the-rate-window-and-time-without-a-rate).
 
-The recording is made on the commit that declares these items. The commit after it links it here.
+The [manifest](runs/m16e-rate-window/manifest.json) records 59 passing scenarios on clean commit
+`967013e8758d98451bd53e9d1a0bc68877315ec7`: the 49 of the previous recording, repeated because one
+manifest covers all whole items, and ten more. The run started at `2026-12-26T05:39:25Z` and finished
+at `2026-12-26T06:23:38Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
+`494dce3a81f9a769c69c37cbfde83898909a3d5f5045e41bae90bf533f17117a`. The previous recording is
+in commit `7a5b4b8`.
 
 CNF-99, CNF-218, CNF-308 and CNF-319 are new as whole items. CNF-275 is partial: its last clause has no
 code to run.
@@ -66,6 +71,10 @@ reason a case may move a stored history back in time instead of waiting.
 | No return through disposition | `w7_close_outage`: close is refused before disposition, and while one machine is left. A refused provider call leaves its machine fenced, and that is enough. Then the close succeeds with the grace unspent. |
 | The bound while the grace is unfinished; a deadline before the original end | `bound`; `w6_late_no_rate`, `restore` |
 | The rate returns with an inherited fence: the extension is refused, and a retry observes its grace | `w6_outage_grace`, `fenced` and `retried`: both extensions are refused `cancellation_committed`. The system's attempt waits with its fence unchanged while the grace is unspent. An operator's retry of that fence is past the restore's end and proceeds (OPS-41 step 2). `w7_grace`: before that end a retry waits for it. |
+
+A pay-first machine is outside the bound, because its period is paid.
+`test_internal_pilot_eur_keep_retains_runway` ages its currency's outage past the bound. The machine gets
+no cancellation and no deadline, and no alarm is raised.
 
 ## CNF-275
 
