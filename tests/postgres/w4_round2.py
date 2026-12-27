@@ -14,7 +14,8 @@ from workflow import http
 
 
 def actual_credit(w, over=False):
-    # CNF-116/117: intent stays 120, while the trusted final value differs.
+    # CNF-116/117: intent stays 120, while the trusted final value differs. A Lightning node settles
+    # no invoice for less than its amount, so the underpayment arrives on the chain.
     t=w.enrol();key='observed-over' if over else 'observed-under'
     d=w.request('POST','/v1/deposits',{'amount_sats':120},t,key)
     amount=121 if over else 41
@@ -23,14 +24,18 @@ def actual_credit(w, over=False):
     ln=dict(rail='lightning',destination=d['lightning']['invoice'],payment_hash=payment_hash,
             amount_sats=amount,settled=True,preimage_known=True,
             settled_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()))
+    if not over:
+        assert w.settlement(ln)[1]=={'refused':'simulator invoice is not payable'}
+        ln=dict(rail='onchain',destination=d['onchain']['address'],txid=hashlib.sha256(b'first').hexdigest(),
+                vout=1,confirmations=2,amount_sats=amount,settled_at=ln['settled_at'])
     before=len(w.events('api','rail_credit_retry_pending'))
     w.settlement(ln)
     eventually(lambda:w.h.sql(f"SELECT count(*) FROM provisiond.payments WHERE deposit_id='{d['id']}'")=='1'
                or len(w.events('api','rail_credit_retry_pending'))>before)
     detail=w.request('GET','/v1/deposits/'+d['id'],tenant=t)
-    w.h.event('actual_lightning_value_observed',requested_sats=120,settled_sats=amount,
+    w.h.event('actual_received_value_observed',rail=ln['rail'],requested_sats=120,settled_sats=amount,
               credited_sats=detail['credited_sats'],deposit=d['id'])
-    assert detail['credited_sats']==amount,'LDG-47 must credit the trusted Lightning '+('overpayment' if over else 'underpayment')
+    assert detail['credited_sats']==amount,'LDG-47 must credit the received '+('overpayment' if over else 'underpayment')
     w.processed(ln,True)
     assert detail['requested_sats']==120
     assert w.request('GET','/v1/enrol/'+t['handle'])=={'status':'active' if over else 'pending'}
@@ -55,7 +60,7 @@ def actual_credit(w, over=False):
     assert state==f'2:{total}:true'
     assert w.h.sql(f"SELECT count(*) FROM provisiond.ledger_entries WHERE deposit_id='{d['id']}'")=='2'
     w.h.event('actual_payment_atomic_replay_observed',case=key,deposit=d['id'],requested_sats=120,
-              lightning_sats=amount,onchain_sats=chain_amount,payments=2,credits=2,
+              first_sats=amount,first_rail=ln['rail'],second_sats=chain_amount,payments=2,credits=2,
               credited_sats=total,healthy_assignments=1,concurrent_replays=4)
     http(w.h.ports[6],'POST','/control',{'clear':True})
     w.h.results.append(dict(test='W4-'+key+'-credit',result='pass'))

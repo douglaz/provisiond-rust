@@ -201,7 +201,11 @@ def main():
                         if value.get('rail')=='lightning' and value.get('settled'):
                             expiry=int(value['destination'].rsplit('/',1)[1])
                             settled=calendar.timegm(time.strptime(value['settled_at'],'%Y-%m-%dT%H:%M:%SZ'))
-                            if value['destination'] in state['cancelled'] or settled>expiry:
+                            # As LND does: more than the invoice's amount settles it, less never does.
+                            # An invoice of an earlier release states no amount.
+                            _,_,stated=value['destination'].partition('/SATS/')
+                            short=stated and value['amount_sats']<int(stated.split('/')[0])
+                            if value['destination'] in state['cancelled'] or settled>expiry or short:
                                 self.reply({'refused':'simulator invoice is not payable'});return
                         retain_settlement(record('rail_observation',value=value))
                 self.reply({'ok':True});return

@@ -1,7 +1,11 @@
 //! Bounded HTTP transport for loopback services and the LNVPS provider.
 use crate::address::Address;
 use anyhow::{Context, Result, ensure};
-use rustls::pki_types::ServerName;
+use rustls::{
+    DigitallySignedStruct,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
+};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -36,6 +40,52 @@ fn tls_config(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
     )
 }
 
+/// SEC-48: the one certificate a configuration pins. No authority, name or date replaces it.
+#[derive(Debug)]
+struct Pinned {
+    certificate: CertificateDer<'static>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        presented: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if *presented == self.certificate {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::CertificateError::ApplicationVerificationFailure.into())
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.provider.signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, certificate, signature, algorithms)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.provider.signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, certificate, signature, algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 #[allow(
     deprecated,
     reason = "ring is required by the deployment toolchain and has no post-quantum algorithms"
@@ -44,7 +94,7 @@ pub(crate) fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-pub(crate) enum Endpoint {
+pub enum Endpoint {
     Loopback(SocketAddr),
     Https {
         host: String,
@@ -55,7 +105,7 @@ pub(crate) enum Endpoint {
 }
 
 impl Endpoint {
-    pub(crate) fn parse(base_url: &str) -> Result<Self> {
+    pub fn parse(base_url: &str) -> Result<Self> {
         Ok(match Address::parse(base_url)? {
             Address::Loopback(address) => Self::Loopback(address),
             Address::Https {
@@ -69,6 +119,28 @@ impl Endpoint {
                 tls: TLS.clone(),
             },
         })
+    }
+
+    /// An HTTPS server that is known by its certificate alone.
+    pub fn pinned(base_url: &str, certificate: &str) -> Result<Self> {
+        let mut endpoint = Self::parse(base_url)?;
+        let Self::Https { tls, .. } = &mut endpoint else {
+            anyhow::bail!("a pinned certificate needs an HTTPS URL");
+        };
+        let provider = tls_provider();
+        let certificate = CertificateDer::from_pem_slice(certificate.as_bytes())
+            .map_err(|_| anyhow::anyhow!("the pinned certificate is not one PEM certificate"))?;
+        *tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(Pinned {
+                    certificate,
+                    provider,
+                }))
+                .with_no_client_auth(),
+        );
+        Ok(endpoint)
     }
 
     pub(crate) fn authority(&self) -> String {
@@ -241,6 +313,131 @@ pub(crate) struct ProviderReply {
     pub status: Option<u16>,
     pub sent: bool,
     pub body: std::io::Result<Vec<u8>>,
+}
+
+/// One JSON exchange with a payment node. The status is `None` for a 404, and the body is empty
+/// for any other refusal: what a node says about a refusal is not used.
+pub async fn call_node(
+    endpoint: &Endpoint,
+    method: &str,
+    target: &str,
+    authorization: &[(String, String)],
+    body: Option<&Value>,
+    bound: Duration,
+) -> Result<(Option<u16>, Value)> {
+    let request = node_request(endpoint, method, target, authorization, body);
+    let deadline = Instant::now() + bound;
+    let reply = call_provider(endpoint, &request, deadline, false, None).await;
+    let bytes = reply.body.context("payment node call")?;
+    let value = if reply.status == Some(200) {
+        serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("the payment node's answer is not JSON"))?
+    } else {
+        Value::Null
+    };
+    Ok((reply.status, value))
+}
+
+fn node_request(
+    endpoint: &Endpoint,
+    method: &str,
+    target: &str,
+    authorization: &[(String, String)],
+    body: Option<&Value>,
+) -> Request {
+    let body = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
+    let mut headers: BTreeMap<_, _> = authorization.iter().cloned().collect();
+    headers.insert("Host".into(), endpoint.authority());
+    headers.insert("Content-Type".into(), "application/json".into());
+    headers.insert("Content-Length".into(), body.len().to_string());
+    headers.insert("Connection".into(), "close".into());
+    Request {
+        method: method.into(),
+        target: target.into(),
+        headers,
+        body,
+    }
+}
+
+/// A reply without an end: one JSON value on each line, as the node sends them.
+pub struct Lines {
+    stream: Box<dyn AsyncRead + Send + Sync + Unpin>,
+    buffer: Vec<u8>,
+    begun: bool,
+}
+
+impl Lines {
+    /// Sends the request. The node may not answer before its first line, so nothing is read here.
+    pub async fn open(
+        endpoint: &Endpoint,
+        target: &str,
+        authorization: &[(String, String)],
+        bound: Duration,
+    ) -> Result<Self> {
+        let Endpoint::Https {
+            host,
+            port,
+            server_name,
+            tls,
+        } = endpoint
+        else {
+            anyhow::bail!("a payment node's stream needs HTTPS");
+        };
+        let request = node_request(endpoint, "GET", target, authorization, None);
+        // HTTP/1.0: the lines arrive as they are, without chunks around them.
+        let mut head = format!("GET {} HTTP/1.0\r\n", request.target);
+        for (key, value) in &request.headers {
+            head.push_str(&format!("{key}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        tokio::time::timeout(bound, async {
+            let stream = TcpStream::connect((host.as_str(), *port)).await?;
+            let mut stream = tokio_rustls::TlsConnector::from(tls.clone())
+                .connect(server_name.clone(), stream)
+                .await?;
+            stream.write_all(head.as_bytes()).await?;
+            stream.flush().await?;
+            Ok(Self {
+                stream: Box::new(stream),
+                buffer: Vec::new(),
+                begun: false,
+            })
+        })
+        .await
+        .context("payment node stream deadline")?
+    }
+
+    /// The next value. A caller may drop the wait and call again: no byte is lost.
+    pub async fn next(&mut self) -> Result<Value> {
+        loop {
+            if !self.begun
+                && let Some(end) = self.buffer.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                ensure!(
+                    self.buffer.starts_with(b"HTTP/1.0 200 ")
+                        || self.buffer.starts_with(b"HTTP/1.1 200 "),
+                    "the payment node refused the stream"
+                );
+                self.buffer.drain(..end + 4);
+                self.begun = true;
+            }
+            if self.begun
+                && let Some(end) = self.buffer.iter().position(|b| *b == b'\n')
+            {
+                let line: Vec<_> = self.buffer.drain(..=end).collect();
+                return serde_json::from_slice(&line)
+                    .map_err(|_| anyhow::anyhow!("the payment node's stream is not JSON lines"));
+            }
+            ensure!(
+                self.buffer.len() as u64 <= MAX_BODY,
+                "payment node line too large"
+            );
+            let mut part = [0; 8192];
+            let read = self.stream.read(&mut part).await?;
+            ensure!(read > 0, "the payment node ended the stream");
+            self.buffer.extend_from_slice(&part[..read]);
+        }
+    }
 }
 
 /// PRV-5: preserve whether bytes left the client and the final status when known.
