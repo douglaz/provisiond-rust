@@ -129,7 +129,7 @@ def build():
     """The virtual machine, linked from `run/`, which also keeps it from being collected as garbage."""
     BUILT.parent.mkdir(exist_ok=True)
     started = time.monotonic()
-    code = subprocess.run(['nix', 'build', f'path:{FOLDER}', '--out-link', str(BUILT), *sys.argv[2:]]).returncode
+    code = subprocess.run(['nix', 'build', f'path:{FOLDER}', '--out-link', str(BUILT)]).returncode
     if code == 0:
         print(f'built in {time.monotonic()-started:.0f} s: {BUILT}')
     return code
@@ -138,5 +138,5 @@ def build():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('command', choices=['build'], help='build the virtual machine, or build it again after a change')
-    parser.parse_known_args()
+    parser.parse_args()
     sys.exit(build())
