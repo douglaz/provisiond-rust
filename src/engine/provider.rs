@@ -341,6 +341,9 @@ async fn lnvps_call(
             let entries: Vec<_> = page
                 .data
                 .into_iter()
+                // PRV-51: after a deletion the provider lists the unused time it credits as one more
+                // paid entry. That is no refund and no payment, so it is no evidence of either.
+                .filter(|payment| payment.payment_type.as_deref() != Some("Refund"))
                 .map(|payment| {
                     json!({
                         "id": payment.id, "expires": payment.expires, "paid": payment.is_paid,

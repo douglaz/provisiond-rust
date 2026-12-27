@@ -374,7 +374,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             if upstream.credential_refused:
                 status, data = 401, None
             upstream.requests[self.command, self.path, status] += 1
-            value = data if self.path.endswith('/payments') else dict(data=data)
+            value = (dict(error='fixture refusal') if status >= 400 else
+                     data if self.path.endswith('/payments') else dict(data=data))
             encoded = json.dumps(value).encode()
             try:
                 pause = getattr(upstream, 'pause_reply', None)
@@ -403,8 +404,12 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             if self.path == '/api/v1/subscriptions/1/payments':
                 upstream.before_payment_read()
                 payment = dict(id=payment_hash, subscription_id=1, expires=upstream.payment_expires or expires,
-                               is_paid=upstream.paid, data=dict(lightning=upstream.payment_lightning or encoded))
+                               payment_type='Purchase', is_paid=upstream.paid,
+                               data=dict(lightning=upstream.payment_lightning or encoded))
                 payments = [payment, *upstream.historical_payments] if upstream.invoice_issued else []
+                if stage == 'gone' and upstream.paid:
+                    # A deletion credits the unused time, and lists it as one more paid entry.
+                    payments = [dict(payment, id='ee'*32, payment_type='Refund', data=dict(lightning='')), *payments]
                 total = len(payments) + (not upstream.payment_page_complete)
                 self.reply(200, dict(data=payments, total=total, limit=50, offset=0))
                 return
@@ -417,6 +422,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                     return
             if stage == 'unpaid':
                 machine = unpaid_vm
+            elif stage == 'incomplete':
+                machine = dict(unpaid_vm, expires=upstream.machine_expires or expires, status=dict(state='creating'))
             else:
                 machine = dict(vm, expires=(upstream.machine_expires or expires) if stage == 'delivered' else None,
                                **(upstream.machine_overrides if stage == 'delivered' else {}))
@@ -429,14 +436,16 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                     for key, name in upstream.keys.items()]
             data = {
                 '/api/v1/ssh-key': keys,
-                '/api/v1/vm': [machine] if stage == 'delivered' else [],
+                # The real provider lists an order as a machine from the moment it is accepted.
+                '/api/v1/vm': [machine] if stage not in ('absent', 'gone') else [],
                 '/api/v1/vm/templates': catalogue,
-                '/api/v1/account/credit': dict(balances=upstream.balances, auto_apply=False),
+                '/api/v1/account/credit': dict(balance=0, currency='EUR', balances=upstream.balances, auto_apply=False),
                 '/api/v1/payment-methods': list(saved_methods),
                 '/api/v1/exchange-rate': dict(base='BTC', rates=dict(EUR=upstream.eur_rate),
                                               updated=upstream.rate_updated),
                 '/api/v1/vm/1': machine if stage not in ('absent', 'gone') else None,
-                '/api/v1/subscriptions/1': dict(id=1, expires=None, is_active=False,
+                '/api/v1/subscriptions/1': dict(id=1, expires=expires if upstream.paid else None,
+                                                is_active=upstream.paid and stage != 'gone',
                                                 auto_renewal_enabled=upstream.renewal),
                 '/api/v1/vm/1/renew': dict(id=payment_hash, vm_id=1, data=dict(lightning=encoded)),
             }.get(self.path)
@@ -502,7 +511,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             elif self.path.startswith('/api/v1/ssh-key/'):
                 key = int(self.path.rsplit('/', 1)[1])
                 if key == upstream.attached_key and upstream.stage in ('unpaid', 'delivered'):
-                    self.reply(409, None)
+                    self.reply(400, None)
                 elif key not in upstream.keys:
                     self.reply(404, None)
                 else:
@@ -627,9 +636,9 @@ def unpaid_order(h, paid, native_minor):
         FROM provisiond.operator_deficiencies WHERE operation_id='{op}'""")
 
 
-def cleanup_reports(h):
-    """PRV-9: the key registrations the latest complete account pass kept and reported."""
-    rows = h.sql("SELECT resource_id FROM provisiond.cleanup_reports WHERE resource_kind='key'")
+def cleanup_reports(h, kind='key'):
+    """PRV-9/OPS-32: the key registrations, or machines, the latest complete account pass kept and reported."""
+    rows = h.sql(f"SELECT resource_id FROM provisiond.cleanup_reports WHERE resource_kind='{kind}'")
     return set(rows.splitlines()) if rows else set()
 
 
@@ -2059,6 +2068,26 @@ COMMIT /* store COMMIT */;
                 self.assertEqual(h.sql(f"SELECT count(*) FROM provisiond.pay_first_open_exposures "
                                        f"WHERE operation_id IN ('{op}','{already_marked}')"), '2',
                                  'LDG-39 keeps previously misclosed orders visible for valuation')
+
+    @iteration_only
+    def test_listed_order_is_unrecorded_only_once_its_reserve_is_released(self):
+        # PRV-51/OPS-32/33: the provider lists an unpaid order as a machine. While its create holds the
+        # customer's reserve, that is no stray machine; after an abandonment it is the operator's problem.
+        with lnvps_database() as (journey, upstream):
+            h, w = journey.h, journey.workflow
+            op = payable_order(journey, 'listed-order')
+            account_passes(w)
+            self.assertEqual(cleanup_reports(h, 'machine'), set(), 'the order that waits for its payer')
+            w.stop_engine()
+            w.start_engine()
+            w.wait_status(op, 'needs_reconciliation')
+            account_passes(w)
+            self.assertEqual(cleanup_reports(h, 'machine'), set(), 'the order in reconciliation')
+            operator(w, f'/v1/operations/{op}/actions/resolve',
+                     dict(resolution='abandoned', operator_ref='payer-record-uncertain'), 'listed-order')
+            eventually(lambda: cleanup_reports(h, 'machine') == {'1'})
+            upstream.stage = 'absent'
+            eventually(lambda: cleanup_reports(h, 'machine') == set())
 
     @iteration_only
     def test_expired_reserve_released_before_blocking_exposure_read(self):
