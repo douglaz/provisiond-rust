@@ -8961,6 +8961,7 @@ and the engine, and a separate payer's folder.
 - **"No later `usage_debit`" is taken literally.** An increment that rounds to no satoshi leaves no debit.
   If the history is lost soon after an outage that ended, and the machine has not been charged a whole satoshi since,
   the start is that of the ended outage and the deadline comes earlier. The window is the time that one satoshi takes.
+  That reading is kept until the specification says whether a closed row counts (`pvr-smnv`).
 - **No start and pruning.** While no row of a currency gives a rate and none ever did, none is pruned.
 - **Which checks count.** A check that used a pair of balances not used before, whether or not its result is
   complete. Its time is the store's clock from before the first of the two reads, so before every row that
