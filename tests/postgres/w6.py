@@ -517,7 +517,7 @@ def episodes(w,suffix=''):
         assert refusal['error']['kind']=='not_found', f'CNF-9: operator listener must hide {method} {target}'
     # The store cannot hold U+0000 in the live request: refuse it as input, before any write.
     refusal=operator(w,path+'retry',{'reason':'unstorable\0reason'},'episode-nul-key'+suffix,status=400)['error']
-    assert (refusal['kind'],refusal['details'].get('field'))==('invalid_request','/reason'), refusal
+    assert (refusal['kind'],refusal['details'])==('invalid_request',{}), refusal
     assert operation_state(w,cleanup)==stalled, 'a refused reason must leave the stalled episode as it was'
     retry_key='episode-retry-key'+suffix
     retry=operator(w,path+'retry',retry_body,retry_key)

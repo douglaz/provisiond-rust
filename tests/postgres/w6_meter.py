@@ -220,6 +220,7 @@ def increments(w):
             gate.release()
         state = reached('raced', ten + four)
         assert events(w.engine, 'whole_transaction_retry')
+        assert not events(w.engine, 'subject_skipped'), 'D-137: a lost race is not bad data'
         kept = dict(row, reserved_sats=5, version=row['version'] + 1)
         charged(dict(before, commitments=[kept]), state, (5, ten + four))
         (loss,) = state['deficiencies']

@@ -164,6 +164,7 @@ def bad_subject(w):
         running(w, lambda: cancelled(bad))
         # LDG-13, PRV-13e: a provider that does not answer a resolution read delays no cancellation.
         machine = w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{other}'")
+        hold = w.control/'hold-provider-read'
         hold.touch()
         eventually(lambda: any(e['hold'] == hold.name for e in events(w.engine, 'test_held')))
         w.h.sql(f"UPDATE provisiond.machines SET runway_until=clock_timestamp()-interval '1 second' WHERE id='{machine}'")

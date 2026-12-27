@@ -391,6 +391,8 @@ impl Engine {
         };
         // Outside the retry budget, which measures the store and not the other loops.
         let _turn = component.turn().await;
+        const REPEATS: u32 = 3;
+        let mut refused = 0;
         let mut spent = Duration::ZERO;
         let mut last_error = None;
         loop {
@@ -455,9 +457,14 @@ impl Engine {
                     {
                         return Err(error);
                     }
-                    // A repeat would meet the same data. The caller decides what it means.
+                    // The store refuses the same data again. An error of our own can also come from a
+                    // write that another transaction overtook, so it is repeated before it counts
+                    // as the data's. The caller decides what it means.
                     if operating && !subjects::store_fault(&error) {
-                        return Err(error);
+                        if refused == REPEATS || crate::store::sqlstate(&error).is_some() {
+                            return Err(error);
+                        }
+                        refused += 1;
                     }
                     serialization = crate::store::sqlstate(&error) == Some("40001");
                     if !serialization {

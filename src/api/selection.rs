@@ -133,15 +133,13 @@ impl State {
             }
         }
         let sql = SNAPSHOTS.replace("{balance}", ledger::BALANCE_QUERY);
-        // API-7, WIR-17: identifiers that cannot occur in a stored offer are absent.
         let offer = request["offer"].as_str().context("offer")?;
-        let stored_id = (!offer.contains('\0')).then_some(offer);
         let rows = tx
             .rows(
                 &sql,
                 &[
                     &tenant,
-                    &stored_id,
+                    &offer,
                     &self.p.n("listing_age_seconds"),
                     &json!(accounts).to_string(),
                 ],

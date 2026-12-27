@@ -294,6 +294,7 @@ impl Engine {
         self.database.ensure_new_work()?;
         self.test_hold("hold-resolution-sweep", "operations")
             .await?;
+        self.test_hold("hold-provider-read", "operations").await?;
         // OPS-32/LDG-69: no worker permit or machine hold is acquired, and no
         // pool checkout is retained across the provider reads below. STO-55: this
         // periodic component checks out from the write checkout set aside for it.

@@ -400,7 +400,10 @@ class Arm:
 def paused(w, name, event):
     """Hold a loop of the running engine at `name` for the length of the block. An attempt claimed before
     the dispatcher stopped decides in a task of its own, so the block begins only after it."""
-    stops = lambda: len([e for e in events(w.engine, event) if e.get('hold', name) == name])
+    # The resolution sweep and the cancellations are two loops, and one file holds both.
+    loops = ('operations', 'cancellations') if name == 'hold-resolution-sweep' else (None,)
+    stops = lambda: min(len([e for e in events(w.engine, event) if e.get('hold', name) == name
+                             and loop in (None, e.get('subject'))]) for loop in loops)
     seen = stops()
     (w.control / name).touch()
     try:

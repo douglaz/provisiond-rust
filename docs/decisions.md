@@ -8911,8 +8911,9 @@ and the engine, and a separate payer's folder.
   The episode ends when the subject's work succeeds or the subject is gone, and it outlives a restart.
 - **What is an error about the data:** SQLSTATE class 22 or 23, or an error that comes neither from the store nor from
   the guard's own operation. **Everything else still ends the engine** (OPS-47/49/50): a superseded generation, a lost
-  lock, a store that stays unavailable past the retry bound, and a COMMIT without its reply. An error of the operation
-  that is no fault of the store is returned at once, because the same transaction would fail again.
+  lock, a store that stays unavailable past the retry bound, and a COMMIT without its reply. Data that the store refuses
+  is refused again, so that error is returned at once. An error of the engine's own can also come from a write that
+  another transaction overtook (a commitment with a newer version), so the transaction is repeated three times first.
 - **Nothing about money is hidden.** A machine that cannot be charged keeps its mark, so the first pass that works
   charges the whole time up to its commitment (LDG-37). A cancellation that failed is tried again on each pass. An
   outcome that the store refuses (a machine identity that belongs to another order, for example) leaves the operation in

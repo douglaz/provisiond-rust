@@ -136,6 +136,8 @@ impl Engine {
     /// its own transaction, so that no date is ever older than the interval.
     pub async fn rederive_runways(&self, interval: Duration) -> Result<()> {
         self.database.ensure_new_work()?;
+        self.test_hold("hold-resolution-sweep", "cancellations")
+            .await?;
         let component = self.database.reconciliation_component();
         let oldest = i64::try_from(interval.as_millis() / 2)?;
         let due = self
