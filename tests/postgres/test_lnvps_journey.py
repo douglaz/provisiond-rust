@@ -81,6 +81,8 @@ def paid_reserve_after_worker(journey, upstream):
         assert journey.money_rows() == before
         assert upstream.deleted_keys == [], "PRV-9 retains a pending create's key"
     upstream.stage = 'delivered'
+    # OPS-32: a paid order that stopped has a machine with no row, and only the operator can attach it.
+    eventually(lambda: cleanup_reports(w.h, 'machine') == {'1'})
     eventually(lambda: journey.steps_for(op)['resolution_read'].get('machine', {}).get('expires') == expires)
     w.stop_engine()
     # API-58/OPS-27: the local fixture supplies an existing suspended tenant.
@@ -111,6 +113,8 @@ def paid_reserve_after_worker(journey, upstream):
     pass_count = len(w.events('engine', 'account_pass_complete'))
     eventually(lambda: len(w.events('engine', 'account_pass_complete')) >= pass_count + 2)
     assert upstream.deleted_keys == [], 'PRV-9 sweep must retain keys used by the provider VM'
+
+    assert cleanup_reports(w.h, 'machine') == set(), 'the machine has its row'
 
     upstream.stage = 'gone'
     w.wait_status(cancellations[0], 'succeeded')

@@ -189,9 +189,9 @@ They take about 13 minutes, because the provider's invoice is good for ten. One 
 
 | `--case` | What it shows |
 |---|---|
-| `purchase_whole` | Deposit, order, the payer's refusals, one payment for three approvals, delivery, SSH with the customer's key only, no way out, deletion |
+| `purchase_whole` | Deposit, order, the payer's refusals (limit, payee, hash, an invoice replaced or withdrawn after the approval, another operation for a paid hash), one payment for three approvals, delivery, SSH with the customer's key only, no way out, deletion |
 | `purchase_credit` | Two purchases: the provider keeps the unused time as its own credit, and no later order uses it |
-| `purchase_crash` | The engine killed after the payment and before the delivery: an operator settles the order from the provider's record, with one machine, one payment and one charge |
+| `purchase_crash` | The engine killed after the payment and before the delivery: the paid machine is reported until an operator settles the order from the provider's record, with one machine, one payment and one charge |
 | `purchase_outage` | A deletion while the provider's software is stopped: the engine does not repeat it, an operator resolves it from the provider's record, the customer asks again, and the provider deletes once |
 | `purchase_unpaid` | Nobody pays: an operator ends the order once the provider's record shows the invoice expired, the reserve is released and the provider has no machine |
 
@@ -204,7 +204,7 @@ be complete each time.
 
 | Real LNVPS software | What was here |
 |---|---|
-| It lists an order as a machine from the moment it is accepted, unpaid | **Defect, corrected.** The engine reported each order as a machine that nobody recorded, and the solvency check stayed incomplete until the delivery. The stand-in listed only delivered machines; it now lists every order |
+| It lists an order as a machine from the moment it is accepted, unpaid | **Defect, corrected.** The engine reported each order as a machine that nobody recorded, and the solvency check stayed incomplete until the delivery. It now leaves out an order at work or unpaid, and still reports a paid one whose create stopped. The stand-in listed only delivered machines; it now lists every order |
 | A deletion adds a paid entry of the type `Refund` to the order's payments, with an empty invoice | **Defect, corrected.** An order whose machine was deleted before its cost was booked showed an unknown payment, and its cost could never be booked. The stand-in had no such entry; it now adds one |
 | A machine that is being made has the state `creating`, its paid expiry, and no address for some seconds | The stand-in showed it as running with neither. Corrected |
 | The subscription becomes active, with an expiry, at the payment | It stayed inactive in the stand-in. Corrected |

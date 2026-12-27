@@ -61,8 +61,10 @@ async fn managed_machines(
 }
 
 /// PRV-51/OPS-32: the provider lists a pay-first order as a machine before it is paid and while it
-/// is being made. Its create recorded that identity and still holds the customer's commitment, so
-/// it is not a machine that nobody recorded. Once the commitment is released, it is one (OPS-33).
+/// is being made. While its create works on it, or waits with nothing that shows a payment, the
+/// order has bought nothing that nobody recorded. A create that stopped with evidence of a payment
+/// or a delivery is left in: the operator has a paid machine with no row until they resolve it. So is
+/// an order whose commitment is released (OPS-33).
 async fn ordered_machines(tx: &mut Transaction, account: &str) -> Result<Vec<String>> {
     let rows = tx
         .rows(
@@ -71,7 +73,14 @@ async fn ordered_machines(tx: &mut Transaction, account: &str) -> Result<Vec<Str
              JOIN provisiond.operations o ON o.id=p.operation_id
                 AND o.status IN ('queued','running','needs_reconciliation')
              JOIN provisiond.commitments c ON c.id=o.commitment_id AND c.state='open'
-             WHERE p.provider_account=$1 AND s.outcome->>'vm_id' IS NOT NULL",
+             WHERE p.provider_account=$1 AND s.outcome->>'vm_id' IS NOT NULL
+               AND (o.status IN ('queued','running') OR NOT EXISTS (
+                    SELECT 1 FROM provisiond.pay_first_steps e WHERE e.operation_id=o.id AND (
+                        (e.step='payment' AND e.outcome->>'status'='paid') OR
+                        (e.step='delivery' AND e.outcome->>'status'='delivered') OR
+                        (e.step='resolution_read' AND e.outcome->>'paid_seen'='true') OR
+                        (e.step IN ('payment','payment_listing')
+                            AND e.outcome->'unlinked_paid'->0 IS NOT NULL))))",
             &[&account],
         )
         .await?;

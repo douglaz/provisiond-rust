@@ -19,9 +19,9 @@ The holdings check reads the nodes' real balances throughout, and its coverage m
 
 | Case | What happens | Result |
 |---|---|---|
-| `purchase_whole` | Deposit, order, payment by the separate payer, login with the customer's key, deletion, absence. The payer refuses another hash, another payee and an amount over its limit; three approvals make one payment | Pass |
+| `purchase_whole` | Deposit, order, payment by the separate payer, login with the customer's key, deletion, absence. The payer refuses another hash, another payee, an amount over its limit, an invoice replaced or withdrawn after the approval, and another operation for a hash that is paid; three approvals make one payment | Pass |
 | `purchase_credit` | A deletion returns unused time as the provider's credit. No ledger entry, cost, tenant balance or solvency figure changes with it | Pass |
-| `purchase_crash` | The engine is killed after the payment and before the delivery is recorded. It repeats nothing; an operator resolves the order as `observed`. One machine, one payment, one charge | Pass |
+| `purchase_crash` | The engine is killed after the payment and before the delivery is recorded. It repeats nothing. The paid machine is reported as unrecorded, and the solvency check is incomplete, until an operator resolves the order as `observed`. One machine, one payment, one charge | Pass |
 | `purchase_outage` | The customer deletes while the provider's software is stopped. The engine does not repeat the call; after the provider is back an operator records `not_applied`, the customer asks again, and the provider deletes once | Pass |
 | `purchase_unpaid` | Nobody pays. After the provider's record shows the invoice expired an operator records `absent`, the whole reserve is released, and the provider removes the order itself. It never had a machine | Pass |
 
@@ -37,11 +37,12 @@ never repeats a call that may have had an effect.
 
 ## What the real software showed
 
-Two defects of the product, each corrected with a case that failed first:
+Two defects of the product, and one in a correction, each corrected with a case that failed first:
 
 | Defect | Case | Failed on |
 |---|---|---|
 | Every order was reported as a machine that nobody recorded until it was delivered, so the solvency check was incomplete in the meantime | `test_listed_order_is_unrecorded_only_once_its_reserve_is_released` | a report exists for the order that waits for its payer |
+| The first form of that correction also hid a paid machine whose create had stopped before the machine got its row | `test_paid_reserve_survives_expiry_gap_through_settlement` | no report for the paid machine |
 | The provider lists its credit after a deletion as a paid entry. An order whose machine was deleted before its cost was booked never got its cost | `test_internal_pilot_paid_loss_without_invoice_reply` | the paid amount is never confirmed |
 
 The other differences between the software, the driver and the stand-in are listed in
