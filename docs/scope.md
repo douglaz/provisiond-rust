@@ -89,8 +89,8 @@ payer reads one view that withholds a pilot invoice while the pilot is off.
 The operator listener records provider invoices, payments and voids and reads each
 account's billing: derived balance, accrual by UTC month, deployment headroom, and every
 retained pay-first order's attribution. An explicit `channel_balance_treatment` in the local
-profile enables the holdings check. The API funding side reads the simulator's local channel
-balances and watch-only outputs. A computed shortfall sets the stored halt. Unavailable holdings
+profile enables the holdings check. The API funding side reads the rail's local channel
+balances and watch-only outputs, at the simulator or at the regtest nodes. A computed shortfall sets the stored halt. Unavailable holdings
 raise an alarm and preserve the stored verdict. The check includes LDG-76's forward stress term
 for each account declared `bitcoin_direct`. Only a complete passing check on current holdings
 lifts the halt. See [D-133](decisions.md#d-133-observed-holdings-for-the-local-solvency-check)
@@ -119,7 +119,7 @@ answer `unsupported` on the operator listener: they are not implemented. The [ru
 |---|---|---|
 | Implemented behaviour | The two-node harness bootstraps/rebuilds a standby and restores an archived-WAL fixture. The store spike applies physical-session settings, checks a fixed flushed prefix before admission and after destination reads, discards interrupted reads/transactions, closes retained pre-COMMIT connections on deadline, and supervises sent COMMITs with warning-aware outcomes on process-owned I/O. The `migrate` binary applies offline versioned migrations through the same COMMIT owner. The engine checks compatibility, holds a lifetime lock, advances a UUID generation, fences transactions and performs ordinary restart recovery. Process-owned claims and defers retain worker capacity through caller cancellation. Acknowledged defer completion retires only its claim. Execution cancellation covers licensing through dispatch; stop records preserve returned outcomes and enforce absolute deadlines without a caller waiter. Concurrent observers share one lock-loss fan-out. Terminal stop records retire only their execution, report zero-row refusals accurately and return capacity after acknowledgment. Detection and user stops share a consistent ordering. Engine-only methods reject unfenced transactions. Typed library methods implement claims, guarded settlements, reservations and payment credits. | demonstrated subset; [historical W3 evidence](../evidence/w3.md), [defer supplement](../evidence/defer/report.md) |
 | Local service behaviour | Loopback customer HTTP funding/create subset, common simulated rail ingestion and automatic healthy assignment, ordered local create dispatch and verified atomic settlement. The supported path and its limits are described below. | demonstrated subset; [W4 evidence](../evidence/w4/report.md) |
-| Simulator-only behaviour | Deterministic acceptance/reply pause hooks and Rust simulator entries; verified-create outcomes drive the atomic settlement primitive, without real provider/rail drivers. Simulator evidence is never substituted for provider evidence. | simulator paths implemented |
+| Simulator-only behaviour | Deterministic acceptance/reply pause hooks and Rust simulator entries; verified-create outcomes drive the atomic settlement primitive, without a real provider driver. Simulator evidence is never substituted for provider evidence. | simulator paths implemented |
 | Unsupported behaviour | Everything in "Not supported in this profile" below, and every v1 requirement not marked implemented or demonstrated in `docs/conformance-map.md`. | by design |
 | Production work not yet attempted | Real-provider drivers, rescue installation, every operation kind beyond the first slice, a customer UI, security review, key custody, billing operations beyond recording and reading provider billing, separate-host deployment rehearsal, production operator runbooks (the [runbook](runbook.md) covers only the loopback prototype). | not attempted |
 
@@ -324,10 +324,20 @@ failed-auth source allowance, so a full abuse bucket cannot refuse a valid princ
 address. This source allowance is not a pre-database work bound. Principal create/spend ceilings are
 durable and share the admitted operation's transaction. Replays precede suspension and ceiling refusal.
 
-Deposits use nonpayable literal `TEST/SIMULATOR/NONPAYABLE` strings, with two independent simulator
-destinations bound to one retained deposit. Final settled Lightning and sufficiently confirmed
+Deposits have two rails, and a configuration names one of them
+([D-135](decisions.md#d-135-deposits-through-real-nodes-in-regtest)).
+
+- **Real, in regtest only:** the operator's LND makes, settles and cancels the invoices, and a watch-only
+  `bitcoind` wallet sees the payments to addresses that this service derives. The nodes, their channels, the
+  chain, the certificate and the limited credential are real. The coins have no value. The nodes run on the
+  service's own host, so the separate host that SEC-48 requires is not shown, and neither are the ceiling and
+  the sweep of SEC-49 to SEC-51. The code refuses every other network, and no setting changes that.
+- **Simulated:** nonpayable literal `TEST/SIMULATOR/NONPAYABLE` strings, with two independent simulator
+  destinations. It forces a fault at an exact moment, and most suites use it.
+
+Both destinations are bound to one retained deposit. Final settled Lightning and sufficiently confirmed
 on-chain observations enter one trusted internal credit boundary, using payment hash/outpoint identity
-and actual settled amounts. Trusted positive final Lightning underpayments and overpayments credit
+and actual settled amounts. Trusted final payments below and above the requested amount credit
 the received value while preserving the deposit intent. Nonfinal observations cannot activate or credit.
 Both destinations can credit; there is no refund. Below-threshold credits leave enrolment pending until its original expiry.
 Destination responses, including replay, require a new post-read flush check on the same uninterrupted
@@ -336,7 +346,10 @@ PostgreSQL session. Orphan credit remains retained; recovery by re-attribution i
 Activation atomically credits and assigns one healthy assignable account by least-assigned count,
 with account-name order breaking ties. Activation without any healthy assignable account still
 succeeds and emits a diagnostic, leaving assignment empty. A later assignment sweep is not implemented.
-The ordinary watcher queries unexpired deposits on every pass, including its first pass after
+With the real nodes, the watcher follows the nodes' own order of settlements and blocks from positions kept in the
+database, so a payment that arrives while the service is down is credited afterwards, a late one to an expired
+address included. The rest of this paragraph is about the simulated rail.
+Its watcher queries unexpired deposits on every pass, including its first pass after
 startup, and asks the simulator only for their addresses and invoices (LDG-54/55/57, STO-32). An
 expired on-chain address remains payable. Ordinary polls stop asking for it, so a late payment
 can go unnoticed. A final observation from a poll already in flight can still credit.
@@ -353,7 +366,7 @@ bindings also resolve settled payments during incident recovery (LDG-48/51, STO-
 Lightning invoices enforce expiry. During a solvency halt the simulator cancels unsettled invoices
 on unexpired deposits. A settlement that wins the cancellation race returns with the cancellation
 reply and can credit through the same path, and observed
-on-chain credits remain unsecured claims. No simulator string can receive actual funds.
+on-chain credits remain unsecured claims. No simulator string can receive actual funds, and neither can a regtest destination.
 
 The engine's offer-listing refresh keeps each account's stored listing: it reads every account
 declaring `list_offers` through the simulator's List offers every half refresh interval, at the

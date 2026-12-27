@@ -151,6 +151,26 @@ Before this procedure, or any start of a component, uses a database that a build
    The environment stays a source for a start whose supervisor delivers no credential files
    (development and tests); under these units, use the directory.
 
+   **The rail for deposits.** `local-api.env` sets `PROVISIOND_RAIL_SIMULATOR`, or for the regtest nodes
+   `PROVISIOND_RAIL_NODES` with the absolute path of a JSON file; the API refuses both and neither. The file
+   holds exactly `network` (`regtest`, the only one accepted), `lnd_url`, `lnd_certificate` (the PEM text),
+   `bitcoind_url` (loopback), `wallet` and `descriptor`. The descriptor is not a secret that can spend, but it
+   shows every deposit address (SEC-52): give the file mode 0600. The two credentials come from a drop-in of the
+   API unit, one file each, mode 0600:
+
+   ```ini
+   [Service]
+   LoadCredential=rail-lnd:%h/.config/provisiond/%i-api-rail-lnd
+   LoadCredential=rail-bitcoind:%h/.config/provisiond/%i-api-rail-bitcoind
+   ```
+
+   `rail-lnd` is a macaroon in hexadecimal that permits SEC-48's six operations and nothing else, and
+   `rail-bitcoind` is `user:password` of a login that may only read. [network.py](../tools/regtest/network.py)
+   makes both and is the reference for them. The API does not start while a node is unreachable, so start the
+   nodes first; once it runs, it waits for a node that went away. A database serves one rail and one pair of
+   nodes for its whole life. The schema gains one table for the positions at the nodes, and an earlier release
+   does not start on schema 23.
+
    Every component reads a credential only from the absolute directory systemd names in
    `CREDENTIALS_DIRECTORY`. An empty or relative value is treated as unset (pvr-qe54): the database
    address and the operator tokens are then read from the environment, never from files in the
@@ -321,14 +341,14 @@ Before this procedure, or any start of a component, uses a database that a build
    This keeps migration progress on the terminal and sends stderr, including LDG-72 meter
    quarantine alarms, to the journal. Read it with
    `journalctl --user --identifier=provisiond-migrate`.
-   The runner accepts exact historical prefixes 0 through 21 and the declared schema 22 history.
+   The runner accepts exact historical prefixes 0 through 22 and the declared schema 23 history.
    Migration 0015 refuses to complete if a retained incident already contains
    `legacy_termination_evidence`. Inspect the incident named in the diagnostic while components
    remain stopped. The migration preserves the existing evidence and history on refusal.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial
    acquisition or reconnect exits immediately without connection retry. Diagnostics identify
-   migrate, schema 22 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
+   migrate, schema 23 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
    Failed acquisition records nothing and retains prior completions. Unacknowledged completion
    is uncertain; inspect history and invoke migrate later, with components still stopped.
    Two migrators can serialize; neither starts components. Do not start components because a

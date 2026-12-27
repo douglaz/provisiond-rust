@@ -1,8 +1,8 @@
 # Local prototype
 
 How the `api`, `engine` and `migrate` binaries start, what they need, and what the simulated customer
-and operator listeners do. Everything runs on loopback against simulators; no real provider account
-or funds may be used.
+and operator listeners do. Everything runs on loopback against simulators, or for deposits against
+[regtest nodes](regtest.md); no real provider account or funds may be used.
 
 Some paragraphs describe one stage's work and its limits at that time. [Scope](scope.md) holds the
 current status, the [runbook](runbook.md) covers day-to-day operation, and
@@ -41,7 +41,8 @@ sets it; [release step 1](release.md) covers installed units.
 `api --check-schema` and `engine --check-schema` perform the real compatibility check and exit 0
 only for a supported database. Ordinary `api` also requires a local parameter file
 (`PROVISIOND_LOCAL_PARAMETERS`), an explicit loopback listener (`PROVISIOND_API_LISTEN`) and
-the independent rail simulator (`PROVISIOND_RAIL_SIMULATOR`). Ordinary `engine` requires the
+exactly one rail for deposits: the independent rail simulator (`PROVISIOND_RAIL_SIMULATOR`), or a file
+with the settings of the regtest nodes (`PROVISIOND_RAIL_NODES`, see [release](release.md)). Ordinary `engine` requires the
 independent provider simulator (`PROVISIOND_PROVIDER_SIMULATOR`) and also loads the local parameter
 file (`PROVISIOND_LOCAL_PARAMETERS`), refusing a missing or invalid one before it takes its startup
 lock. It then advances the generation,
@@ -61,7 +62,7 @@ Follow the numbered [offline release procedure](release.md) to stop/mask all com
 disable every application login and drain its PostgreSQL sessions before running the installed
 `migrate`. `PROVISIOND_APPLICATION_ROLES` must name all application login roles; migration refuses
 LOGIN roles or any residual backend before DDL. Only acknowledged migration completion permits
-new components to start. This release requires schema 17 and shared-row semantics 5 with the
+new components to start. This release requires schema 23 and shared-row semantics 5 with the
 declared contract and rollback guards. The runner accepts exact historical prefixes for upgrade. No down-migration
 or CONCURRENTLY statement is used. Lock retries are bounded; failed acquisition exits immediately
 with release/stage/reason/SQLSTATE. For connection exhaustion, including loss of observer access,

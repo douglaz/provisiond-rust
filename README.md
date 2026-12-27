@@ -6,8 +6,8 @@ history and one place to stop spending. This is the Rust implementation of the
 [provisiond](https://github.com/douglaz/provisiond) specification.
 
 > **Status: working prototype, not a conforming service.** Everything below runs on loopback against
-> simulated providers and payment rails. Do not expose it publicly, connect real provider accounts
-> or give it real funds. The [launch gate](docs/launch-gate.md) lists what is still open.
+> simulated providers. Deposits use a simulated rail, or real Lightning and Bitcoin nodes in regtest.
+> Do not expose it publicly, connect real provider accounts or give it real funds. The [launch gate](docs/launch-gate.md) lists what is still open.
 
 ## What it gives you
 
@@ -45,7 +45,7 @@ history and one place to stop spending. This is the Rust implementation of the
 ## Quick start
 
 You need Git and [Nix](https://nixos.org/download/) with flakes enabled. The development shell
-supplies Rust, Lean, Python and PostgreSQL.
+supplies Rust, Lean, Python, PostgreSQL and the two regtest nodes.
 
 ```sh
 git clone https://github.com/douglaz/provisiond-rust.git
@@ -98,6 +98,7 @@ root on [memory-backed storage](docs/testing.md#where-the-harness-root-lives).
 
 **Run it**
 
+- [Deposits in regtest](docs/regtest.md): start a private Lightning network and pay a deposit by hand
 - [Local prototype](docs/local-prototype.md): settings, database bootstrap, the customer and operator
   APIs, retention and reconciliation behaviour
 - [Release](docs/release.md): install or upgrade offline, step by step

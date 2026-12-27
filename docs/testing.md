@@ -2,7 +2,8 @@
 
 How to run the harness that starts real PostgreSQL servers, from one drill to the full suite. The
 quick repository gate, `nix develop --command bash tools/check.sh`, needs none of this setup.
-Everything here runs against simulators on loopback.
+Everything here runs against simulators on loopback, except [deposits on real
+nodes](#deposits-on-real-nodes), which runs its own regtest network there.
 
 Some paragraphs describe one stage's recorded run and its limits at that time. [Scope](scope.md) and
 the [conformance map](conformance-map.md) hold the current status.
@@ -132,6 +133,42 @@ PROVISIOND_HARNESS_PORT_BASE=25500 nix develop --command python3 tests/postgres/
 Use `--phase controls --case journey_controls --jobs 1` to check the journey's sensitivity.
 Each journey writes a manifest under its private root. An optional `--evidence` path should be
 fresh and outside the checkout.
+
+## Deposits on real nodes
+
+`--phase regtest` starts `bitcoind` and three LND nodes with [network.py](../tools/regtest/network.py), one
+PostgreSQL pair and one API, and runs seven cases on them. No other suite includes it. It takes about a
+minute after its build, and needs the development shell and twenty free ports:
+
+```sh
+PROVISIOND_HARNESS_PORT_BASE=25900 nix develop --command python3 tests/postgres/harness.py --phase regtest --jobs 1
+```
+
+| `--case` | What it shows |
+|---|---|
+| `regtest_payments` | Either rail or both, below, at and above the amount and below the on-chain floor; no shared destination |
+| `regtest_depth` | No credit for an unconfirmed payment, below the depth or from a replaced block; a replacement credits its own value |
+| `regtest_expiry` | The node refuses an expired invoice, and a late payment on the chain is credited |
+| `regtest_restarts` | The API killed between settlement and credit, payments while it is down, lost positions, and LND killed during a payment |
+| `regtest_unreachable` | A node that hangs or is gone: no deposit, no wait beyond the bound, reads and a deletion go on, recovery without help |
+| `regtest_permissions` | Each forbidden call refused by the nodes, and each wrong configuration refused by the service |
+| `regtest_halt` | The engine's halt from the real holdings cancels an invoice at the node; a payment that wins the race is credited |
+
+After each case the nodes' own records must equal the ledger, payment by payment and in total.
+
+**Where the real nodes differ from the simulated rail.** The first difference is corrected in the simulator;
+the others are the driver's to handle, or do not reach the service.
+
+| Real node | Simulated rail |
+|---|---|
+| LND settles an invoice for any larger amount (ten times was tried) and never for less | It settled for less. It now refuses that, and the older cases underpay on the chain |
+| LND gives a settled invoice, an unknown one and any other failure one and the same refusal of a cancellation | Its reply names the settlement; the driver asks LND for its record and builds that reply |
+| LND tells each settlement once, in order, from an index; for index 0 it repeats nothing | It answers every poll with everything it holds |
+| An invoice that expired is `CANCELED` at LND, and cancelling it again succeeds | It cancels only on request, and refuses a payment after the expiry |
+| LND sends no byte, not even a status line, on a subscription without an event | Every request has a reply |
+| LND's local balance leaves out the coins in open payments | It counts them within the local balance; the driver adds them |
+| A payment on the chain carries its block's time, and none before it is in a block | Each payment carries the time the test gives |
+| `bitcoind` does not relay a taproot output below 330 sats | It accepts any amount, and older cases use 55 to 66 sats |
 
 ## Iteration check
 

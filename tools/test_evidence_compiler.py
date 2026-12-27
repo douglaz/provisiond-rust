@@ -57,7 +57,8 @@ FOURTH_BATCH = {f"CNF-{n}" for n in (159, 160, 161, 162, 211, 212, 216, 235, 262
 RATE_WINDOW = {"CNF-99", "CNF-218", "CNF-308", "CNF-319"}
 CREDENTIAL_BOUNDARY = {f"CNF-{n}" for n in (58, 60, 61, 71, 72, 73, 81, 102, 104, 142, 151, 153, 157, 173)}
 COVER_AND_OFFERS = {f"CNF-{n}" for n in (92, 101, 126, 134, 219, 282)}
-SCENARIO_COUNT = 88
+REGTEST_DEPOSITS = {"CNF-118", "CNF-120", "CNF-121", "CNF-122", "CNF-127", "CNF-128", "CNF-129", "CNF-254"}
+SCENARIO_COUNT = 89
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -133,8 +134,8 @@ class HarnessPath:
     @functools.lru_cache(maxsize=None)
     def inventory() -> dict:
         """Case lists and handlers as the harness itself builds them on import."""
-        script = "import json, w4_regressions, w5, w6, w7, journey; print(json.dumps({" \
-                 "**{m.__name__: list(m.CASES) for m in (w5, w6, w7, journey)}, " \
+        script = "import json, w4_regressions, w5, w6, w7, journey, regtest_journey; print(json.dumps({" \
+                 "**{m.__name__: list(m.CASES) for m in (w5, w6, w7, journey, regtest_journey)}, " \
                  "'workflow': list(w4_regressions.CASES), " \
                  "'workflow_handlers': {n: [f.__module__, f.__name__] for n, f in w4_regressions.CASES.items()}, " \
                  "'steps': {case: [s.__name__ for s in steps] for case, steps in journey.CASES.items()}, " \
@@ -305,6 +306,11 @@ def command_records(scenario: ec.Scenario) -> list[tuple[str, object]]:
         source = (ROOT / "tests/postgres/journey.py").read_text()
         assert "scenario = dict(test=self.case, result=status)" in source
         return [(case, "pass")] if case in HarnessPath.inventory()["journey"] else []
+    if "regtest" in argv:
+        # main() runs this phase itself: every case of its inventory, each with a pass of its own.
+        source = (ROOT / "tests/postgres/regtest_journey.py").read_text()
+        assert "h.results.append(dict(test=w.case, result='pass'))" in source
+        return [(f"regtest_{name}", "pass") for name in HarnessPath.inventory()["regtest_journey"]]
     return HarnessPath(scenario.command).records
 
 
@@ -686,7 +692,7 @@ class RealRepository(unittest.TestCase):
         self.assertEqual([s.id for s in scenarios.values() if "CNF-386" in s.claims], [CANARY])
         self.assertEqual(set(scenarios.whole_items),
                          FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS | PERIODIC_METERING | FOURTH_BATCH |
-                         RATE_WINDOW | CREDENTIAL_BOUNDARY | COVER_AND_OFFERS)
+                         RATE_WINDOW | CREDENTIAL_BOUNDARY | COVER_AND_OFFERS | REGTEST_DEPOSITS)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
