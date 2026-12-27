@@ -5,6 +5,10 @@ loopback ([D-135](../docs/decisions.md#d-135-deposits-through-real-nodes-in-regt
 0.21.3-beta, PostgreSQL 18.6. The coins have no value. The nodes ran on the service's own host, so nothing here
 shows a separate Lightning host.
 
+The [recorded manifest](runs/regtest-deposits/manifest.json) binds 71 passing scenarios to clean commit
+`78e4b21123fe0362bd7fb0d7f0609e5523b735a0`, from 2026-12-27T05:58:01Z to 06:52:06Z. They
+include every scenario of the items that are demonstrated as a whole, so this manifest replaces the earlier one.
+
 The scenario `regtest_deposits` runs seven cases. After each one, every settled invoice of the operator's node and
 every output of the wallet that has the stated depth equals one payment and one credit in the ledger, and the
 node's channel balance grew by exactly the Lightning credits.
