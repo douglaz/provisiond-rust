@@ -2,8 +2,8 @@
 """The API on loopback, with its own PostgreSQL pair, taking deposits through a running regtest network.
 
 It needs `network.py start` in another terminal and `cargo build --bins`. It runs until Ctrl-C, and then
-stops and removes everything it made. Each start is a new, empty ledger. It starts no engine: this is for
-deposits and balances, and sells no machine."""
+stops and removes everything it made. Each start is a new, empty ledger. Started by itself it has no
+engine: it is for deposits and balances, and sells no machine. `lab.py` gives it a provider, and then it has one."""
 import argparse
 import json
 import os
@@ -15,7 +15,8 @@ import subprocess
 import sys
 import time
 
-from network import HOST, NodeError, die_with_parent, interrupted, until
+from network import HOST, NodeError, die_with_parent, interrupted, private, until
+import payer
 
 REPOSITORY = Path(__file__).parents[2]
 # OVR-19: every value is stated. They suit one person at a keyboard, and are not a deployment's.
@@ -29,6 +30,8 @@ PARAMETERS = dict(
     lightning_floor_sats=1, onchain_floor_sats=330, confirmation_depth=2,
     rates=dict(sources=[], staleness_seconds=3600, deviation_band_bps=500, cadence_seconds=300, currencies=dict(
         USD=dict(window_seconds=86400, quorum=3, minor_scale=2, haircut_bps=0))))
+# D-133: a service that owes a provider compares what it owes with what its nodes hold.
+SELLING = dict(PARAMETERS, account_sweep_seconds=5, channel_balance_treatment='exclude_encumbered')
 # `fsync = off`: this database is thrown away, and shows nothing about surviving a crash.
 SERVER = """listen_addresses = '{host}'
 port = {port}
@@ -41,10 +44,10 @@ synchronous_standby_names = 'FIRST 1 (provisiond_sync)'
 
 
 class Service:
-    def __init__(self, folder, network, port):
-        self.folder, self.network, self.port = folder.absolute(), network.absolute(), port
-        self.primary, self.standby = port+1, port+2
-        self.passwords = {role: secrets.token_hex(24) for role in ('administrator', 'replicator', 'migrator', 'app')}
+    def __init__(self, folder, network, port, provider=None):
+        self.folder, self.network, self.port, self.provider = folder.absolute(), network.absolute(), port, provider
+        self.primary, self.standby, self.operator = port+1, port+2, port+3
+        self.passwords = {role: secrets.token_hex(24) for role in ('administrator', 'replicator', 'migrator', 'app', 'payer')}
         self.children = []
         self.env = dict(os.environ, PGPASSFILE=str(self.folder/'pgpass'), PGCONNECT_TIMEOUT='2')
 
@@ -108,22 +111,47 @@ class Service:
                     PROVISIOND_STANDBY_NAME='provisiond_sync', PROVISIOND_STANDBY_ROLE='replicator',
                     PROVISIOND_STANDBY_ADDRESS=HOST)
 
-    def start(self):
+    def start(self, wait=lambda: None):
+        """`wait` is called once the database is there, before the API and the engine."""
         self.folder.mkdir(parents=True, mode=0o700)
         os.umask(0o077)
         self.database()
+        wait()
         parameters = self.folder/'parameters.json'
-        parameters.write_text(json.dumps(PARAMETERS))
-        api = self.launch('api', [self.binary('api')], dict(
-            self.settings('app'), PROVISIOND_LOCAL_PARAMETERS=str(parameters), PROVISIOND_API_LISTEN=f'{HOST}:{self.port}',
+        parameters.write_text(json.dumps(PARAMETERS if self.provider is None else SELLING))
+        settings = dict(self.settings('app'), PROVISIOND_LOCAL_PARAMETERS=str(parameters))
+        operator = {} if self.provider is None else self.provider_account()
+        self.component('api', 'api_listening', dict(
+            settings, **operator, PROVISIOND_API_LISTEN=f'{HOST}:{self.port}',
             PROVISIOND_RAIL_NODES=str(self.network/'service/rail-nodes.json'),
             CREDENTIALS_DIRECTORY=str(self.network/'service/credentials')))
+        if self.provider:
+            self.component('engine', 'restart_pass_complete', dict(
+                settings, PROVISIOND_STARTUP_WAIT_MS='500', PROVISIOND_PROVIDER_SIMULATOR='',
+                CREDENTIALS_DIRECTORY=str(self.folder/'credentials')))
 
-        def listening():
-            if api.poll() is not None:
-                raise SystemExit('the API did not start: '+(self.folder/'api.err').read_text().strip())
-            return 'api_listening' in (self.folder/'api.out').read_text()
-        until(listening, 30, 'the API starts')
+    def component(self, name, ready, env):
+        process = self.launch(name, [self.binary(name)], env)
+
+        def started():
+            if process.poll() is not None:
+                raise SystemExit(f'the {name} did not start: '+(self.folder/f'{name}.err').read_text().strip())
+            return ready in (self.folder/f'{name}.out').read_text()
+        until(started, 30, f'the {name} starts')
+
+    def provider_account(self):
+        """One account at the provider with a new key, the payer's role, and the operator's own login."""
+        credentials = self.folder/'credentials'
+        credentials.mkdir()
+        private(credentials/'lnvps', secrets.token_hex(32))
+        self.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) "
+                 f"VALUES('lnvps',true,'{json.dumps(self.provider.account())}')")
+        self.sql(payer.ROLE.format(password=self.passwords['payer']))
+        private(self.folder/'operator-token', secrets.token_hex(32))
+        authority = self.folder/'operator-authority.json'
+        authority.write_text(json.dumps([dict(principal='operator', token_env='OPERATOR_TOKEN', admin=True)]))
+        return dict(PROVISIOND_OPERATOR_LISTEN=f'{HOST}:{self.operator}', PROVISIOND_OPERATOR_AUTHORITY=str(authority),
+                    OPERATOR_TOKEN=(self.folder/'operator-token').read_text())
 
     def stop(self):
         for process in reversed(self.children):

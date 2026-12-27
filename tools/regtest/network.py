@@ -9,6 +9,9 @@ The operator's node is the one the service talks to. `DIR/service/` holds what t
 given: its settings, a credential that can only receive, and a read-only login to a watch-only
 wallet. The key of the on-chain deposits is made in a separate folder, `DIR/cold/`, by a bitcoind
 that has no peers and is stopped before the network starts.
+
+`start --provider` adds the node of a provider that the operator pays: router ----- provider.
+`DIR/for-provider/` holds what the provider's software is given.
 """
 import argparse
 import base64
@@ -36,6 +39,12 @@ PORTS = 10
 SERVICE_METHODS = ('/lnrpc.Lightning/AddInvoice', '/lnrpc.Lightning/LookupInvoice', '/lnrpc.Lightning/ListInvoices',
                    '/lnrpc.Lightning/SubscribeInvoices', '/invoicesrpc.Invoices/CancelInvoice',
                    '/lnrpc.Lightning/ChannelBalance', '/lnrpc.Lightning/WalletBalance')
+# What the provider's software asks its own node: it can receive, and cannot pay.
+PROVIDER_METHODS = ('/lnrpc.Lightning/AddInvoice', '/lnrpc.Lightning/SubscribeInvoices', '/invoicesrpc.Invoices/CancelInvoice',
+                    '/invoicesrpc.Invoices/LookupInvoiceV2', '/lnrpc.Lightning/GetTransactions',
+                    '/lnrpc.Lightning/SubscribeTransactions')
+# The address of the provider's node inside the provider's virtual machine.
+PROVIDER_ADDRESS = '10.0.2.100'
 # What the service asks bitcoind: all of it reads.
 WATCH_METHODS = ('getblockchaininfo', 'getwalletinfo', 'getaddressinfo', 'listsinceblock', 'getbalance')
 WATCH_RANGE = 9999
@@ -72,8 +81,8 @@ def private(path, text):
 
 
 class Lnd:
-    def __init__(self, network, name, rpc, *, rest=None, p2p=None):
-        self.network, self.name, self.rpc, self.rest, self.p2p = network, name, rpc, rest, p2p
+    def __init__(self, network, name, rpc, *, rest=None, p2p=None, address=None):
+        self.network, self.name, self.rpc, self.rest, self.p2p, self.address = network, name, rpc, rest, p2p, address
         self.folder = network.folder/name
         self.process = None
 
@@ -88,7 +97,8 @@ class Lnd:
                    '--bitcoind.txpollinginterval=500ms', '--bitcoin.defaultchanconfs=1', '--trickledelay=100',
                    '--minbackoff=1s', '--maxbackoff=2s', '--tlsdisableautofill',
                    f'--restlisten={HOST}:{self.rest}' if self.rest else '--norest',
-                   f'--listen={HOST}:{self.p2p}' if self.p2p else '--nolisten']
+                   f'--listen={HOST}:{self.p2p}' if self.p2p else '--nolisten',
+                   *([f'--tlsextraip={self.address}'] if self.address else [])]
         self.process = self.network.launch(self.name, command)
 
     def stop(self):
@@ -130,7 +140,7 @@ def stop_process(process, seconds=30):
 
 
 class Network:
-    def __init__(self, folder, port):
+    def __init__(self, folder, port, provider=False):
         self.folder, self.ports = Path(folder).absolute(), list(range(port, port+PORTS))
         self.children = {}
         self.logins = {}
@@ -138,12 +148,15 @@ class Network:
         self.router = Lnd(self, 'router', port+4, p2p=port+5)
         self.customer = Lnd(self, 'customer', port+6)
         self.nodes = [self.operator, self.router, self.customer]
+        self.provider = Lnd(self, 'provider', port+7, address=PROVIDER_ADDRESS) if provider else None
+        if provider:
+            self.nodes.append(self.provider)
 
     @classmethod
     def attach(cls, folder):
         """The network that another process started below `folder`."""
         state = json.loads((Path(folder)/'network.json').read_text())
-        network = cls(folder, state['port'])
+        network = cls(folder, state['port'], state['provider'])
         network.logins = state['logins']
         return network
 
@@ -233,7 +246,10 @@ class Network:
             list(pool.map(lambda node: node.ready(), self.nodes))
         self.open_channels()
         self.write_service(descriptor)
-        private(self.folder/'network.json', json.dumps(dict(pid=os.getpid(), port=self.ports[0], logins=self.logins)))
+        if self.provider:
+            self.write_credential(self.folder/'for-provider', self.provider, PROVIDER_METHODS)
+        private(self.folder/'network.json', json.dumps(dict(pid=os.getpid(), port=self.ports[0], logins=self.logins,
+                                                            provider=self.provider is not None)))
 
     def make_cold_key(self):
         """SEC-48: the key that can spend the deposits is made apart, and only its public half leaves."""
@@ -257,18 +273,28 @@ class Network:
             key = peer.cli('getinfo')['identity_pubkey']
             node.cli('openchannel', f'--node_key={key}', f'--connect={HOST}:{peer.p2p}', f'--local_amt={CHANNEL_SATS}',
                      f'--push_amt={PUSH_SATS}', '--sat_per_vbyte=2')
+        if self.provider:
+            # The router pays for this channel, so the provider can receive at once and starts with nothing.
+            self.provider.cli('connect', f"{self.router.cli('getinfo')['identity_pubkey']}@{HOST}:{self.router.p2p}")
+            self.router.cli('openchannel', f"--node_key={self.provider.cli('getinfo')['identity_pubkey']}",
+                            f'--local_amt={CHANNEL_SATS}', '--sat_per_vbyte=2')
         self.mine(6)
         self.usable()
 
     def usable(self, seconds=60):
-        """Both channels carry payments, and the customer knows the whole route."""
+        """Every channel carries payments, and those who pay know the whole route."""
+        edges = len(self.nodes)-1
+
+        def known(node):
+            graph = node.cli('describegraph')
+            return (len(graph['edges']) == edges and all(e['node1_policy'] and e['node2_policy'] for e in graph['edges'])
+                    and sum(n['last_update'] > 0 for n in graph['nodes']) == edges+1)
+
         def check():
-            if any(c['active'] is False for node, count in ((self.customer, 1), (self.router, 2), (self.operator, 1))
+            if any(c['active'] is False for node in self.nodes for count in [edges if node is self.router else 1]
                    for c in [*node.cli('listchannels')['channels'], *[dict(active=False)]*count][:count]):
                 return False
-            graph = self.customer.cli('describegraph')
-            return (len(graph['edges']) == 2 and all(e['node1_policy'] and e['node2_policy'] for e in graph['edges'])
-                    and sum(node['last_update'] > 0 for node in graph['nodes']) == 3)
+            return known(self.customer) and (self.provider is None or known(self.operator))
         until(check, seconds, 'the channels are usable')
 
     def write_service(self, descriptor):
@@ -282,6 +308,13 @@ class Network:
             network='regtest', lnd_url=f'https://{HOST}:{self.operator.rest}',
             lnd_certificate=(self.operator.folder/'tls.cert').read_text(),
             bitcoind_url=f'http://{HOST}:{self.ports[0]}', wallet='deposits', descriptor=descriptor), indent=2)+'\n')
+
+    def write_credential(self, folder, node, methods):
+        """A credential for `methods` of one node and no other, with the certificate of that node."""
+        folder.mkdir(mode=0o700)
+        with open(folder/'lnd-macaroon', 'wb', opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
+            file.write(bytes.fromhex(node.cli('bakemacaroon', *('uri:'+method for method in methods))))
+        private(folder/'lnd-certificate', (node.folder/'tls.cert').read_text())
 
     def stop(self):
         """Every process of this network, whatever state `start` left it in."""
@@ -307,9 +340,9 @@ class Network:
 
 
 @contextmanager
-def running(folder, port):
+def running(folder, port, provider=False):
     """A started network that is stopped and removed at the end, also after a failure."""
-    network = Network(folder, port)
+    network = Network(folder, port, provider)
     try:
         network.start()
         yield network
@@ -328,6 +361,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     start = commands.add_parser('start', help='run the network until Ctrl-C or `stop`, then remove it')
     start.add_argument('--port', type=int, default=25480, help=f'the first of {PORTS} free ports (default: 25480)')
+    start.add_argument('--provider', action='store_true', help='add the node of a provider that the operator can pay')
     commands.add_parser('stop', help='stop the network that `start` runs, and wait until it is gone')
     commands.add_parser('status', help='show the chain, the channels and the balances')
     pay = commands.add_parser('pay-invoice', help='pay an invoice from the customer\'s node')
@@ -348,7 +382,7 @@ def main():
             signal.signal(number, interrupted)
         started = time.monotonic()
         try:
-            with running(args.dir, args.port) as network:
+            with running(args.dir, args.port, args.provider) as network:
                 print(f'ready in {time.monotonic()-started:.0f} s; service settings in {network.folder}/service', flush=True)
                 while all(child.poll() is None for child in network.children.values()):
                     time.sleep(.5)
