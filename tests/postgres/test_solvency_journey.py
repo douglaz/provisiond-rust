@@ -194,6 +194,29 @@ class SolvencyJourneyTests(unittest.TestCase):
             report(dict(legs, outputs=[dict(amount_sats=100, confirmations=2)]))
             eventually(lambda: w.h.sql(HALT) == 'f')
 
+    def test_a_credit_that_the_holdings_do_not_show_yet_starts_no_halt(self):
+        """LDG-20/40/53: a payment is credited at once, and the holdings that include it are read up to a second later."""
+        with solvency_workflow() as w:
+            tenant = funded(w, 'credits', 100)
+            self.assertFalse(check(w, 335))
+            bystander = mint(w, tenant, 'bystander')
+            for n in range(1, 7):
+                deposit = mint(w, tenant, f'credit-{n}')
+                payment_hash = w.h.sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{deposit['id']}'")
+                http(w.h.ports[6], 'POST', '/control', dict(
+                    settlement=settled('lightning', destination=deposit['lightning']['invoice'], settled=True,
+                                       payment_hash=payment_hash, amount_sats=200, preimage_known=True),
+                    holdings=dict(channels=dict(local_sats=335 + 200 * n, encumbered_sats=0), outputs=[])))
+                swept = len(events(w.engine, 'resolution_sweep_complete'))
+                eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) >= swept + 3)
+            self.assertEqual(w.h.sql('SELECT count(*) FROM provisiond.payments'), '7')
+            self.assertEqual(alarms(w, 'payables_headroom_shortfall'), [])
+            view = w.request('GET', '/v1/deposits/' + bystander['id'], tenant=tenant)
+            self.assertFalse(view['lightning']['cancelled'])
+            # What the credits do not explain is a shortfall as before.
+            w.rail_holdings(1300)
+            eventually(lambda: w.h.sql(HALT) == 't')
+
     def test_payable_floors_payment_and_omission(self):
         with solvency_workflow() as w:
             funded(w, 'floors', 100)

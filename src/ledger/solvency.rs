@@ -2,7 +2,7 @@
 //! cover and keep one verdict for every gate that reads it.
 use super::payables;
 use crate::store::Transaction;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 /// The payables facts, as one SQL expression for the caller's statement.
@@ -21,6 +21,15 @@ pub(crate) async fn check(tx: &mut Transaction, facts: &Value) -> Result<Option<
     // LDG-20/40: a shortfall is decisive even with omitted legs. Only a full
     // pass lifts the halt, and only while the same observation is current.
     let short = i128::from(held) < check.required_sats;
+    // LDG-40/53: a payment is owed to its customer from its credit, and held only in a reading that
+    // began after it. A shortfall that such payments explain is not computed yet: it starts nothing,
+    // and the next reading, a second later, decides. A halt in force stays.
+    let credited = facts["credited_since"]
+        .as_i64()
+        .context("credits since the holdings were read")?;
+    if short && !pool.halt && i128::from(held) + i128::from(credited) >= check.required_sats {
+        return Ok(None);
+    }
     if (short || check.complete) && pool.halt != short {
         tx.rows(
             "UPDATE provisiond.funding_health SET solvency_halt=$1 WHERE singleton

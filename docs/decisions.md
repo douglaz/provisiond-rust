@@ -8786,6 +8786,13 @@ on current holdings lifts it. The billing read derives coverage using the same
 fresh observation. The engine checks on its existing resolution loop. The transport
 deadline bounds the age of the input. The check's cadence remains open in `pv-rkf3`.
 
+A payment is credited as soon as it is seen, up to a second before the next reading of the
+holdings can include it. A shortfall that the credits since the reading explain therefore
+starts no halt and raises no alarm: the next reading decides. It lifts no halt either.
+
+At LND the encumbered portion is what outgoing payments that are still open have taken from the
+local balance. Incoming ones can still fail, so neither treatment counts them.
+
 ### D-134. Offer terms used for admission and dispatch
 
 PRV-44, PRV-13b, PRV-13c and WIR-30 make both catalogue routes and new creates read the same

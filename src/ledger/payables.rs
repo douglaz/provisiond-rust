@@ -694,6 +694,8 @@ pub(crate) const FACTS: &str = "jsonb_build_object(
         OR EXISTS(SELECT FROM provisiond.cleanup_reports WHERE resource_kind<>'key'),
     'halt',(SELECT solvency_halt FROM provisiond.funding_health WHERE singleton),
     'holdings',(SELECT to_jsonb(h) FROM provisiond.current_holdings h),
+    'credited_since',(SELECT COALESCE(sum(p.amount_sats),0) FROM provisiond.payments p,
+        provisiond.current_holdings h WHERE p.created_at>=h.read_at),
     'now',to_jsonb(statement_timestamp()))";
 
 impl Pool {
