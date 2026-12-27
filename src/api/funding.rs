@@ -619,6 +619,7 @@ pub(super) async fn watch(
     let component = store.component();
     let mut sightings = Sightings::new(&p, batches);
     let mut next_holdings = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut asked = BTreeSet::new();
     loop {
         hold(&component).await;
         sightings.schedule_retry()?;
@@ -635,7 +636,7 @@ pub(super) async fn watch(
             component.trace(json!({"event":"invoice_cancellation_pending"}));
         }
         let finality_seconds = p.n("finality_seconds");
-        let watch = match WatchSet::query(&store, finality_seconds).await {
+        let mut watch = match WatchSet::query(&store, finality_seconds).await {
             Ok(watch) => watch,
             Err(_) => {
                 component.trace(json!({"event":"funding_watch_set_unavailable"}));
@@ -643,6 +644,10 @@ pub(super) async fn watch(
                 continue;
             }
         };
+        // LDG-51/57 (D-138): an invoice can be paid until it expires, so one read that starts after
+        // the expiry sees a payment that came after the last one. A read that failed is repeated.
+        let unexpired = watch.lightning.clone();
+        watch.lightning.append(&mut asked);
         let follow: Vec<_> = watch.follow_onchain.keys().collect();
         let observations = {
             let _call = component.external(crate::store::ExternalKind::Rail)?;
@@ -654,6 +659,11 @@ pub(super) async fn watch(
                 Duration::from_secs(2),
             )
             .await
+        };
+        asked = if observations.is_ok() {
+            unexpired
+        } else {
+            watch.lightning.clone()
         };
         match observations {
             Ok(v) => {

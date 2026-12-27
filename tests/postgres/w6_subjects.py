@@ -162,6 +162,13 @@ def bad_subject(w):
         with skipped('exhausted', bad, 'operations', 'INSERT', 'machine_id', bad, arrange=lambda: w.h.sql(exhaust)):
             assert not cancelled(bad)
         running(w, lambda: cancelled(bad))
+        # LDG-13, PRV-13e: a provider that does not answer a resolution read delays no cancellation.
+        machine = w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{other}'")
+        hold.touch()
+        eventually(lambda: any(e['hold'] == hold.name for e in events(w.engine, 'test_held')))
+        w.h.sql(f"UPDATE provisiond.machines SET runway_until=clock_timestamp()-interval '1 second' WHERE id='{machine}'")
+        running(w, lambda: cancelled(machine))
+        hold.unlink()
         # What is not one subject's data still ends the engine: here, a lock that is not available.
         with refused(w, 'meter_totals', 'INSERT OR UPDATE', 'subject_id', good, code='55P03'):
             eventually(lambda: w.engine.poll() is not None)

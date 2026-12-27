@@ -123,6 +123,13 @@ pub static PARSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
     #[cfg(feature = "store-test-hooks")]
     PARSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    /// D-138: neither `text` nor `jsonb` can hold U+0000, so no request with it can be recorded.
+    fn storable<E: de::Error>(text: &str) -> Result<(), E> {
+        if text.contains('\0') {
+            return Err(E::custom("U+0000"));
+        }
+        Ok(())
+    }
     struct Strict(Value);
     impl<'de> Deserialize<'de> for Strict {
         fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -139,9 +146,7 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
                     Ok(Strict(Value::Null))
                 }
                 fn visit_str<E: de::Error>(self, v: &str) -> Result<Strict, E> {
-                    Ok(Strict(json!(v)))
-                }
-                fn visit_string<E: de::Error>(self, v: String) -> Result<Strict, E> {
+                    storable(v)?;
                     Ok(Strict(json!(v)))
                 }
                 fn visit_i64<E: de::Error>(self, v: i64) -> Result<Strict, E> {
@@ -171,6 +176,7 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
                 fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Strict, A::Error> {
                     let mut out = serde_json::Map::new();
                     while let Some(k) = a.next_key::<String>()? {
+                        storable(&k)?;
                         if out.contains_key(&k) {
                             return Err(de::Error::custom("duplicate member"));
                         }
@@ -557,6 +563,8 @@ mod tests {
             r#"{"x":[1.0]}"#,
             "1e0",
             "9007199254740992",
+            r#"{"x":["a\u0000b"]}"#,
+            r#"{"a\u0000b":1}"#,
         ] {
             assert!(parse(s.as_bytes()).is_err(), "{s}");
         }

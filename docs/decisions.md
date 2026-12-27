@@ -8916,3 +8916,21 @@ and the engine, and a separate payer's folder.
   its evidence must be kept.
 - **Cancellations have their own loop.** The runway dates and then the cancellations run together, in the order that
   PRV-13e needs, apart from the loop that reads the providers. A slow provider delays its own readings only.
+
+### D-138. What passes does not end the API
+
+- **A refused accept** (the caller left, or the process has no free descriptor) is traced as `api_accept_failed`, and the
+  listener accepts again after 100 ms. **A panicked request** is traced as `api_request_task_failed` and costs only its
+  own caller a reply; its sent COMMIT stays with the process, as for a handler that was cancelled (STO-7/55). A panic
+  inside a lock that later requests share still ends the API, because each of them would fail.
+- **A housekeeping pass that failed** at any statement, or whose COMMIT was not acknowledged, is traced as
+  `housekeeping_tick_skipped` with its stage, and the next tick starts again. The pass only removes what is due, so it finds
+  whatever the lost one left. This replaces the exits that D-70 and D-93 kept after the start of its transaction.
+- **The funding watcher and the retry of its sightings keep their rules**: an error, a panic or an end of either stops
+  the API, because a payment could go unseen.
+- **U+0000 in a request** cannot be stored in `text` or `jsonb`. `wire::parse` refuses it in any string or member name, and
+  the query decoder in any value, as `invalid_request`. Before, a create answered a retryable 500 that no retry could pass.
+- **The simulated rail's watcher** asks once more about each invoice that it watched and that has expired since (LDG-51/57).
+  An invoice can be paid until its last moment, and the last ordinary read is up to 100 ms before that. A failed read
+  is repeated until one succeeds. On-chain addresses and invoices that expired while no process ran are not asked for again:
+  the watch stays bounded by the expiry. The real nodes report a settlement whenever it happens (D-135).

@@ -263,10 +263,10 @@ connections. A failure closes the listener, cancels and joins both periodic task
 request handlers one second to finish before cancelling and joining the remainder. The existing
 Process then has its unchanged one-second drain bound. A sent COMMIT remains process-owned even
 after its handler is cancelled; unresolved work at that bound requires exit 1, with no rollback or
-nonexecution inferred. D-70 supersedes the earlier background-checkout exit behavior: pretransaction
-housekeeping checkout/probe failures skip the tick and try again after one second. Errors after
-transaction entry still end the service under the existing ownership policy; API components do not
-run the engine's whole-transaction retry loop. Recovery from such an exit uses the supervisor/operator
+nonexecution inferred. D-138: a failed housekeeping pass skips the tick and tries again after one second,
+also when its COMMIT was not acknowledged; a refused accept and a panicked request are traced, and the
+service goes on. Errors of the funding tasks still end it; API components do not run the engine's
+whole-transaction retry loop. Recovery from such an exit uses the supervisor/operator
 and ordinary keyed request or adapter replay after the underlying problem is addressed. This is
 bounded failure handling, not an availability guarantee.
 The engine dispatches queued creates after its acknowledged startup generation and ordinary restart
@@ -357,7 +357,8 @@ address included. The rest of this paragraph is about the simulated rail.
 Its watcher queries unexpired deposits on every pass, including its first pass after
 startup, and asks the simulator only for their addresses and invoices (LDG-54/55/57, STO-32). An
 expired on-chain address remains payable. Ordinary polls stop asking for it, so a late payment
-can go unnoticed. A final observation from a poll already in flight can still credit.
+can go unnoticed. An invoice cannot be paid after its expiry; the process that watched it asks once more after
+that, for a payment in its last moment (D-138).
 A payment seen with at least one on-chain confirmation while the address was watched is
 recorded before credit and followed by outpoint through the deposit's configured finality
 window. Zero-confirmation broadcasts create no follow entry. The watcher reloads the uncredited

@@ -45,6 +45,9 @@ impl ConsumedAdmission<'_> {
     }
 }
 impl Admission {
+    pub fn poisoned(&self) -> bool {
+        self.spent.is_poisoned()
+    }
     pub fn new(delay_ms: u64, validity: i64, capacity: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(
             delay_ms > 0 && validity > 0 && capacity > 0,
