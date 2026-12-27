@@ -336,7 +336,7 @@ def main():
                 parser.error(f'{name} is not on PATH; run this in the development shell')
         if args.dir.exists():
             parser.error(f'{args.dir} exists already; name a new folder')
-        for number in (signal.SIGTERM, signal.SIGHUP):
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, interrupted)
         started = time.monotonic()
         try:
