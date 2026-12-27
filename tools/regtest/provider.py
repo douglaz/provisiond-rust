@@ -52,7 +52,9 @@ class Provider:
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'operator', '-f', str(key)], check=True)
         shutil.copy(self.folder/'operator.pub', credentials/'operator-key')
         private(self.config, SSH.format(host=HOST, port=self.ssh_port, key=key, config=self.config))
-        env = dict(os.environ, NIX_DISK_IMAGE=str(self.folder/'disk.qcow2'), TMPDIR=str(self.folder), USE_TMPDIR='1',
+        # The launcher would add what these hold to the machine: another network card, or another kernel.
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(('QEMU_', 'NIXPKGS_QEMU_'))}
+        env = dict(clean, NIX_DISK_IMAGE=str(self.folder/'disk.qcow2'), TMPDIR=str(self.folder), USE_TMPDIR='1',
                    PROVIDER_SSH=str(self.ssh_port), PROVIDER_NODE=str(self.network.provider.rpc),
                    PROVIDER_CREDENTIALS=str(credentials))
         self.vm = self.launch('machine', [str(BUILT/'bin/run-provider-vm')], env)

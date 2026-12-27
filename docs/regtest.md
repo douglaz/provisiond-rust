@@ -169,9 +169,10 @@ recorded the provider's invoice. It cannot pay it.
 python3 tools/regtest/payer.py --dir run/lab/payer
 ```
 
-It shows the operation, the amount, the node that is paid, the expiry and the payment hash. Type the first 8
-characters of the hash to approve. It checks the invoice at the operator's node and pays it once. Its record is
-`run/lab/payer/payments.jsonl`. The invoice is good for ten minutes. If you leave it unpaid, the operation
+It reads the invoice at the operator's node, checks it, and shows the operation with what the node read: the amount,
+the node that is paid, the expiry and the payment hash. Type the first 8 characters of the hash to approve that exact
+invoice. If the service has withdrawn or changed it meanwhile, nothing is paid; otherwise it is paid once. The payer's
+record is `run/lab/payer/payments.jsonl`. The invoice is good for ten minutes. If you leave it unpaid, the operation
 becomes `needs_reconciliation`, and the customer has their money back once an operator resolves it as `absent`
 ([runbook](runbook.md)), or after 15 minutes without one.
 
@@ -220,9 +221,12 @@ python3 tools/regtest/network.py --dir run/lab/network status
 ssh -n -F run/lab/provider/ssh_config provider 'virsh -c qemu:///system list --all
   mariadb lnvps -e "SELECT id, deleted+0 FROM vm; SELECT hex(id), amount, payment_type, is_paid+0 FROM subscription_payment;
   SELECT currency, balance FROM account_credit"'
-curl -sS http://127.0.0.1:25493/v1/provider-accounts/lnvps/billing \
-  -H "Authorization: Bearer $(cat run/lab/service/operator-token)" | python3 -m json.tool
+printf 'Authorization: Bearer %s\n' "$(cat run/lab/service/operator-token)" |
+  curl -sS -H @- http://127.0.0.1:25493/v1/provider-accounts/lnvps/billing | python3 -m json.tool
 ```
+
+The operator's token goes to `curl` through standard input, because other users of the machine can read a program's
+arguments.
 
 - **The ledger:** the customer has 40,000 sats.
 - **The operator's node:** it gained the 50,000 that were deposited, less 10,000 for the provider and the routing fee

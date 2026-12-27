@@ -116,6 +116,10 @@ class PurchaseWorkflow(NodeWorkflow):
         assert code == 200, body
         return body
 
+    def reported(self):
+        """The machines at the provider that the last whole account pass found without a row."""
+        return self.h.sql("SELECT resource_id FROM provisiond.cleanup_reports WHERE resource_kind='machine'")
+
     def credit(self):
         """The unused time that the provider keeps for the account, in millisatoshis, from its own database."""
         rows = self.lnvps.sql('SELECT currency,balance,auto_apply FROM account_credit')
@@ -154,9 +158,9 @@ def four_records(w):
     # LDG-40/75: the solvency check has read the nodes' real balances, and owes the provider nothing.
     holdings = lambda: (int(net.operator.cli('channelbalance')['local_balance']['sat'])
                         + int(net.operator.cli('walletbalance')['confirmed_balance']))
-    billing = eventually(lambda: (b := w.billing())['coverage']['held_sats'] == holdings() and b, 30)
+    billing = eventually(lambda: (b := w.billing())['coverage']['held_sats'] == holdings() and b['coverage']['complete'] and b, 30)
     owed = topups-charges
-    assert billing['coverage']['complete'] and not billing['coverage']['halt_in_force'], billing
+    assert not billing['coverage']['halt_in_force'], billing
     assert billing['coverage']['required_sats'] == owed and billing['rows'] == billing['currencies'] == [], billing
     assert {o['payment_hash'] for o in billing['pay_first_orders'] if o['payment']} == set(sent), billing
     w.h.event('four_records_agree', deposits_sats=topups, paid_to_provider_msat=provider_paid, routing_fees_msat=fees,
@@ -183,12 +187,34 @@ def whole(w):
     settings.write_text(json.dumps(good))
     code, said = w.approve(operation, '0'*64)
     assert code == 1 and 'another payment hash' in said, said
+    # An invoice replaced after the approval, and one withdrawn or replaced just before the payment.
+    own = payer.Payer(w.payer)
+    shown = own.payable()[operation]
+    other = dict(shown, encoded_invoice=shown['encoded_invoice'].upper())
+    for rows, reason in (([other], 'not the one that was approved'), ([shown, None], 'withdrew or changed'),
+                         ([shown, other], 'withdrew or changed')):
+        reads = iter(rows)
+        own.payable = lambda: {operation: next(reads)}
+        try:
+            own.pay(operation, payment_hash, shown)
+            raise AssertionError('paid: '+reason)
+        except payer.Refused as refusal:
+            assert reason in str(refusal), refusal
     assert w.network.operator.cli('listpayments', '--include_incomplete')['payments'] == []
     # Two approvals at one moment, and one after them: one payment.
     both = [Popen([*PAYER, '--dir', w.payer, '--approve', operation, payment_hash], stdout=PIPE, text=True) for _ in range(2)]
     said = sorted(p.communicate(timeout=180)[0] for p in both)
     assert [p.returncode for p in both] == [0, 0] and said[0].startswith('paid before') and said[1].startswith('paid now'), said
     assert w.approve(operation, payment_hash)[1].startswith('paid before')
+    # A payment belongs to the operation it was approved for, and to none that the record does not name.
+    record = w.payer/'payments.jsonl'
+    written = record.read_text()
+    code, said = w.approve(t['tenant_id'], payment_hash)
+    assert code == 1 and 'another operation' in said and record.read_text() == written, said
+    record.write_text('')
+    code, said = w.approve(operation, payment_hash)
+    assert code == 1 and 'the record of approvals does not' in said and record.read_text() == '', said
+    record.write_text(written)
     machine = w.machine(t, operation)
     assert machine['state'] == 'cancellation_scheduled' and w.balance(t)['balance_sats'] == 50_000-PRICE, machine
     (address,) = machine['public_ips']
@@ -251,6 +277,8 @@ def crash(w):
     assert w.provider_rows() == rows, 'PRV-52: a restart leaves the provider\'s records as they were'
     read = eventually(lambda: (r := w.steps(operation).get('resolution_read', {})).get('machine') and r, 60)
     assert read['recorded_payment_seen'] and w.balance(t)['balance_sats'] == 50_000, read
+    # OPS-32: a paid machine without a row is reported, and the solvency check incomplete, until it is resolved.
+    eventually(lambda: w.reported() == vm and not w.billing()['coverage']['complete'])
     w.resolve(operation, resolution='observed', external_id=vm)
     machine = w.machine(t, operation)
     assert w.balance(t)['balance_sats'] == 50_000-PRICE
@@ -297,11 +325,10 @@ def unpaid(w):
     code, said = w.approve(operation, payment_hash)
     assert code == 1 and 'no payable invoice' in said, said
     # OPS-32: what the provider still lists is now the operator's to see. It drops an unpaid order after an hour.
-    reports = lambda: w.h.sql("SELECT resource_id FROM provisiond.cleanup_reports WHERE resource_kind='machine'")
-    eventually(lambda: reports() == vm)
+    eventually(lambda: w.reported() == vm)
     order = int(w.steps(operation)['order']['subscription_id'])
     w.lnvps.sql(f'UPDATE subscription SET created=created-INTERVAL 1 HOUR WHERE id={order}')
-    eventually(lambda: reports() == '', 60)
+    eventually(lambda: w.reported() == '', 60)
     assert w.lnvps.sql(f'SELECT id FROM vm WHERE id={int(vm)}') == [] and 'VM'+vm not in w.lnvps.machines()
 
 

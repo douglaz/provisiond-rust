@@ -40,6 +40,8 @@ max_connections = 24
 fsync = off
 synchronous_commit = on
 synchronous_standby_names = 'FIRST 1 (provisiond_sync)'
+# A refused statement that sets a password is not copied to the log.
+log_min_error_statement = panic
 """
 
 
@@ -105,7 +107,9 @@ class Service:
         return str(Path(os.environ.get('CARGO_TARGET_DIR', REPOSITORY/'target'))/'debug'/name)
 
     def settings(self, role):
-        return dict(self.env, PROVISIOND_PROFILE='local-simulator', PROVISIOND_APPLICATION_ROLES='app',
+        # The address holds this role's own password. The file with every login is not for the service.
+        env = {name: value for name, value in self.env.items() if name != 'PGPASSFILE'}
+        return dict(env, PROVISIOND_PROFILE='local-simulator', PROVISIOND_APPLICATION_ROLES='app',
                     PROVISIOND_DATABASE_URL=f'host={HOST} port={self.primary} user={role} '
                                             f'password={self.passwords[role]} dbname=postgres sslmode=disable',
                     PROVISIOND_STANDBY_NAME='provisiond_sync', PROVISIOND_STANDBY_ROLE='replicator',
