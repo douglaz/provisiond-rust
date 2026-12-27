@@ -358,7 +358,8 @@ class SolvencyJourneyTests(unittest.TestCase):
                 eventually(lambda: w.h.sql("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=1347572814 AND granted") == '1')
                 status, refused, _ = create('order-second').result()
                 locked.result()
-            self.assertEqual((status, refused['error']['details']['gate']), (503, 'solvency'), refused)
+            self.assertEqual(status, 503, refused)
+            self.assertEqual(refused['error']['details']['gate'], 'solvency', refused)
 
     def test_payable_floors_payment_and_omission(self):
         with solvency_workflow() as w:

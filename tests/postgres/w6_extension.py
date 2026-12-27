@@ -187,6 +187,7 @@ def tail(w, tenant, path, key, body, expected, skipped):
     """API-7, WIR-9a: one refusing tail. `expected` holds (status, kind, details, retryable) in order.
     A pacing of None is read from the entry, where it must be a positive number."""
     code, value, headers = http(w.h.ports[4], 'POST', path, body, tenant['spending_token'], key)
+    assert code == expected[0][0], (key, code, value)
     error = value['error']
     details = dict(error['details'])
     entries, unchecked = details.pop('refusals'), details.pop('not_checked')
