@@ -1731,7 +1731,7 @@ def close_outage(w):
     from w5 import external
     from w6 import proof
     from w6_extension import cancellations
-    from w6_rates import LOST,PAST_BOUND,RATED,arms,fifth,funded,paused,rest,tolerate
+    from w6_rates import LOST,PAST_BOUND,RATED,arms,fifth,funded,paused,tolerate
     h=w.h
     def refused():
         blocked=operator(w,'close',id,ok=False)
@@ -1753,7 +1753,8 @@ def close_outage(w):
         with paused(w,'hold-dispatch','test_dispatch_paused'):
             a['claimed'].lapse();a['claimed'].queued()
             a['claimed'].history(LOST)
-        rest(w)
+            # A second pause right after this one could begin before the engine saw the first one end.
+            w.stop_engine()
         id=new_incident(w,PROVISIOND_RECOVERY_INTERVAL_SECONDS='30')
         eventually(lambda:h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents WHERE id='{id}'")=='t',60)
         eventually(lambda:h.sql(f"SELECT count(*) FROM provisiond.recovery_account_passes WHERE incident_id='{id}' AND second_completed_at IS NOT NULL")=='2')
