@@ -284,7 +284,9 @@ def posting_reads(log, offset):
 
     def scanned(node):
         rows = sum(node.get(name, 0) for name in ('Actual Rows', 'Rows Removed by Filter', 'Rows Removed by Index Recheck'))
-        return (rows * node['Actual Loops'] if 'Scan' in node['Node Type'] else 0) + sum(map(scanned, node.get('Plans', [])))
+        # A bitmap index scan counts entries, those of dead row versions too. Its heap scan counts the rows.
+        scan = 'Scan' in node['Node Type'] and node['Node Type'] != 'Bitmap Index Scan'
+        return (rows * node['Actual Loops'] if scan else 0) + sum(map(scanned, node.get('Plans', [])))
 
     postings, sessions = [], {}
     for session, text in plans:
