@@ -17,6 +17,7 @@ fn message(name: &str) -> &'static str {
         "paid_undelivered_past_expiry" => {
             "a confirmed payment has no delivered machine and its paid expiry has passed"
         }
+        "holdings_unavailable" => "a complete, current holdings observation is unavailable",
         "payables_headroom_shortfall" => {
             "held satoshis are below the payables check's right-hand side"
         }
@@ -51,9 +52,8 @@ impl Engine {
     /// losing it. An episode this pass saw clear is retired instead of marked once its line is
     /// written, so its condition recurring before the next pass is a new episode. The ledger
     /// audit is not repeated: its latched `spending_health.ledger_valid` is the condition.
-    /// Headroom uses the billing read's derivation and runs only when the profile states held
-    /// satoshis.
-    pub async fn reconciliation_alarms(&self, held_sats: Option<i64>) -> Result<()> {
+    /// Headroom uses the billing read's derivation when the profile enables the holdings check.
+    pub async fn reconciliation_alarms(&self, check_holdings: bool) -> Result<()> {
         self.database.ensure_new_work()?;
         let component = self.database.reconciliation_component();
         let raised = self
@@ -79,8 +79,8 @@ impl Engine {
                                           UNION ALL
                                           SELECT name,subject,details FROM provisiond.rate_conditions) c),'facts',{})::text",
                                 // The payables facts scan every cost record and tenant balance:
-                                // read them only when there is a stated holding to compare.
-                                if held_sats.is_some() { solvency::FACTS } else { "null" }
+                                // read them only when the profile enables the holdings check.
+                                if check_holdings { solvency::FACTS } else { "null" }
                             ),
                             &[],
                         )
@@ -90,8 +90,8 @@ impl Engine {
                         .as_array()
                         .context("conditions")?
                         .clone();
-                    if let Some(held) = held_sats {
-                        current.extend(solvency::check(tx, held, &value["facts"]).await?);
+                    if check_holdings {
+                        current.extend(solvency::check(tx, &value["facts"]).await?);
                     }
                     // Pending rows: this pass's new episodes and every stored episode whose line
                     // is unwritten, by its persisted id, even if its condition has since cleared.

@@ -170,6 +170,48 @@ pub fn engine_descriptor(account: &str, config: &Value) -> Result<Value> {
         capabilities.retain(|capability| capability != "provision_virtual");
     }
     pricing::validate_descriptor(&descriptor)?;
+    // PRV-44, DOM-15: project the validated deployment inputs into the same
+    // declaration the driver and the engine consume. The legacy simulator profile
+    // states one budget and correlator for every listed channel.
+    let payment = if pricing::pay_first(&descriptor) {
+        "pay_first"
+    } else {
+        "invoiced_later"
+    };
+    let channels: Vec<_> = descriptor["channels"]
+        .as_array()
+        .context("ordering channels")?
+        .iter()
+        .map(|name| {
+            json!({
+                "name":name,"provider_payment":payment,"correlator":descriptor["correlator"],
+                "offer_is_resource":descriptor["offer_is_resource"],
+                "order_budget":{"limit":descriptor["order_budget"]["limit"],
+                                "per":descriptor["order_budget"]["per_seconds"]},
+            })
+        })
+        .collect();
+    descriptor["ordering_channels"] = json!(channels);
+    descriptor["visibility_window"] = json!({
+        "declared_seconds":descriptor["visibility_seconds"],"sample_size":0,"unmeasured":true,
+    });
+    let deletes = pricing::has(&descriptor, "delete_machine");
+    let fields = descriptor.as_object_mut().context("descriptor fields")?;
+    fields.entry("evidence_sources").or_insert_with(|| {
+        if deletes {
+            json!({"delete":["write_goal_state","resource_read"]})
+        } else {
+            json!({})
+        }
+    });
+    for field in [
+        "billing_unit",
+        "traffic_bound",
+        "cancellation_bound",
+        "rescue_address_family",
+    ] {
+        fields.entry(field).or_insert(Value::Null);
+    }
     Ok(descriptor)
 }
 

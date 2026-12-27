@@ -39,7 +39,7 @@ async fn main() {
         let resolution = resolve_operations(
             engine.clone(),
             dispatcher.clone(),
-            settings.held_sats,
+            settings.check_holdings,
             settings.rederivation,
         );
         let sweeps = sweep_accounts(engine.clone(), dispatcher.clone(), settings.account_sweep);
@@ -102,7 +102,7 @@ async fn main() {
 async fn resolve_operations(
     engine: Arc<Engine>,
     dispatcher: Arc<provisiond::engine::Dispatcher>,
-    held_sats: Option<i64>,
+    check_holdings: bool,
     rederivation: Duration,
 ) -> anyhow::Result<()> {
     loop {
@@ -112,7 +112,7 @@ async fn resolve_operations(
             engine.rederive_runways(rederivation).await?;
             engine.route_cancellations().await?;
             // After this pass's evidence is retained, alarm each new disagreement once.
-            engine.reconciliation_alarms(held_sats).await
+            engine.reconciliation_alarms(check_holdings).await
         }
         .await;
         if let Err(error) = result {

@@ -287,8 +287,9 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                attached_key=1 if paid else None, enumeration_blocked=False,
                                redirect_path=None, malformed_key_reply=False, delete_status=None,
                                drop_reply=None)
-    template = dict(id=1, name='Fixture monthly VM', region=dict(id=1),
+    template = dict(id=1, name='Fixture monthly VM', region=dict(id=1), transfer_gb=None,
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
+    upstream.standard_template = template
     catalogue = dict(templates=[template])
     account_overrides = {}
     if standard_throttle_gb is not None:
@@ -516,10 +517,10 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         path = h.root / 'fixture-signer'
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
             out.write(secrets.token_hex(32))
-        # LDG-75: the stated held satoshis the payables read and alarm compare against.
-        parameters = None if held_sats is None else dict(PARAMETERS, held_sats=held_sats)
+        # LDG-53/75: the simulator supplies the payables read and alarm with confirmed outputs.
+        parameters = None if held_sats is None else dict(PARAMETERS, channel_balance_treatment='exclude_encumbered')
         args = SimpleNamespace(smoke=False, key_file=path, run_dir=h.root, account_overrides=account_overrides,
-                               parameters=parameters)
+                               parameters=parameters, holdings_sats=held_sats)
         journey = journey_type(h, args)
         try:
             h.release_port(h.ports[5])
@@ -1547,7 +1548,8 @@ COMMIT /* store COMMIT */;
             valid['metadata']['quote_rate'].update(
                 rate_num=rate.numerator, rate_den=rate.denominator,
                 observed_at=datetime.now(timezone.utc).isoformat())
-            invalid = dict(valid, id='custom:unpriceable', recurring_price='4.51')
+            invalid = dict(valid, id='custom:unpriceable', recurring_price='4.51',
+                           cancellation_bound=w.account['cancellation_bound'][valid['id']])
             w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor ||
                 jsonb_build_object(
                     'internal_pilot', jsonb_set(descriptor->'internal_pilot', '{eur_rate,offers}',
@@ -1580,6 +1582,7 @@ COMMIT /* store COMMIT */;
             body = dict(w.create_body(tenant), offer='1', region=quote['regions'][0], max_commitment_sats=15_000)
             w.stop_engine()
             op = str(UUID(w.request('POST', '/v1/machines', body, tenant, 'standard-terms', status=202)['id']))
+            upstream.standard_template['transfer_gb'] = 400
             w.stop_api()
             w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor ||
                 jsonb_build_object(
@@ -1587,6 +1590,7 @@ COMMIT /* store COMMIT */;
                     'traffic_evidence', jsonb_build_array((descriptor #> '{traffic_evidence,0}') ||
                         jsonb_build_object('throttled_no_overage_gb', 400, 'observed_on', CURRENT_DATE)))
                 WHERE account='lab'""")
+            w.h.sql("UPDATE provisiond.offer_listings SET read_at=clock_timestamp()-interval '1 day'")
             Workflow.launch_api(w)
             w.start_engine()
             mutations = lambda: [path for method, path, _ in upstream.requests.copy()
@@ -1594,8 +1598,15 @@ COMMIT /* store COMMIT */;
             eventually(lambda: w.status(op) == 'failed' or mutations())
             self.assertEqual(mutations(), [])
             w.operation_reads(tenant, op, 'conflict', details=dict(reason='state'))
+            eventually(lambda: listed_offers(w.h)[0]['metadata']['transfer_gb'] == 400)
             (current,) = w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers']
             self.assertEqual(current['traffic_bound'], dict(throttled_no_overage_gb=400))
+            w.stop_engine()
+            upstream.standard_template['transfer_gb'] = 401
+            w.h.sql("UPDATE provisiond.offer_listings SET read_at=clock_timestamp()-interval '1 day'")
+            w.start_engine()
+            eventually(lambda: listed_offers(w.h)[0]['metadata']['transfer_gb'] == 401)
+            self.assertEqual(w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers'], [])
 
     @iteration_only
     def test_throttle_terms_change_before_claim_refuses_before_key_upload(self):

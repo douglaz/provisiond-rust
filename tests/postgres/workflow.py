@@ -13,6 +13,8 @@ from core import environment, binary
 from scenarios import prepare
 from harness import LOOPBACK, eventually
 
+BALANCE_READ = "jsonb_build_object('balance_sats'"
+
 # LDG-61: most cases state no source and set the rate through the harness's input (rate_fixture.sql).
 RATES=dict(sources=[],staleness_seconds=3600,deviation_band_bps=500,cadence_seconds=300,
  currencies=dict(USD=dict(window_seconds=86400,quorum=3,minor_scale=2,haircut_bps=0)))
@@ -95,7 +97,10 @@ def wire_rules(method,path,code,value,headers):
     operations=value.get('operations',[value]) if isinstance(value,dict) else []
     for o in operations:
         # API-21/CNF-60: a view holds WIR-10's fields only, and nothing of the stored request.
-        if 'terminal' in o:assert set(o)<=OPERATION_VIEW and SSH_KEY not in json.dumps(o),('API-21',o)
+        if 'terminal' in o:
+            assert set(o)<=OPERATION_VIEW and SSH_KEY not in json.dumps(o),('API-21',o)
+            assert o['system_reason'] is None or (
+                o['requested_by']=='system' and o['system_reason'] in PINNED['enums']['system_reason']), ('WIR-10a',o)
     paces=[o.get('poll_after_ms') for o in operations if o.get('terminal') is False]
     assert all(type(p) is int and p>=1000 and p%1000==0 for p in paces),('API-49',value)
     if paces or 'operations' in value:
@@ -167,7 +172,7 @@ def secrets_unprinted(w,secrets):
 
 
 class Workflow:
-    def __init__(self,h,defect=None,default_build=False,parameters=None,operator=False,*,drain_provider=False):
+    def __init__(self,h,defect=None,default_build=False,parameters=None,operator=False,*,drain_provider=False,holdings_sats=None):
         self.defect=defect
         self.default_build=default_build
         self.quiesced=False
@@ -204,6 +209,8 @@ class Workflow:
         h.sql("INSERT INTO provisiond.rates VALUES('USD','%s',true)"%json.dumps(self.rate))
         self.provider=self.simulator('provider',5)
         self.rail=self.simulator('rail',6)
+        if holdings_sats is not None:
+            self.rail_holdings(holdings_sats)
         self.provider_control(offers={'sim-a':[self.offer],'sim-b':[self.offer]})
         h.config['workflow']=dict(parameters=parameters or PARAMETERS,descriptor=self.descriptor,offer=self.offer,rate=self.rate,listeners=dict(api=h.ports[4],provider=h.ports[5],rail=h.ports[6]),test_build_features=[] if default_build else ['store-test-hooks'])
         self.builds={name:self.build_identity(h.target/'debug'/name,[] if default_build else ['store-test-hooks']) for name in ['api','engine','migrate','recovery']}
@@ -220,6 +227,11 @@ class Workflow:
             h.release_port(h.ports[7])
         h.release_port(h.ports[4])
         self.launch_api()
+    def rail_holdings(self, sats):
+        return http(self.h.ports[6], 'POST', '/control', dict(holdings=dict(
+            channels=dict(local_sats=0, encumbered_sats=0),
+            outputs=[dict(amount_sats=sats, confirmations=PARAMETERS['confirmation_depth'])])))
+
     def simulator(self,kind,offset):
         h=self.h;h.release_port(h.ports[offset]);root=h.root/kind;root.mkdir()
         log=(h.root/(kind+'.stdout')).open('w');err=(h.root/(kind+'.stderr')).open('w')
@@ -844,7 +856,7 @@ def overload(w,t):
         w.h.event('old_key_first_reply_lost',operation=op,observed_http_status=failed_status)
         # Saturate the read checkout used by authentication/receipt discovery only
         # after the first caller has observed its lost acknowledgement.
-        read_gate=w.h.proxy.arm("SELECT jsonb_build_object('balance_sats'",'reply')
+        read_gate=w.h.proxy.arm(BALANCE_READ,'reply')
         reading=pool.submit(http,w.h.ports[4],'GET','/v1/balance',None,t['spending_token'])
         read_gate.wait()
         snapshot_sql=f"SELECT jsonb_build_object('operations',(SELECT count(*) FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}'),'commitments',(SELECT count(*) FROM provisiond.commitments WHERE tenant_id='{t['tenant_id']}'),'receipts',(SELECT count(*) FROM provisiond.idempotency_records WHERE scope_id='{t['tenant_id']}'),'reserved',(SELECT sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id='{t['tenant_id']}'),'money',(SELECT sum(amount_sats) FROM provisiond.ledger_entries WHERE tenant_id='{t['tenant_id']}'))::text"

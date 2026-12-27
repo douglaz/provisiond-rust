@@ -53,7 +53,8 @@ const SETTLED_RETENTION: &str = "(WITH candidates AS MATERIALIZED (SELECT id,upd
 // WIR-16: earliest_runway_until is the minimum non-null runway_until over the
 // non-deleted billable machines: running, stopped and cancellation_scheduled
 // (LDG-37) and failed, which does not stop the meter (LDG-74; D-82).
-const BALANCE_TOTALS: &str = "jsonb_build_object('balance_sats',COALESCE((SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id=$1 ORDER BY seq DESC LIMIT 1),0),'committed_sats',COALESCE((SELECT sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id=$1 AND state='open'),0),'earliest_runway_until',(SELECT provisiond.wire_time(min(runway_until)) FROM provisiond.machines WHERE tenant_id=$1 AND state IN ('running','stopped','cancellation_scheduled','failed')))";
+const BALANCE_TOTALS: &str = "CASE WHEN (SELECT ledger_valid FROM provisiond.spending_health WHERE singleton)
+    THEN jsonb_build_object('balance_sats',COALESCE((SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id=$1 ORDER BY seq DESC LIMIT 1),0),'committed_sats',COALESCE((SELECT sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id=$1 AND state='open'),0),'earliest_runway_until',(SELECT provisiond.wire_time(min(runway_until)) FROM provisiond.machines WHERE tenant_id=$1 AND state IN ('running','stopped','cancellation_scheduled','failed'))) ELSE 'null'::jsonb END";
 
 fn operation_result(v: &Value) -> Result<Value> {
     if !v["body"].is_null() && v["expired"] != true {
@@ -912,7 +913,10 @@ impl State {
             );
         }
         let price = priced.context("price")?;
-        let o = offer.context("offer")?;
+        let mut o = offer.context("offer")?.clone();
+        o["billing_unit"] = pricing::declared_billing_unit(&o, descriptor)
+            .context("billing unit")?
+            .clone();
         self.ceiling(
             tx,
             tenant,
@@ -936,10 +940,8 @@ impl State {
             )
             .into());
         }
-        let declared = o["cancellation_bound"]
-            .as_str()
-            .or_else(|| descriptor["cancellation_bound"].as_str())
-            .map(|s| format!("{s}T00:00:00Z"));
+        let declared =
+            pricing::cancellation_date(&o, descriptor)?.map(|date| format!("{date}T00:00:00Z"));
         let request = CreateRequest {
             tenant: tenant.into(),
             scope_kind: "tenant".into(),
@@ -1061,6 +1063,10 @@ impl State {
                     (self.store.value(&sql, &[&tenant]).await?, page)
                 }
             };
+            // LDG-70: an acknowledged audit mismatch withholds both totals from this snapshot.
+            if v.is_null() {
+                return Err(gate("solvency").into());
+            }
             v["available_sats"] = json!(
                 v["balance_sats"].as_i64().context("balance")?
                     - v["committed_sats"].as_i64().context("commitment")?
@@ -1371,6 +1377,8 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         operators,
     });
     funding::recover(store.clone(), &p, rail_address).await?;
+    let funding_store = Arc::new(store.periodic()?);
+    funding::refresh_holdings(&funding_store.component(), rail_address, &p).await?;
     let operator_listener = if let Some(authority) = &state.operators {
         Some(TcpListener::bind(authority.address).await?)
     } else {
@@ -1388,7 +1396,7 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         retry_queue,
     ));
     let mut funding = tokio::spawn(funding::watch(
-        Arc::new(store.periodic()?),
+        funding_store,
         p,
         rail_address,
         batches.clone(),

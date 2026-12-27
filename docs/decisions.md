@@ -8763,3 +8763,42 @@ the instant (`pvr-znn7`).
 - **Refused.** Recording the later mark as the stop would make `state_observed_at` a time at which
   nothing was read, and charge for it. A stored reading in a transaction of its own leaves the same gap
   before that transaction. A credit for the part past the stop is what LDG-38 excludes in v1.
+
+### D-133. Observed holdings for the local solvency check
+
+LDG-17, LDG-53, LDG-20, SEC-48 and OVR-17 put the two holding reads on the API funding
+side and the verdict in the engine's ledger pass. The local rail simulator answers a
+channel-balance read and a watch-only output read. The funding side passes only the
+confirmed output total, the counted channel total and the read's start time through the
+store. Keys, addresses and rail capabilities never enter this handoff.
+
+A profile enabling this check states `channel_balance_treatment` explicitly. With
+`face_value` the local balance counts, including its encumbered portion. With
+`exclude_encumbered` that portion contributes zero. Remote balances and unconfirmed
+outputs contribute zero. Face-value coverage can exceed funds available immediately
+because force-closed channels return funds on a timelock. The profile's existing
+confirmation depth determines which watch-only outputs count.
+
+A failed or invalid read clears the observation. A pair older than the two-second read
+deadline is unavailable. The engine records an unavailable-input alarm and preserves the
+stored verdict under LDG-40. A computed shortfall starts a halt. A complete passing check
+on current holdings lifts it. The billing read derives coverage using the same
+fresh observation. The engine checks on its existing resolution loop. The transport
+deadline bounds the age of the input. The check's cadence remains open in `pv-rkf3`.
+
+### D-134. Offer terms used for admission and dispatch
+
+PRV-44, PRV-13b, PRV-13c and WIR-30 make both catalogue routes and new creates read the same
+declared terms. A descriptor may supply a per-offer billing unit or the offer may report it.
+Conflicting values withhold the offer. The engine retains the accepted unit in the create and
+machine records. If both sources declare a cancellation date, the later date governs the
+sale gate. Earlier accepted records keep the date they copied.
+
+LNVPS maps the provider's calendar-month period to the upper bound specified by PRV-51.
+A cancellation date comes from the account's per-offer declaration. An absent transfer field
+leaves traffic undeclared. A numeric quota in the feed must agree with the corresponding
+declared throttle and its dated zero-overage evidence to sell. The worker reads the current
+feed before mutation, and checks its terms against the accepted offer.
+
+[The clause record](../evidence/m16e-cover-and-offers.md) names the simulator runs and the remaining
+launch-driver and case clauses.

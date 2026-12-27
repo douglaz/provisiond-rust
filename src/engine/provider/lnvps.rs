@@ -882,7 +882,6 @@ struct Template {
     name: String,
     region: Id,
     cost_plan: CostPlan,
-    transfer_gb: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -928,9 +927,8 @@ fn offer(raw: Value) -> Option<Option<Offer>> {
         template.name,
         template.region.id,
         template.cost_plan,
-        template
-            .transfer_gb
-            .is_none()
+        raw.get("transfer_gb")
+            .is_some_and(Value::is_null)
             .then_some(TrafficBound::Unlimited),
         wire::redact(raw),
     ))

@@ -197,17 +197,18 @@ pub async fn call(
     body: &Value,
     bound: Duration,
 ) -> Result<Value> {
-    call_observing(address, method, path, body, bound, None).await
+    let (_, body) = call_with_status(address, method, path, body, bound, None).await?;
+    Ok(body)
 }
 
-pub(crate) async fn call_observing(
+pub(crate) async fn call_with_status(
     address: SocketAddr,
     method: &str,
     path: &str,
     body: &Value,
     bound: Duration,
     on_accepted: StatusObserver<'_>,
-) -> Result<Value> {
+) -> Result<(u16, Value)> {
     ensure!(address.ip().is_loopback(), "simulator must use loopback");
     tokio::time::timeout(bound, async {
         let mut stream = TcpStream::connect(address).await?;
@@ -232,7 +233,7 @@ pub(crate) async fn call_observing(
         std::str::from_utf8(&bytes[..at])?;
         let reply: Value = serde_json::from_slice(&bytes[at+4..])?;
         ensure!(status == 200 || ((400..600).contains(&status) && reply["error"].is_object()), "simulator refused request");
-        Ok(reply)
+        Ok((status, reply))
     }).await.context("simulator call deadline")?
 }
 

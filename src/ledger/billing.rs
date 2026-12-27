@@ -20,7 +20,7 @@ pub async fn record(
     tx: &mut Transaction,
     account: &str,
     body: &Value,
-    held: Option<i64>,
+    check_holdings: bool,
 ) -> Result<Recorded> {
     // API-66: serialize recording per account, so concurrent invoices newly cover one month
     // once in their reported true-ups and a reference or void target is checked once.
@@ -84,6 +84,9 @@ pub async fn record(
     } else {
         None
     };
+    let held = check_holdings
+        .then(|| facts["holdings"]["held_sats"].as_i64())
+        .flatten();
     let pool = payables::pool(&facts, held)?;
     let before = payables::derive(&rows, &costs);
     rows.push(payables::Row {
@@ -122,7 +125,7 @@ pub async fn read(
     time: Option<&str>,
     id: Option<&str>,
     rows: i64,
-    held: Option<i64>,
+    check_holdings: bool,
 ) -> Result<Read> {
     let sql = format!(
             "SELECT ({facts} || jsonb_build_object(
@@ -138,6 +141,9 @@ pub async fn read(
         );
     let facts = store.value(&sql, &[&account, &time, &id, &rows]).await?;
     let (recorded, costs) = payables::facts(&facts)?;
+    let held = check_holdings
+        .then(|| facts["holdings"]["held_sats"].as_i64())
+        .flatten();
     let pool = payables::pool(&facts, held)?;
     let legs = payables::derive(&recorded, &costs);
     let (currencies, coverage) = payables::read(account, &legs, &pool)?;

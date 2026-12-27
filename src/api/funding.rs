@@ -479,6 +479,7 @@ pub(super) async fn watch(
 ) -> Result<()> {
     let component = store.component();
     let mut sightings = Sightings::new(&p, batches);
+    let mut next_holdings = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
         #[cfg(feature = "store-test-hooks")]
         if let Ok(root) = std::env::var("PROVISIOND_TEST_CONTROL") {
@@ -491,6 +492,12 @@ pub(super) async fn watch(
             }
         }
         sightings.schedule_retry()?;
+        if p.channel_balance_treatment().is_some() && tokio::time::Instant::now() >= next_holdings {
+            next_holdings = tokio::time::Instant::now() + Duration::from_secs(1);
+            if refresh_holdings(&component, address, &p).await.is_err() {
+                component.trace(json!({"event":"holdings_publication_pending"}));
+            }
+        }
         if cancel_halted_invoices(&store, &component, address, &p, &mut sightings)
             .await
             .is_err()
@@ -667,5 +674,75 @@ async fn cancel_halted_invoices(
         component
             .trace(json!({"event":"invoice_cancellation_acknowledged","deposit":invoice["id"]}));
     }
+    Ok(())
+}
+
+/// LDG-53, SEC-48 and OVR-17: only the funding side sees the two read endpoints.
+/// A failed leg invalidates the pair. The store receives totals and the dispatch
+/// time, with neither output identifiers nor any capability of the rail.
+pub(super) async fn refresh_holdings(
+    component: &Component,
+    address: std::net::SocketAddr,
+    p: &Parameters,
+) -> Result<()> {
+    use crate::local::ChannelBalanceTreatment;
+
+    let Some(treatment) = p.channel_balance_treatment() else {
+        return Ok(());
+    };
+    let started = chrono::Utc::now().to_rfc3339();
+    let deadline = Duration::from_secs(2);
+    let (channels, outputs) = {
+        let _call = component.external(crate::store::ExternalKind::Rail)?;
+        let body = Value::Null;
+        tokio::join!(
+            http::call(address, "GET", "/channel-balance", &body, deadline),
+            http::call(address, "GET", "/watch-only-outputs", &body, deadline)
+        )
+    };
+    let sats = |v: &Value| {
+        v.as_i64()
+            .filter(|s| (0..=crate::wire::SAFE_INTEGER).contains(s))
+    };
+    let totals = (|| {
+        let channels = channels.ok()?;
+        let local = sats(&channels["local_sats"])?;
+        let encumbered = sats(&channels["encumbered_sats"])?;
+        let available = local.checked_sub(encumbered).filter(|s| *s >= 0)?;
+        let counted = match treatment {
+            ChannelBalanceTreatment::FaceValue => local,
+            ChannelBalanceTreatment::ExcludeEncumbered => available,
+        };
+        let outputs = outputs.ok()?;
+        let confirmed = outputs.as_array()?.iter().try_fold(0i64, |total, output| {
+            let amount = sats(&output["amount_sats"])?;
+            let depth = output["confirmations"]
+                .as_i64()
+                .filter(|depth| *depth >= 0)?;
+            total.checked_add(if depth >= p.n("confirmation_depth") {
+                amount
+            } else {
+                0
+            })
+        })?;
+        (counted.checked_add(confirmed)? <= crate::wire::SAFE_INTEGER)
+            .then_some((counted, confirmed))
+    })();
+    let mut tx = component.begin().await?;
+    tx.rows(
+        "UPDATE provisiond.holdings_observation SET
+         read_at=$1::text::timestamptz,channel_sats=$2,onchain_sats=$3
+         WHERE singleton",
+        &[
+            &totals.map(|_| started.as_str()),
+            &totals.map(|(c, _)| c),
+            &totals.map(|(_, o)| o),
+        ],
+    )
+    .await?;
+    ensure!(
+        component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
+        "holdings observation unacknowledged"
+    );
     Ok(())
 }

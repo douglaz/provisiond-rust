@@ -87,19 +87,26 @@ payer reads one view that withholds a pilot invoice while the pilot is off.
 [D-111](decisions.md#d-111-retained-pay-first-attribution-millisatoshi-btc-and-the-pilot-flag).
 
 The operator listener records provider invoices, payments and voids and reads each
-account's billing: derived balance, accrual by UTC month, deployment headroom against
-an optional stated `held_sats`, and every retained pay-first order's attribution.
-With stated holdings the engine sets the stored solvency halt on any valued shortfall.
-The check includes LDG-76's forward stress term for each account the operator declares
-`bitcoin_direct`. Only a complete passing check lifts the halt; an undeclared account or a
-missing input preserves the previous verdict. See [D-122](decisions.md#d-122-stored-verdicts-and-cut-off-evidence)
+account's billing: derived balance, accrual by UTC month, deployment headroom, and every
+retained pay-first order's attribution. An explicit `channel_balance_treatment` in the local
+profile enables the holdings check. The API funding side reads the simulator's local channel
+balances and watch-only outputs. A computed shortfall sets the stored halt. Unavailable holdings
+raise an alarm and preserve the stored verdict. The check includes LDG-76's forward stress term
+for each account declared `bitcoin_direct`. Only a complete passing check on current holdings
+lifts the halt. See [D-133](decisions.md#d-133-observed-holdings-for-the-local-solvency-check)
 and [D-124](decisions.md#d-124-allowed-repeats-and-the-forward-stress-term).
+The simulator listing and create gate require a billing unit, traffic bound and cancellation
+bound from the offer or descriptor. The LNVPS driver reports calendar-month units under PRV-51.
+Its cancellation bound must be stated per offer. A missing traffic observation does not declare
+unlimited traffic. Machine views can render positive simulator network evidence and preserve
+`unknown` on a clear or unmapped reading. The operator restriction and case surfaces are outside
+this profile.
+
 The record verb's wire-range refusal holds against the
 snapshot it reads; a later funding credit or engine cost can still push a value out of range,
-and the read then fails closed. The engine raises six named
-reconciliation alarms from current evidence, each once per episode; an episode whose line a
-stopped engine did not write is written after restart under the same episode id, even if its
-condition has cleared. The operator verbs that attribute a deposit
+and the read then fails closed. The engine raises reconciliation alarms from current evidence.
+It emits each alarm once per episode. An episode the engine stopped before writing is written
+after restart under the same episode identifier, even if its condition has cleared. The operator verbs that attribute a deposit
 (`POST /v1/deposits/{id}/actions/attribute`) and suspend or resume a tenant
 (`POST /v1/tenants/{id}/actions/suspend` and `.../resume`) are hidden from customers and
 answer `unsupported` on the operator listener: they are not implemented. The [runbook](runbook.md) covers the loopback stack; the

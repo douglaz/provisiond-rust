@@ -88,10 +88,13 @@ def positive(w):
     assert w.request('POST','/v1/machines',body,t,'reconcile-positive',status=202)['id']==op
 
 def empty(w):
-    t,_,op,hold=lost(w,'reconcile-empty',resource=True,search='empty')
+    # CNF-282: the simulator returns the provider's transaction-listing 404 verbatim in the envelope.
+    t,_,op,hold=lost(w,'reconcile-empty',resource=True,search='empty_404')
     resource=next(e['resource'] for e in external(w,op) if e['stage']=='resource_created')
     w.provider_control(remove_resource=resource)
-    w.start_engine();hold.unlink();wait_search(w,op)
+    w.start_engine();hold.unlink()
+    evidence=wait_search(w,op)['evidence']
+    assert evidence['authoritative'] and evidence['matches']==0, 'CNF-282: the empty 404 is an authoritative search'
     before=pending(w,op)
     assert before['commitment']['state']=='open' and before['commitment']['reserved_sats']==43,'original-reservation-preserved before negative window'
     assert len(before['exclusions'])==1
@@ -102,6 +105,8 @@ def empty(w):
     final=snapshot(w,op)
     assert final['operation']['resolution']=='absent' and final['commitment']['state']=='closed'
     assert not final['exclusions'] and not final['ledger'] and not final['machines']
+    assert any(e['stage']=='resolution_empty_status' and e['status']==404 for e in external(w,op))
+    assert not any(e['operation']==op for e in w.events('engine', 'resolution_read_refused'))
     checkpoint(w,op,'authoritative empty before and after declared negative window',before=before)
     one_purchase(w,op);restore_resource(w,t)
     # A matched-but-gone history can independently evidence either charge. Each

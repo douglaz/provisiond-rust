@@ -40,6 +40,23 @@ impl Q {
         Ok(x)
     }
 }
+/// LDG-3: native amounts may be added only within the same currency.
+#[derive(Clone, Copy)]
+struct NativeAmount<'a> {
+    currency: &'a str,
+    minor: Q,
+}
+
+impl NativeAmount<'_> {
+    fn add(self, other: Self) -> Result<Self> {
+        ensure!(self.currency == other.currency, "currency mismatch");
+        Ok(Self {
+            currency: self.currency,
+            minor: self.minor.add(other.minor)?,
+        })
+    }
+}
+
 /// LDG-23, CNF-104: the one reader of a provider price string. It is private, so a caller outside this
 /// module gets a customer price only from [`rates`], through one of the functions below.
 fn minor(s: &str, scale: u32) -> Result<i64> {
@@ -122,14 +139,16 @@ pub fn sellable(o: &Value, d: &Value) -> bool {
 }
 
 pub fn sellable_at(o: &Value, d: &Value, today: chrono::NaiveDate) -> bool {
+    let Some(unit) = declared_billing_unit(o, d) else {
+        return false;
+    };
     // PRV-13b/31/51: both products need a provider cost stop and delete path.
     let product = if pay_first(d) {
         o["kind"] == "virtual"
             && o["recurring_period"] == "month"
             && o["period_seconds"] == crate::terms::MONTH_BOUND
-            && o["period_seconds"] == o["billing_unit"]["seconds"]
+            && o["period_seconds"] == unit["seconds"]
             && o["setup_fee"] == "0"
-            && o["cancellation_bound"] == today.to_string()
             && lnvps_sale_terms(o, d)
     } else {
         o["period_seconds"] == 3600
@@ -140,17 +159,56 @@ pub fn sellable_at(o: &Value, d: &Value, today: chrono::NaiveDate) -> bool {
         && has(d, "delete_machine")
         && o["attachments"].as_array().is_some_and(|a| a.is_empty())
         && o["sellable"] == true
-        && [o.get("cancellation_bound"), d.get("cancellation_bound")]
-            .iter()
-            .flatten()
-            .filter(|v| !v.is_null())
-            .all(|v| {
-                v.as_str()
-                    .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-                    .is_some_and(|x| x <= today)
-            })
-        && (o["cancellation_bound"].is_string() || d["cancellation_bound"].is_string())
+        && cancellation_date(o, d).is_ok_and(|date| date.is_some_and(|date| date <= today))
 }
+
+/// PRV-44: a term map is keyed by the opaque offer identifier.
+fn descriptor_term<'a>(offer: &Value, descriptor: &'a Value, field: &str) -> &'a Value {
+    offer["id"]
+        .as_str()
+        .map_or(&Value::Null, |id| &descriptor[field][id])
+}
+
+fn billing_unit<'a>(offer: &'a Value, descriptor: &'a Value) -> Option<&'a Value> {
+    let declared = descriptor_term(offer, descriptor, "billing_unit");
+    let reported = &offer["billing_unit"];
+    if declared.is_null() {
+        Some(reported)
+    } else if reported.is_null() || reported == declared {
+        Some(declared)
+    } else {
+        None
+    }
+}
+
+/// PRV-44 and CNF-313: seconds and the explicit string or null floor must both be stated.
+pub fn declared_billing_unit<'a>(offer: &'a Value, descriptor: &'a Value) -> Option<&'a Value> {
+    let unit = billing_unit(offer, descriptor)?;
+    let floor = unit.get("native_floor")?;
+    let seconds = unit["seconds"].as_i64()?;
+    ((0..=crate::wire::SAFE_INTEGER).contains(&seconds) && (floor.is_null() || floor.is_string()))
+        .then_some(unit)
+}
+
+/// PRV-31: the later of two declared bounds is the one that protects the reserve.
+pub fn cancellation_date(offer: &Value, descriptor: &Value) -> Result<Option<chrono::NaiveDate>> {
+    // Read the original scalar account declaration as well as the per-offer form.
+    let declared = match &descriptor["cancellation_bound"] {
+        Value::Null | Value::Object(_) => descriptor_term(offer, descriptor, "cancellation_bound"),
+        date => date,
+    };
+    let date = |value: &Value| -> Result<Option<chrono::NaiveDate>> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(chrono::NaiveDate::parse_from_str(
+            value.as_str().context("invalid cancellation bound")?,
+            "%Y-%m-%d",
+        )?))
+    };
+    Ok(date(declared)?.max(date(&offer["cancellation_bound"])?))
+}
+
 pub fn pay_first(descriptor: &Value) -> bool {
     descriptor["kind"] == "lnvps" && descriptor["provider_payment"] == "pay_first"
 }
@@ -214,9 +272,7 @@ fn traffic(value: &Value) -> Option<Traffic> {
 /// PRV-13b/44: a non-null descriptor entry declares the bound. An explicit null
 /// entry, or no entry, defers to the offer. Two differing values stay undeclared (pv-2s6).
 pub(crate) fn declared_traffic(offer: &Value, descriptor: &Value) -> Option<Traffic> {
-    let entry = offer["id"]
-        .as_str()
-        .map_or(&Value::Null, |id| &descriptor["traffic_bound"][id]);
+    let entry = descriptor_term(offer, descriptor, "traffic_bound");
     let offered = &offer["traffic_bound"];
     if entry.is_null() {
         traffic(offered)
@@ -771,15 +827,15 @@ fn calculate_at_runway(o: &Value, d: &Value, r: &Value, runway: i64, wind: i64) 
         den,
     } = rates;
     let setup = minor(o["setup_fee"].as_str().context("missing setup")?, scale)?;
-    let seconds = o["billing_unit"]["seconds"]
+    let bill = billing_unit(o, d).context("conflicting billing units")?;
+    let seconds = bill["seconds"]
         .as_i64()
         .filter(|v| *v >= 0)
         .context("invalid billing unit")?;
-    let floor = o["billing_unit"]["native_floor"]
-        .as_str()
-        .map(|v| minor(v, scale))
-        .transpose()?
-        .unwrap_or(0);
+    let floor = match &bill["native_floor"] {
+        Value::Null => 0,
+        value => minor(value.as_str().context("invalid native floor")?, scale)?,
+    };
     let unit_time = native_rate.mul(seconds.into(), 1)?;
     let unit_native = if unit_time.n
         >= i128::from(floor)
@@ -792,15 +848,13 @@ fn calculate_at_runway(o: &Value, d: &Value, r: &Value, runway: i64, wind: i64) 
     };
     let unit = unit_native.mul((10000 + margin).into(), 10000)?;
     let convert = |q: Q| rates.convert(q)?.ceil();
-    let required_native = Q::new(setup.into(), 1)?.add(unit)?.add(
-        customer.mul(
-            runway
-                .checked_add(wind)
-                .context("duration overflow")?
-                .into(),
-            1,
-        )?,
-    )?;
+    let currency = o["currency"].as_str().context("native currency")?;
+    let amount = |minor| NativeAmount { currency, minor };
+    let duration = runway.checked_add(wind).context("duration overflow")?;
+    let required_native = amount(Q::new(setup.into(), 1)?)
+        .add(amount(unit))?
+        .add(amount(customer.mul(duration.into(), 1)?))?
+        .minor;
     let reserve = convert(required_native)?;
     let evidence = |sats: i64, native: i64| json!({"sats":sats,"native_minor":native,"currency":o["currency"],"rate_num":num,"rate_den":den,"rate_source":r["source"],"rate_observed_at":r["observed_at"],"haircut_bps":haircut,"rounding_rule_version":"ceil-v1"});
     let unit_sats = convert(unit)?;
@@ -967,6 +1021,28 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn cnf_92_rejects_mixed_currency_addition() {
+        let amount = |currency| NativeAmount {
+            currency,
+            minor: Q::new(3, 2).unwrap(),
+        };
+        assert_eq!(
+            amount("EUR")
+                .add(amount("EUR"))
+                .unwrap()
+                .minor
+                .ceil()
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            amount("EUR").add(amount("USD")).err().unwrap().to_string(),
+            "currency mismatch"
+        );
+    }
+
     #[test]
     fn native_exact() {
         assert_eq!(minor("12.34", 2).unwrap(), 1234);
@@ -980,10 +1056,13 @@ mod tests {
         let mut descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":true,
             "capabilities":["delete_machine"]});
         let mut offer = json!({"id":"1","kind":"virtual","currency":"BTC","recurring_period":"month","recurring_price":"0.0001",
-            "period_seconds":2678400,"billing_unit":{"seconds":2678400},"setup_fee":"0",
+            "period_seconds":2678400,"billing_unit":{"seconds":2678400,"native_floor":null},"setup_fee":"0",
             "cancellation_bound":chrono::Utc::now().date_naive().to_string(),
             "traffic_bound":"unlimited","attachments":[],"sellable":true});
         assert!(sellable(&offer, &descriptor));
+        descriptor["cancellation_bound"] = json!(false);
+        assert!(!sellable(&offer, &descriptor));
+        descriptor["cancellation_bound"] = Value::Null;
         assert!(!sellable(
             &offer,
             &json!({"stop_cost":true,"capabilities":["delete_machine"]})
@@ -1022,6 +1101,7 @@ mod tests {
         };
         let throttle = json!({"throttled_no_overage_gb":500});
         let mut offer = json!({"id":"s1","period_seconds":3600,"traffic_bound":throttle,
+            "billing_unit":{"seconds":3600,"native_floor":null},
             "attachments":[],"sellable":true,"cancellation_bound":today.to_string()});
         let mut descriptor = json!({"stop_cost":true,"capabilities":["delete_machine"],
             "traffic_bound":{"s1":null},"traffic_evidence":[evidence("s1", 500)]});

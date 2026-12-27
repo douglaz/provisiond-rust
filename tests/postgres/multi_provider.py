@@ -39,6 +39,7 @@ class MultiProviderWorkflow(Workflow):
             descriptor = dict(self.descriptor, kind='lnvps', account=LNVPS, currency='BTC',
                               base_url=f'http://{self.lnvps.server_address[0]}:{self.lnvps.server_port}',
                               network='regtest', credential_name='fixture', image_id=1,
+                              cancellation_bound={'1': time.strftime('%Y-%m-%d', time.gmtime())},
                               delivery_seconds=10, delete_seconds=5)
             self.add_account(descriptor)
             self.offer = dict(self.offer, id='1')
@@ -53,7 +54,7 @@ class MultiProviderWorkflow(Workflow):
 
     def start_lnvps(self):
         requests = self.lnvps_requests
-        template = dict(id=1, name='Offline monthly VM', region=dict(id=1),
+        template = dict(id=1, name='Offline monthly VM', region=dict(id=1), transfer_gb=None,
                         cost_plan=dict(currency='BTC', amount=10_000, interval_amount=1, interval_type='month'))
 
         class Provider(BaseHTTPRequestHandler):
