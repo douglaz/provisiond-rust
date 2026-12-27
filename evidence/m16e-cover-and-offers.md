@@ -4,6 +4,12 @@ The acceptance set uses the pinned checklist and loopback rails and providers, w
 18.6, Rust 1.97.1, Cargo 1.97.0 and Python 3.14.7. Each result below names the witness or the
 clause that remains open.
 
+The [recorded manifest](runs/m16e-cover-and-offers/manifest.json) binds 70 passing scenarios to clean
+commit `1ea8cb3d26430a305b0fde4620cd036a44ff6aa7`, from 2026-12-27T01:45:10Z to 02:30:48Z. They are every
+scenario of the items that are demonstrated as a whole, so this manifest replaces the earlier one. The long
+suites passed on `2c2a29d2764ad3c5533e06c948686c2338937df3`; the only later change makes one test count the
+rows a posting reads and not index entries of dead row versions.
+
 ## CNF-126
 
 | Clause | Result |
