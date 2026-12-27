@@ -24,6 +24,8 @@ from w6 import deletion, operator
 from workflow import PARAMETERS, Workflow, http, secrets_unprinted
 
 DEPTH = PARAMETERS['confirmation_depth']
+# CNF-127: one case pays less than this floor on the chain.
+SETTINGS = dict(PARAMETERS, onchain_floor_sats=25_000)
 
 
 class NodeWorkflow(Workflow):
@@ -31,7 +33,7 @@ class NodeWorkflow(Workflow):
     def __init__(self, h, network):
         self.network = network
         self.service = network.folder/'service'
-        super().__init__(h, operator=True)
+        super().__init__(h, operator=True, parameters=SETTINGS)
 
     def api_env(self):
         env = super().api_env()
@@ -46,7 +48,7 @@ class NodeWorkflow(Workflow):
         assert (int(invoice['num_satoshis']), invoice['description']) == (sats, 'provisiond deposit'), invoice
         ends = int(invoice['timestamp'])+int(invoice['expiry'])
         assert time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(ends)) == made['expires_at'], (invoice, made)
-        assert made['onchain']['address'].startswith('bcrt1p'), made
+        assert made['onchain']['address'].startswith('bcrt1p') and made['onchain']['floor_sats'] == 25_000, made
         return made
 
     def view(self, tenant, deposit):
@@ -124,7 +126,7 @@ def not_paid(reason, pay, *arguments):
 
 
 def payments(w, net):
-    """LDG-46/47, CNF-116/117: either rail or both, below, at and above the amount."""
+    """LDG-46/47/52/55, CNF-117/120/121/127/128: either rail or both, below, at and above the amount."""
     t = w.enrol()
     first = w.deposit(t, 'first')
     net.pay_invoice(first['lightning']['invoice'])
@@ -136,8 +138,13 @@ def payments(w, net):
     more = w.deposit(t, 'more')
     net.pay_amount(more['lightning']['invoice'], 60_000)
     w.credited(t, more, ('lightning', 60_000))
+    # LDG-49/50: no two deposits share a destination, and a repeated request is the same deposit.
     chain = {sats: w.deposit(t, f'chain-{sats}') for sats in (20_000, 50_000, 70_000)}
-    both = w.deposit(t, 'both')
+    both, other = w.deposit(t, 'both'), w.deposit(w.enrol(), 'both')
+    assert w.deposit(t, 'both') == both
+    made = [first, more, *chain.values(), both, other]
+    assert len({d['lightning']['invoice'] for d in made}) == len({d['onchain']['address'] for d in made}) == len(made)
+    assert w.h.sql('SELECT count(*)=count(DISTINCT payment_hash) FROM provisiond.deposits') == 't'
     for sats, deposit in [*chain.items(), (30_000, both)]:
         net.send(deposit['onchain']['address'], sats)
     # The customer's own node pays on-chain as well: this address is paid twice.
@@ -155,10 +162,10 @@ def depth(w, net):
     t = w.enrol()
     d, bumped = w.deposit(t, 'depth'), w.deposit(t, 'bumped')
     txid = net.send(d['onchain']['address'], 45_000)
-    low = net.send(bumped['onchain']['address'], 46_000, replaceable=True, fee_rate=2)
+    first = net.send(bumped['onchain']['address'], 46_000, replaceable=True, fee_rate=2)
     w.polled()
     assert not w.credits(t, d), 'an unconfirmed payment was credited'
-    high = net.bitcoin('bumpfee', low, wallet='miner')['txid']
+    lower = net.bitcoin('bumpfee', first, dict(outputs=[{bumped['onchain']['address']: '0.00040000'}]), wallet='miner')['txid']
     (block,) = net.mine()
     w.polled()
     assert not w.credits(t, d) and not w.credits(t, bumped), 'a payment below the depth was credited'
@@ -176,14 +183,14 @@ def depth(w, net):
     assert not w.credits(t, d), 'a payment below the depth was credited'
     net.mine(DEPTH-1)
     w.credited(t, d, ('onchain', 45_000))
-    w.credited(t, bumped, ('onchain', 46_000))
-    assert w.h.sql(f"SELECT payment_ref LIKE '{high}:%' FROM provisiond.payments WHERE deposit_id='{bumped['id']}'") == 't'
+    w.credited(t, bumped, ('onchain', 40_000))
+    assert w.h.sql(f"SELECT payment_ref LIKE '{lower}:%' FROM provisiond.payments WHERE deposit_id='{bumped['id']}'") == 't'
 
 
 def expiry(w, net):
     """WIR-14, LDG-51, CNF-122: the node refuses an expired invoice; a late payment on the chain is credited."""
     t = w.enrol()
-    w.restart_api(dict(PARAMETERS, deposit_seconds=8))
+    w.restart_api(dict(SETTINGS, deposit_seconds=8))
     try:
         d = w.deposit(t, 'expiry')
         eventually(lambda: w.view(t, d)['expired'])
@@ -196,7 +203,7 @@ def expiry(w, net):
         net.mine(DEPTH)
         w.credited(t, d, ('onchain', 48_000))
     finally:
-        w.restart_api()
+        w.restart_api(SETTINGS)
 
 
 def restarts(w, net):
@@ -295,7 +302,7 @@ def halt(w, net):
     """LDG-20/40/53, CNF-311: the engine's own halt, from the real holdings, cancels at the node."""
     t = w.enrol()
     raced, unpaid = w.deposit(t, 'raced'), w.deposit(t, 'unpaid')
-    w.restart_api(dict(PARAMETERS, spend_limit=10**12, channel_balance_treatment='exclude_encumbered'))
+    w.restart_api(dict(SETTINGS, spend_limit=10**12, channel_balance_treatment='exclude_encumbered'))
     held = lambda: tuple(map(int, w.h.sql(
         'SELECT channel_sats,onchain_sats FROM provisiond.holdings_observation WHERE singleton').split('|')))
     nodes = lambda: (int(net.operator.cli('channelbalance')['local_balance']['sat']),
@@ -346,10 +353,11 @@ def permissions(w, net):
             return error.read().decode()
 
     point = net.operator.cli('listchannels')['channels'][0]['channel_point'].replace(':', '/')
-    forbidden = dict(pay=('POST', '/v2/router/send'), pay_by_route=('POST', '/v2/router/route/send'),
+    forbidden = dict(pay_or_keysend=('POST', '/v2/router/send'), pay_by_route=('POST', '/v2/router/route/send'),
                      send_on_chain=('POST', '/v1/transactions'), send_to_many=('POST', '/v1/transactions/many'),
                      open_channel=('POST', '/v1/channels'), close_channel=('DELETE', '/v1/channels/'+point),
                      sign=('POST', '/v1/signmessage'), sign_output=('POST', '/v2/signer/signraw'),
+                     sign_psbt=('POST', '/v2/wallet/psbt/sign'), restore_backup=('POST', '/v1/channels/backup/restore'),
                      add_peer=('POST', '/v1/peers'), change_fees=('POST', '/v1/chanpolicy'),
                      new_address=('GET', '/v1/newaddress'), make_credential=('POST', '/v1/macaroon'),
                      read_identity=('GET', '/v1/getinfo'), stop=('POST', '/v1/stop'))
@@ -430,6 +438,8 @@ def run(args):
                 network.bitcoin('logging', ['rpc'])
                 w = NodeWorkflow(h, network)
                 try:
+                    h.versions.update(bitcoind=network.bitcoin('getnetworkinfo')['subversion'],
+                                      lnd=network.operator.cli('getinfo')['version'].split()[0])
                     w.opening = int(network.operator.cli('channelbalance')['local_balance']['sat'])
                     for name in selected:
                         w.case = 'regtest_'+name
