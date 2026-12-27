@@ -764,6 +764,9 @@ async fn cancel_halted_invoices(
                     "cancel returned a settlement for the wrong invoice or without finality"
                 );
                 observe(component, store, p, observation, sightings.as_deref_mut()).await;
+            } else {
+                component
+                    .trace(json!({"event":"invoice_cancellation_pending","deposit":invoice["id"]}));
             }
             continue;
         }

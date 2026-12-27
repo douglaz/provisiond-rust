@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import signal
 import ssl
-from subprocess import TimeoutExpired
+from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
 import sys
 import time
 from urllib.error import HTTPError
@@ -83,6 +83,21 @@ class NodeWorkflow(Workflow):
             yield
         finally:
             hold.unlink()
+
+
+@contextmanager
+def payments_locked(w):
+    """The database can take no payment, while everything else goes on."""
+    holder = Popen(['psql', '-qXAt', '-h', '127.0.0.1', '-p', str(w.h.ports[0]), '-U', 'administrator', '-d', 'postgres'],
+                   env=w.h.env, stdin=PIPE, stdout=PIPE, stderr=DEVNULL, text=True)
+    try:
+        holder.stdin.write("BEGIN; LOCK TABLE provisiond.payments IN SHARE MODE; SELECT 'locked';\n")
+        holder.stdin.flush()
+        assert holder.stdout.readline().strip() == 'locked'
+        yield
+    finally:
+        holder.stdin.close()
+        holder.wait(10)
 
 
 def agree(w):
@@ -234,6 +249,17 @@ def restarts(w, net):
         w.credited(t, d, ('lightning', 50_000), ('onchain', 21_000))
     for replaced in ('settlement_history_replaced', 'chain_history_replaced'):
         assert w.events('api', replaced), replaced
+    # A settlement whose credit fails is tried again each second, also when new invoices follow it.
+    d = w.deposit(t, 'credit-fails')
+    failed = lambda: len(w.events('api', 'rail_credit_retry_pending'))
+    with payments_locked(w):
+        before = failed()
+        net.pay_invoice(d['lightning']['invoice'])
+        eventually(lambda: failed() > before)
+        w.deposit(t, 'follows')
+        time.sleep(1)
+    assert not w.credits(t, d)
+    eventually(lambda: w.credits(t, d) == [('lightning', 50_000)], 8)
     # The operator's node takes the payment's lock and dies before it answers.
     d = w.deposit(t, 'node-killed')
     hash = w.h.sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{d['id']}'")
@@ -301,7 +327,9 @@ def unreachable(w, net):
 def halt(w, net):
     """LDG-20/40/53, CNF-311: the engine's own halt, from the real holdings, cancels at the node."""
     t = w.enrol()
-    raced, unpaid = w.deposit(t, 'raced'), w.deposit(t, 'unpaid')
+    lost, raced, unpaid = (w.deposit(t, key) for key in ('lost', 'raced', 'unpaid'))
+    # The node lost this invoice. It is the oldest, and must not keep the others from their cancellation.
+    w.h.sql(f"UPDATE provisiond.deposits SET payment_hash=repeat('1',64) WHERE id='{lost['id']}'")
     w.restart_api(dict(SETTINGS, spend_limit=10**12, channel_balance_treatment='exclude_encumbered'))
     held = lambda: tuple(map(int, w.h.sql(
         'SELECT channel_sats,onchain_sats FROM provisiond.holdings_observation WHERE singleton').split('|')))
@@ -327,7 +355,7 @@ def halt(w, net):
     # The payment that won the race is credited; the other invoice is cancelled at the node.
     w.credited(t, raced, ('lightning', 50_000))
     eventually(lambda: w.view(t, unpaid)['lightning']['cancelled'])
-    assert not w.view(t, raced)['lightning']['cancelled']
+    assert not w.view(t, raced)['lightning']['cancelled'] and not w.view(t, lost)['lightning']['cancelled']
     before = net.customer.cli('channelbalance')['local_balance']
     not_paid('INCORRECT_PAYMENT_DETAILS', net.pay_invoice, unpaid['lightning']['invoice'], 10)
     eventually(lambda: net.customer.cli('channelbalance')['local_balance'] == before)

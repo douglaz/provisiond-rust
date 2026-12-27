@@ -53,5 +53,12 @@ Each defect below was planted in a scratch build, and its case failed on the ass
 | Every refused cancellation counts as cancelled | `regtest_halt` | the paid invoice is shown as cancelled |
 | A broad credential is accepted | `regtest_permissions` | the service started with a broad credential |
 
+Two more were real faults of the driver, found by reading it. The case failed before each repair:
+
+| Fault | Case | Failed on |
+|---|---|---|
+| New invoices kept putting off the next attempt of a credit that had failed | `regtest_restarts` | the payment is not credited within 8 seconds |
+| One invoice that LND had lost kept every later one from its cancellation | `regtest_halt` | the unpaid invoice is never cancelled |
+
 Not shown: another network, a separate host, the ceiling and the sweep (SEC-49 to SEC-51), and a chain
 replacement deeper than the stated depth, whose credits stay.

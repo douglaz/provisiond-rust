@@ -274,8 +274,10 @@ impl Nodes {
             .collect::<std::result::Result<_, _>>()?;
         let body = json!({"payment_hash":BASE64.encode(bytes)});
         self.lnd("POST", "/v2/invoices/cancel", Some(body)).await?;
-        let stored = self.lookup(hash).await?;
-        let stored = stored.context("the Lightning node does not know the invoice")?;
+        // A node that lost the invoice refuses its payment, but it is not on record as cancelled.
+        let Some(stored) = self.lookup(hash).await? else {
+            return Ok(json!({"cancelled":false}));
+        };
         ensure!(
             stored["payment_request"] == invoice,
             "another invoice has this payment hash"
@@ -470,7 +472,11 @@ impl Watcher<'_> {
     }
 
     async fn settled(&mut self, event: Result<Value>) -> Result<()> {
-        self.reopen = Instant::now() + QUIET;
+        // STO-31: what waits for its credit is asked for again on time, whatever else arrives. So is
+        // a payment that settled just before a subscription from index 0.
+        if self.seen > 0 && !self.waiting {
+            self.reopen = Instant::now() + QUIET;
+        }
         let event = event?;
         ensure!(
             event["result"].is_object(),
@@ -486,11 +492,11 @@ impl Watcher<'_> {
             "a settlement came before the subscription"
         );
         self.seen = index;
-        if !self.observe(&observation).await {
+        if !self.observe(&observation).await && !self.waiting {
             self.waiting = true;
+            self.reopen = Instant::now() + TICK;
         }
         if self.waiting {
-            self.reopen = Instant::now() + TICK;
             return Ok(());
         }
         self.save_settlement(index, &observation).await
