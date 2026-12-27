@@ -108,7 +108,7 @@ impl Engine {
             };
             let code = crate::store::sqlstate(&error);
             if error.downcast_ref::<FatalEngine>().is_some()
-                || code.is_some_and(|code| code.starts_with("23"))
+                || code.is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
             {
                 return Err(error);
             }

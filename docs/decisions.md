@@ -8892,3 +8892,27 @@ and the engine, and a separate payer's folder.
   no limit over all of them and no wallet of the payer's own.
 - **Refused:** a second set of nodes inside the virtual machine, which would hide the operator's own books; a stand-in
   for the hypervisor, which could not show a login; payment by the service in any form.
+
+### D-137. One bad record stops only its own subject
+
+- **What was wrong.** An offer with U+0000 in its name cannot be stored as `jsonb`. The refresh of the listings returned
+  the error, the engine retried it for its bound and then ended, and each restart did the same. One provider reply
+  stopped metering and cancellation for every account. The same held for any row that a periodic pass could not process.
+- **The rule (OVR-18).** Every loop over accounts, machines, operations or currencies does the work of each through one
+  helper, `Engine::subject` in `src/engine/subjects.rs`. An error about the data of one subject skips that subject
+  for this pass, raises one `subject_skipped` alarm episode, and leaves the others alone. The next pass tries it again.
+  The episode ends when the subject's work succeeds or the subject is gone, and it outlives a restart.
+- **What is an error about the data:** SQLSTATE class 22 or 23, or an error that comes neither from the store nor from
+  the guard's own operation. **Everything else still ends the engine** (OPS-47/49/50): a superseded generation, a lost
+  lock, a store that stays unavailable past the retry bound, and a COMMIT without its reply. An error of the operation
+  that is no fault of the store is returned at once, because the same transaction would fail again.
+- **Nothing about money is hidden.** A machine that cannot be charged keeps its mark, so the first pass that works
+  charges the whole time up to its commitment (LDG-37). A cancellation that failed is tried again on each pass. An
+  outcome that the store refuses (a machine identity that belongs to another order, for example) leaves the operation in
+  `needs_reconciliation`, or a deletion in its failed state, for a person. A pass that skipped a reading does not count as
+  complete for recovery.
+- **Provider text is checked where it is read.** A read reply (offers, keys, machines and the rest) with a control
+  character is refused as unreadable. A reply to a purchase is not refused for this: the purchase has happened, and
+  its evidence must be kept.
+- **Cancellations have their own loop.** The runway dates and then the cancellations run together, in the order that
+  PRV-13e needs, apart from the loop that reads the providers. A slow provider delays its own readings only.

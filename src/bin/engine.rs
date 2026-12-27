@@ -40,8 +40,8 @@ async fn main() {
             engine.clone(),
             dispatcher.clone(),
             settings.check_holdings,
-            settings.rederivation,
         );
+        let cancellations = route_cancellations(engine.clone(), settings.rederivation);
         let sweeps = sweep_accounts(engine.clone(), dispatcher.clone(), settings.account_sweep);
         let listings = refresh_listings(engine.clone(), dispatcher, settings.listings);
         let meter = meter_machines(engine.clone());
@@ -53,6 +53,7 @@ async fn main() {
             observation,
             controls,
             resolution,
+            cancellations,
             sweeps,
             listings,
             meter,
@@ -63,6 +64,7 @@ async fn main() {
             result = &mut observation => result,
             result = &mut controls => result,
             result = &mut resolution => result,
+            result = &mut cancellations => result,
             result = &mut sweeps => result,
             result = &mut listings => result,
             result = &mut meter => result,
@@ -103,16 +105,29 @@ async fn resolve_operations(
     engine: Arc<Engine>,
     dispatcher: Arc<provisiond::engine::Dispatcher>,
     check_holdings: bool,
-    rederivation: Duration,
 ) -> anyhow::Result<()> {
     loop {
         let result = async {
             engine.reconcile_operations(&dispatcher).await?;
-            // PRV-13e: the dates follow the rate before the sweep reads them.
-            engine.rederive_runways(rederivation).await?;
-            engine.route_cancellations().await?;
             // After this pass's evidence is retained, alarm each new disagreement once.
             engine.reconciliation_alarms(check_holdings).await
+        }
+        .await;
+        if let Err(error) = result {
+            engine.observe_lock().await?;
+            return Err(error);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+/// LDG-13/16/64, PRV-13e: the cancellations, in a loop that waits for no provider: a slow reply to a
+/// resolution read delays none of them.
+async fn route_cancellations(engine: Arc<Engine>, rederivation: Duration) -> anyhow::Result<()> {
+    loop {
+        let result = async {
+            // PRV-13e: the dates follow the rate before the sweep reads them.
+            engine.rederive_runways(rederivation).await?;
+            engine.route_cancellations().await
         }
         .await;
         if let Err(error) = result {

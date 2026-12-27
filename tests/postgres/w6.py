@@ -1237,9 +1237,12 @@ SCENARIOS.update(CHANNELS_FORCED);SCENARIOS.update(EPISODE_FORCED)
 CASES.insert(CASES.index('w6_channels')+1,'w6_channels_reconfigured')
 SCENARIOS['w6_channels_reconfigured']=cnf281_reconfigured
 
+from w6_subjects import SUBJECTS
 from w6_startup import STARTUP
 CASES[CASES.index('w6_r7'):CASES.index('w6_r7')]=list(STARTUP)
 SCENARIOS.update(STARTUP)
+CASES[CASES.index('w6_r7'):CASES.index('w6_r7')]=list(SUBJECTS)
+SCENARIOS.update(SUBJECTS)
 
 ORDERS={'listed':1,'reversed':-1}
 

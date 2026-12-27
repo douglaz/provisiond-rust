@@ -88,3 +88,11 @@ pub(crate) async fn audit(tx: &mut Transaction, tenant: &str) -> Result<bool> {
     let available_valid = balance(tx, tenant).await.is_ok();
     Ok(valid && available_valid)
 }
+
+/// Whether the guard itself failed. The other errors are its answer about the numbers it was given.
+pub(crate) fn guard_fault(error: &anyhow::Error) -> bool {
+    use provisiond_guard_ffi::Error::{Bounds, Domain, Overflow};
+    error
+        .downcast_ref::<provisiond_guard_ffi::Error>()
+        .is_some_and(|e| !matches!(e, Domain | Bounds | Overflow(_)))
+}

@@ -39,6 +39,10 @@ fn message(name: &str) -> &'static str {
         "unrecorded_provider_resource" => {
             "a billable resource no machines row records was kept; it is never auto-attached"
         }
+        "subject_skipped" => {
+            "one account, machine, operation or currency is passed over because its data cannot be \
+             processed; the others go on, and it is tried again on every pass"
+        }
         _ => "reconciliation condition",
     }
 }
@@ -77,7 +81,11 @@ impl Engine {
                                           SELECT 'meter_late',provider_account,details
                                           FROM provisiond.meter_lateness
                                           UNION ALL
-                                          SELECT name,subject,details FROM provisiond.rate_conditions) c),'facts',{})::text",
+                                          SELECT name,subject,details FROM provisiond.rate_conditions
+                                          UNION ALL
+                                          -- D-137: the loops keep these rows; see `subject`.
+                                          SELECT name,subject,details FROM provisiond.alarm_episodes
+                                          WHERE name='subject_skipped' AND NOT details ? 'ended') c),'facts',{})::text",
                                 // The payables facts scan every cost record and tenant balance:
                                 // read them only when the profile enables the holdings check.
                                 if check_holdings { solvency::FACTS } else { "null" }
@@ -101,10 +109,12 @@ impl Engine {
                             "WITH current AS (SELECT DISTINCT ON (name,subject) name,subject,details
                                 FROM jsonb_to_recordset($1::text::jsonb) AS c(name text,subject text,details jsonb)),
                              cleared AS (DELETE FROM provisiond.alarm_episodes e WHERE e.alerted_at IS NOT NULL
+                                AND (e.name<>'subject_skipped' OR e.details ? 'ended')
                                 AND NOT EXISTS (SELECT 1 FROM current c WHERE c.name=e.name AND c.subject=e.subject)),
                              raised AS (INSERT INTO provisiond.alarm_episodes AS e(name,subject,details)
                                 SELECT name,subject,details FROM current
-                                ON CONFLICT (name,subject) DO UPDATE SET details=EXCLUDED.details
+                                ON CONFLICT (name,subject) DO UPDATE SET details=
+                                    CASE WHEN e.name='subject_skipped' THEN e.details ELSE EXCLUDED.details END
                                 WHERE e.alerted_at IS NULL RETURNING e.id,e.name,e.subject,e.details),
                              pending AS (SELECT id,name,subject,details,false AS clear FROM raised UNION ALL
                                 SELECT id,name,subject,details,true FROM provisiond.alarm_episodes e
@@ -138,7 +148,8 @@ impl Engine {
             Box::pin(async move {
                 tx.rows(
                     "WITH retired AS (DELETE FROM provisiond.alarm_episodes
-                        WHERE id::text=ANY($2) AND alerted_at IS NULL RETURNING id)
+                        WHERE id::text=ANY($2) AND alerted_at IS NULL
+                          AND (name<>'subject_skipped' OR details ? 'ended') RETURNING id)
                      UPDATE provisiond.alarm_episodes SET alerted_at=transaction_timestamp()
                      WHERE id::text=ANY($1) AND alerted_at IS NULL",
                     &[&written, &retired],

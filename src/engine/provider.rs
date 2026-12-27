@@ -13,6 +13,15 @@ pub(in crate::engine) enum Driver {
     Lnvps(Box<lnvps::Client>),
 }
 
+/// The driver calls that change nothing at the provider.
+const READS: [&str; 6] = [
+    "/offers",
+    "/search",
+    "/get",
+    "/constraints",
+    "/enumerate",
+    "/keys/list",
+];
 const NOT_SENT: &str = "provider request not sent";
 
 /// PRV-41: a local error for a request the engine decided not to send. The provider never saw it,
@@ -30,6 +39,32 @@ pub(in crate::engine) fn credential_stopped() -> Error {
 }
 pub(in crate::engine) fn was_not_sent(error: &Error) -> bool {
     error.0["message"] == NOT_SENT
+}
+
+const UNREADABLE: &str = "the provider's reply contains a control character";
+
+/// STO-60, PRV-9 (D-137): what a provider writes in an offer, a key or a machine is one line of text.
+/// PostgreSQL cannot hold U+0000, and no name has any other control character. Only the
+/// replies of reads: a change that was made is not undone by its reply.
+fn readable(path: &str, reply: Value) -> Result<Value, Error> {
+    fn plain(value: &Value) -> bool {
+        match value {
+            Value::String(text) => !text.contains(char::is_control),
+            Value::Array(items) => items.iter().all(plain),
+            Value::Object(fields) => fields
+                .iter()
+                .all(|(name, value)| !name.contains(char::is_control) && plain(value)),
+            _ => true,
+        }
+    }
+    let read = READS.contains(&path);
+    if read && !plain(&reply) {
+        return Err(Error::new("provider", UNREADABLE, false, json!({})));
+    }
+    Ok(reply)
+}
+pub(in crate::engine) fn was_unreadable(error: &Error) -> bool {
+    error.0["message"] == UNREADABLE
 }
 
 /// PRV-5: distinguish reported unknown acceptance from errors without an acceptance fact.
@@ -155,7 +190,10 @@ impl Driver {
         body: &Value,
     ) -> Result<Value, Error> {
         match self {
-            Self::Simulator(client) => client.call(component, descriptor, path, body).await,
+            Self::Simulator(client) => client
+                .call(component, descriptor, path, body)
+                .await
+                .and_then(|reply| readable(path, reply)),
             Self::Lnvps(_) => {
                 let _permit = component.external(ExternalKind::Provider).map_err(|_| {
                     Error::new(
@@ -187,14 +225,15 @@ impl Driver {
         body: &Value,
         on_accepted: http::StatusObserver<'_>,
     ) -> Result<Value, Error> {
-        match self {
+        let reply = match self {
             Self::Simulator(client) => {
                 client
                     .bounded(descriptor, path, body, None, on_accepted)
                     .await
             }
             Self::Lnvps(client) => lnvps_call(client, descriptor, path, body, on_accepted).await,
-        }
+        };
+        readable(path, reply?)
     }
 
     pub(in crate::engine) fn validate(
@@ -394,15 +433,7 @@ impl Client {
     ) -> Result<Value, Error> {
         // PRV-13b/OVR-19: the mutation and its confirming read are separate
         // sequential waits, each bounded by its own priced descriptor term.
-        let read = [
-            "/offers",
-            "/search",
-            "/get",
-            "/constraints",
-            "/enumerate",
-            "/keys/list",
-        ]
-        .contains(&path);
+        let read = READS.contains(&path);
         let read_bound = Duration::from_secs(d["read_seconds"].as_u64().unwrap_or(1));
         let bound = if read {
             read_bound

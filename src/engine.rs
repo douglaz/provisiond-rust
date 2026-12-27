@@ -22,6 +22,7 @@ pub mod recovery;
 mod resolution;
 mod settings;
 mod startup;
+mod subjects;
 use crate::store::{CommitOutcome, Component, EngineDatabase, FatalEngine, Store, Transaction};
 use anyhow::{Context, Result, ensure};
 use futures_util::future::BoxFuture;
@@ -67,6 +68,17 @@ pub enum Outcome {
         result: Value,
         error: Value,
     },
+}
+impl Outcome {
+    /// The machine that the provider made, if this outcome holds one that is safe to show.
+    fn external_id(&self) -> Option<&str> {
+        match self {
+            Self::VerifiedCreateDetails { machine, .. } | Self::PayFirstCreate { machine, .. } => {
+                dispatch::external_id(machine)
+            }
+            _ => None,
+        }
+    }
 }
 struct RecordState {
     deadline: Option<Instant>,
@@ -141,6 +153,8 @@ pub struct Engine {
     /// LDG-38/74: the reads the meter must not charge past.
     exit_reads: Mutex<Vec<std::sync::Weak<metering::ExitRead>>>,
     lock_observation: tokio::sync::Mutex<()>,
+    /// D-137: the subjects that a loop passed over and that have not worked since.
+    skipped: Mutex<std::collections::BTreeSet<String>>,
     #[cfg(feature = "store-test-hooks")]
     test_hold: AtomicBool,
     retry_bound: Duration,
@@ -169,6 +183,7 @@ impl Engine {
             worker_slots,
             exit_reads: Mutex::default(),
             lock_observation: tokio::sync::Mutex::new(()),
+            skipped: Mutex::default(),
             #[cfg(feature = "store-test-hooks")]
             test_hold: AtomicBool::new(true),
             retry_bound,
@@ -176,6 +191,7 @@ impl Engine {
         });
         engine.restart_pass().await?;
         engine.recovery_quarantine().await?;
+        engine.load_skipped().await?;
         Ok(engine)
     }
     // Concrete acceptance windows only; absent from default builds.
@@ -385,10 +401,13 @@ impl Engine {
             }
             let started = Instant::now();
             let mut transaction_id = None;
+            // Only the operation can meet a subject's data. Everything before it is the store.
+            let mut operating = false;
             let attempt = async {
                 let mut tx = component.begin().await?;
                 transaction_id = Some(tx.identity());
                 check_stop()?;
+                operating = true;
                 let value = match operation(&mut tx).await {
                     Ok(value) => value,
                     Err(error) => {
@@ -405,7 +424,13 @@ impl Engine {
             match attempt {
                 Ok((value, tx)) => {
                     check_stop()?;
-                    let (outcome, standby_wait) = component.commit(tx)?.wait_accounted().await?;
+                    // OPS-49: without its outcome a COMMIT may have landed. No caller may go on.
+                    let unknown =
+                        FatalEngine("commit outcome unknown; exit without classification");
+                    let (outcome, standby_wait) =
+                        async { component.commit(tx)?.wait_accounted().await }
+                            .await
+                            .context(unknown)?;
                     if !matches!(&outcome,CommitOutcome::Rejected{reason} if reason.contains("40001"))
                     {
                         spent += started.elapsed().saturating_sub(standby_wait);
@@ -428,11 +453,11 @@ impl Engine {
                     {
                         return Err(error);
                     }
-                    let code = crate::store::sqlstate(&error);
-                    if code.is_some_and(|c| c.starts_with("23")) {
+                    // A repeat would meet the same data. The caller decides what it means.
+                    if operating && !subjects::store_fault(&error) {
                         return Err(error);
                     }
-                    serialization = code == Some("40001");
+                    serialization = crate::store::sqlstate(&error) == Some("40001");
                     if !serialization {
                         spent += started.elapsed();
                     }
@@ -958,14 +983,36 @@ impl Engine {
         self.process.submit(async move {
             let id = claim.id.clone();
             let number = claim.number;
-            let result = engine
+            let owned = claim.clone();
+            let external = outcome.external_id().map(str::to_owned);
+            let mut result = engine
                 .transaction_record(&component, &pending, move |tx| {
-                    let claim = claim.clone();
+                    let claim = owned.clone();
                     let outcome = outcome.clone();
                     Box::pin(async move { apply_outcome(tx, &claim, &outcome).await })
                 })
-                .await
-                .map_err(|e| format!("{e:#}"));
+                .await;
+            // OPS-11, STO-19 (D-137): the store refuses what this outcome holds, for example another
+            // create's external id. Nothing of it was written, so the operation waits for evidence or
+            // for the operator, with its reservation, and the engine works on for the others.
+            if let Err(error) = &result
+                && subjects::data_error(error)
+            {
+                component.trace(json!({"event":"settlement_refused","operation":id,"error":format!("{error:#}")}));
+                result = engine
+                    .transaction_record(&component, &pending, move |tx| {
+                        let claim = claim.clone();
+                        let error = unrecorded(&claim, external.as_deref());
+                        Box::pin(async move {
+                            if claim.kind == "delete" {
+                                return tx.delete_failure(&claim, &error).await;
+                            }
+                            tx.settle(&claim, "needs_reconciliation", &Value::Null, &error).await
+                        })
+                    })
+                    .await;
+            }
+            let result = result.map_err(|e| format!("{e:#}"));
             engine.finish_record(&pending, result.clone(), &id, number);
             component.trace(
                 json!({"event":"settlement_finished","operation":id,"landed":matches!(result,Ok(true)),"affected":result.as_ref().ok()}),
@@ -1287,6 +1334,20 @@ impl Engine {
         self.wait_records().await?;
         self.fatal("startup lock lost; bounded records completed; exit nonzero")
     }
+}
+/// OPS-11/13: the error of an operation whose outcome the store refused to record.
+fn unrecorded(claim: &Claim, external: Option<&str>) -> Value {
+    let attempted = if claim.kind == "delete" {
+        "delete_machine"
+    } else {
+        "create_machine"
+    };
+    let mut details = json!({"attempted":attempted});
+    if let Some(external) = external {
+        details["provider_identifiers"] = json!({"get":[external]});
+    }
+    let message = "the outcome could not be recorded";
+    crate::wire::Error::new("internal", message, false, details).0
 }
 async fn apply_outcome(tx: &mut Transaction, c: &Claim, outcome: &Outcome) -> Result<bool> {
     match outcome {

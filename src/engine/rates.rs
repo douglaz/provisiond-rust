@@ -31,6 +31,10 @@ impl Engine {
             return std::future::pending().await;
         }
         let codes: Vec<String> = feed.settings.currencies.keys().cloned().collect();
+        self.subjects_left(&component, "rates", |id| {
+            codes.iter().any(|code| code == id)
+        })
+        .await?;
         let cadence = feed.settings.cadence_seconds;
         let mut wait = self.rate_schedule(&component, &codes, cadence).await?.1;
         loop {
@@ -88,38 +92,43 @@ impl Engine {
                 .map(|(_, name, quote)| (name.clone(), quote.clone()))
                 .collect();
             let (staleness, band) = (settings.staleness_seconds, settings.deviation_band_bps);
-            let (currency, terms, given) = (code.clone(), stated.clone(), quotes.clone());
-            let accepted = self
-                .transaction(component, move |tx| {
-                    let (currency, terms, given) = (currency.clone(), terms.clone(), given.clone());
-                    Box::pin(async move {
-                        let result = pass(&given, read_at, staleness, band, terms.quorum);
-                        tx.accept_rate(&currency, &terms, staleness, &observed_at, &result)
-                            .await
+            let accepting = async {
+                let (currency, terms, given) = (code.clone(), stated.clone(), quotes.clone());
+                let accepted = self
+                    .transaction(component, move |tx| {
+                        let (currency, terms, given) =
+                            (currency.clone(), terms.clone(), given.clone());
+                        Box::pin(async move {
+                            let result = pass(&given, read_at, staleness, band, terms.quorum);
+                            tx.accept_rate(&currency, &terms, staleness, &observed_at, &result)
+                                .await
+                        })
                     })
-                })
-                .await?;
-            let result = pass(&quotes, read_at, staleness, band, stated.quorum);
-            let shown = |price: Price| json!([price.num, price.den]);
-            component.trace(json!({"event":"rate_pass","currency":code,"accepted":accepted.written,
+                    .await?;
+                let result = pass(&quotes, read_at, staleness, band, stated.quorum);
+                let shown = |price: Price| json!([price.num, price.den]);
+                component.trace(json!({"event":"rate_pass","currency":code,"accepted":accepted.written,
                 "observation":result.accepted.map(|(source, price)| json!({"source":source,"price":shown(price)})),
                 "window_rate":accepted.verdict.map(shown),"closed_outages":accepted.closed_outages,
                 "excluded":result.excluded.iter().map(|(source, why)| json!([source, format!("{why:?}").to_lowercase()]))
                     .collect::<Vec<_>>()}));
-            if accepted.written {
-                let (currency, window) = (code.clone(), stated.window_seconds);
-                let pruned = self
-                    .transaction(component, move |tx| {
-                        let currency = currency.clone();
-                        Box::pin(async move { tx.prune_rates(&currency, window).await })
-                    })
-                    .await?;
-                if pruned > 0 {
-                    component.trace(
-                        json!({"event":"rate_history_pruned","currency":code,"rows":pruned}),
-                    );
+                if accepted.written {
+                    let (currency, window) = (code.clone(), stated.window_seconds);
+                    let pruned = self
+                        .transaction(component, move |tx| {
+                            let currency = currency.clone();
+                            Box::pin(async move { tx.prune_rates(&currency, window).await })
+                        })
+                        .await?;
+                    if pruned > 0 {
+                        component.trace(
+                            json!({"event":"rate_history_pruned","currency":code,"rows":pruned}),
+                        );
+                    }
                 }
-            }
+                Ok(((), true))
+            };
+            self.subject(component, "rates", code, accepting).await?;
         }
         Ok(())
     }
@@ -134,15 +143,20 @@ impl Engine {
                 Box::pin(async move { tx.due_runways(oldest).await })
             })
             .await?;
-        for (machine, tenant) in due {
+        for (id, tenant) in &due {
             self.database.ensure_new_work()?;
-            self.transaction(&component, move |tx| {
+            let (machine, tenant) = (id.clone(), tenant.clone());
+            let derivation = self.transaction(&component, move |tx| {
                 let (machine, tenant) = (machine.clone(), tenant.clone());
                 Box::pin(async move { tx.rederive_runway(&machine, &tenant).await })
-            })
-            .await?;
+            });
+            let derivation = async { Ok((derivation.await?, true)) };
+            self.subject(&component, "runway", id, derivation).await?;
         }
-        Ok(())
+        self.subjects_left(&component, "runway", |id| {
+            due.iter().any(|(machine, _)| machine == id)
+        })
+        .await
     }
 }
 

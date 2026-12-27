@@ -75,22 +75,28 @@ impl Engine {
             })
             .await?;
         let due = scheduled.iter().take_while(|(.., wait)| *wait == 0);
-        let mut charged = 0;
-        for (machine, tenant, _) in due {
+        let (mut tried, mut charged) = (0, 0);
+        for (id, tenant, _) in due {
             self.database.ensure_new_work()?;
-            let (machine, tenant) = (machine.clone(), tenant.clone());
+            let (machine, tenant) = (id.clone(), tenant.clone());
             let ceiling = self.meter_ceiling(&machine);
-            self.transaction(&component, move |tx| {
+            let tick = self.transaction(&component, move |tx| {
                 let (machine, tenant) = (machine.clone(), tenant.clone());
                 Box::pin(async move { tx.meter_tick(&machine, &tenant, ceiling).await })
-            })
-            .await?;
-            charged += 1;
+            });
+            let tick = async { Ok((tick.await?, true)) };
+            let ticked = self.subject(&component, "metering", id, tick).await?;
+            charged += usize::from(ticked.is_some());
+            tried += 1;
         }
+        self.subjects_left(&component, "metering", |id| {
+            scheduled.iter().any(|(machine, ..)| machine == id)
+        })
+        .await?;
         if charged > 0 {
             component.trace(json!({"event":"meter_pass_complete","machines":charged}));
         }
-        let next = scheduled.get(charged).map(|(.., wait)| *wait as u64);
+        let next = scheduled.get(tried).map(|(.., wait)| *wait as u64);
         Ok(next.map_or(LONGEST_WAIT, |wait| {
             Duration::from_millis(wait).min(LONGEST_WAIT)
         }))
