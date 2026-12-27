@@ -42,11 +42,11 @@ impl Price {
     }
 }
 
-/// What one source answered: its price, and the instant that price dates from.
+/// What one source answered: its price, and the time the source gives for that price, if it gives one.
 #[derive(Clone, Debug)]
 pub struct Quote {
     pub price: Price,
-    pub observed_at: DateTime<Utc>,
+    pub quoted_at: Option<DateTime<Utc>>,
 }
 
 /// LDG-59/60: why a source did not count in a pass.
@@ -57,10 +57,11 @@ pub enum Exclusion {
     Deviating,
 }
 
-/// The pass's result for one currency: the median source and its price, if the quorum was met.
+/// The pass's result for one currency: the median source and its price, if the quorum was met, and the
+/// whole seconds that the oldest quote it counted had left (LDG-59, STO-49).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pass<'a> {
-    pub accepted: Option<(&'a str, Price)>,
+    pub accepted: Option<(&'a str, Price, i64)>,
     pub excluded: Vec<(&'a str, Exclusion)>,
 }
 
@@ -71,10 +72,10 @@ fn lower_median<T: Copy>(items: &[T], price: impl Fn(&T) -> Price) -> Option<T> 
     sorted.get(sorted.len().checked_sub(1)? / 2).copied()
 }
 
-/// LDG-58/59/60: one pass over the answers of the fixed source set, read by `read_at`.
+/// LDG-58/59/60: one pass over the answers of the fixed source set, which it read by `observed_at`.
 pub fn pass<'a>(
     answers: &'a [(String, Option<Quote>)],
-    read_at: DateTime<Utc>,
+    observed_at: DateTime<Utc>,
     staleness_seconds: i64,
     band_bps: i64,
     quorum: usize,
@@ -82,20 +83,24 @@ pub fn pass<'a>(
     let mut excluded = Vec::new();
     let mut live = Vec::new();
     for (name, answer) in answers {
-        match answer {
-            None => excluded.push((name.as_str(), Exclusion::Silent)),
-            // A price dated later than it was read comes from a clock that cannot be trusted.
-            Some(quote)
-                if quote.observed_at > read_at
-                    || read_at - quote.observed_at > TimeDelta::seconds(staleness_seconds) =>
-            {
-                excluded.push((name.as_str(), Exclusion::Stale));
-            }
-            Some(quote) => live.push((name.as_str(), quote.price)),
+        let Some(quote) = answer else {
+            excluded.push((name.as_str(), Exclusion::Silent));
+            continue;
+        };
+        // LDG-59: the age counts from the source's own time. A quote with no time, or with one after
+        // this pass read it, has no known age. One whose age is the bound has none left.
+        let left = quote
+            .quoted_at
+            .filter(|quoted_at| *quoted_at <= observed_at)
+            .map(|quoted_at| TimeDelta::seconds(staleness_seconds) - (observed_at - quoted_at))
+            .filter(|left| *left > TimeDelta::zero());
+        match left {
+            None => excluded.push((name.as_str(), Exclusion::Stale)),
+            Some(left) => live.push((name.as_str(), quote.price, left)),
         }
     }
-    if let Some((_, median)) = lower_median(&live, |(_, price)| *price) {
-        live.retain(|(name, price)| {
+    if let Some((_, median, _)) = lower_median(&live, |(_, price, _)| *price) {
+        live.retain(|(name, price, _)| {
             let deviates = price.deviates(&median, band_bps);
             if deviates {
                 excluded.push((name, Exclusion::Deviating));
@@ -103,10 +108,13 @@ pub fn pass<'a>(
             !deviates
         });
     }
+    let median = lower_median(&live, |(_, price, _)| *price);
+    let left = live.iter().map(|(_, _, left)| left.num_seconds()).min();
     Pass {
-        accepted: (live.len() >= quorum)
-            .then(|| lower_median(&live, |(_, price)| *price))
-            .flatten(),
+        accepted: median
+            .zip(left)
+            .filter(|_| live.len() >= quorum)
+            .map(|((name, price, _), left)| (name, price, left)),
         excluded,
     }
 }
@@ -230,39 +238,42 @@ mod tests {
         Price::new(num.parse().unwrap(), den.parse().unwrap()).unwrap()
     }
 
-    /// LDG-58/59/60: each row gives the sources' answers as `price@age` or `-` for silence, with a
-    /// staleness bound of 60 seconds, a band of 5% and a quorum of three.
+    /// LDG-58/59/60: each row gives the sources' answers as `price@age`, `price@-` for a quote with no
+    /// time or `-` for silence, with a staleness bound of 60 seconds, a band of 5% and a quorum of three.
+    /// The accepted row's last value is its stamp: the bound less the oldest counted quote's age.
     #[test]
     fn ldg58_ldg59_ldg60_one_pass_excludes_then_needs_a_quorum() {
         use Exclusion::{Deviating, Silent, Stale};
         type Case<'a> = (
             &'a str,
-            Option<(&'a str, &'a str)>,
+            Option<(&'a str, &'a str, i64)>,
             &'a [(&'a str, Exclusion)],
         );
         let cases: &[Case] = &[
-            ("100@0 103@0 101@0", Some(("c", "101")), &[]),
-            ("7/2@0 10/3@0 17/5@0", Some(("c", "17/5")), &[]),
-            // The bound is inclusive, like the band. One second or one unit more is excluded.
-            ("100@60 101@0 102@0", Some(("b", "101")), &[]),
-            ("100@61 101@0 102@0", None, &[("a", Stale)]),
-            ("100@0 105@0 95@0", Some(("a", "100")), &[]),
+            ("100@0 103@0 101@0", Some(("c", "101", 60)), &[]),
+            ("7/2@30 10/3@0 17/5@20", Some(("c", "17/5", 30)), &[]),
+            // A quote counts while it is younger than the bound. The band is inclusive.
+            ("100@59 101@0 102@0", Some(("b", "101", 1)), &[]),
+            ("100@60 101@0 102@0", None, &[("a", Stale)]),
+            ("100@0 105@0 95@0", Some(("a", "100", 60)), &[]),
             ("1000@0 1051@0 1000@0", None, &[("b", Deviating)]),
             ("1000@0 949@0 1000@0", None, &[("b", Deviating)]),
             // A price dated after it was read dates from no instant that has happened.
             ("100@-1 101@0 102@0", None, &[("a", Stale)]),
+            ("100@- 101@0 102@0", None, &[("a", Stale)]),
             ("- 101@0 102@0", None, &[("a", Silent)]),
             // An exclusion lowers the count; the rest still meets the quorum. Four are left, so the
             // lower of the two middle prices is taken: always a price that a source gave.
             (
-                "100@0 101@0 102@0 103@0 900@0",
-                Some(("b", "101")),
+                "100@0 101@10 102@0 103@0 900@50",
+                // The stamp is of the quotes that counted: the outlier's age is not in it.
+                Some(("b", "101", 50)),
                 &[("e", Deviating)],
             ),
             // The band is measured from the median of the live sources, never from a stale one.
             (
                 "1@61 100@0 1@61 101@0 102@0",
-                Some(("d", "101")),
+                Some(("d", "101", 60)),
                 &[("a", Stale), ("c", Stale)],
             ),
         ];
@@ -273,15 +284,28 @@ mod tests {
                 .map(|(name, answer)| {
                     let quote = answer.split_once('@').map(|(value, age)| Quote {
                         price: price(value),
-                        observed_at: at(-age.parse::<i64>().unwrap()),
+                        quoted_at: age.parse::<i64>().ok().map(|age| at(-age)),
                     });
                     (name.to_string(), quote)
                 })
                 .collect();
             let result = pass(&answers, at(0), 60, 500, 3);
-            let accepted = accepted.map(|(name, value)| (name, price(value)));
+            let accepted = accepted.map(|(name, value, left)| (name, price(value), left));
             assert_eq!(result.accepted, accepted, "{answers:?}");
             assert_eq!(result.excluded, *excluded, "{answers:?}");
+        }
+        // LDG-59: a part of a second is rounded down, to a stamp of zero in the last second.
+        let quote = |millis| {
+            let quoted_at = Some(at(0) - TimeDelta::milliseconds(millis));
+            Some(Quote {
+                price: price("100"),
+                quoted_at,
+            })
+        };
+        for (age, left) in [(1, 59), (59_001, 0), (59_999, 0)] {
+            let answers = ["a", "b", "c"].map(|name| (name.to_string(), quote(age)));
+            let stamp = pass(&answers, at(0), 60, 500, 3).accepted.map(|a| a.2);
+            assert_eq!(stamp, Some(left), "{age}");
         }
     }
 

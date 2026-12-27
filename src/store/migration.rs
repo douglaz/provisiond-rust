@@ -112,6 +112,11 @@ const MIGRATIONS: &[(&str, i64, bool)] = &[
         5,
         false,
     ),
+    (
+        include_str!("../../migrations/0024-ages-and-outage-starts.sql"),
+        5,
+        true,
+    ),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub const SEMANTIC_VERSION: i64 = 5;

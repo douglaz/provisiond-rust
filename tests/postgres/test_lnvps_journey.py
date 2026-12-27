@@ -24,7 +24,7 @@ from journey import LNVPS_INVOICE_QUERY, Journey, LnvpsJourney, LnvpsWorkflow, a
 from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
 from w5 import snapshot
 from w6 import deletion, operation_state, operator
-from w7 import bootstrap, establish, promote
+from w7 import bootstrap, establish, promote, seed_cleanup
 from workflow import PARAMETERS, Workflow
 
 
@@ -1770,6 +1770,9 @@ COMMIT /* store COMMIT */;
             after = operation_state(w, op)['machine']
             self.assertEqual(tuple(after[field] for field in fields), runway)
 
+            # WIR-30: the offer states no maximum, for the bound does not reach what is bought.
+            (quote,) = w.request('GET', '/v1/providers/lab/offers', tenant=journey.tenant)['offers']
+            self.assertIsNone(quote['max_rate_outage_seconds'])
             # PRV-51, LDG-64: its period is paid. An outage of its currency, however long, neither
             # cancels it nor gives it a deadline, and raises no alarm on its account's behalf.
             w.h.sql("UPDATE provisiond.rate_observations SET observed_at=observed_at-interval '2 hours',"
@@ -1780,6 +1783,20 @@ COMMIT /* store COMMIT */;
             self.assertEqual([e['close_reason'] for e in operation_state(w, op)['episodes']], ['kept'])
             self.assertEqual(w.h.sql("SELECT body->>'rate_outage_deadline' IS NULL FROM provisiond.machine_views"), 't')
             self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.rate_conditions"), '0')
+            # OPS-41 step 4: past the bound, with the history or without a row of it, a funding cancellation
+            # that is already queued still waits, and nothing is sent.
+            w.h.sql(f"UPDATE provisiond.tenants SET status='active' WHERE id='{journey.tenant['tenant_id']}'")
+            queued, _ = seed_cleanup(w, journey.tenant, before['machine']['id'], 'paid-outage')
+            def waits():
+                decided = lambda: [e['decision'] for e in w.events('engine', 'delete_decision') if e['operation'] == queued]
+                seen = len(decided())
+                eventually(lambda: len(decided()) >= seen + 2)
+                self.assertEqual(set(decided()), {'no_rate'})
+            waits()
+            w.h.sql("DELETE FROM provisiond.rate_observations", role='migrator')
+            waits()
+            self.assertEqual(w.h.sql("SELECT body->>'rate_outage_deadline' IS NULL FROM provisiond.machine_views"), 't')
+            self.assertEqual(upstream.requests['DELETE', '/api/v1/vm/1', 409], 1)
 
     @iteration_only
     def test_internal_pilot_custom_eur_refuses_invoice_above_either_cap(self):

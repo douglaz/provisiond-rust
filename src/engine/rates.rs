@@ -69,10 +69,6 @@ impl Engine {
     ) -> Result<()> {
         self.database.ensure_new_work()?;
         let settings = &feed.settings;
-        // STO-49: the store's clock dates the observation, from before the first source is read.
-        let (observed_at, _) = self
-            .rate_schedule(component, codes, settings.cadence_seconds)
-            .await?;
         let reads = feed.sources.iter().flat_map(|source| {
             codes.iter().map(move |code| async move {
                 (code, source.name().to_owned(), source.read(code).await)
@@ -80,8 +76,12 @@ impl Engine {
         });
         let answers: Vec<(&String, String, Option<Quote>)> =
             futures_util::future::join_all(reads).await;
-        // LDG-60: a quote's age is what it was when the last answer arrived.
-        let read_at = chrono::Utc::now();
+        // LDG-59, STO-49: the store's clock dates the observation once the last answer is in, so that a
+        // quote given while the pass read is not later than the pass. Each quote's age is taken then,
+        // and the row's stamp leaves out that age, so a later instant here makes no price last longer.
+        let (observed_at, _) = self
+            .rate_schedule(component, codes, settings.cadence_seconds)
+            .await?;
         #[cfg(feature = "store-test-hooks")]
         self.test_hold("hold-rate-acceptance", "rates").await?;
         for (code, stated) in &settings.currencies {
@@ -99,16 +99,17 @@ impl Engine {
                         let (currency, terms, given) =
                             (currency.clone(), terms.clone(), given.clone());
                         Box::pin(async move {
-                            let result = pass(&given, read_at, staleness, band, terms.quorum);
-                            tx.accept_rate(&currency, &terms, staleness, &observed_at, &result)
+                            let result = pass(&given, observed_at, staleness, band, terms.quorum);
+                            tx.accept_rate(&currency, &terms, &observed_at, &result)
                                 .await
                         })
                     })
                     .await?;
-                let result = pass(&quotes, read_at, staleness, band, stated.quorum);
+                let result = pass(&quotes, observed_at, staleness, band, stated.quorum);
                 let shown = |price: Price| json!([price.num, price.den]);
                 component.trace(json!({"event":"rate_pass","currency":code,"accepted":accepted.written,
-                "observation":result.accepted.map(|(source, price)| json!({"source":source,"price":shown(price)})),
+                "observation":result.accepted.map(|(source, price, _)| json!({"source":source,"price":shown(price)})),
+                "staleness_bound_seconds":result.accepted.map(|(_, _, left)| left),
                 "window_rate":accepted.verdict.map(shown),"closed_outages":accepted.closed_outages,
                 "excluded":result.excluded.iter().map(|(source, why)| json!([source, format!("{why:?}").to_lowercase()]))
                     .collect::<Vec<_>>()}));
@@ -203,9 +204,9 @@ fn simulated(name: &str, currency: &str) -> Option<Quote> {
     let answer = answers.get(currency)?;
     Some(Quote {
         price: Price::new(answer["rate_num"].as_i64()?, answer["rate_den"].as_i64()?).ok()?,
-        observed_at: match answer.get("observed_at") {
-            None => chrono::Utc::now(),
-            Some(at) => at.as_str()?.parse().ok()?,
+        quoted_at: match answer.get("observed_at") {
+            None => Some(chrono::Utc::now()),
+            Some(at) => at.as_str().and_then(|at| at.parse().ok()),
         },
     })
 }

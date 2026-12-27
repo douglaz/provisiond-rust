@@ -60,6 +60,10 @@ TIMED = dict(
         ('15:10', [*((t, t, 30, 10) for t in ('10:00', '11:00', '12:00')), ('15:00', '15:00', 30, None)], 'B')]),
     accepted_inside=dict(marks=dict(A='12:10'), rates=[('12:10', 10), ('12:20', 20)], stages=[
         ('12:30', [('11:30', '11:30', 120, 10), ('12:00', '12:20', 120, 20)], 'A')]),
+    # CNF-184: no row of the currency is left. Each outage starts where the machine was last charged
+    # through, and neither a posting nor a thin observation moves it. The quarantined D posts nothing.
+    no_history=dict(marks=dict(A='10:00', B='10:30', C='11:00', D='09:00'), rates=[('00:00', None)], stages=[
+        ('12:00', [], 'ABC'), ('13:00', [], 'ABC'), ('13:10', [('13:05', '13:05', 60, None)], 'ABC')]),
     # The first of the five prices left the window before 12:15, and nothing changed until that pass.
     aged_out=dict(marks=dict(A='12:00'), rates=[('12:00', 104), ('12:15', 106)], stages=[
         ('12:30', [('11:50', '11:50', 240, 104), ('12:15', '12:15', 240, 106)], 'A')]),
@@ -90,11 +94,13 @@ def configure(w, rates=None, **changes):
     w.parameters.write_text(json.dumps(parameters(rates, **changes)))
 
 
-def quote(w, sources=SOURCES, **prices):
-    """What each of these simulated sources answers from now on. A currency not named gets silence."""
+def quote(w, sources=SOURCES, dated={}, **prices):
+    """What each of these simulated sources answers from now on. A currency not named gets silence. Each
+    quote is of the moment it is read, unless `dated` gives its source's time."""
     (w.control / 'rates').mkdir(exist_ok=True)
     for source in sources:
-        answer = {c: dict(zip(('rate_num', 'rate_den'), Fraction(p).as_integer_ratio())) for c, p in prices.items()}
+        stated = {'observed_at': dated[source] and dated[source].isoformat()} if source in dated else {}
+        answer = {c: dict(zip(('rate_num', 'rate_den'), Fraction(p).as_integer_ratio()), **stated) for c, p in prices.items()}
         publish_control(w.control / 'rates' / f'{source}.json', json.dumps(answer))
 
 
@@ -118,6 +124,13 @@ def machines(w, tenant, count):
     return [w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{op}'") for op in ops]
 
 
+def charged(w, machine, through):
+    """LDG-64: the last charge was for the time through this instant, and the mark stands there."""
+    w.h.sql(f"""SET session_replication_role=replica;
+        UPDATE provisiond.ledger_entries SET increment_end='{through.isoformat()}' WHERE machine_id='{machine}' AND kind='usage_debit';
+        UPDATE provisiond.meter_totals SET high_water_mark='{through.isoformat()}' WHERE subject_id='{machine}'""")
+
+
 def outages(w, machine):
     return [(at(d['absorbed_from']), d['absorbed_until'] and at(d['absorbed_until']), d['absorbed_seconds'])
             for d in json.loads(w.h.sql(f"""SELECT COALESCE(jsonb_agg(to_jsonb(d) ORDER BY absorbed_from),'[]')
@@ -132,6 +145,9 @@ class Timed:
         self.stages, self.rates = TIMED[name]['stages'], [(minutes(t), p) for t, p in TIMED[name]['rates']]
         self.first = {m: minutes(t) for m, t in TIMED[name]['marks'].items()}
         self.ids, self.marks, self.zero = dict(zip(self.first, ids)), dict(self.first), now()
+        self.unknown = self.rates[0][1] is None
+        if self.unknown:
+            w.h.sql(f"UPDATE provisiond.machines SET meter_quarantined=true WHERE id='{self.ids['D']}'")
         # What the meter charged before it was held, and the credit that leaves, are not the history's.
         self.before = {m: (self.debited(m), Fraction(w.h.sql(f"SELECT credit_num||'/'||credit_den FROM provisiond.meter_totals WHERE subject_id='{m}' ORDER BY billing_period DESC LIMIT 1"))) for m in ids}
 
@@ -146,6 +162,8 @@ class Timed:
         self.w.h.sql(f"""UPDATE provisiond.rate_observations SET observed_at=observed_at+{moved},accepted_at=accepted_at+{moved} WHERE currency='{self.currency}';
             UPDATE provisiond.operator_deficiencies SET absorbed_from=absorbed_from+{moved},absorbed_until=absorbed_until+{moved}
                 WHERE cause='rate_outage' AND currency='{self.currency}'""")
+        for name in self.first if self.unknown else ():
+            charged(self.w, self.ids[name], zero + self.first[name])
         for observed, accepted, bound, verdict in rows:
             self.order += 1
             self.w.h.sql(f"""INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,staleness_bound_seconds,
@@ -156,7 +174,7 @@ class Timed:
     def set_marks(self, posting):
         """Only the machines in `posting` have an increment due; the others' marks wait in the future."""
         for name, machine in self.ids.items():
-            mark = self.zero + self.marks[name] if name in posting else now() + timedelta(days=1)
+            mark = self.zero + self.marks[name] if name in posting or self.unknown and name == 'D' else now() + timedelta(days=1)
             self.w.h.sql(f"""DELETE FROM provisiond.meter_totals t WHERE subject_id='{machine}' AND billing_period<
                     (SELECT max(billing_period) FROM provisiond.meter_totals WHERE subject_id='{machine}');
                 UPDATE provisiond.meter_totals SET billing_period='{mark:%Y-%m}',high_water_mark='{mark.isoformat()}' WHERE subject_id='{machine}'""")
@@ -212,7 +230,8 @@ ANSWERS = """SET statement_timeout='500ms'; SELECT count(provisiond.rate_outage_
 
 
 def replay(w):
-    """CNF-99: the timed cases, by the engine's own meter over stamped rows, then a real pass."""
+    """CNF-99, CNF-184: the timed cases, by the engine's own meter over stamped rows, then a real pass."""
+    from test_cleanup_journey import alarms
     h, hold = w.h, w.control / 'hold-meter'
 
     def held():
@@ -235,9 +254,9 @@ def replay(w):
 
         def deadlines(history, maximum):
             """WIR-11: the deadline of each machine, whether or not the meter opened a row for it."""
-            for machine in history.ids.values():
+            for name, machine in history.ids.items():
                 shown = w.request('GET', f'/v1/machines/{machine}', tenant=tenant)['rate_outage_deadline']
-                start = next((t for t, price in reversed(history.rates) if price is None), None)
+                start = history.first[name] if history.unknown else next((t for t, price in reversed(history.rates) if price is None), None)
                 wanted = start and (history.zero + start + timedelta(seconds=maximum)).replace(microsecond=0)
                 assert (shown and at(shown)) == wanted, (history.name, shown, wanted)
 
@@ -248,12 +267,21 @@ def replay(w):
             for history, clock, rows, posting in active:
                 history.move(clock, rows)
                 history.set_marks(posting)
+                if history.unknown:
+                    deadlines(history, 10 * DAY)
             since = now()
             hold.unlink()
             eventually(lambda: all(history.posted(posting, since) for history, _, _, posting in active), 60)
             held()
             for history, _, _, posting in active:
                 history.check(posting)
+                if history.unknown:
+                    deadlines(history, 10 * DAY)
+        lost = named['no_history']
+        assert outages(w, lost.ids['D']) == [], 'LDG-64: a quarantine opens no row'
+        # LDG-64: the operator is told while no start is known.
+        (alarm,) = eventually(lambda: list({a['episode_id']: a for a in alarms(w, 'rate_outage') if a['details']['currency'] == lost.currency}.values()))
+        assert alarm['details']['started_at'] is None and alarm['details']['machines'] == 4 and alarm['details']['deadline'], alarm
 
         # LDG-64/72: a quarantined machine whose meter never opened a row has the same deadline. A
         # restart leaves it, a changed maximum moves it, and neither touches a row.
@@ -268,9 +296,11 @@ def replay(w):
             w.start_engine()
             deadlines(crossing, maximum)
             deadlines(named['tied_acceptance'], maximum)
+            deadlines(lost, maximum)
         assert outages(w, crossing.ids['C']) == []
         assert h.sql('SELECT jsonb_agg(to_jsonb(d) ORDER BY id) FROM provisiond.operator_deficiencies d') == rows
         h.sql(quarantine % 'false')
+        h.sql(f"UPDATE provisiond.machines SET meter_quarantined=false WHERE id='{lost.ids['D']}'")
 
         # STO-49, LDG-64: three real passes. The first two find each window thin and the third gives a
         # rate. Its write closes every open row, and pruning loses no answer that a meter still needs.
@@ -294,7 +324,7 @@ def replay(w):
         w.start_engine()
         passes = {history.currency: [] for history in histories}
         eventually(lambda: [passes.update({c: [e for e in events(w.engine, 'rate_pass') if e['currency'] == c]}) for c in passes]
-                   and all(len(p) >= 4 for p in passes.values()), 60)
+                   and all(len(p) >= 4 for p in passes.values()), 120)
         assert all([e['window_rate'] for e in p[:4]] == [None, None, [10, 1], [10, 1]] for p in passes.values()), passes
         for code, (_, _, rate) in PRINTS.items():
             (first, *_) = [e for e in events(w.engine, 'rate_pass') if e['currency'] == code]
@@ -339,7 +369,7 @@ class Arm:
             observed, accepted, bound, price = row if len(row) == 4 else (row[0], row[0], 7 * DAY, row[1])
             values.append(f"""('{self.currency}',{order},clock_timestamp()-interval '{observed} seconds',clock_timestamp()-interval '{accepted} seconds',
                 {bound},{price or 10},1,'stamped',0,2,'ceil-v1',{price or 'NULL'},{1 if price else 'NULL'})""")
-        self.w.h.sql(f"""BEGIN; DELETE FROM provisiond.rate_observations WHERE currency='{self.currency}';
+        self.w.h.sql(f"DELETE FROM provisiond.rate_observations WHERE currency='{self.currency}'" if not rows else f"""BEGIN; DELETE FROM provisiond.rate_observations WHERE currency='{self.currency}';
             INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,staleness_bound_seconds,rate_num,rate_den,source,
                 haircut_bps,minor_scale,rounding_version,window_rate_num,window_rate_den) VALUES {','.join(values)}; COMMIT""")
 
@@ -504,10 +534,10 @@ def worker(w):
         tolerate(w, 600)
         w.start_engine()
         tenant, other = funded(w, 'orders', 1_000_000), funded(w, 'orders-suspended', 1_000_000)
-        lapsed = 'extended cut fresh fresh_funded gone lowered suspended'.split()
-        bound = 'returned returned_spent bound_recorded bound_live bound_quarantined bound_scheduled'.split()
+        lapsed = 'extended cut fresh fresh_funded gone lowered forgotten suspended'.split()
+        bound = 'returned returned_spent bound_recorded bound_live bound_quarantined bound_scheduled forgotten_mark forgotten_row'.split()
         late = 'between lost raced raced_unrecorded raced_late'.split()
-        a = arms(w, (tenant, [n for n in lapsed if n != 'suspended'] + bound + late), (other, ['suspended']))
+        a = arms(w, (tenant, [n for n in lapsed if n != 'suspended'] + bound + late + ['forgotten_early']), (other, ['suspended']))
         with paused(w, 'hold-dispatch', 'test_dispatch_paused'):
             a['bound_recorded'].history(PAST_BOUND)
             eventually(lambda: outages(w, a['bound_recorded'].machine))
@@ -520,7 +550,17 @@ def worker(w):
             # LDG-64: a machine with a scheduled end is not gone.
             h.sql(f"UPDATE provisiond.machines SET state='cancellation_scheduled',effective_cancellation_date=clock_timestamp()+interval '1 day' WHERE id='{a['bound_scheduled'].machine}'")
             for name in bound:
-                a[name].history(PAST_BOUND)
+                a[name].history(PAST_BOUND if not name.startswith('forgotten') else [])
+            # LDG-64: with no row of the currency left, the outage counts from the last charge: from the
+            # record of it where there is one, whose machine's mark moves on, or else from the mark.
+            for name, seconds in dict(forgotten_mark=700, forgotten_row=700, forgotten_early=300).items():
+                a[name].history([])
+                charged(w, a[name].machine, now() - timedelta(seconds=seconds))
+            recorded = a['forgotten_row'].machine
+            h.sql(f"""INSERT INTO provisiond.operator_deficiencies(provider_account,subject_kind,subject_id,operation_id,cause,native_minor,currency,idempotency_key,absorbed_from)
+                    SELECT m.provider_account,'machine',m.id,(SELECT id FROM provisiond.operations WHERE machine_id=m.id LIMIT 1),'rate_outage',0,'{a['forgotten_row'].currency}','forgotten',t.high_water_mark
+                    FROM provisiond.machines m JOIN provisiond.meter_totals t ON t.subject_id=m.id WHERE m.id='{recorded}';
+                UPDATE provisiond.meter_totals SET high_water_mark=clock_timestamp() WHERE subject_id='{recorded}'""")
             for name in lapsed + bound:
                 a[name].queued()
 
@@ -533,6 +573,8 @@ def worker(w):
             a['returned_spent'].reserve(0)
             for name in ('fresh', 'fresh_funded', 'gone', 'lowered', 'suspended'):
                 a[name].history(LOST)
+            a['forgotten'].history([])
+            charged(w, a['forgotten'].machine, now() - timedelta(seconds=300))
             h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{other['tenant_id']}'")
             gone = a['gone'].state()['machine']
             w.provider_control(remove_resource=gone['external_id'])
@@ -546,8 +588,9 @@ def worker(w):
         # gets one from its own last increment, and a quarantined meter posts none.
         assert not outages(w, a['returned'].machine) and not outages(w, a['bound_quarantined'].machine)
         # LDG-65: before the bound the attempt waits, whatever claims come.
-        for name in ('fresh', 'fresh_funded', 'lowered'):
+        for name in ('fresh', 'fresh_funded', 'lowered', 'forgotten'):
             a[name].waits('no_rate')
+        assert not cancellations(w, a['forgotten_early'].machine), 'LDG-64: enqueued before its own deadline'
         w.wait_status(a['gone'].op, 'succeeded')
         state = a['gone'].state()
         assert state['operation']['result'] == dict(no_mutation_required=True) and not external(w, a['gone'].op)
@@ -565,6 +608,9 @@ def worker(w):
         feed(w, *(a[name].currency for name in late[2:]))
         w.start_engine()
         a['lowered'].cancelled()
+        a['forgotten'].cancelled()
+        a['forgotten_early'].queued()
+        a['forgotten_early'].cancelled('rate_outage_bound')
 
         # OPS-39: neither sweep routes a machine recorded gone, with a rate or past the bound.
         ended = [a[name] for name in ('fresh', 'returned_spent', 'bound_live', 'bound_recorded')]
@@ -808,8 +854,13 @@ def passes(w):
         assert events(w.engine, 'rate_sources_absent') and not events(w.engine, 'rate_pass')
         h.sql("DELETE FROM provisiond.rate_observations WHERE currency='USD'")
         refused('no-source')
-        for machine in (first, second):
-            assert w.request('GET', f'/v1/machines/{machine}', tenant=tenant)['rate_outage_deadline'] is None
+        rows = lambda: [outages(w, machine) for machine in (first, second)]
+        shown = lambda: [at(w.request('GET', f'/v1/machines/{m}', tenant=tenant)['rate_outage_deadline']) for m in (first, second)]
+        bounded = lambda starts: [(start + timedelta(seconds=day)).replace(microsecond=0) for start in starts]
+        # LDG-64: the meter opens each row where it charged last, and the deadline counts from there.
+        eventually(lambda: all(rows()))
+        lost = rows()
+        assert all(len(r) == 1 and r[0][1] is None for r in lost) and shown() == bounded(r[0][0] for r in lost), lost
 
         # LDG-58: the middle price of three is accepted, and the third pass is the first with a rate.
         # The window holds exactly three passes, so the oldest is out of it before the next arrives.
@@ -818,6 +869,8 @@ def passes(w):
         # A meter that waits needs every observation since its mark, so none is pruned meanwhile.
         (w.control / 'hold-meter').touch()
         start()
+        passes_since(w, 1)
+        assert shown() == bounded(r[0][0] for r in lost), 'LDG-64: a thin observation is no start'
         seen = passes_since(w, 8)
         assert [e['window_rate'] for e in seen[:3]] == [None, None, [101, 1]] and all(e['window_rate'] == [101, 1] for e in seen[2:]), seen
         assert all(e['observation'] == dict(source='simulator-b', price=[101, 1]) and not e['excluded'] for e in seen), seen
@@ -825,14 +878,15 @@ def passes(w):
         w.stop_engine()
         row = last()
         assert {k: row[k] for k in ('source', 'rate_num', 'rate_den', 'window_rate_num', 'window_rate_den', 'staleness_bound_seconds', 'minor_scale', 'haircut_bps')} == dict(
-            source='simulator-b', rate_num=101, rate_den=1, window_rate_num=101, window_rate_den=1, staleness_bound_seconds=60, minor_scale=2, haircut_bps=0), row
+            source='simulator-b', rate_num=101, rate_den=1, window_rate_num=101, window_rate_den=1, staleness_bound_seconds=row['staleness_bound_seconds'], minor_scale=2, haircut_bps=0), row
+        # LDG-59: each quote was read a moment before the pass ended, so a part of a second is gone.
+        assert 55 <= row['staleness_bound_seconds'] <= 59, row
         steady = json.loads(h.sql(f"""WITH yielding AS (SELECT min(accepted_at) AS lo,max(accepted_at) AS hi {every} AND window_rate_num IS NOT NULL),
                 instants AS (SELECT t FROM yielding,generate_series(lo,hi,interval '10 milliseconds') t)
             SELECT jsonb_build_array(bool_and(r.available AND r.value->>'rate_num'='101'),min((SELECT count(*) {every} AND accepted_at<=t AND observed_at>t-interval '9 seconds')))
             FROM instants,LATERAL provisiond.rate_at('USD',t) r"""))
         assert steady == [True, 2], ('LDG-59: thinness is tested at the pass and not between passes', steady)
         (w.control / 'hold-meter').unlink()
-        rows = lambda: [outages(w, machine) for machine in (first, second)]
         # A stop between an alarm's line and its mark repeats the line with the same episode.
         started = lambda: list({a['episode_id']: a for a in alarms(w, 'rate_outage')}.values())
 
@@ -847,7 +901,7 @@ def passes(w):
         # The time before the first rate was an outage. It is over, and this pass opens no other.
         eventually(lambda: all(rows()))
         early, known = rows(), len(started())
-        assert all(len(r) == 1 and r[0][1] for r in early), early
+        assert all(len(r) == 1 and r[0][1] for r in early) and [r[0][0] for r in early] == [r[0][0] for r in lost], early
         assert last() == row
         quote(w, SOURCES[2:], USD=103)
         eventually(lambda: any(e['accepted'] for e in events(w.engine, 'rate_pass')))
@@ -860,22 +914,48 @@ def passes(w):
         (alarm,) = eventually(lambda: [a for a in alarms(w, 'rate_source_excluded') if a['details']['source'] == 'simulator-c'])
         assert alarm['details']['reason'] == 'deviating' and alarm['details']['passes'] >= 3, alarm
 
+        # LDG-59, CNF-139: five sources answer, two outside the band with the oldest quotes. The row lives
+        # as long as the oldest of the three that count, and not for the whole bound.
+        five = [*SOURCES, 'simulator-d', 'simulator-e']
+        start(wide, five)
+        with paused(w, 'hold-rate-acceptance', 'test_held'):
+            seen, read = len(events(w.engine, 'rate_pass')), now()
+            ages = dict(zip(five, (0, 30, 10, 45, 45)))
+            dated = {source: read - timedelta(seconds=age) for source, age in ages.items()}
+            quote(w, SOURCES, dated, USD=101)
+            quote(w, five[3:], dated, USD=200)
+        aged = eventually(lambda: next((e for e in events(w.engine, 'rate_pass')[seen:] if e['accepted'] and len(e['excluded']) == 2), None))
+        quote(w, five)
+        silent = now()
+        assert aged['excluded'] == [[source, 'deviating'] for source in five[3:]], aged
         # LDG-59, STO-37: the newest observation reaches its bound and no pass accepts one. The outage
         # starts at that instant for every meter, for the views and for a purchase.
-        quote(w)
-        newest = at(last()['observed_at'])
-        expires = newest + timedelta(seconds=60)
+        eventually(lambda: events(w.engine, 'rate_pass')[-1]['excluded'] == [[source, 'silent'] for source in five])
+        newest, left = at(last()['observed_at']), last()['staleness_bound_seconds']
+        assert left == int((dated['simulator-b'] + timedelta(seconds=60) - newest).total_seconds()) <= 30, (left, newest, dated)
+        expires = newest + timedelta(seconds=left)
+        priced_until = lambda moment: h.sql(f"SELECT available FROM provisiond.rate_at('USD','{(expires + moment).isoformat()}')")
+        assert [priced_until(timedelta(milliseconds=ms)) for ms in (-1, 0)] == ['t', 'f']
+        w.request('POST', '/v1/machines', body, tenant, 'before-the-bound', status=202)
         eventually(lambda: all(len(r) == 2 for r in rows()), 90)
         assert rows() == [[*r, (expires, None, 0)] for r in early] and at(last()['observed_at']) == newest
+        # CNF-139: no source has answered for longer than the bound, and nothing stands in for the rate.
+        eventually(lambda: now() > silent + timedelta(seconds=60), 70)
         refused('silent-feed')
-        shown = lambda: [at(w.request('GET', f'/v1/machines/{m}', tenant=tenant)['rate_outage_deadline']) for m in (first, second)]
-        assert shown() == [(expires + timedelta(seconds=day)).replace(microsecond=0)] * 2
+        assert shown() == bounded([expires] * 2)
+        # LDG-59: a quote with no time, one from after the pass and one as old as the bound do not count.
+        start(wide)
+        for wrong in (None, now() + timedelta(hours=1), now() - timedelta(seconds=60)):
+            quote(w, SOURCES[1:2], {'simulator-b': wrong}, USD=101)
+            quote(w, [SOURCES[0], SOURCES[2]], USD=101)
+            seen = len(events(w.engine, 'rate_pass')) + 1
+            assert all(e['excluded'] == [['simulator-b', 'stale']] and not e['accepted'] for e in passes_since(w, 1, seen)), wrong
+        quote(w)
         (alarm,) = eventually(lambda: started()[known:])
         assert at(alarm['details']['started_at']) == expires.replace(microsecond=0) and alarm['details']['currency'] == 'USD', alarm
 
         # A larger bound, a larger window and a larger quorum that are loaded bring no rate back. Three
         # sources that answer are below a quorum of five.
-        five = [*SOURCES, 'simulator-d', 'simulator-e']
         quote(w, USD=101)
         start(dict(wide, window_seconds=86400, quorum=5), five, staleness_seconds=DAY)
         assert not any(e['accepted'] for e in passes_since(w, 2))

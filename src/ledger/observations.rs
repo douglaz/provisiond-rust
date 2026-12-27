@@ -30,19 +30,19 @@ impl Transaction {
         .await?;
         Ok(())
     }
-    /// LDG-58, STO-49: stamp one pass's result. `observed_at` is when the pass began to read. A pass
-    /// below the quorum accepts nothing and recomputes nothing; only the exclusions are recorded.
+    /// LDG-58/59, STO-49: stamp one pass's result. `observed_at` is when the pass had read its sources,
+    /// and the stamped bound is the time that the oldest quote it counted had left then. A pass below
+    /// the quorum accepts nothing and recomputes nothing; only the exclusions are recorded.
     pub(crate) async fn accept_rate(
         &mut self,
         currency: &str,
         stated: &Currency,
-        staleness_seconds: i64,
         observed_at: &DateTime<Utc>,
         pass: &Pass<'_>,
     ) -> Result<Accepted> {
         self.lock_currency(currency).await?;
         self.record_exclusions(currency, pass).await?;
-        let Some((source, price)) = pass.accepted else {
+        let Some((source, price, left)) = pass.accepted else {
             return Ok(Accepted::default());
         };
         // STO-49: a clock that stepped back gives the previous row's instant; the order decides.
@@ -84,7 +84,7 @@ impl Transaction {
                     &order,
                     &observed_at.to_rfc3339(),
                     &accepted_at.to_rfc3339(),
-                    &staleness_seconds,
+                    &left,
                     &price.num,
                     &price.den,
                     &source,
@@ -207,6 +207,7 @@ impl Transaction {
                  outage AS MATERIALIZED (SELECT provisiond.rate_outage_start($1,at) AS start FROM edge),
                  kept AS (SELECT o.acceptance_order,o.observed_at FROM provisiond.rate_observations o,edge,outage
                     WHERE o.currency=$1 AND o.accepted_at<=edge.at AND o.accepted_at<COALESCE(outage.start,'infinity')
+                      AND (outage.start IS NOT NULL OR (SELECT r.available FROM provisiond.rate_at($1,edge.at) r))
                     ORDER BY o.acceptance_order DESC LIMIT 1)
                  DELETE FROM provisiond.rate_observations o USING kept WHERE o.currency=$1
                     AND o.acceptance_order<kept.acceptance_order AND o.observed_at<kept.observed_at

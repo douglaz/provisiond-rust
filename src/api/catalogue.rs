@@ -132,9 +132,15 @@ fn offer_rows(
         let Ok(price) = pricing::customer_quote(o, d, &rate, min) else {
             continue;
         };
+        // LDG-64, WIR-30: the bound does not reach a pay-first machine, whose period is already paid.
+        let bound = if pay_first {
+            &Value::Null
+        } else {
+            &d["max_rate_outage_seconds"]
+        };
         let (traffic, disclosure) = pricing::traffic_disclosure(o, d);
         let unit = pricing::declared_billing_unit(o, d).context("listed billing unit")?;
-        out.push(json!({"provider_account":account,"id":o["id"],"name":o["name"],"kind":o["kind"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":unit["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":d["max_rate_outage_seconds"],"traffic_bound":traffic,"traffic_disclosure":disclosure,"install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
+        out.push(json!({"provider_account":account,"id":o["id"],"name":o["name"],"kind":o["kind"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":unit["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":bound,"traffic_bound":traffic,"traffic_disclosure":disclosure,"install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
     }
     Ok(out)
 }
