@@ -75,7 +75,8 @@ reason a case may move a stored history back in time instead of waiting.
 
 A pay-first machine is outside the bound, because its period is paid.
 `test_internal_pilot_eur_keep_retains_runway` ages its currency's outage past the bound. The machine gets
-no cancellation and no deadline, and no alarm is raised.
+no cancellation and no deadline, and no alarm is raised. The rest of that rule is under
+[CNF-184](price-and-check-ages.md#cnf-184).
 
 ## CNF-275
 

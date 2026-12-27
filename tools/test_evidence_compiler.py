@@ -58,6 +58,8 @@ RATE_WINDOW = {"CNF-99", "CNF-218", "CNF-308", "CNF-319"}
 CREDENTIAL_BOUNDARY = {f"CNF-{n}" for n in (58, 60, 61, 71, 72, 73, 81, 102, 104, 142, 151, 153, 157, 173)}
 COVER_AND_OFFERS = {f"CNF-{n}" for n in (92, 101, 126, 134, 219, 282)}
 REGTEST_DEPOSITS = {"CNF-118", "CNF-120", "CNF-121", "CNF-122", "CNF-127", "CNF-128", "CNF-129", "CNF-254"}
+ADDED_WHOLE = {"CNF-390"}  # added since the sort
+PRICE_AND_CHECK_AGES = {"CNF-139"} | ADDED_WHOLE
 SCENARIO_COUNT = 90
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
@@ -338,19 +340,25 @@ class RepoCase(unittest.TestCase):
         recorded = {item["id"] for item in data["whole_items"]}
         data["whole_items"] = []
         catalog.write_text(json.dumps(data))
-        universe = ec.load_universe(ROOT)
-        required = ec.group({cid: "partial_named" if cid in recorded else state
-                             for state, ids in universe.required.items() for cid in ids}, ec.REQUIRED_STATES)
-        compiled = {"required_first": required, "added_since_sort": ec.group(universe.added_states, ec.ADDED_STATES)}
-        compiled["counts"] = ec.coverage_counts(required, compiled["added_since_sort"])
-        texts = {name: (ROOT / name).read_text() for name in (ec.OPEN_ITEMS, ec.LAUNCH_GATE)}
-        for name, content in ec.regenerate_docs(texts, universe, compiled).items():
-            (cls.template / name).write_text(content)
         for link in re.findall(r"\]\(\.\./(evidence/[^)#]+)", (ROOT / ec.CONFORMANCE_MAP).read_text()):
             (cls.template / link).parent.mkdir(parents=True, exist_ok=True)
             tests = {"evidence/w4/final-workflow.json": ["W4-overload-new-and-lost-reply-old-key"],
                      "evidence/w6/final-w6.json": ["w6_episodes", "w6_channels"]}.get(link, [])
             (cls.template / link).write_text(json.dumps({"scenarios": [{"test": t, "result": "pass"} for t in tests]}))
+        for name in (ec.OPEN_ITEMS, ec.CONFORMANCE_MAP):
+            path = cls.template / name
+            path.write_text("".join(
+                line.replace("| demonstrated |", "| implemented |")
+                if line.startswith("|") and any(cid in line.split("|")[1] for cid in recorded & ADDED_WHOLE) else line
+                for line in path.read_text().splitlines(keepends=True)))
+        universe = ec.load_universe(cls.template)
+        required = ec.group({cid: "partial_named" if cid in recorded else state
+                             for state, ids in universe.required.items() for cid in ids}, ec.REQUIRED_STATES)
+        compiled = {"required_first": required, "added_since_sort": ec.group(universe.added_states, ec.ADDED_STATES)}
+        compiled["counts"] = ec.coverage_counts(required, compiled["added_since_sort"])
+        texts = {name: (cls.template / name).read_text() for name in (ec.OPEN_ITEMS, ec.LAUNCH_GATE)}
+        for name, content in ec.regenerate_docs(texts, universe, compiled).items():
+            (cls.template / name).write_text(content)
         git(cls.template, "init", "-q")
         commit(cls.template)
 
@@ -597,11 +605,12 @@ class RealRepository(unittest.TestCase):
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
             "owner_gated_overlap_with_required_first": 0, "demonstrated": 89, "partial": 91, "partial_named": 36,
-            "partial_cited": 55, "unrecorded": 24, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
+            "partial_cited": 55, "unrecorded": 24, "added_since_sort_total": 13, "added_since_sort_demonstrated": 1,
             "added_since_sort_partial": 4, "added_since_sort_unrecorded": 8,
         })
         self.assertEqual(compiled["counts"], {
             **compiled["documented_counts"], "demonstrated": 0, "partial": 180, "partial_named": 125,
+            "added_since_sort_demonstrated": 0, "added_since_sort_partial": 5,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
 
@@ -692,7 +701,8 @@ class RealRepository(unittest.TestCase):
         self.assertEqual([s.id for s in scenarios.values() if "CNF-386" in s.claims], [CANARY])
         self.assertEqual(set(scenarios.whole_items),
                          FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS | PERIODIC_METERING | FOURTH_BATCH |
-                         RATE_WINDOW | CREDENTIAL_BOUNDARY | COVER_AND_OFFERS | REGTEST_DEPOSITS)
+                         RATE_WINDOW | CREDENTIAL_BOUNDARY | COVER_AND_OFFERS | REGTEST_DEPOSITS |
+                         PRICE_AND_CHECK_AGES)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
@@ -737,7 +747,7 @@ class ClaimBinding(RepoCase):
             self.edit_catalog(whole_items=[{"id": cid, "arms": [
                 {"requirement": cid, "map_arm": "ENG-08", "scenario": ISOLATION, "witnesses": ["ENG-08"]}]}])
             self.refused("owner_gated_item", self.compile)
-            shutil.copy(ROOT / "tools/evidence_scenarios.json", self.catalog)
+            shutil.copy(self.template / ec.CATALOG, self.catalog)
 
     def test_one_arm_of_a_multi_row_item_stays_partial(self) -> None:
         rows = ec.load_universe(self.root).rows_for("CNF-298")
@@ -924,7 +934,7 @@ class RunValidation(RepoCase):
                        {"expected_negative_controls": [{"test": "DB-01", "exit_status": 42}]}):
             self.edit_scenario(COMMITS, **change)
             self.refused("invalid_claim", self.compile)
-            shutil.copy(ROOT / "tools/evidence_scenarios.json", self.catalog)
+            shutil.copy(self.template / ec.CATALOG, self.catalog)
         exits = {"commands": [], "events": [], "timeouts": [], "records": {}}
         for change in ({"allowed_non_target_not_run": [{"test": "DB-10", "reason": ""}]},
                        {"expected_negative_controls": [{"test": "x", "exit_status": 0}]},
@@ -976,7 +986,7 @@ class RunValidation(RepoCase):
                             {"event": "x", "field": "outcome", "value": "false", "siblings": {"error": "x"}}]))):
             self.edit_scenario(COMMITS, **change)
             self.refused("invalid_schema", self.compile)
-            shutil.copy(ROOT / "tools/evidence_scenarios.json", self.catalog)
+            shutil.copy(self.template / ec.CATALOG, self.catalog)
         self.edit_scenario(CANARY, allowed_non_target_not_run=[{"test": "x", "reason": "x"}])
         self.refused("invalid_schema", self.compile)
 
@@ -1469,7 +1479,7 @@ class Provenance(RepoCase):
         self.compile(manifest)
         self.edit_scenario(ISOLATION, title="another title")
         self.assertIn(ISOLATION, self.refused("catalog_drift", self.compile, manifest))
-        shutil.copy(ROOT / "tools/evidence_scenarios.json", self.catalog)
+        shutil.copy(self.template / ec.CATALOG, self.catalog)
         self.edit_scenario(CHECKS, title="another title")
         self.compile(manifest)
         # Marking an item whole after the runs does not promote it.
@@ -1680,7 +1690,7 @@ class Accounting(RepoCase):
         named = len(ec.load_universe(self.root).required["partial_named"])
         for name, old, new in (
                 (ec.LAUNCH_GATE, "204 of the 204 required first", "203 of the 204 required first"),
-                (ec.LAUNCH_GATE, "12 of the 12 added since", "11 of the 12 added since"),
+                (ec.LAUNCH_GATE, "13 of the 13 added since", "12 of the 13 added since"),
                 (ec.LAUNCH_GATE, "No item is demonstrated as a whole.", "1 item is demonstrated as a whole."),
                 (ec.OPEN_ITEMS, f"a recorded run shows some of it | {named} |",
                  f"a recorded run shows some of it | {named - 1} |"),
@@ -3511,7 +3521,7 @@ class Regeneration(RepoCase):
         universe = ec.load_universe(self.root)
         self.assertEqual((universe.added["CNF-377"], universe.added_states["CNF-377"]), ("demonstrated", "partial"))
         self.assertEqual(universe.added_shown, ("CNF-377", "CNF-385", "CNF-387"))
-        self.assertIn("and 12 of the 12 added since", self.docs()[ec.LAUNCH_GATE])
+        self.assertIn("and 13 of the 13 added since", self.docs()[ec.LAUNCH_GATE])
         self.assertEqual(self.compile(manifest)["counts"], self.compile()["counts"])
 
     def test_one_arm_cannot_close_an_item(self) -> None:
@@ -3538,7 +3548,7 @@ class Regeneration(RepoCase):
                       after[ec.OPEN_ITEMS])
         self.assertIn("| **Not demonstrated as a whole** | **203** |", after[ec.OPEN_ITEMS])
         self.assertIn("the map says that of\n1.", after[ec.OPEN_ITEMS])
-        self.assertIn("| Open items today | 203 of the 204 required first, and 12 of the 12", after[ec.LAUNCH_GATE])
+        self.assertIn("| Open items today | 203 of the 204 required first, and 13 of the 13", after[ec.LAUNCH_GATE])
         self.assertIn("Not met. 1 item is demonstrated as a whole.", after[ec.LAUNCH_GATE])
         for cid in ec.OWNER_GATED_REAL_ACCOUNT_ITEMS:
             self.assertNotRegex("".join(after.values()), rf"\b{cid}\b")
@@ -3566,7 +3576,7 @@ class Regeneration(RepoCase):
         self.assertEqual(self.cli("regenerate", "--manifest", manifest, "--write")[::2], (0, ""))
         after = self.docs()
         self.assertRegex(after[ec.OPEN_ITEMS], r"(?m)^\| \[CNF-377\]\(.* \| demonstrated \|$")
-        self.assertIn("204 of the 204 required first, and 11 of the 12 added since", after[ec.LAUNCH_GATE])
+        self.assertIn("204 of the 204 required first, and 12 of the 13 added since", after[ec.LAUNCH_GATE])
         self.assertEqual(self.compile(manifest)["added_since_sort"]["demonstrated"], ["CNF-377"])
 
     def test_regenerate_refuses_without_a_valid_run(self) -> None:

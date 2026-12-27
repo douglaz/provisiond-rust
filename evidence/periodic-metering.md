@@ -65,14 +65,14 @@ partial.
 
 | Clause | Witness |
 |---|---|
-| Each fault alone and in combination, for an extension | `w6_extension_refusals`: fence, solvency and rate in all 8 states, with and without a cap, for a price the balance covers and one it does not |
-| The same for a create | Four account states, the offer sellable or not, the channel open or closed, solvency and rate, with and without a cap, at both prices |
+| Each fault alone and in combination, for an extension | `w6_extension_refusals`: fence, solvency halt, old check and rate in all 16 states, with and without a cap, for a price the balance covers and one it does not |
+| The same for a create | Four account states, the offer sellable or not, the channel open or closed, solvency halt, old check and rate (each alone and all three), with and without a cap, at both prices |
 | Order, headline, retryability, pacing, skipped checks and their reasons | One function compares each whole reply with the expected list |
 | Nothing is written and no provider is called | Seven tables and the provider's journal are equal before and after |
 | Earlier refusals come first and carry no list | Authentication, ownership, body, key, suspension and ceiling, each with both gates closed. A deposit keeps its shape. |
 | The guards still hold | A fence, and an unhealthy account, that land after the snapshot are refused by the conditional write |
 | The same key is admitted after the faults clear | One create and one extension. Three equal extension requests reserve once. |
-| A subordinate entry's longer delay never replaces the headline's | Shown with a closed channel under an account or offer headline. The solvency and rate delays are one constant, so they cannot differ. |
+| A subordinate entry's longer delay never replaces the headline's | Shown with a closed channel under an account or offer headline. The delays of the three gates are one constant, so they cannot differ. |
 
 ## CNF-312
 

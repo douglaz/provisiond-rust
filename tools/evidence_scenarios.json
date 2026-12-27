@@ -1188,7 +1188,7 @@
         },
         {
           "requirement": "LDG-38, LDG-59, LDG-64, STO-37, STO-49, WIR-11, CNF-99",
-          "map_arm": "sixteen timed histories, each with its outage rows and exact charge, then a restart, another maximum, the closing pass and the pruning",
+          "map_arm": "seventeen timed histories, each with its outage rows and exact charge, then a restart, another maximum, the closing pass and the pruning",
           "scenario": "rate_history_replay",
           "witnesses": [
             "w6_rate_replay"
@@ -1650,6 +1650,33 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-139",
+      "arms": [
+        {
+          "requirement": "LDG-58, LDG-59, STO-49, CNF-139",
+          "map_arm": "a quote's own time shortens the stamped bound, outliers do not, and a quote without a usable time is no source",
+          "scenario": "rate_passes",
+          "witnesses": [
+            "w6_rate_passes"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-390",
+      "arms": [
+        {
+          "requirement": "LDG-20, LDG-35, LDG-40, STO-27, API-7, OVR-19, WIR-9a, WIR-15, CNF-390",
+          "map_arm": "an old check refuses a deposit, a create and an extension and nothing else, and one snapshot orders a purchase and a halt",
+          "scenario": "forward_stress",
+          "witnesses": [
+            "test_an_old_check_stops_new_sales_and_nothing_else",
+            "test_one_snapshot_orders_a_purchase_and_a_halt"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -1870,6 +1897,13 @@
             "test_cnf382_month_boundary_retention_and_restart",
             "test_cnf382_lossless_promotion_refuses_while_incident_open",
             "test_cnf382_disabling_after_claim_records_refused"
+          ]
+        },
+        {
+          "id": "CNF-184",
+          "map_arm": "a machine paid in advance is not cancelled at the bound",
+          "witnesses": [
+            "test_internal_pilot_eur_keep_retains_runway"
           ]
         }
       ],
@@ -5034,7 +5068,7 @@
     {
       "id": "forward_stress",
       "lifecycle_class": "billing_quarantine_and_solvency",
-      "title": "The solvency check with its forward stress term and a funded halt",
+      "title": "The solvency check with its forward stress term, a funded halt and its greatest age",
       "command": "python3 -m unittest discover -s tests/postgres -p test_solvency_journey.py",
       "requires_live_provider": false,
       "expected_verdict": "pass",
@@ -5043,7 +5077,9 @@
       "witnesses": [
         "test_payable_floors_payment_and_omission",
         "test_open_outage_cost_neither_starts_nor_hides_a_halt",
-        "test_funded_halt_needs_every_stress_input_to_clear"
+        "test_funded_halt_needs_every_stress_input_to_clear",
+        "test_an_old_check_stops_new_sales_and_nothing_else",
+        "test_one_snapshot_orders_a_purchase_and_a_halt"
       ],
       "partial_claims": [
         {
@@ -5053,6 +5089,14 @@
             "test_payable_floors_payment_and_omission",
             "test_open_outage_cost_neither_starts_nor_hides_a_halt",
             "test_funded_halt_needs_every_stress_input_to_clear"
+          ]
+        },
+        {
+          "id": "CNF-390",
+          "map_arm": "an old check refuses a deposit, a create and an extension and nothing else, and one snapshot orders a purchase and a halt",
+          "witnesses": [
+            "test_an_old_check_stops_new_sales_and_nothing_else",
+            "test_one_snapshot_orders_a_purchase_and_a_halt"
           ]
         }
       ],
@@ -5746,6 +5790,13 @@
           "witnesses": [
             "w6_rate_passes"
           ]
+        },
+        {
+          "id": "CNF-139",
+          "map_arm": "a quote's own time shortens the stamped bound, outliers do not, and a quote without a usable time is no source",
+          "witnesses": [
+            "w6_rate_passes"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -5774,7 +5825,14 @@
       "partial_claims": [
         {
           "id": "CNF-99",
-          "map_arm": "sixteen timed histories, each with its outage rows and exact charge, then a restart, another maximum, the closing pass and the pruning",
+          "map_arm": "seventeen timed histories, each with its outage rows and exact charge, then a restart, another maximum, the closing pass and the pruning",
+          "witnesses": [
+            "w6_rate_replay"
+          ]
+        },
+        {
+          "id": "CNF-184",
+          "map_arm": "an outage without a start in history counts from the last charge, for the view, the sweep and the alarm",
           "witnesses": [
             "w6_rate_replay"
           ]
@@ -5814,6 +5872,13 @@
         {
           "id": "CNF-218",
           "map_arm": "each step of the order for a queued cancellation, a rate that returns or goes between its reads and writes, and the bound with and without a record",
+          "witnesses": [
+            "w6_outage_worker"
+          ]
+        },
+        {
+          "id": "CNF-184",
+          "map_arm": "the canceller and the worker use one instant, with no history left",
           "witnesses": [
             "w6_outage_worker"
           ]

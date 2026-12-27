@@ -138,6 +138,7 @@ These apply to the pilot and are not in the 204. The state is the map's.
 | [CNF-386](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md#L5483) | The offline canary drill ends with an empty account and balanced books on each of five paths | partial |
 | [CNF-387](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md#L5523) | One complete pass removes an owned settled key, and keeps and reports a key no record owns | implemented |
 | [CNF-388](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md#L5548) | A restart converges each provider account before it buys on it, and says what needs a person | partial |
+| [CNF-390](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md#L1496) | A solvency check past its greatest age stops new sales and nothing else, and one snapshot orders a purchase and a halt | demonstrated |
 
 CNF-383 and CNF-384 were also added. They need a second provider account, so they do not apply to a
 pilot on one account. The map marks both `implemented`.
