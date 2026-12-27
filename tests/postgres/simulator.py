@@ -187,7 +187,7 @@ def main():
                     if 'cancel_fault' in body:state['cancel_fault']=body['cancel_fault']
                     if args.kind == 'rail' and 'holdings' in body:
                         state['holdings'] = body['holdings']
-                    for setting in ('direct_read_fault', 'key_lists_remaining', 'key_list_fault',
+                    for setting in ('holdings_delay', 'direct_read_fault', 'key_lists_remaining', 'key_list_fault',
                                     'unreachable_account', 'enumeration_delay', 'refused_accounts'):
                         if setting in body:
                             state[setting] = body[setting]
@@ -246,6 +246,8 @@ def main():
                 field = 'channels' if self.path == '/channel-balance' else 'outputs'
                 with lock:
                     holdings = state.get('holdings', {}).get(field)
+                    delay = state.get('holdings_delay', 0) if field == 'outputs' else 0
+                time.sleep(delay)
                 self.reply(holdings if holdings is not None else {'unavailable': field},
                            status=200 if holdings is not None else 503)
                 return

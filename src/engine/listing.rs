@@ -308,6 +308,7 @@ mod tests {
             ("receipt_seconds", 86400),
             ("listing_age_seconds", 3600),
             ("listing_refresh_seconds", 1800),
+            ("solvency_check_age_seconds", 60),
             ("lightning_floor_sats", 1),
             ("onchain_floor_sats", 20),
             ("confirmation_depth", 2),

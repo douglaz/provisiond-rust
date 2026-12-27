@@ -24,6 +24,7 @@ pub fn local_engine_settings() -> Result<EngineSettings> {
         account_sweep: interval("account_sweep_seconds")?,
         rederivation: interval("rederivation_seconds")?,
         check_holdings: parameters.channel_balance_treatment().is_some(),
+        check_age_seconds: parameters.n("solvency_check_age_seconds"),
         rates: RateFeed::new(Settings::new(parameters.value["rates"].clone())?)?,
     })
 }
@@ -33,5 +34,7 @@ pub struct EngineSettings {
     pub account_sweep: Duration,
     pub rederivation: Duration,
     pub check_holdings: bool,
+    /// LDG-40: the greatest age of the solvency check, for the alarm on an older one.
+    pub check_age_seconds: i64,
     pub rates: RateFeed,
 }

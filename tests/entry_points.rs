@@ -224,7 +224,7 @@ fn engine_refuses_invalid_intervals_and_rate_settings() {
         "created_limit": 100, "destroyed_limit": 100, "operator_resolution_limit": 100,
         "operator_retry_limit": 100, "operator_keep_limit": 100, "operator_account_status_limit": 100,
         "operator_billing_limit": 100, "spend_limit": 1000000, "ceiling_seconds": 3600,
-        "retention_seconds": 86400, "receipt_seconds": 86400, "listing_age_seconds": 3600,
+        "retention_seconds": 86400, "receipt_seconds": 86400, "listing_age_seconds": 3600, "solvency_check_age_seconds": 60,
         "listing_refresh_seconds": 1800, "lightning_floor_sats": 1, "onchain_floor_sats": 20,
         "confirmation_depth": 2
     });
@@ -392,7 +392,7 @@ fn api_and_engine_refuse_missing_lean_abort_on_panic_before_postgres() {
         "created_limit": 100, "destroyed_limit": 100, "operator_resolution_limit": 100,
         "operator_retry_limit": 100, "operator_keep_limit": 100, "operator_account_status_limit": 100,
         "operator_billing_limit": 100, "spend_limit": 1000000, "ceiling_seconds": 3600,
-        "retention_seconds": 86400, "receipt_seconds": 86400, "listing_age_seconds": 3600,
+        "retention_seconds": 86400, "receipt_seconds": 86400, "listing_age_seconds": 3600, "solvency_check_age_seconds": 60,
         "listing_refresh_seconds": 1800, "account_sweep_seconds": 300, "lightning_floor_sats": 1,
         "onchain_floor_sats": 20, "confirmation_depth": 2, "rederivation_seconds": 3600,
         "rates": {"sources": [], "staleness_seconds": 3600, "deviation_band_bps": 500,

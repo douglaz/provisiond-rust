@@ -46,6 +46,8 @@ impl Parameters {
             "receipt_seconds",
             "listing_age_seconds",
             "listing_refresh_seconds",
+            // LDG-40: the greatest age of the solvency check that a sale may rely on.
+            "solvency_check_age_seconds",
         ] {
             ensure!(
                 p.n(k) > 0 && p.n(k) <= crate::wire::SAFE_INTEGER,
@@ -166,7 +168,7 @@ mod tests {
             "operator_keep_limit":100,"operator_account_status_limit":100,"operator_billing_limit":100,
             "spend_limit":1000000,"ceiling_seconds":3600,"retention_seconds":86400,
             "receipt_seconds":86400,"listing_age_seconds":3600,"lightning_floor_sats":1,
-            "onchain_floor_sats":20,"confirmation_depth":2});
+            "solvency_check_age_seconds":60,"onchain_floor_sats":20,"confirmation_depth":2});
         if let Some(value) = refresh {
             p["listing_refresh_seconds"] = value;
         }
@@ -205,8 +207,8 @@ mod tests {
         }
     }
 
-    /// SEC-39, OVR-19, CNF-253: every ceiling is stated, and the override is one principal's, for
-    /// one incident, until a stated instant within a day.
+    /// LDG-40, OVR-19, SEC-39, CNF-253: the solvency check's greatest age and every ceiling are stated,
+    /// and the override is one principal's, for one incident, until a stated instant within a day.
     #[test]
     fn ceilings_have_no_default_and_the_override_is_bounded() {
         for name in [
@@ -219,6 +221,7 @@ mod tests {
             "operator_keep_limit",
             "operator_account_status_limit",
             "operator_billing_limit",
+            "solvency_check_age_seconds",
         ] {
             let mut p = profile(Some(json!(1800)));
             p.as_object_mut().expect("object").remove(name);

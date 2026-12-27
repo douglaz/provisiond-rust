@@ -717,22 +717,23 @@ impl State {
         }
         Ok(())
     }
-    /// LDG-20, API-34: the latest instant a deposit minted now may expire, or why there is none.
+    /// LDG-20/40, API-34: the latest instant a deposit minted now may expire, or why there is none.
     async fn deposit_expiry(
         &self,
         tx: &mut Transaction,
         tenant: &str,
         status: &str,
     ) -> Result<i64> {
-        let halted: bool = tx
+        let health = tx
             .rows(
-                "SELECT solvency_halt FROM provisiond.funding_health WHERE singleton",
-                &[],
+                "SELECT halted,stale FROM provisiond.solvency_verdict($1)",
+                &[&self.p.n("solvency_check_age_seconds")],
             )
-            .await?[0]
-            .get(0);
-        if halted {
-            return Err(gate("solvency").into());
+            .await?;
+        for (column, name) in [(0, "solvency"), (1, "solvency_check_stale")] {
+            if health[0].get(column) {
+                return Err(gate(name).into());
+            }
         }
         let mut expiry = auth::now() + self.p.n("deposit_seconds");
         if status == "pending" {
@@ -928,6 +929,9 @@ impl State {
         }
         if snapshot["solvency"] == true || snapshot["ledger_valid"] != true {
             refusals.push(gate("solvency"));
+        }
+        if snapshot["check_stale"] != false {
+            refusals.push(gate("solvency_check_stale"));
         }
         if !rate {
             refusals.push(gate("rate_unavailable"));

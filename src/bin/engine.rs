@@ -40,6 +40,7 @@ async fn main() {
             engine.clone(),
             dispatcher.clone(),
             settings.check_holdings,
+            settings.check_age_seconds,
         );
         let cancellations = route_cancellations(engine.clone(), settings.rederivation);
         let sweeps = sweep_accounts(engine.clone(), dispatcher.clone(), settings.account_sweep);
@@ -105,12 +106,15 @@ async fn resolve_operations(
     engine: Arc<Engine>,
     dispatcher: Arc<provisiond::engine::Dispatcher>,
     check_holdings: bool,
+    check_age_seconds: i64,
 ) -> anyhow::Result<()> {
     loop {
         let result = async {
             engine.reconcile_operations(&dispatcher).await?;
             // After this pass's evidence is retained, alarm each new disagreement once.
-            engine.reconciliation_alarms(check_holdings).await
+            engine
+                .reconciliation_alarms(check_holdings, check_age_seconds)
+                .await
         }
         .await;
         if let Err(error) = result {

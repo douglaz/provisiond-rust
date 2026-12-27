@@ -54,3 +54,14 @@ JOIN provisiond.provider_accounts p ON p.account=m.provider_account
 CROSS JOIN LATERAL (SELECT provisiond.machine_outage_start(m.id,
     m.native_terms->'offer'->>'currency',statement_timestamp()) AS start) o
 WHERE p.descriptor->>'kind' IS DISTINCT FROM 'lnvps' AND o.start IS NOT NULL;
+
+-- LDG-40, OVR-19 (ADR-0062): when the last counted check began. Null until there is one.
+ALTER TABLE provisiond.funding_health ADD COLUMN solvency_checked_at timestamptz;
+-- LDG-40, API-7: the verdict and whether it is too old, from the caller's snapshot and at its instant.
+-- A time later than that instant has no known age, so it does not serve either.
+CREATE FUNCTION provisiond.solvency_verdict(max_age_seconds bigint) RETURNS TABLE(halted boolean,stale boolean)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT solvency_halt,COALESCE(extract(epoch FROM statement_timestamp()-solvency_checked_at)
+        NOT BETWEEN 0 AND max_age_seconds,true)
+    FROM provisiond.funding_health WHERE singleton
+$$;

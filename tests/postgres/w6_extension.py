@@ -201,6 +201,7 @@ def tail(w, tenant, path, key, body, expected, skipped):
 
 
 SOLVENCY = (503, 'halted', dict(gate='solvency', retry_after_ms=1000), True)
+STALE = (503, 'halted', dict(gate='solvency_check_stale', retry_after_ms=1000), True)
 UNRATED = (503, 'halted', dict(gate='rate_unavailable', retry_after_ms=1000), True)
 
 
@@ -223,12 +224,13 @@ def refusals(w):
         available = w.request('GET', '/v1/balance', tenant=tenant)['available_sats']
         before, huge = money(w), 10_000_000
 
-        def gates(solvency, unrated):
-            h.sql(f"""UPDATE provisiond.funding_health SET solvency_halt={solvency};
+        def gates(solvency, unrated, stale):
+            h.sql(f"""UPDATE provisiond.funding_health SET solvency_halt={solvency},
+                    solvency_checked_at=clock_timestamp()-{int(stale)}*interval '2 days';
                 UPDATE provisiond.rates SET available={not unrated} WHERE currency='USD'""")
 
         # API-7: with both gates closed, each earlier refusal is still the only one reported.
-        gates(True, True)
+        gates(True, True, True)
         limit = f"UPDATE provisiond.ceiling_counters SET used=used%s1000000 WHERE principal='{tenant['tenant_id']}' AND ceiling='spend'"
         status_is = f"UPDATE provisiond.tenants SET status='%s' WHERE id='{tenant['tenant_id']}'"
         good, bad = dict(additional_seconds=60), {'surprise': 1}
@@ -254,20 +256,20 @@ def refusals(w):
         # Every combination of an extension's tail faults.
         episode = h.sql(f"INSERT INTO provisiond.episodes(machine_id,key,reasons,state) VALUES('{machine}','delete','[\"exhausted\"]','stalled') RETURNING id").splitlines()[0]
         fence = f"UPDATE provisiond.machines SET destroy_committed=%s WHERE id='{machine}'"
-        for solvency, unrated, fenced in product((False, True), repeat=3):
-            gates(solvency, unrated)
+        for solvency, unrated, stale, fenced in product((False, True), repeat=4):
+            gates(solvency, unrated, stale)
             h.sql(fence % (f"'{episode}'" if fenced else 'NULL'))
             for cap, asked in product((None, 1), (1000, huge)):
-                expected = [entry for applies, entry in ((fenced, (409, *FENCED, False)), (solvency, SOLVENCY), (unrated, UNRATED)) if applies]
+                expected = [entry for applies, entry in ((fenced, (409, *FENCED, False)), (solvency, SOLVENCY), (stale, STALE), (unrated, UNRATED)) if applies]
                 expected += [] if unrated else priced_refusals(cap, ceil(asked * RATE), available)
                 skipped = [dict(check=check, because='rate_unavailable')
                            for check in (['commitment_cap'] if cap else []) + ['balance']] if unrated else []
                 if expected:
                     body = dict(additional_seconds=asked, **(dict(max_commitment_sats=cap) if cap else {}))
-                    tail(w, tenant, path, f'tail-{fenced:d}{solvency:d}{unrated:d}-{cap}-{asked}', body, expected, skipped)
+                    tail(w, tenant, path, f'tail-{fenced:d}{solvency:d}{unrated:d}{stale:d}-{cap}-{asked}', body, expected, skipped)
         h.sql(fence % 'NULL')
         h.sql(f"UPDATE provisiond.episodes SET state='closed',closed_at=clock_timestamp(),close_reason='funded' WHERE id='{episode}'")
-        gates(False, False)
+        gates(False, False, False)
         assert money(w) == before, 'CNF-307: a refusal writes nothing'
 
         # The same for a create, whose account, offer and channel faults come first.
@@ -283,8 +285,8 @@ def refusals(w):
                 UPDATE provisiond.offer_listings SET offers='{json.dumps([dict(w.offer, sellable=sellable)])}' WHERE provider_account='{account}';
                 DELETE FROM provisiond.channel_closures;""" + (
                 f"INSERT INTO provisiond.channel_closures VALUES('{account}','orders',clock_timestamp()+interval '1 hour')" if closed else ''))
-            for solvency, unrated in product((False, True), repeat=2):
-                gates(solvency, unrated)
+            for solvency, unrated, stale in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)):
+                gates(bool(solvency), unrated, stale)
                 for cap, asked in product((None, 1), (1000, huge)):
                     reasons = [because for applies, because in ((health != 'healthy', 'provider_account_not_healthy'),
                                (not sellable, 'offer_not_sellable'), (unrated, 'rate_unavailable')) if applies]
@@ -292,15 +294,15 @@ def refusals(w):
                         (health != 'healthy', (409, 'conflict', dict(reason='state'), health != 'terminated')),
                         (not sellable, (400, 'invalid_request', dict(reason='offer_not_sellable'), False)),
                         (closed, (429, 'rate_limited', dict(retry_after_ms=None), True)),
-                        (solvency, SOLVENCY), (unrated, UNRATED)) if applies]
+                        (solvency, SOLVENCY), (stale, STALE), (unrated, UNRATED)) if applies]
                     expected += [] if reasons else priced_refusals(cap, required[asked], funds)
                     skipped = [dict(check=check, because=because) for check in (['commitment_cap'] if cap else []) + ['balance'] for because in reasons]
                     if expected:
-                        tail(w, other, create, f'create-{health}-{sellable:d}{closed:d}{solvency:d}{unrated:d}-{cap}-{asked}',
+                        tail(w, other, create, f'create-{health}-{sellable:d}{closed:d}{solvency:d}{unrated:d}{stale:d}-{cap}-{asked}',
                              dict(body, runway_seconds=asked, **(dict(max_commitment_sats=cap) if cap else {})), expected, skipped)
         h.sql(f"""UPDATE provisiond.provider_account_status SET status='healthy' WHERE provider_account='{account}';
             UPDATE provisiond.offer_listings SET offers='{json.dumps([w.offer])}'; DELETE FROM provisiond.channel_closures""")
-        gates(False, False)
+        gates(False, False, False)
         assert money(w) == before, 'CNF-307: a refusal writes nothing'
 
         # A fault that lands after the snapshot meets the conditional write behind it.
@@ -316,8 +318,8 @@ def refusals(w):
         assert money(w) == before, 'the guards write nothing either'
 
         # The faults have cleared, and the same key and request are now admitted, once.
-        w.request('POST', create, dict(body, runway_seconds=1000), other, 'create-account_unreachable-1111-None-1000', status=202)
-        body, key, cost = dict(additional_seconds=1000), 'tail-011-None-1000', ceil(1000 * RATE)
+        w.request('POST', create, dict(body, runway_seconds=1000), other, 'create-account_unreachable-11111-None-1000', status=202)
+        body, key, cost = dict(additional_seconds=1000), 'tail-0111-None-1000', ceil(1000 * RATE)
         with ThreadPoolExecutor(3) as pool:
             replies = list(pool.map(lambda _: w.request('POST', path, body, tenant, key), range(3)))
         assert replies == [w.request('GET', f'/v1/machines/{machine}', tenant=tenant)] * 3

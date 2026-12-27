@@ -1,5 +1,6 @@
 """CNF-311 (LDG-20, LDG-40, LDG-75, LDG-76, OVR-19, WIR-54; ADR-0060): the solvency check with its
 forward stress term, against real PostgreSQL and the loopback provider and rail simulators."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from fractions import Fraction
 from hashlib import sha256
@@ -216,6 +217,148 @@ class SolvencyJourneyTests(unittest.TestCase):
             # What the credits do not explain is a shortfall as before.
             w.rail_holdings(1300)
             eventually(lambda: w.h.sql(HALT) == 't')
+
+    def test_an_old_check_stops_new_sales_and_nothing_else(self):
+        """CNF-390 (LDG-20/40, API-7, OVR-19, WIR-9a/15): the greatest age of a counted check."""
+        age, held = 6, dict(channels=dict(local_sats=100_000, encumbered_sats=0), outputs=[])
+        with solvency_workflow() as w:
+            h = w.h
+            clock = lambda: h.sql('SELECT clock_timestamp()')
+            health = lambda what: h.sql(f'SELECT {what} FROM provisiond.funding_health')
+            counted = lambda since: eventually(lambda: health(f"solvency_checked_at>'{since}'") == 't')
+            rows = lambda: h.sql('SELECT ' + '||'.join(f"(SELECT count(*) FROM provisiond.{table})||' '" for table in (
+                'deposits', 'commitments', 'operations', 'idempotency_records')))
+
+            def report(delay=0, **legs):
+                http(w.h.ports[6], 'POST', '/control', dict(holdings=dict(held, **legs), holdings_delay=delay))
+
+            def run(seconds):
+                w.stop_engine()
+                w.restart_api(dict(PARAMETERS, spend_limit=10_000_000, channel_balance_treatment='exclude_encumbered',
+                                   solvency_check_age_seconds=seconds))
+                w.start_engine()
+
+            def sales(key, gate=None):
+                """A deposit, a create and an extension with these keys: admitted, or refused by `gate`."""
+                before = rows()
+                replies = [mint(w, tenant, 'mint-' + key, 503 if gate else 200), buy(w, tenant, 'test-small', 'buy-' + key, 503 if gate else 202),
+                           w.request('POST', f'/v1/machines/{kept}/actions/extend-runway', dict(additional_seconds=3600),
+                                     tenant, 'solvency-extend-' + key, status=503 if gate else 200)]
+                for error in (reply['error'] for reply in replies if gate):
+                    self.assertEqual((error['kind'], error['details']['gate'], error['retryable']), ('halted', gate, True))
+                    self.assertGreater(error['details']['retry_after_ms'], 0)
+                self.assertTrue(not gate or rows() == before, 'a refusal commits nothing')
+
+            report()
+            w.start_engine()
+            w.converged('sim-a')
+            tenant = funded(w, 'age', 10_000)
+            bought = [buy(w, tenant, 'test-small', name)['id'] for name in ('kept', 'ended')]
+            for op in bought:
+                w.wait_status(op, 'succeeded')
+            kept, ended = (operation_state(w, op)['machine']['id'] for op in bought)
+            deposit = mint(w, tenant, 'unpaid')
+            run(age)
+            counted(clock())
+
+            # A check on balances that an earlier one used leaves the time where the read put it.
+            w.stop_api()
+            swept = len(events(w.engine, 'resolution_sweep_complete'))
+            eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) >= swept + 3)
+            self.assertEqual(health('solvency_checked_at=(SELECT read_at FROM provisiond.holdings_observation)'), 't')
+            w.launch_api()
+            counted(clock())
+
+            # The check keeps running with one balance unreadable.
+            report(channels=None)
+            unreadable = clock()
+            sales('covered')
+            swept = len(events(w.engine, 'resolution_sweep_complete'))
+            (alarm,) = eventually(lambda: alarms(w, 'solvency_check_stale'))
+            self.assertEqual(alarm['details']['max_age_seconds'], age)
+            sales('old', 'solvency_check_stale')
+            self.assertGreater(len(events(w.engine, 'resolution_sweep_complete')), swept + 2)
+            self.assertEqual(health(f"solvency_halt||' '||(solvency_checked_at<'{unreadable}')"), 'false true')
+            # Nothing else stops: the invoice is good, the meter posts, and a machine can be deleted.
+            view = lambda: w.request('GET', '/v1/deposits/' + deposit['id'], tenant=tenant)
+            self.assertEqual((view()['gate'], view()['lightning']['cancelled']), (None, False))
+            payment_hash = h.sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{deposit['id']}'")
+            w.settlement(settled('lightning', destination=deposit['lightning']['invoice'], payment_hash=payment_hash,
+                                 amount_sats=60, settled=True, preimage_known=True))
+            eventually(lambda: view()['credited_sats'] == 60)
+            w.wait_status(deletion(w, tenant, ended, 'solvency-old-delete'), 'succeeded')
+            eventually(lambda: h.sql(f"SELECT max(high_water_mark)>'{unreadable}' FROM provisiond.meter_totals WHERE subject_id='{kept}'") == 't')
+
+            # A read slower than the greatest age: its check counts from before the read, so it is old at once.
+            report(1.3)
+            run(1)
+            for _ in range(2):
+                counted(health('solvency_checked_at'))
+                self.assertEqual(health("clock_timestamp()-solvency_checked_at>interval '1.3 seconds'"), 't')
+                sales('old', 'solvency_check_stale')
+            report()
+            run(age)
+            counted(clock())
+            sales('old')
+
+            # A store in which no check has counted yet.
+            w.stop_engine()
+            h.sql('UPDATE provisiond.funding_health SET solvency_checked_at=NULL')
+            sales('none', 'solvency_check_stale')
+            w.start_engine()
+            eventually(lambda: health('solvency_checked_at IS NOT NULL') == 't')
+            sales('none')
+
+            # An incomplete check counts.
+            bill(w, 'usd', 7, currency='USD')
+            h.sql("""UPDATE provisiond.rates SET available=false WHERE currency='USD';
+                UPDATE provisiond.provider_accounts SET descriptor=descriptor-'bitcoin_direct' WHERE account='sim-b'""")
+            self.assertEqual(coverage(w)[1:], (False, ['USD']))
+            start = clock()
+            eventually(lambda: health(f"solvency_checked_at>'{start}'::timestamptz+interval '{age} seconds'") == 't')
+            sales('incomplete')
+
+    def test_one_snapshot_orders_a_purchase_and_a_halt(self):
+        """CNF-390 (LDG-35/40, STO-27): the snapshot that supplies the verdict is the one that decides."""
+        with solvency_workflow() as w, ThreadPoolExecutor(1) as pool:
+            tenant = funded(w, 'order', 10_000)
+            self.assertFalse(check(w, 100_000))
+            def create(key):
+                body = dict(w.create_body(tenant), offer='test-small', runway_seconds=3603, max_commitment_sats=1_000_000)
+                return pool.submit(http, w.h.ports[4], 'POST', '/v1/machines', body, tenant['spending_token'], key)
+            # The failing check has decided and not yet written. It commits while the create holds its snapshot.
+            w.rail_holdings(1)
+            eventually(lambda: w.h.sql('SELECT held_sats FROM provisiond.current_holdings') == '1')
+            writing = w.h.proxy.arm('SET solvency_halt=$1', 'send')
+            taken = w.h.proxy.arm('provisiond.solvency_verdict($5)', 'execute_reply')
+            try:
+                writing.wait()
+                first = create('order-first')
+                taken.wait()
+                writing.release()
+                eventually(lambda: w.h.sql(HALT) == 't')
+            finally:
+                writing.release()
+                taken.release()
+            status, admitted, _ = first.result()
+            self.assertEqual(status, 202, admitted)
+            before = w.h.sql('SELECT solvency_checked_at FROM provisiond.funding_health')
+            eventually(lambda: w.h.sql(f"SELECT solvency_checked_at>'{before}' FROM provisiond.funding_health") == 't')
+            self.assertEqual(w.h.sql(HALT), 't')
+
+            # A create that waits for the tenant's lock takes its snapshot only then.
+            self.assertFalse(check(w, 100_000))
+            w.stop_engine()
+            lock = f"(1347572814,hashtext('{tenant['tenant_id']}'))"
+            waiting = "SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=1347572814 AND NOT granted"
+            with ThreadPoolExecutor(1) as session:
+                locked = session.submit(w.h.sql, f"""SELECT pg_advisory_lock{lock};
+                    DO $$ BEGIN FOR i IN 1..1000 LOOP EXIT WHEN EXISTS({waiting}); PERFORM pg_sleep(0.01); END LOOP; END $$;
+                    UPDATE provisiond.funding_health SET solvency_halt=true; SELECT pg_advisory_unlock{lock}""")
+                eventually(lambda: w.h.sql("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=1347572814 AND granted") == '1')
+                status, refused, _ = create('order-second').result()
+                locked.result()
+            self.assertEqual((status, refused['error']['details']['gate']), (503, 'solvency'), refused)
 
     def test_payable_floors_payment_and_omission(self):
         with solvency_workflow() as w:

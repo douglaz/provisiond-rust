@@ -803,8 +803,9 @@ async fn cancel_halted_invoices(
 }
 
 /// LDG-53, SEC-48 and OVR-17: only the funding side sees the two read endpoints.
-/// A failed leg invalidates the pair. The store receives totals and the dispatch
-/// time, with neither output identifiers nor any capability of the rail.
+/// A failed leg invalidates the pair. The store receives totals and its own clock
+/// from before the two reads, with neither output identifiers nor any capability of
+/// the rail. LDG-40: that time is the time of the solvency check that uses the pair.
 pub(super) async fn refresh_holdings(
     component: &Component,
     rail: &Rail,
@@ -815,7 +816,10 @@ pub(super) async fn refresh_holdings(
     let Some(treatment) = p.channel_balance_treatment() else {
         return Ok(());
     };
-    let started = chrono::Utc::now().to_rfc3339();
+    let mut tx = component.begin().await?;
+    let clock = tx.rows("SELECT clock_timestamp()::text", &[]).await?;
+    let started: String = clock[0].get(0);
+    tx.rollback().await?;
     let (channels, outputs) = {
         let _call = component.external(crate::store::ExternalKind::Rail)?;
         rail.holdings(p.n("confirmation_depth")).await

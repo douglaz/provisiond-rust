@@ -21,6 +21,10 @@ fn message(name: &str) -> &'static str {
         "payables_headroom_shortfall" => {
             "held satoshis are below the payables check's right-hand side"
         }
+        "solvency_check_stale" => {
+            "no solvency check has counted within its stated greatest age: deposits, creates and \
+             extensions are refused until one does"
+        }
         "ledger_audit_mismatch" => {
             "the ledger audit latched a mismatch; new spending admission is blocked, but a create \
              admitted earlier can still reach the provider: stop the engine and follow the runbook"
@@ -57,7 +61,11 @@ impl Engine {
     /// written, so its condition recurring before the next pass is a new episode. The ledger
     /// audit is not repeated: its latched `spending_health.ledger_valid` is the condition.
     /// Headroom uses the billing read's derivation when the profile enables the holdings check.
-    pub async fn reconciliation_alarms(&self, check_holdings: bool) -> Result<()> {
+    pub async fn reconciliation_alarms(
+        &self,
+        check_holdings: bool,
+        check_age_seconds: i64,
+    ) -> Result<()> {
         self.database.ensure_new_work()?;
         let component = self.database.reconciliation_component();
         let raised = self
@@ -101,6 +109,8 @@ impl Engine {
                     if check_holdings {
                         current.extend(solvency::check(tx, &value["facts"]).await?);
                     }
+                    // LDG-40: a deployment that runs no check sells nothing, and says so here.
+                    current.extend(solvency::stale(tx, check_age_seconds).await?);
                     // Pending rows: this pass's new episodes and every stored episode whose line
                     // is unwritten, by its persisted id, even if its condition has since cleared.
                     // Only an episode whose line is written ends when its condition clears.
