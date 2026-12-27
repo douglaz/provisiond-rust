@@ -352,7 +352,7 @@ def lossy(w,widen=False,late=False):
     w.provider_control(mode='normal')
     assert h.sql(f"SELECT correlator_kind FROM provisiond.operations WHERE id='{known_op}'")=='operation_uuid'
     assert h.sql(f"SELECT correlator_kind IS NULL FROM provisiond.operations WHERE id='{op}'")=='t'
-    destination=w.request('POST','/v1/deposits',{'amount_sats':77},tenant,'rollback-payment-deposit')
+    destination=w.request('POST','/v1/deposits',{'amount_sats':31},tenant,'rollback-payment-deposit')
     expired=w.request('POST','/v1/deposits',{'amount_sats':5},tenant,'expired-watch-binding')
     h.sql(f"UPDATE provisiond.deposits SET expires_at=clock_timestamp()-interval '1 second' WHERE id='{expired['id']}'")
     predecessor=record(w)
