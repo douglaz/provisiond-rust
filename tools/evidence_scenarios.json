@@ -6367,6 +6367,52 @@
       },
       "child_scenarios": [],
       "expected_failures": []
+    },
+    {
+      "id": "purchase_real_provider",
+      "lifecycle_class": "payment_and_funding",
+      "title": "Whole purchases from the real LNVPS software in a closed virtual machine, paid over real Lightning in regtest, agree across four records",
+      "command": "python3 tests/postgres/harness.py --phase purchase --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "purchase_whole",
+        "purchase_credit",
+        "purchase_crash",
+        "purchase_outage",
+        "purchase_unpaid"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-375",
+          "map_arm": "a payer outside the service pays each recorded invoice once for three approvals, and refuses another hash, another payee and an amount over its limit; an engine killed between a payment and the delivery buys nothing more, and the order settles once; an unpaid order is resolved `absent` once the provider's record shows its invoice expired, and is released in full; the credit returned on a deletion reduces no recorded cost and credits no tenant",
+          "witnesses": [
+            "purchase_whole",
+            "purchase_credit",
+            "purchase_crash",
+            "purchase_unpaid"
+          ]
+        },
+        {
+          "id": "CNF-376",
+          "map_arm": "With a key that the provider's software has never seen, the engine's first account pass leaves one new account there and nothing else, and a restart changes nothing",
+          "witnesses": [
+            "purchase_crash"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
     }
   ]
 }

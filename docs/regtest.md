@@ -1,8 +1,12 @@
-# Deposits on a real network, in regtest
+# A real network and a real provider, in regtest
 
-This page takes one deposit by hand, from an empty ledger to a balance, through real Lightning and
-Bitcoin nodes. The network is regtest: it is private to your machine and its coins have no value. The
-service accepts no other network ([D-135](decisions.md#d-135-deposits-through-real-nodes-in-regtest)).
+This page has two walks. The first takes one deposit by hand, from an empty ledger to a balance, through real
+Lightning and Bitcoin nodes. The second goes on [to a whole purchase](#a-whole-purchase): a machine bought from the
+real LNVPS software, used over SSH and deleted. The network is regtest: it is private to your machine and its coins
+have no value. The service accepts no other network
+([D-135](decisions.md#d-135-deposits-through-real-nodes-in-regtest)).
+
+# A deposit
 
 You need the development shell (`nix develop`) in three terminals, all in the repository's folder, and
 about 1 GB of free disk space. Everything listens on loopback, on ports 25480 to 25492.
@@ -99,3 +103,142 @@ anew: old payments do not belong to the deposits of a new ledger.
 The key that could spend the deposits stays in `run/network/cold/`. The service is never told of it.
 
 The automatic cases for the same path are in [local tests](testing.md#deposits-on-real-nodes).
+
+# A whole purchase
+
+One command starts everything: the nodes, with one for the provider; the provider, which is the real LNVPS
+software in a virtual machine that also runs the machines it sells; the service with its engine; and the payer's
+folder ([D-136](decisions.md#d-136-a-whole-purchase-from-the-real-provider-software-in-regtest)).
+
+You need Linux with KVM and nested virtualization, 8 GB of free memory, 15 GB of free disk space, and the
+development shell in two terminals, both in the repository's folder. Everything listens on loopback, on ports
+25480 to 25493.
+
+## 1. Start
+
+In the first terminal:
+
+```sh
+python3 tools/regtest/lab.py --dir run/lab
+```
+
+The first time it builds the virtual machine from pinned public sources: it downloads about 2 GB, and compiles
+LNVPS for some minutes. Later starts need no network. It prints `ready` and the addresses within a minute or two,
+and keeps running.
+
+## 2. Enrol and deposit
+
+In the second terminal, define the same helpers as above, and a new customer with 50,000 satoshis:
+
+```sh
+api=http://127.0.0.1:25490
+post() { curl -sS -X POST "$api$1" -H 'Content-Type: application/json' -d "$2" "${@:3}"; }
+get() { curl -sS "$api$1" -H "Authorization: Bearer $token" | python3 -m json.tool; }
+field() { python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+admission=$(post /v1/enrol/token '{}' | field admission_token)
+token=$(post /v1/enrol "{\"admission_token\": \"$admission\"}" | field spending_token)
+invoice=$(post /v1/deposits '{"amount_sats": 50000}' -H "Authorization: Bearer $token" \
+  -H 'Idempotency-Key: first-deposit' | grep -o 'lnbcrt[a-z0-9]*')
+python3 tools/regtest/network.py --dir run/lab/network pay-invoice "$invoice"
+sleep 1
+get /v1/balance
+```
+
+## 3. Order a machine
+
+The provider sells one offer: a small machine for 10,000 sats a month.
+
+```sh
+get /v1/providers/lnvps/offers
+ssh-keygen -q -t ed25519 -N '' -C customer -f run/lab/key
+order=$(post /v1/machines "{\"provider_account\": \"lnvps\", \"offer\": \"1\", \"region\": \"1\",
+  \"hostname\": \"first\", \"image\": null, \"user_data\": null, \"labels\": {}, \"provider_options\": {},
+  \"ssh_public_keys\": [\"$(cat run/lab/key.pub)\"], \"runway_seconds\": 3600, \"max_commitment_sats\": 15000,
+  \"acknowledge_purchase\": true}" -H "Authorization: Bearer $token" -H 'Idempotency-Key: first-machine' | field id)
+sleep 3
+get /v1/operations/$order
+get /v1/balance
+```
+
+The operation is `running` and part of the balance is set aside. The service has ordered the machine and
+recorded the provider's invoice. It cannot pay it.
+
+## 4. Pay the provider, as the operator
+
+```sh
+python3 tools/regtest/payer.py --dir run/lab/payer
+```
+
+It shows the operation, the amount, the node that is paid, the expiry and the payment hash. Type the first 8
+characters of the hash to approve. It checks the invoice at the operator's node and pays it once. Its record is
+`run/lab/payer/payments.jsonl`. The invoice is good for ten minutes. If you leave it unpaid, the operation
+becomes `needs_reconciliation`, and the customer has their money back once an operator resolves it as `absent`
+([runbook](runbook.md)), or after 15 minutes without one.
+
+To see that a second approval pays nothing, name the same operation and hash again:
+
+```sh
+hash=$(grep -o '"payment_hash": "[0-9a-f]*' run/lab/payer/payments.jsonl | head -1 | cut -d'"' -f4)
+python3 tools/regtest/payer.py --dir run/lab/payer --approve "$order" "$hash"
+```
+
+## 5. Use the machine
+
+It is delivered about 15 seconds after the payment, and answers SSH about half a minute later:
+
+```sh
+sleep 45
+get /v1/operations/$order
+get /v1/machines
+machine=$(get /v1/machines | field machines | grep -o "'id': '[0-9a-f-]*" | cut -d"'" -f4)
+address=$(get /v1/machines | grep -o '10\.77\.0\.[0-9]*' | head -1)
+ssh -n -F run/lab/provider/ssh_config -i run/lab/key debian@"$address" 'id; uname -a'
+get /v1/balance
+```
+
+The balance is 40,000. The machine's state is `cancellation_scheduled` because nothing renews it: it ends with the
+month that was paid. It has no way out to the internet, and neither has the provider.
+
+## 6. Delete it
+
+```sh
+deletion=$(post "/v1/machines/$machine/actions/delete" '{"acknowledge_destruction": true}' \
+  -H "Authorization: Bearer $token" -H 'Idempotency-Key: first-delete' | field id)
+sleep 5
+get /v1/operations/$deletion
+get /v1/machines/$machine
+```
+
+The operation is `succeeded` and the machine `deleted`: the provider was asked again until it said that the
+machine is gone.
+
+## 7. Compare the four records
+
+```sh
+get /v1/balance
+python3 tools/regtest/network.py --dir run/lab/network status
+ssh -n -F run/lab/provider/ssh_config provider 'virsh -c qemu:///system list --all
+  mariadb lnvps -e "SELECT id, deleted+0 FROM vm; SELECT hex(id), amount, payment_type, is_paid+0 FROM subscription_payment;
+  SELECT currency, balance FROM account_credit"'
+curl -sS http://127.0.0.1:25493/v1/provider-accounts/lnvps/billing \
+  -H "Authorization: Bearer $(cat run/lab/service/operator-token)" | python3 -m json.tool
+```
+
+- **The ledger:** the customer has 40,000 sats.
+- **The operator's node:** it gained the 50,000 that were deposited, less 10,000 for the provider and the routing fee
+  that the payer named (about 1 sat).
+- **The provider's database:** the machine is deleted, one purchase is paid, and a `Refund` row of type 3 records the
+  unused time as the provider's own credit. That credit belongs neither to the customer nor to the operator's
+  income, and nothing here spends it.
+- **The hypervisor:** no machine is left.
+
+The billing read shows that the service has seen the node's real balance (`held_sats`) and needs 40,000 of it
+(`required_sats`).
+
+## 8. Stop
+
+Press Ctrl-C in the first terminal. It stops everything and removes `run/lab`. The built virtual machine stays, linked
+from `run/provider-vm`; remove that link and run `nix-collect-garbage` to free its space. After a change below
+`tools/regtest/lnvps/`, build it again with `python3 tools/regtest/provider.py build`.
+
+The automatic cases for the same purchase are in [local tests](testing.md#a-purchase-from-the-real-provider-software).

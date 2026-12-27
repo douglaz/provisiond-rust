@@ -31,7 +31,8 @@ and [D-112](decisions.md#d-112-utc-pilot-spend-and-invoice-guards).
 
 The local LNVPS journeys cover selected [CNF-375](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5168) pay-first and lifecycle cases.
 The standalone probe and named journey exercise the first-contact request for [CNF-376](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5222).
-Full checklist evidence for both items remains open.
+Both also have a run against the provider's own software in regtest
+([evidence](../evidence/real-provider-purchase.md)). Full checklist evidence for both items remains open.
 
 The M4 loopback rehearsal exercised a fixed simulated wallet cap outside the engine, refused
 unrecorded and over-cap payments, and settled a single LNVPS machine. With ordering disabled,
@@ -121,7 +122,7 @@ answer `unsupported` on the operator listener: they are not implemented. The [ru
 | Local service behaviour | Loopback customer HTTP funding/create subset, common simulated rail ingestion and automatic healthy assignment, ordered local create dispatch and verified atomic settlement. The supported path and its limits are described below. | demonstrated subset; [W4 evidence](../evidence/w4/report.md) |
 | Simulator-only behaviour | Deterministic acceptance/reply pause hooks and Rust simulator entries; verified-create outcomes drive the atomic settlement primitive, without a real provider driver. Simulator evidence is never substituted for provider evidence. | simulator paths implemented |
 | Unsupported behaviour | Everything in "Not supported in this profile" below, and every v1 requirement not marked implemented or demonstrated in `docs/conformance-map.md`. | by design |
-| Production work not yet attempted | Real-provider drivers, rescue installation, every operation kind beyond the first slice, a customer UI, security review, key custody, billing operations beyond recording and reading provider billing, separate-host deployment rehearsal, production operator runbooks (the [runbook](runbook.md) covers only the loopback prototype). | not attempted |
+| Production work not yet attempted | Hosted provider accounts, drivers for other real providers, rescue installation, every operation kind beyond the first slice, a customer UI, security review, key custody, billing operations beyond recording and reading provider billing, separate-host deployment rehearsal, production operator runbooks (the [runbook](runbook.md) covers only the loopback prototype). | not attempted |
 
 ## Operating assumptions
 
@@ -332,6 +333,10 @@ Deposits have two rails, and a configuration names one of them
   chain, the certificate and the limited credential are real. The coins have no value. The nodes run on the
   service's own host, so the separate host that SEC-48 requires is not shown, and neither are the ceiling and
   the sweep of SEC-49 to SEC-51. The code refuses every other network, and no setting changes that.
+  In the same network, whole purchases run against the real LNVPS software in a closed virtual machine, up to the
+  login to a real machine and its deletion ([D-136](decisions.md#d-136-a-whole-purchase-from-the-real-provider-software-in-regtest)).
+  It is one pinned version with one offer in bitcoin on the operator's own hardware: it shows nothing about the
+  hosted service, its fiat offers, its load or its later versions, and it admits no real provider account.
 - **Simulated:** nonpayable literal `TEST/SIMULATOR/NONPAYABLE` strings, with two independent simulator
   destinations. It forces a fault at an exact moment, and most suites use it.
 

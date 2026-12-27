@@ -58,7 +58,7 @@ RATE_WINDOW = {"CNF-99", "CNF-218", "CNF-308", "CNF-319"}
 CREDENTIAL_BOUNDARY = {f"CNF-{n}" for n in (58, 60, 61, 71, 72, 73, 81, 102, 104, 142, 151, 153, 157, 173)}
 COVER_AND_OFFERS = {f"CNF-{n}" for n in (92, 101, 126, 134, 219, 282)}
 REGTEST_DEPOSITS = {"CNF-118", "CNF-120", "CNF-121", "CNF-122", "CNF-127", "CNF-128", "CNF-129", "CNF-254"}
-SCENARIO_COUNT = 89
+SCENARIO_COUNT = 90
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -134,8 +134,8 @@ class HarnessPath:
     @functools.lru_cache(maxsize=None)
     def inventory() -> dict:
         """Case lists and handlers as the harness itself builds them on import."""
-        script = "import json, w4_regressions, w5, w6, w7, journey, regtest_journey; print(json.dumps({" \
-                 "**{m.__name__: list(m.CASES) for m in (w5, w6, w7, journey, regtest_journey)}, " \
+        script = "import json, w4_regressions, w5, w6, w7, journey, regtest_journey, purchase_journey; print(json.dumps({" \
+                 "**{m.__name__: list(m.CASES) for m in (w5, w6, w7, journey, regtest_journey, purchase_journey)}, " \
                  "'workflow': list(w4_regressions.CASES), " \
                  "'workflow_handlers': {n: [f.__module__, f.__name__] for n, f in w4_regressions.CASES.items()}, " \
                  "'steps': {case: [s.__name__ for s in steps] for case, steps in journey.CASES.items()}, " \
@@ -306,11 +306,11 @@ def command_records(scenario: ec.Scenario) -> list[tuple[str, object]]:
         source = (ROOT / "tests/postgres/journey.py").read_text()
         assert "scenario = dict(test=self.case, result=status)" in source
         return [(case, "pass")] if case in HarnessPath.inventory()["journey"] else []
-    if "regtest" in argv:
+    for phase in {"regtest", "purchase"} & set(argv):
         # main() runs this phase itself: every case of its inventory, each with a pass of its own.
-        source = (ROOT / "tests/postgres/regtest_journey.py").read_text()
+        source = (ROOT / f"tests/postgres/{phase}_journey.py").read_text()
         assert "h.results.append(dict(test=w.case, result='pass'))" in source
-        return [(f"regtest_{name}", "pass") for name in HarnessPath.inventory()["regtest_journey"]]
+        return [(f"{phase}_{name}", "pass") for name in HarnessPath.inventory()[f"{phase}_journey"]]
     return HarnessPath(scenario.command).records
 
 
@@ -598,7 +598,7 @@ class RealRepository(unittest.TestCase):
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
             "owner_gated_overlap_with_required_first": 0, "demonstrated": 89, "partial": 91, "partial_named": 36,
             "partial_cited": 55, "unrecorded": 24, "added_since_sort_total": 12, "added_since_sort_demonstrated": 0,
-            "added_since_sort_partial": 2, "added_since_sort_unrecorded": 10,
+            "added_since_sort_partial": 4, "added_since_sort_unrecorded": 8,
         })
         self.assertEqual(compiled["counts"], {
             **compiled["documented_counts"], "demonstrated": 0, "partial": 180, "partial_named": 125,
@@ -1728,16 +1728,24 @@ class Accounting(RepoCase):
         edit(open_items, "\nCNF-8, CNF-23,", "\nCNF-56, CNF-23,")
         self.refused("duplicate_cnf", self.compile)
         open_items.write_text(text)
-        # The state in the map is the map's: a run cannot change it, and an unbuilt item has none.
+        # The state in the map is the map's: a run cannot change it.
         for old, new, cid in (("own order | implemented |", "own order | partial |", "CNF-385"),
                               ("own order | implemented |", "own order | demonstrated |", "CNF-385"),
                               ("five paths | partial |", "five paths | demonstrated |", "CNF-386"),
-                              ("paid and delivered | not implemented |", "paid and delivered | partial |", "CNF-375")):
+                              ("paid and delivered | partial |", "paid and delivered | demonstrated |", "CNF-375")):
             edit(open_items, old, new)
             self.assertIn(f"{cid}: ", self.refused("status_drift", self.compile))
             open_items.write_text(text)
-        # What a run shows of an added item is listed apart, for a built item only.
-        for cid, code in (("CNF-385", None), ("CNF-375", "status_drift"), ("CNF-1", "parse_error"),
+        # What a run shows of an added item is listed apart, for a built item only. CNF-376 is unbuilt in this fixture.
+        edit(open_items, "creates nothing else | partial |", "creates nothing else | not implemented |")
+        edit(self.root / ec.CONFORMANCE_MAP, "[real provider](../evidence/real-provider-purchase.md) | partial |\n\n",
+             "[real provider](../evidence/real-provider-purchase.md) | not implemented |\n\n")
+        catalog = json.loads(self.catalog.read_text())
+        for scenario in catalog["scenarios"]:
+            scenario["partial_claims"] = [c for c in scenario["partial_claims"] if c["id"] != "CNF-376"]
+        self.catalog.write_text(json.dumps(catalog))
+        text = open_items.read_text()
+        for cid, code in (("CNF-385", None), ("CNF-376", "status_drift"), ("CNF-1", "parse_error"),
                           ("CNF-385, CNF-385", "parse_error")):
             open_items.write_text(f"{text}\n{ec.ADDED_SHOWN_HEADING}\n\n{cid}.\n")
             if code:

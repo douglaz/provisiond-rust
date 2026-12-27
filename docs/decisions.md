@@ -8847,3 +8847,36 @@ Exactly one is set. Both rails feed the same `funding::credit`.
   the plain connection to `bitcoind` (`pvr-7vog`); a node or wallet restored from an older copy (`pvr-zjq2`); the
   shared address range and the listing before the first settlement (`pvr-dv5n`); replies over the body limit
   (`pvr-75sd`); an API that does not start without its nodes (`pvr-unkf`).
+
+### D-136. A whole purchase from the real provider software, in regtest
+
+**PRV-51, OPS-32, OPS-33, LDG-39, LDG-75, STO-61.** `tools/regtest/lab.py` runs the network of D-135 with one more
+node, the unchanged LNVPS software at commit `4da5d8a2a28a7dd72567e1cc1ecbc0b2c4191d1b` in a virtual machine, the API
+and the engine, and a separate payer's folder.
+
+- **The virtual machine** has its own flake, `tools/regtest/lnvps/`, so that its package set does not move the
+  service's. LNVPS, the guest image and the MariaDB image are pinned by commit or hash. MariaDB comes from its
+  published image because the migrations need version 12, which the package set lacks; systemd runs its files, and no
+  container runtime is involved. It has 6 processors, 6 GiB of memory and a disk that is thrown away at each stop.
+- **Nothing leaves it.** QEMU's user network is `restrict=on`, with one port in for the operator's SSH and one address
+  out: the provider's own LND on the host. A packet filter inside refuses and counts every other attempt. The software
+  itself tries to reach a price service and a tax-rate service at each start; both attempts are refused and counted, and
+  it works without them for a price in bitcoin.
+- **The seed** is what an operator of LNVPS would enter: one region, one hypervisor, one image, one address range and
+  one plan of 10,000,000 msat a month. The software makes its own tables.
+- **The payer** reads `pay_first_payable` with a login that can read nothing else, decodes the invoice at the
+  operator's node, and holds it against the record, the approved operation and hash, the provider's node, the limit of
+  one payment and the time left. LND keeps one payment for a hash, and the payer asks it before and after, so a second
+  approval or a lost reply pays nothing more. Its credential can decode, pay and track; it reads no balance.
+- **The payer's record stays with the payer.** LDG-75 excludes a pay-first order's invoice and payment from the
+  provider's bills in the ledger, because the engine records them from the provider's own reply. The operator's record
+  is `payments.jsonl`, written before and after each payment.
+- **An order that waits is not a stray machine.** The provider lists an order before it is paid. OPS-32 calls a machine
+  unrecorded when it is not in the `machines` table, and PRV-51 says that an accepted unpaid order has bought nothing
+  and that its identity is recorded with its operation. The account pass therefore leaves out a machine named by
+  an unresolved create that still holds its commitment. Once the commitment is released (OPS-33) or the create is
+  resolved, a machine that is still listed is reported as before: it is then the operator's own problem.
+- **The provider's credit is no payment.** LNVPS lists the credit for unused time as a paid `Refund` entry. PRV-51 says
+  that it is not a refund, and that it must not reduce a cost. The driver leaves these entries out.
+- **Refused:** a second set of nodes inside the virtual machine, which would hide the operator's own books; a stand-in
+  for the hypervisor, which could not show a login; payment by the service in any form.

@@ -126,8 +126,8 @@ These apply to the pilot and are not in the 204. The state is the map's.
 
 | Item | What it asserts | State in the map |
 |---|---|---|
-| [CNF-375](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5168) | A pay-first create is paid outside the engine and charges a customer only when paid and delivered | not implemented |
-| [CNF-376](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5222) | A first-contact account record is the driver's own request and creates nothing else | not implemented |
+| [CNF-375](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5168) | A pay-first create is paid outside the engine and charges a customer only when paid and delivered | partial |
+| [CNF-376](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5222) | A first-contact account record is the driver's own request and creates nothing else | partial |
 | [CNF-377](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5235) | A throttle limit has a distinct declared and disclosed bound | implemented |
 | [CNF-378](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5243) | Traffic admission follows the dated throttle terms | implemented |
 | [CNF-379](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5252) | The invoice ceiling uses the claim-rechecked native price and hard cap | implemented |
