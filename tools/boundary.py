@@ -54,7 +54,7 @@ CREDENTIAL = {'Client', 'Credential', 'Driver', 'SigningKey', 'credential', 'lnv
 # External crates with a power OVR-9/10a keeps in one place. `std::env` reads are placed below.
 CRATES = {
     'tokio_postgres': {'store'}, 'deadpool': {'store'}, 'socket2': {'store'},
-    'k256': {'provider'}, 'bech32': {'provider'}, 'lightning_invoice': {'provider'}, 'hmac': {'api'}, 'subtle': {'api'},
+    'k256': {'provider', 'api'}, 'bech32': {'provider', 'api'}, 'lightning_invoice': {'provider'}, 'hmac': {'api'}, 'subtle': {'api'},
     'tokio_rustls': {'http'}, 'webpki_roots': {'http'}, 'rustls': {'http', 'core'},
     'provisiond_guard_ffi': {'core', 'ledger', 'program'}}
 OPEN_CRATES = {'anyhow', 'base64', 'chrono', 'futures_util', 'serde', 'serde_json', 'sha2', 'tokio', 'uuid'}
@@ -62,8 +62,8 @@ MACROS = set('''json format ensure bail anyhow matches vec println eprintln writ
     try_join pin cfg accepts to_sql_checked thread_local task_local assert assert_eq assert_ne debug_assert panic
     unreachable include_bytes'''.split())
 # Names of the material OVR-10b keeps out of the engine and the ledger, in code or in SQL.
-CUSTOMER = re.compile(r'credential_digest|recovery_digest|settlement_(?:key|token)|PROVISIOND_RAIL|PROVISIOND_OPERATOR|'
-                      r'pending_settlements|^Rail$')
+CUSTOMER = re.compile(r'credential_digest|recovery_digest|settlement_(?:key|token)|PROVISIOND_RAIL|rail-(?:lnd|bitcoind)|'
+                      r'PROVISIOND_OPERATOR|pending_settlements|rail_cursors|^Rail$')
 CONTROL = re.compile(r'(?:^|;)\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK(?!\s+TO\b)|END|PREPARE\s+TRANSACTION)\b\s*'
                      r'(?:;|$|READ|WORK|TRANSACTION|ISOLATION|/\*)')
 # OVR-17: where each component that runs without a caller is defined. The last two rows of the

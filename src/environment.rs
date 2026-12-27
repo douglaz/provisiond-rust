@@ -1,6 +1,6 @@
 //! Settings read from the process environment, and the credentials directory (D-73, D-80).
 //! No secret's value is repeated in an error (SEC-3).
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::{env, ffi::OsString, path::PathBuf};
 
 /// D-73, D-79, D-80 (pvr-qe54): the credentials directory the supervisor delivered, for every
@@ -32,6 +32,52 @@ fn named(name: &str, value: Result<String, env::VarError>) -> Result<String> {
         env::VarError::NotUnicode(_) => not_unicode(name),
         missing @ env::VarError::NotPresent => missing.into(),
     })
+}
+
+pub(crate) fn setting(name: &str, value: Result<String, env::VarError>) -> Result<String> {
+    value.map_err(|error| match error {
+        env::VarError::NotPresent => anyhow::anyhow!("missing {name}"),
+        env::VarError::NotUnicode(_) => not_unicode(name),
+    })
+}
+
+/// SEC-3: a secret the supervisor delivered as `credential`, or else the setting `name`.
+pub fn secret(credential: &str, name: &str) -> Result<String> {
+    let delivered =
+        credentials_directory().map(|directory| std::fs::read(directory.join(credential)));
+    secret_from(credential, name, delivered, env::var(name))
+}
+/// A credential that is present wins only alone: a value also left in the environment refuses
+/// startup, so the operator removes it from the file systemd parses. Errors name the credential and
+/// the setting, never any part of the value. One trailing newline is not part of the secret.
+pub(crate) fn secret_from(
+    credential: &str,
+    name: &str,
+    delivered: Option<std::io::Result<Vec<u8>>>,
+    environment: Result<String, env::VarError>,
+) -> Result<String> {
+    let bytes = match delivered {
+        None => return setting(name, environment),
+        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return setting(name, environment);
+        }
+        Some(Err(error)) => anyhow::bail!(
+            "credential {credential} ({name}) cannot be read: {}",
+            error.kind()
+        ),
+        Some(Ok(bytes)) => bytes,
+    };
+    ensure!(
+        matches!(environment, Err(env::VarError::NotPresent)),
+        "{name} is set in the environment and as credential {credential}; \
+         remove it from the environment file"
+    );
+    let mut value = String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("credential {credential} ({name}) is not valid UTF-8 text"))?;
+    if value.ends_with('\n') {
+        value.pop();
+    }
+    Ok(value)
 }
 
 /// D-80 (pvr-qe54) tests: a check that needs a real working directory and real settings runs in

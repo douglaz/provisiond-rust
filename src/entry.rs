@@ -1,5 +1,5 @@
 //! STO-13: explicit local-prototype entry configuration and compatibility checks.
-use crate::environment::{credentials_directory, not_unicode};
+use crate::environment::{credentials_directory, secret_from, setting};
 use crate::store::{PoolSize, Process, Settings, Store, Trace, migration::MigrationOptions};
 use anyhow::{Context, Result, ensure};
 use std::{env, sync::Arc, time::Duration};
@@ -148,13 +148,6 @@ fn local_store_sized(
 fn read_setting(name: &str) -> Result<String> {
     setting(name, env::var(name))
 }
-fn setting(name: &str, value: Result<String, env::VarError>) -> Result<String> {
-    value.map_err(|error| match error {
-        env::VarError::NotPresent => anyhow::anyhow!("missing {name}"),
-        env::VarError::NotUnicode(_) => not_unicode(name),
-    })
-}
-
 const DATABASE_SETTING: &str = "PROVISIOND_DATABASE_URL";
 /// The credential `deploy/systemd/` units load with `LoadCredential=database-url:...`.
 const DATABASE_CREDENTIAL: &str = "database-url";
@@ -168,38 +161,16 @@ fn database_url() -> Result<String> {
         credentials_directory().map(|directory| std::fs::read(directory.join(DATABASE_CREDENTIAL)));
     database_address(credential, env::var(DATABASE_SETTING))
 }
-/// A credential that is present wins only alone: an address also left in the environment refuses
-/// startup, so the operator removes it from the file systemd parses. Errors name the credential and
-/// the setting, never any part of the value. One trailing newline is not part of the address.
 fn database_address(
     credential: Option<std::io::Result<Vec<u8>>>,
     environment: Result<String, env::VarError>,
 ) -> Result<String> {
-    let bytes = match credential {
-        None => return setting(DATABASE_SETTING, environment),
-        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return setting(DATABASE_SETTING, environment);
-        }
-        Some(Err(error)) => anyhow::bail!(
-            "credential {DATABASE_CREDENTIAL} ({DATABASE_SETTING}) cannot be read: {}",
-            error.kind()
-        ),
-        Some(Ok(bytes)) => bytes,
-    };
-    ensure!(
-        matches!(environment, Err(env::VarError::NotPresent)),
-        "{DATABASE_SETTING} is set in the environment and as credential {DATABASE_CREDENTIAL}; \
-         remove it from the environment file"
-    );
-    let mut address = String::from_utf8(bytes).map_err(|_| {
-        anyhow::anyhow!(
-            "credential {DATABASE_CREDENTIAL} ({DATABASE_SETTING}) is not valid UTF-8 text"
-        )
-    })?;
-    if address.ends_with('\n') {
-        address.pop();
-    }
-    Ok(address)
+    secret_from(
+        DATABASE_CREDENTIAL,
+        DATABASE_SETTING,
+        credential,
+        environment,
+    )
 }
 
 pub async fn migrate(store: &Store) -> Result<()> {

@@ -1,4 +1,7 @@
-//! OVR-10b/17, STO-30/31/46: funding-side simulated final settlement adapter.
+//! OVR-10b/17, STO-30/31/46: the funding side. One credit path, fed by the regtest nodes or by the
+//! simulated rail.
+mod descriptor;
+pub(super) mod nodes;
 use super::auth;
 use crate::{
     http,
@@ -16,19 +19,115 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+/// SEC-48, OVR-10b: where payments arrive. The configuration names one, and the driver of the
+/// nodes accepts regtest only.
+pub(super) enum Rail {
+    Simulator(std::net::SocketAddr),
+    Nodes(Box<nodes::Nodes>),
+}
+
+impl Rail {
+    pub(super) fn load() -> Result<Self> {
+        const SIMULATOR: &str = "PROVISIOND_RAIL_SIMULATOR";
+        const NODES: &str = "PROVISIOND_RAIL_NODES";
+        if std::env::var_os(NODES).is_some() {
+            ensure!(
+                std::env::var_os(SIMULATOR).is_none(),
+                "{SIMULATOR} and {NODES} are both set; name one rail"
+            );
+            let path = crate::environment::var(NODES)?;
+            return Ok(Self::Nodes(Box::new(nodes::Nodes::load(&path)?)));
+        }
+        let address =
+            crate::environment::var(SIMULATOR).context("missing PROVISIOND_RAIL_SIMULATOR")?;
+        let address = crate::address::loopback(&address).context(
+            "PROVISIOND_RAIL_SIMULATOR must be a loopback socket address with a positive port",
+        )?;
+        Ok(Self::Simulator(address))
+    }
+
+    pub(super) async fn verify(&self, component: &Component, p: &Parameters) -> Result<()> {
+        let Self::Nodes(nodes) = self else {
+            return Ok(());
+        };
+        let _call = component.external(crate::store::ExternalKind::Rail)?;
+        nodes.verify(p.n("confirmation_depth")).await
+    }
+
+    async fn cancel(&self, invoice: &Value) -> Result<Value> {
+        match self {
+            Self::Simulator(address) => {
+                let body = json!({"invoice":invoice["invoice"]});
+                http::call(*address, "POST", "/cancel", &body, Duration::from_secs(2)).await
+            }
+            Self::Nodes(nodes) => {
+                let text = |key: &str| invoice[key].as_str().context("invoice");
+                nodes.cancel(text("invoice")?, text("payment_hash")?).await
+            }
+        }
+    }
+
+    async fn holdings(&self, depth: i64) -> (Result<Value>, Result<Value>) {
+        match self {
+            Self::Simulator(address) => {
+                let read = |path| async move {
+                    http::call(*address, "GET", path, &Value::Null, Duration::from_secs(2)).await
+                };
+                tokio::join!(read("/channel-balance"), read("/watch-only-outputs"))
+            }
+            Self::Nodes(nodes) => nodes.holdings(depth).await,
+        }
+    }
+
+    /// STO-54(3): every payment the rail knows, whatever the active watch set.
+    async fn replay(&self, depth: i64) -> Result<Value> {
+        match self {
+            Self::Simulator(address) => {
+                let all = json!({});
+                http::call(
+                    *address,
+                    "GET",
+                    "/settlements",
+                    &all,
+                    Duration::from_secs(2),
+                )
+                .await
+            }
+            Self::Nodes(nodes) => nodes.replay(depth).await,
+        }
+    }
+}
+
+/// The simulated destinations of one deposit. The invoice states what a real one encodes.
+pub(super) fn simulated(id: &str, index: i64, amount: i64, expires: i64) -> nodes::Minted {
+    nodes::Minted {
+        invoice: format!(
+            "TEST/SIMULATOR/NONPAYABLE/LIGHTNING/{id}/SATS/{amount}/EXPIRES/{expires}"
+        ),
+        payment_hash: crate::wire::digest(id.as_bytes()),
+        address: format!("TEST/SIMULATOR/NONPAYABLE/ONCHAIN/INDEX/{index}"),
+        index,
+        expires,
+    }
+}
+
 pub(super) fn deposit_body(
     id: &str,
-    index: i64,
+    to: &nodes::Minted,
     amount: i64,
-    expiry: i64,
+    rail: &Rail,
     p: &Parameters,
 ) -> Value {
-    let expires = auth::time(expiry);
+    let expires = auth::time(to.expires);
+    let test_only = match rail {
+        Rail::Simulator(_) => "NONPAYABLE TEST/SIMULATOR destinations. Never send real funds.",
+        Rail::Nodes(_) => "REGTEST destinations, whose coins have no value. Never send real funds.",
+    };
     json!({"id":id,"requested_sats":amount,"activation_minimum_sats":p.n("activation_sats"),"expires_at":expires,
- "lightning":{"invoice":format!("TEST/SIMULATOR/NONPAYABLE/LIGHTNING/{id}/EXPIRES/{expiry}"),"floor_sats":p.n("lightning_floor_sats"),"enforced":true},
- "onchain":{"address":format!("TEST/SIMULATOR/NONPAYABLE/ONCHAIN/INDEX/{index}"),"floor_sats":p.n("onchain_floor_sats"),"enforced":false},
+ "lightning":{"invoice":to.invoice,"floor_sats":p.n("lightning_floor_sats"),"enforced":true},
+ "onchain":{"address":to.address,"floor_sats":p.n("onchain_floor_sats"),"enforced":false},
  "disclosures":[
- {"code":"test_only","text":"NONPAYABLE TEST/SIMULATOR destinations. Never send real funds."},
+ {"code":"test_only","text":test_only},
  {"code":"onchain_expiry_unwatched","text":"After expires_at the on-chain address stays payable but is no longer watched; a late payment may be lost. During a solvency halt it stays payable and observed payments are credited as unsecured claims."},
  {"code":"double_pay_no_refund","text":"Paying both destinations credits both. Nothing is refundable."},
  {"code":"below_activation_minimum","text":"Credits below the cumulative activation minimum leave the tenant pending and do not extend signup expiry."},
@@ -359,13 +458,14 @@ pub(super) async fn retry_sightings(
     Ok(())
 }
 
+/// True when the observation needs no other attempt: it is credited, or no attempt can credit it.
 async fn observe(
     component: &Component,
     store: &Arc<Store>,
     p: &Parameters,
     observation: &Value,
     sightings: Option<&mut Sightings>,
-) {
+) -> bool {
     let digest = crate::wire::digest(observation.to_string().as_bytes());
     let result = async {
         if let Some(sightings) = sightings
@@ -377,12 +477,21 @@ async fn observe(
     }
     .await;
     match result {
-        Ok(credited) => component.trace(json!({"event":"rail_observation_processed","observation_digest":digest,"credit_path":credited})),
+        Ok(credited) => {
+            component.trace(json!({"event":"rail_observation_processed","observation_digest":digest,"credit_path":credited}));
+            credited
+        }
         Err(e) => {
-            let event = if invalid_settlement(&e) { "rail_observation_rejected" } else { "rail_credit_retry_pending" };
+            let invalid = invalid_settlement(&e);
+            let event = if invalid {
+                "rail_observation_rejected"
+            } else {
+                "rail_credit_retry_pending"
+            };
             component.trace(json!({"event":event,"observation_digest":digest,
                 "store_refusal":e.downcast_ref::<Error>().is_some(),
                 "error_contexts":e.chain().take(2).map(ToString::to_string).collect::<Vec<_>>()}));
+            invalid
         }
     }
 }
@@ -471,34 +580,55 @@ async fn retire_sightings(component: &Component, finality_seconds: i64) -> Resul
     Ok(())
 }
 
+/// Test-hook builds only: no payment is credited while the test's file exists.
+async fn hold(component: &Component) {
+    #[cfg(feature = "store-test-hooks")]
+    if let Ok(root) = std::env::var("PROVISIOND_TEST_CONTROL") {
+        let path = std::path::Path::new(&root).join("hold-funding");
+        if path.exists() {
+            component.trace(json!({"event":"funding_held"}));
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    }
+    #[cfg(not(feature = "store-test-hooks"))]
+    let _ = component;
+}
+
+/// Test-hook builds only: one answer of the node about the payment that the test names is lost.
+fn lost(_payment_hash: &str) -> bool {
+    #[cfg(feature = "store-test-hooks")]
+    if let Ok(root) = std::env::var("PROVISIOND_TEST_CONTROL") {
+        let name = format!("lose-{_payment_hash}");
+        return std::fs::remove_file(std::path::Path::new(&root).join(name)).is_ok();
+    }
+    false
+}
+
 pub(super) async fn watch(
     store: Arc<Store>,
     p: Parameters,
-    address: std::net::SocketAddr,
+    rail: Arc<Rail>,
     batches: mpsc::Sender<SightingBatch>,
 ) -> Result<()> {
+    let address = match &*rail {
+        Rail::Simulator(address) => *address,
+        Rail::Nodes(nodes) => return nodes::watch(store, p, rail.clone(), nodes).await,
+    };
     let component = store.component();
     let mut sightings = Sightings::new(&p, batches);
     let mut next_holdings = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
-        #[cfg(feature = "store-test-hooks")]
-        if let Ok(root) = std::env::var("PROVISIOND_TEST_CONTROL") {
-            let path = std::path::Path::new(&root).join("hold-funding");
-            if path.exists() {
-                component.trace(json!({"event":"funding_held"}));
-                while path.exists() {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-            }
-        }
+        hold(&component).await;
         sightings.schedule_retry()?;
         if p.channel_balance_treatment().is_some() && tokio::time::Instant::now() >= next_holdings {
             next_holdings = tokio::time::Instant::now() + Duration::from_secs(1);
-            if refresh_holdings(&component, address, &p).await.is_err() {
+            if refresh_holdings(&component, &rail, &p).await.is_err() {
                 component.trace(json!({"event":"holdings_publication_pending"}));
             }
         }
-        if cancel_halted_invoices(&store, &component, address, &p, &mut sightings)
+        if cancel_halted_invoices(&store, &component, &rail, &p, Some(&mut sightings))
             .await
             .is_err()
         {
@@ -559,11 +689,7 @@ pub(super) async fn watch(
 
 /// STO-54(3), STO-31/32, SEC-39: listener remains down until the replay and
 /// forward-only credential/index writes have an acknowledged durable step mark.
-pub(super) async fn recover(
-    store: Arc<Store>,
-    p: &Parameters,
-    address: std::net::SocketAddr,
-) -> Result<()> {
+pub(super) async fn recover(store: Arc<Store>, p: &Parameters, rail: &Rail) -> Result<()> {
     let incident = crate::store::incident::current(&store).await?;
     if incident.is_null() || incident["steps_completed"] == 3 {
         return Ok(());
@@ -578,14 +704,7 @@ pub(super) async fn recover(
     component.trace(json!({"event":"recovery_watch_set_derived","incident":id,"deposits":watches.as_array().context("watch set")?.iter().map(|v|v["id"].clone()).collect::<Vec<_>>(),"query_bound":"unexpired deposits"}));
     let observations = {
         let _permit = component.external(crate::store::ExternalKind::Rail)?;
-        http::call(
-            address,
-            "GET",
-            "/settlements",
-            &json!({}),
-            Duration::from_secs(2),
-        )
-        .await?
+        rail.replay(p.n("confirmation_depth")).await?
     };
     for observation in observations.as_array().context("rail replay array")? {
         // STO-54(3)/29/31: historical settlements resolve through every
@@ -626,29 +745,22 @@ pub(super) async fn recover(
     Ok(())
 }
 
-// LDG-20/54/55: closing the simulator invoice cannot close an on-chain address.
+// LDG-20/54/55: closing the invoice cannot close an on-chain address.
 async fn cancel_halted_invoices(
     store: &Arc<Store>,
     component: &Component,
-    address: std::net::SocketAddr,
+    rail: &Rail,
     p: &Parameters,
-    sightings: &mut Sightings,
+    mut sightings: Option<&mut Sightings>,
 ) -> Result<()> {
-    let invoices=store.value("SELECT COALESCE(jsonb_agg(jsonb_build_object('id',d.id,'invoice',d.invoice) ORDER BY d.created_at,d.id),'[]'::jsonb)::text FROM provisiond.deposits d CROSS JOIN provisiond.funding_health h WHERE h.solvency_halt AND d.expires_at>clock_timestamp() AND NOT d.lightning_cancelled AND d.invoice IS NOT NULL AND NOT EXISTS(SELECT 1 FROM provisiond.payments p WHERE p.deposit_id=d.id AND p.rail='lightning')",&[]).await?;
+    let invoices=store.value("SELECT COALESCE(jsonb_agg(jsonb_build_object('id',d.id,'invoice',d.invoice,'payment_hash',d.payment_hash) ORDER BY d.created_at,d.id),'[]'::jsonb)::text FROM provisiond.deposits d CROSS JOIN provisiond.funding_health h WHERE h.solvency_halt AND d.expires_at>clock_timestamp() AND NOT d.lightning_cancelled AND d.invoice IS NOT NULL AND NOT EXISTS(SELECT 1 FROM provisiond.payments p WHERE p.deposit_id=d.id AND p.rail='lightning')",&[]).await?;
     for invoice in invoices.as_array().context("cancellable invoices")? {
         // OPS-12 (ADR-0059): a lost reply leaves the flag unset, so the next pass or the next
         // process repeats this same request, naming the same invoice. A cancelled invoice stays
         // cancelled and a settled one answers with its payment, so the repeat changes nothing.
         let reply = {
             let _call = component.external(crate::store::ExternalKind::Rail)?;
-            http::call(
-                address,
-                "POST",
-                "/cancel",
-                &json!({"invoice":invoice["invoice"]}),
-                Duration::from_secs(2),
-            )
-            .await?
+            rail.cancel(invoice).await?
         };
         if reply["cancelled"] != true {
             // LDG-20: a settlement that won the cancel race is already known
@@ -661,7 +773,10 @@ async fn cancel_halted_invoices(
                         && observation["preimage_known"] == true,
                     "cancel returned a settlement for the wrong invoice or without finality"
                 );
-                observe(component, store, p, observation, Some(sightings)).await;
+                observe(component, store, p, observation, sightings.as_deref_mut()).await;
+            } else {
+                component
+                    .trace(json!({"event":"invoice_cancellation_pending","deposit":invoice["id"]}));
             }
             continue;
         }
@@ -682,7 +797,7 @@ async fn cancel_halted_invoices(
 /// time, with neither output identifiers nor any capability of the rail.
 pub(super) async fn refresh_holdings(
     component: &Component,
-    address: std::net::SocketAddr,
+    rail: &Rail,
     p: &Parameters,
 ) -> Result<()> {
     use crate::local::ChannelBalanceTreatment;
@@ -691,14 +806,9 @@ pub(super) async fn refresh_holdings(
         return Ok(());
     };
     let started = chrono::Utc::now().to_rfc3339();
-    let deadline = Duration::from_secs(2);
     let (channels, outputs) = {
         let _call = component.external(crate::store::ExternalKind::Rail)?;
-        let body = Value::Null;
-        tokio::join!(
-            http::call(address, "GET", "/channel-balance", &body, deadline),
-            http::call(address, "GET", "/watch-only-outputs", &body, deadline)
-        )
+        rail.holdings(p.n("confirmation_depth")).await
     };
     let sats = |v: &Value| {
         v.as_i64()

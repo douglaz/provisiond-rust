@@ -37,37 +37,74 @@ rate that meets LDG-58 to LDG-61. This page proposes its sources and limits.
 ## Candidate sources
 
 The target is five independent sources: spot BTC/EUR order books, each with its own operator and
-matching engine, read through the venue's public, unauthenticated ticker endpoint. The venues
-below are candidates, not a confirmed set. At sign-off, each must be confirmed to run its own
-order book under its own operator, sharing no venue, operator or upstream feed with another
-source (LDG-58):
+matching engine, read through the venue's public, unauthenticated endpoints. At sign-off, each must be
+confirmed to share no venue, operator or upstream feed with another source (LDG-58).
 
-| Candidate | Instrument | To confirm at sign-off |
-|---|---|---|
-| Kraken | XBT/EUR | Own order book and operator |
-| Bitstamp | BTC/EUR | Own order book and operator |
-| Coinbase Exchange | BTC-EUR | Own order book and operator |
-| Bitvavo | BTC-EUR | Own order book and operator |
-| Bitpanda | BTC/EUR | Qualified: its former exchange is now run under another name, and its current trading product may route orders to other venues. Counted only if it is shown to have its own book that no other source shares; otherwise replaced |
+The venues were read once by hand on 2026-12-27, about 02:17 UTC on a Sunday, a quiet hour. "Stale" is
+the share of the sampled time in which the venue's last trade was more than 120 s old. Depth is the
+smaller side of the book within 2% of its middle.
+
+| Venue | Stale | Sample | Depth | Result |
+|---|---:|---:|---:|---|
+| Kraken | 0% | 2.0 h | EUR 5.4 million | Candidate |
+| Coinbase Exchange | 0% | 2.3 h | EUR 3.3 million | Candidate only with written consent, see below |
+| Bitvavo | 0% | 1.5 h | EUR 2.7 million | Candidate |
+| Bitstamp | 13.5% | 24 h | EUR 2.1 million | Candidate; drops out for minutes in quiet hours |
+| Binance | 0% | 1.0 h | EUR 56 thousand | Candidate for the fifth place; a thin book |
+| OKX | 17.5% | 3.7 h | EUR 154 thousand | Reserve; whether its European book is its own is not confirmed |
+| Bybit EU | 83% | 9.2 h | EUR 5.0 million | Rejected: trades too rarely |
+| Bitfinex | 88% | 57 h | EUR 7 thousand | Rejected: trades too rarely and has no depth |
+| Gemini | 100% | one read | not read | Rejected: the last trade was 13 days old, at 73,800 against a market near 46,000 |
+| One Trading, the former Bitpanda exchange | | one read | | Rejected: the market is closed |
+
+One short sample shows which venues cannot serve. It does not prove the others: a longer measurement
+belongs to the build.
+
+**What counts as the quote and its time.** Use the last trade's price with that trade's own time. A
+ticker's own time is not enough: Bitstamp's and Gemini's tickers carry the time of the reply, so
+Gemini's 13-day-old price looked current. Kraken's ticker carries no time, and its public trades do.
+
+**Terms of use are the open point.** A free, public endpoint is not permission to price sales with it:
+
+- **Coinbase:** its market data terms (2026-08-07) limit use to personal or research purposes. Without
+  written consent they forbid an application for other end users, use in an index or a fair-value price,
+  and use to determine an amount payable under a financial contract.
+- **Bitstamp:** its API page directs companies that use the data commercially to a signed data licence.
+- **Kraken:** its European terms forbid automated extraction in general, while its developer pages offer
+  a public market data API. Which of the two governs this use is not stated: ask.
+- **Bitvavo, Binance:** the terms pages could not be read by a plain request. To be read by a person.
+
+No source is confirmed until its venue permits this use in writing or its terms plainly allow it.
 
 Five gives an odd count, and the quorum still holds with two sources out. If fewer than five
 candidates are confirmed, this proposal is amended before sign-off, with a confirmed replacement
 or a smaller set whose quorum and tolerance are restated. Aggregators and price
 indexes (for example, index APIs that average venues) are excluded: they share upstream feeds
-with the venues above, so counting one as a separate source would break independence. A
-cross-rate (BTC/USD times a USD/EUR reference) is also excluded. It would add a second rate and
-its own staleness to every observation.
+with the venues above, so counting one as a separate source would break independence.
 
-Before sign-off, the owner should confirm each venue's terms allow automated reads of the
-public ticker at the proposed rate. Each venue's book depth should also be checked against the
-deviation band below.
+**Reserve route: BTC/USD converted to EUR.** If too few BTC/EUR venues permit this use, a pass can take
+BTC/USD prices and convert them with the European Central Bank's euro reference rate. It widens the
+choice of venues, and the ECB allows free use when it is named as the source. In one read on
+2026-12-27, Gemini's BTC/USD at 49,188 and the reference rate of 1.0695 from 2026-12-24 gave EUR 45,992,
+0.04% from Kraken's book. One read on a quiet Sunday shows that it works, not how far it can drift.
+
+It is the reserve and not the first choice for three reasons:
+
+- The reference rate is published once per working day, so over a weekend or a holiday it is days old.
+  It needs an age limit of its own, and an extra margin for the euro's movement in between.
+- Every converted price would share that one rate. LDG-58 counts sources as independent only without a
+  shared upstream feed, so this route needs a specification change first.
+- It does not settle the terms of use: a venue's terms cover its BTC/USD data as well.
+
+A first pilot does not wait for this. Offers priced in BTC need no rate, and the capped internal pilot
+uses the provider's own rate (OVR-20).
 
 ## Proposed limits
 
 | Setting | Proposal | Reason |
 |---|---|---|
 | Poll interval | 60 s per source, all sources in the same pass | Matches the engine's periodic passes; well inside public rate limits |
-| Staleness bound per source | 120 s from the venue's own trade or ticker timestamp | A source is excluded once the venue timestamp is older than 120 s, so a venue whose timestamps stop advancing drops out |
+| Staleness bound per source | 120 s from the time of the venue's last trade | A source is excluded once the venue timestamp is older than 120 s, so a venue whose timestamps stop advancing drops out |
 | Quorum per pass | 3 of 5 live, in-band sources | LDG-58's minimum; tolerates two outages |
 | Deviation band | 2% from the pass median | Wider than normal cross-venue spread, narrow enough to drop a broken or manipulated book |
 | Window length | 15 min | At the proposed cadence a full window spans about 15 passes; while most accepted observations are sound, the lower median stays within their range |
@@ -113,8 +150,8 @@ All of these are deployment configuration, read at startup and never changed at 
 
 ## Running cost
 
-- **Fees:** none expected, on the assumption that each confirmed source's ticker is public and
-  free at this poll rate. Confirm this against each venue's current terms at sign-off.
+- **Fees:** the endpoints are free at this poll rate. A commercial data licence may cost money; no
+  price is known yet.
 - **Traffic:** five HTTPS requests a minute, about 7,200 a day, a few kilobytes each: under
   100 MB a month.
 - **Compute and storage:** one pass a minute in the existing engine. One STO-49 observation row

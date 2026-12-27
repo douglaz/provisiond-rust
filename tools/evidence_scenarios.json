@@ -1546,6 +1546,110 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-118",
+      "arms": [
+        {
+          "requirement": "CNF-118",
+          "map_arm": "an unconfirmed payment credits nothing, and a replacement of lower value credits the lower value once it has the depth",
+          "scenario": "regtest_deposits",
+          "witnesses": [
+            "regtest_depth"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-120",
+      "arms": [
+        {
+          "requirement": "CNF-120",
+          "map_arm": "seven deposits of two tenants share no invoice, payment hash or address",
+          "scenario": "regtest_deposits",
+          "witnesses": [
+            "regtest_payments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-121",
+      "arms": [
+        {
+          "requirement": "CNF-121",
+          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address",
+          "scenario": "regtest_deposits",
+          "witnesses": [
+            "regtest_payments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-122",
+      "arms": [
+        {
+          "requirement": "CNF-122",
+          "map_arm": "a payment to the address of an expired deposit is credited",
+          "scenario": "regtest_deposits",
+          "witnesses": [
+            "regtest_expiry"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-127",
+      "arms": [
+        {
+          "requirement": "CNF-127",
+          "map_arm": "an on-chain payment below the floor that the deposit disclosed is credited at its received value",
+          "scenario": "regtest_deposits",
+          "witnesses": [
+            "regtest_payments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-128",
+      "arms": [
+        {
+          "requirement": "CNF-128",
+          "map_arm": "a deposit whose invoice is settled credits two payments to its address as well",
+          "scenario": "regtest_deposits",
+          "witnesses": [
+            "regtest_payments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-129",
+      "arms": [
+        {
+          "requirement": "CNF-129",
+          "map_arm": "payments that arrive before a kill and while the service is down are credited after the next start",
+          "scenario": "regtest_deposits",
+          "witnesses": [
+            "regtest_restarts"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-254",
+      "arms": [
+        {
+          "requirement": "CNF-254",
+          "map_arm": "LND refuses the credential every forbidden call, and the service starts only if each permitted one works",
+          "scenario": "regtest_deposits",
+          "witnesses": [
+            "regtest_permissions"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -6149,6 +6253,107 @@
           "map_arm": "`w4_redaction`: payer, preimage and token markers of a settlement reach no ledger row of a payment, a fee or a unit",
           "witnesses": [
             "W4-stored-text"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "regtest_deposits",
+      "lifecycle_class": "payment_and_funding",
+      "title": "Deposits through real Lightning and Bitcoin nodes in regtest, with faults on either side, agree with the ledger",
+      "command": "python3 tests/postgres/harness.py --phase regtest --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "regtest_payments",
+        "regtest_depth",
+        "regtest_expiry",
+        "regtest_restarts",
+        "regtest_unreachable",
+        "regtest_permissions",
+        "regtest_halt"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-117",
+          "map_arm": "a real Lightning payment above the invoice and an on-chain payment above the amount are credited in full",
+          "witnesses": [
+            "regtest_payments"
+          ]
+        },
+        {
+          "id": "CNF-118",
+          "map_arm": "an unconfirmed payment credits nothing, and a replacement of lower value credits the lower value once it has the depth",
+          "witnesses": [
+            "regtest_depth"
+          ]
+        },
+        {
+          "id": "CNF-120",
+          "map_arm": "seven deposits of two tenants share no invoice, payment hash or address",
+          "witnesses": [
+            "regtest_payments"
+          ]
+        },
+        {
+          "id": "CNF-121",
+          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address",
+          "witnesses": [
+            "regtest_payments"
+          ]
+        },
+        {
+          "id": "CNF-122",
+          "map_arm": "a payment to the address of an expired deposit is credited",
+          "witnesses": [
+            "regtest_expiry"
+          ]
+        },
+        {
+          "id": "CNF-127",
+          "map_arm": "an on-chain payment below the floor that the deposit disclosed is credited at its received value",
+          "witnesses": [
+            "regtest_payments"
+          ]
+        },
+        {
+          "id": "CNF-128",
+          "map_arm": "a deposit whose invoice is settled credits two payments to its address as well",
+          "witnesses": [
+            "regtest_payments"
+          ]
+        },
+        {
+          "id": "CNF-129",
+          "map_arm": "payments that arrive before a kill and while the service is down are credited after the next start",
+          "witnesses": [
+            "regtest_restarts"
+          ]
+        },
+        {
+          "id": "CNF-254",
+          "map_arm": "LND refuses the credential every forbidden call, and the service starts only if each permitted one works",
+          "witnesses": [
+            "regtest_permissions"
+          ]
+        },
+        {
+          "id": "CNF-116",
+          "map_arm": "20,000 sats on the chain for a deposit of 50,000 credit 20,000",
+          "witnesses": [
+            "regtest_payments"
           ]
         }
       ],

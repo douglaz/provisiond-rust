@@ -83,6 +83,7 @@ struct State {
     rates: Mutex<BTreeMap<String, (Instant, i64)>>,
     trace: Trace,
     operators: Option<operator::Authority>,
+    rail: Arc<funding::Rail>,
 }
 /// WIR-10a: the closed values of an operation view that a list may be filtered by.
 const STATUSES: [&str; 5] = [
@@ -603,6 +604,14 @@ impl State {
         if tenant["status"] == "suspended" {
             return Err(Error::new("suspended", "tenant suspended", false, json!({})).into());
         }
+        // LDG-46: the invoice exists at the node before the store or the customer knows of it.
+        let minted = match (&*self.rail, act) {
+            (funding::Rail::Nodes(nodes), Some(Act::Deposit)) => {
+                let status = tenant["status"].as_str().unwrap_or_default();
+                Some(self.mint(nodes, id, status, &v).await?)
+            }
+            _ => None,
+        };
         // API-7 step 5a repeats under tenant serialization to close concurrent replay.
         let component = self.store.component();
         let mut tx = match component.begin().await {
@@ -659,7 +668,7 @@ impl State {
             return Err(Error::new("suspended", "tenant suspended", false, json!({})).into());
         }
         let response = if act == Some(Act::Deposit) {
-            self.deposit(&mut tx, id, key, &fingerprint, &v, &status)
+            self.deposit(&mut tx, id, key, &fingerprint, &v, &status, minted)
                 .await?
         } else if let Some(machine) = delete_machine {
             self.delete(&mut tx, id, machine, r, &v, correlation)
@@ -702,15 +711,13 @@ impl State {
         }
         Ok(())
     }
-    async fn deposit(
+    /// LDG-20, API-34: the latest instant a deposit minted now may expire, or why there is none.
+    async fn deposit_expiry(
         &self,
         tx: &mut Transaction,
         tenant: &str,
-        key: &str,
-        fingerprint: &str,
-        v: &Value,
         status: &str,
-    ) -> Result<(u16, Value)> {
+    ) -> Result<i64> {
         let halted: bool = tx
             .rows(
                 "SELECT solvency_halt FROM provisiond.funding_health WHERE singleton",
@@ -723,29 +730,71 @@ impl State {
         }
         let mut expiry = auth::now() + self.p.n("deposit_seconds");
         if status == "pending" {
-            let remaining:i64=tx.rows("SELECT floor(extract(epoch FROM expires_at))::bigint FROM provisiond.enrolments WHERE tenant_id=$1",&[&tenant]).await?[0].get(0);
+            let rows = tx.rows("SELECT floor(extract(epoch FROM expires_at))::bigint FROM provisiond.enrolments WHERE tenant_id=$1",&[&tenant]).await?;
+            let remaining: i64 = rows
+                .first()
+                .ok_or_else(|| Error::conflict(Reason::SignupWindowClosed))?
+                .get(0);
             expiry = expiry.min(remaining - self.p.n("finality_seconds"));
         }
         if expiry <= auth::now() {
             return Err(Error::conflict(Reason::SignupWindowClosed).into());
         }
+        Ok(expiry)
+    }
+    /// STO-54: strictly increasing, also for a transaction that is rolled back.
+    async fn derivation_index(tx: &mut Transaction) -> Result<i64> {
+        let sql = "SELECT nextval('provisiond.deposit_derivation_index')";
+        Ok(tx.rows(sql, &[]).await?[0].get(0))
+    }
+    /// LDG-46/50, WIR-14: the two destinations at the nodes. No transaction is open while the nodes
+    /// answer. What is made here and then not stored was shown to nobody: the invoice expires and
+    /// its index is not used again. The caller may repeat the request with the same key.
+    async fn mint(
+        &self,
+        nodes: &funding::nodes::Nodes,
+        tenant: &str,
+        status: &str,
+        v: &Value,
+    ) -> Result<funding::nodes::Minted> {
+        let amount = v["amount_sats"].as_i64().context("amount")?;
+        if amount > funding::nodes::LARGEST_SATS {
+            return Err(Error::field("/amount_sats").into());
+        }
+        let component = self.store.component();
+        let mut tx = component.begin().await?;
+        let latest = self.deposit_expiry(&mut tx, tenant, status).await?;
+        let index = Self::derivation_index(&mut tx).await?;
+        tx.rollback().await?;
+        let _call = component.external(crate::store::ExternalKind::Rail)?;
+        nodes.mint(amount, latest, index).await.map_err(|error| {
+            (self.trace)(json!({"event":"deposit_mint_failed","error":format!("{error:#}")}));
+            let message = "the payment nodes made no deposit; repeat the request";
+            Error::new("network", message, true, json!({})).into()
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn deposit(
+        &self,
+        tx: &mut Transaction,
+        tenant: &str,
+        key: &str,
+        fingerprint: &str,
+        v: &Value,
+        status: &str,
+        minted: Option<funding::nodes::Minted>,
+    ) -> Result<(u16, Value)> {
+        let latest = self.deposit_expiry(tx, tenant, status).await?;
         let id = uuid::Uuid::new_v4().to_string();
-        // STO-54 and the deposit schema: derive the simulator address from its
-        // index, so a rollback fixture can actually detect address reuse.
-        let index: i64 = tx
-            .rows("SELECT nextval('provisiond.deposit_derivation_index')", &[])
-            .await?[0]
-            .get(0);
-        let body = funding::deposit_body(
-            &id,
-            index,
-            v["amount_sats"].as_i64().context("amount")?,
-            expiry,
-            &self.p,
-        );
-        let invoice = body["lightning"]["invoice"].as_str().context("invoice")?;
-        let address = body["onchain"]["address"].as_str().context("address")?;
-        tx.rows("INSERT INTO provisiond.deposits(id,tenant_id,requested_sats,payment_hash,address,derivation_index,idempotency_key,expires_at,invoice) VALUES($1::text::uuid,$2,$3,$4,$5,$9,$6,$7::text::timestamptz,$8) RETURNING id",&[&id,&tenant,&v["amount_sats"].as_i64(),&wire::digest(id.as_bytes()),&address,&key,&auth::time(expiry),&invoice,&index]).await?;
+        let amount = v["amount_sats"].as_i64().context("amount")?;
+        let to = match minted {
+            Some(minted) => minted,
+            // STO-54 and the deposit schema: derive the simulator address from its
+            // index, so a rollback fixture can actually detect address reuse.
+            None => funding::simulated(&id, Self::derivation_index(tx).await?, amount, latest),
+        };
+        let body = funding::deposit_body(&id, &to, amount, &self.rail, &self.p);
+        tx.rows("INSERT INTO provisiond.deposits(id,tenant_id,requested_sats,payment_hash,address,derivation_index,idempotency_key,expires_at,invoice) VALUES($1::text::uuid,$2,$3,$4,$5,$9,$6,$7::text::timestamptz,$8) RETURNING id",&[&id,&tenant,&amount,&to.payment_hash,&to.address,&key,&auth::time(to.expires),&to.invoice,&to.index]).await?;
         tx.rows("INSERT INTO provisiond.idempotency_records(scope_kind,scope_id,key,fingerprint,resource_kind,resource_id,status,response_body,expires_at) VALUES('tenant',$1,$2,$3,'deposit',$4::text::uuid,200,$5::text::jsonb,transaction_timestamp()+$6::bigint*interval '1 second') RETURNING resource_id",&[&tenant,&key,&fingerprint,&id,&body.to_string(),&self.p.n("receipt_seconds")]).await?;
         Ok((200, body))
     }
@@ -1311,11 +1360,7 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
             .context("missing PROVISIOND_API_LISTEN")?,
     )
     .context("PROVISIOND_API_LISTEN must be a loopback socket address with a positive port")?;
-    let rail_address = crate::address::loopback(
-        &crate::environment::var("PROVISIOND_RAIL_SIMULATOR")
-            .context("missing PROVISIOND_RAIL_SIMULATOR")?,
-    )
-    .context("PROVISIOND_RAIL_SIMULATOR must be a loopback socket address with a positive port")?;
+    let rail = Arc::new(funding::Rail::load()?);
     let operators = operator::Authority::load()?;
     if let Some(authority) = &operators {
         authority.exclude_customer_credentials(&store).await?;
@@ -1375,10 +1420,12 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         rates: Mutex::new(BTreeMap::new()),
         trace: trace.clone(),
         operators,
+        rail: rail.clone(),
     });
-    funding::recover(store.clone(), &p, rail_address).await?;
+    rail.verify(&store.component(), &p).await?;
+    funding::recover(store.clone(), &p, &rail).await?;
     let funding_store = Arc::new(store.periodic()?);
-    funding::refresh_holdings(&funding_store.component(), rail_address, &p).await?;
+    funding::refresh_holdings(&funding_store.component(), &rail, &p).await?;
     let operator_listener = if let Some(authority) = &state.operators {
         Some(TcpListener::bind(authority.address).await?)
     } else {
@@ -1395,12 +1442,7 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         p.clone(),
         retry_queue,
     ));
-    let mut funding = tokio::spawn(funding::watch(
-        funding_store,
-        p,
-        rail_address,
-        batches.clone(),
-    ));
+    let mut funding = tokio::spawn(funding::watch(funding_store, p, rail, batches.clone()));
     let mut funding_observed = false;
     let mut maintenance_observed = false;
     let mut settlement_retry_observed = false;
@@ -1838,6 +1880,7 @@ mod reply_tests {
             rates: Mutex::default(),
             trace: process.trace(),
             operators: None,
+            rail: Arc::new(funding::Rail::Simulator(([127, 0, 0, 1], 9).into())),
         }))
     }
 
