@@ -63,12 +63,14 @@ in
   imports = [ (modulesPath + "/virtualisation/qemu-vm.nix") ];
   system.stateVersion = lib.trivial.release;
   documentation.enable = false;
+  nix.enable = false;
   environment.systemPackages = [ pkgs.curl pkgs.mariadb pkgs.nftables ];
 
   virtualisation = {
     cores = 6;
     memorySize = 6144;
-    diskSize = 20480;
+    # Room for four machines. The provider offers nothing once its disk cannot take another.
+    diskSize = 49152;
     graphics = false;
     writableStore = false;
     # The one shared folder is the package store, which the user of QEMU cannot write.
@@ -120,10 +122,10 @@ in
             iifname "eth0" tcp dport != 22 reject
             iifname "machines" meta l4proto != icmp counter name refused_machines reject
           }
-          chain forward {
-            type filter hook forward priority 0; policy accept;
-            iifname "machines" oifname "machines" accept
-            counter name refused_machines reject
+          # Before routing: this machine routes nothing, and would drop these uncounted.
+          chain prerouting {
+            type filter hook prerouting priority 0; policy accept;
+            iifname "machines" ip daddr != 10.77.0.0/24 counter name refused_machines reject
           }
         }
       ''}";

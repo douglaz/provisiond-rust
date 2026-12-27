@@ -139,7 +139,8 @@ def main():
                 decoded = invoice['decoded']
                 print(f"operation  {operation}\namount     {decoded['amount_msat']/1000:g} sats\npays       {decoded['payee_pubkey']}\n"
                       f"expires    {decoded['expires_at']}\nhash       {decoded['payment_hash']}\ninvoice    {invoice['encoded_invoice']}")
-                if input('To approve this payment, type the first 8 characters of its hash: ').strip() == decoded['payment_hash'][:8]:
+                print('To approve this payment, type the first 8 characters of its hash: ', end='', flush=True)
+                if sys.stdin.readline().strip() == decoded['payment_hash'][:8]:
                     approved.append((operation, decoded['payment_hash']))
                 else:
                     print('not approved')

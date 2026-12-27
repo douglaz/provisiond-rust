@@ -30,10 +30,10 @@ SETTINGS = dict(PARAMETERS, onchain_floor_sats=25_000)
 
 class NodeWorkflow(Workflow):
     """The service with the regtest nodes in the place of the simulated rail."""
-    def __init__(self, h, network):
+    def __init__(self, h, network, parameters=SETTINGS, default_build=False):
         self.network = network
         self.service = network.folder/'service'
-        super().__init__(h, operator=True, parameters=SETTINGS)
+        super().__init__(h, operator=True, parameters=parameters, default_build=default_build)
 
     def api_env(self):
         env = super().api_env()
@@ -118,12 +118,14 @@ def agree(w):
             FROM provisiond.payments p JOIN provisiond.deposits d ON d.id=p.deposit_id
             JOIN provisiond.ledger_entries l ON l.id=p.ledger_entry_id AND l.amount_sats=p.amount_sats"""))}
         balance = net.operator.cli('channelbalance')
-        held = int(balance['local_balance']['sat'])+int(balance['unsettled_local_balance']['sat'])
-        return paid, ledger, held-w.opening
+        held = int(balance['local_balance']['msat'])+int(balance['unsettled_local_balance']['msat'])
+        # What the operator itself paid to a provider, with its routing fees.
+        spent = sum(int(p['value_msat'])+int(p['fee_msat']) for p in net.operator.cli('listpayments')['payments'])
+        return paid, ledger, held+spent-w.opening
 
     def equal():
         paid, ledger, gained = records()
-        return paid == ledger and gained == sum(sats for to, sats in paid.values() if to.startswith('lnbcrt'))
+        return paid == ledger and gained == 1000*sum(sats for to, sats in paid.values() if to.startswith('lnbcrt'))
     try:
         eventually(equal, 30)
     except AssertionError as error:
@@ -275,7 +277,7 @@ def restarts(w, net):
     # The operator's own AMP invoice settles with an index that LND shows for no invoice.
     own = net.operator.cli('addinvoice', '--amt=5000', '--amp')
     net.customer.cli('payinvoice', '--force', '--json', '--amp', own['payment_request'])
-    w.opening += 5_000
+    w.opening += 5_000_000
     d = w.deposit(t, 'after-amp')
     net.pay_invoice(d['lightning']['invoice'])
     w.credited(t, d, ('lightning', 50_000))
@@ -502,7 +504,7 @@ def run(args):
                 try:
                     h.versions.update(bitcoind=network.bitcoin('getnetworkinfo')['subversion'],
                                       lnd=network.operator.cli('getinfo')['version'].split()[0])
-                    w.opening = int(network.operator.cli('channelbalance')['local_balance']['sat'])
+                    w.opening = int(network.operator.cli('channelbalance')['local_balance']['msat'])
                     for name in selected:
                         w.case = 'regtest_'+name
                         started = time.monotonic()
