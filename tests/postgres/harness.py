@@ -224,14 +224,14 @@ class Harness:
                            max_connections=24, shared_buffers='32MB', wal_level='replica',
                            archive_mode='on', restart_after_crash='on', ports=self.ports[:3],bootstrap_readiness_seconds=60,postgres_stop_wait_seconds=60,bootstrap_command_seconds=180,
                            authentication='scram-sha-256 loopback only', standby_role='replicator')
-        if phase in ('checks','commits','regressions','corrections','core','workflow','default-workflow','w5','w6','w7','journey'):
+        if phase in ('checks','commits','regressions','corrections','core','workflow','default-workflow','w5','w6','w7','journey','regtest'):
             self.config['store'] = dict(read_pool=1,write_pool=1,statement_ms=1000,lock_ms=500,
                 idle_transaction_ms=1000,call_ms=2000,check_ms=3000,checkout_ms=250,
                 keepalive_idle_seconds=2,keepalive_interval_seconds=1,keepalive_count=2,
                 isolation='read committed',search_path='pg_catalog,fixture',stop_fixture_ms=1000,
                 transport='direct TCP; loopback proxy for faults; sslmode=disable')
             self.config['ports'].append(self.ports[3])
-        if phase in ('core','workflow','default-workflow','w5','w6','w7','journey'):
+        if phase in ('core','workflow','default-workflow','w5','w6','w7','journey','regtest'):
             self.config['engine']=dict(workers=3,write_pool=3,compatibility_read_pool=1,
                 startup_lock_outside_pool=True,startup_wait_ms=500,store_retry_ms=2000,stop_record_ms=1000,
                 startup_lock_keepalives=dict(idle_seconds=2,interval_seconds=1,count=2,profile_assignment="shared with pooled local values"),
@@ -696,7 +696,7 @@ tcp_keepalives_count = 2
                     command=['nix','develop','--command','python3',*sys.argv], commands=self.commands,
                     scenarios=self.results, events=observations, raw_evidence=str(self.root),
                     trace=dict(path=str(raw),sha256=hashlib.sha256(raw.read_bytes()).hexdigest()),
-                    external_provider_rail_evidence='independent durable W6 simulator evidence; no real effects' if self.phase=='w6' else 'simulator only; no real effects' if self.phase in ('core','workflow','default-workflow','journey') else 'not applicable: no external effects',
+                    external_provider_rail_evidence='independent durable W6 simulator evidence; no real effects' if self.phase=='w6' else 'regtest nodes on loopback; coins without value' if self.phase=='regtest' else 'simulator only; no real effects' if self.phase in ('core','workflow','default-workflow','journey') else 'not applicable: no external effects',
                     limitations=['local processes only; no separate-host durability or fencing proof',
                                  'no product recovery incidents; W6 simulator reconciliation only; no general meter or production alarms',
                                  'DB-10 full saturation: not run (W8)'])
@@ -713,9 +713,10 @@ tcp_keepalives_count = 2
 def main():
     from runner import DEFAULT_JOBS
     from journey import CASES as JOURNEY_CASES, TOOL_DEFECTS as JOURNEY_TOOL_DEFECTS
+    REGTEST_CASES = ['regtest_'+name for name in __import__('regtest_journey').CASES]
     ap=argparse.ArgumentParser()
-    ap.add_argument('--phase',choices=['w1','checks','commits','regressions','corrections','core','controls','workflow','default-workflow','w5','w6','w7','journey','all','iteration'],default='all')
-    ap.add_argument('--case',choices=list(JOURNEY_CASES)+__import__('w7').CASES+__import__('w6').CASES+__import__('w5').CASES+['journey_controls','w7_controls','w6_controls','w5_controls','w4_controls','session','transaction','runtime','cancelled','execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','partial_record','message_ack','check_message','deposit_cut','message_paused','message_cancelled','message_decided','message_stalled_trace','admission_latency','receiver_slow_exit','migrations','money','claims','generation','stops','external','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','surface','predispatch','startup','w4_create_replay','w4_concurrent_admission','w4_drop_reply','w4_atomic','w4_ack','w4_overload','w4_search_error','w4_verify_stop','w4_search_stop','w4_get_stop','w4_lock_dispatch','w4_query','w4_record','w4_default','w4_redaction','w4_halt','w4_forward','w4_live_stop','w4_price','w4_empty_data','w4_spend','w4_abandon','w4_unauth','w4_pacing','w4_token_pacing','w4_settlement','w4_watch_expiry','w4_enrolment_limits_expiry','w4_guards','w4_suspended_attach','w4_no_rate','w4_no_rate_absent','w4_stop_cost','w4_regressions','w4_reserve_record','w4_rate_record','w4_conversion_record','w4_offer_record','w4_underpayment','w4_overpayment','w4_operator_hiding','w4_api_startup','w4_api_idle','w4_api_checkout','w4_enrolment_retry','w4_api_commit','w4_observation','w4_preflight','w4_restart_error','w4_stop_error','w4_simulator','w4_expiry','w4_provider_refusal','w4_provider_ambiguity','w4_mixed_pacing','w4_read_deadline','w4_retention','w4_retention_scale','w4_retention_reads','w4_balance_snapshot','w4_pools_engine_periodic','w4_pools_engine_workers','w4_pools_api_write','w4_pools_api_read','w4_pools_api_served_write','w4_pools_api_served_read','w4_pools_housekeeping_lock','w4_listing_fresh','w4_listing_publication','w4_listing_stop','w4_listing_setting','w4_listing_pool_workers','w4_listing_pool_held'],help='select one case (required for journey)')
+    ap.add_argument('--phase',choices=['w1','checks','commits','regressions','corrections','core','controls','workflow','default-workflow','w5','w6','w7','journey','regtest','all','iteration'],default='all')
+    ap.add_argument('--case',choices=list(JOURNEY_CASES)+REGTEST_CASES+__import__('w7').CASES+__import__('w6').CASES+__import__('w5').CASES+['journey_controls','w7_controls','w6_controls','w5_controls','w4_controls','session','transaction','runtime','cancelled','execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','partial_record','message_ack','check_message','deposit_cut','message_paused','message_cancelled','message_decided','message_stalled_trace','admission_latency','receiver_slow_exit','migrations','money','claims','generation','stops','external','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','surface','predispatch','startup','w4_create_replay','w4_concurrent_admission','w4_drop_reply','w4_atomic','w4_ack','w4_overload','w4_search_error','w4_verify_stop','w4_search_stop','w4_get_stop','w4_lock_dispatch','w4_query','w4_record','w4_default','w4_redaction','w4_halt','w4_forward','w4_live_stop','w4_price','w4_empty_data','w4_spend','w4_abandon','w4_unauth','w4_pacing','w4_token_pacing','w4_settlement','w4_watch_expiry','w4_enrolment_limits_expiry','w4_guards','w4_suspended_attach','w4_no_rate','w4_no_rate_absent','w4_stop_cost','w4_regressions','w4_reserve_record','w4_rate_record','w4_conversion_record','w4_offer_record','w4_underpayment','w4_overpayment','w4_operator_hiding','w4_api_startup','w4_api_idle','w4_api_checkout','w4_enrolment_retry','w4_api_commit','w4_observation','w4_preflight','w4_restart_error','w4_stop_error','w4_simulator','w4_expiry','w4_provider_refusal','w4_provider_ambiguity','w4_mixed_pacing','w4_read_deadline','w4_retention','w4_retention_scale','w4_retention_reads','w4_balance_snapshot','w4_pools_engine_periodic','w4_pools_engine_workers','w4_pools_api_write','w4_pools_api_read','w4_pools_api_served_write','w4_pools_api_served_read','w4_pools_housekeeping_lock','w4_listing_fresh','w4_listing_publication','w4_listing_stop','w4_listing_setting','w4_listing_pool_workers','w4_listing_pool_held'],help='select one case (required for journey)')
     ap.add_argument('--defect', choices=[*JOURNEY_TOOL_DEFECTS,'execute_cancel','checkout','caller_sql','commit_setting','notices','notice_sticky','verify_cancel','generation','claim_guard','payment_atomic','claim_cancel','defer_cancel','licensing_stop','outcome_stop','replacement_outcome','deadline','lock_observers','surface','predispatch','startup_order','terminal_zero','terminal_capacity','loss_stop','queued_claim','queued_claim_pool','displaced_record','lock_record_reset','w4_atomic','w4_ack','w4_overload','w5_generation','w5_checkout','w5_blind_retry','w5_stop_reset','w5_observer_run','w6_blind_repeat','w6_non_exact','w6_release_timeout','w6_skip_startup','w6_one_channel','w6_incomplete_complete','w7_retry_reset','w7_lossless_restart','w7_no_ack','w7_supersession_inherits','w7_finite_guess'])
     ap.add_argument('--order',choices=list(__import__('w6').ORDERS),default='listed',help='order in which the W6 cases start')
     ap.add_argument('--jobs',type=int,default=DEFAULT_JOBS,help='global isolated worker bound (default: 6)')
@@ -728,6 +729,7 @@ def main():
         'w6':set(__import__('w6').CASES),
         'w7':set(__import__('w7').CASES),
         'journey':set(JOURNEY_CASES),
+        'regtest':set(REGTEST_CASES),
         'controls':{'w4_controls','w5_controls','w6_controls','w7_controls','journey_controls'},
         'workflow':{'w4_create_replay','w4_concurrent_admission','w4_drop_reply','w4_atomic','w4_ack','w4_overload','w4_search_error','w4_verify_stop','w4_search_stop','w4_get_stop','w4_lock_dispatch','w4_query','w4_record','w4_default','w4_redaction','w4_halt','w4_forward','w4_live_stop','w4_price','w4_empty_data','w4_spend','w4_abandon','w4_unauth','w4_pacing','w4_token_pacing','w4_settlement','w4_watch_expiry','w4_enrolment_limits_expiry','w4_guards','w4_suspended_attach','w4_no_rate','w4_no_rate_absent','w4_stop_cost','w4_regressions','w4_reserve_record','w4_rate_record','w4_conversion_record','w4_offer_record','w4_underpayment','w4_overpayment','w4_operator_hiding','w4_api_startup','w4_api_idle','w4_api_checkout','w4_enrolment_retry','w4_api_commit','w4_observation','w4_preflight','w4_restart_error','w4_stop_error','w4_simulator','w4_expiry','w4_provider_refusal','w4_provider_ambiguity','w4_mixed_pacing','w4_read_deadline','w4_retention','w4_retention_scale','w4_retention_reads','w4_balance_snapshot','w4_pools_engine_periodic','w4_pools_engine_workers','w4_pools_api_write','w4_pools_api_read','w4_pools_api_served_write','w4_pools_api_served_read','w4_pools_housekeeping_lock','w4_listing_fresh','w4_listing_publication','w4_listing_stop','w4_listing_setting','w4_listing_pool_workers','w4_listing_pool_held'},
         'checks':{'receiver_slow_exit'},
@@ -780,6 +782,10 @@ def main():
     cap_check()
     if args.phase == 'journey' or journey_controls:
         from journey import run
+        return run(args)
+    # Real nodes, in no other suite: they need the node programs and a minute of their own.
+    if args.phase == 'regtest':
+        from regtest_journey import run
         return run(args)
     if args.phase in ('all','iteration'):
         return dispatch(args)
