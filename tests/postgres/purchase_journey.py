@@ -3,6 +3,7 @@
 The release binaries, PostgreSQL, the nodes of tools/regtest/network.py and the virtual machine of
 tools/regtest/provider.py. Every case ends with `four_records`: the ledger, the operator's node, the provider's
 own database and the hypervisor's list of machines agree, and the solvency check has read the real balances."""
+from collections import Counter
 import json
 import re
 from subprocess import PIPE, STDOUT, Popen, run as command
@@ -304,6 +305,25 @@ def unpaid(w):
     assert w.lnvps.sql(f'SELECT id FROM vm WHERE id={int(vm)}') == [] and 'VM'+vm not in w.lnvps.machines()
 
 
+def shorten(h):
+    """The engine polls for ten minutes while an invoice runs out. A record of a pass keeps what happened, what
+    failed, and how many acknowledged transactions it leaves out: written out, they take 70 MB."""
+    left_out = Counter()
+
+    def told(event):
+        kind = event.get('event')
+        routine = (kind in ('generation_checked', 'commit_possible_dispatch', 'commit_owner_completed')
+                   or kind == 'commit_classified' and event['outcome'] == 'acknowledged'
+                   or kind == 'protocol_response' and event['tag'] in 'CZ')
+        left_out[kind] += routine
+        return not routine
+    h.events[:] = filter(told, h.events)
+    for event in h.events:
+        if event['event'] == 'application_trace':
+            event['events'] = list(filter(told, event['events']))
+    h.event('routine_events_left_out', counts=dict(+left_out))
+
+
 CASES = dict(whole=whole, credit=credit, crash=crash, outage=outage, unpaid=unpaid)
 
 
@@ -359,6 +379,8 @@ def run(args):
                 provider.stop()
             if not h.cleanup():
                 status = 'fail'
+            if status == 'pass':
+                shorten(h)
             manifest = json.dumps(h.manifest(status), indent=2)+'\n'
             (h.root/'manifest.json').write_text(manifest)
             if args.evidence:
