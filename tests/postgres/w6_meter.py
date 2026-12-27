@@ -328,6 +328,8 @@ def gone_observation(w):
         w.start_engine()
         names = ('delete', 'crash', 'sweep', 'terminated')
         sales = {name: buy(w, 'gone-' + name) for name in names}
+        # The sale paid for the first unit. A machine that is gone within it owes nothing more.
+        eventually(lambda: all(usage(operation_state(w, op)) for _, op, _ in sales.values()))
         for name in names[:3]:
             tenant, op, machine = sales[name]
             hold.touch()
