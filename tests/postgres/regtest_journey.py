@@ -118,7 +118,7 @@ def agree(w):
             FROM provisiond.payments p JOIN provisiond.deposits d ON d.id=p.deposit_id
             JOIN provisiond.ledger_entries l ON l.id=p.ledger_entry_id AND l.amount_sats=p.amount_sats"""))}
         balance = net.operator.cli('channelbalance')
-        held = int(balance['local_balance']['msat'])+int(balance['unsettled_local_balance']['msat'])
+        held = int(balance['local_balance']['msat'])+int(balance['unsettled_remote_balance']['msat'])
         # What the operator itself paid to a provider, with its routing fees.
         spent = sum(int(p['value_msat'])+int(p['fee_msat']) for p in net.operator.cli('listpayments')['payments'])
         return paid, ledger, held+spent-w.opening
@@ -346,18 +346,41 @@ def unreachable(w, net):
     w.credited(t, again, ('lightning', 50_000))
 
 
+def in_flight(w, net, held, nodes):
+    """LDG-53: at face value, money on its way in is not held yet, and money on its way out still is."""
+    w.restart_api(dict(SETTINGS, spend_limit=10**12, channel_balance_treatment='face_value'))
+    eventually(lambda: held() == nodes())
+    before, channel = held(), nodes()[0]
+    for payer, payee in ((net.customer, net.operator), (net.operator, net.customer)):
+        hash = hashlib.sha256(os.urandom(32)).hexdigest()
+        invoice = payee.cli('addholdinvoice', hash, '--amt=30000')['payment_request']
+        with ThreadPoolExecutor(1) as pool:
+            paying = pool.submit(not_paid, '', payer.cli, 'payinvoice', '--force', '--json', '--timeout=60s', invoice)
+            try:
+                eventually(lambda: payee.cli('lookupinvoice', hash)['state'] == 'ACCEPTED')
+                assert (nodes()[0] < channel) == (payer is net.operator), 'the payment is not in flight'
+                now = w.h.sql('SELECT clock_timestamp()')
+                eventually(lambda: w.h.sql(f"SELECT read_at>'{now}' FROM provisiond.holdings_observation") == 't')
+                assert held() == before, (payer.name, held(), before)
+            finally:
+                payee.cli('cancelinvoice', hash)
+            paying.result()
+        eventually(lambda: nodes()[0] == channel)
+
+
 def halt(w, net):
     """LDG-20/40/53, CNF-311: the engine's own halt, from the real holdings, cancels at the node."""
     t = w.enrol()
     lost, raced, unpaid = (w.deposit(t, key) for key in ('lost', 'raced', 'unpaid'))
     # The node lost this invoice. It is the oldest, and must not keep the others from their cancellation.
     w.h.sql(f"UPDATE provisiond.deposits SET payment_hash=repeat('1',64) WHERE id='{lost['id']}'")
-    w.restart_api(dict(SETTINGS, spend_limit=10**12, channel_balance_treatment='exclude_encumbered'))
     held = lambda: tuple(map(int, w.h.sql(
         'SELECT channel_sats,onchain_sats FROM provisiond.holdings_observation WHERE singleton').split('|')))
     nodes = lambda: (int(net.operator.cli('channelbalance')['local_balance']['sat']),
                      int(net.operator.cli('walletbalance')['confirmed_balance'])
                      + round(net.bitcoin('getbalance', '*', DEPTH, wallet='deposits')*1e8))
+    in_flight(w, net, held, nodes)
+    w.restart_api(dict(SETTINGS, spend_limit=10**12, channel_balance_treatment='exclude_encumbered'))
     eventually(lambda: held() == nodes())
     # A provider bill that all of it cannot cover.
     bill = dict(kind='invoice', currency='USD', amount_minor=sum(held()), provider_ref='regtest', billing_period='2026-10',
