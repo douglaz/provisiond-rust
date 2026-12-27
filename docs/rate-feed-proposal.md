@@ -80,9 +80,21 @@ Five gives an odd count, and the quorum still holds with two sources out. If few
 candidates are confirmed, this proposal is amended before sign-off, with a confirmed replacement
 or a smaller set whose quorum and tolerance are restated. Aggregators and price
 indexes (for example, index APIs that average venues) are excluded: they share upstream feeds
-with the venues above, so counting one as a separate source would break independence. A
-cross-rate (BTC/USD times a USD/EUR reference) is also excluded. It would add a second rate and
-its own staleness to every observation.
+with the venues above, so counting one as a separate source would break independence.
+
+**Reserve route: BTC/USD converted to EUR.** If too few BTC/EUR venues permit this use, a pass can take
+BTC/USD prices and convert them with the European Central Bank's euro reference rate. It widens the
+choice of venues, and the ECB allows free use when it is named as the source. In one read on
+2026-12-27, Gemini's BTC/USD at 49,188 and the reference rate of 1.0695 from 2026-12-24 gave EUR 45,992,
+0.04% from Kraken's book. One read on a quiet Sunday shows that it works, not how far it can drift.
+
+It is the reserve and not the first choice for three reasons:
+
+- The reference rate is published once per working day, so over a weekend or a holiday it is days old.
+  It needs an age limit of its own, and an extra margin for the euro's movement in between.
+- Every converted price would share that one rate. LDG-58 counts sources as independent only without a
+  shared upstream feed, so this route needs a specification change first.
+- It does not settle the terms of use: a venue's terms cover its BTC/USD data as well.
 
 A first pilot does not wait for this. Offers priced in BTC need no rate, and the capped internal pilot
 uses the provider's own rate (OVR-20).
