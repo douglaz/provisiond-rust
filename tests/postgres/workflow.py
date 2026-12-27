@@ -3,6 +3,7 @@ import concurrent.futures
 import hashlib
 from http.client import HTTPConnection
 import json
+import os
 import re
 from pathlib import Path
 import socket
@@ -208,7 +209,9 @@ class Workflow:
             h.sql("INSERT INTO provisiond.offer_listings VALUES('%s','%s',clock_timestamp())"%(account,json.dumps([self.offer])))
         h.sql("INSERT INTO provisiond.rates VALUES('USD','%s',true)"%json.dumps(self.rate))
         # LDG-40: a check has counted. Only a case that enables the check, or that needs an old one, moves it.
-        h.sql("UPDATE provisiond.funding_health SET solvency_checked_at=clock_timestamp()")
+        # The old build of the W7 controls has no such rule and no such column.
+        if os.environ.get('PROVISIOND_HARNESS_BUILD_VARIANT')!='candidate':
+            h.sql("UPDATE provisiond.funding_health SET solvency_checked_at=clock_timestamp()")
         self.provider=self.simulator('provider',5)
         self.rail=self.simulator('rail',6)
         if holdings_sats is not None:
