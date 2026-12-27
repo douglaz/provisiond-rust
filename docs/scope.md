@@ -94,7 +94,9 @@ profile enables the holdings check. The API funding side reads the rail's local 
 balances and watch-only outputs, at the simulator or at the regtest nodes. A computed shortfall sets the stored halt. Unavailable holdings
 raise an alarm and preserve the stored verdict. The check includes LDG-76's forward stress term
 for each account declared `bitcoin_direct`. Only a complete passing check on current holdings
-lifts the halt. See [D-133](decisions.md#d-133-observed-holdings-for-the-local-solvency-check)
+lifts the halt. Each counted check stores its time. Once that is older than the stated greatest age, deposits,
+creates and extensions are refused until a check counts again, and nothing else changes
+([D-139](decisions.md#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage)). See [D-133](decisions.md#d-133-observed-holdings-for-the-local-solvency-check)
 and [D-124](decisions.md#d-124-allowed-repeats-and-the-forward-stress-term).
 The simulator listing and create gate require a billing unit, traffic bound and cancellation
 bound from the offer or descriptor. The LNVPS driver reports calendar-month units under PRV-51.
@@ -436,8 +438,10 @@ settlement and the eligible seed still commit; runway re-derivation stops and th
 runway/rate/protection fields stay null until a rate returns, when the engine derives the date. A machine
 whose date has passed is cancelled ([D-127](decisions.md#d-127-the-end-of-a-runway)). The engine derives every
 live machine's date again on a stated interval, so it follows the rate. The rate comes from a window over
-accepted observations, and an outage has a start, an end and a bound that cancels
-([D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate)). The only source is a simulator in test
+accepted observations, each no older than its oldest counted quote allows. An outage has a start, also when the
+history holds none, an end and a bound that cancels every machine but a pay-first one
+([D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate),
+[D-139](decisions.md#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage)). The only source is a simulator in test
 builds. An ordinary build has no source, so it has no rate and sells nothing in a billed currency.
 
 `tests/postgres/workflow.py` owns the disclosed local parameter fixture: activation 100 sats, a 3600 s

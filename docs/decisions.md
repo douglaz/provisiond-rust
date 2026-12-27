@@ -8642,9 +8642,8 @@ test builds. A build with no source has no rate and sells nothing.
   budget is unchanged. The next pass is one cadence after the newest `observed_at`, also after a restart.
 - **The accepting write.** It takes the currency's advisory lock, sets `accepted_at` to the later of the
   clock and the previous row's, takes the next `acceptance_order` and stamps the verdict. A tie or a
-  clock that steps back is therefore ordered by `acceptance_order`. `observed_at` is when the pass
-  began to read, so the age of a source's quote adds to the staleness bound of the row. That age is
-  measured on the engine's clock when the last answer arrives; a quote dated later is excluded.
+  clock that steps back is therefore ordered by `acceptance_order`. `observed_at` and the stamped bound
+  follow [D-139](#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage).
 - **Closing outages.** If the new row gives a rate, the same transaction locks the currency's open
   `rate_outage` rows in id order, then reads the marks in a later statement and closes each row at
   the later of `accepted_at` and the mark, or at a scheduled end. A meter tick locks its machine's
@@ -8673,9 +8672,9 @@ test builds. A build with no source has no rate and sells nothing.
   later, and every row inside the window. With no such row, nothing is deleted.
 - **Re-derivation.** The engine derives a date again when it is half the stated interval old, so it is
   never older than the interval. One machine per transaction, under its tenant's lock.
-- **Readings taken where the text is open.** With no row at all for a currency the outage has no
-  start, so no deadline: nothing is cancelled and an alarm asks for a person. A pay-first machine
-  is paid for its whole period at an accepted conversion, so the bound does not reach it.
+- **Readings taken where the text was open** are now rules: an outage with no start in history
+  (D-139 replaces the reading that it has no deadline), and the pay-first machine that the bound does not
+  reach.
 
 ### D-131. The credential boundary in the code
 
@@ -8784,7 +8783,7 @@ deadline is unavailable. The engine records an unavailable-input alarm and prese
 stored verdict under LDG-40. A computed shortfall starts a halt. A complete passing check
 on current holdings lifts it. The billing read derives coverage using the same
 fresh observation. The engine checks on its existing resolution loop. The transport
-deadline bounds the age of the input. The check's cadence remains open in `pv-rkf3`.
+deadline bounds the age of the input, and D-139 the age of the verdict.
 
 A payment is credited as soon as it is seen, up to a second before the next reading of the
 holdings can include it. A shortfall that the credits since the reading explain therefore
@@ -8942,3 +8941,43 @@ and the engine, and a separate payer's folder.
   An invoice can be paid until its last moment, and the last ordinary read is up to 100 ms before that. A failed read
   is repeated until one succeeds. On-chain addresses and invoices that expired while no process ran are not asked for again:
   the watch stays bounded by the expiry. The real nodes report a settlement whenever it happens (D-135).
+
+### D-139. Ages of a price and of the solvency check, and the start of every outage
+
+**LDG-20/40/59/64, STO-27/37/49/54, OPS-39/41, API-7, OVR-19, WIR-9a/11/15/30** at the pin `e26e310`
+(ADR-0061, ADR-0062). Migration 0024, a contract step.
+
+- **When a pass read its sources.** `observed_at` is the store's clock once the last source has answered.
+  D-130 took it before the first. A quote given while the pass reads is then not later than the pass, and
+  taking it later lengthens nothing: the stamp is the bound less the age that the oldest counted quote has
+  at that instant. A source on another clock that runs ahead of the store's does not count.
+- **A stamp of zero** is stored where that quote was in its last second. The row then gives no rate. It
+  still counts in the windows of later passes, like any accepted observation.
+- **One computation of the start.** `machine_outage_start` in the store is read through `outage_deadlines` by
+  the machine view, the sweep, the worker's fence transaction and the alarm. The history's start comes
+  first. Without one it is the machine's earliest `rate_outage` row that begins at or after the end of its last
+  `usage_debit`, or else its mark. The meter opens its row at that same mark. A machine priced in BTC never needs a
+  rate (LDG-4), so it has no start.
+- **"No later `usage_debit`" is taken literally.** An increment that rounds to no satoshi leaves no debit.
+  If the history is lost soon after an outage that ended, and the machine has not been charged a whole satoshi since,
+  the start is that of the ended outage and the deadline comes earlier. The window is the time that one satoshi takes.
+- **No start and pruning.** While no row of a currency gives a rate and none ever did, none is pruned.
+- **Which checks count.** A check that used a pair of balances not used before, whether or not its result is
+  complete. Its time is the store's clock from before the first of the two reads, so before every row that
+  the check reads. A check on a pair used before computes the verdict again and moves no time. Not counted: a check
+  without both balances, and one whose shortfall is explained by payments credited since the reading (D-133). The latter
+  reached no verdict, and the next reading decides a second later. If it recurs past the greatest age, sales stop, which is
+  the safe side.
+- **The verdict and its age** come from `solvency_verdict`, in the statement that reads the rest of a purchase's
+  tail. That statement follows the tenant's lock, and under `READ COMMITTED` its snapshot is its own. The age is
+  taken at the statement's start, so a wait for the lock is in it. A time later than that has no known age
+  and is refused like a null one.
+- **A deployment without the check** (`channel_balance_treatment` absent) sells nothing and mints no deposit:
+  no check ever counts there. The specification has no exemption. The first walk of [regtest](regtest.md) therefore starts
+  an engine as well.
+- **The alarm** `solvency_check_stale` is written while the gate is closed. LDG-40 asks for none; without it an
+  operator would learn of stopped sales from customers.
+- **Not covered here.** The model of these rules (`Rate`, `Admission`, `Fence`) is not vendored in `lean/`, whose
+  sources did not change with the pin. A stopped machine that is reported running again is not metered again in this
+  build, so the re-entry clause of CNF-184 has nothing to run on. Extending a pay-first machine stays
+  `unsupported` (D-128) with or without a rate.

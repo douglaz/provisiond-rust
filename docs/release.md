@@ -415,8 +415,8 @@ Before this procedure, or any start of a component, uses a database that a build
    key after an uncertain reply; after 503 overloaded they obey retry_after_ms and Retry-After
    with bounded attempts. No receipt is created by a checkout refusal.
 
-7. **Apply the rollback rule.** The runtime binaries accept schema range `22..=22`, shared-row
-   semantics 5, contract steps 1–5, 9–11, 14–16, 18 and 20, and rollback floor 5. The migrator also accepts
+7. **Apply the rollback rule.** The runtime binaries accept schema range `24..=24`, shared-row
+   semantics 5, contract steps 1–5, 9–11, 14–16, 18, 20 and 24, and rollback floor 5. The migrator also accepts
    exact historical prefixes. Versions 1 through 5 are conservatively marked contract with floor
    equal to their semantics. The initial about_to_order_at release prohibits earlier
    claimers; legacy running backfills mean potentially dispatched, never proof of no dispatch.
@@ -443,6 +443,13 @@ Before this procedure, or any start of a component, uses a database that a build
    that only fixtures filled (D-130). It is a contract step: earlier binaries refuse it. The engine's
    parameters file must state `rederivation_seconds` and `rates` before the new engine starts
    ([runbook](runbook.md#the-exchange-rate)). A currency without a retained observation has no rate.
+   Schema 24 gives every outage a start and stores the time of the last counted solvency check (D-139). It is a
+   contract step: earlier binaries refuse it. An earlier engine would write no check time and stamp quotes with the
+   whole bound. The parameters file must state `solvency_check_age_seconds` before the new API and engine start.
+   After the upgrade no check has counted yet, so deposits, creates and extensions are refused with
+   `solvency_check_stale` until the engine's first check, some seconds after its start.
+   **Before the upgrade**, read `rate_conditions`: a currency listed with `started_at` null had no deadline until now and
+   gets one that may already be past, and then its machines are cancelled when the engine starts. Restore a rate first.
    Before a rollback, check that the older release's runtime is still rooted and present (step 1):
    `ldd` on its binaries must print no `not found`.
    Rollback uses an older binary against the

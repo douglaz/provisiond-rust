@@ -476,14 +476,15 @@ the next pass, is a new episode with a new `episode_id`.
 | `provider_credit_or_saved_method` | The provider account has a saved payment method, or provider credit set to apply automatically. The worker refused to invoice. | Remove the saved method or turn off automatic credit at the provider. Then resolve the order (usually `absent` or `abandoned`). |
 | `paid_undelivered_past_expiry` | The order's invoice is confirmed paid, the latest paid expiry the provider recorded for its machine (`details.paid_expiry`, even if shorter than an earlier one) has passed, and no delivery was observed while its paid period ran. A delivery counts whether or not the invoice was payable. An expiry that is not an RFC 3339 instant (`infinity`, a bare date) is ignored. | Resolve the create from the provider's record. Reconcile the payment and cost against the retained pay-first order. Record any separate provider credit note under its own reference. |
 | `payables_headroom_shortfall` | Held satoshis are below customer balances, what is owed to providers and the forward stress term. `details` has both numbers and any omitted currencies. The same transaction halts new deposits, creates and extensions. Unsettled invoices on unexpired deposits are cancelled. On-chain credits can still increase the float. A shortfall that only payments credited since the last holdings read explain starts no halt: the next read decides. | Pull the lever on accounts that buy. Reconcile invoices and payments against the billing read and check the holdings on each rail. A [complete](#read-provider-billing) passing check lifts the halt. |
-| `holdings_unavailable` | At least one funding-side holding read failed or the pair is beyond the transport deadline. The stored verdict stays in force. | Check the API funding watcher and restore both read-only endpoints. A complete passing check lifts an existing halt. |
+| `holdings_unavailable` | At least one funding-side holding read failed or the pair is beyond the transport deadline. The stored verdict stays in force. | Check the API funding watcher and restore both read-only endpoints. A complete passing check lifts an existing halt. Once the last counted check is older than `solvency_check_age_seconds`, `solvency_check_stale` follows and sales stop. |
+| `solvency_check_stale` | No solvency check has counted for longer than `solvency_check_age_seconds` (LDG-40), or none has yet. `details` has `checked_at`, `null` if there never was one, and `max_age_seconds`. New deposits, creates and extensions are refused with the gate `solvency_check_stale`. This is no halt: invoices stay payable and are credited, metering, deletions and cancellations go on. | Look for `holdings_unavailable` first, and restore the balance reads. Otherwise check that the engine runs and how long a resolution pass takes (`resolution_sweep_complete`). Sales resume by themselves at the next counted check. If the alarm comes and goes, the parameter is too short: see [the solvency check](#the-solvency-check). In a profile without `channel_balance_treatment` no check runs, and the alarm stays. |
 | `ledger_audit_mismatch` | The ledger audit found a mismatch and latched spending admission and balance reads off (LDG-70). A create admitted before the mismatch can still reach the provider's order call. | Pull the lever on every account that buys before collecting evidence, so a create already queued is refused at its next claim. Do not restart to clear the latch: it persists. Keep the database, collect the audit output, and escalate. Repair is an offline operator task. |
 | `spend_window_ceiling` | A pay-first invoice was refused because it would cross the UTC day or month ceiling (`details.reason`). | Nothing was paid. Decide whether the order should proceed in the next window or be resolved `abandoned`. Change a ceiling only by a reviewed configuration change. |
 | `unowned_provider_key` | A complete account pass found a temporary key the store binds to no operation (`details.provider_account`, `details.registration`, `details.tag`, `details.fingerprint`): a tag alone, a fingerprint-only provider, a lost registration reply or a pruned operation row. The sweep never deletes it. | Check whether the key is still needed, for example by a live machine or an operator. Remove it at the provider by hand if it is not; the episode clears at the next complete pass that no longer lists it. |
 | `meter_late` | The usage meter of an account's machines is more than one cadence behind an increment that fell due (LDG-37). `details` has the account, its `cadence_seconds`, how many machines were behind and the oldest due time. Usage is not lost: the next pass charges the whole span, up to each machine's commitment. Past the commitment the cost is ours. An engine that was stopped for longer than two cadences writes this when it starts. | After a planned stop, none. Otherwise check that the engine runs and its passes complete (`meter_pass_complete`), then the database load. If it comes back, state a longer cadence. See [Metering cadence](#metering-cadence). |
-| `rate_outage` | A billing currency has no rate (LDG-64). `details` has the currency, when the outage started, how many machines are priced in it and the earliest `deadline`. Customers are charged nothing in that time and we carry the provider's cost. Sales and extensions in the currency are refused. At the deadline every one of those machines is cancelled and its disk destroyed. A `started_at` of `null` means the store holds no observation of that currency: there is no deadline and nothing will be cancelled until a person acts. | Find why no pass accepts: see [The exchange rate](#the-exchange-rate). With no source configured this alarm is expected, and it is written once. Act before the deadline. |
+| `rate_outage` | A billing currency has no rate (LDG-64). `details` has the currency, when the outage started, how many machines are priced in it and the earliest `deadline`. Customers are charged nothing in that time and we carry the provider's cost. Sales and extensions in the currency are refused. At the deadline every one of those machines is cancelled and its disk destroyed. A `started_at` of `null` means the store holds no observation that ever gave a rate, as after a loss of history. Each machine's outage then counts from the time it was last charged through, so **the deadlines hold all the same** and each machine has its own. Machines sold for a prepaid term are not in the count and are not cancelled. | Find why no pass accepts: see [The exchange rate](#the-exchange-rate). With no source configured this alarm is expected, and it is written once. Act before the deadline. |
 | `subject_skipped` | One account, machine, operation or currency has data that a periodic pass cannot process, so the pass goes on without it. `details` has the pass, the subject and the error. The pass tries again each time; the alarm clears when it works or the subject is gone. Until then that subject is behind: `metering` is not charged, `exhausted` and `outage_bound` are not cancelled, `runway` has old dates, `offers` keeps the old listing. | Find the record or the provider's reply and correct it at its source. For a machine that is not charged or not cancelled, act before its paid time ends: the provider goes on billing. |
-| `rate_source_excluded` | One source was left out of three or more passes in a row (LDG-60). `details` has the source, the currency, the first pass's time, the count, and the last reason: `silent` (no usable answer), `stale` (its price is older than the bound, or dated in the future) or `deviating` (outside the band around the median). | Compare the source with the others. The source set can only be changed in the configuration, with a restart. It clears when the source counts again. |
+| `rate_source_excluded` | One source was left out of three or more passes in a row (LDG-60). `details` has the source, the currency, the first pass's time, the count, and the last reason: `silent` (no usable answer), `stale` (its price has reached the bound, is dated in the future or has no time) or `deviating` (outside the band around the median). | Compare the source with the others. The source set can only be changed in the configuration, with a restart. It clears when the source counts again. |
 | `provider_credential_refused` | The provider refused the credential this account uses (`details.provider_account`). One line for each account configured with it. The engine sends nothing more on them. It is not an episode: each refusal writes its own line, with its own `episode_id`. | [Replace the credential](#replace-a-refused-provider-credential). |
 | `unrecorded_provider_resource` | A complete account pass listed a billable machine that no `machines` row records (`details.provider_account`, `details.external_id`). It is never auto-attached. | Identify the machine at the provider. Attach it to a tenant only as an operator action, or delete it at the provider; the episode clears when a complete pass no longer lists it unrecorded. |
 
@@ -524,14 +525,14 @@ is missing. None has a default.
 | `rederivation_seconds` | The longest a live machine's `runway_until` may go without being worked out again (PRV-13e). Give the [recovery](recovery.md) commands the same number as `PROVISIOND_RECOVERY_INTERVAL_SECONDS`: it is the length of the grace after a restore. | A longer interval reacts later to a rising rate, so more of a machine's reservation can be spent before it is cancelled |
 | `rates.sources` | The fixed source set (LDG-61): an odd number, three or more, or none | |
 | `rates.cadence_seconds` | Time between passes. A window must hold at least three of them. | |
-| `rates.staleness_seconds` | How old a source's price may be to count, and how long an accepted observation gives a rate (LDG-59) | Applies to observations accepted from then on. A longer bound does not bring an ended rate back. |
+| `rates.staleness_seconds` | The age at which a source's price no longer counts, from the source's own time for it. An accepted observation gives a rate until its oldest counted price reaches that age (LDG-59). State at least the usual age of a price when it is read, plus the time between passes, plus the passes that may fail in a row: with prices up to 60 seconds old, a pass every 60 seconds and two failures, 240. | Applies to observations accepted from then on. A longer bound does not bring an ended rate back. |
 | `rates.deviation_band_bps` | How far from the median a source may be, in hundredths of a percent (LDG-60) | |
 | `rates.currencies.<code>.window_seconds` | The length of the window (LDG-58) | Takes effect at the next accepting pass. A larger one never ends an outage by itself. |
 | `rates.currencies.<code>.quorum` | How many sources must remain, three or more | |
 | `rates.currencies.<code>.minor_scale`, `haircut_bps` | The currency's decimal places, and the conversion margin stored with each observation (LDG-4) | |
 
 How long an outage may last is `max_rate_outage_seconds` in each provider account's descriptor. Customers
-see it in every offer. All accounts must state the same value or the engine refuses to start. A new value
+see it in every offer, except one sold for a prepaid term, which says `null` because no outage cancels it. All accounts must state the same value or the engine refuses to start. A new value
 moves the deadline of an outage already running, so lowering it can cancel machines at once.
 
 Change this value, and any part of a descriptor that sets a price such as `margin_bps`, with the API and the
@@ -542,7 +543,7 @@ What the rate is, and when each machine would be cancelled:
 
 ```sql
 SELECT currency, available, value FROM provisiond.current_rates;
-SELECT accepted_at, observed_at, source, rate_num, rate_den, window_rate_num, window_rate_den
+SELECT accepted_at, observed_at, staleness_bound_seconds, source, rate_num, rate_den, window_rate_num, window_rate_den
 FROM provisiond.rate_observations WHERE currency = 'USD' ORDER BY acceptance_order DESC LIMIT 5;
 SELECT machine_id, deadline FROM provisiond.outage_deadlines ORDER BY deadline;
 SELECT currency, source, reason, passes, since FROM provisiond.rate_source_exclusions;
@@ -555,17 +556,31 @@ Never write to `provisiond.rate_observations`. Its rows decide what past time wa
 The five limits and the override of [operator ceilings](#operator-ceilings) are in the local parameters
 file, with `destroyed_limit`. Restart the API after changing one.
 
+### The solvency check
+
 Set `channel_balance_treatment` to `exclude_encumbered` or `face_value` in the local parameters
 file to enable the rail-backed solvency check. Each enabled profile must choose a treatment.
 `face_value` includes what the node has in payments that it is still sending, and can show coverage
 when the funds are unavailable for immediate use. `exclude_encumbered` leaves that part out. Neither
 counts a payment that is still arriving.
 Both include watch-only outputs at or above `confirmation_depth`. The old `held_sats` input
-is refused at startup. The API and engine both read the setting on startup. Profiles without
-the check continue to report an incomplete holding and preserve any stored halt.
+is refused at startup. The API and engine both read the setting on startup. A profile without
+the check reports an incomplete holding, preserves any stored halt and sells nothing.
+
+`solvency_check_age_seconds` is the greatest age of the last counted check at which a deposit, a create or an
+extension is still accepted (LDG-40). It is required, in whole seconds, and has no default. Restart both processes
+after changing it. A check runs a second after each resolution pass and uses balances up to two seconds old,
+so the age in normal operation is a few seconds plus the length of a pass. The pass waits for each provider's
+replies: take the longest time between two `resolution_sweep_complete` events, slow providers included, and state several
+times that. If every check takes longer than the parameter, sales never resume. A long value sells for that
+much longer after the balances can no longer be read. The time of the last counted check:
+
+```sql
+SELECT solvency_halt, solvency_checked_at, clock_timestamp() - solvency_checked_at AS age FROM provisiond.funding_health;
+```
 
 A solvency refusal is `503 halted` with `details.gate: "solvency"` on deposit creation, machine
-creation and runway extension. Cancellation and deletion are still available. A destination
+creation and runway extension, or `"solvency_check_stale"` when the last check is too old. Cancellation and deletion are still available. A destination
 already issued on-chain remains payable. The deposit view reports both the gate and whether
 its unsettled Lightning invoice was cancelled. See [D-133](decisions.md#d-133-observed-holdings-for-the-local-solvency-check).
 
