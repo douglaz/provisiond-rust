@@ -8308,9 +8308,9 @@ single attempts.
 ### D-121. Metering and runway arithmetic run in the compiled Lean guard
 
 The rounding-credit step of
-[LDG-38](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L684)
+[LDG-38](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L684)
 and the runway derivation of
-[LDG-33](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L369),
+[LDG-33](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L369),
 with OPS-41's abort date, are evaluated by the specification's own Lean definitions,
 `Provisiond.Meter` and `Provisiond.Runway`, compiled into the service. They replace the same
 arithmetic written in SQL. The specification formalizes both; it does not say how an
@@ -8408,7 +8408,7 @@ versions and tested boundaries.
 
 ### D-123. Native usage costs keep their exact partition
 
-[LDG-31](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L280)
+[LDG-31](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L280)
 partitions a single increment's native cost in proportion to the satoshi debit actually covered.
 At a small conversion rate the native cost can exceed `bigint` while the satoshi debit fits the
 reservation. Migration 18 widens the internal native amounts in `ledger_entries` and
@@ -8432,7 +8432,7 @@ the corrected native-cost run and the migration case.
 ### D-124. Allowed repeats and the forward stress term
 
 **OPS-12, ADR-0059 and CNF-32.** The pinned
-[OPS-12](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/03-operation-lifecycle.md#L336)
+[OPS-12](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/03-operation-lifecycle.md#L336)
 lets the system repeat two requests after a lost reply. The mutation paths were read against that
 closed list:
 
@@ -8450,7 +8450,7 @@ a power call. This prototype can send neither, so the item stays partial.
 
 **LDG-76, OVR-19, ADR-0060 and CNF-311.** This replaces D-122's rule that only an empty deployment
 can clear a halt. `payables::coverage` adds
-[LDG-76](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L2260)'s
+[LDG-76](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L2324)'s
 term for each account whose descriptor holds `bitcoin_direct: true`, from the same snapshot as the
 payables. Amounts are checked 128-bit integers, rounded up once per part. An overflow makes the
 check incomplete and requires more than any held amount.
@@ -8501,11 +8501,11 @@ early. In the third the check did not run.
 
 | Input | Before | Now |
 |---|---|---|
-| Margin of an existing machine or an unsettled create | Only the accepted margin counted. The margin is configuration ([LDG-24](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1929)), and `Transaction::exit_increment` meters at the account's current one. A margin lowered after the sale was missed once the listing no longer named the currency. | The lower of the accepted and the account's current margin. |
+| Margin of an existing machine or an unsettled create | Only the accepted margin counted. The margin is configuration ([LDG-24](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L1993)), and `Transaction::exit_increment` meters at the account's current one. A margin lowered after the sale was missed once the listing no longer named the currency. | The lower of the accepted and the account's current margin. |
 | Haircut of a pay-first account | The current rate's haircut was taken as cover. D-109 sells these offers at their own conversion, which has none. | Zero for that account. |
-| A stored offer without a readable currency | The facts could not be read, the alarm pass failed, and no shortfall could start a halt. | The offer is skipped and the check is incomplete. The rest is still valued ([LDG-40](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1366)). |
+| A stored offer without a readable currency | The facts could not be read, the alarm pass failed, and no shortfall could start a halt. | The offer is skipped and the check is incomplete. The rest is still valued ([LDG-40](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L1366)). |
 
-[LDG-76](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L2260) does not say which of a machine's two margins is "in
+[LDG-76](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L2324) does not say which of a machine's two margins is "in
 force", nor what the haircut in force is for an account that never applies one. Both readings above
 ask for more cover.
 
@@ -8535,7 +8535,7 @@ unit at creation and the rest when it left. Now the engine charges it while it e
 - **Owner and cadence.** The rules are in `ledger::meter`. The pass (`Engine::meter_machines`) runs
   in the engine process on its own write checkout, beside the other periodic passes. The cadence is
   the account's stated `meter_seconds`, the number the wind-down already reserves for
-  ([PRV-13b](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/02-provider-contract.md#L482)). A second setting could disagree with it.
+  ([PRV-13b](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/02-provider-contract.md#L482)). A second setting could disagree with it.
 - **Source and billable states.** Elapsed time comes from the stored machine record, since no supported
   provider has a usage API. Every machine not recorded gone is billable, in whatever state the
   provider reports it, because the provider bills it until then. A scheduled cancellation is charged
@@ -8547,7 +8547,7 @@ unit at creation and the rest when it left. Now the engine charges it while it e
   cancellation. The mark is the latest `high_water_mark` of the machine. A powered-off machine
   stays due. Nothing about the schedule is kept in memory.
 - **Transaction and lock order.** One transaction for each machine: the generation fence, then the
-  tenant's advisory lock ([LDG-35](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L454)), then rows. No provider call. One
+  tenant's advisory lock ([LDG-35](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L454)), then rows. No provider call. One
   tenant's lock or one bad meter delays no other charge beyond that machine.
 - **No second charge.** The tick and the exit call one function, `Transaction::meter_increment`,
   which replaces `exit_increment`. State, stop boundary and mark are read again under the lock, and
@@ -8561,7 +8561,7 @@ unit at creation and the rest when it left. Now the engine charges it while it e
   not missed. An engine that was down longer than that alarms when it starts.
 - **No rate.** The mark moves and the customer pays nothing. One `rate_outage` row covers the span
   and stays open until the rate returns or the machine stops
-  ([LDG-64](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1541)). LDG-64 has the accepting write close the row. No rate
+  ([LDG-64](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L1581)). LDG-64 has the accepting write close the row. No rate
   source exists yet, so the next tick closes it, at the instant the rate was accepted.
 - **Provider cost.** The debit does not depend on the cadence, but the recorded native cost would:
   each entry rounded it up. `meter_totals.native_carry` keeps the fraction, as LDG-38 keeps the
@@ -8588,7 +8588,7 @@ step 5, the outage bound.
 - **No date.** A machine attached while its currency had no rate stores none, so its date would never
   pass and nothing would end it. The sweep derives the date once a rate exists.
 - **Quarantine.** A machine whose meter is quarantined is not ended for funds: its mark cannot say how
-  much is left ([LDG-72](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1101)). The alarm asks for a person.
+  much is left ([LDG-72](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L1101)). The alarm asks for a person.
 
 ### D-128. Extend-runway
 
@@ -8601,7 +8601,7 @@ of an earlier milestone. A tenant can now keep a late-attached machine by fundin
 - **Price.** The added seconds at the current rate, rounded up, from the account's stored descriptor,
   which also prices the wind-down. Opening a reservation adds the wind-down.
 - **Refusals the requirement leaves open.** A pay-first machine ends on a paid date
-  ([PRV-51](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/02-provider-contract.md#L259)), so extending it is `unsupported`. A machine whose meter
+  ([PRV-51](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/02-provider-contract.md#L259)), so extending it is `unsupported`. A machine whose meter
   stopped or is quarantined is `conflict` with reason `state`: its date could not be derived, and the
   balance would be reserved for nothing.
 - **Second reservations.** The unique index `commitment_machine_open` refuses the second open one
@@ -8728,8 +8728,8 @@ none of the forbidden module edges, apart from building a transaction outside `s
 - **One routing table** (`API-48`, `CNF-149`, `CNF-151`). `src/api/routes.rs` is the only place that
   names a customer or operator route, with whether its answer is synchronous and whether it is built.
   A test compares it with `tools/pinned_surface.json`, an extract of the pinned tables made by
-  `tools/pinned_surface.py`, and compares the extract's source hashes with `spec-lock.json`. The attachment-release routes of `WIR-52` are not in the
-  specification's surface table. They are named here as an addition and answer `unsupported`.
+  `tools/pinned_surface.py`, and compares the extract's source hashes with `spec-lock.json`. The two
+  attachment routes of `WIR-52` are in the surface table since the pin `e26e310`. They answer `unsupported`.
 - **Conflict reasons** (`WIR-9a`). A `409` can only be built from `wire::Reason`, the closed list.
 - **The pace** (`API-49`). `poll_after_ms` follows the kind, the state and what the account declares, in
   whole seconds, so that `Retry-After` says the same. A provider's own pacing stays in the

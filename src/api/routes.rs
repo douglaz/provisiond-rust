@@ -119,8 +119,7 @@ pub(super) const ROUTES: [Route; 44] = [
     row("POST", "/v1/provider-accounts/{account}/actions/record-status", Operator, Now, Some(Act::RecordStatus)),
     row("POST", "/v1/provider-accounts/{account}/actions/record-billing", Operator, Now, Some(Act::RecordBilling)),
     row("GET", "/v1/provider-accounts/{account}/billing", Operator, Now, Some(Act::Billing)),
-    // WIR-52: the pinned surface table has neither row. The release answers `200` on a row whose
-    // cleanup is manual (API-48 item 19).
+    // WIR-52: the release answers `200` on a row whose cleanup is manual (API-48 item 19).
     row("GET", "/v1/machines/{id}/attachments", Operator, Now, None),
     row("POST", "/v1/machines/{id}/attachments/{attachment_id}/actions/release", Operator, Later, None),
 ];
@@ -202,7 +201,6 @@ mod tests {
     fn pairs<'a>(rows: impl Iterator<Item = &'a Route>) -> BTreeSet<(&'a str, &'a str)> {
         rows.map(|route| (route.method, route.path)).collect()
     }
-    const ATTACHMENTS: &str = "/v1/machines/{id}/attachments";
     const RELEASE: &str = "/v1/machines/{id}/attachments/{attachment_id}/actions/release";
 
     /// The extract is of the pinned files: a moved pin fails here until it is taken again.
@@ -217,7 +215,7 @@ mod tests {
     }
 
     /// CNF-149, both directions: the rows are the pinned surface table's, with the listener and the
-    /// answer it states, and WIR-52's two routes, which that table does not have.
+    /// answer it states.
     #[test]
     fn the_routes_are_the_pinned_surface() {
         let pinned = pinned();
@@ -231,7 +229,7 @@ mod tests {
             assert_eq!(row[3], json!(route.listener == Operator), "{method} {path}");
             own.remove(&(method, path));
         }
-        assert_eq!(own, [("GET", ATTACHMENTS), ("POST", RELEASE)].into());
+        assert!(own.is_empty(), "not in the pinned table: {own:?}");
     }
 
     /// CNF-151, API-48: a changing route answers at once exactly where the pinned list says so.

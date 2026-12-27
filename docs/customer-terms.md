@@ -27,5 +27,5 @@ The operator who sells machines publishes them with the rest of the terms.
   there is a rate, and it goes back to `null` if a rate returns first.
 
 The operator who publishes these terms states the number behind `max_rate_outage_seconds`
-([LDG-64](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1541)) and the
+([LDG-64](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L1581)) and the
 re-derivation interval. The software has no default for either.

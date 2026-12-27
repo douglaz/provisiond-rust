@@ -93,11 +93,11 @@ and `system_reason` `exhausted`, visible in the operation list. If the machine t
 that operation runs, as after an extension, it settles `succeeded` with
 `{"no_mutation_required": true}`, the machine stays and `runway_until` is worked out again.
 
-**While the machine's currency has no rate, that cancellation waits** ([LDG-65](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1636)).
+**While the machine's currency has no rate, that cancellation waits** ([LDG-65](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L1700)).
 Use in that time is not charged, then or later. When a rate returns, the machine's date is worked out
 again at that rate and the machine is cancelled if it has passed.
 
-**The wait has a limit** ([LDG-64](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/12-billing-and-ledger.md#L1541)).
+**The wait has a limit** ([LDG-64](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L1581)).
 Each offer states it as `max_rate_outage_seconds`. While there is no rate, `rate_outage_deadline` in the
 machine view is the start of the outage plus that limit, and it is `null` otherwise. When that instant
 passes without a rate, every machine priced in the currency is cancelled, whatever its runway, with
@@ -107,7 +107,7 @@ same.
 
 ### Extending a runway
 
-`POST /v1/machines/{id}/actions/extend-runway` ([WIR-24](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/13-wire-contract.md#L841)) reserves more
+`POST /v1/machines/{id}/actions/extend-runway` ([WIR-24](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/13-wire-contract.md#L843)) reserves more
 balance for a machine and calls no provider:
 
 ```json
