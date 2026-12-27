@@ -22,7 +22,7 @@ node's channel balance grew by exactly the Lightning credits.
 | CNF-127 | A payment below the disclosed on-chain floor is credited | Pass in `regtest_payments`: 20,000 sats against a floor of 25,000 |
 | CNF-128 | A deposit paid on both rails credits both | Pass in `regtest_payments`: one invoice and two outputs |
 | CNF-129 | A deposit from before a kill is still credited after it | Pass in `regtest_restarts`, by killing the process between the settlement and the credit |
-| CNF-254 | The credential permits the six operations | Pass: the service refuses to start unless it can create, look up, cancel and read both balances. Listing and subscribing run in `regtest_restarts` |
+| CNF-254 | The credential permits the six operations | Pass: the service refuses to start unless it can create, look up, list, cancel and read both balances. Subscribing runs in `regtest_restarts` |
 | | Every other operation is refused when it is attempted | Pass in `regtest_permissions`: payment and keysend, on-chain send, channel open and close, message, output and PSBT signature, peer, fee policy, backup, credential, identity and stop |
 
 ## What else the cases show
@@ -33,6 +33,8 @@ node's channel balance grew by exactly the Lightning credits.
   came back: the payment completed and was credited once (`regtest_restarts`).
 - **Lost positions.** With a settlement index and a block that neither node knows, the service reads both histories
   again and credits the payments that arrived meanwhile (`regtest_restarts`).
+- **A settlement nobody told of.** LND numbers settlements without a gap (measured over simultaneous payments,
+  cancellations and a restart), so a missing number makes the driver ask again from its position (`regtest_restarts`).
 - **An unreachable node.** A stopped or a hanging node refuses the mint within four seconds. Reads and a deletion
   go on, and the same request succeeds once the node is back (`regtest_unreachable`).
 - **A halt.** The engine halts on the real balances. LND cancels the open invoice, the customer's payment fails
@@ -53,12 +55,17 @@ Each defect below was planted in a scratch build, and its case failed on the ass
 | Every refused cancellation counts as cancelled | `regtest_halt` | the paid invoice is shown as cancelled |
 | A broad credential is accepted | `regtest_permissions` | the service started with a broad credential |
 
-Two more were real faults of the driver, found by reading it. The case failed before each repair:
+Seven more were real faults, found by reading the code. The case failed before each repair:
 
 | Fault | Case | Failed on |
 |---|---|---|
 | New invoices kept putting off the next attempt of a credit that had failed | `regtest_restarts` | the payment is not credited within 8 seconds |
 | One invoice that LND had lost kept every later one from its cancellation | `regtest_halt` | the unpaid invoice is never cancelled |
+| A settlement that LND did not tell of was passed over for good. The test drops the event inside the service | `regtest_restarts` | the first of two payments is never credited |
+| A paid AMP invoice of the operator, which LND shows with index 0, stopped every later credit | `regtest_restarts` | the next deposit's payment is not credited |
+| A lost reply to a cancellation left the result unread. The test drops the reply inside the service | `regtest_halt` | the cancellation is reported as pending |
+| The start check wrote to LND before it knew the network, and did not try the listing of invoices | `regtest_permissions` | a refused configuration left an invoice at LND |
+| The network's launcher gave LND its login to `bitcoind` as an argument | `regtest_permissions` | a login is in the arguments of a process |
 
 Not shown: another network, a separate host, the ceiling and the sweep (SEC-49 to SEC-51), and a chain
 replacement deeper than the stated depth, whose credits stay.

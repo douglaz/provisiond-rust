@@ -8812,6 +8812,7 @@ Exactly one is set. Both rails feed the same `funding::credit`.
 - **Regtest only.** The file must say `regtest`. Before the first request LND must make a regtest invoice
   (its `GetInfo` is outside SEC-48's scope, and an answer to it refuses the start), `bitcoind` must report
   regtest, and the wallet must watch the configured descriptor and be unable to hold a private key.
+  Everything that a read can show is checked before that first invoice.
   Another network needs another decision and a change of the code.
 - **Minting.** A short transaction reads the halt and the time left and takes the next `derivation_index`.
   With no checkout held, LND makes the invoice and `bitcoind` confirms the address that this service derived.
@@ -8823,13 +8824,15 @@ Exactly one is set. Both rails feed the same `funding::credit`.
 - **Watching Lightning.** One subscription starts after the settlement index in `rail_cursors`, and LND first
   repeats what followed it. The position moves only past credited payments. LND repeats nothing for index 0,
   and a replaced node does not know the stored invoice: in both cases every invoice is listed twice and the
-  greatest index of the first listing becomes the position.
+  greatest index of the first listing becomes the position. LND numbers settlements without a gap, but can
+  fail to tell a subscriber of one. After a missing index the driver asks again from its position. If the index
+  is still missing it goes on: LND shows the index of an AMP payment for no invoice.
 - **Watching the chain.** One `listsinceblock` a second, from the block in `rail_cursors`. A payment is credited
   at `confirmation_depth` and not before. If its block is replaced earlier, nothing was credited, and it counts
   again from its new block. A replacement deeper than the stated depth does not take a credit back: that is the
   risk the depth states. An output is never credited twice.
 - **Halt.** LND gives a settled invoice, an unknown one and a failure the same refusal, so its record after the
-  request decides. A payment that won is credited.
+  request decides, also when the reply to the request is lost. A payment that won is credited.
 - **Load.** One stream, one `listsinceblock` a second and, with the holdings check, three balance reads a second.
   Measured without that check: 1.0 request a second to `bitcoind` with 1 open deposit and with 50. A new deposit
   costs two calls (median 57 ms for the whole request), a halt two for each open invoice.
@@ -8840,3 +8843,7 @@ Exactly one is set. Both rails feed the same `funding::credit`.
 - **Refused.** Asking about each open invoice, as the stand-in's watcher does: its load grows with the
   deposits, and it misses a payment that settles just before the expiry while the service is down. A client
   library for LND: eight calls do not need one.
+- **To be settled before any other network is accepted:** what the start check proves of the credentials (`pvr-ry71`);
+  the plain connection to `bitcoind` (`pvr-7vog`); a node or wallet restored from an older copy (`pvr-zjq2`); the
+  shared address range and the listing before the first settlement (`pvr-dv5n`); replies over the body limit
+  (`pvr-75sd`); an API that does not start without its nodes (`pvr-unkf`).

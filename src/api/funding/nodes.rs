@@ -89,9 +89,10 @@ fn invoice_time(invoice: &str) -> Option<i64> {
 
 /// LDG-47/48: a settled invoice as the credit path reads it, with its place in the node's order of
 /// settlements. LND calls an invoice settled only once it has the preimage and the money. A part
-/// of a satoshi is not credited. The preimage stays here (LDG-21).
+/// of a satoshi is not credited. The preimage stays here (LDG-21). An AMP invoice has no such
+/// place, and no deposit has one.
 fn settlement(invoice: &Value) -> Result<Option<(i64, Value)>> {
-    if invoice["state"] != "SETTLED" {
+    if invoice["state"] != "SETTLED" || invoice["is_amp"] == true {
         return Ok(None);
     }
     let observation = json!({"rail":"lightning", "destination":invoice["payment_request"],
@@ -199,16 +200,6 @@ impl Nodes {
     /// Before the first request: both nodes are regtest nodes, each permitted call works, and the
     /// wallet watches the configured descriptor without a private key.
     pub(super) async fn verify(&self, depth: i64) -> Result<()> {
-        let invoice = self.invoice(1, 60).await?;
-        // SEC-48: whoever can read the node's identity holds more than this service may have.
-        ensure!(
-            self.lnd("GET", "/v1/getinfo", None).await?.is_none(),
-            "the Lightning credential permits more than SEC-48 does"
-        );
-        ensure!(
-            self.cancel(&invoice.text, &invoice.hash).await?["cancelled"] == true,
-            "the Lightning node cannot cancel an invoice"
-        );
         let chain = self.read("getblockchaininfo", json!([])).await?;
         ensure!(chain["chain"] == NETWORK, "bitcoind is not a regtest node");
         let wallet = self.read("getwalletinfo", json!([])).await?;
@@ -217,6 +208,22 @@ impl Nodes {
             "the wallet of the deposits can hold private keys"
         );
         self.address(0).await?;
+        let listed = self.lnd("GET", "/v1/invoices?num_max_invoices=1", None);
+        ensure!(
+            listed.await?.is_some(),
+            "the Lightning node refused its invoices"
+        );
+        // SEC-48: whoever can read the node's identity holds more than this service may have.
+        ensure!(
+            self.lnd("GET", "/v1/getinfo", None).await?.is_none(),
+            "the Lightning credential permits more than SEC-48 does"
+        );
+        // The first write to LND, after everything that a read can show.
+        let invoice = self.invoice(1, 60).await?;
+        ensure!(
+            self.cancel(&invoice.text, &invoice.hash).await?["cancelled"] == true,
+            "the Lightning node cannot cancel an invoice"
+        );
         let (channels, outputs) = self.holdings(depth).await;
         channels.and(outputs).context("reading the balances")?;
         Ok(())
@@ -267,13 +274,18 @@ impl Nodes {
     }
 
     /// LDG-20: the node's own record decides, because LND refuses to cancel a settled invoice with
-    /// the same status as any other refusal.
+    /// the same status as any other refusal, and because the reply can be lost.
     pub(super) async fn cancel(&self, invoice: &str, hash: &str) -> Result<Value> {
         let bytes: Vec<_> = (0..hash.len() / 2)
             .map(|i| u8::from_str_radix(&hash[2 * i..2 * i + 2], 16))
             .collect::<std::result::Result<_, _>>()?;
         let body = json!({"payment_hash":BASE64.encode(bytes)});
-        self.lnd("POST", "/v2/invoices/cancel", Some(body)).await?;
+        let asked = self.lnd("POST", "/v2/invoices/cancel", Some(body)).await;
+        let asked = if super::lost(hash) {
+            Err(anyhow::anyhow!("the reply is lost"))
+        } else {
+            asked
+        };
         // A node that lost the invoice refuses its payment, but it is not on record as cancelled.
         let Some(stored) = self.lookup(hash).await? else {
             return Ok(json!({"cancelled":false}));
@@ -285,7 +297,10 @@ impl Nodes {
         match settlement(&stored)? {
             Some((_, observation)) => Ok(json!({"cancelled":false, "settlement":observation})),
             None => {
-                ensure!(stored["state"] == "CANCELED", "the invoice is still open");
+                if stored["state"] != "CANCELED" {
+                    asked?;
+                    anyhow::bail!("the invoice is still open");
+                }
                 Ok(json!({"cancelled":true}))
             }
         }
@@ -393,6 +408,8 @@ struct Watcher<'a> {
     seen: i64,
     /// A settlement of this stream waits for its credit, so the stored position stays before it.
     waiting: bool,
+    /// Every index missing before this one has been asked for again.
+    gap: i64,
     reopen: Instant,
 }
 
@@ -432,6 +449,7 @@ impl Watcher<'_> {
             }
         }
         if index == 0 {
+            self.gap = 0;
             index = self.catch_up().await?;
         }
         let _call = self.component.external(ExternalKind::Rail)?;
@@ -486,11 +504,24 @@ impl Watcher<'_> {
         let Some((index, observation)) = settlement(&event["result"])? else {
             return Ok(());
         };
+        if super::lost(observation["payment_hash"].as_str().unwrap_or_default()) {
+            return Ok(());
+        }
         // From index 0 the node tells only what settles after it accepts the subscription.
         ensure!(
             self.seen > 0 || index == 1,
             "a settlement came before the subscription"
         );
+        // STO-31: LND numbers the settlements without a gap and can fail to tell of one. Asked again
+        // from the stored position, it repeats that one. An index still missing then is of no invoice
+        // that can be a deposit: the payment of an AMP invoice has one, and LND does not show it.
+        if self.seen > 0 && index > self.seen + 1 {
+            let asked = index <= self.gap;
+            self.gap = self.gap.max(index);
+            ensure!(asked, "a settlement before index {index} is missing");
+            self.component
+                .trace(json!({"event":"settlement_index_unused","before":index}));
+        }
         self.seen = index;
         if !self.observe(&observation).await && !self.waiting {
             self.waiting = true;
@@ -550,6 +581,7 @@ pub(super) async fn watch(
         stream: None,
         seen: 0,
         waiting: false,
+        gap: 0,
         reopen: Instant::now(),
     };
     let pending = |event: &str, error: anyhow::Error| {
@@ -637,5 +669,8 @@ mod tests {
             invoice["state"] = state.into();
             assert!(settlement(&invoice).unwrap().is_none());
         }
+        invoice["state"] = "SETTLED".into();
+        invoice["is_amp"] = true.into();
+        assert!(settlement(&invoice).unwrap().is_none());
     }
 }

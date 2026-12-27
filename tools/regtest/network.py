@@ -65,6 +65,12 @@ def die_with_parent():
     ctypes.CDLL(None).prctl(1, signal.SIGTERM)
 
 
+def private(path, text):
+    """A file that only this user can read, also while it is written."""
+    with open(path, 'w', opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
+        file.write(text)
+
+
 class Lnd:
     def __init__(self, network, name, rpc, *, rest=None, p2p=None):
         self.network, self.name, self.rpc, self.rest, self.p2p = network, name, rpc, rest, p2p
@@ -72,11 +78,13 @@ class Lnd:
         self.process = None
 
     def start(self):
-        login = self.network.logins['node']
+        # The login to bitcoind is in a file, because every local user can read a process's arguments.
+        self.folder.mkdir(exist_ok=True)
+        user, password = self.network.logins['node']
+        private(self.folder/'lnd.conf', f'[Bitcoind]\nbitcoind.rpcuser={user}\nbitcoind.rpcpass={password}\n')
         command = ['lnd', f'--lnddir={self.folder}', '--noseedbackup', '--nobootstrap', f'--alias={self.name}',
                    f'--rpclisten={HOST}:{self.rpc}', '--bitcoin.regtest', '--bitcoin.node=bitcoind',
-                   f'--bitcoind.rpchost={HOST}:{self.network.ports[0]}', f'--bitcoind.rpcuser={login[0]}',
-                   f'--bitcoind.rpcpass={login[1]}', '--bitcoind.rpcpolling', '--bitcoind.blockpollinginterval=500ms',
+                   f'--bitcoind.rpchost={HOST}:{self.network.ports[0]}', '--bitcoind.rpcpolling', '--bitcoind.blockpollinginterval=500ms',
                    '--bitcoind.txpollinginterval=500ms', '--bitcoin.defaultchanconfs=1', '--trickledelay=100',
                    '--minbackoff=1s', '--maxbackoff=2s', '--tlsdisableautofill',
                    f'--restlisten={HOST}:{self.rest}' if self.rest else '--norest',
@@ -225,7 +233,7 @@ class Network:
             list(pool.map(lambda node: node.ready(), self.nodes))
         self.open_channels()
         self.write_service(descriptor)
-        (self.folder/'network.json').write_text(json.dumps(dict(pid=os.getpid(), port=self.ports[0], logins=self.logins)))
+        private(self.folder/'network.json', json.dumps(dict(pid=os.getpid(), port=self.ports[0], logins=self.logins)))
 
     def make_cold_key(self):
         """SEC-48: the key that can spend the deposits is made apart, and only its public half leaves."""
@@ -268,8 +276,8 @@ class Network:
         service = self.folder/'service'
         (service/'credentials').mkdir(parents=True)
         macaroon = self.operator.cli('bakemacaroon', *('uri:'+method for method in SERVICE_METHODS))
-        (service/'credentials'/'rail-lnd').write_text(macaroon)
-        (service/'credentials'/'rail-bitcoind').write_text(':'.join(self.logins['watch']))
+        private(service/'credentials'/'rail-lnd', macaroon)
+        private(service/'credentials'/'rail-bitcoind', ':'.join(self.logins['watch']))
         (service/'rail-nodes.json').write_text(json.dumps(dict(
             network='regtest', lnd_url=f'https://{HOST}:{self.operator.rest}',
             lnd_certificate=(self.operator.folder/'tls.cert').read_text(),

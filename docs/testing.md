@@ -168,6 +168,7 @@ the others are the driver's to handle, or do not reach the service.
 | LND sends no byte, not even a status line, on a subscription without an event | Every request has a reply |
 | LND's local balance leaves out the coins in open payments | It counts them within the local balance; the driver adds them |
 | A payment on the chain carries its block's time, and none before it is in a block | Each payment carries the time the test gives |
+| A paid AMP invoice is `SETTLED` with index 0, and its payment uses an index that LND shows for no invoice | It has no such invoice. The driver leaves it out and goes past the missing index |
 | `bitcoind` does not relay a taproot output below 330 sats | It accepts any amount, and older cases use 55 to 66 sats |
 
 ## Iteration check

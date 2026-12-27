@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).parents[2]/'tools/regtest'))
 from harness import ROOT, Harness, eventually
-from network import NodeError, running
+from network import SERVICE_METHODS, NodeError, running
 from runner import invocation, port_request, worker_slot
 from w6 import deletion, operator
 from workflow import PARAMETERS, Workflow, http, secrets_unprinted
@@ -59,6 +59,9 @@ class NodeWorkflow(Workflow):
 
     def credited(self, tenant, deposit, *expected):
         eventually(lambda: self.credits(tenant, deposit) == sorted(expected), 30)
+
+    def hash(self, deposit):
+        return self.h.sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{deposit['id']}'")
 
     def polled(self):
         """The service has read the chain again, twice, so that one read began after this call."""
@@ -106,7 +109,7 @@ def agree(w):
 
     def records():
         paid = {i['r_hash']: (i['payment_request'], int(i['amt_paid_sat']))
-                for i in net.operator.cli('listinvoices', '--max_invoices=10000')['invoices'] if i['state'] == 'SETTLED'}
+                for i in net.operator.cli('listinvoices', '--max_invoices=10000')['invoices'] if i['state'] == 'SETTLED' and not i['is_amp']}
         for o in net.bitcoin('listunspent', DEPTH, wallet='deposits'):
             paid[f"{o['txid']}:{o['vout']}"] = (o['address'], round(o['amount']*1e8))
         ledger = {ref: (to, sats) for ref, to, sats in json.loads(w.h.sql("""
@@ -258,11 +261,28 @@ def restarts(w, net):
         eventually(lambda: failed() > before)
         w.deposit(t, 'follows')
         time.sleep(1)
-    assert not w.credits(t, d)
+        assert not w.credits(t, d)
     eventually(lambda: w.credits(t, d) == [('lightning', 50_000)], 8)
+    # The node does not tell of one settlement, but of the one after it: both are credited.
+    untold, told = w.deposit(t, 'untold'), w.deposit(t, 'told')
+    lose = w.control/('lose-'+w.hash(untold))
+    lose.touch()
+    net.pay_invoice(untold['lightning']['invoice'])
+    eventually(lambda: not lose.exists())
+    net.pay_invoice(told['lightning']['invoice'])
+    w.credited(t, told, ('lightning', 50_000))
+    w.credited(t, untold, ('lightning', 50_000))
+    # The operator's own AMP invoice settles with an index that LND shows for no invoice.
+    own = net.operator.cli('addinvoice', '--amt=5000', '--amp')
+    net.customer.cli('payinvoice', '--force', '--json', '--amp', own['payment_request'])
+    w.opening += 5_000
+    d = w.deposit(t, 'after-amp')
+    net.pay_invoice(d['lightning']['invoice'])
+    w.credited(t, d, ('lightning', 50_000))
+    assert w.events('api', 'settlement_index_unused')
     # The operator's node takes the payment's lock and dies before it answers.
     d = w.deposit(t, 'node-killed')
-    hash = w.h.sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{d['id']}'")
+    hash = w.hash(d)
     with ThreadPoolExecutor(1) as pool:
         net.operator.process.send_signal(signal.SIGSTOP)
         paying = pool.submit(net.pay_invoice, d['lightning']['invoice'], 90)
@@ -348,6 +368,8 @@ def halt(w, net):
         operator(w, '/v1/provider-accounts/sim-a/actions/record-billing', bill, 'regtest-bill')
         eventually(halted)
         net.pay_invoice(raced['lightning']['invoice'])
+        # LND's reply to one cancellation is lost: its record tells the result at once.
+        (w.control/('lose-'+w.hash(unpaid))).touch()
         # A new process cancels before it subscribes, so the cancellation is what finds the payment.
         w.kill_api()
         w.launch_api()
@@ -355,6 +377,9 @@ def halt(w, net):
     # The payment that won the race is credited; the other invoice is cancelled at the node.
     w.credited(t, raced, ('lightning', 50_000))
     eventually(lambda: w.view(t, unpaid)['lightning']['cancelled'])
+    assert not (w.control/('lose-'+w.hash(unpaid))).exists()
+    failed = [e for e in w.events('api', 'invoice_cancellation_pending') if 'error_contexts' in e]
+    assert not failed, failed
     assert not w.view(t, raced)['lightning']['cancelled'] and not w.view(t, lost)['lightning']['cancelled']
     before = net.customer.cli('channelbalance')['local_balance']
     not_paid('INCORRECT_PAYMENT_DETAILS', net.pay_invoice, unpaid['lightning']['invoice'], 10)
@@ -396,6 +421,10 @@ def permissions(w, net):
         if name not in ('stop', 'close_channel'):
             assert 'permission denied' not in call(owner, method, path), name
         w.h.event('forbidden_call_refused', operation=name)
+    # SEC-3: every local user can read a process's arguments, so no login is in one.
+    for process in net.children.values():
+        shown = Path(f'/proc/{process.pid}/cmdline').read_text()
+        assert not any(password in shown for _, password in net.logins.values()), process.args[0]
     # bitcoind: the login reads only, and its wallet has no key to give.
     for method, *arguments in (('sendtoaddress', net.miner_address(), 0.001), ('walletcreatefundedpsbt', [], []),
                                ('getnewaddress',), ('importdescriptors', []), ('stop',), ('generatetoaddress', 1, 'x')):
@@ -412,6 +441,7 @@ def permissions(w, net):
     net.bitcoin('createwallet', 'hot')
     hot = next(d['desc'] for d in net.bitcoin('listdescriptors', wallet='hot')['descriptors']
                if d['desc'].startswith('tr(') and not d['internal'])
+    unlisted = net.operator.cli('bakemacaroon', *('uri:'+m for m in SERVICE_METHODS if not m.endswith('/ListInvoices')))
     wrong = {'another network': (dict(settings, network='bitcoin'), {}, 'another network than regtest'),
              'another certificate': (dict(settings, lnd_certificate=other.read_text()), {}, 'the Lightning node'),
              'a wallet with keys': (dict(settings, wallet='hot'), {}, 'can hold private keys'),
@@ -419,9 +449,12 @@ def permissions(w, net):
              'an unknown setting': (dict(settings, allow_mainnet=True), {}, 'exactly the settings'),
              'both rails': (settings, dict(PROVISIOND_RAIL_SIMULATOR='127.0.0.1:9'), 'name one rail'),
              'a broad credential': (settings, dict(PROVISIOND_RAIL_LND=owner), 'permits more than SEC-48'),
+             'a credential that cannot list': (settings, dict(PROVISIOND_RAIL_LND=unlisted), 'refused its invoices'),
              'no node': (dict(settings, bitcoind_url='http://127.0.0.1:9'), {}, 'bitcoind')}
-    private = [receive, owner, *(password for _, password in net.logins.values()), settings['descriptor'], hot]
+    private = [receive, owner, unlisted, *(password for _, password in net.logins.values()), settings['descriptor'], hot]
     w.stop_api()
+    invoices = lambda: len(net.operator.cli('listinvoices', '--max_invoices=10000')['invoices'])
+    before = invoices()
     try:
         for name, (value, extra, message) in wrong.items():
             path = w.h.root/'wrong-nodes.json'
@@ -429,7 +462,7 @@ def permissions(w, net):
             env = dict(w.api_env(), PROVISIOND_RAIL_NODES=str(path), **extra)
             if 'PROVISIOND_RAIL_LND' in extra:
                 folder = w.h.root/'wrong-credentials'
-                folder.mkdir()
+                folder.mkdir(exist_ok=True)
                 (folder/'rail-bitcoind').write_bytes((w.service/'credentials/rail-bitcoind').read_bytes())
                 env['CREDENTIALS_DIRECTORY'] = str(folder)
             process = w.start('api', env)
@@ -442,6 +475,7 @@ def permissions(w, net):
             printed = process.error.read_text()
             assert message in printed and 'api_listening' not in process.log.read_text(), (name, printed)
             w.reserve_api_ports()
+            assert invoices() == before, 'the service wrote to the Lightning node with '+name
             w.h.event('configuration_refused', case=name)
     finally:
         w.launch_api()

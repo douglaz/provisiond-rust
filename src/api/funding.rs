@@ -596,6 +596,16 @@ async fn hold(component: &Component) {
     let _ = component;
 }
 
+/// Test-hook builds only: one answer of the node about the payment that the test names is lost.
+fn lost(_payment_hash: &str) -> bool {
+    #[cfg(feature = "store-test-hooks")]
+    if let Ok(root) = std::env::var("PROVISIOND_TEST_CONTROL") {
+        let name = format!("lose-{_payment_hash}");
+        return std::fs::remove_file(std::path::Path::new(&root).join(name)).is_ok();
+    }
+    false
+}
+
 pub(super) async fn watch(
     store: Arc<Store>,
     p: Parameters,
