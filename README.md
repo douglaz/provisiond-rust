@@ -5,8 +5,8 @@ pay first, order a machine and delete it when they are done. Operators keep one 
 history and one place to stop spending. This is the Rust implementation of the
 [provisiond](https://github.com/douglaz/provisiond) specification.
 
-> **Status: working prototype, not a conforming service.** Everything below runs on loopback against
-> simulated providers. Deposits use a simulated rail, or real Lightning and Bitcoin nodes in regtest.
+> **Status: working prototype, not a conforming service.** Everything below runs on loopback, against simulated
+> providers and payments, or against the real LNVPS software and real Lightning and Bitcoin nodes in regtest.
 > Do not expose it publicly, connect real provider accounts or give it real funds. The [launch gate](docs/launch-gate.md) lists what is still open.
 
 ## What it gives you
@@ -98,7 +98,8 @@ root on [memory-backed storage](docs/testing.md#where-the-harness-root-lives).
 
 **Run it**
 
-- [Deposits in regtest](docs/regtest.md): start a private Lightning network and pay a deposit by hand
+- [Regtest](docs/regtest.md): pay a deposit by hand on a private Lightning network, then buy a machine from the real
+  LNVPS software, log in to it and delete it
 - [Local prototype](docs/local-prototype.md): settings, database bootstrap, the customer and operator
   APIs, retention and reconciliation behaviour
 - [Release](docs/release.md): install or upgrade offline, step by step

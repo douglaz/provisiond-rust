@@ -1043,6 +1043,8 @@ pub(in crate::engine) struct Payment {
     pub(in crate::engine) subscription_id: u64,
     pub(in crate::engine) expires: String,
     pub(in crate::engine) is_paid: bool,
+    #[serde(default)]
+    pub(in crate::engine) payment_type: Option<String>,
     #[serde(default, rename = "data", skip_serializing)]
     invoice: Value,
 }

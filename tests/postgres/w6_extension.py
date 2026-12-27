@@ -146,7 +146,8 @@ def exhaustion(w):
                 FROM provisiond.fixture_decisions WHERE operation_id IN (SELECT id FROM provisiond.operations WHERE machine_id='{machine}')"""))]
             assert len(decisions) == len(queued) and decisions[-1][0] <= decisions[-1][2], decisions
             for (date, counted, decided), later in zip(decisions, queued[1:]):
-                assert decided < date <= later and seconds(counted, date) >= int(10**6 / RATE) / 10**6, \
+                # LDG-33: whole seconds, from the later of the decision and the mark.
+                assert decided < date <= later and seconds(max(decided, counted), date) >= int(1 / RATE), \
                     ('OPS-41: an abort writes a date in the future, and the next cancellation waits for it', decisions, queued)
             assert aborted
             for early in aborted:

@@ -3,7 +3,8 @@
 How to run the harness that starts real PostgreSQL servers, from one drill to the full suite. The
 quick repository gate, `nix develop --command bash tools/check.sh`, needs none of this setup.
 Everything here runs against simulators on loopback, except [deposits on real
-nodes](#deposits-on-real-nodes), which runs its own regtest network there.
+nodes](#deposits-on-real-nodes) and [purchases from the real provider
+software](#a-purchase-from-the-real-provider-software), which run their own regtest network there.
 
 Some paragraphs describe one stage's recorded run and its limits at that time. [Scope](scope.md) and
 the [conformance map](conformance-map.md) hold the current status.
@@ -170,6 +171,52 @@ the others are the driver's to handle, or do not reach the service.
 | A payment on the chain carries its block's time, and none before it is in a block | Each payment carries the time the test gives |
 | A paid AMP invoice is `SETTLED` with index 0, and its payment uses an index that LND shows for no invoice | It has no such invoice. The driver leaves it out and goes past the missing index |
 | `bitcoind` does not relay a taproot output below 330 sats | It accepts any amount, and older cases use 55 to 66 sats |
+
+## A purchase from the real provider software
+
+`--phase purchase` adds the real LNVPS software to that network: the pinned public source, unchanged, in one
+virtual machine that also runs the machines it sells
+([D-136](decisions.md#d-136-a-whole-purchase-from-the-real-provider-software-in-regtest)). The provider's own LND joins
+the network, and a separate payer pays its invoices from the operator's LND. No other suite includes it. It needs KVM
+with nested virtualization, 8 GB of memory and twenty free ports. Build the virtual machine once, then run the cases:
+
+```sh
+nix develop --command python3 tools/regtest/provider.py build
+PROVISIOND_HARNESS_PORT_BASE=25900 nix develop --command python3 tests/postgres/harness.py --phase purchase --jobs 1
+```
+
+They take about 13 minutes, because the provider's invoice is good for ten. One case alone takes one or two.
+
+| `--case` | What it shows |
+|---|---|
+| `purchase_whole` | Deposit, order, the payer's refusals (limit, payee, hash, an invoice replaced or withdrawn after the approval, another operation for a paid hash), one payment for three approvals, delivery, SSH with the customer's key only, no way out, deletion |
+| `purchase_credit` | Two purchases: the provider keeps the unused time as its own credit, and no later order uses it |
+| `purchase_crash` | The engine killed after the payment and before the delivery: the paid machine is reported until an operator settles the order from the provider's record, with one machine, one payment and one charge |
+| `purchase_outage` | A deletion while the provider's software is stopped: the engine does not repeat it, an operator resolves it from the provider's record, the customer asks again, and the provider deletes once |
+| `purchase_unpaid` | Nobody pays: an operator ends the order once the provider's record shows the invoice expired, the reserve is released and the provider has no machine |
+
+Each case ends with a comparison of four records to the millisatoshi: the ledger, the operator's LND, the provider's
+database and the hypervisor's list of machines. The solvency check runs on the nodes' real balances throughout and must
+be complete each time.
+
+**Where the real software differs from our driver's expectations and from its stand-in** (`lnvps_database` in
+[test_lnvps_journey.py](../tests/postgres/test_lnvps_journey.py)):
+
+| Real LNVPS software | What was here |
+|---|---|
+| It lists an order as a machine from the moment it is accepted, unpaid | **Defect, corrected.** The engine reported each order as a machine that nobody recorded, and the solvency check stayed incomplete until the delivery. It now leaves out an order at work or unpaid, and still reports a paid one whose create stopped. The stand-in listed only delivered machines; it now lists every order |
+| A deletion adds a paid entry of the type `Refund` to the order's payments, with an empty invoice | **Defect, corrected.** An order whose machine was deleted before its cost was booked showed an unknown payment, and its cost could never be booked. The stand-in had no such entry; it now adds one |
+| A machine that is being made has the state `creating`, its paid expiry, and no address for some seconds | The stand-in showed it as running with neither. Corrected |
+| The subscription becomes active, with an expiry, at the payment | It stayed inactive in the stand-in. Corrected |
+| It refuses to delete an SSH key in use with 400, and an error's body is `{"error": …}` | The stand-in gave 409 and `{"data": null}`. Corrected; the driver reads neither |
+| It takes an unpaid order away an hour after it was made, with its subscription and payments (404) | The stand-in keeps it. An order whose expiry nobody read in that hour cannot end by itself (`pvr-dlzb`) |
+| Each request for an invoice makes another one | The stand-in repeats the first. The driver asks once, and the cases count the requests |
+| An order for an unknown SSH key ends in 500; a request without a signature in 403 | Not modelled. The driver sends neither |
+| The same SSH key can be registered twice, under two numbers | Not modelled. The driver registers one key for an order and removes it by its number |
+| After an accepted deletion the machine still reads as running for about a second, then 404 | As expected: only the 404 counts |
+| It offers nothing while the hypervisor cannot take another machine | The stand-in always offers |
+| It states no transfer limit for a plan without one | The offer is hidden until the operator declares the bound in the account's descriptor |
+| It does not use the customer's hostname: the guest is called `VM1` | Not shown to the customer as a difference (`pvr-zyu5`) |
 
 ## Iteration check
 

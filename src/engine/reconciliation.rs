@@ -60,6 +60,33 @@ async fn managed_machines(
     Ok(serde_json::from_str(&rows[0].get::<_, String>(0))?)
 }
 
+/// PRV-51/OPS-32: the provider lists a pay-first order as a machine before it is paid and while it
+/// is being made. While its create works on it, or waits with nothing that shows a payment, the
+/// order has bought nothing that nobody recorded. A create that stopped with evidence of a payment
+/// or a delivery is left in: the operator has a paid machine with no row until they resolve it. So is
+/// an order whose commitment is released (OPS-33).
+async fn ordered_machines(tx: &mut Transaction, account: &str) -> Result<Vec<String>> {
+    let rows = tx
+        .rows(
+            "SELECT s.outcome->>'vm_id' FROM provisiond.pay_first_orders p
+             JOIN provisiond.pay_first_steps s ON s.operation_id=p.operation_id AND s.step='order'
+             JOIN provisiond.operations o ON o.id=p.operation_id
+                AND o.status IN ('queued','running','needs_reconciliation')
+             JOIN provisiond.commitments c ON c.id=o.commitment_id AND c.state='open'
+             WHERE p.provider_account=$1 AND s.outcome->>'vm_id' IS NOT NULL
+               AND (o.status IN ('queued','running') OR NOT EXISTS (
+                    SELECT 1 FROM provisiond.pay_first_steps e WHERE e.operation_id=o.id AND (
+                        (e.step='payment' AND e.outcome->>'status'='paid') OR
+                        (e.step='delivery' AND e.outcome->>'status'='delivered') OR
+                        (e.step='resolution_read' AND e.outcome->>'paid_seen'='true') OR
+                        (e.step IN ('payment','payment_listing')
+                            AND e.outcome->'unlinked_paid'->0 IS NOT NULL))))",
+            &[&account],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
 /// PRV-36: settle on a read begun at `read_at` only if that was past the effective window from
 /// `wait_ended`, which a sample committed meanwhile can have widened. A machine found settles anyway.
 /// `None`: deferred, and nothing written.
@@ -488,13 +515,17 @@ impl Engine {
         self.reconciliation_read_boundary(component, account)
             .await?;
         let owned = account.to_owned();
-        let managed = self
+        let (ordered, managed) = self
             .transaction(component, move |tx| {
                 let account = owned.clone();
-                Box::pin(async move { managed_machines(tx, &account, &observed_at).await })
+                Box::pin(async move {
+                    // The orders first: a create that settles between the two reads is then in both.
+                    let ordered = ordered_machines(tx, &account).await?;
+                    Ok((ordered, managed_machines(tx, &account, &observed_at).await?))
+                })
             })
             .await?;
-        let mut known = std::collections::BTreeSet::new();
+        let mut known: std::collections::BTreeSet<_> = ordered.into_iter().collect();
         let pay_first = crate::pricing::pay_first(descriptor);
         let mut observations = Vec::new();
         let mut exit_reads = Vec::new();
