@@ -156,6 +156,7 @@ impl Transaction {
         self.spoil(result.is_err());
         result
     }
+    #[cfg(feature = "store-test-hooks")]
     pub(in crate::engine) async fn license_create(&mut self, c: &Claim) -> Result<bool> {
         self.engine_only()?;
         let result = self.license_create_inner(c).await;
@@ -377,6 +378,7 @@ impl Transaction {
         Ok(())
     }
     /// OPS-43 step 8 repeat: preserve timestamps and revision after a lost reply.
+    #[cfg(feature = "store-test-hooks")]
     async fn license_create_inner(&mut self, c: &Claim) -> Result<bool> {
         let rows=self.rows("UPDATE provisiond.operations SET about_to_order_at=COALESCE(about_to_order_at,transaction_timestamp()),revision=revision+CASE WHEN about_to_order_at IS NULL THEN 1 ELSE 0 END,updated_at=CASE WHEN about_to_order_at IS NULL THEN clock_timestamp() ELSE updated_at END WHERE id=$1::text::uuid AND status='running' AND kind='create' AND claim_number=$2 RETURNING id",&[&c.id,&c.number]).await?;
         Ok(!rows.is_empty())

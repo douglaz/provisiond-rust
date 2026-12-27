@@ -830,6 +830,8 @@ The [fixture report](../evidence/fixtures/report.md) records the older P1 requir
 
 The ordinary-checkout iteration failed setup, exit 1 in 129.395170911 seconds: the selected private socket path was too long. Inputs had loaded, but no database phase ran. It was not rerun. With only the private harness root shortened, the one canonical invocation exited 1 in 2519.849645005 seconds: eleven phases passed, and core failed later in stops()/poll_lock with failed cleanup. Its earlier generation-advance reply-loss check passed, so this is not the pvr-wlm site. Exact phase/control verdicts, source bindings and limits are in [validation](../evidence/fixtures/validation.json). Publication does not turn a failed invocation into a pass.
 
+The working tree no longer holds the copy of the old build. `tests/postgres/historical_inputs.py` reads it from the published commit that added it and checks the same hashes, so the controls phase needs a clone with the history of `master`; a shallow one gets an error that says so.
+
 No product code, production bound, scenario assertion, accepted profile or conformance status changes. Four standalone replay inputs and 129 citation-only references in the original audit cohort remain unchanged. P3 pvr-tel and pvr-lba, and P2 pvr-s48, stay open and uncorrected; pvr-aqm, pvr-wlm, pvr-kd7, pvr-scn and pvr-x16 remain open.
 
 P3 pvr-7ty and pvr-h0e additionally track an evidence-to-bead navigation key and an off-by-one diagnostic citation. Both remain open and uncorrected.

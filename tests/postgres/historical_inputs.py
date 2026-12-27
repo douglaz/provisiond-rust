@@ -1,16 +1,33 @@
-"""Verified, in-tree inputs for the two immutable W7 historical sources."""
+"""Verified inputs for the two immutable W7 historical sources: the old client, and the old build from history."""
 import hashlib
+import io
 import json
 from pathlib import Path
+import subprocess
+import tarfile
 
 BASE = '8339aae5ecf20e6337f4d5d5e22ec4f4573efbfb'
 FIXTURE = '06b7636cfed13cd4d6049dbe316ed8b191c93fa2'
 ROOT = Path(__file__).resolve().parent / 'fixtures' / 'w7'
+# BASE itself was never published. This commit on `master` holds the copy that the manifest describes.
+COPY = 'a99c1a6ebf5ea605ea5b2e77bc8c1a1f01d34489'
+
+
+def baseline_copy():
+    """The old build's sources by path, from the history of this repository."""
+    folder = 'tests/postgres/fixtures/w7/baseline'
+    archive = subprocess.run(['git', '-C', str(ROOT.parents[3]), 'archive', f'{COPY}:{folder}'], capture_output=True)
+    if archive.returncode:
+        raise ValueError(f'W7 historical input missing: a clone with the history of master, back to {COPY}: '
+                         + archive.stderr.decode(errors='replace').strip())
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        return {member.name: tar.extractfile(member).read() for member in tar if member.isfile()}
 
 
 def load_w7_inputs():
-    """Return the verified bytes themselves, without Git or repair fallbacks."""
+    """Return the verified bytes themselves, without a repair fallback."""
     manifest_path = ROOT / 'manifest.json'
+    history = baseline_copy()
 
     def read(path):
         if not path.resolve().is_relative_to(ROOT.resolve()):
@@ -55,7 +72,8 @@ def load_w7_inputs():
         relative = f'baseline/{path}' if prefix == 'baseline' else 'cli/w7.py'
         require(relative not in seen, f'duplicate entry: {relative}')
         seen.add(relative)
-        data = read(ROOT / relative)
+        data = history.get(path) if prefix == 'baseline' else read(ROOT / relative)
+        require(data is not None, f'{path} is not in {COPY}')
         digest = hashlib.sha256(data).hexdigest()
         blob = hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
         if (type(entry.get('bytes')) is not int or len(data) != entry['bytes']
