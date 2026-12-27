@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import ssl
+from subprocess import TimeoutExpired
 import sys
 import time
 from urllib.error import HTTPError
@@ -312,6 +313,9 @@ def halt(w, net):
         operator(w, '/v1/provider-accounts/sim-a/actions/record-billing', bill, 'regtest-bill')
         eventually(halted)
         net.pay_invoice(raced['lightning']['invoice'])
+        # A new process cancels before it subscribes, so the cancellation is what finds the payment.
+        w.kill_api()
+        w.launch_api()
         assert not w.credits(t, raced)
     # The payment that won the race is credited; the other invoice is cancelled at the node.
     w.credited(t, raced, ('lightning', 50_000))
@@ -393,7 +397,12 @@ def permissions(w, net):
                 (folder/'rail-bitcoind').write_bytes((w.service/'credentials/rail-bitcoind').read_bytes())
                 env['CREDENTIALS_DIRECTORY'] = str(folder)
             process = w.start('api', env)
-            assert process.wait(15) != 0, name
+            try:
+                assert process.wait(15) != 0, name
+            except TimeoutExpired as error:
+                process.kill()
+                process.wait()
+                raise AssertionError('the service started with '+name) from error
             printed = process.error.read_text()
             assert message in printed and 'api_listening' not in process.log.read_text(), (name, printed)
             w.reserve_api_ports()
