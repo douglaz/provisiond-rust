@@ -611,12 +611,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 125, "partial": 71, "partial_named": 34,
-            "partial_cited": 37, "unrecorded": 8, "added_since_sort_total": 13, "added_since_sort_demonstrated": 2,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 125, "partial": 73, "partial_named": 38,
+            "partial_cited": 35, "unrecorded": 6, "added_since_sort_total": 13, "added_since_sort_demonstrated": 2,
             "added_since_sort_partial": 9, "added_since_sort_unrecorded": 2,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 196, "partial_named": 159,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 198, "partial_named": 163,
             "added_since_sort_demonstrated": 0, "added_since_sort_partial": 11,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
@@ -1703,7 +1703,7 @@ class Accounting(RepoCase):
                  f"a recorded run shows some of it | {named - 1} |"),
                 (ec.OPEN_ITEMS, "the map says that of\nnone.", "the map says that of\n2."),
                 (ec.OPEN_ITEMS, "## The 204 required first", "## The 205 required first"),
-                (ec.OPEN_ITEMS, "CNF-16, CNF-20, CNF-31a,", "CNF-16, CNF-20,")):
+                (ec.OPEN_ITEMS, "CNF-16, CNF-20, CNF-54,", "CNF-16, CNF-20,")):
             with self.subTest(new):
                 text = (self.root / name).read_text()
                 edit(self.root / name, old, new)
@@ -1725,8 +1725,8 @@ class Accounting(RepoCase):
                 ("That leaves 204 to be", "That leaves 213 to be", "count_mismatch"),
                 ("\n49 that may wait", "\n40 that may wait", "count_mismatch"),
                 # A waiting item cannot also be required, and a split one must be.
-                ("CNF-16, CNF-20, CNF-31a,", "CNF-16, CNF-65, CNF-31a,", "duplicate_cnf"),
-                ("CNF-16, CNF-20, CNF-31a,", "CNF-9999, CNF-20, CNF-31a,", "status_drift"),
+                ("CNF-16, CNF-20, CNF-54,", "CNF-16, CNF-65, CNF-54,", "duplicate_cnf"),
+                ("CNF-16, CNF-20, CNF-54,", "CNF-9999, CNF-20, CNF-54,", "status_drift"),
                 (row["CNF-16"], row["CNF-16"].replace("CNF-16]", "CNF-65]"), "duplicate_cnf"),
                 (row["CNF-16"], row["CNF-16"].replace("The rescue password", ""), "parse_error")):
             with self.subTest(new=new, code=code):
