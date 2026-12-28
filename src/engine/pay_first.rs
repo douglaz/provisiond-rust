@@ -290,24 +290,20 @@ async fn run(
     .await
     {
         Ok(key) => key,
-        Err(error) => return key_upload_failure(error),
+        Err(error) => return Err(key_upload_failure(error)),
     };
     let args = match terms.template {
         OrderTemplate::Standard(id) => json!({"template_id":id,"ssh_key_id":key["id"]}),
         OrderTemplate::Custom(id) => json!({"custom_offer_id":id,"ssh_key_id":key["id"]}),
     };
-    let order = match record_call(steps, "order", "/order", args, order_reply).await {
-        Ok(order) => order,
-        Err(error) => return disposition(error, None),
-    };
+    let order = record_call(steps, "order", "/order", args, order_reply).await?;
     let vm = order["vm_id"].as_str().context("LNVPS VM")?;
     let subscription = order["subscription_id"]
         .as_str()
         .context("LNVPS subscription")?;
-    match after_order(steps, vm, subscription, &terms, network, delivery, interval).await {
-        Ok(outcome) => Ok(outcome),
-        Err(error) => disposition(error, Some(true)),
-    }
+    after_order(steps, vm, subscription, &terms, network, delivery, interval)
+        .await
+        .map_err(|error| retain_acceptance(error, Some(json!(true)), false))
 }
 
 async fn after_order(
@@ -732,47 +728,15 @@ fn retain_acceptance(
     error
 }
 
-fn key_upload_failure(error: anyhow::Error) -> Result<Outcome> {
+/// OPS-11/PRV-5/9: the upload's own failure decides, because a key may remain registered and no
+/// order was attempted. The two facts are kept apart.
+fn key_upload_failure(error: anyhow::Error) -> anyhow::Error {
     if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() {
-        return Err(error);
+        return error;
     }
     let mut error = driver_failure(&error);
-    // OPS-11/PRV-5/9: a key may remain registered after step 9. No unpaid order
-    // was attempted. Classify from the upload and record the two facts separately.
-    let upload = error.0["details"]["accepted"].clone();
-    let ambiguous = upload != false;
-    error.0["details"]["key_upload_accepted"] = upload;
-    error.0["details"]["accepted"] = json!(false);
-    Ok(create_failure(error, ambiguous))
-}
-
-fn disposition(error: anyhow::Error, accepted: Option<bool>) -> Result<Outcome> {
-    if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() {
-        return Err(error);
-    }
-    let mut error = driver_failure(&error);
-    if let Some(accepted) = accepted {
-        error.0["details"]["accepted"] = json!(accepted);
-    }
-    let ambiguous = error.0["details"]["accepted"] != false;
-    Ok(create_failure(error, ambiguous))
-}
-
-fn create_failure(mut error: Error, ambiguous: bool) -> Outcome {
-    if ambiguous {
-        error.0["details"]["attempted"] = json!("create_machine");
-        error.0["retryable"] = json!(false);
-    }
-    Outcome::Settled {
-        status: if ambiguous {
-            "needs_reconciliation"
-        } else {
-            "failed"
-        }
-        .into(),
-        result: Value::Null,
-        error: error.0,
-    }
+    error.0["details"]["key_upload_accepted"] = error.0["details"]["accepted"].clone();
+    error.into()
 }
 
 #[cfg(test)]

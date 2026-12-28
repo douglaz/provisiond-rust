@@ -89,10 +89,10 @@ fn subprocess_panic_probe_aborts_with_sigabrt() {
 fn raw_frame_malformed_bounds_version_and_trailing_byte_controls() {
     use provisiond_guard_ffi::{
         MAX_FRAME_BYTES, MeterStreamRequest, PROVISIOND_GUARD_BOUNDS, PROVISIOND_GUARD_MALFORMED,
-        eval_raw, meter_stream,
+        RetryClass, RetryRequest, eval_raw, meter_stream,
         wire::{
             MAGIC, STATUS_BAD_VERSION, STATUS_MALFORMED, WIRE_VERSION, encode_meter_step,
-            encode_runway_derive,
+            encode_retry, encode_runway_derive,
         },
     };
 
@@ -201,6 +201,27 @@ fn raw_frame_malformed_bounds_version_and_trailing_byte_controls() {
     let mut bad_flags = encode_runway_derive(&runway(100, None, 10, 0, 1, 1)).unwrap();
     bad_flags[6] |= 0x04;
     assert_lean_status(bad_flags, STATUS_MALFORMED, "runway reserved flag bit");
+
+    // RETRY_DECIDE with an unknown class, a reserved flag, a missing byte and a byte too many
+    let retry = encode_retry(&RetryRequest {
+        class: RetryClass::LostClaimReply,
+        spent_us: 1,
+        elapsed_us: 2,
+        standby_us: 0,
+        bound_us: 9,
+        later_stop: false,
+    });
+    for (at, value) in [(6, 0x06), (7, 0x02)] {
+        let mut bad = retry.clone();
+        bad[at] = value;
+        assert_lean_status(bad, STATUS_MALFORMED, "retry class or flag");
+    }
+    assert_lean_status(retry[..39].to_vec(), STATUS_MALFORMED, "retry truncated");
+    assert_lean_status(
+        [&retry[..], &[0]].concat(),
+        STATUS_MALFORMED,
+        "retry trailing byte",
+    );
 
     // RUNWAY_DERIVE with has_mark == 0 but non-zero mark_us
     let mut bad_mark = encode_runway_derive(&runway(100, None, 10, 0, 1, 1)).unwrap();

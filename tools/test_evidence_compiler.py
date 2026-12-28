@@ -64,7 +64,7 @@ FIFTH_BATCH = {f"CNF-{n}" for n in (
 )}
 ADDED_WHOLE = {"CNF-377", "CNF-390"}  # added since the sort
 PRICE_AND_CHECK_AGES = {"CNF-139"} | ADDED_WHOLE
-SCENARIO_COUNT = 113
+SCENARIO_COUNT = 115
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 

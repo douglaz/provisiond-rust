@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import re
 import time
-from workflow import PARAMETERS
+from workflow import PARAMETERS, RATES
 from w4_regressions import funded
 from w4_pools import engine_probe, finish_probe, hold_commit, RECONCILIATION_FIRST
 
@@ -265,18 +265,25 @@ def authentication_stop(w):
 
 def setting(w):
     # OVR-19: the refresh interval is a stated value of the profile; none, zero, negative, not
-    # finite, equal to and longer than the listing age are refused at startup before the lock.
+    # finite, equal to and longer than the listing age are refused at startup before the lock. So is a
+    # conversion haircut (PRV-13b) that is missing or negative.
     w.stop_engine()
     started_mark = len(w.events('engine', 'offer_listing_refresh_started'))
     generation = w.h.sql('SELECT generation FROM provisiond.startup_generation')
     without = {k: v for k, v in PARAMETERS.items() if k != 'listing_refresh_seconds'}
-    variants = [('none', json.dumps(without), True), ('zero', json.dumps(dict(PARAMETERS, listing_refresh_seconds=0)), True),
-                ('negative', json.dumps(dict(PARAMETERS, listing_refresh_seconds=-1)), True),
-                ('not_finite_text', json.dumps(dict(PARAMETERS, listing_refresh_seconds='Infinity')), True),
-                ('not_finite_number', json.dumps(dict(PARAMETERS, listing_refresh_seconds=float('inf'))), False),
-                ('fraction', json.dumps(dict(PARAMETERS, listing_refresh_seconds=1.5)), True),
-                ('equal', json.dumps(dict(PARAMETERS, listing_refresh_seconds=3600)), True),
-                ('longer', json.dumps(dict(PARAMETERS, listing_refresh_seconds=7200)), True)]
+    def haircut(**stated):
+        usd = {k: v for k, v in RATES['currencies']['USD'].items() if k != 'haircut_bps'}
+        return json.dumps(dict(PARAMETERS, rates=dict(RATES, currencies=dict(RATES['currencies'], USD=dict(usd, **stated)))))
+
+    interval, bps = 'listing_refresh_seconds', 'rates.currencies.USD.haircut_bps'
+    variants = [('none', json.dumps(without), interval), ('zero', json.dumps(dict(PARAMETERS, listing_refresh_seconds=0)), interval),
+                ('negative', json.dumps(dict(PARAMETERS, listing_refresh_seconds=-1)), interval),
+                ('not_finite_text', json.dumps(dict(PARAMETERS, listing_refresh_seconds='Infinity')), interval),
+                ('not_finite_number', json.dumps(dict(PARAMETERS, listing_refresh_seconds=float('inf'))), None),
+                ('fraction', json.dumps(dict(PARAMETERS, listing_refresh_seconds=1.5)), interval),
+                ('equal', json.dumps(dict(PARAMETERS, listing_refresh_seconds=3600)), interval),
+                ('longer', json.dumps(dict(PARAMETERS, listing_refresh_seconds=7200)), interval),
+                ('no_haircut', haircut(), bps), ('negative_haircut', haircut(haircut_bps=-1), bps)]
     failed = []
     for name, text, named in variants:
         w.parameters.write_text(text)
@@ -290,17 +297,25 @@ def setting(w):
         stdout, stderr = p.log.read_text(), p.error.read_text()
         refused = bool(exited) and p.returncode != 0 and 'startup_lock_acquired' not in stdout and 'generation_advanced' not in stdout
         w.h.event('listing_refresh_setting_refused', variant=name, exit_status=p.returncode, refused=refused,
-                  named='listing_refresh_seconds' in stderr, stderr_tail=stderr[-300:])
+                  named=bool(named) and named in stderr, stderr_tail=stderr[-300:])
         checked(failed, refused, f'profile {name}: the engine must refuse to start before its startup lock')
         if named:
-            checked(failed, 'listing_refresh_seconds' in stderr, f'profile {name}: the refusal must name the setting')
+            checked(failed, named in stderr, f'profile {name}: the refusal must name the setting')
     unchanged = w.h.sql('SELECT generation FROM provisiond.startup_generation') == generation
     checked(failed, unchanged, 'no refused start may advance the generation')
+    # The accounts are in the store, so one that bills in a currency without a haircut is met after the lock.
+    w.parameters.write_text(json.dumps(dict(PARAMETERS, rates=dict(RATES, currencies=dict(EUR=RATES['currencies']['USD'])))))
+    p = w.start('engine', dict(PROVISIOND_TEST_CONTROL=str(w.control)))
+    exited = within(lambda: p.poll() is not None, 10)
+    stderr = p.error.read_text()
+    checked(failed, exited and p.returncode != 0 and bps in stderr and 'account sim-' in stderr
+            and 'offer_listing_refresh_started' not in p.log.read_text(),
+            f'an account that bills in a currency without a haircut must refuse the start: {stderr[-300:]}')
     w.parameters.write_text(json.dumps(dict(PARAMETERS, listing_age_seconds=6, listing_refresh_seconds=5)))
     p = w.start_engine()
-    interval = within(lambda: [e for e in since(w, 'offer_listing_refresh_started', started_mark) if e.get('interval_ms') == 5000], 5)
-    w.h.event('listing_refresh_setting_valid', started=p.poll() is None, refresh_started=interval)
-    checked(failed, p.poll() is None and interval, 'a valid interval must start the engine and its refresh pass')
+    refreshed = within(lambda: [e for e in since(w, 'offer_listing_refresh_started', started_mark) if e.get('interval_ms') == 5000], 5)
+    w.h.event('listing_refresh_setting_valid', started=p.poll() is None, refresh_started=refreshed)
+    checked(failed, p.poll() is None and refreshed, 'a valid interval must start the engine and its refresh pass')
     w.parameters.write_text(json.dumps(PARAMETERS))
     restore(w)
     assert not failed, '; '.join(failed)

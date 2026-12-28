@@ -1,7 +1,7 @@
 # M16d scenario batch 5
 
 Stage served is M16d of P1. The clause tables refer to the
-[pinned checklist](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/10-conformance-checklist.md).
+[pinned checklist](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/10-conformance-checklist.md).
 [D-143](../docs/decisions.md#d-143-one-tenants-cancellations-are-decided-in-turn) and
 [D-145](../docs/decisions.md#d-145-no-floating-point-the-tenants-identifier-and-an-absence-that-is-recorded) record what changed in
 the product.

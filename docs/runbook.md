@@ -142,6 +142,9 @@ auth | curl -s -H @- "$OP/v1/operations" | jq '.operations[] | select(.status ==
 auth | curl -s -H @- "$OP/v1/operations/$ID" | jq
 ```
 
+A create or a deletion that is `failed` with `details.never_sent: true` needs no resolution: its request never left this host,
+so the provider has seen nothing. It is not repeated by itself. Restore the connection to the provider, then ask again.
+
 Decide from the provider's own record, not from the operation's last guess. For the simulator
 the provider record is its state; for a real provider it is the provider's console or API read by
 you, outside provisiond.
@@ -472,7 +475,7 @@ in `accrued_months` until a provider invoice covers that month.
 
 `bitcoin_direct` in a provider account's descriptor is your statement that the held bitcoin pays
 that provider directly, with no exchange in between
-([LDG-76](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L2345)). The software cannot check it.
+([LDG-76](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L2350)). The software cannot check it.
 
 **A wrong `true` is dangerous.** The solvency check then passes, lifts a halt and takes new
 deposits although the held bitcoin could not pay that provider while an exchange is closed.
@@ -576,7 +579,7 @@ is missing. None has a default.
 | `rates.deviation_band_bps` | How far from the median a source may be, in hundredths of a percent (LDG-60) | |
 | `rates.currencies.<code>.window_seconds` | The length of the window (LDG-58) | Takes effect at the next accepting pass. A larger one never ends an outage by itself. |
 | `rates.currencies.<code>.quorum` | How many sources must remain, three or more | |
-| `rates.currencies.<code>.minor_scale`, `haircut_bps` | The currency's decimal places, and the conversion margin stored with each observation (LDG-4) | |
+| `rates.currencies.<code>.minor_scale`, `haircut_bps` | The currency's decimal places, and the conversion margin stored with each observation (LDG-4). The margin is 0 to 10000. | The engine does not start while a currency that an account bills in has none, or one out of range. The error names `rates.currencies.<code>.haircut_bps`. Not needed for BTC, nor for a pay-first account. |
 
 How long an outage may last is `max_rate_outage_seconds` in each provider account's descriptor. Customers
 see it in every offer, except one sold for a prepaid term, which says `null` because no outage cancels it. All accounts must state the same value or the engine refuses to start. A new value

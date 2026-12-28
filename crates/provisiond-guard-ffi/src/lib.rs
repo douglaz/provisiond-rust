@@ -1,5 +1,6 @@
 //! Compiled Lean 4 FFI guard for `Provisiond.Meter` (`LDG-38`) and `Provisiond.Runway`
-//! (`LDG-16`, `LDG-33`, `OPS-41`, `ADR-0033`).
+//! (`LDG-16`, `LDG-33`, `OPS-41`, `ADR-0033`), and for the retry decision of `Provisiond.Claim`
+//! (`OPS-49`).
 //!
 //! All `unsafe` C FFI calls are confined to `owner.rs` on a single dedicated OS thread
 //! (`"provisiond-lean-owner"`), preserving `unsafe_code = "forbid"` in the root `provisiond`
@@ -16,7 +17,8 @@ pub use wire::{
     MeterStreamRequest, MeterStreamResponse, PROVISIOND_GUARD_ALLOCATION_FAILED,
     PROVISIOND_GUARD_BOUNDS, PROVISIOND_GUARD_INIT_FAILED, PROVISIOND_GUARD_MALFORMED,
     PROVISIOND_GUARD_OK, PROVISIOND_GUARD_OUTPUT_INVALID, PROVISIOND_GUARD_PANIC_SETTING,
-    RunwayDeriveRequest, RunwayDeriveResponse,
+    RetryClass, RetryDecision, RetryRequest, RetryResponse, RunwayDeriveRequest,
+    RunwayDeriveResponse,
 };
 
 /// Synchronously evaluate one `LDG-38` metering step via Lean (`Provisiond.Meter`).
@@ -47,6 +49,13 @@ pub async fn derive_runway_async(req: &RunwayDeriveRequest) -> Result<RunwayDeri
     let frame = wire::encode_runway_derive(req)?;
     let reply = owner::eval_async(frame).await?;
     wire::decode_runway_derive(&reply)
+}
+
+/// Charge one failed try of a store loop and decide what follows it (`OPS-49`) via Lean
+/// (`Provisiond.Claim.retryCharge` and `retryDecision`), without blocking Tokio workers.
+pub async fn retry_async(req: &RetryRequest) -> Result<RetryResponse, Error> {
+    let reply = owner::eval_async(wire::encode_retry(req)).await?;
+    wire::decode_retry(&reply)
 }
 
 /// Synchronously evaluate a batch of `LDG-38` metering steps via Lean

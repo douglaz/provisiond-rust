@@ -157,8 +157,22 @@ pub struct Currency {
     pub haircut_bps: i64,
 }
 
+fn haircut_parameter(code: &str) -> String {
+    format!("rates.currencies.{code}.haircut_bps")
+}
+
 impl Settings {
     pub fn new(value: serde_json::Value) -> Result<Self> {
+        for (code, currency) in value["currencies"].as_object().into_iter().flatten() {
+            // PRV-13b, OVR-19: stated for each currency. No value stands in for a missing one.
+            ensure!(
+                currency["haircut_bps"]
+                    .as_i64()
+                    .is_some_and(|bps| (0..=10_000).contains(&bps)),
+                "missing or invalid parameter {}",
+                haircut_parameter(code)
+            );
+        }
         let settings: Self = serde_json::from_value(value).context("invalid parameter rates")?;
         settings.validate()?;
         Ok(settings)
@@ -212,11 +226,20 @@ impl Settings {
                 "rates window for {code} must hold at least three passes"
             );
             ensure!(
-                (0..=18).contains(&currency.minor_scale)
-                    && (0..=10_000).contains(&currency.haircut_bps),
-                "invalid rates precision or haircut for {code}"
+                (0..=18).contains(&currency.minor_scale),
+                "invalid rates precision for {code}"
             );
         }
+        Ok(())
+    }
+    /// OVR-19, PRV-13b: a provider account that bills in `code` needs its conversion haircut. BTC
+    /// converts by a fixed unit (LDG-4).
+    pub fn covers(&self, account: &str, code: &str) -> Result<()> {
+        ensure!(
+            code == "BTC" || self.currencies.contains_key(code),
+            "missing parameter {}: provider account {account} bills in {code}",
+            haircut_parameter(code)
+        );
         Ok(())
     }
     /// LDG-61: the source set, fixed when the process starts.
@@ -398,11 +421,6 @@ mod tests {
             ("/currencies/USD/quorum", json!(4)),
             ("/currencies/USD/window_seconds", json!(59)),
             ("/currencies/USD/minor_scale", json!(-1)),
-            ("/currencies/USD/haircut_bps", json!(10_001)),
-            (
-                "/currencies/USD",
-                json!({"window_seconds":60,"quorum":3,"minor_scale":2}),
-            ),
             (
                 "/currencies",
                 json!({"BTC":{"window_seconds":60,"quorum":3,"minor_scale":2,"haircut_bps":0}}),
@@ -412,5 +430,28 @@ mod tests {
             *stated.pointer_mut(pointer).unwrap() = value.clone();
             assert!(Settings::new(stated).is_err(), "{pointer} {value}");
         }
+        // PRV-13b: the refusal names the parameter, stated wrongly or not at all.
+        for value in [
+            json!(null),
+            json!(-1),
+            json!(0.5),
+            json!("0"),
+            json!(10_001),
+        ] {
+            let mut stated = stated();
+            stated["currencies"]["USD"]["haircut_bps"] = value;
+            let refusal = Settings::new(stated).unwrap_err().to_string();
+            assert!(
+                refusal.contains("rates.currencies.USD.haircut_bps"),
+                "{refusal}"
+            );
+        }
+        let settings = Settings::new(stated()).unwrap();
+        assert!(settings.covers("a", "USD").is_ok() && settings.covers("a", "BTC").is_ok());
+        let refusal = settings.covers("a", "EUR").unwrap_err().to_string();
+        assert!(
+            refusal.contains("rates.currencies.EUR.haircut_bps"),
+            "{refusal}"
+        );
     }
 }

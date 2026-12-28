@@ -93,8 +93,11 @@ def parameters(rates=None, **changes):
 
 
 def configure(w, rates=None, **changes):
-    """OVR-19: the engine reads these at its next start."""
-    w.parameters.write_text(json.dumps(parameters(rates, **changes)))
+    """OVR-19: the engine reads these at its next start. The accounts bill in a stated currency (PRV-13b)."""
+    stated = parameters(rates, **changes)
+    w.parameters.write_text(json.dumps(stated))
+    w.h.sql(f"""UPDATE provisiond.provider_accounts SET descriptor=descriptor
+        ||jsonb_build_object('currency','{next(iter(stated['rates']['currencies']))}')""")
 
 
 def quote(w, sources=SOURCES, dated={}, **prices):

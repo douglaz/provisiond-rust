@@ -166,6 +166,80 @@ fn check_error(err: wire::Error, kind: &str, status: Option<u16>, accepted: Opti
     assert!(!err.to_string().contains("provider-private-text"));
 }
 
+/// CNF-322: the driver states that the request never left, and only here.
+fn check_never_sent(err: wire::Error, kind: &str) {
+    assert_eq!(err.0["kind"], kind);
+    assert_eq!(
+        err.0["details"],
+        json!({"status": null, "accepted": false, "never_sent": true})
+    );
+}
+
+#[tokio::test]
+async fn cnf322_only_a_request_without_a_sent_byte_carries_the_statement() {
+    // Refused before the credential's first contact, then for the request itself.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let refused = client(socket.local_addr().unwrap());
+    check_never_sent(
+        refused.order_unpaid(1, 1, 1).await.err().unwrap(),
+        "network",
+    );
+    *refused.contact.lock().await = Some(Contact::Accepted);
+    let order = refused.order_unpaid(1, 1, 1).await.err().unwrap();
+    check_never_sent(order, "network");
+    let key = refused.register_ssh_key("order", "ssh-ed25519 fixture");
+    check_never_sent(key.await.err().unwrap(), "network");
+    check_never_sent(
+        refused
+            .delete_machine_observing("1", None)
+            .await
+            .err()
+            .unwrap(),
+        "network",
+    );
+    // A read, and a change that follows an accepted order, say nothing about it.
+    for error in [
+        refused.list_images().await.err().unwrap(),
+        refused.disable_renewal("1").await.err().unwrap(),
+        refused.request_invoice("1").await.err().unwrap(),
+        refused.delete_ssh_key(1).await.err().unwrap(),
+    ] {
+        check_error(error, "network", None, Some(false));
+    }
+
+    // The TLS setup does not finish: the peer closes, or never answers.
+    for (answers, kind) in [(false, "timeout"), (true, "network")] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut hosted = client(listener.local_addr().unwrap());
+        hosted.endpoint = endpoint(&format!("https://{}", listener.local_addr().unwrap())).unwrap();
+        hosted.bound = Duration::from_millis(150);
+        *hosted.contact.lock().await = Some(Contact::Accepted);
+        let (reply, _held) = tokio::join!(hosted.delete_machine_observing("1", None), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            (!answers).then_some(stream)
+        });
+        check_never_sent(reply.err().unwrap(), kind);
+    }
+
+    // From the first byte on, the same kinds do not carry it.
+    for (bytes, kind) in [(1, "network"), (usize::MAX, "timeout")] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut sent = client(listener.local_addr().unwrap());
+        sent.bound = Duration::from_millis(150);
+        *sent.contact.lock().await = Some(Contact::Accepted);
+        let (reply, _held) = tokio::join!(sent.delete_machine_observing("1", None), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            if bytes == 1 {
+                stream.read_exact(&mut [0]).await.unwrap();
+                return None;
+            }
+            Some(stream)
+        });
+        check_error(reply.err().unwrap(), kind, None, None);
+    }
+}
+
 #[tokio::test]
 async fn prv5_http_status_transport_and_deadline() {
     for (status, kind) in [
@@ -544,7 +618,7 @@ async fn prv52_waiting_operation_times_out_during_another_contacts_attempt() {
         let reply = timeout(Duration::from_millis(500), second.order_unpaid(1, 1, 1))
             .await
             .expect("a waiting operation must finish within its own deadline");
-        check_error(reply.err().unwrap(), "timeout", None, Some(false));
+        check_never_sent(reply.err().unwrap(), "timeout");
         assert!(
             timeout(Duration::from_millis(50), listener.accept())
                 .await
@@ -623,7 +697,7 @@ async fn prv5_order_deadline_prevents_the_first_write_after_connect() {
     let mut received = Vec::new();
     stream.read_to_end(&mut received).await.unwrap();
     assert!(received.is_empty(), "order bytes sent after the deadline");
-    check_error(reply.err().unwrap(), "timeout", None, Some(false));
+    check_never_sent(reply.err().unwrap(), "timeout");
 }
 
 #[tokio::test]

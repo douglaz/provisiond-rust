@@ -269,10 +269,11 @@ pub async fn call(
     body: &Value,
     bound: Duration,
 ) -> Result<Value> {
-    let (_, body) = call_with_status(address, method, path, body, bound, None).await?;
+    let (_, body) = call_with_status(address, method, path, body, bound, None, &mut false).await?;
     Ok(body)
 }
 
+/// `sent` is set once a byte of the request may have been handed to the connection (PRV-5).
 pub(crate) async fn call_with_status(
     address: SocketAddr,
     method: &str,
@@ -280,12 +281,14 @@ pub(crate) async fn call_with_status(
     body: &Value,
     bound: Duration,
     on_accepted: StatusObserver<'_>,
+    sent: &mut bool,
 ) -> Result<(u16, Value)> {
     ensure!(address.ip().is_loopback(), "simulator must use loopback");
     tokio::time::timeout(bound, async {
         let mut stream = TcpStream::connect(address).await?;
         let body = body.to_string();
         let request = format!("{method} {path} HTTP/1.1\r\nHost: simulator\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        *sent = true;
         stream.write_all(request.as_bytes()).await?;
         let mut bytes = Vec::new();
         let mut reader = BufReader::new(stream.take(2_097_153));
@@ -311,6 +314,7 @@ pub(crate) async fn call_with_status(
 
 pub(crate) struct ProviderReply {
     pub status: Option<u16>,
+    /// Whether a byte of the request may have been handed to the connection.
     pub sent: bool,
     pub body: std::io::Result<Vec<u8>>,
 }
@@ -557,14 +561,14 @@ async fn exchange(
             let written = poll_fn(|cx| {
                 // PRV-5: readiness can resume after the timer has expired.
                 check_deadline(deadline)?;
+                // With TLS, a write can fail after part of its record reached the connection.
+                *sent = true;
                 Pin::new(&mut stream).poll_write(cx, remaining)
             })
             .await?;
             if written == 0 {
                 return Err(Error::from(ErrorKind::WriteZero));
             }
-            // With TLS, bytes accepted by the stream can reach the peer on flush.
-            *sent = true;
             remaining = &remaining[written..];
         }
     }
