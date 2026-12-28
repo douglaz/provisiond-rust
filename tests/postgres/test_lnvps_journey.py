@@ -290,7 +290,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                invoice_issued=True, credential_refused=False, key_data={}, next_key_id=1,
                                attached_key=1 if paid else None, enumeration_blocked=False,
                                redirect_path=None, malformed_key_reply=False, delete_status=None,
-                               drop_reply=None)
+                               drop_reply=None, payments_status=None)
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1), transfer_gb=None,
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     upstream.standard_template = template
@@ -407,6 +407,9 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             stage = upstream.stage
             if self.path == '/api/v1/subscriptions/1/payments':
                 upstream.before_payment_read()
+                if upstream.payments_status:
+                    self.reply(upstream.payments_status, None)
+                    return
                 payment = dict(id=payment_hash, subscription_id=1, expires=upstream.payment_expires or expires,
                                payment_type='Purchase', is_paid=upstream.paid,
                                data=dict(lightning=upstream.payment_lightning or encoded))
@@ -591,6 +594,26 @@ def pay_eur_pilot(journey, upstream, key):
     payer = SimulatedPayer(10_919, journey.payable_invoice)
     assert payer.pay(op, (op, upstream.invoice[0]), upstream.invoice) == 'paid'
     return op
+
+
+def removed_order(journey, upstream, key, payment_hash):
+    """PRV-51: an unpaid order whose invoice ended 400 seconds ago, while the engine was stopped, and that the
+    provider has since removed. The invoice is made to last an hour, and its recorded end then moves back."""
+    w = journey.workflow
+    made = datetime.now(timezone.utc).replace(microsecond=0)
+    end, ended = made + timedelta(hours=1), made - timedelta(seconds=400)
+    upstream.invoice, upstream.payment_expires = simulated_invoice(made, payment_hash=payment_hash), end.isoformat()
+    op = submit_order(journey, key)
+    wanted = 'payment' if upstream.paid else 'payable'
+    eventually(lambda: journey.steps_for(op).get(wanted))
+    w.stop_engine()
+    moved = [f'{t:%Y-%m-%dT%H:%M:%SZ}' for t in (end, ended)]
+    rows = w.h.sql(f"""SET session_replication_role=replica; UPDATE provisiond.pay_first_steps
+        SET outcome=replace(outcome::text,'{moved[0]}','{moved[1]}')::jsonb WHERE operation_id='{op}' AND outcome::text LIKE '%{moved[0]}%'
+        RETURNING step""").splitlines()
+    assert 'invoice' in rows, rows
+    upstream.stage, upstream.payments_status = 'absent', 404
+    return op, ended
 
 
 def retire(w, op):
@@ -2109,6 +2132,102 @@ COMMIT /* store COMMIT */;
             eventually(lambda: cleanup_reports(h, 'machine') == {'1'})
             upstream.stage = 'absent'
             eventually(lambda: cleanup_reports(h, 'machine') == set())
+
+    @iteration_only
+    def test_removed_order_ends_only_on_the_payers_record(self):
+        # CNF-375, PRV-51, WIR-35, OPS-27/31: the provider removed the unpaid order before anyone read that its
+        # invoice had ended.
+        with lnvps_database() as (journey, upstream):
+            h, w = journey.h, journey.workflow
+            clock = lambda t: f'{t:%Y-%m-%dT%H:%M:%SZ}'
+            removed = lambda op: journey.steps_for(op).get('resolution_read', {}).get('order_removed')
+
+            def resolve(op, key, status=200, resolution='absent', **payer):
+                body = dict(resolution=resolution, operator_ref='opref-node-record')
+                if payer:
+                    body['payer_evidence'] = payer
+                return operator(w, f'/v1/operations/{op}/actions/resolve', body, key, status=status)
+
+            def refused(op, name, **payer):
+                before = operation_state(w, op)
+                with self.subTest(name):
+                    error = resolve(op, 'refused-' + name.replace(' ', '-'), 409, **payer)['error']
+                    self.assertEqual((error['kind'], error['details']), ('conflict', dict(reason='state')))
+                    self.assertEqual(operation_state(w, op), before)
+                    self.assertNotIn('payer_evidence', journey.steps_for(op))
+
+            def ended_free(op, evidence):
+                """The reserve is released in full, nothing is charged, and the restricted record says why."""
+                state, steps = operation_state(w, op), journey.steps_for(op)
+                self.assertEqual((state['operation']['status'], state['operation']['resolution'], state['ledger'],
+                                  state['deficiencies'], [c['state'] for c in state['commitments']]),
+                                 ('failed', 'absent', [], [], ['closed']))
+                kept = steps['payer_evidence']
+                self.assertEqual((kept['evidence'], kept['operator'], kept['operator_ref']),
+                                 (evidence, 'operator-a', 'opref-node-record'))
+                self.assertTrue(kept['decided_at'])
+                # LDG-39: the invoice can cost nothing any more, so the solvency check waits for nothing.
+                self.assertEqual(h.sql(f"SELECT count(*) FROM provisiond.pay_first_open_exposures WHERE operation_id='{op}'"), '0')
+
+            op, end = removed_order(journey, upstream, 'removed-none', '11' * 32)
+            read = datetime.now(timezone.utc)
+            good = dict(payment_hash='11' * 32, payment='none', read_at=clock(read),
+                        no_authorization_since=clock(read - timedelta(seconds=30)))
+            # First a payment read that fails, then a listing that still shows the machine, then one that fails.
+            for name, stage, status, blocked in (('payment read failed', 'absent', 503, False),
+                                                 ('machine shown', 'unpaid', 404, False),
+                                                 ('listing failed', 'absent', 404, True)):
+                upstream.stage, upstream.payments_status, upstream.enumeration_blocked = stage, status, blocked
+                w.start_engine()
+                w.wait_status(op, 'needs_reconciliation')
+                sweeps = len(w.events('engine', 'resolution_sweep_complete'))
+                eventually(lambda: len(w.events('engine', 'resolution_sweep_complete')) >= sweeps + 3)
+                self.assertIsNone(removed(op))
+                refused(op, name, **good)
+                w.stop_engine()
+            upstream.enumeration_blocked = False
+            w.start_engine()
+            eventually(lambda: removed(op))
+            account_passes(w)
+            state = operation_state(w, op)
+            self.assertEqual((state['operation']['status'], state['operation']['resolution'],
+                              [c['state'] for c in state['commitments']]), ('needs_reconciliation', None, ['open']),
+                             'OPS-27: no pass resolves it')
+            refused(op, 'no evidence')
+            for payment in ('succeeded', 'in_flight', 'unknown'):
+                refused(op, payment, **dict(good, payment=payment))
+            refused(op, 'another hash', **dict(good, payment_hash='22' * 32))
+            inside = clock(end + timedelta(seconds=300))
+            refused(op, 'inside the margin', **dict(good, read_at=inside, no_authorization_since=inside))
+            refused(op, 'still authorized', **dict(good, no_authorization_since=clock(read + timedelta(seconds=1))))
+            refused(op, 'read in the future', **dict(good, read_at=clock(read + timedelta(hours=1))))
+            error = resolve(op, 'wrong-form', 400, 'abandoned', **good)['error']
+            self.assertEqual((error['kind'], error['details']), ('invalid_request', dict(field='/payer_evidence')))
+            self.assertEqual(resolve(op, 'node-record', **good), resolve(op, 'node-record', **good))
+            ended_free(op, good)
+
+            # Once more with a payment that finally failed.
+            retire(w, op)
+            op, _ = removed_order(journey, upstream, 'removed-failed', '33' * 32)
+            w.start_engine()
+            eventually(lambda: removed(op))
+            failed = dict(good, payment_hash='33' * 32, payment='failed', read_at=clock(datetime.now(timezone.utc)))
+            resolve(op, 'node-record-failed', **failed)
+            ended_free(op, failed)
+            # LDG-39: a payment that the provider shows after all is the operator's cost, once.
+            upstream.payments_status, upstream.paid = None, True
+            eventually(lambda: operation_state(w, op)['deficiencies'])
+            account_passes(w)
+            state = operation_state(w, op)
+            self.assertEqual(([d['cause'] for d in state['deficiencies']], state['ledger']), (['unrecoverable_first_unit'], []))
+
+            # The provider's record showed this one paid before it was removed.
+            retire(w, op)
+            op, _ = removed_order(journey, upstream, 'removed-paid', '44' * 32)
+            w.start_engine()
+            w.wait_status(op, 'needs_reconciliation')
+            account_passes(w)
+            refused(op, 'shown paid', **dict(good, payment_hash='44' * 32, read_at=clock(datetime.now(timezone.utc))))
 
     @iteration_only
     def test_expired_reserve_released_before_blocking_exposure_read(self):

@@ -1,6 +1,6 @@
 //! OPS-27/29/30/33/36, STO-3/19: evidence transitions, never worker claims.
 use super::Claim;
-use super::pay_first::record::{PayFirstResolution, check_resolution};
+use super::pay_first::record::{PayFirstResolution, check_payer_evidence, check_resolution};
 use crate::{ledger, pricing, store::Transaction};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -112,6 +112,11 @@ impl Transaction {
         };
         let pay_first =
             pricing::pay_first(&summary["offer"]["accepted_terms"]["pricing_descriptor"]);
+        // OPS-27, PRV-51: no pass resolves a pay-first create, whatever its account's descriptor says now.
+        if pay_first && r.automatic {
+            return Ok(false);
+        }
+        let payer = Some(&r.evidence["payer_evidence"]).filter(|payer| !payer.is_null());
         let history = if pay_first {
             let mut history = self.pay_first_history(&r.id).await?;
             if r.verb != "observed" {
@@ -123,7 +128,13 @@ impl Transaction {
         };
         let mut evidence = r.evidence.clone();
         let proof = if pay_first {
-            let proof = check_resolution(&history, &r.verb, &r.machine["external_id"])?;
+            let proof = match payer {
+                Some(payer) => {
+                    let reads = self.pay_first_payment_reads(&r.id).await?;
+                    check_payer_evidence(&history, &reads, payer, r.observed_at)?
+                }
+                None => check_resolution(&history, &r.verb, &r.machine["external_id"])?,
+            };
             match &proof {
                 PayFirstResolution::Observed { read, .. } => {
                     evidence["provider_read"] = read.clone()
@@ -209,6 +220,11 @@ impl Transaction {
             }
         } else {
             self.release_create(&r.id, commitment.as_deref()).await?;
+            if let Some(payer) = payer.filter(|_| pay_first) {
+                let reference = &r.evidence["operator_ref"];
+                self.record_payer_evidence(&r.id, payer, &r.resolver, reference, &r.observed_at)
+                    .await?;
+            }
             if let Some(PayFirstResolution::Released(msat, _)) = proof {
                 return self
                     .pay_first_deficiency(&r.id, &account, msat, None)

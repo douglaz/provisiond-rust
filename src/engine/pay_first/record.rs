@@ -1,4 +1,5 @@
 //! PRV-51: operation step evidence and the write-once invoice request licence.
+use super::CLOCK_MARGIN;
 use crate::store::Transaction;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -58,6 +59,59 @@ pub(in crate::engine) fn check_resolution<'a>(
         }
         _ => Err(refuse().into()),
     }
+}
+
+/// PRV-51: the last recorded expiry of the order's own invoice, over the invoice itself and every
+/// provider read. `None` where no invoice was recorded, or where a read lists another one.
+fn sole_invoice_end(history: &Value, reads: &[Value]) -> Option<DateTime<Utc>> {
+    let invoice = &history["invoice"];
+    let hash = invoice["decoded"]["payment_hash"].as_str()?;
+    let mut end = instant(&invoice["decoded"]["expires_at"])?;
+    if !invoice["provider_payment_id"].is_null() && invoice["provider_payment_id"] != hash {
+        return None;
+    }
+    for (listed, expiry) in reads.iter().flat_map(listed_expiries) {
+        if listed != hash {
+            return None;
+        }
+        end = end.max(expiry.unwrap_or(end));
+    }
+    Some(end)
+}
+
+/// PRV-51, an unpaid order the provider removed: the operator's reading of the paying node takes the
+/// place of the provider's. Every condition is needed, and one that is not met refuses (WIR-35).
+pub(in crate::engine) fn check_payer_evidence<'a>(
+    history: &'a Value,
+    reads: &[Value],
+    payer: &Value,
+    now: DateTime<Utc>,
+) -> Result<PayFirstResolution<'a>> {
+    let read = &history["resolution_read"];
+    let unpaid = read["paid_seen"] != true
+        && history["payment"]["status"] != "paid"
+        && !reads
+            .iter()
+            .any(|read| read["paid_seen"] == true || read["status"] == "paid")
+        && paid_delivery(history).is_none();
+    let met = || {
+        let past = sole_invoice_end(history, reads)? + CLOCK_MARGIN;
+        let read_at = instant(&payer["read_at"])?;
+        Some(
+            history["order_identifier_conflict"] != true
+                && unpaid
+                && payer["payment_hash"] == history["invoice"]["decoded"]["payment_hash"]
+                && read_at > past
+                && read_at <= now
+                && instant(&payer["no_authorization_since"])? <= read_at
+                && matches!(payer["payment"].as_str(), Some("none" | "failed"))
+                && instant(&read["order_removed"]["read_at"])? > past,
+        )
+    };
+    if met() != Some(true) {
+        return Err(crate::wire::Error::conflict(crate::wire::Reason::State).into());
+    }
+    Ok(PayFirstResolution::Released(0, read))
 }
 
 /// PRV-51/LDG-39: the confirmed paid amount. A partial page can prove payment of
@@ -165,6 +219,16 @@ fn unpaid_expiry_proof(reads: &[Value]) -> Option<&Value> {
     }
     proof
 }
+
+/// LDG-39: the orders whose payment the passes still look for. An order that an operator ended on the
+/// paying node's record is no open exposure, but a payment that the provider shows after all is still
+/// the operator's cost. It is read for as long as its operation row is retained.
+const TRACKED: &str = "SELECT operation_id,provider_account FROM provisiond.pay_first_open_exposures
+    UNION SELECT p.operation_id,p.provider_account FROM provisiond.pay_first_orders p
+        JOIN provisiond.operations o ON o.id=p.operation_id
+        JOIN provisiond.pay_first_steps s ON s.operation_id=p.operation_id AND s.step='payer_evidence'
+        WHERE o.status='failed'
+          AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_order_costs c WHERE c.operation_id=p.operation_id)";
 
 impl Transaction {
     /// OPS-32/DOM-19/PRV-51: cache the reading under tenant serialization.
@@ -321,7 +385,10 @@ impl Transaction {
         Ok(unpaid_expiry_proof(&reads).cloned().unwrap_or(Value::Null))
     }
 
-    async fn pay_first_payment_reads(&mut self, id: &str) -> Result<Vec<Value>> {
+    pub(in crate::engine) async fn pay_first_payment_reads(
+        &mut self,
+        id: &str,
+    ) -> Result<Vec<Value>> {
         let reads = self
             .rows(
                 "SELECT outcome::text FROM provisiond.pay_first_steps
@@ -355,8 +422,9 @@ impl Transaction {
         // LDG-39: a settled or retired order keeps taking payment evidence while exposed.
         let exposed = if pending.is_empty() {
             self.rows(
-                "SELECT provider_account FROM provisiond.pay_first_open_exposures
-                 WHERE operation_id=$1::text::uuid",
+                &format!(
+                    "SELECT provider_account FROM ({TRACKED}) e WHERE operation_id=$1::text::uuid"
+                ),
                 &[&id],
             )
             .await?
@@ -373,6 +441,9 @@ impl Transaction {
                 let mut reads = self.pay_first_payment_reads(id).await?;
                 reads.push(outcome.clone());
                 outcome["all_unpaid_expired"] = json!(unpaid_expiry_proof(&reads) == reads.last());
+            }
+            if outcome["order_removed"].is_object() {
+                outcome["order_removed"] = self.kept_order_removal(id, &outcome).await?;
             }
             self.rows(
                 "INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
@@ -391,6 +462,50 @@ impl Transaction {
         Ok(())
     }
 
+    /// PRV-51: the first reads that qualify stand, so a repeat adds no row. A read made inside the
+    /// clock margin or inside PRV-36's window is no evidence of absence.
+    async fn kept_order_removal(&mut self, id: &str, outcome: &Value) -> Result<Value> {
+        let history = self.pay_first_history(id).await?;
+        let kept = &history["resolution_read"]["order_removed"];
+        if kept.is_object() {
+            return Ok(kept.clone());
+        }
+        let candidate = &outcome["order_removed"];
+        let reads = self.pay_first_payment_reads(id).await?;
+        let late = instant(&candidate["read_at"])
+            .zip(sole_invoice_end(&history, &reads))
+            .is_some_and(|(read, end)| read - end > CLOCK_MARGIN);
+        let past = late
+            && self
+                .create_past_window(id, candidate["read_at"].as_str().context("read time")?)
+                .await?;
+        Ok(if past { candidate.clone() } else { Value::Null })
+    }
+
+    /// PRV-51: the restricted record of the operator's evidence, with who decided and when. The
+    /// invoice can no longer be paid, so its exposure ends without a cost (LDG-39).
+    pub(in crate::engine) async fn record_payer_evidence(
+        &mut self,
+        id: &str,
+        payer: &Value,
+        operator: &str,
+        operator_ref: &Value,
+        decided_at: &DateTime<Utc>,
+    ) -> Result<()> {
+        let decision = json!({"evidence":payer,"operator":operator,"operator_ref":operator_ref,
+            "decided_at":decided_at});
+        let closed = json!({"reason":"payer_evidence"});
+        for (step, outcome) in [("payer_evidence", decision), ("exposure_closed", closed)] {
+            self.rows(
+                "INSERT INTO provisiond.pay_first_steps(operation_id,step,outcome)
+                 VALUES($1::text::uuid,$2,$3::text::jsonb) RETURNING sequence",
+                &[&id, &step, &outcome.to_string()],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// LDG-39: close the exposures retained evidence already settles. List the rest
     /// with whether their account can be read.
     pub(in crate::engine) async fn pay_first_exposures(
@@ -398,10 +513,10 @@ impl Transaction {
     ) -> Result<Vec<(String, String, bool)>> {
         let rows = self
             .rows(
-                "SELECT e.operation_id::text,e.provider_account,COALESCE(s.status NOT IN ('credentials_rejected','terminated'),false)
-                 FROM provisiond.pay_first_open_exposures e
+                &format!("SELECT e.operation_id::text,e.provider_account,COALESCE(s.status NOT IN ('credentials_rejected','terminated'),false)
+                 FROM ({TRACKED}) e
                  LEFT JOIN provisiond.provider_account_status s ON s.provider_account=e.provider_account
-                 ORDER BY e.operation_id",
+                 ORDER BY e.operation_id"),
                 &[],
             )
             .await?;
@@ -620,6 +735,63 @@ mod tests {
             check_resolution(&history, "observed", &json!("7")).unwrap(),
             PayFirstResolution::Observed { .. }
         ));
+    }
+
+    /// PRV-51, an unpaid order the provider removed: each condition alone refuses.
+    #[test]
+    fn prv51_payer_evidence_needs_every_condition() {
+        let history = json!({
+            "invoice":{"provider_payment_id":"a","decoded":{"payment_hash":"a","expires_at":"2027-01-01T00:00:00Z"}},
+            "resolution_read":{"order_removed":{"read_at":"2027-01-01T01:05:01Z"}}
+        });
+        let listed = |hash: &str, paid: bool| json!({"paid_seen":paid,"payment_hashes":[hash],"invoice_expiries":{hash:"2027-01-01T01:00:00Z"}});
+        let payer = json!({"payment_hash":"a","payment":"none",
+            "no_authorization_since":"2027-01-01T01:05:01Z","read_at":"2027-01-01T01:05:01Z"});
+        let now = instant(&json!("2027-01-01T01:05:01Z")).unwrap();
+        let met = |history: &Value, reads: &[Value], payer: &Value, now| {
+            check_payer_evidence(history, reads, payer, now).is_ok()
+        };
+        let reads = [listed("a", false)];
+        assert!(met(&history, &reads, &payer, now));
+        assert!(!met(&history, &[listed("a", true)], &payer, now));
+        assert!(!met(
+            &history,
+            &[reads[0].clone(), listed("b", false)],
+            &payer,
+            now
+        ));
+        assert!(!met(
+            &history,
+            &reads,
+            &payer,
+            now - chrono::TimeDelta::seconds(1)
+        ));
+        for (member, value) in [
+            ("payment_hash", "b"),
+            ("payment", "succeeded"),
+            ("payment", "in_flight"),
+            ("payment", "unknown"),
+            // The provider moved the invoice's end by an hour, and this reading is at the margin.
+            ("read_at", "2027-01-01T01:05:00Z"),
+            ("no_authorization_since", "2027-01-01T01:05:02Z"),
+        ] {
+            let mut payer = payer.clone();
+            payer[member] = json!(value);
+            assert!(!met(&history, &reads, &payer, now), "{member} {value}");
+        }
+        for (pointer, value) in [
+            (
+                "/resolution_read/order_removed/read_at",
+                json!("2027-01-01T01:05:00Z"),
+            ),
+            ("/resolution_read/order_removed", Value::Null),
+            ("/invoice/provider_payment_id", json!("b")),
+            ("/invoice/decoded", Value::Null),
+        ] {
+            let mut history = history.clone();
+            *history.pointer_mut(pointer).unwrap() = value;
+            assert!(!met(&history, &reads, &payer, now), "{pointer}");
+        }
     }
 
     #[test]

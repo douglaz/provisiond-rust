@@ -23,6 +23,22 @@ fn machine_past(window: &str, listed: &str) -> String {
         "COALESCE({listed}::text::timestamptz-(SELECT COALESCE(o.mutation_wait_ended_at,o.updated_at) FROM provisiond.operations o WHERE o.machine_id=m.id AND o.kind='create' ORDER BY o.created_at LIMIT 1)>={window},true)"
     )
 }
+impl Transaction {
+    /// PRV-36: whether a read begun at `started` came after the create's wait and its account's window.
+    pub(super) async fn create_past_window(&mut self, id: &str, started: &str) -> Result<bool> {
+        let account = self
+            .rows(
+                "SELECT provider_account FROM provisiond.operations WHERE id=$1::text::uuid",
+                &[&id],
+            )
+            .await?[0]
+            .get::<_, String>(0);
+        let sql = format!(
+            "SELECT $3::text::timestamptz-COALESCE(mutation_wait_ended_at,updated_at)>={WINDOW} FROM provisiond.operations WHERE id=$2::text::uuid"
+        );
+        Ok(self.rows(&sql, &[&account, &id, &started]).await?[0].get(0))
+    }
+}
 async fn past_recovery_window(tx: &mut Transaction, account: &str, started: &str) -> Result<bool> {
     let sql = format!("SELECT {}", recovery_clear(WINDOW, "$2"));
     Ok(tx.rows(&sql, &[&account, &started]).await?[0].get(0))
@@ -334,7 +350,7 @@ impl Engine {
             let resolution = async {
                 if row["kind"] == "create" {
                     if crate::pricing::pay_first(descriptor) {
-                        self.read_pay_first_resolution(&component, d, account, id)
+                        self.read_pay_first_resolution(&component, d, account, id, true)
                             .await?;
                     } else {
                         self.reconcile_create(&component, d, descriptor, row)
@@ -388,7 +404,7 @@ impl Engine {
                     .get(account)
                     .is_some_and(crate::pricing::pay_first)
             {
-                let read = self.read_pay_first_resolution(&component, d, account, id);
+                let read = self.read_pay_first_resolution(&component, d, account, id, false);
                 let read = async { Ok((read.await?, true)) };
                 self.subject(&component, "exposure", id, read).await?;
             }
