@@ -410,8 +410,9 @@ impl State {
         }
         if act == Some(Act::Enrol) {
             self.rate(&source.to_string(), true)?;
-            let v = wire::parse(&r.body)?;
-            // API-33/40, WIR-12: reserve atomically before other body validation.
+            // API-33/40, WIR-12, CNF-8: reserve atomically before other body validation. A body that
+            // does not parse holds no token, and is refused as any other without one.
+            let v = wire::parse(&r.body).unwrap_or_default();
             let admission = self
                 .admission
                 .consume(v["admission_token"].as_str().unwrap_or(""))?;
