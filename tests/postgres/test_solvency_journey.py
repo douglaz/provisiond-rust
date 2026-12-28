@@ -220,7 +220,8 @@ class SolvencyJourneyTests(unittest.TestCase):
 
     def test_an_old_check_stops_new_sales_and_nothing_else(self):
         """CNF-390 (LDG-20/40, API-7, OVR-19, WIR-9a/15): the greatest age of a counted check."""
-        age, held = 6, dict(channels=dict(local_sats=100_000, encumbered_sats=0), outputs=[])
+        # An admission is tried under `wide`, so that it does not have to end within the short age.
+        age, wide, held = 6, 3600, dict(channels=dict(local_sats=100_000, encumbered_sats=0), outputs=[])
         with solvency_workflow() as w:
             h = w.h
             clock = lambda: h.sql('SELECT clock_timestamp()')
@@ -258,7 +259,7 @@ class SolvencyJourneyTests(unittest.TestCase):
                 w.wait_status(op, 'succeeded')
             kept, ended = (operation_state(w, op)['machine']['id'] for op in bought)
             deposit = mint(w, tenant, 'unpaid')
-            run(age)
+            run(wide)
             counted(clock())
 
             # A check on balances that an earlier one used leaves the time where the read put it.
@@ -273,11 +274,12 @@ class SolvencyJourneyTests(unittest.TestCase):
             report(channels=None)
             unreadable = clock()
             sales('covered')
-            swept = len(events(w.engine, 'resolution_sweep_complete'))
+            self.assertEqual(alarms(w, 'solvency_check_stale'), [])
+            run(age)
             (alarm,) = eventually(lambda: alarms(w, 'solvency_check_stale'))
             self.assertEqual(alarm['details']['max_age_seconds'], age)
+            eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) >= 3)
             sales('old', 'solvency_check_stale')
-            self.assertGreater(len(events(w.engine, 'resolution_sweep_complete')), swept + 2)
             self.assertEqual(health(f"solvency_halt||' '||(solvency_checked_at<'{unreadable}')"), 'false true')
             # Nothing else stops: the invoice is good, the meter posts, and a machine can be deleted.
             view = lambda: w.request('GET', '/v1/deposits/' + deposit['id'], tenant=tenant)
@@ -297,7 +299,7 @@ class SolvencyJourneyTests(unittest.TestCase):
                 self.assertEqual(health("clock_timestamp()-solvency_checked_at>interval '1.3 seconds'"), 't')
                 sales('old', 'solvency_check_stale')
             report()
-            run(age)
+            run(wide)
             counted(clock())
             sales('old')
 
@@ -309,7 +311,8 @@ class SolvencyJourneyTests(unittest.TestCase):
             eventually(lambda: health('solvency_checked_at IS NOT NULL') == 't')
             sales('none')
 
-            # An incomplete check counts.
+            # An incomplete check counts. Its time moves on, so the short age is met however long this takes.
+            run(age)
             bill(w, 'usd', 7, currency='USD')
             h.sql("""UPDATE provisiond.rates SET available=false WHERE currency='USD';
                 UPDATE provisiond.provider_accounts SET descriptor=descriptor-'bitcoin_direct' WHERE account='sim-b'""")
