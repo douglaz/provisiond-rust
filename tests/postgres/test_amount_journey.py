@@ -43,5 +43,7 @@ class AmountTests(unittest.TestCase):
                                      ('halted', 'solvency'))
                     self.assertNotIn('balance_sats', refusal)
             finally:
-                w.close()
-                assert h.cleanup()
+                try:
+                    w.close()
+                finally:
+                    assert h.cleanup()

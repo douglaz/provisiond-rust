@@ -8982,3 +8982,40 @@ and the engine, and a separate payer's folder.
   sources did not change with the pin. A stopped machine that is reported running again is not metered again in this
   build, so the re-entry clause of CNF-184 has nothing to run on. Extending a pay-first machine stays
   `unsupported` (D-128) with or without a rate.
+
+### D-140. The recorded books are replayed through the specification's model
+
+**LDG-1/9/31/32/38/39/47/62/64, OPS-42/48, STO-7** at the pin. `lean/` now also holds `Types`, `Claim`, `Tables`,
+`Ledger`, `WalHistory` and `Solvency`, byte for byte (D-121). `lean/Oracle.lean` is a program of its own. The service still links
+`Req`, `Meter` and `Runway` alone, and `tools/check.sh` refuses any other import.
+
+- **What the oracle runs.** The model's own `bookEnrol`, `bookDeposit`, `bookAttribute`, `bookOpen`, `bookExtend`,
+  `bookRelease`, `bookDebit` and `bookOutage`, and `MachineRecord.mark`, `chargeable` and `outageOwed`. All are public and
+  computable, so no wrapper is needed. `Oracle.lean` looks up what a row names, calls them and compares. `BooksWf`,
+  `TenantWf` and `SystemState` are propositions over every key and cannot be run; the oracle recomputes their sums.
+- **The export** (`tests/postgres/oracle.py`) decides no amount. It puts the rows in commit order, which the harness keeps with
+  `track_commit_timestamp`. A tenant's transactions hold its lock until they commit, so that is the order in which its
+  books changed.
+
+| Stored row | Event of the model |
+| --- | --- |
+| `topup` with its payment | `bookDeposit` |
+| commitment, with the amount its order or receipt states | `bookOpen` as create, extension or wind-down |
+| receipt of an extension | `bookExtend` |
+| `*_debit`, plus the `clamp_overflow` deficiency of the same key | `bookDebit` with their sum: the model divides it again |
+| `unrecoverable_setup_fee`, `unrecoverable_first_unit` | `bookDebit` once the commitment is released |
+| closed commitment | `bookRelease` |
+| `rate_outage` deficiency | `bookOutage`, and time that is not charged |
+| usage debit's period end, `meter_totals`, `meter_stopped_at` | `MachineRecord.mark`, held against `chargeable` |
+| episode, `destroy_committed` | `Tables.Episode.isOpen` |
+
+- **What the model lacks** is counted as not covered in each run's `books_replayed` event, with a reason: the cost of a late
+  attach's wind-down, pay-first losses in millisatoshis, a quarantined meter, a machine without a meter, time charged before a
+  cancellation's date was heard, and whatever a test wrote itself. A trigger of the harness records the last kind.
+- **Prices are an input.** The model has one rate for a machine and no margin. The oracle therefore checks who bears a
+  computed debit, and not how it was computed. The prepaid unit is a debit of the books, and the meter starts at its end. Where no
+  row keeps the amount that a commitment opened with (a wind-down floor), the least possible one is used, and counted.
+- **A promotion** compares what the old primary had acknowledged with what the new one holds: every row there, unchanged and in the same
+  order, no mark earlier, no stop moved. After a restore that loses commits on purpose the same comparison must refuse.
+- **Left out:** recovery incidents, and the mark of a machine that still runs against the present. The first are single rows that
+  the store already constrains (one open at a time). The second needs the provider's clock.

@@ -247,6 +247,8 @@ def invocation(root, jobs, candidates=False, journey_variant=None, prepared=Fals
     os.environ.update(PROVISIOND_HARNESS_INVOCATION=str(owned),PROVISIOND_HARNESS_JOBS=str(jobs),
                       PROVISIOND_HARNESS_SLOT_BASE=os.environ['PROVISIOND_HARNESS_PORT_BASE'])
     try:
+        import oracle
+        oracle.build()
         # Compile sequentially, sharing dependency artifacts; freeze each feature
         # variant before building the next. Workers never write this build tree.
         variants = ('hooks', 'default') if journey_variant is None else (journey_variant,)

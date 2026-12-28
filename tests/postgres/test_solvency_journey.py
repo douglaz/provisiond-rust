@@ -47,8 +47,10 @@ def solvency_workflow(*, margin=0, haircut=0):
             w.launch_api()
             yield w
         finally:
-            w.close()
-            assert h.cleanup()
+            try:
+                w.close()
+            finally:
+                assert h.cleanup()
 
 
 def offer(w, name, price, currency='EUR', setup_fee='0'):

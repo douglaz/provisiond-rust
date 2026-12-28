@@ -293,6 +293,23 @@ share of the ports up to 25999. Each builds about 3 GB below `PROVISIOND_HARNESS
 memory when that is memory-backed: three at a time fit in 16 GB with `CARGO_INCREMENTAL=0`. If one scenario
 is refused, no manifest is written.
 
+## The books against the model
+
+Every case built on `Workflow` ends by replaying what its database recorded through the specification's model of
+the books ([D-140](decisions.md#d-140-the-recorded-books-are-replayed-through-the-specifications-model) says which row becomes which
+event, and what is not covered). That includes the W5, W6 and W7 cases and the restart, metering and solvency journeys.
+The runner builds the oracle with the service; by hand it is `lake build oracle` in `lean/`, about four minutes the first time.
+
+- A case fails with the first row that the model cannot write and the reason. Its history stays in
+  `books-history.json` under the case's folder. `oracle.translate` turns that file into the input of `oracle replay`.
+- The `books_replayed` event of the case's manifest counts the rows that were covered and, by reason, those that were not.
+  Rows not covered are not a pass. A write of a test's own to a money table is noted by a trigger that the harness installs
+  (`tests/postgres/rate_fixture.sql`), so it is never taken for the product's.
+- `books_retained` compares the acknowledged history with the promoted one in every W7 case that promotes. After
+  the lossy restore it must refuse.
+- `w6_late_attach` shows that the replay can refuse. In a copy of its own history it changes an amount, a commitment's owner, a
+  mark, a stop and a released reserve, one at a time, and each is refused at its row (`books_refusals`).
+
 ## Focused phases and cases
 
 ### Commits, regressions and W5

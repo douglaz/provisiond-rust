@@ -31,8 +31,10 @@ def cleanup_workflow(key_identity='registration'):
             hold_sweep(w, True)
             yield w
         finally:
-            w.close()
-            assert h.cleanup()
+            try:
+                w.close()
+            finally:
+                assert h.cleanup()
 
 
 def hold_sweep(w, held):

@@ -378,6 +378,7 @@ max_connections = 24
 max_wal_senders = 5
 wal_level = replica
 wal_keep_size = '128MB'
+track_commit_timestamp = on
 synchronous_commit = on
 synchronous_standby_names = 'FIRST 1 (provisiond_sync)'
 restart_after_crash = on
@@ -546,6 +547,9 @@ tcp_keepalives_count = 2
             self.reserve_port(self.ports[7])
         self.event('components_quiesced', inventory=[dict(component=p.name, pid=p.pid, exit_status=p.returncode) for p in inventory],
                    restart_prevented=True, complete_inventory=True)
+        # STO-7: what was acknowledged before the old authority ends. `retained` compares it.
+        import oracle
+        self.acknowledged = oracle.translate(oracle.read(self))[0]
         self.stop(name)
         retained.communicate('SELECT 1;\n', timeout=5)
         assert retained.returncode != 0, 'STO-54 existing old-authority session must fail'
