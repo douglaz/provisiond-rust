@@ -2053,7 +2053,7 @@
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
         "commands": [
-          {"command": "core-probe", "arguments": "", "exit_status": 71},
+          {"command": "core-probe", "arguments": "", "exit_status": 71, "max_count": 8},
           {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U observer -d postgres", "exit_status": 2}
         ],
         "events": [
@@ -2085,6 +2085,8 @@
       "expected_failures": [
         {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {"command": "defer",
           "error": "store retry exhausted; outcome retained until process exit: store query: connection closed: store retry exhausted; outcome retained until process exit"}},
+        {"event": "client_observation", "field": "message.ok", "value": "false", "siblings": {"command": "defer",
+          "error": "store retry exhausted; outcome retained until process exit: pre-COMMIT call deadline: deadline has elapsed: store retry exhausted; outcome retained until process exit"}},
         {"event": "w5_backoff_budget_observed", "field": "result.ok", "value": "false", "siblings": {"command": "defer",
           "error": "store retry exhausted; outcome retained until process exit: store query: connection closed: store retry exhausted; outcome retained until process exit"}},
         {"event": "operation_http_error_observed", "field": "views.detail.status", "value": "failed", "siblings": {

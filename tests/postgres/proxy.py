@@ -158,7 +158,7 @@ class Proxy:
                     g.connection=c
                     self.h.event('fault_activated',fault='transport_gate',direction=direction,
                                  query=c['query'],session=c['pid'])
-                    g.activated.set()
+                    g.activated_at=time.monotonic();g.activated.set()
                 g.released.wait()
                 return
 
