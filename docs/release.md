@@ -341,14 +341,14 @@ Before this procedure, or any start of a component, uses a database that a build
    This keeps migration progress on the terminal and sends stderr, including LDG-72 meter
    quarantine alarms, to the journal. Read it with
    `journalctl --user --identifier=provisiond-migrate`.
-   The runner accepts exact historical prefixes 0 through 22 and the declared schema 23 history.
+   The runner accepts exact historical prefixes 0 through 24 and the declared schema 25 history.
    Migration 0015 refuses to complete if a retained incident already contains
    `legacy_termination_evidence`. Inspect the incident named in the diagnostic while components
    remain stopped. The migration preserves the existing evidence and history on refusal.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial
    acquisition or reconnect exits immediately without connection retry. Diagnostics identify
-   migrate, schema 23 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
+   migrate, schema 25 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
    Failed acquisition records nothing and retains prior completions. Unacknowledged completion
    is uncertain; inspect history and invoke migrate later, with components still stopped.
    Two migrators can serialize; neither starts components. Do not start components because a
@@ -372,7 +372,7 @@ Before this procedure, or any start of a component, uses a database that a build
    )
    ```
 
-   Require migration records for versions 1 through 19 and exit 0 from every schema check.
+   Require migration records for versions 1 through 25 and exit 0 from every schema check.
    The schema check compares every version's semantics and declarations with the release.
    Then proceed in this order.
 
@@ -415,7 +415,7 @@ Before this procedure, or any start of a component, uses a database that a build
    key after an uncertain reply; after 503 overloaded they obey retry_after_ms and Retry-After
    with bounded attempts. No receipt is created by a checkout refusal.
 
-7. **Apply the rollback rule.** The runtime binaries accept schema range `24..=24`, shared-row
+7. **Apply the rollback rule.** The runtime binaries accept schema range `25..=25`, shared-row
    semantics 5, contract steps 1–5, 9–11, 14–16, 18, 20 and 24, and rollback floor 5. The migrator also accepts
    exact historical prefixes. Versions 1 through 5 are conservatively marked contract with floor
    equal to their semantics. The initial about_to_order_at release prohibits earlier
@@ -450,6 +450,9 @@ Before this procedure, or any start of a component, uses a database that a build
    `solvency_check_stale` until the engine's first check, some seconds after its start.
    **Before the upgrade**, read `rate_conditions`: a currency listed with `started_at` null had no deadline until now and
    gets one that may already be past, and then its machines are cancelled when the engine starts. Restore a rate first.
+   Schema 25 records on each `rate_outage` row when its outage ended (D-140), and fills that in for older rows where
+   the stored price history shows the return. It adds a nullable column, an index and a function body and takes nothing
+   away, so it is no contract step. Earlier binaries still refuse it, because each accepts one exact schema.
    Before a rollback, check that the older release's runtime is still rooted and present (step 1):
    `ldd` on its binaries must print no `not found`.
    Rollback uses an older binary against the

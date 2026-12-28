@@ -23,7 +23,7 @@ from harness import Harness, eventually
 from journey import LNVPS_INVOICE_QUERY, Journey, LnvpsJourney, LnvpsWorkflow, appended_ledger
 from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
 from w5 import snapshot
-from w6 import deletion, operation_state, operator
+from w6 import deletion, eligible, operation_state, operator
 from w7 import bootstrap, establish, promote, seed_cleanup
 from workflow import PARAMETERS, Workflow
 
@@ -1240,9 +1240,23 @@ class LnvpsJourneyTests(unittest.TestCase):
                     self.assertEqual(details['temporary_key_ids'], ['1'])
                 w.start_engine()
                 account_passes(w)
+                if step == 'delete':
+                    # PRV-13, CNF-375: the provider still lists the machine past PRV-36's window.
+                    eligible(w, op)
+                    account_passes(w)
+                    self.assertEqual(w.status(op), 'needs_reconciliation')
                 w.stop_engine()
                 self.assertEqual(upstream.received[method, path], 1,
                                  f'CNF-32: only one {step} request through reply loss and restart')
+                if step == 'delete':
+                    # Only the operator's resolution and a new request end the machine.
+                    operator(w, f'/v1/operations/{op}/actions/resolve',
+                             dict(resolution='not_applied', operator_ref='opref-still-listed'), 'cut-off-resolve')
+                    again = deletion(w, journey.tenant, machine, 'cut-off-delete-again')
+                    upstream.after_vm_delete = lambda: setattr(upstream, 'stage', 'gone')
+                    w.start_engine()
+                    w.wait_status(again, 'succeeded')
+                    self.assertEqual((w.status(op), upstream.received[method, path]), ('failed', 2))
 
     @iteration_only
     def test_stop_preserves_accepted_unrecorded_mutation(self):
@@ -2127,11 +2141,37 @@ COMMIT /* store COMMIT */;
             w.wait_status(op, 'needs_reconciliation')
             account_passes(w)
             self.assertEqual(cleanup_reports(h, 'machine'), set(), 'the order in reconciliation')
+            # CNF-88: a payment that only the payer reports changes nothing.
+            refusal = operator(w, f'/v1/operations/{op}/actions/resolve', dict(
+                resolution='absent', operator_ref='payer-paid', payer_evidence=dict(
+                    payment_hash='11' * 32, payment='succeeded', no_authorization_since='2026-12-28T10:00:00Z',
+                    read_at='2026-12-28T10:00:00Z')), 'payer-paid', status=409)
+            self.assertEqual(refusal['error']['details'], dict(reason='state'))
+            account_passes(w)
+            self.assertEqual(cleanup_reports(h, 'machine'), set(), 'only the payer says it is paid')
             operator(w, f'/v1/operations/{op}/actions/resolve',
                      dict(resolution='abandoned', operator_ref='payer-record-uncertain'), 'listed-order')
             eventually(lambda: cleanup_reports(h, 'machine') == {'1'})
             upstream.stage = 'absent'
             eventually(lambda: cleanup_reports(h, 'machine') == set())
+        # The provider's record shows the invoice paid, or OPS-33 releases the reserve: it is reported.
+        for arm in ('paid', 'released'):
+            with self.subTest(arm), lnvps_database() as (journey, upstream):
+                h, w = journey.h, journey.workflow
+                op = payable_order(journey, 'listed-' + arm)
+                w.stop_engine()
+                w.start_engine()
+                w.wait_status(op, 'needs_reconciliation')
+                account_passes(w)
+                self.assertEqual(cleanup_reports(h, 'machine'), set())
+                if arm == 'paid':
+                    upstream.paid = True
+                else:
+                    h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '1 day' WHERE id='{op}'")
+                eventually(lambda: cleanup_reports(h, 'machine') == {'1'})
+                state = operation_state(w, op)
+                self.assertEqual((state['operation']['status'], [c['state'] for c in state['commitments']]),
+                                 ('needs_reconciliation', ['open' if arm == 'paid' else 'closed']))
 
     @iteration_only
     def test_removed_order_ends_only_on_the_payers_record(self):

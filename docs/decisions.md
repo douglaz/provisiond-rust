@@ -8961,7 +8961,7 @@ and the engine, and a separate payer's folder.
 - **"No later `usage_debit`" is taken literally.** An increment that rounds to no satoshi leaves no debit.
   If the history is lost soon after an outage that ended, and the machine has not been charged a whole satoshi since,
   the start is that of the ended outage and the deadline comes earlier. The window is the time that one satoshi takes.
-  That reading is kept until the specification says whether a closed row counts (`pvr-smnv`).
+  D-140 replaces that reading where the row records that its outage ended.
 - **No start and pruning.** While no row of a currency gives a rate and none ever did, none is pruned.
 - **Which checks count.** A check that used a pair of balances not used before, whether or not its result is
   complete. Its time is the store's clock from before the first of the two reads, so before every row that
@@ -8982,3 +8982,35 @@ and the engine, and a separate payer's folder.
   sources did not change with the pin. A stopped machine that is reported running again is not metered again in this
   build, so the re-entry clause of CNF-184 has nothing to run on. Extending a pay-first machine stays
   `unsupported` (D-128) with or without a rate.
+
+### D-140. The end of an outage, and an unpaid order that the provider removed
+
+**LDG-64, STO-37 (ADR-0064); PRV-51, WIR-35, OPS-27 (ADR-0063); LDG-51/57, CNF-130.** Migration 0025, no contract step.
+
+- **Who writes `outage_ended_at`.** The write that accepts a qualifying return locks every row of the currency that is
+  open or shows no end, closes the open ones and records the end on all of them. The meter's closing update records it
+  too, where the history already shows the return. Both take the first return after the row's start, so a row that an
+  exit and a pass write at the same time gets one value whichever comes first.
+- **The migration's fill** is the same computation over the stored history. Where pruning removed the return itself, the first
+  later row with a rate stands for it: the outage did end, and only the instant is later than the true one.
+- **An open row with an end** exists only after the migration. The meter closes it at that end or at the mark, whichever
+  is later, before it looks for the present outage's row.
+- **The start without history** is still one function, `machine_outage_start`. A row counts unless it carries its end or the
+  machine has a later `usage_debit`. A closed row alone does not say that its outage ended.
+- **The clock margin** of PRV-51 is the 300 seconds of the invoice gate, now one constant, `CLOCK_MARGIN`.
+- **When the order counts as removed.** The invoice list answers 404, or comes back complete and empty. Only then, and only
+  past the invoice's end and the margin, does the resolution sweep read the machine directly and list every ordering
+  channel. The first reads that also lie past PRV-36's window are kept as `order_removed` in the `resolution_read`
+  step. A failed read leaves them; an invoice or a machine that is shown again removes them.
+- **`payer_evidence` is judged by its own rule alone.** A command that carries it is never settled on the provider's expiry
+  read instead, so a stated payment always refuses. A wrong shape is `invalid_request`. A well-formed value that
+  meets no condition, such as a `read_at` in the future, is `conflict`.
+- **After the resolution** the steps `payer_evidence` and `exposure_closed` are written with it. The order is then no open
+  exposure and does not hold the solvency check open. While its operation row is retained the sweep still reads its invoice
+  list, and a payment shown there after all is recorded as the operator's cost (LDG-39).
+- **No pass resolves a pay-first create.** The sweep chose the path from the account's present descriptor. The transaction now
+  refuses an automatic resolution by the terms that the create was accepted under.
+- **A late payment** (`pvr-3nx4`). With the nodes of D-135 one read covers every address of the wallet, so a payment that
+  arrives after its deposit expired, or while the service was down, is credited once and the deposit stays expired.
+  The simulated rail is asked about single addresses. It is not asked after the expiry, and such a payment waits for the
+  operator's recovery. CNF-130 now describes both.
