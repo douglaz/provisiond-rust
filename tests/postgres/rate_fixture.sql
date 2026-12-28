@@ -42,3 +42,25 @@ SET search_path=pg_catalog AS $$ BEGIN
 END $$;
 CREATE TRIGGER stated AFTER INSERT OR UPDATE OR DELETE ON provisiond.rates
     FOR EACH ROW EXECUTE FUNCTION provisiond.state_fixture_rate();
+-- What a test itself writes into the money tables, so that the replay of the books (oracle.py) never
+-- takes it for the product's. The components write as `app`.
+CREATE TABLE provisiond.fixture_writes(sequence bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    kind text NOT NULL,old jsonb,new jsonb);
+CREATE FUNCTION provisiond.note_fixture_write() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path=pg_catalog AS $$ BEGIN
+    INSERT INTO provisiond.fixture_writes(kind,old,new)
+        VALUES(TG_TABLE_NAME,CASE WHEN TG_OP='UPDATE' THEN to_jsonb(OLD) END,to_jsonb(NEW));
+    RETURN NULL;
+END $$;
+DO $$ DECLARE name text; BEGIN
+    FOREACH name IN ARRAY ARRAY['ledger_entries','commitments','meter_totals','machines','operator_deficiencies','episodes'] LOOP
+        EXECUTE format('CREATE TRIGGER noted AFTER INSERT OR UPDATE ON provisiond.%I
+            FOR EACH ROW WHEN (current_user<>''app'') EXECUTE FUNCTION provisiond.note_fixture_write()',name);
+        -- Some fixtures switch ordinary triggers off for their own write.
+        EXECUTE format('ALTER TABLE provisiond.%I ENABLE ALWAYS TRIGGER noted',name);
+    END LOOP;
+END $$;
+CREATE TRIGGER noted AFTER UPDATE OF admitted_sats ON provisiond.operations
+    FOR EACH ROW WHEN (current_user<>'app') EXECUTE FUNCTION provisiond.note_fixture_write();
+-- Rows that were there before: a fixture's copy of an older release's history.
+INSERT INTO provisiond.fixture_writes(kind) SELECT 'inherited' WHERE EXISTS(SELECT FROM provisiond.commitments);

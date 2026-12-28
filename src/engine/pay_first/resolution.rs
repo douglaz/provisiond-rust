@@ -8,6 +8,7 @@ impl Engine {
         dispatcher: &Dispatcher,
         account: &str,
         id: &str,
+        pending: bool,
     ) -> Result<()> {
         let descriptor = &dispatcher.catalog[account];
         let read_id = id.to_owned();
@@ -46,8 +47,33 @@ impl Engine {
         }
         // STO-61: a payment the page confirms is confirmed when the provider's reply arrives.
         let replied = Utc::now();
+        let gone = match &read {
+            Ok(page) => {
+                page["complete"] == true && page["payments"].as_array().is_some_and(Vec::is_empty)
+            }
+            Err(error) => error.0["kind"] == "not_found",
+        };
+        let listed = read
+            .as_ref()
+            .is_ok_and(|page| page["payments"].as_array().is_some_and(|p| !p.is_empty()));
         let page = read.unwrap_or(Value::Null);
         let mut evidence = payment_evidence(&history, &page, started, replied);
+        // PRV-51: an unpaid order that the provider's record no longer lists. The store keeps this
+        // evidence only for a create without an outcome, and no pass resolves on it (OPS-27).
+        let expired = instant(&history["invoice"]["decoded"]["expires_at"])
+            .is_some_and(|end| started - end > CLOCK_MARGIN);
+        evidence["order_removed"] = if listed || evidence["paid_seen"] == true {
+            Value::Null
+        } else if gone && expired && pending {
+            let read = self.order_machine(component, dispatcher, account, id, vm, subscription);
+            match read.await? {
+                Some(true) => Value::Null,
+                Some(false) => json!({"read_at":started,"observed_at":Utc::now()}),
+                None => history["resolution_read"]["order_removed"].clone(),
+            }
+        } else {
+            history["resolution_read"]["order_removed"].clone()
+        };
         let worker_progress = &history["delivery_in_progress"];
         let mut matched_in_progress = history["resolution_read"]["matched_in_progress"]
             .as_bool()
@@ -117,6 +143,72 @@ impl Engine {
             Box::pin(async move { tx.record_pay_first_resolution_read(&id, &evidence).await })
         })
         .await
+    }
+
+    /// PRV-51: whether the provider shows a machine for the order, by its own read or on any ordering
+    /// channel. `None` where a read failed or was not whole.
+    async fn order_machine(
+        &self,
+        component: &Component,
+        dispatcher: &Dispatcher,
+        account: &str,
+        id: &str,
+        vm: &str,
+        subscription: &str,
+    ) -> Result<Option<bool>> {
+        let descriptor = &dispatcher.catalog[account];
+        let direct =
+            json!({"account":account,"operation":id,"external_id":vm,"observe_absence":true});
+        let read = self
+            .credential_read(
+                component,
+                dispatcher,
+                descriptor,
+                "/get",
+                &direct,
+                ReadTiming::default(),
+            )
+            .await?;
+        match read {
+            Ok(machine) if machine["present"] == false => (),
+            Ok(_) => return Ok(Some(true)),
+            Err(_) => return Ok(None),
+        }
+        for channel in descriptor["channels"]
+            .as_array()
+            .context("account channels")?
+        {
+            let listing =
+                json!({"account":account,"channel":channel,"cursor":null,"resolution":true});
+            let read = self
+                .credential_read(
+                    component,
+                    dispatcher,
+                    descriptor,
+                    "/enumerate",
+                    &listing,
+                    ReadTiming::default(),
+                )
+                .await?;
+            let Ok(page) = read else {
+                return Ok(None);
+            };
+            let Some(machines) = page["resources"].as_array() else {
+                return Ok(None);
+            };
+            if machines.iter().any(|machine| {
+                machine["external_id"] == vm
+                    || machine["subscription_id"]
+                        .as_u64()
+                        .is_some_and(|id| id.to_string() == subscription)
+            }) {
+                return Ok(Some(true));
+            }
+            if page["complete"] != true || !page["next"].is_null() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(false))
     }
 }
 

@@ -62,7 +62,7 @@ there is no asynchronous fallback, automatic promotion, connection authority or 
 6. **Close backup sessions; migrate offline if necessary.** Wait for backup and verification to
    finish before component recovery. On the verified replacement topology, run the deployable
    `migrate` binary as the migrator, following [release.md](release.md), including disabled
-   application login and zero old backends. This release requires schema 23 with semantics 5. The runner
+   application login and zero old backends. This release requires schema 26 with semantics 5. The runner
    records one acknowledged migration per transaction and never runs in API/engine startup.
    Unsupported schema/semantic history and legacy incident prerequisites refuse startup. There
    is no down-migration or mixed-release service.
@@ -108,7 +108,9 @@ there is no asynchronous fallback, automatic promotion, connection authority or 
    suspension parents require a disposition. The API requires step 2, reconstructs unexpired
    watches and independently replays both rails through retained destination bindings, including
    deposits that expired after settlement. Expired deposits stay outside the active watch set;
-   missing bindings remain unresolved and create no entitlement. It reseeds surviving counters,
+   missing bindings remain unresolved and create no entitlement. A payment to a known deposit that can never be
+   credited is passed over with one `subject_skipped` alarm on the API's standard error (pass `recovery_replay`);
+   compare it with the wallet's own record. It reseeds surviving counters,
    bumps credential generations and skips allocation forward, then atomically marks step 3 with
    its original grace end. Its listener stays down until acknowledgment. Before stopping an engine
    to retry after step 2, observe both its persisted mark and its post-COMMIT

@@ -5,7 +5,8 @@ The clause tables refer to the
 The choices are in
 [D-139](../docs/decisions.md#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage).
 
-The [recorded manifest](runs/price-and-check-ages/manifest.json) binds 73 passing scenarios to clean commit
+The [current recording](runs/books-model/manifest.json) repeats every scenario of this page. The
+manifest in commit `86f52f1` binds 73 passing scenarios to clean commit
 `9c11570fa86ea1c8d485de3f9aa6fefc4160ff23`: the 72 of the previous recording, repeated
 because product code changed, and the pay-first case that CNF-184 names. The run started at `2026-12-28T03:11:25Z`
 and finished at `2026-12-28T04:21:28Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is

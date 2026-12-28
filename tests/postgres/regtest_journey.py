@@ -208,7 +208,8 @@ def depth(w, net):
 
 
 def expiry(w, net):
-    """WIR-14, LDG-51, CNF-122: the node refuses an expired invoice; a late payment on the chain is credited."""
+    """WIR-14, LDG-51/57, CNF-122/130: the node refuses an expired invoice. One read covers every address of the
+    wallet, so a late payment on the chain is credited once, and changes neither the expiry nor the watch."""
     t = w.enrol()
     w.restart_api(dict(SETTINGS, deposit_seconds=8))
     try:
@@ -222,6 +223,22 @@ def expiry(w, net):
         net.send(d['onchain']['address'], 48_000)
         net.mine(DEPTH)
         w.credited(t, d, ('onchain', 48_000))
+        # Paid before its expiry while the API and the engine are both down, and seen only after it.
+        w.stop_engine()
+        down = w.deposit(t, 'expiry-down')
+        w.stop_api()
+        unexpired = f"SELECT expires_at>clock_timestamp() FROM provisiond.deposits WHERE id='{down['id']}'"
+        assert w.h.sql(unexpired) == 't'
+        net.send(down['onchain']['address'], 49_000)
+        eventually(lambda: w.h.sql(unexpired) == 'f')
+        net.mine(DEPTH)
+        w.launch_api()
+        w.credited(t, down, ('onchain', 49_000))
+        w.polled()
+        for deposit, sats in ((d, 48_000), (down, 49_000)):
+            view = w.view(t, deposit)
+            assert (view['expired'], view['expires_at']) == (True, deposit['expires_at']), view
+            assert w.credits(t, deposit) == [('onchain', sats)], view
     finally:
         w.restart_api(SETTINGS)
 
@@ -318,6 +335,9 @@ def unreachable(w, net):
         code, value, _ = http(w.h.ports[4], 'POST', '/v1/deposits', dict(amount_sats=50_000), t['spending_token'], key)
         assert (code, value['error']['kind'], value['error']['retryable'], value['error']['details']) == \
             (502, 'network', True, {}), (code, value)
+        # CNF-121: the answer names neither rail, and the key stays free for the same request.
+        assert not any(rail in json.dumps(value).lower() for rail in ('chain', 'bitcoin', 'lightning', 'lnd')), value
+        assert w.h.sql(f"SELECT count(*) FROM provisiond.idempotency_records WHERE key='{key}'") == '0'
         assert time.monotonic()-started < 4
         assert w.request('GET', '/v1/balance', tenant=t)['balance_sats'] <= 50_000
         assert w.h.sql(f"SELECT count(*) FROM provisiond.deposits WHERE tenant_id='{t['tenant_id']}'") == '1'

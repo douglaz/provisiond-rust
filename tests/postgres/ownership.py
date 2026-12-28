@@ -37,7 +37,8 @@ def defer_cancel(h,defect=None):
         marker=len(p.events);wire_marker=len(h.events)
         gate=h.proxy.arm('store COMMIT','commit_reply')
         command(p,'defer_start',c);connection=gate.wait();session=connection['pid']
-        assert any(e.get('event')=='bytes_transmitted' and e.get('session')==session and 'store COMMIT' in e.get('query','') for e in h.events[wire_marker:])
+        # The proxy notes what it sent after sending it, so the reply can open the gate first.
+        eventually(lambda:any(e.get('event')=='bytes_transmitted' and e.get('session')==session and 'store COMMIT' in e.get('query','') for e in h.events[wire_marker:]))
         assert h.sql(f"SELECT status||':'||claim_number FROM provisiond.operations WHERE id='{op}'")==f"queued:{c['number']}"
         held_owners=p.command('owners')['value'];assert held_owners==dict(workers=1,available_slots=2)
         cancelled=p.command('defer_cancel')['value']['cancelled']

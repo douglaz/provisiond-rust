@@ -11,6 +11,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path('tests/postgres').resolve()))
+import oracle
 from runner import (BLOCKING_CLEANUP_SECONDS, STALE_BUILD, WARM_BUILD, build_variants, checkout_identity,
                     journey_target, lock_journey_target)
 
@@ -46,6 +47,8 @@ def warm(target, prepared, gate_target):
         status = subprocess.run(GATE, env=gate_environment(gate_target)).returncode
         if status:
             return status
+        # The smoke case replays its books. The model takes longer to compile than the blocking tier may last.
+        oracle.build()
         build_variants(prepared, target, ('default',), identity)
         if identity != checkout_identity():
             return refuse('checkout changed during warm-up')

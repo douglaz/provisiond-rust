@@ -127,9 +127,10 @@ impl Transaction {
         .await?;
         Ok(())
     }
-    /// LDG-64, STO-37: a row that gives a rate ends every open outage of its currency. The rows are
-    /// locked first and the marks read after, so a tick that moved a mark is seen here, and a tick
-    /// that comes later finds the row closed.
+    /// LDG-64, STO-37: a row that gives a rate closes every open outage row of its currency and
+    /// records the end on every row that has none, a row that an exit closed before included. The rows
+    /// are locked first and the marks read after, so a tick that moved a mark is seen here, and a tick
+    /// that comes later finds the row closed. Gives how many rows it closed.
     async fn close_outages(
         &mut self,
         currency: &str,
@@ -138,7 +139,8 @@ impl Transaction {
         let locked = self
             .rows(
                 "SELECT id::text FROM provisiond.operator_deficiencies
-                 WHERE cause='rate_outage' AND subject_kind='machine' AND currency=$1 AND absorbed_until IS NULL
+                 WHERE cause='rate_outage' AND subject_kind='machine' AND currency=$1
+                   AND (absorbed_until IS NULL OR outage_ended_at IS NULL)
                    AND (SELECT r.available FROM provisiond.rate_at($1,$2::text::timestamptz) r)
                  ORDER BY id FOR UPDATE",
                 &[&currency, &accepted_at.to_rfc3339()],
@@ -153,12 +155,12 @@ impl Transaction {
         let ends = self
             .rows(
                 "SELECT d.id::text,m.native_terms::text,d.absorbed_from::text,greatest(d.absorbed_from,LEAST(
-                    greatest(provisiond.rate_return($1,d.absorbed_from),
+                    greatest(COALESCE(d.outage_ended_at,provisiond.rate_return($1,d.absorbed_from)),
                      (SELECT max(t.high_water_mark) FROM provisiond.meter_totals t
                         WHERE t.subject_kind='machine' AND t.subject_id=m.id)),
                     CASE WHEN m.state='cancellation_scheduled' THEN m.effective_cancellation_date END))::text
                  FROM provisiond.operator_deficiencies d JOIN provisiond.machines m ON m.id=d.subject_id
-                 WHERE d.id::text=ANY($2)",
+                 WHERE d.id::text=ANY($2) AND d.absorbed_until IS NULL",
                 &[&currency, &ids],
             )
             .await?;
@@ -183,6 +185,15 @@ impl Transaction {
                 &[&Value::Array(closures).to_string()],
             )
             .await?;
+        // The first return after the row's start, as above. An exit's closure stays as it is.
+        self.rows(
+            "UPDATE provisiond.operator_deficiencies
+             SET outage_ended_at=provisiond.rate_return($1,absorbed_from)
+             WHERE id::text=ANY($2) AND outage_ended_at IS NULL
+               AND absorbed_from<$3::text::timestamptz RETURNING id",
+            &[&currency, &ids, &accepted_at.to_rfc3339()],
+        )
+        .await?;
         Ok(closed.len())
     }
     /// STO-49: delete the rows that no reader can still need. `edge` is the earliest instant still to

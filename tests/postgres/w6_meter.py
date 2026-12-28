@@ -295,7 +295,8 @@ def posting_reads(log, offset):
         query = plan['Query Text']
         if query.startswith('SELECT state,effective_cancellation_date'):
             sessions[session] = {}
-        if session in sessions:
+        # A foreign key's own look-up is for one commitment, and its plan changes after the first five.
+        if session in sessions and not query.startswith('SELECT 1 FROM ONLY'):
             statement = ' '.join(query.split())[:90]
             sessions[session][statement] = sessions[session].get(statement, 0) + scanned(plan['Plan'])
             if query.startswith(TOTAL):

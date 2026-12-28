@@ -43,6 +43,10 @@ fn message(name: &str) -> &'static str {
         "unrecorded_provider_resource" => {
             "a billable resource no machines row records was kept; it is never auto-attached"
         }
+        "cancellation_unfinished" => {
+            "a system cancellation failed or its outcome is unknown, and no timer repeats it: the \
+             machine may still run and cost money until an operator acts"
+        }
         "subject_skipped" => {
             "one account, machine, operation or currency is passed over because its data cannot be \
              processed; the others go on, and it is tried again on every pass"
@@ -90,6 +94,15 @@ impl Engine {
                                           FROM provisiond.meter_lateness
                                           UNION ALL
                                           SELECT name,subject,details FROM provisiond.rate_conditions
+                                          UNION ALL
+                                          -- OPS-48: no timer repeats either. Each attempt alarms once.
+                                          SELECT 'cancellation_unfinished',
+                                                 COALESCE(e.current_operation_id,e.id)::text,jsonb_build_object(
+                                                 'episode',e.id,'state',e.state,'machine',e.machine_id,
+                                                 'operation',e.current_operation_id,'reasons',e.reasons,
+                                                 'provider_account',m.provider_account)
+                                          FROM provisiond.episodes e JOIN provisiond.machines m ON m.id=e.machine_id
+                                          WHERE e.state IN ('stalled','uncertain')
                                           UNION ALL
                                           -- D-137: the loops keep these rows; see `subject`.
                                           SELECT name,subject,details FROM provisiond.alarm_episodes

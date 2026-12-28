@@ -322,6 +322,9 @@ def settlement(w):
         summary=json.loads(w.h.sql(f"SELECT request_summary::text FROM provisiond.operations WHERE id='{op}'"))
         assert summary['setup_fee']['sats']==14 and summary['setup_fee']['native_minor']==7
         assert summary['first_unit']['sats']==11 and summary['first_unit']['native_minor']==5
+        # The machine's reserve is spent as it is bought. Its meter and its cancellation wait until the repeat is read.
+        later=[w.control/name for name in ('hold-meter','hold-resolution-sweep')]
+        for pause in later:pause.touch()
         hold=w.control/'hold-step-9';hold.touch();w.start_engine()
         eventually(lambda:any(e.get('operation')==op and e.get('step')==9 for e in w.events('engine','dispatch_step_held')))
         w.h.sql(f"UPDATE provisiond.commitments SET reserved_sats={remaining},version=version+1 WHERE operation_id='{op}'")
@@ -342,7 +345,8 @@ def settlement(w):
             w.h.sql("UPDATE provisiond.rates SET available=true WHERE currency='USD'")
         w.h.proxy.close_connection(connection,'lost_clamped_settlement_reply');reply.release()
         eventually(lambda:any(e.get('operation')==op for e in w.events('engine','settlement_finished')));w.stop_engine()
-        after=state();assert before==after,'clamped settlement repeat must preserve every effect'
+        for pause in later:pause.unlink()
+        after=state();assert before==after,('clamped settlement repeat must preserve every effect',{k:(before[k],after[k]) for k in before if before[k]!=after[k]})
         assert calls==len([e for e in w.external()['events'] if e.get('command')==op])
         assert w.request('GET','/v1/balance',tenant=t)['available_sats']==available_before
         debits={e['kind']:e for e in after['ledger']};deficiencies={d['idempotency_key'].split(':',1)[0]:d for d in after['deficiencies']}
@@ -567,6 +571,9 @@ def provider_refusal(w):
     gate=h.proxy.arm('SET status=$3,result=','send')
     try:
         w.start_engine();gate.wait()
+        # The held session has one idle second: what it leaves unchanged is read before the provider's record.
+        held=state(w,op);held_sats=w.request('GET','/v1/balance',tenant=t)['available_sats']
+        assert (held['reserved'],held['status'],held_sats)==(43,'running',72),(held,held_sats)
         eventually(lambda:any(e['stage']=='response_returned' for e in operation_events(w,op) if e['path']=='/order'))
         records=operation_events(w,op)
         order=[e for e in records if e['path']=='/order']
@@ -577,8 +584,6 @@ def provider_refusal(w):
         assert [reply['http_status'] for reply in timing['reply']]==[400], 'PRV-5 refused order must not send a success status'
         assert any(e.get('operation')==op for e in w.events('engine','dispatch_license_acknowledged'))
         assert [e['step'] for e in w.events('engine','dispatch_step') if e.get('operation')==op]==list(range(1,10))
-        assert state(w,op)['reserved']==43 and state(w,op)['status']=='running'
-        assert w.request('GET','/v1/balance',tenant=t)['available_sats']==72
         assert not any(k['operation']==op for k in w.external()['keys'].values()) and any(e['stage']=='key_deleted' for e in records)
         assert not any(e['stage'] in ('accepted','resource_created') for e in records)
     finally:gate.release()

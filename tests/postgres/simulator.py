@@ -187,7 +187,7 @@ def main():
                     if 'cancel_fault' in body:state['cancel_fault']=body['cancel_fault']
                     if args.kind == 'rail' and 'holdings' in body:
                         state['holdings'] = body['holdings']
-                    for setting in ('holdings_delay', 'direct_read_fault', 'key_lists_remaining', 'key_list_fault',
+                    for setting in ('cancel_refused', 'holdings_delay', 'direct_read_fault', 'key_lists_remaining', 'key_list_fault',
                                     'unreachable_account', 'enumeration_delay', 'refused_accounts'):
                         if setting in body:
                             state[setting] = body[setting]
@@ -230,7 +230,7 @@ def main():
                     elif fault:state['cancel_fault']=None
                     record('cancel_requested',destination=invoice,reply_dropped=fault is not None)
                     if isinstance(fault,dict):retain_settlement(record('rail_observation',value=fault['settlement']))
-                    if fault=='before' or isinstance(fault,dict):
+                    if fault=='before' or isinstance(fault,dict) or invoice==state.get('cancel_refused'):
                         self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
                     observations=destination_events('lightning',invoice)
                     settlement=next((e['value'] for e in observations

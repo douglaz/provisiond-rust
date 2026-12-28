@@ -25,8 +25,10 @@ def metering_workflow():
                 w.start_engine()
                 yield w
         finally:
-            w.close()
-            assert h.cleanup()
+            try:
+                w.close()
+            finally:
+                assert h.cleanup()
 
 
 def set_cadence(w, seconds):

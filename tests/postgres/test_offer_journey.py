@@ -61,5 +61,7 @@ class OfferTests(unittest.TestCase):
                     FROM provisiond.operations WHERE id='{op}')""")
                 self.assertEqual(seconds, '60')
             finally:
-                w.close()
-                assert h.cleanup()
+                try:
+                    w.close()
+                finally:
+                    assert h.cleanup()

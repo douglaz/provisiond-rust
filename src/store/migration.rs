@@ -117,6 +117,16 @@ const MIGRATIONS: &[(&str, i64, bool)] = &[
         5,
         true,
     ),
+    (
+        include_str!("../../migrations/0025-outage-ends.sql"),
+        5,
+        false,
+    ),
+    (
+        include_str!("../../migrations/0026-books-constraints.sql"),
+        5,
+        true,
+    ),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub const SEMANTIC_VERSION: i64 = 5;
@@ -283,7 +293,7 @@ impl Store {
             (
                 MIN_SCHEMA_VERSION,
                 SCHEMA_VERSION,
-                "1..=5, 9..=11, 14..=16, 18 and 20",
+                "1..=5, 9..=11, 14..=16, 18, 20 and 24",
             )
         };
         let migrations = &MIGRATIONS[..max as usize];

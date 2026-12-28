@@ -58,8 +58,10 @@ class ProviderAnswerTests(unittest.TestCase):
                                 self.assertLessEqual(operation_state(w, op)['commitments'][0]['reserved_sats'],
                                                      after['commitments'][0]['reserved_sats'])
             finally:
-                w.close()
-                assert h.cleanup()
+                try:
+                    w.close()
+                finally:
+                    assert h.cleanup()
 
     @staticmethod
     def posted_after(w, op, previous):
@@ -103,8 +105,10 @@ class ProviderAnswerTests(unittest.TestCase):
                     delete = deletion(w, tenant, machine['id'], 'restricted-delete')
                     w.wait_status(delete, 'succeeded')
             finally:
-                w.close()
-                assert h.cleanup()
+                try:
+                    w.close()
+                finally:
+                    assert h.cleanup()
 
     @staticmethod
     def restriction(view, expected):

@@ -80,7 +80,7 @@ separate real server faults from focused identity-predicate fixtures.
 
 Start the non-blocking warm-up in a capped unit when the packet begins. Run it again when
 the checkout or its build outputs change. Use the same private `CARGO_TARGET_DIR` for both
-commands:
+commands. The warm-up also compiles the oracle of [the books](#the-books-against-the-model), about four minutes the first time:
 
 ```sh
 nix develop --command bash tools/warm.sh
@@ -292,6 +292,50 @@ clean commit and writes their records and one manifest under `evidence/runs/`. I
 share of the ports up to 25999. Each builds about 3 GB below `PROVISIOND_HARNESS_ROOT`, which counts as
 memory when that is memory-backed: three at a time fit in 16 GB with `CARGO_INCREMENTAL=0`. If one scenario
 is refused, no manifest is written.
+
+## The books against the model
+
+Every case built on `Workflow` ends by replaying what its database recorded through the specification's model of
+the books ([D-141](decisions.md#d-141-the-recorded-books-are-replayed-through-the-specifications-model) says which row becomes which
+event, and what is not covered). That includes the W5, W6 and W7 cases and the restart, metering and solvency journeys.
+The runner builds the oracle with the service; by hand it is `lake build oracle` in `lean/`, about four minutes the first time.
+
+- A case fails with the first row that the model cannot write and the reason. Its history stays in
+  `books-history.json` under the case's folder. `oracle.translate` turns that file into the input of `oracle replay`.
+- The `books_replayed` event of the case's manifest counts the rows that were covered and, by reason, those that were not.
+  Rows not covered are not a pass ([recorded counts](../evidence/books-model.md)). A write of a test's own to a money table is noted by a trigger that the harness installs
+  (`tests/postgres/rate_fixture.sql`), so it is never taken for the product's.
+- `books_retained` compares the acknowledged history with the promoted one in every W7 case that promotes. After
+  the lossy restore it must refuse.
+- `w6_late_attach` shows that the replay can refuse. In a copy of its own history it changes an amount, a commitment's owner, a
+  mark, a stop and a released reserve, one at a time, and each is refused at its row (`books_refusals`).
+
+### What the store refuses, and what it cannot
+
+Each part of the model's invariant that one row or one key can state is a constraint. Migration 0026 added those marked
+**new**; `ill_formed` in `tests/postgres/w6.py` breaks each of them once and reads its name in the refusal. "Replay" is the oracle.
+
+| Part of the invariant | What holds it |
+| --- | --- |
+| `TenantWf.noDupCommitments` | Primary key; one open commitment for a machine (`commitment_machine_open`) |
+| `TenantWf.reservedNonneg` | `reserved_sats>=0`. **New:** a closed commitment holds nothing |
+| `TenantWf.availableEq`, `availableNonneg` | Several rows: the balance less every open reserve. The ledger's code under the tenant's lock, and the replay |
+| `BooksWf.noDupTenants` | Primary key of `tenants` |
+| `BooksWf.balance` | One entry: `balance_after>=0`, unique `(tenant_id,seq)`. **New:** a payment and its credit have one tenant and one amount; credits add and debits subtract. The running sum: the ledger audit and the replay |
+| `BooksWf.postingsWf` | **New:** a clamped part is above zero. That customer and operator parts add up to the computed debit needs two rows: the replay |
+| Whose commitment pays (`Obligation`) | **New:** a debit names a commitment, of its own tenant; a machine's commitment is its tenant's. That it is its order's: the replay |
+| `SnapOk.noDupMachines`, `uniqueKey` | Primary key; unique `(provider_account,external_id)` |
+| `SnapOk.meter` | `credit_den>0`. **New:** the customer's rate is not negative. The credit's range is **not** a constraint: LDG-72 quarantines a meter with a bad credit and keeps the row, and a constraint would refuse the upgrade instead |
+| `SnapOk.gap`, `clipped`, `gapNoRow`, `row` | Need the provider's own counters. The meter's code; the replay checks the marks against the recorded stop |
+| `SnapOk.split` | **New:** an outage's seconds are those between its ends, and a subject has one open outage. That outages do not overlap each other or charged time: the replay |
+| `SnapOk.fees`, `unpaid`, `uncarried`, `orders`, `terminated` | Need rows of several tables and the provider's side. Code, and the replay for the fees that were booked |
+| `SnapOk.gone` | **New:** a gone machine has no fence. That its mark reached its stop: the replay |
+| `RunwayOk.marked` | Compares with the clock, which a constraint cannot read |
+| `RunwayOk.backed`, `spent`, `creates` | Several rows. The sweep and the worker's fence transaction |
+| `StateWf.stands` | One open episode for a machine (`episode_open`). **New:** a fence is an episode of the same machine. That it is open: the replay |
+| `StateWf.rows`, `snaps`, `acksRecord` | Compare two moments of one store: `books_retained` |
+| `StateWf.world`, `calls`, `facts`, `parked`, `sent`, `covered` | The provider's side and the calls to it. Not stored; the journeys |
+| `StateWf.passed`, `heldStopped` | One open incident (`recovery_one_open`). The rest is the recovery code; not replayed |
 
 ## Focused phases and cases
 

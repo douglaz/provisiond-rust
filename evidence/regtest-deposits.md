@@ -5,7 +5,7 @@ loopback ([D-135](../docs/decisions.md#d-135-deposits-through-real-nodes-in-regt
 0.21.3-beta, PostgreSQL 18.6. The coins have no value. The nodes ran on the service's own host, so nothing here
 shows a separate Lightning host.
 
-The [current recording](runs/price-and-check-ages/manifest.json) repeats the scenario of this page. The
+The [current recording](runs/books-model/manifest.json) repeats the scenario of this page. The
 manifest in commit `2027109` binds 71 passing scenarios to clean commit
 `78e4b21123fe0362bd7fb0d7f0609e5523b735a0`, from 2026-12-27T05:58:01Z to 06:52:06Z.
 
@@ -22,6 +22,7 @@ node's channel balance grew by exactly the Lightning credits.
 | | A replacement of lower value credits the lower value or nothing | Pass in `regtest_depth`: 46,000 sats replaced by 40,000 credit 40,000 |
 | CNF-120 | No two deposits and no two tenants share a destination | Pass in `regtest_payments`: seven deposits, two tenants, both rails |
 | CNF-121 | Two requests give two addresses; the same key gives one deposit | Pass in `regtest_payments`, and after a refusal in `regtest_unreachable` |
+| | A deposit asked for without a node is refused and leaves nothing | Pass in `regtest_unreachable`: `502` `network`, retryable, with no deposit and no idempotency record |
 | CNF-122 | A payment to an expired deposit's address is credited | Pass in `regtest_expiry` |
 | CNF-127 | A payment below the disclosed on-chain floor is credited | Pass in `regtest_payments`: 20,000 sats against a floor of 25,000 |
 | CNF-128 | A deposit paid on both rails credits both | Pass in `regtest_payments`: one invoice and two outputs |

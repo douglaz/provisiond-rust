@@ -147,6 +147,14 @@
           "witnesses": [
             "w6_account"
           ]
+        },
+        {
+          "requirement": "CNF-88",
+          "map_arm": "an unpaid pay-first order that the provider lists is not reported and leaves the solvency check complete",
+          "scenario": "pay_first_and_spend_ceilings",
+          "witnesses": [
+            "test_listed_order_is_unrecorded_only_once_its_reserve_is_released"
+          ]
         }
       ]
     },
@@ -1578,10 +1586,11 @@
       "arms": [
         {
           "requirement": "CNF-121",
-          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address",
+          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address. `regtest_unreachable`: with a node away the deposit is refused `502` `network`, retryable, naming neither rail and leaving no deposit and no idempotency record, and the same key succeeds afterwards",
           "scenario": "regtest_deposits",
           "witnesses": [
-            "regtest_payments"
+            "regtest_payments",
+            "regtest_unreachable"
           ]
         }
       ]
@@ -1838,9 +1847,17 @@
         "test_cnf381_gross_survives_payment_debit_refund_and_delete_credit",
         "test_cnf382_month_boundary_retention_and_restart",
         "test_cnf382_lossless_promotion_refuses_while_incident_open",
-        "test_cnf382_disabling_after_claim_records_refused"
+        "test_cnf382_disabling_after_claim_records_refused",
+        "test_listed_order_is_unrecorded_only_once_its_reserve_is_released"
       ],
       "partial_claims": [
+        {
+          "id": "CNF-88",
+          "map_arm": "an unpaid pay-first order that the provider lists is not reported and leaves the solvency check complete",
+          "witnesses": [
+            "test_listed_order_is_unrecorded_only_once_its_reserve_is_released"
+          ]
+        },
         {
           "id": "CNF-55",
           "map_arm": "`test_stop_lever_refuses_queued_simulator_order`",
@@ -5023,7 +5040,9 @@
       "expected_negative_controls": [],
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
-        "commands": [],
+        "commands": [
+          {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U administrator -d postgres", "exit_status": 3, "max_count": 12}
+        ],
         "events": [],
         "timeouts": [],
         "records": {}
@@ -6376,9 +6395,10 @@
         },
         {
           "id": "CNF-121",
-          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address",
+          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address. `regtest_unreachable`: with a node away the deposit is refused `502` `network`, retryable, naming neither rail and leaving no deposit and no idempotency record, and the same key succeeds afterwards",
           "witnesses": [
-            "regtest_payments"
+            "regtest_payments",
+            "regtest_unreachable"
           ]
         },
         {

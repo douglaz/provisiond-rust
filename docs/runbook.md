@@ -149,7 +149,7 @@ you, outside provisiond.
 | Kind | Resolution | When | Body fields |
 |---|---|---|---|
 | create | `observed` | the provider has the machine | `external_id` (the provider's id), optional `kept_duplicate`, `operator_ref` |
-| create | `absent` | the provider has no such machine | `operator_ref` |
+| create | `absent` | the provider has no such machine | `operator_ref`; for [an unpaid order that the provider removed](#an-unpaid-order-that-the-provider-removed) also `payer_evidence` |
 | create | `abandoned` | you cannot tell, and stop trying | `operator_ref` |
 | delete | `applied` | the machine is gone at the provider | `operator_ref` |
 | delete | `not_applied` | the machine is still there | `operator_ref` |
@@ -171,6 +171,51 @@ For a pay-first create, choose `absent` only when a provider read shows that no 
 can still settle and the payer's own record shows no payment to any of them (PRV-51 step 6). The
 engine refuses it until its own read agrees. An order killed before its invoice was requested
 qualifies once a complete invoice list comes back empty.
+
+#### An unpaid order that the provider removed
+
+A provider can remove an unpaid order, with its invoice, before the engine reads that the invoice has expired. LNVPS
+does so about an hour after the order. The engine can then prove nothing, and `absent` alone is refused. Your own paying
+node can take the place of the provider's record (PRV-51). Work in this order:
+
+1. Read the invoice's hash and expiry from the restricted record. Without a recorded invoice this way is closed, and only
+   `abandoned` is left.
+
+   ```sh
+   psql -X -v ON_ERROR_STOP=1 -v id="$ID" service=provisiond-owner <<'SQL'
+   SELECT outcome->'decoded'->>'payment_hash' AS hash, outcome->'decoded'->>'expires_at' AS expires_at
+   FROM provisiond.pay_first_steps WHERE operation_id=:'id'::uuid AND step='invoice';
+   SQL
+   ```
+
+2. Stop the payer from paying that hash, and withdraw any open approval of it. Write down the time: it is
+   `no_authorization_since`.
+3. Wait until the expiry is more than 300 seconds past. Then read all payments of that hash from the paying node, and
+   write down that time as `read_at`. With LND, run `lncli listpayments --include_incomplete` and search every page
+   for the hash.
+4. Choose `payment` from what the node shows: `none`, `failed` (every attempt has finally failed), `in_flight`, or
+   `succeeded`. Use `unknown` if the node was restored from a copy, its failed payments were deleted, or the list
+   is not whole. Only `none` and `failed` can end the order.
+
+```sh
+auth | curl -s -X POST -H @- -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: resolve-ticket-124' \
+  -d '{"resolution":"absent","operator_ref":"ticket-124","payer_evidence":{"payment_hash":"'"$HASH"'","payment":"none","no_authorization_since":"2026-12-28T10:00:00Z","read_at":"2026-12-28T10:05:00Z"}}' \
+  "$OP/v1/operations/$ID/actions/resolve" | jq
+```
+
+The answer is `409` with `details.reason: "state"` while a condition is not met. The usual ones are a `read_at` inside the
+300 seconds, and an engine that has not yet read, after them, that the provider shows no invoice and no machine for the
+order. Let the engine run for a few sweeps and send it again with a new key. The customer gets the whole reserve back and
+nothing is charged. The service trusts your statement about the node: if the order was paid, that cost is yours.
+
+## Unpaid orders and the queue
+
+A create on an account that is paid first keeps its worker until its invoice is paid or expires. One worker always
+stays free of them, so at most `PROVISIOND_WORKERS` less one such orders are open at a time. The next one stays
+`queued`, is not sent to the provider and has no invoice yet. It goes on when an open one ends. If customers wait for
+their invoices, raise `PROVISIOND_WORKERS` and restart the engine; each worker needs one more database connection.
+The engine does not start with one worker and such an account.
 
 ## After an engine start
 
@@ -243,7 +288,8 @@ attempt fails with reason `account_terminated` and the episode waits as `stalled
 
 ## Keep or retry a delete episode
 
-A delete that stalls opens an episode (OPS-45/48, API-68). List and read them:
+A cancellation by the system runs in an episode (OPS-45/48, API-68). One that stalls, or whose outcome is unknown, raises
+`cancellation_unfinished` and is not repeated. List and read them:
 
 ```sh
 auth | curl -s -H @- "$OP/v1/episodes" | jq
@@ -426,7 +472,7 @@ in `accrued_months` until a provider invoice covers that month.
 
 `bitcoin_direct` in a provider account's descriptor is your statement that the held bitcoin pays
 that provider directly, with no exchange in between
-([LDG-76](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L2324)). The software cannot check it.
+([LDG-76](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L2345)). The software cannot check it.
 
 **A wrong `true` is dangerous.** The solvency check then passes, lifts a halt and takes new
 deposits although the held bitcoin could not pay that provider while an exchange is closed.
@@ -483,7 +529,8 @@ the next pass, is a new episode with a new `episode_id`.
 | `unowned_provider_key` | A complete account pass found a temporary key the store binds to no operation (`details.provider_account`, `details.registration`, `details.tag`, `details.fingerprint`): a tag alone, a fingerprint-only provider, a lost registration reply or a pruned operation row. The sweep never deletes it. | Check whether the key is still needed, for example by a live machine or an operator. Remove it at the provider by hand if it is not; the episode clears at the next complete pass that no longer lists it. |
 | `meter_late` | The usage meter of an account's machines is more than one cadence behind an increment that fell due (LDG-37). `details` has the account, its `cadence_seconds`, how many machines were behind and the oldest due time. Usage is not lost: the next pass charges the whole span, up to each machine's commitment. Past the commitment the cost is ours. An engine that was stopped for longer than two cadences writes this when it starts. | After a planned stop, none. Otherwise check that the engine runs and its passes complete (`meter_pass_complete`), then the database load. If it comes back, state a longer cadence. See [Metering cadence](#metering-cadence). |
 | `rate_outage` | A billing currency has no rate (LDG-64). `details` has the currency, when the outage started, how many machines are priced in it and the earliest `deadline`. Customers are charged nothing in that time and we carry the provider's cost. Sales and extensions in the currency are refused. At the deadline every one of those machines is cancelled and its disk destroyed. A `started_at` of `null` means the store holds no observation that ever gave a rate, as after a loss of history. Each machine's outage then counts from the time it was last charged through, so **the deadlines hold all the same** and each machine has its own. Machines sold for a prepaid term are not in the count and are not cancelled. | Find why no pass accepts: see [The exchange rate](#the-exchange-rate). With no source configured this alarm is expected, and it is written once. Act before the deadline. |
-| `subject_skipped` | One account, machine, operation or currency has data that a periodic pass cannot process, so the pass goes on without it. `details` has the pass, the subject and the error. The pass tries again each time; the alarm clears when it works or the subject is gone. Until then that subject is behind: `metering` is not charged, `exhausted` and `outage_bound` are not cancelled, `runway` has old dates, `offers` keeps the old listing. | Find the record or the provider's reply and correct it at its source. For a machine that is not charged or not cancelled, act before its paid time ends: the provider goes on billing. |
+| `cancellation_unfinished` | A cancellation that the system asked for (no runway, a suspended tenant, a rate outage past its bound) ended without proof that the machine is gone, and nothing repeats it. `details` has the episode, its `state`, the machine, the operation, the reasons and the account. `stalled`: the attempt failed. `uncertain`: its outcome is not known yet; the engine still reads, and it can settle or stall by itself. The machine may run on at our cost. One line for each attempt; it clears when the episode is retried or closes. | Read the machine at the provider. `stalled`: [keep the machine or retry the delete](#keep-or-retry-a-delete-episode). `uncertain` and not settled after a few passes: [resolve the operation](#resolve-an-operation). |
+| `subject_skipped` | One account, machine, operation or currency has data that a periodic pass cannot process, so the pass goes on without it. `details` has the pass, the subject and the error. The pass tries again each time; the alarm clears when it works or the subject is gone. Until then that subject is behind: `metering` is not charged, `exhausted` and `outage_bound` are not cancelled, `runway` has old dates, `offers` keeps the old listing. The API writes the same name with the pass `recovery_replay` when its recovery passes over a payment that can never be credited: `details` has the deposit, the incident, the rail, the error and a digest of the observation. That one is no episode, and a repeated recovery writes it again. | For `recovery_replay`, compare the wallet's record with the deposit and correct the balance by hand if the customer paid. Otherwise find the record or the provider's reply and correct it at its source. For a machine that is not charged or not cancelled, act before its paid time ends: the provider goes on billing. |
 | `rate_source_excluded` | One source was left out of three or more passes in a row (LDG-60). `details` has the source, the currency, the first pass's time, the count, and the last reason: `silent` (no usable answer), `stale` (its price has reached the bound, is dated in the future or has no time) or `deviating` (outside the band around the median). | Compare the source with the others. The source set can only be changed in the configuration, with a restart. It clears when the source counts again. |
 | `provider_credential_refused` | The provider refused the credential this account uses (`details.provider_account`). One line for each account configured with it. The engine sends nothing more on them. It is not an episode: each refusal writes its own line, with its own `episode_id`. | [Replace the credential](#replace-a-refused-provider-credential). |
 | `unrecorded_provider_resource` | A complete account pass listed a billable machine that no `machines` row records (`details.provider_account`, `details.external_id`). It is never auto-attached. | Identify the machine at the provider. Attach it to a tenant only as an operator action, or delete it at the provider; the episode clears when a complete pass no longer lists it unrecorded. |

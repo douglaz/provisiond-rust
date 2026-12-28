@@ -2,7 +2,7 @@
 
 M16d serves the P1 scenario batches. The checklist pin is
 `8f897bb3120968b3a75e4e5c24d4d30b14b2d4cc`.
-The [current recording](runs/price-and-check-ages/manifest.json) repeats all twelve batch 1 scenarios.
+The [current recording](runs/books-model/manifest.json) repeats all twelve batch 1 scenarios.
 The clauses below describe the baseline recorded for batch 1. See the
 [batch 2 evidence](m16d-batch2.md) and [current checklist counts](../docs/open-items.md).
 
@@ -69,6 +69,10 @@ CNF-32 remains partial.
 |---|---|
 | An account-wide pass reports an unrecorded machine | `w6_account` places three independent unrecorded resources in the fixture account and waits for its `unrecorded_provider_resource` event for a fixture machine. |
 | No tenant attachment | The store query over all tenants finds no local machine using any of the three fixture identities. |
+| A pay-first order that the provider lists unpaid is not reported, while its create is at work and while it waits in reconciliation | `test_listed_order_is_unrecorded_only_once_its_reserve_is_released`: no report after a complete account pass in either state |
+| A solvency check with nothing else missing is complete in both | The same case states every account's currency and balance. The check is complete in both states, and is not once the machine is reported. |
+| Only the payer reports success | Still not reported |
+| The provider's record shows the invoice paid while the create stays stopped, or OPS-33 releases the commitment | Reported, each in a run of its own |
 
 ## CNF-89
 

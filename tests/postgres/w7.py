@@ -123,9 +123,17 @@ def promote(w):
     h.ports[0],h.ports[1]=promoted['port'],old['port']
     h.run(['pg_ctl','-D',str(promoted['data']),'promote','-w','-t','15'])
     assert h.sql('SELECT pg_is_in_recovery()')=='f'
+    retained(h)
     h.event('recovery_promotion_observed',operator_initiated=True,old_authority=old_name,
         system_identifier=h.sql('SELECT system_identifier FROM pg_control_system()'),
         checkpoint=h.sql('SELECT timeline_id,redo_lsn FROM pg_control_checkpoint()'),components_stopped=True)
+
+def retained(h,lost=False):
+    """STO-7: the promoted history has every acknowledged row, unless a restore lost some."""
+    import oracle
+    verdict=oracle.judge('retained',h.acknowledged,oracle.translate(oracle.read(h))[0])
+    h.event('books_retained',verdict=verdict,rows=len(h.acknowledged['events']),expected_loss=lost)
+    assert verdict['accepted'] is not lost,verdict
 
 def bootstrap(w):
     h=w.h
@@ -405,6 +413,7 @@ def lossy(w,widen=False,late=False):
     assert h.sql(f"SELECT count(*) FROM provisiond.payments WHERE deposit_id='{destination['id']}'")=='0'
     assert all(h.sql(f"SELECT count(*) FROM provisiond.operations WHERE id='{r['operation']}'")=='0' for r in unrecorded)
     assert all(h.sql(f"SELECT count(*) FROM provisiond.deposits WHERE id='{d['deposit']}'")=='0' for d in allocated)
+    retained(h,lost=True)
     h.event('w7_lossy_history_observed',operation=op,acknowledged_before=acknowledged,
         restored_status=w.status(op),rolled_back_allocations=allocated,provider_survived=provider,
         history_replacement=True,local_machine_removed=True,payments_removed=True)

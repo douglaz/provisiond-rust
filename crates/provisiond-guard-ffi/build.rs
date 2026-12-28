@@ -112,7 +112,7 @@ fn verify_lean_sources(lean_dir: &Path) {
         );
         seen += 1;
     }
-    assert_eq!(seen, 3, "expected exactly 3 verified Lean spec sources");
+    assert_eq!(seen, 9, "expected exactly 9 verified Lean spec sources");
 }
 
 fn main() {

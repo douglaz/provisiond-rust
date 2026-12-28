@@ -3,7 +3,7 @@
 Stage served is M16e of P1, after its first three parts. The choice is in
 [D-132](../docs/decisions.md#d-132-a-charge-never-passes-an-unwritten-reading).
 
-The [current recording](runs/price-and-check-ages/manifest.json) repeats every scenario of this page. The
+The [current recording](runs/books-model/manifest.json) repeats every scenario of this page. The
 manifest in commit `76c0994` records 66 passing scenarios on clean commit
 `ba974cc1ee5697792a1d6748a1f75f672f56be21`: the same 66 as the previous recording, repeated because
 product code changed. The run started at `2026-12-26T18:37:23Z` and finished at `2026-12-26T19:15:09Z` with

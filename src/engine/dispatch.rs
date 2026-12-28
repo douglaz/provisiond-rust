@@ -34,6 +34,8 @@ impl Dispatcher {
             drivers.insert(account.clone(), driver);
             catalog.insert(account.clone(), descriptor);
         }
+        let pay_first = catalog.iter().filter(|(_, d)| pricing::pay_first(d));
+        engine.pay_first_accounts(pay_first.map(|(account, _)| account.clone()).collect())?;
         // LDG-59/64, OVR-19: the maximum tolerated outage is one duration for the deployment.
         let bounds: BTreeSet<_> = catalog
             .values()
