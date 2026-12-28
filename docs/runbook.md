@@ -182,7 +182,7 @@ node can take the place of the provider's record (PRV-51). Work in this order:
    `abandoned` is left.
 
    ```sh
-   psql "service=$OPERATOR_SERVICE" -X -v ON_ERROR_STOP=1 -v id="$ID" <<'SQL'
+   psql -X -v ON_ERROR_STOP=1 -v id="$ID" service=provisiond-owner <<'SQL'
    SELECT outcome->'decoded'->>'payment_hash' AS hash, outcome->'decoded'->>'expires_at' AS expires_at
    FROM provisiond.pay_first_steps WHERE operation_id=:'id'::uuid AND step='invoice';
    SQL
