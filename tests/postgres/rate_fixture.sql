@@ -60,5 +60,7 @@ DO $$ DECLARE name text; BEGIN
         EXECUTE format('ALTER TABLE provisiond.%I ENABLE ALWAYS TRIGGER noted',name);
     END LOOP;
 END $$;
+CREATE TRIGGER noted AFTER UPDATE OF admitted_sats ON provisiond.operations
+    FOR EACH ROW WHEN (current_user<>'app') EXECUTE FUNCTION provisiond.note_fixture_write();
 -- Rows that were there before: a fixture's copy of an older release's history.
 INSERT INTO provisiond.fixture_writes(kind) SELECT 'inherited' WHERE EXISTS(SELECT FROM provisiond.commitments);

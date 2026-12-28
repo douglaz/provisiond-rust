@@ -23,9 +23,13 @@ SELECT jsonb_build_object(%s)::text FROM commits"""
 ROWS = """'{name}',(SELECT COALESCE(jsonb_agg(to_jsonb(r)||jsonb_build_object('xid',r.xmin::text,
     'at',CASE WHEN kept THEN pg_xact_commit_timestamp(r.xmin) END) ORDER BY {order}),'[]') FROM provisiond.{table} r{where})"""
 TABLES = (('ledger_entries', 'tenant_id,seq'), ('payments', 'id'), ('commitments', 'opened_at,id'),
-          ('operations', 'id', " WHERE kind='create'"), ('operator_deficiencies', 'opened_at,id'),
+          ('operations', 'id', " WHERE kind='create' AND commitment_id IS NOT NULL"), ('operator_deficiencies', 'opened_at,id'),
           ('meter_totals', 'subject_id,billing_period'), ('machines', 'id'), ('episodes', 'id'),
-          ('recovery_incidents', 'id'), ('idempotency_records', 'created_at', " WHERE resource_kind IN ('operation','machine')"))
+          ('recovery_incidents', 'id'),
+          # Only what states a reserve: retention cases store receipts by the million.
+          ('idempotency_records', 'created_at', """ WHERE resource_kind IN ('operation','machine')
+              AND response_body->>'committed_sats' IS NOT NULL
+              AND EXISTS(SELECT FROM provisiond.commitments c WHERE c.tenant_id=r.scope_id)"""))
 
 
 def read(h):
@@ -81,6 +85,8 @@ def translate(raw):
     entered, following = {}, {}
     for l in reversed(raw['ledger_entries']):
         entered[l['id']] = following[l['tenant_id']] = min(when(l, 'created_at'), following.get(l['tenant_id'], float('inf')))
+    restated = {w['new']['id'] for w in by_hand.get('operations', [])
+                if (w['old'] or {}).get('admitted_sats') != w['new']['admitted_sats']}
     first = {}
     for c in raw['commitments']:
         first.setdefault(c['operation_id'], c['id'])
@@ -97,7 +103,7 @@ def translate(raw):
         if writes and writes[0]['old'] is None:
             opened, at = writes[0]['new']['reserved_sats'], writes[0]['at']
         else:
-            opened = order['admitted_sats'] if create and order else body.get('committed_sats')
+            opened = order['admitted_sats'] if create and order and order['id'] not in restated else body.get('committed_sats')
             used = min([entered[l['id']] for l in own]+[micros(c['closed_at'] or '9999-01-01T00:00:00+00:00')])
             at = when(receipt, 'created_at') if receipt else used+1
             at = at if at <= used else micros(c['opened_at'])

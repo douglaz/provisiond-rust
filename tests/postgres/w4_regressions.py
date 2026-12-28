@@ -342,7 +342,7 @@ def settlement(w):
             w.h.sql("UPDATE provisiond.rates SET available=true WHERE currency='USD'")
         w.h.proxy.close_connection(connection,'lost_clamped_settlement_reply');reply.release()
         eventually(lambda:any(e.get('operation')==op for e in w.events('engine','settlement_finished')));w.stop_engine()
-        after=state();assert before==after,'clamped settlement repeat must preserve every effect'
+        after=state();assert before==after,('clamped settlement repeat must preserve every effect',{k:(before[k],after[k]) for k in before if before[k]!=after[k]})
         assert calls==len([e for e in w.external()['events'] if e.get('command')==op])
         assert w.request('GET','/v1/balance',tenant=t)['available_sats']==available_before
         debits={e['kind']:e for e in after['ledger']};deficiencies={d['idempotency_key'].split(':',1)[0]:d for d in after['deficiencies']}
