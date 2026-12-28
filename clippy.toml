@@ -1,0 +1,8 @@
+# LDG-1, CNF-91: money is an integer or an exact decimal string. The few uses that measure time say so.
+disallowed-types = ["f32", "f64"]
+disallowed-methods = [
+    "serde_json::Value::as_f64",
+    "serde_json::Number::as_f64",
+    "std::time::Duration::as_secs_f32",
+    "std::time::Duration::as_secs_f64",
+]

@@ -1,4 +1,4 @@
-"""DEF-14, DEF-15: the project's own CI steps, on a fresh clone that holds nothing but the commit."""
+"""DEF-14, DEF-15, LDG-1: the project's own CI steps, on a fresh clone that holds nothing but the commit."""
 import os
 from pathlib import Path
 import re
@@ -47,6 +47,22 @@ class CleanCheckout(unittest.TestCase):
             code, output = shell(f'nix develop --command {LINT}')
             self.assertNotEqual(code, 0)
             self.assertIn('error: function `planted_warning` is never used', output)
+
+            # CNF-91: the same gate knows no floating-point type, and neither does the schema nor any statement.
+            git('checkout', '--', 'src/lib.rs')
+            source = clone/'src/ledger.rs'
+            source.write_text(source.read_text()+'\npub fn planted_price(sats: i64) -> f64 {\n    sats as f64\n}\n')
+            code, output = shell(f'nix develop --command {LINT}')
+            self.assertNotEqual(code, 0)
+            self.assertIn('error: use of a disallowed type `f64`', output)
+            git('checkout', '--', 'src/ledger.rs')
+            floating = re.compile(r'\bdouble precision\b|\bfloat[48]\b|\bfloat *\(|(::|\s)real\b(?=[\s,);]*(,|\)|;|NOT|DEFAULT|$))', re.I)
+            searched = [*(clone/'migrations').glob('*.sql'), *(clone/'src').rglob('*.rs')]
+            self.assertGreater(len(searched), 80)
+            for planted in ('amount real NOT NULL,', 'x::float8', 'price double precision', 'sats::real)'):
+                self.assertRegex(planted, floating)
+            self.assertEqual([(str(p.relative_to(clone)), line) for p in searched for line in p.read_text().splitlines()
+                              if not line.lstrip().startswith(('--', '//')) and floating.search(line)], [])
 
 
 if __name__ == '__main__':

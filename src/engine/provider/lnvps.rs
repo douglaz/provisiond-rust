@@ -221,9 +221,8 @@ impl Client {
         Ok(reply
             .data
             .into_iter()
-            .map(|entry| {
-                let in_use = !entry.vms.as_ref().is_some_and(Vec::is_empty);
-                (entry.key, in_use)
+            .map(|SshKeyUsage { id, name, vms }| {
+                (SshKey { id, name }, !vms.is_some_and(|vms| vms.is_empty()))
             })
             .collect())
     }
@@ -1015,8 +1014,8 @@ pub(in crate::engine) struct SshKey {
 
 #[derive(Deserialize)]
 struct SshKeyUsage {
-    #[serde(flatten)]
-    key: SshKey,
+    id: u64,
+    name: String,
     vms: Option<Vec<u64>>,
 }
 

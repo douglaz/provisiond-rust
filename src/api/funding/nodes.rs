@@ -61,12 +61,18 @@ fn whole(value: &Value) -> Result<i64> {
     Ok(text.parse()?)
 }
 
-/// Bitcoin Core writes an amount as a decimal with eight places. A double holds each such number
-/// up to the 21 million closely enough that rounding gives the exact satoshis.
+/// LDG-1: Bitcoin Core writes an amount as a decimal with eight places. Its digits are the satoshis.
 fn satoshis(value: &Value) -> Result<i64> {
-    let amount = value.as_f64().context("an amount of bitcoind")?;
-    ensure!((0.0..=21e6).contains(&amount), "an amount out of range");
-    Ok((amount * 1e8).round() as i64)
+    let text = value.as_str().context("an amount of bitcoind")?;
+    let (whole, places) = text.split_once('.').context("an amount of bitcoind")?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    ensure!(
+        digits(whole) && digits(places) && places.len() == 8,
+        "an amount of bitcoind"
+    );
+    let sats = format!("{whole}{places}").parse()?;
+    ensure!(sats <= 2_100_000_000_000_000, "an amount out of range");
+    Ok(sats)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -628,6 +634,8 @@ pub(super) async fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::exact;
+    use serde_json::value::RawValue;
 
     /// WIR-14, SEC-48: the instant is read from a regtest invoice only.
     #[test]
@@ -653,12 +661,21 @@ mod tests {
             2_100_000_000_000_000,
         ] {
             let text = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
-            assert_eq!(
-                satoshis(&serde_json::from_str(&text).unwrap()).unwrap(),
-                sats
-            );
+            let reply = format!(r#"{{"result":[{{"amount": {text}, "vout": 7}}]}}"#);
+            let reply = exact(&RawValue::from_string(reply).unwrap()).unwrap();
+            assert_eq!(reply, json!({"result":[{"amount":text, "vout":7}]}));
+            assert_eq!(satoshis(&reply["result"][0]["amount"]).unwrap(), sats);
         }
-        assert!(satoshis(&json!(-0.1)).is_err() && satoshis(&json!("1")).is_err());
+        for text in [
+            "-0.10000000",
+            "1",
+            "0.1",
+            "1e-8",
+            ".00000001",
+            "21000000.00000001",
+        ] {
+            assert!(satoshis(&json!(text)).is_err(), "{text}");
+        }
     }
 
     /// LDG-21/48: only a settled invoice is a payment, and its preimage goes no further.

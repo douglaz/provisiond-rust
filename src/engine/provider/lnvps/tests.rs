@@ -959,7 +959,7 @@ fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
         None
     );
     assert_eq!(pay_first_rate(&offer, &descriptor), Some(quote));
-    for numerator in [json!(0), json!("NaN"), json!(f64::INFINITY)] {
+    for numerator in [json!(0), json!("NaN"), json!(null)] {
         offer["metadata"]["quote_rate"]["rate_num"] = numerator;
         assert_eq!(pay_first_rate(&offer, &descriptor), None);
     }

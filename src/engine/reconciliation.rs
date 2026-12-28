@@ -222,11 +222,10 @@ impl Engine {
         let wait_ended = row["wait_ended"].as_str().context("delete wait end")?;
         let wait = chrono::DateTime::parse_from_rfc3339(wait_ended)?;
         let read_at = chrono::Utc::now();
-        if ((read_at - wait.with_timezone(&chrono::Utc)).num_milliseconds() as f64)
-            < row["effective_visibility"]
-                .as_f64()
+        if (read_at - wait.with_timezone(&chrono::Utc)).num_milliseconds()
+            < row["effective_visibility_ms"]
+                .as_i64()
                 .context("effective window")?
-                * 1000.0
         {
             return Ok(());
         }
@@ -325,7 +324,7 @@ impl Engine {
                 tx.rows("UPDATE provisiond.operations SET mutation_wait_ended_at=updated_at WHERE id=$1::text::uuid AND tenant_id=$2 AND status='needs_reconciliation' AND mutation_wait_ended_at IS NULL RETURNING id",&[&id,&tenant]).await?;
             }
             // OPS-27: a durable LNVPS absence is usable even after credential rejection.
-            let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(o)||jsonb_build_object('wait_ended',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_visibility',greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))),'[]')::text
+            let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(o)||jsonb_build_object('wait_ended',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_visibility_ms',ceil(1000*greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))::bigint)),'[]')::text
              FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account
              WHERE o.status='needs_reconciliation' AND o.resolution IS NULL AND (
                 EXISTS(SELECT 1 FROM provisiond.provider_account_status s WHERE s.provider_account=o.provider_account AND s.status NOT IN ('credentials_rejected','terminated'))
@@ -877,12 +876,11 @@ impl Engine {
         let read_at = chrono::Utc::now();
         let age = (read_at - wait.with_timezone(&chrono::Utc)).num_milliseconds();
         let negative = descriptor["negative_seconds"].as_i64().unwrap_or(60) * 1000;
-        let visibility = row["effective_visibility"]
-            .as_f64()
-            .context("visibility window")?
-            * 1000.0;
+        let visibility = row["effective_visibility_ms"]
+            .as_i64()
+            .context("visibility window")?;
         // PRV-36: no resolution read before the effective window from wait end.
-        if (age as f64) < visibility {
+        if age < visibility {
             return Ok(());
         }
         let mut resources = BTreeSet::new();

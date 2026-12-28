@@ -163,6 +163,10 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
                         Err(E::custom("integer range"))
                     }
                 }
+                #[expect(
+                    clippy::disallowed_types,
+                    reason = "the parser offers one, to be refused"
+                )]
                 fn visit_f64<E: de::Error>(self, _: f64) -> Result<Strict, E> {
                     Err(E::custom("fraction or exponent"))
                 }

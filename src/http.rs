@@ -6,7 +6,7 @@ use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::{
     collections::BTreeMap,
     io::{Error, ErrorKind},
@@ -331,11 +331,29 @@ pub async fn call_node(
     let bytes = reply.body.context("payment node call")?;
     let value = if reply.status == Some(200) {
         serde_json::from_slice(&bytes)
+            .and_then(|raw: Box<RawValue>| exact(&raw))
             .map_err(|_| anyhow::anyhow!("the payment node's answer is not JSON"))?
     } else {
         Value::Null
     };
     Ok((reply.status, value))
+}
+
+/// LDG-1: the same value, with each number that is no integer as the text that the node wrote.
+pub fn exact(raw: &RawValue) -> serde_json::Result<Value> {
+    let text = raw.get();
+    match text.as_bytes()[0] {
+        b'{' => serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(text)?
+            .into_iter()
+            .map(|(name, raw)| Ok((name, exact(&raw)?)))
+            .collect(),
+        b'[' => serde_json::from_str::<Vec<Box<RawValue>>>(text)?
+            .iter()
+            .map(|raw| exact(raw))
+            .collect(),
+        b'-' | b'0'..=b'9' if text.contains(['.', 'e', 'E']) => Ok(text.into()),
+        _ => serde_json::from_str(text),
+    }
 }
 
 fn node_request(
