@@ -603,8 +603,6 @@ def removed_order(journey, upstream, key, payment_hash):
     made = datetime.now(timezone.utc).replace(microsecond=0)
     end, ended = made + timedelta(hours=1), made - timedelta(seconds=400)
     upstream.invoice, upstream.payment_expires = simulated_invoice(made, payment_hash=payment_hash), end.isoformat()
-    # PRV-9: the sweep removes the key of the order before, and the provider takes no second one until then.
-    eventually(lambda: not upstream.keys)
     op = submit_order(journey, key)
     wanted = 'payment' if upstream.paid else 'payable'
     eventually(lambda: journey.steps_for(op).get(wanted))
@@ -2211,6 +2209,11 @@ COMMIT /* store COMMIT */;
                 # LDG-39: the invoice can cost nothing any more, so the solvency check waits for nothing.
                 self.assertEqual(h.sql(f"SELECT count(*) FROM provisiond.pay_first_open_exposures WHERE operation_id='{op}'"), '0')
 
+            def forget(op):
+                """PRV-9: a pruned row binds no key, and the provider takes no second one. So the sweep comes first."""
+                eventually(lambda: not upstream.keys)
+                retire(w, op)
+
             op, end = removed_order(journey, upstream, 'removed-none', '11' * 32)
             read = datetime.now(timezone.utc)
             good = dict(payment_hash='11' * 32, payment='none', read_at=clock(read),
@@ -2249,7 +2252,7 @@ COMMIT /* store COMMIT */;
             ended_free(op, good)
 
             # Once more with a payment that finally failed.
-            retire(w, op)
+            forget(op)
             op, _ = removed_order(journey, upstream, 'removed-failed', '33' * 32)
             w.start_engine()
             eventually(lambda: removed(op))
@@ -2264,7 +2267,7 @@ COMMIT /* store COMMIT */;
             self.assertEqual(([d['cause'] for d in state['deficiencies']], state['ledger']), (['unrecoverable_first_unit'], []))
 
             # The provider's record showed this one paid before it was removed.
-            retire(w, op)
+            forget(op)
             op, _ = removed_order(journey, upstream, 'removed-paid', '44' * 32)
             w.start_engine()
             w.wait_status(op, 'needs_reconciliation')
