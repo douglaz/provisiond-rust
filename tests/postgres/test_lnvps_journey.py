@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from hashlib import sha256
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -19,6 +19,7 @@ from unittest.mock import Mock, mock_open, patch
 from uuid import UUID, uuid4
 
 import harness
+from gated_server import GatedServer
 from harness import Harness, eventually
 from journey import LNVPS_INVOICE_QUERY, Journey, LnvpsJourney, LnvpsWorkflow, appended_ledger
 from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
@@ -540,7 +541,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         journey = journey_type(h, args)
         try:
             h.release_port(h.ports[5])
-            with ThreadingHTTPServer(('127.0.0.1', h.ports[5]), Provider) as server:
+            with GatedServer(('127.0.0.1', h.ports[5]), Provider) as server:
+                upstream.server = server
                 args.base_url = f'http://127.0.0.1:{server.server_port}'
                 thread = Thread(target=server.serve_forever)
                 thread.start()
@@ -1305,7 +1307,8 @@ class LnvpsJourneyTests(unittest.TestCase):
 
     @iteration_only
     def test_local_admission_failure_leaves_mutation_unsent(self):
-        # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence.
+        # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence. Its kind
+        # is `internal`, which the statement does not reach: past the boundary it stays open (ADR-0065).
         for action, method, path in [('/keys', 'POST', '/api/v1/ssh-key'),
                                      ('/order', 'POST', '/api/v1/vm'),
                                      ('/delete', 'DELETE', '/api/v1/vm/1')]:
@@ -1338,7 +1341,8 @@ COMMIT /* store COMMIT */;
                 error = state['operation']['error']
                 self.assertEqual(error['kind'], 'internal')
                 self.assertFalse(any((m, p) == (method, path) for m, p, _ in upstream.requests.copy()))
-                self.assertEqual(state['operation']['status'], 'failed')
+                self.assertEqual(state['operation']['status'],
+                                 'failed' if action == '/keys' else 'needs_reconciliation')
 
     @iteration_only
     def test_delete_redirect_reconciles_without_repeating_mutation(self):

@@ -280,7 +280,8 @@ class CleanupJourneyTests(unittest.TestCase):
             h.event('cnf303_unbound_keys', unacknowledged=refused_key, retained=retained_key, lost_reply=lost_key)
 
     def test_cnf303_local_order_failure_after_key_binding(self):
-        # OPS-11/PRV-5: a registered key supplies no evidence of order acceptance.
+        # OPS-11/PRV-5: a registered key supplies no evidence of order acceptance. The order was held back
+        # here, and its `internal` failure after step 9 began stays open (ADR-0065).
         with cleanup_workflow() as w:
             tenant = funded(w, 'local-order')
             rejected = w.h.proxy.reject_credential_admission('/order')
@@ -292,7 +293,7 @@ class CleanupJourneyTests(unittest.TestCase):
             self.assertEqual(recorded_keys(w, op), [key])
             self.assertFalse(any(e.get('path') == '/order' and e.get('command') == op
                                  for e in w.external()['events']))
-            self.assertEqual(w.status(op), 'failed')
+            self.assertEqual(w.status(op), 'needs_reconciliation')
 
     def test_accepted_order_survives_unsent_verification(self):
         # OPS-11/PRV-5: refusal to send a verification read preserves known order acceptance.

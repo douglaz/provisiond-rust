@@ -1,0 +1,207 @@
+"""OPS-11, PRV-5, ADR-0065 (CNF-31b, CNF-322, CNF-323): a mutating request that never left settles `failed`,
+and the same failure after one sent byte stays open. Real PostgreSQL, with the loopback providers."""
+import unittest
+
+from harness import eventually
+from test_cleanup_journey import (alarms, cleanup_workflow, hold_sweep, mutation_request_count, passes,
+                                  recorded_keys, registrations)
+from test_lnvps_journey import iteration_only, lnvps_database, submit_order
+from w4_regressions import funded
+from w5 import snapshot
+from w6 import deletion, operation_state, operator
+from w7 import seed_cleanup
+
+KINDS = ('network', 'timeout')
+UNSENT = dict(accepted=False, never_sent=True)
+
+
+def running(w):
+    tenant = funded(w, 'unsent')
+    created = w.request('POST', '/v1/machines', w.create_body(tenant), tenant, 'unsent-create', status=202)['id']
+    w.wait_status(created, 'succeeded')
+    return tenant, operation_state(w, created)['machine']['id']
+
+
+def close_after(w, path, kind):
+    w.provider_control(close_after=dict(path=path, kind=kind))
+
+
+def open_gate(w):
+    (w.h.root / 'provider/closed').unlink()
+    eventually(w.external)
+
+
+def cut(w, path):
+    w.provider_control(cut_request=path)
+
+
+def cuts(w, path):
+    return [e['received'] for e in w.external()['events'] if e['stage'] == 'request_cut' and e['path'] == path]
+
+
+@iteration_only
+class UnsentJourneyTests(unittest.TestCase):
+    def settled(self, w, tenant, op, kind, attempted=None, **facts):
+        """The settled failure on both views: certain and retryable, or open with its attempt named."""
+        w.case = self.id().rsplit('.', 1)[-1]
+        eventually(lambda: w.status(op) not in ('queued', 'running'))
+        details = dict(dict(accepted=None, attempted=attempted) if attempted else UNSENT, **facts)
+        view = w.operation_reads(tenant, op, kind, retryable=not attempted)
+        self.assertEqual((view['status'], view['error']['details']),
+                         ('needs_reconciliation' if attempted else 'failed', details))
+
+    def released(self, w, op):
+        """LDG-32: the whole reserve is released, and neither the setup fee nor a first unit is debited."""
+        state = snapshot(w, op)
+        self.assertEqual((state['commitment']['state'], state['ledger'], state['machines'], state['exclusions']),
+                         ('closed', [], [], []))
+
+    def test_deletion(self):
+        with cleanup_workflow() as w:
+            tenant, machine = running(w)
+            for kind in KINDS:
+                close_after(w, '/control', kind)
+                op = deletion(w, tenant, machine, 'refused-' + kind)
+                self.settled(w, tenant, op, kind)
+                open_gate(w)
+                self.assertEqual(mutation_request_count(w, '/delete'), 0)
+                state = operation_state(w, op)
+                self.assertEqual((state['machine']['state'], state['episodes']), ('running', []))
+                self.assertEqual({c['state'] for c in state['commitments']}, {'open'})
+            hold = w.h.root / 'provider/hold-reconciliation'
+            hold.touch()
+            cut(w, '/delete')
+            op = deletion(w, tenant, machine, 'cut-deletion')
+            self.settled(w, tenant, op, 'network', 'delete_machine')
+            self.assertEqual((cuts(w, '/delete'), mutation_request_count(w, '/delete')), ([1], 0))
+            hold.unlink()
+            # The reads show the machine, so this attempt ends. A new request is a new operation.
+            w.wait_status(op, 'failed', 30)
+            self.assertEqual(mutation_request_count(w, '/delete'), 0)
+            w.wait_status(deletion(w, tenant, machine, 'asked-again'), 'succeeded')
+            self.assertEqual(mutation_request_count(w, '/delete'), 1)
+
+    def test_system_cancellation(self):
+        with cleanup_workflow() as w:
+            tenant, machine = running(w)
+            # OPS-41: only a suspended tenant's cancellation goes on although its balance is enough.
+            w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant['tenant_id']}'")
+            w.stop_engine()
+
+            def raised(op, state):
+                (alarm,) = eventually(lambda: [a for a in alarms(w, 'cancellation_unfinished')
+                                               if a['details']['operation'] == op])
+                self.assertEqual((alarm['details']['episode'], alarm['details']['state']), (episode, state))
+                self.assertEqual([e['state'] for e in operation_state(w, op)['episodes']],
+                                 [state])
+
+            def retry(key):
+                return operator(w, f'/v1/episodes/{episode}/actions/retry', dict(reason='fixture retry'),
+                                key)['current_operation_id']
+
+            refused, episode = seed_cleanup(w, tenant, machine, 'refused-cancellation')
+            close_after(w, '/control', 'network')
+            w.start_engine()
+            w.wait_status(refused, 'failed')
+            error = operation_state(w, refused)['operation']['error']
+            self.assertEqual((error['kind'], error['retryable'], error['details']), ('network', True, UNSENT))
+            raised(refused, 'stalled')
+            open_gate(w)
+            # OPS-12: the episode waits for the operator, over a restart too.
+            w.stop_engine()
+            w.start_engine()
+            passes(w, complete=None)
+            self.assertEqual(mutation_request_count(w, '/delete'), 0)
+            hold = w.h.root / 'provider/hold-reconciliation'
+            hold.touch()
+            cut(w, '/delete')
+            unknown = retry('after-refusal')
+            w.wait_status(unknown, 'needs_reconciliation')
+            raised(unknown, 'uncertain')
+            self.assertEqual(cuts(w, '/delete'), [1])
+            hold.unlink()
+            w.wait_status(unknown, 'failed', 30)
+            w.wait_status(retry('after-cut'), 'succeeded')
+            self.assertEqual(mutation_request_count(w, '/delete'), 1)
+
+    def test_create(self):
+        with cleanup_workflow() as w:
+            # `sim-a` registers a key for each order and `sim-b` has none. Both hold a resource offer.
+            w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor
+                ||jsonb_build_object('offer_is_resource',true,'temporary_keys',account='sim-a')""")
+            w.stop_engine()
+            w.restart_api()
+            tenants = {}
+            for account in ('sim-a', 'sim-b'):
+                w.h.sql(f"UPDATE provisiond.provider_accounts SET assignable=(account='{account}')")
+                tenants[account] = funded(w, 'unsent-' + account)
+                self.assertEqual(tenants[account]['account'], account)
+            hold_sweep(w, False)
+            w.start_engine()
+            for account in tenants:
+                w.converged(account)
+            hold_sweep(w, True)
+
+            def submit(account, key):
+                tenant = tenants[account]
+                return w.request('POST', '/v1/machines', w.create_body(tenant), tenant, key, status=202)['id']
+
+            failed, keys = [], []
+            for account, after in (('sim-a', '/keys'), ('sim-a', '/offers'), ('sim-b', '/offers')):
+                for kind in KINDS:
+                    with self.subTest(account=account, after=after, kind=kind):
+                        close_after(w, after, kind)
+                        op = submit(account, f'refused-{account}-{after[1:]}-{kind}')
+                        self.settled(w, tenants[account], op, kind)
+                        self.released(w, op)
+                        open_gate(w)
+                        failed.append(op)
+                        registered = list(registrations(w, op))
+                        self.assertEqual(len(registered), after == '/keys')
+                        self.assertEqual(recorded_keys(w, op), registered)
+                        keys += registered
+            self.assertEqual(mutation_request_count(w, '/order'), 0)
+            open_orders = []
+            for account in tenants:
+                cut(w, '/order')
+                op = submit(account, 'cut-' + account)
+                self.settled(w, tenants[account], op, 'network', 'create_machine')
+                state = snapshot(w, op)
+                self.assertEqual((state['commitment']['state'], len(state['exclusions'])), ('open', 1))
+                open_orders.append(op)
+            self.assertEqual(cuts(w, '/order'), [1, 1])
+            kept = list(registrations(w, open_orders[0]))
+            # Nothing is asked for again by itself, over a restart too. PRV-9: a complete pass removes the
+            # keys of the settled creates and keeps the key of the open one.
+            w.stop_engine()
+            hold_sweep(w, False)
+            w.start_engine()
+            eventually(lambda: set(registrations(w)) == set(kept), 60)
+            self.assertEqual((len(keys), len(kept), mutation_request_count(w, '/order')), (2, 1, 0))
+            self.assertEqual([w.status(op) for op in failed], ['failed'] * 6)
+            self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.operations"), '8')
+
+    def test_pay_first_create(self):
+        order = ('POST', '/api/v1/vm')
+        for kind in (*KINDS, 'cut'):
+            with self.subTest(kind=kind), lnvps_database() as (journey, upstream):
+                w = journey.workflow
+                if kind == 'cut':
+                    upstream.drop_reply = (*order, 'before')
+                else:
+                    upstream.after_key_upload = lambda: upstream.server.close_gate(kind)
+                op = submit_order(journey, 'unsent-' + kind)
+                if kind == 'cut':
+                    self.settled(w, journey.tenant, op, 'network', 'create_machine', status=None)
+                    self.assertEqual(snapshot(w, op)['commitment']['state'], 'open')
+                    self.assertEqual(upstream.received[order], 1)
+                else:
+                    self.settled(w, journey.tenant, op, kind, status=None)
+                    self.released(w, op)
+                    self.assertEqual(list(upstream.keys), [1])
+                    upstream.server.open_gate()
+                    # PRV-9: the uploaded key goes with the next complete pass, and no order follows.
+                    eventually(lambda: upstream.deleted_keys == [1], 60)
+                    self.assertEqual(upstream.received[order], 0)
+                self.assertIsNone(journey.payable_invoice(op))
+                self.assertFalse(any(path.endswith('/renew') for _, path in upstream.received))
