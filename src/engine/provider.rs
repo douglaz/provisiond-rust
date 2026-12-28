@@ -115,6 +115,10 @@ pub(in crate::engine) fn settle_failure(
         // OPS-13/21, WIR-9a/10a: name the attempt that a person or later evidence decides.
         error["details"]["attempted"] = json!(attempted);
         error["retryable"] = json!(false);
+        if accepted && error["kind"] == "timeout" && attempted == "create_machine" {
+            // PRV-11: the wait ended, not the order.
+            error["message"] = json!("the order may still be pending and must not be repeated");
+        }
     } else if unsent || !begun && uncertain {
         error["retryable"] = json!(true);
     }

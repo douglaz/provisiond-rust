@@ -13,8 +13,9 @@ from w7 import seed_cleanup
 
 KINDS = ('network', 'timeout')
 UNSENT = dict(accepted=False, never_sent=True)
-# DOM-17: each kind that a driver can report, except `authentication`, which also stops the account
-# (`w6_e2_*`). The second group can hide an effect (OPS-11).
+# DOM-17: each kind that a driver can report. `authentication` also stops the account, so it comes last
+# (as the mutation's own answer: `w6_e2_*`). The second group can hide an effect (OPS-11).
+AUTHENTICATION = ('authentication', dict(status=401))
 CERTAIN = [('invalid_request', {}), ('not_found', dict(status=404)), ('conflict', dict(reason='state', status=409)),
            ('unsupported', {}), ('rate_limited', dict(status=429)), ('integrity', {}), ('provider', dict(status=400))]
 UNCERTAIN = [('network', {}), ('timeout', {}), ('internal', {}), ('provider', {}), ('provider', dict(status=503))]
@@ -97,8 +98,12 @@ class UnsentJourneyTests(unittest.TestCase):
                 w.case = self.id().rsplit('.', 1)[-1]
                 eventually(lambda: w.status(op) not in ('queued', 'running'))
                 view = w.operation_reads(tenant, op, shown or kind, retryable=advice)
-                self.assertEqual((view['status'], view['error']['details']['accepted']),
-                                 ('needs_reconciliation' if held else 'failed', accepted))
+                error = view['error']
+                self.assertEqual((view['status'], error['details']['accepted'], 'never_sent' in error['details']),
+                                 ('needs_reconciliation' if held else 'failed', accepted, False))
+                # PRV-11: the warning is about the order whose wait ended.
+                self.assertEqual('may still be pending' in error['message'],
+                                 bool(accepted) and not deletion and kind == 'timeout')
                 mine = lambda stage: [e['path'] for e in w.external()['events'] if e['stage'] == stage and e['command'] == op]
                 if accepted and deletion:
                     # CNF-323: a create's worker met the refused read. After a deletion only a later pass reads.
@@ -128,17 +133,32 @@ class UnsentJourneyTests(unittest.TestCase):
             self.answered(w, '/order', self.create, CERTAIN, False, False)
             self.answered(w, '/order', self.create, UNCERTAIN, False, True)
             self.answered(w, '/order', self.create, UNCERTAIN, None, True)
-            for path in ('/search', '/get'):
-                self.answered(w, path, self.create, CERTAIN + UNCERTAIN, True, True)
+            self.answered(w, '/search', self.create, CERTAIN + UNCERTAIN, True, True)
+            self.answered(w, '/get', self.create, CERTAIN + UNCERTAIN + [AUTHENTICATION], True, True)
 
     def test_every_error_kind_of_a_deletion(self):
         with cleanup_workflow() as w:
             self.tenant, self.machine = running(w)
+            # An error of the engine's own before the write-started marker is certain too.
+            table = 'ALTER TABLE provisiond.operations '
+            w.h.sql(table + 'ADD CONSTRAINT no_marker CHECK (write_started_at IS NULL) NOT VALID')
+            w.case = self.id().rsplit('.', 1)[-1]
+            _, op = self.delete(w, 'no-marker')
+            w.wait_status(op, 'failed')
+            self.assertEqual(w.operation_reads(self.tenant, op, 'internal', retryable=True)['status'], 'failed')
+            w.h.sql(table + 'DROP CONSTRAINT no_marker')
             self.answered(w, '/delete', self.delete, CERTAIN, False, False)
             self.answered(w, '/delete', self.delete, UNCERTAIN, False, True)
             self.answered(w, '/delete', self.delete, UNCERTAIN, None, True)
             w.provider_control(mode='acceptance_not_applied')
             self.answered(w, '/get', self.delete, CERTAIN + UNCERTAIN, True, True, shown='provider')
+            kind, details = AUTHENTICATION
+            w.provider_control(refuse=dict(path='/get', error=dict(
+                kind=kind, message='fixture', retryable=False, details=dict(details, accepted=False))))
+            _, op = self.delete(w, 'rejected-read')
+            eventually(lambda: w.h.sql("SELECT status FROM provisiond.provider_account_status WHERE provider_account='sim-a'")
+                       == 'credentials_rejected', 30)
+            self.assertEqual((w.status(op), mutation_request_count(w, '/order')), ('needs_reconciliation', 1))
 
     def test_system_cancellation(self):
         with cleanup_workflow() as w:
