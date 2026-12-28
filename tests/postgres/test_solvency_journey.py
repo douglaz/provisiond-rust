@@ -127,6 +127,11 @@ class SolvencyJourneyTests(unittest.TestCase):
         for refused in (mint(w, tenant, 'halted-mint-' + key, 503), buy(w, tenant, 'test-small', 'halted-buy-' + key, 503)):
             self.assertEqual((refused['error']['kind'], refused['error']['details']['gate']), ('halted', 'solvency'))
 
+    def view(self, w, tenant, deposit):
+        """CNF-242: the three fields of a deposit that a halt and an expiry change, and the rest of it."""
+        read = w.request('GET', '/v1/deposits/' + deposit['id'], tenant=tenant)
+        return (read.pop('gate'), read['lightning'].pop('cancelled'), read.pop('expired')), read
+
     def assert_ending_work_admitted(self, w, tenant, deleted, cancelled):
         """LDG-20: a caller's deletion and the system's cancellation still run to completion."""
         def ended(op):
@@ -425,8 +430,8 @@ class SolvencyJourneyTests(unittest.TestCase):
             self.assertFalse(check(w, 200))
             self.assertEqual(coverage(w), (189, False, ['USD']))
             mint(w, tenant, 'fresh')
-            view = w.request('GET', '/v1/deposits/' + deposit['id'], tenant=tenant)
-            self.assertEqual((view['gate'], view['lightning']['cancelled']), (None, False))
+            before = self.view(w, tenant, deposit)
+            self.assertEqual((before[0], before[1]['credited_sats']), ((None, False, False), 0))
 
             # This payment settles as its invoice's cancellation reaches the rail.
             payment_hash = w.h.sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{racing['id']}'")
@@ -438,6 +443,7 @@ class SolvencyJourneyTests(unittest.TestCase):
             self.assertEqual(coverage(w), (236, False, ['USD']))
             self.assertTrue(check(w, 200))
             self.assert_halted(w, tenant, deposit, 'outage')
+            self.assertEqual(self.view(w, tenant, deposit), (('solvency', True, False), before[1]))
             w.settlement(settled('onchain', destination=deposit['onchain']['address'], confirmations=2, amount_sats=55,
                                  txid=sha256(b'solvency-onchain').hexdigest(), vout=0))
             for paid, sats in ((deposit, 55), (racing, 60)):
@@ -460,6 +466,8 @@ class SolvencyJourneyTests(unittest.TestCase):
             tenant = funded(w, 'stress', 1_000_000)
             owed = bill(w, 'debt', 200_000)
             deposit = mint(w, tenant, 'before')
+            before = self.view(w, tenant, deposit)
+            self.assertEqual(before[0], (None, False, False))
             whole = (1_253_885, True, [])
             self.assertEqual(whole[0], required(1_000_000, 200_000, 1000, 500))
 
@@ -467,6 +475,7 @@ class SolvencyJourneyTests(unittest.TestCase):
                 self.assertTrue(check(w, 1_253_884))
                 self.assertEqual(coverage(w), whole)
                 self.assert_halted(w, tenant, deposit, 'short')
+                self.assertEqual(self.view(w, tenant, deposit), (('solvency', True, False), before[1]))
             with self.subTest('undeclared, with a halt in force'):
                 declare(False)
                 self.assertTrue(check(w, 2_000_000))
@@ -487,7 +496,10 @@ class SolvencyJourneyTests(unittest.TestCase):
             with self.subTest('covered'):
                 self.assertFalse(check(w, 1_253_885))
                 self.assertEqual(coverage(w), whole)
-                mint(w, tenant, 'covered')
+                self.assertEqual(self.view(w, tenant, deposit), ((None, True, False), before[1]))
+                expiring = mint(w, tenant, 'covered')
+                h.sql(f"UPDATE provisiond.deposits SET expires_at=clock_timestamp() WHERE id='{expiring['id']}'")
+                self.assertEqual(self.view(w, tenant, expiring)[0], (None, False, True))
             with self.subTest('undeclared, with no halt in force'):
                 declare(False)
                 self.assertFalse(check(w, 2_000_000))

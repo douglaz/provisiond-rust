@@ -59,11 +59,12 @@ CREDENTIAL_BOUNDARY = {f"CNF-{n}" for n in (58, 60, 61, 71, 72, 73, 81, 102, 104
 COVER_AND_OFFERS = {f"CNF-{n}" for n in (92, 101, 126, 134, 219, 282)}
 REGTEST_DEPOSITS = {"CNF-118", "CNF-120", "CNF-121", "CNF-122", "CNF-127", "CNF-128", "CNF-129", "CNF-254"}
 FIFTH_BATCH = {f"CNF-{n}" for n in (
-    1, 2, 8, 10, 11, 14, 15, 19, 23, 27, 79, 85, 86, 90, 97, 125, 155, 166, 169, 174, 189, 197, 274,
+    1, 2, 8, 10, 11, 14, 15, 19, 23, 27, 78, 79, 85, 86, 90, 91, 97, 125, 155, 166, 169, 174, 179, 189, 197, 237, 242,
+    247, 274, 286, 292, 343,
 )}
-ADDED_WHOLE = {"CNF-390"}  # added since the sort
+ADDED_WHOLE = {"CNF-377", "CNF-390"}  # added since the sort
 PRICE_AND_CHECK_AGES = {"CNF-139"} | ADDED_WHOLE
-SCENARIO_COUNT = 106
+SCENARIO_COUNT = 111
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -589,18 +590,18 @@ class RepoCase(unittest.TestCase):
         self.catalog.write_text(json.dumps({**json.loads(self.catalog.read_text()), **changes}))
 
     def make_added_whole(self) -> None:
-        """The map now says CNF-377 is demonstrated and links evidence, and the catalog marks it whole."""
+        """The map now says CNF-378 is demonstrated and links evidence, and the catalog marks it whole."""
         path = self.root / ec.CONFORMANCE_MAP
         lines = path.read_text().split("\n")
         for number, line in enumerate(lines):
-            if line.startswith("|") and "CNF-377" in line.split("|")[1] and line.endswith("| implemented |"):
+            if line.startswith("|") and "CNF-378" in line.split("|")[1] and line.endswith("| implemented |"):
                 cells = line.removesuffix("| implemented |").rstrip("| ")
                 lines[number] = f"{cells} [run](../evidence/w3-final-core.json) | demonstrated |"
         path.write_text("\n".join(lines))
         scenario = self.scenario("pay_first_and_spend_ceilings")
-        claim = next(c for c in scenario["partial_claims"] if c["id"] == "CNF-377")
-        self.edit_catalog(whole_items=[{"id": "CNF-377", "arms": [
-            {"requirement": "CNF-377", "map_arm": claim["map_arm"], "scenario": scenario["id"],
+        claim = next(c for c in scenario["partial_claims"] if c["id"] == "CNF-378")
+        self.edit_catalog(whole_items=[{"id": "CNF-378", "arms": [
+            {"requirement": "CNF-378", "map_arm": claim["map_arm"], "scenario": scenario["id"],
              "witnesses": claim["witnesses"]}]}])
         self.head = commit(self.root)
 
@@ -610,12 +611,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 112, "partial": 83, "partial_named": 34,
-            "partial_cited": 49, "unrecorded": 9, "added_since_sort_total": 13, "added_since_sort_demonstrated": 1,
-            "added_since_sort_partial": 10, "added_since_sort_unrecorded": 2,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 121, "partial": 74, "partial_named": 34,
+            "partial_cited": 40, "unrecorded": 9, "added_since_sort_total": 13, "added_since_sort_demonstrated": 2,
+            "added_since_sort_partial": 9, "added_since_sort_unrecorded": 2,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 195, "partial_named": 146,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 195, "partial_named": 155,
             "added_since_sort_demonstrated": 0, "added_since_sort_partial": 11,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
@@ -3519,14 +3520,14 @@ class Regeneration(RepoCase):
         self.assertEqual(self.docs()[ec.LAUNCH_GATE], before[ec.LAUNCH_GATE])
         # When the map says demonstrated, a partial run writes that state, and still counts as partial.
         self.make_added_whole()
-        manifest = self.manifest(self.entry("pay_first_and_spend_ceilings", claims=["CNF-377"]))
+        manifest = self.manifest(self.entry("pay_first_and_spend_ceilings", claims=["CNF-378"]))
         self.edit_catalog(whole_items=[])
         self.head = commit(self.root)
-        manifest = self.manifest(self.entry("pay_first_and_spend_ceilings", claims=["CNF-377"]))
+        manifest = self.manifest(self.entry("pay_first_and_spend_ceilings", claims=["CNF-378"]))
         self.assertEqual(self.cli("regenerate", "--write", "--manifest", manifest)[::2], (0, ""))
         universe = ec.load_universe(self.root)
-        self.assertEqual((universe.added["CNF-377"], universe.added_states["CNF-377"]), ("demonstrated", "partial"))
-        self.assertEqual(universe.added_shown, ("CNF-377", "CNF-385", "CNF-387"))
+        self.assertEqual((universe.added["CNF-378"], universe.added_states["CNF-378"]), ("demonstrated", "partial"))
+        self.assertEqual(universe.added_shown, ("CNF-378", "CNF-385", "CNF-387"))
         self.assertIn("and 13 of the 13 added since", self.docs()[ec.LAUNCH_GATE])
         self.assertEqual(self.compile(manifest)["counts"], self.compile()["counts"])
 
@@ -3577,13 +3578,13 @@ class Regeneration(RepoCase):
 
     def test_whole_run_of_an_added_item_updates_its_state_and_the_gate(self) -> None:
         self.make_added_whole()
-        self.assertIn("CNF-377: implemented", self.check()[2])
+        self.assertIn("CNF-378: implemented", self.check()[2])
         manifest = self.manifest(self.entry("pay_first_and_spend_ceilings"))
         self.assertEqual(self.cli("regenerate", "--manifest", manifest, "--write")[::2], (0, ""))
         after = self.docs()
-        self.assertRegex(after[ec.OPEN_ITEMS], r"(?m)^\| \[CNF-377\]\(.* \| demonstrated \|$")
+        self.assertRegex(after[ec.OPEN_ITEMS], r"(?m)^\| \[CNF-378\]\(.* \| demonstrated \|$")
         self.assertIn("204 of the 204 required first, and 12 of the 13 added since", after[ec.LAUNCH_GATE])
-        self.assertEqual(self.compile(manifest)["added_since_sort"]["demonstrated"], ["CNF-377"])
+        self.assertEqual(self.compile(manifest)["added_since_sort"]["demonstrated"], ["CNF-378"])
 
     def test_regenerate_refuses_without_a_valid_run(self) -> None:
         self.make_whole()

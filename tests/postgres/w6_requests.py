@@ -77,6 +77,14 @@ class Sale:
         return [e['path'] for e in external(w, op) if 'path' in e]
 
 
+def replica(w):
+    """Another instance of the service, on a port of its own."""
+    from workflow import LOOPBACK
+    w.h.release_port(w.h.ports[8])
+    return w.start('api', dict(PROVISIOND_API_LISTEN=f'{LOOPBACK}:{w.h.ports[8]}', PROVISIOND_RAIL_SIMULATOR=f'{LOOPBACK}:{w.h.ports[6]}',
+                               PROVISIOND_LOCAL_PARAMETERS=str(w.parameters), PROVISIOND_TEST_CONTROL=str(w.control)))
+
+
 def offer_kinds(w):
     """CNF-19. The simulator's own ordering flag is permissive throughout."""
     sale = Sale(w, 'offer-kinds')
@@ -185,6 +193,152 @@ def sale_terms(w):
     assert len({protected for protected, _, _ in before.values()}) == 1 and None not in {f[0] for f in before.values()}, before
     w.stop_engine()
     w.h.event('sale_terms_observed', withheld=len(withheld), reserves=list(reserves.values()))
+
+
+def throttled(w):
+    """CNF-377, PRV-44, WIR-30: a limit that slows the traffic and costs nothing more is declared, and told before a purchase."""
+    sale = Sale(w, 'throttled')
+    limit = lambda gb: dict(throttled_no_overage_gb=gb)
+    dated = dict(offer=w.offer['id'], billed_overage=False, post_pay_traffic=False, reference='fixture-notes',
+                 observed_on=datetime.now(timezone.utc).strftime('%Y-%m-%d'), **limit(500))
+    offers = lambda: w.request('GET', f'/v1/providers/{sale.account}/offers', tenant=sale.tenant)['offers']
+    told = 'Traffic above 500 GB is throttled. Exceeding it adds no traffic overage charge.'
+    cases = [('the account', limit(500), None, limit(500), told), ('the offer', None, limit(500), limit(500), told),
+             ('unlimited', None, 'unlimited', 'unlimited', None),
+             *((f'{gb} of the offer', None, limit(gb), None, None) for gb in (0, -1, 1.5))]
+    for name, declared, reported, bound, text in cases:
+        sale.declare('provision_virtual', traffic_bound={w.offer['id']: declared}, traffic_evidence=[dated])
+        sale.list(dict(w.offer, traffic_bound=reported))
+        shown = [(o['traffic_bound'], o['traffic_disclosure']) for o in offers()]
+        assert shown == ([(bound, text)] if bound else []), (name, shown)
+        if bound is None:
+            sale.refused(w.offer['id'], 400, 'invalid_request', 'offer_not_sellable')
+    # The service does not start on an account that declares no such limit.
+    for gb in (0, -1, 1.5):
+        change = json.dumps(dict(traffic_bound={w.offer['id']: limit(gb)}))
+        w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{change}' WHERE account='{sale.account}'")
+        other = replica(w)
+        eventually(lambda: other.poll() is not None or 'api_listening' in other.log.read_text())
+        assert other.poll() == 1 and 'invalid traffic bound declaration' in other.error.read_text(), ('PRV-44: a limit was accepted', gb)
+    sale.declare('provision_virtual', traffic_bound={w.offer['id']: limit(500)}, traffic_evidence=[dated])
+    sale.list(dict(w.offer, traffic_bound=None))
+    assert snapshot(w, sale.create(w.offer['id'])['id'])['operation']['status'] == 'queued'
+    w.h.event('throttle_observed', limits=[case[0] for case in cases])
+
+
+def one_in_flight(w):
+    """CNF-343, PRV-42, STO-27: two tenants and two replicas want one machine, and one of them gets the order."""
+    from w6 import proof
+    from w6_startup import record_status
+    h, guard = w.h, 'SELECT status FROM provisiond.provider_account_status WHERE provider_account=$1 FOR UPDATE'
+    w.stop_engine()
+    h.sql("UPDATE provisiond.provider_account_status SET status='account_unreachable' WHERE provider_account='sim-b'")
+    sales = Sale(w, 'one-machine-a'), Sale(w, 'one-machine-b')
+    assert [s.account for s in sales] == ['sim-a', 'sim-a']
+    w.provider_control(offers={'sim-a': [w.offer]})
+    ports, second = (h.ports[4], h.ports[8]), None
+
+    def serve(**changes):
+        """Both replicas read the account's declaration as they start."""
+        nonlocal second
+        if second:
+            second.terminate()
+            second.wait(timeout=5)
+        sales[0].declare('provision_virtual', **changes)
+        second = replica(w)
+        eventually(lambda: 'api_listening' in second.log.read_text())
+
+    held = lambda: [h.sql(f"""SELECT count(*) FROM provisiond.{table} WHERE {'scope_id' if table == 'idempotency_records' else 'tenant_id'}
+        IN ('{sales[0].tenant['tenant_id']}','{sales[1].tenant['tenant_id']}')""") for table in ('operations', 'commitments', 'idempotency_records', 'ledger_entries')]
+    claims = lambda: h.sql("SELECT operation_id FROM provisiond.resource_exclusions").splitlines()
+    number = 0
+
+    def create(sale, port):
+        nonlocal number
+        number += 1
+        request = dict(w.create_body(sale.tenant), max_commitment_sats=1000), sale.tenant['spending_token'], f'one-machine-{number}'
+        # A busy store decides nothing (`overloaded`, or a lock not had in time), and the same request is sent again.
+        return eventually(lambda: (lambda r: None if r[0] >= 500 and r[1]['error']['retryable'] else r)(http(port, 'POST', '/v1/machines', *request)))
+
+    def together(*askers, meanwhile=lambda: None):
+        """One create of each tenant, on a replica each. All have read the open offer before any asks for the account."""
+        sales[0].list(w.offer)
+        gates = [h.proxy.arm(guard, 'send') for _ in askers]
+        with ThreadPoolExecutor(2) as pool:
+            asked = [pool.submit(create, *pair) for pair in askers]
+            try:
+                assert len({gate.wait()['pid'] for gate in gates}) == len(askers) and not any(f.done() for f in asked)
+                meanwhile()
+            finally:
+                for gate in gates:
+                    gate.release()
+            return [f.result(timeout=8) for f in asked]
+
+    def lost(reply):
+        code, body, headers = reply
+        assert (code, body['error']['kind'], body['error']['retryable'], body['error']['details']) == (409, 'conflict', False, {'reason': 'state'}), reply
+        assert 'Retry-After' not in headers, headers
+
+    def still_closed(winner):
+        for sale in sales:
+            for port in ports:
+                before = held()
+                sale.list(w.offer)
+                lost(create(sale, port))
+                assert held() == before and claims() == [winner]
+
+    serve(offer_is_resource=True)
+    before = held()
+    replies = together(*zip(sales, ports))
+    assert sorted(r[0] for r in replies) == [202, 409], replies
+    lost(next(r for r in replies if r[0] == 409))
+    winner = next(r for r in replies if r[0] == 202)[1]['id']
+    assert claims() == [winner] and [int(now) - int(then) for now, then in zip(held(), before)] == [1, 1, 1, 0], (before, held())
+    # The engine dies after the commit of step 8 and before the order. Its successor cannot tell the outcome.
+    proof(w, winner, search='incomplete')
+    hold = w.control / 'hold-step-9'
+    hold.touch()
+    engine = w.start_engine()
+    eventually(lambda: [e for e in events(engine, 'dispatch_step_held') if e['operation'] == winner])
+    assert h.sql(f"SELECT about_to_order_at IS NOT NULL FROM provisiond.operations WHERE id='{winner}'") == 't'
+    still_closed(winner)
+    engine.kill()
+    engine.wait(timeout=5)
+    w.stop_engine()
+    hold.unlink()
+    still_closed(winner)
+    engine = w.start_engine()
+    w.wait_status(winner, 'needs_reconciliation')
+    eventually(lambda: [e for e in events(engine, 'resolution_search') if e['operation'] == winner])
+    still_closed(winner)
+    # OPS-33: a complete search that finds no order settles it, once the declared minute is over.
+    proof(w, winner, search='empty')
+    h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{winner}'")
+    w.wait_status(winner, 'failed')
+    w.stop_engine()
+    assert snapshot(w, winner)['operation']['resolution'] == 'absent' and not claims()
+    sales[1].list(w.offer)
+    code, after, _ = create(sales[1], ports[1])
+    assert code == 202 and claims() == [after['id']], after
+    w.start_engine()
+    w.wait_status(after['id'], 'succeeded')
+    w.stop_engine()
+    assert not claims()
+    # A product of a catalogue is sold to both at once, and nothing is claimed for it.
+    serve(offer_is_resource=False)
+    replies = together(*zip(sales, ports))
+    assert [r[0] for r in replies] == [202, 202] and not claims(), ('PRV-42: a catalogue has no claim', replies, claims())
+    # API-63: the account ends, on one replica, after a newcomer's create on the other has read it healthy.
+    newcomer = Sale(w, 'one-machine-c')
+    owned = lambda: h.sql(f"SELECT count(*) FROM provisiond.operations WHERE tenant_id='{newcomer.tenant['tenant_id']}'")
+    (reply,) = together((newcomer, ports[1]), meanwhile=lambda: record_status(w, 'sim-a', 'terminated', 'one-machine-account'))
+    assert reply[0] == 409, ('API-63', reply)
+    ((refusal,), error) = reply[1]['error']['details']['refusals'], reply[1]['error']
+    assert (refusal['kind'], refusal['details'], refusal['retryable'], error['retryable']) == ('conflict', {'reason': 'state'}, False, False), error
+    assert owned() == '0' and h.sql("SELECT status FROM provisiond.provider_account_status WHERE provider_account='sim-a'") == 'terminated'
+    second.terminate()
+    second.wait(timeout=5)
+    w.h.event('one_create_in_flight_observed', winner=winner, after=after['id'], requests=number)
 
 
 def running_create(w):
@@ -298,4 +452,4 @@ def busy_tenant(w):
                   samples=len(samples), least_rest=low)
 
 
-REQUESTS = dict(w6_busy_tenant=busy_tenant, w6_offer_kinds=offer_kinds, w6_sale_terms=sale_terms, w6_running_create=running_create)
+REQUESTS = dict(w6_throttled=throttled, w6_one_in_flight=one_in_flight, w6_busy_tenant=busy_tenant, w6_offer_kinds=offer_kinds, w6_sale_terms=sale_terms, w6_running_create=running_create)

@@ -9108,3 +9108,19 @@ and the engine, and a separate payer's folder.
   needs `allow_orders`. The hosted driver still declares and offers virtual machines only.
 - **An enrolment is judged by its admission token first (API-33, API-40, WIR-12, CNF-8).** A body that does not parse holds no
   token. It is refused as any other without one, and the parser's words are kept for a caller whose token is good.
+
+### D-145. No floating point, the tenant's identifier, and an absence that is recorded
+
+- **No target of the build may name a floating-point type (LDG-1, CNF-91).** `clippy.toml` lists `f32`, `f64` and the conversions of
+  `serde_json` and `Duration` into them, and the gate runs the lint with warnings as errors. A rule for the money paths alone would
+  have to say where they end. The exceptions are the refusal of such a number in a request, and tests that compute with the clock.
+- **bitcoind writes an amount as a number with eight places.** The rail's client keeps the digits of each number that is no
+  integer as text (`http::exact`), and the driver reads satoshis from the digits. Any other spelling is an error.
+- **Ages and windows are integers too:** microseconds for the age of a listing, milliseconds for the visibility window, which is
+  rounded up.
+- **A tenant's identifier is a random UUID (DOM-1, CNF-247).** It has 122 bits of the system's random source, which cannot be guessed.
+  `tenant_identities` keeps each one for ever and refuses it a second time, so a collision would end as a failed enrolment and
+  never as another tenant's money.
+- **An unresolved delete whose machine was read gone ends as applied (PRV-36, CNF-237).** Before, a resolution read that showed the
+  machine once more ended it as not applied, although the machine was recorded as gone and its money was released. The
+  resolution now takes the recorded absence and its instant. The machine's own record never changed back.

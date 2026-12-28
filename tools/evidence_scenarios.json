@@ -2074,6 +2074,161 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-78",
+      "arms": [
+        {
+          "requirement": "CNF-78",
+          "map_arm": "nothing outside the allowlist, and two payments of 60 satoshis activate at a minimum of 100",
+          "scenario": "pending_tenant_surface",
+          "witnesses": [
+            "w6_pending_surface"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-91",
+      "arms": [
+        {
+          "requirement": "CNF-91",
+          "map_arm": "the lint refuses a planted `f64`, and neither the schema nor a statement names a floating-point type",
+          "scenario": "clean_checkout_build",
+          "witnesses": [
+            "test_cnf1_cnf2_ci_steps_and_lint_gate"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-179",
+      "arms": [
+        {
+          "requirement": "CNF-179",
+          "map_arm": "three forms on a create, three on a delete, each other form refused, and `404` for a customer",
+          "scenario": "operator_resolution_and_pagination",
+          "witnesses": [
+            "w6_operator"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-237",
+      "arms": [
+        {
+          "requirement": "CNF-237",
+          "map_arm": "a read of the machine inside the window decides nothing, and none undoes an absence that is recorded",
+          "scenario": "delete_reads_lag",
+          "witnesses": [
+            "w6_slow_delete"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-242",
+      "arms": [
+        {
+          "requirement": "CNF-242",
+          "map_arm": "the deposit before, in and after a halt, the credit of a payment on the chain during it, and an expiry without one",
+          "scenario": "forward_stress",
+          "witnesses": [
+            "test_open_outage_cost_neither_starts_nor_hides_a_halt",
+            "test_funded_halt_needs_every_stress_input_to_clear"
+          ]
+        },
+        {
+          "requirement": "CNF-242",
+          "map_arm": "a payer's attempt against the cancelled invoice fails at the node, and the payer has the funds",
+          "scenario": "regtest_deposits",
+          "witnesses": [
+            "regtest_halt"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-247",
+      "arms": [
+        {
+          "requirement": "CNF-247",
+          "map_arm": "the service alone makes an identifier, from the system's random source, and the store refuses it a second time",
+          "scenario": "tenant_identifiers",
+          "witnesses": [
+            "w6_identifiers"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-286",
+      "arms": [
+        {
+          "requirement": "CNF-286",
+          "map_arm": "an order that was delivered and whose resource is gone leaves no machine, no meter and no commitment",
+          "scenario": "matched_absence_charges",
+          "witnesses": [
+            "w6_empty"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-292",
+      "arms": [
+        {
+          "requirement": "CNF-292",
+          "map_arm": "one late listing makes the next create wait as long, in the same process",
+          "scenario": "late_listing_widens_window",
+          "witnesses": [
+            "w6_slow_listing"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-343",
+      "arms": [
+        {
+          "requirement": "CNF-343",
+          "map_arm": "one of two creates gets the machine, and the claim lasts until the outcome is known",
+          "scenario": "one_create_in_flight",
+          "witnesses": [
+            "w6_one_in_flight"
+          ]
+        },
+        {
+          "requirement": "CNF-343",
+          "map_arm": "an extension and a cancellation of one machine, in both orders",
+          "scenario": "interrupted_cancellation",
+          "witnesses": [
+            "w6_interrupted_cancellation"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-377",
+      "arms": [
+        {
+          "requirement": "CNF-377",
+          "map_arm": "`test_internal_pilot_custom_eur_order` checks the listed bound",
+          "scenario": "pay_first_and_spend_ceilings",
+          "witnesses": [
+            "test_internal_pilot_custom_eur_order"
+          ]
+        },
+        {
+          "requirement": "CNF-377",
+          "map_arm": "the limit of the account and that of the offer are listed and told before the purchase, and no other number is one",
+          "scenario": "throttled_traffic",
+          "witnesses": [
+            "w6_throttled"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -4532,6 +4687,13 @@
           "witnesses": [
             "w6_operator"
           ]
+        },
+        {
+          "id": "CNF-179",
+          "map_arm": "three forms on a create, three on a delete, each other form refused, and `404` for a customer",
+          "witnesses": [
+            "w6_operator"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -5596,6 +5758,14 @@
             "test_an_old_check_stops_new_sales_and_nothing_else",
             "test_one_snapshot_orders_a_purchase_and_a_halt"
           ]
+        },
+        {
+          "id": "CNF-242",
+          "map_arm": "the deposit before, in and after a halt, the credit of a payment on the chain during it, and an expiry without one",
+          "witnesses": [
+            "test_open_outage_cost_neither_starts_nor_hides_a_halt",
+            "test_funded_halt_needs_every_stress_input_to_clear"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -5806,6 +5976,13 @@
         {
           "id": "CNF-312",
           "map_arm": "both prefixes before the fence and both fenced ones, with an extension on each side of the fence",
+          "witnesses": [
+            "w6_interrupted_cancellation"
+          ]
+        },
+        {
+          "id": "CNF-343",
+          "map_arm": "an extension and a cancellation of one machine, in both orders",
           "witnesses": [
             "w6_interrupted_cancellation"
           ]
@@ -6232,6 +6409,13 @@
         {
           "id": "CNF-317",
           "map_arm": "records only the charge that the provider shows: the fee, the unit, or both",
+          "witnesses": [
+            "w6_empty"
+          ]
+        },
+        {
+          "id": "CNF-286",
+          "map_arm": "an order that was delivered and whose resource is gone leaves no machine, no meter and no commitment",
           "witnesses": [
             "w6_empty"
           ]
@@ -6926,6 +7110,13 @@
           "witnesses": [
             "regtest_payments"
           ]
+        },
+        {
+          "id": "CNF-242",
+          "map_arm": "a payer's attempt against the cancelled invoice fails at the node, and the payer has the funds",
+          "witnesses": [
+            "regtest_halt"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -7008,6 +7199,13 @@
         {
           "id": "CNF-2",
           "map_arm": "the lint of all targets and features passes with warnings as errors, and one planted warning fails it",
+          "witnesses": [
+            "test_cnf1_cnf2_ci_steps_and_lint_gate"
+          ]
+        },
+        {
+          "id": "CNF-91",
+          "map_arm": "the lint refuses a planted `f64`, and neither the schema nor a statement names a floating-point type",
           "witnesses": [
             "test_cnf1_cnf2_ci_steps_and_lint_gate"
           ]
@@ -7118,6 +7316,13 @@
         {
           "id": "CNF-155",
           "map_arm": "the enrolment handle alone tells that the tenant is active, with no create tried",
+          "witnesses": [
+            "w6_pending_surface"
+          ]
+        },
+        {
+          "id": "CNF-78",
+          "map_arm": "nothing outside the allowlist, and two payments of 60 satoshis activate at a minimum of 100",
           "witnesses": [
             "w6_pending_surface"
           ]
@@ -7511,6 +7716,189 @@
           "map_arm": "`w4_listing_stop` schedules no read with a credential that was refused",
           "witnesses": [
             "OPS-51-PRV-41-authentication-stop"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "late_listing_widens_window",
+      "lifecycle_class": "provisioning",
+      "title": "A create that the listing shows late, and the next one after it",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_slow_listing --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_slow_listing"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-292",
+          "map_arm": "one late listing makes the next create wait as long, in the same process",
+          "witnesses": [
+            "w6_slow_listing"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "delete_reads_lag",
+      "lifecycle_class": "orphan_cleanup",
+      "title": "A delete whose reply is lost, at a provider that still shows the machine",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_slow_delete --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_slow_delete"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-237",
+          "map_arm": "a read of the machine inside the window decides nothing, and none undoes an absence that is recorded",
+          "witnesses": [
+            "w6_slow_delete"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "w6_lagging_delete",
+          "field": "snapshot.operation.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "delete",
+            "resolution": "not_applied"
+          }
+        }
+      ]
+    },
+    {
+      "id": "tenant_identifiers",
+      "lifecycle_class": "payment_and_funding",
+      "title": "Who makes a tenant identifier, and what is left of one after its tenant is deleted",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_identifiers --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_identifiers"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-247",
+          "map_arm": "the service alone makes an identifier, from the system's random source, and the store refuses it a second time",
+          "witnesses": [
+            "w6_identifiers"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {
+            "command": "psql",
+            "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U app -d postgres",
+            "exit_status": 3,
+            "max_count": 3
+          },
+          {
+            "command": "psql",
+            "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U migrator -d postgres",
+            "exit_status": 3,
+            "max_count": 3
+          }
+        ],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "one_create_in_flight",
+      "lifecycle_class": "provisioning",
+      "title": "Two tenants and two replicas after one machine",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_one_in_flight --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_one_in_flight"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-343",
+          "map_arm": "one of two creates gets the machine, and the claim lasts until the outcome is known",
+          "witnesses": [
+            "w6_one_in_flight"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "throttled_traffic",
+      "lifecycle_class": "provisioning",
+      "title": "A traffic limit that slows and costs nothing more",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_throttled --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_throttled"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-377",
+          "map_arm": "the limit of the account and that of the offer are listed and told before the purchase, and no other number is one",
+          "witnesses": [
+            "w6_throttled"
           ]
         }
       ],

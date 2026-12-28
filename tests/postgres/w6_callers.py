@@ -238,4 +238,59 @@ def no_address(w):
     w.h.event('caller_address_not_kept', searched=sorted(text), bytes=sum(map(len, text.values())))
 
 
-CALLERS = dict(w6_enrolment_secrets=secrets, w6_unauthenticated_writes=unauthenticated, w6_pending_surface=pending, w6_one_key=one_key, w6_no_caller_address=no_address)
+def identifiers(w):
+    """CNF-247: the service alone makes a tenant's identifier, and one that was given out is never given out again."""
+    from workflow import PARAMETERS
+    owned = lambda table, tenant: w.h.sql(f"SELECT count(*) FROM provisiond.{table} WHERE tenant_id='{tenant}'")
+    wanted = str(uuid4())
+
+    def enrol(headers=None, status=200, **more):
+        token = w.request('POST', '/v1/enrol/token', {})['admission_token']
+        code, reply, _ = http(w.h.ports[4], 'POST', '/v1/enrol', dict(admission_token=token, **more), key=wanted, headers=headers)
+        assert code == status, reply
+        w.private.extend([token, *(reply.get(name) for name in ('spending_token', 'recovery_credential') if name in reply)])
+        return reply
+
+    # DOM-1: a caller has no field for one, and what it sends beside the body changes nothing.
+    for field in ('id', 'tenant_id', 'tenant', 'handle'):
+        refused = enrol(status=400, **{field: wanted})['error']
+        assert (refused['kind'], refused['details'].get('field')) == ('invalid_request', '/' + field), refused
+    named = {'X-Provisiond-Tenant': wanted, 'X-Correlation-Id': wanted}
+    tenant = enrol(named)
+    assert wanted not in (tenant['tenant_id'], tenant['handle']), ('DOM-1: the identifier that the caller sent', tenant['tenant_id'])
+    again = enrol(named)
+    assert len({tenant['tenant_id'], again['tenant_id'], tenant['handle'], again['handle']}) == 4
+    # API-34, STO-26/29: a signup that expires with a credit below the minimum is deleted. Its money keeps its name.
+    deposit = w.request('POST', '/v1/deposits', {'amount_sats': 60}, tenant, 'reaped-deposit')
+    assert paid(w, tenant, deposit, 'reaped', 60)['credited_sats'] == 60 and w.request('GET', '/v1/enrol/' + tenant['handle']) == {'status': 'pending'}
+    past = PARAMETERS['finality_seconds'] + 1
+    w.h.sql(f"""UPDATE provisiond.deposits SET expires_at=clock_timestamp()-interval '{past} seconds' WHERE tenant_id='{tenant['tenant_id']}';
+        UPDATE provisiond.enrolments SET expires_at=clock_timestamp()-interval '1 second' WHERE tenant_id='{tenant['tenant_id']}'""")
+    eventually(lambda: w.h.sql(f"SELECT count(*) FROM provisiond.tenants WHERE id='{tenant['tenant_id']}'") == '0')
+    assert [owned(t, tenant['tenant_id']) for t in ('enrolments', 'deposits', 'ledger_entries')] == ['0', '1', '1']
+    # STO-26: the store keeps each identifier for ever, so no row can take one a second time.
+    refusals = []
+    for statement in ("INSERT INTO provisiond.tenant_identities(id) VALUES('{}')", "DELETE FROM provisiond.tenant_identities WHERE id='{}'",
+                      "UPDATE provisiond.tenant_identities SET id='reused' WHERE id='{}'"):
+        for role in ('app', 'migrator'):
+            done = w.h.run(['psql', '-XAt', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-p', str(w.h.nodes['primary']['port']), '-U', role,
+                            '-d', 'postgres'], sql=statement.format(tenant['tenant_id']), ok=False)
+            assert done.returncode == 3, (role, statement, done.stdout)
+            refusals.append(done.stderr)
+    assert all('tenant_identities_pkey' in text for text in refusals[:2]), refusals
+    assert all('permission denied' in text or 'retained state cannot be removed' in text for text in refusals[2:]), refusals
+    # Not by sampling: the one statement that gives an identifier out binds 122 bits of the system's random source (D-145).
+    (minting,) = [text for text in (p.read_text() for p in (Path(__file__).parents[2] / 'src').rglob('*.rs')) if 'INTO provisiond.tenant_identities' in text]
+    assert minting.count('INTO provisiond.tenant_identities') == minting.count('INTO provisiond.tenants(') == 1
+    route = minting[minting.index('if act == Some(Act::Enrol) {'):]
+    route = route[:route.index('if act == Some(Act::Enrolment) {')]
+    assert re.findall(r'\bid = .*', route) == ['id = uuid::Uuid::new_v4().to_string();']
+    assert '"INSERT INTO provisiond.tenant_identities(id) VALUES($1) RETURNING id",\n                &[&id],' in route
+    # A newcomer has nothing of the one who left.
+    newcomer = enrol()
+    assert newcomer['tenant_id'] != tenant['tenant_id'] and [owned(t, newcomer['tenant_id']) for t in ('deposits', 'ledger_entries')] == ['0', '0']
+    w.request('GET', '/v1/deposits/' + deposit['id'], tenant=newcomer, status=404)
+    w.h.event('identifiers_observed', reaped=tenant['tenant_id'], refused=len(refusals), newcomer=newcomer['tenant_id'])
+
+
+CALLERS = dict(w6_identifiers=identifiers, w6_enrolment_secrets=secrets, w6_unauthenticated_writes=unauthenticated, w6_pending_surface=pending, w6_one_key=one_key, w6_no_caller_address=no_address)

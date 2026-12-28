@@ -2,12 +2,16 @@
 
 Stage served is M16d of P1. The clause tables refer to the
 [pinned checklist](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/10-conformance-checklist.md).
-[D-143](../docs/decisions.md#d-143-one-tenants-cancellations-are-decided-in-turn) records what changed in the product.
+[D-143](../docs/decisions.md#d-143-one-tenants-cancellations-are-decided-in-turn) and
+[D-145](../docs/decisions.md#d-145-no-floating-point-the-tenants-identifier-and-an-absence-that-is-recorded) record what changed in
+the product.
 
 The catalogue declares the runs of this page. Their recording follows on the commit that holds them.
 
 CNF-1, CNF-2, CNF-8, CNF-10, CNF-11, CNF-14, CNF-15, CNF-19, CNF-23, CNF-27, CNF-79, CNF-85, CNF-86, CNF-90,
-CNF-97, CNF-125, CNF-155, CNF-166, CNF-169, CNF-174, CNF-189, CNF-197 and CNF-274 are new as whole items.
+CNF-97, CNF-125, CNF-155, CNF-166, CNF-169, CNF-174, CNF-189, CNF-197 and CNF-274 are new as whole items. So are, in a
+second group after them, CNF-78, CNF-91, CNF-179, CNF-237, CNF-242, CNF-247, CNF-286, CNF-292, CNF-343 and
+CNF-377, which was added after the sort.
 
 ## CNF-1
 
@@ -205,6 +209,97 @@ CNF-97, CNF-125, CNF-155, CNF-166, CNF-169, CNF-174, CNF-189, CNF-197 and CNF-27
 | It goes down | 72, then 12: a smaller debit, never one that gives back |
 | The clamp | 25 satoshis are due and 20 reserved. The entry has 20, a loss of `clamp_overflow` has 5, and the credit is that of the whole 25. `w6_exit` shows the same for the last posting of a machine, with the native cost divided. |
 
+## CNF-78
+
+| Clause | Witness |
+|---|---|
+| No action outside the allowlist | `w6_pending_surface`: every row of the pinned surface but four answers `not_activated`, before a payment and after one |
+| Pending until the credited sum reaches the minimum | One payment of 60 satoshis leaves the tenant pending at a minimum of 100. A second one activates it. |
+
+## CNF-91
+
+| Clause | Witness |
+|---|---|
+| No floating-point type in a money path | The build has none anywhere. `clippy.toml` refuses `f32`, `f64` and the conversions into them, in every target. The one exception is the refusal of such a number in a request. |
+| At the type level | `test_cnf1_cnf2_ci_steps_and_lint_gate` adds a function to the ledger that returns `f64`, and the lint fails with `use of a disallowed type` |
+| The store | No migration and no statement of the source names a floating-point type. The search finds four planted ones. |
+| The node of the operator | bitcoind writes an amount with eight places. The driver reads its digits: a unit test has every length, and the regtest deposits run through it. |
+
+## CNF-179
+
+| Clause | Witness |
+|---|---|
+| `observed`, `absent`, `abandoned` on a create | `w6_operator`: each is taken once and its repeat gets the same answer |
+| `applied`, `not_applied`, `abandoned` on a delete | The same case. What did not happen releases nothing. |
+| A form of the other kind is refused | `applied` and `not_applied` on a create, `absent` and `observed` on a delete: `400`, and the operation stays as it was |
+| `absent` releases the commitment | It is closed with nothing reserved |
+| A customer gets `404` | On both listeners for the resolution, and for the retry of an episode |
+
+## CNF-237
+
+| Clause | Witness |
+|---|---|
+| No read before the window is over | `w6_slow_delete`: the sweeps go on, and the first resolution read of the delete comes after the window |
+| The machine as it was, read inside the window | The account pass reads it. The operation stays uncertain and the meter runs. |
+| A read of the absence is not undone | A pass reads it gone, and the resolution read after the window shows it again. The delete ends as applied, at the instant of the absence. |
+| The machine still there after the window | `not_applied`, and it is kept and metered |
+| A sample wider than the declaration | Another delete of twelve seconds widens the window of one. No second delete is sent, and the declaration stays. |
+
+## CNF-242
+
+| Clause | Witness |
+|---|---|
+| Minting is refused `halted` | Both solvency tests, with the gate in the error |
+| Unsettled invoices are cancelled, and a payment against one fails with the funds intact | `regtest_halt`: the payer's node gets a refusal, and its balance is what it was |
+| A payment on the chain is credited | `test_open_outage_cost_neither_starts_nor_hides_a_halt`: 55 satoshis to an address given out before the halt |
+| The deposit before, in and after it | `gate` is null, `solvency`, null. `cancelled` is false, true, true. `expired` is false throughout, and the rest of the reply is the same. |
+| An expiry without a halt | Another deposit has `expired: true` and `cancelled: false` |
+
+## CNF-247
+
+| Clause | Witness |
+|---|---|
+| Made by the server | `w6_identifiers`: four field names for one are refused, and headers with one change nothing |
+| Stated entropy | 122 bits of the system's random source ([D-145](../docs/decisions.md#d-145-no-floating-point-the-tenants-identifier-and-an-absence-that-is-recorded)) |
+| Never twice, also after its tenant was deleted | A signup with 60 satoshis expires and is deleted. Its identifier, its deposit and its entry stay. The store refuses the identifier again to each role, and refuses to forget it. |
+| Of the generator, not by samples | The one statement that gives an identifier out takes a fresh random one |
+
+## CNF-286
+
+| Clause | Witness |
+|---|---|
+| An order that succeeded and a resource that is gone | `w6_empty`, three times: the search finds the order, and the direct read finds nothing |
+| Not resolved as observed | `absent`: no machine, no meter, no entry, and the commitment is closed |
+
+## CNF-292
+
+| Clause | Witness |
+|---|---|
+| A row for the late create | `w6_slow_listing`: the listing shows a create after more than five seconds, at a declared window of one. The row has the instant of the order and that of the read. |
+| The next create waits as long | Its reply is held past the deadline of the call. The first read comes no sooner than the observed window after that deadline. |
+| No restart, and the declaration stays | The same process, and the same descriptor |
+
+## CNF-343
+
+| Clause | Witness |
+|---|---|
+| Two tenants, two replicas, one offer | `w6_one_in_flight`: both creates have read the open offer when they ask for the account together. One is admitted. |
+| The other gets a plain conflict | `409`, `state`, not retryable, no refusals, no `Retry-After`. It has no operation, commitment, receipt or entry. |
+| The claim lasts | The engine is killed after the commit of step 8. Creates of both tenants lose on both replicas before the kill, after it, and while the restarted engine cannot tell the outcome. |
+| The settlement releases it | After it a create is admitted. Each of these creates has a listing of that moment. |
+| A product of a catalogue | The same two creates are both admitted |
+| The end of the account | It is recorded on one replica while a create on the other has read the account healthy. The create is refused. |
+| Extension against cancellation | `w6_interrupted_cancellation` has both orders |
+
+## CNF-377
+
+| Clause | Witness |
+|---|---|
+| The bound and its disclosure | `w6_throttled`: the offer has `{"throttled_no_overage_gb": 500}`, and says that traffic above it is throttled and costs nothing more |
+| Of the account, and of the offer under a null entry | Both |
+| Zero, negative and fractional | The service does not start on an account that declares one. An offer that reports one is not listed and not sold. |
+| Unlimited | Still `"unlimited"`, with no text |
+
 ## Still partial or open
 
 Each clause below has no run. The rest of these items was not looked at again.
@@ -250,4 +345,18 @@ unchanged copy passed every case.
 | The catalogue is stored as it is read | the same | The secrets are in the offer |
 | The reply's text is put into the error | `test_cnf15_a_success_that_cannot_be_read` | The secret is in the operation |
 | A warning in the committed source | `test_cnf1_cnf2_ci_steps_and_lint_gate` | The last step of the workflow |
+| A function that returns `f64` | `test_cnf1_cnf2_ci_steps_and_lint_gate` | The lint |
+| Any form settles a delete | `w6_operator` | `absent` meets the store's guard instead of the validation |
+| No visibility window | `w6_slow_delete` | A read inside the window ends the delete |
+| A later read undoes the recorded absence, as before | `w6_slow_delete` | The delete ends as not applied, with the machine gone |
+| Only the declared window counts | `w6_slow_listing` | The first read comes after 1.7 seconds, and the observed window is 6.8 |
+| A cancelled deposit counts as expired | `test_funded_halt_needs_every_stress_input_to_clear` | `expired` in the halt |
+| The caller's value becomes the identifier | `w6_identifiers` | The two tenants have the identifier that was asked for |
+| The order's record is taken for the resource | `w6_empty` | A machine is attached |
+| An absent create keeps its commitment | `w6_empty` | It is still open |
+| The claim on a resource offer is not tested | `w6_one_in_flight` | Both creates are admitted |
+| A claim for every offer | `w6_one_in_flight` | One of the two creates of a catalogue product is refused |
+| The account's state is not tested at admission | `w6_one_in_flight` | The create of a terminated account is admitted |
+| A limit of zero is one | `w6_throttled` | The service starts with it |
+| The limit is not told | `w6_throttled` | The offer says `unlimited` |
 | A pinned example that no write accepts | `the_pinned_examples_are_valid_input` | The validator of the extension |

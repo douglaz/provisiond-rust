@@ -148,6 +148,12 @@ impl Admission {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    clippy::float_arithmetic,
+    reason = "the tests measure time"
+)]
 mod tests {
     use super::*;
     use std::{
