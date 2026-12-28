@@ -60,7 +60,7 @@ COVER_AND_OFFERS = {f"CNF-{n}" for n in (92, 101, 126, 134, 219, 282)}
 REGTEST_DEPOSITS = {"CNF-118", "CNF-120", "CNF-121", "CNF-122", "CNF-127", "CNF-128", "CNF-129", "CNF-254"}
 ADDED_WHOLE = {"CNF-390"}  # added since the sort
 PRICE_AND_CHECK_AGES = {"CNF-139"} | ADDED_WHOLE
-SCENARIO_COUNT = 90
+SCENARIO_COUNT = 92
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 

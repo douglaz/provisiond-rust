@@ -4336,7 +4336,7 @@
           "value": "false",
           "siblings": {
             "command": "claim",
-            "error": "claim acknowledgment lost or rejected; no blind claim retry: claim acknowledgment lost or rejected; no blind claim retry"
+            "error": "claim acknowledgment lost; no blind claim retry: claim acknowledgment lost; no blind claim retry"
           }
         },
         {
@@ -6487,6 +6487,104 @@
           "map_arm": "With a key that the provider's software has never seen, the engine's first account pass leaves one new account there and nothing else, and a restart changes nothing",
           "witnesses": [
             "purchase_crash"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "unsent_requests",
+      "lifecycle_class": "crash_and_failover",
+      "title": "A mutating request that never left, and the same request cut after its first byte",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_unsent_journey.py -k test_never_left",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_never_left_deletion",
+        "test_never_left_system_cancellation",
+        "test_never_left_create",
+        "test_never_left_pay_first_create"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-31b",
+          "map_arm": "a connection refused before any byte settles a deletion, a system cancellation, a create on two accounts and a pay-first create `failed` and retryable, and one cut after its first byte leaves each of them open",
+          "witnesses": [
+            "test_never_left_deletion",
+            "test_never_left_system_cancellation",
+            "test_never_left_create",
+            "test_never_left_pay_first_create"
+          ]
+        },
+        {
+          "id": "CNF-322",
+          "map_arm": "a connection refused before any byte settles a deletion, a system cancellation, a create on two accounts and a pay-first create `failed` and retryable, and one cut after its first byte leaves each of them open",
+          "witnesses": [
+            "test_never_left_deletion",
+            "test_never_left_system_cancellation",
+            "test_never_left_create",
+            "test_never_left_pay_first_create"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "mutation_error_kinds",
+      "lifecycle_class": "crash_and_failover",
+      "title": "Every error kind of a driver, on a create and a deletion, before and after acceptance",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_unsent_journey.py -k test_every_error_kind",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_every_error_kind_of_a_create",
+        "test_every_error_kind_of_a_deletion"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-31a",
+          "map_arm": "each error kind of a driver answered to a create and to a deletion, before and after acceptance, with its state, its advice and one request",
+          "witnesses": [
+            "test_every_error_kind_of_a_create",
+            "test_every_error_kind_of_a_deletion"
+          ]
+        },
+        {
+          "id": "CNF-31b",
+          "map_arm": "each error kind of a driver answered to a create and to a deletion, before and after acceptance, with its state, its advice and one request",
+          "witnesses": [
+            "test_every_error_kind_of_a_create",
+            "test_every_error_kind_of_a_deletion"
+          ]
+        },
+        {
+          "id": "CNF-323",
+          "map_arm": "each error kind of a driver answered to a create and to a deletion, before and after acceptance, with its state, its advice and one request",
+          "witnesses": [
+            "test_every_error_kind_of_a_create",
+            "test_every_error_kind_of_a_deletion"
           ]
         }
       ],

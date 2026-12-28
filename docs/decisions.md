@@ -8308,9 +8308,9 @@ single attempts.
 ### D-121. Metering and runway arithmetic run in the compiled Lean guard
 
 The rounding-credit step of
-[LDG-38](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L684)
+[LDG-38](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L686)
 and the runway derivation of
-[LDG-33](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L369),
+[LDG-33](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L371),
 with OPS-41's abort date, are evaluated by the specification's own Lean definitions,
 `Provisiond.Meter` and `Provisiond.Runway`, compiled into the service. They replace the same
 arithmetic written in SQL. The specification formalizes both; it does not say how an
@@ -8408,7 +8408,7 @@ versions and tested boundaries.
 
 ### D-123. Native usage costs keep their exact partition
 
-[LDG-31](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L280)
+[LDG-31](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L280)
 partitions a single increment's native cost in proportion to the satoshi debit actually covered.
 At a small conversion rate the native cost can exceed `bigint` while the satoshi debit fits the
 reservation. Migration 18 widens the internal native amounts in `ledger_entries` and
@@ -8432,7 +8432,7 @@ the corrected native-cost run and the migration case.
 ### D-124. Allowed repeats and the forward stress term
 
 **OPS-12, ADR-0059 and CNF-32.** The pinned
-[OPS-12](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/03-operation-lifecycle.md#L336)
+[OPS-12](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/03-operation-lifecycle.md#L348)
 lets the system repeat two requests after a lost reply. The mutation paths were read against that
 closed list:
 
@@ -8450,7 +8450,7 @@ a power call. This prototype can send neither, so the item stays partial.
 
 **LDG-76, OVR-19, ADR-0060 and CNF-311.** This replaces D-122's rule that only an empty deployment
 can clear a halt. `payables::coverage` adds
-[LDG-76](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L2345)'s
+[LDG-76](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L2350)'s
 term for each account whose descriptor holds `bitcoin_direct: true`, from the same snapshot as the
 payables. Amounts are checked 128-bit integers, rounded up once per part. An overflow makes the
 check incomplete and requires more than any held amount.
@@ -8501,11 +8501,11 @@ early. In the third the check did not run.
 
 | Input | Before | Now |
 |---|---|---|
-| Margin of an existing machine or an unsettled create | Only the accepted margin counted. The margin is configuration ([LDG-24](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L2014)), and `Transaction::exit_increment` meters at the account's current one. A margin lowered after the sale was missed once the listing no longer named the currency. | The lower of the accepted and the account's current margin. |
+| Margin of an existing machine or an unsettled create | Only the accepted margin counted. The margin is configuration ([LDG-24](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L2019)), and `Transaction::exit_increment` meters at the account's current one. A margin lowered after the sale was missed once the listing no longer named the currency. | The lower of the accepted and the account's current margin. |
 | Haircut of a pay-first account | The current rate's haircut was taken as cover. D-109 sells these offers at their own conversion, which has none. | Zero for that account. |
-| A stored offer without a readable currency | The facts could not be read, the alarm pass failed, and no shortfall could start a halt. | The offer is skipped and the check is incomplete. The rest is still valued ([LDG-40](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L1366)). |
+| A stored offer without a readable currency | The facts could not be read, the alarm pass failed, and no shortfall could start a halt. | The offer is skipped and the check is incomplete. The rest is still valued ([LDG-40](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L1368)). |
 
-[LDG-76](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L2345) does not say which of a machine's two margins is "in
+[LDG-76](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L2350) does not say which of a machine's two margins is "in
 force", nor what the haircut in force is for an account that never applies one. Both readings above
 ask for more cover.
 
@@ -8535,7 +8535,7 @@ unit at creation and the rest when it left. Now the engine charges it while it e
 - **Owner and cadence.** The rules are in `ledger::meter`. The pass (`Engine::meter_machines`) runs
   in the engine process on its own write checkout, beside the other periodic passes. The cadence is
   the account's stated `meter_seconds`, the number the wind-down already reserves for
-  ([PRV-13b](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/02-provider-contract.md#L521)). A second setting could disagree with it.
+  ([PRV-13b](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/02-provider-contract.md#L530)). A second setting could disagree with it.
 - **Source and billable states.** Elapsed time comes from the stored machine record, since no supported
   provider has a usage API. Every machine not recorded gone is billable, in whatever state the
   provider reports it, because the provider bills it until then. A scheduled cancellation is charged
@@ -8547,7 +8547,7 @@ unit at creation and the rest when it left. Now the engine charges it while it e
   cancellation. The mark is the latest `high_water_mark` of the machine. A powered-off machine
   stays due. Nothing about the schedule is kept in memory.
 - **Transaction and lock order.** One transaction for each machine: the generation fence, then the
-  tenant's advisory lock ([LDG-35](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L454)), then rows. No provider call. One
+  tenant's advisory lock ([LDG-35](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L456)), then rows. No provider call. One
   tenant's lock or one bad meter delays no other charge beyond that machine.
 - **No second charge.** The tick and the exit call one function, `Transaction::meter_increment`,
   which replaces `exit_increment`. State, stop boundary and mark are read again under the lock, and
@@ -8561,7 +8561,7 @@ unit at creation and the rest when it left. Now the engine charges it while it e
   not missed. An engine that was down longer than that alarms when it starts.
 - **No rate.** The mark moves and the customer pays nothing. One `rate_outage` row covers the span
   and stays open until the rate returns or the machine stops
-  ([LDG-64](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L1581)). LDG-64 has the accepting write close the row. No rate
+  ([LDG-64](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L1583)). LDG-64 has the accepting write close the row. No rate
   source exists yet, so the next tick closes it, at the instant the rate was accepted.
 - **Provider cost.** The debit does not depend on the cadence, but the recorded native cost would:
   each entry rounded it up. `meter_totals.native_carry` keeps the fraction, as LDG-38 keeps the
@@ -8588,7 +8588,7 @@ step 5, the outage bound.
 - **No date.** A machine attached while its currency had no rate stores none, so its date would never
   pass and nothing would end it. The sweep derives the date once a rate exists.
 - **Quarantine.** A machine whose meter is quarantined is not ended for funds: its mark cannot say how
-  much is left ([LDG-72](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L1101)). The alarm asks for a person.
+  much is left ([LDG-72](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L1103)). The alarm asks for a person.
 
 ### D-128. Extend-runway
 
@@ -8601,7 +8601,7 @@ of an earlier milestone. A tenant can now keep a late-attached machine by fundin
 - **Price.** The added seconds at the current rate, rounded up, from the account's stored descriptor,
   which also prices the wind-down. Opening a reservation adds the wind-down.
 - **Refusals the requirement leaves open.** A pay-first machine ends on a paid date
-  ([PRV-51](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/02-provider-contract.md#L259)), so extending it is `unsupported`. A machine whose meter
+  ([PRV-51](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/02-provider-contract.md#L268)), so extending it is `unsupported`. A machine whose meter
   stopped or is quarantined is `conflict` with reason `state`: its date could not be derived, and the
   balance would be reserved for nothing.
 - **Second reservations.** The unique index `commitment_machine_open` refuses the second open one
@@ -9076,8 +9076,7 @@ and the engine, and a separate payer's folder.
   the other conditions use. It is read from `episodes`, so no table or migration is new. Its subject is the attempt, not
   the episode: an attempt that goes from `uncertain` to `stalled` alarms once, and a retry that fails alarms again even if
   it fails before the next check. The one attempt stays deliberate; nothing is repeated by itself.
-- **A deletion that never left the host is unchanged.** OPS-11, CNF-31b and CNF-323 leave it to the operator even
-  when the driver reports `accepted: false` (`pvr-7ykb`). It is now at least heard of when the system asked for it.
+- **A deletion that never left the host was unchanged here.** [D-144](#d-144-a-request-that-never-left-the-compiled-retry-decision-and-the-stated-haircut) settles it.
 - **An invoice that cannot be cancelled keeps no other one payable (LDG-20).** During a halt the pass over the open invoices
   ended at the first error and began with the same invoice again. It now goes on, traces `invoice_cancellation_failed` with
   the deposit, and returns the first error at the end, so the pass still counts as failed and is repeated. A call to a node
@@ -9090,3 +9089,45 @@ and the engine, and a separate payer's folder.
   or amount (payments are never changed). One that is not final yet is traced and left to the watcher, which credits it once
   it is. **Every other error still stops recovery**: a store that fails, and anything not known to be permanent.
 - **The ordinary watcher keeps its rule** for a reference that conflicts: it traces it as pending and asks again.
+
+### D-144. A request that never left, the compiled retry decision, and the stated haircut
+
+**A request that never left (PRV-5, OPS-11, ADR-0065).**
+
+- **Only `details.never_sent: true` settles it `failed` and retryable,** for `network` and `timeout`. `accepted: false`, the message and
+  the time spent are not read. One function, `provider::settle_failure`, classifies the failed creates and deletions of both channels.
+- **The driver says so while no byte was handed to the connection:** a refused or timed-out connection, a TLS setup that did not
+  finish, and the wait for the account's credential. A first write that fails counts as sent, because part of a TLS record may have left.
+  Only the operation's own requests can say it: the key upload, the order and the deletion. A change after an accepted order cannot.
+- **An error of the engine's own stays `internal`, and the statement does not reach that kind.** So an order or a deletion that a
+  local failure held back past the boundary is now `needs_reconciliation`. Before, `accepted: false` settled it `failed`. The reads that
+  follow settle it. A failed upload of a create's key is judged by the upload, and one held back here still settles `failed`.
+- **A create whose order never left leaves its uploaded key to the complete pass (PRV-9),** as any other failed create does.
+- **Kept, and stricter than the text:** an unknown acceptance (`null`) leaves every error kind open. OPS-11 names only a redirect. The hosted
+  driver reports `null` for no other certain kind.
+- **A timed-out read after an accepted order says that the order may still be pending** and must not be repeated (PRV-11).
+
+**The retry decision of the store loops (OPS-49).** The transaction loop, the claim and the read before an order now ask the compiled
+`Provisiond.Claim` (`retryDecision`, `retryCharge` with `currentRetry`) after each failed try, and again after the pause. It is a fourth
+operation of the interface of [D-121](#d-121-metering-and-runway-arithmetic-run-in-the-compiled-lean-guard). No other code compares the time
+spent with the bound. A try that succeeds asks nothing. If the compiled call itself fails, the engine stops, as for the meter. The atomic
+`WHERE` guards stay in PostgreSQL. Before the old rule was removed both ran side by side: 432 combinations in a test, and the whole phases
+`w5`, `w6` and `core`, whose loops made 268 decisions. The one difference was the first of these:
+
+| Case | Now |
+|---|---|
+| A unique violation on a repeat, after a try that may have committed | The model says it landed. The loops go on returning the error, which never claims a landing (stricter) |
+| A claim's COMMIT refused for a reason that is neither a constraint nor serialization | Repeated, as the text says. It used to stop the engine |
+| An error of the engine's own inside a transaction | Outside OPS-49: repeated three times and charged, then returned. The model has no class for it, and none is passed |
+| Such an error, or a refused value, at a claim or at the read before an order | Returned at once. The engine's own used to be repeated to the bound |
+| A COMMIT without a receipt inside the process | Still stops the engine (stricter) |
+| The generation check | Still stops the engine before the decision is asked |
+| The first transaction of a start (OPS-15) | Its own bound, by the clock since the start, is unchanged |
+
+The text has no answer for two cases, and both keep what they did. Serialization failures repeat without end (`pv-y972` in the
+specification's tracker). A constraint that refuses a claim (`pv-fxy4`) is returned from the statement and stops the engine at the COMMIT.
+
+**The haircut (OVR-19, PRV-13b).** Startup already refused a missing or negative `haircut_bps` of a stated currency, without naming it.
+The refusal now names `rates.currencies.<code>.haircut_bps`. An account that bills in a currency the block does not state is refused as
+well. The accounts are in the store, so this second check follows the startup lock; no loop runs before it. BTC needs no rate, and a
+pay-first account converts at its own rate without a haircut ([D-109](#d-109-capped-internal-pilot-custom-orders)).

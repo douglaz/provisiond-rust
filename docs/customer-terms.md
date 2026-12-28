@@ -28,5 +28,5 @@ The operator who sells machines publishes them with the rest of the terms.
   term is not cancelled for this reason: its offer says `null` as the limit.
 
 The operator who publishes these terms states the number behind `max_rate_outage_seconds`
-([LDG-64](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L1581)) and the
+([LDG-64](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L1583)) and the
 re-derivation interval. The software has no default for either.

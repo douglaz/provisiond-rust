@@ -62,7 +62,7 @@ class UnsentJourneyTests(unittest.TestCase):
         self.assertEqual((state['commitment']['state'], state['ledger'], state['machines'], state['exclusions']),
                          ('closed', [], [], []))
 
-    def test_deletion(self):
+    def test_never_left_deletion(self):
         with cleanup_workflow() as w:
             tenant, machine = running(w)
             for kind in KINDS:
@@ -160,7 +160,7 @@ class UnsentJourneyTests(unittest.TestCase):
                        == 'credentials_rejected', 30)
             self.assertEqual((w.status(op), mutation_request_count(w, '/order')), ('needs_reconciliation', 1))
 
-    def test_system_cancellation(self):
+    def test_never_left_system_cancellation(self):
         with cleanup_workflow() as w:
             tenant, machine = running(w)
             # OPS-41: only a suspended tenant's cancellation goes on although its balance is enough.
@@ -203,7 +203,7 @@ class UnsentJourneyTests(unittest.TestCase):
             w.wait_status(retry('after-cut'), 'succeeded')
             self.assertEqual(mutation_request_count(w, '/delete'), 1)
 
-    def test_create(self):
+    def test_never_left_create(self):
         with cleanup_workflow() as w:
             # `sim-a` registers a key for each order and `sim-b` has none. Both hold a resource offer.
             w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor
@@ -260,7 +260,7 @@ class UnsentJourneyTests(unittest.TestCase):
             self.assertEqual([w.status(op) for op in failed], ['failed'] * 6)
             self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.operations"), '8')
 
-    def test_pay_first_create(self):
+    def test_never_left_pay_first_create(self):
         order = ('POST', '/api/v1/vm')
         for kind in (*KINDS, 'cut'):
             with self.subTest(kind=kind), lnvps_database() as (journey, upstream):
