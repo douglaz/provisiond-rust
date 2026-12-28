@@ -175,7 +175,7 @@ def main():
             timing=current.timing=timings.get(self.request);current.durable=self.command!='GET'
             if timing is not None:timing.update(handler_ns=time.monotonic_ns(),method=self.command,path=self.path)
             body=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))) or b'{}')
-            self.operation=body.get('operation')
+            self.operation=(body or {}).get('operation')  # The body of a rail's read is null.
             if self.path=='/control':
                 if 'late_read' in body and body['late_read'] is not None and (body['late_read'].get('point') not in ('receive','journal','reply')
                         or not isinstance(body['late_read'].get('path'),str) or not isinstance(body['late_read'].get('seconds'),(int,float))):
