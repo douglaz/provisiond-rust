@@ -209,7 +209,7 @@ def main():
                         state['holdings'] = body['holdings']
                     for setting in ('cancel_refused', 'holdings_delay', 'direct_read_fault', 'key_lists_remaining', 'key_list_fault',
                                     'unreachable_account', 'enumeration_delay', 'refused_accounts',
-                                    'close_after', 'cut_request'):
+                                    'close_after', 'cut_request', 'refuse'):
                         if setting in body:
                             state[setting] = body[setting]
                     if 'offers' in body:state['offers']=body['offers']
@@ -367,6 +367,11 @@ def main():
             if fault and body.get('account')==fault['account'] and self.path==fault['path'] and ('operation' not in fault or operation==fault['operation']):
                 record('authentication_rejected',**identity)
                 self.reply({'error':{'kind':'authentication','message':'controlled credential rejection','retryable':False,'details':{'accepted':False,'status':401}}});return
+            # CNF-31b, CNF-323: until it is cleared, each request of an operation for the path gets this error.
+            refuse=state.get('refuse')
+            if refuse and refuse['path']==self.path and operation:
+                record('request_refused',error=refuse['error'],**identity)
+                self.reply({'error':refuse['error']});return
             if self.path=='/enumerate':
                 delay=state.get('enumeration_delay')
                 if delay and delay['account']==body['account']:time.sleep(delay['seconds'])

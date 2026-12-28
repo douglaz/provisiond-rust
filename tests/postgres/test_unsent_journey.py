@@ -13,6 +13,11 @@ from w7 import seed_cleanup
 
 KINDS = ('network', 'timeout')
 UNSENT = dict(accepted=False, never_sent=True)
+# DOM-17: each kind that a driver can report, except `authentication`, which also stops the account
+# (`w6_e2_*`). The second group can hide an effect (OPS-11).
+CERTAIN = [('invalid_request', {}), ('not_found', dict(status=404)), ('conflict', dict(reason='state', status=409)),
+           ('unsupported', {}), ('rate_limited', dict(status=429)), ('integrity', {}), ('provider', dict(status=400))]
+UNCERTAIN = [('network', {}), ('timeout', {}), ('internal', {}), ('provider', {}), ('provider', dict(status=503))]
 
 
 def running(w):
@@ -80,6 +85,60 @@ class UnsentJourneyTests(unittest.TestCase):
             self.assertEqual(mutation_request_count(w, '/delete'), 0)
             w.wait_status(deletion(w, tenant, machine, 'asked-again'), 'succeeded')
             self.assertEqual(mutation_request_count(w, '/delete'), 1)
+
+    def answered(self, w, path, submit, cases, accepted, held, advice=False, shown=None):
+        """Each error that the provider answers on `path`, for an operation of its own, sends no second request."""
+        deletion = submit == self.delete
+        for kind, details in cases:
+            with self.subTest(path=path, deletion=deletion, accepted=accepted, kind=kind, **details):
+                w.provider_control(refuse=dict(path=path, error=dict(
+                    kind=kind, message='fixture', retryable=False, details=dict(details, accepted=None if accepted else accepted))))
+                tenant, op = submit(w, f'{path[1:]}-{accepted}-{kind}-{details.get("status")}')
+                w.case = self.id().rsplit('.', 1)[-1]
+                eventually(lambda: w.status(op) not in ('queued', 'running'))
+                view = w.operation_reads(tenant, op, shown or kind, retryable=advice)
+                self.assertEqual((view['status'], view['error']['details']['accepted']),
+                                 ('needs_reconciliation' if held else 'failed', accepted))
+                mine = lambda stage: [e['path'] for e in w.external()['events'] if e['stage'] == stage and e['command'] == op]
+                if accepted and deletion:
+                    # CNF-323: a create's worker met the refused read. After a deletion only a later pass reads.
+                    seen = len(mine('request_refused'))
+                    eventually(lambda: len(mine('request_refused')) > seen, 30)
+                    self.assertEqual(w.status(op), 'needs_reconciliation')
+                w.provider_control(refuse=None)
+                if held and deletion:
+                    w.wait_status(op, 'failed', 30)
+                elif not held and not deletion:
+                    self.released(w, op)
+                sent = [path for path in mine('request_received') if path in ('/order', '/delete')]
+                self.assertEqual(len(sent), path != '/offers')
+
+    def create(self, w, key):
+        tenant = funded(w, key)
+        return tenant, w.request('POST', '/v1/machines', w.create_body(tenant), tenant, key, status=202)['id']
+
+    def delete(self, w, key):
+        return self.tenant, deletion(w, self.tenant, self.machine, key)
+
+    def test_every_error_kind_of_a_create(self):
+        with cleanup_workflow() as w:
+            # OPS-11: before step 9 every failed create is certain, and a passing cause may be asked again.
+            self.answered(w, '/offers', self.create, CERTAIN, False, False)
+            self.answered(w, '/offers', self.create, UNCERTAIN, False, False, advice=True)
+            self.answered(w, '/order', self.create, CERTAIN, False, False)
+            self.answered(w, '/order', self.create, UNCERTAIN, False, True)
+            self.answered(w, '/order', self.create, UNCERTAIN, None, True)
+            for path in ('/search', '/get'):
+                self.answered(w, path, self.create, CERTAIN + UNCERTAIN, True, True)
+
+    def test_every_error_kind_of_a_deletion(self):
+        with cleanup_workflow() as w:
+            self.tenant, self.machine = running(w)
+            self.answered(w, '/delete', self.delete, CERTAIN, False, False)
+            self.answered(w, '/delete', self.delete, UNCERTAIN, False, True)
+            self.answered(w, '/delete', self.delete, UNCERTAIN, None, True)
+            w.provider_control(mode='acceptance_not_applied')
+            self.answered(w, '/get', self.delete, CERTAIN + UNCERTAIN, True, True, shown='provider')
 
     def test_system_cancellation(self):
         with cleanup_workflow() as w:
