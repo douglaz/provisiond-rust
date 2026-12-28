@@ -134,7 +134,11 @@ class UnsentJourneyTests(unittest.TestCase):
             self.answered(w, '/order', self.create, UNCERTAIN, False, True)
             self.answered(w, '/order', self.create, UNCERTAIN, None, True)
             self.answered(w, '/search', self.create, CERTAIN + UNCERTAIN, True, True)
-            self.answered(w, '/get', self.create, CERTAIN + UNCERTAIN + [AUTHENTICATION], True, True)
+            self.answered(w, '/get', self.create, CERTAIN + UNCERTAIN, True, True)
+            # The reads that settle these creates would meet the next refusal, and end the account before it is asked for.
+            accepted = "SELECT count(*) FROM provisiond.operations WHERE status='needs_reconciliation' AND error->'details'->>'accepted'='true'"
+            eventually(lambda: w.h.sql(accepted) == '0', 30)
+            self.answered(w, '/get', self.create, [AUTHENTICATION], True, True)
 
     def test_every_error_kind_of_a_deletion(self):
         with cleanup_workflow() as w:
