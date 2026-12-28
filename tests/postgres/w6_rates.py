@@ -883,10 +883,13 @@ def grace(w):
             a['between'].lapse()
             a['between'].queued()
             a['between'].history(BEFORE + [(1900, None)])
+            # The other waiting attempts have shown their part. Each takes the tenant's lock every second, and they would
+            # fill the workers at the step where this one is held.
+            alone = f"UPDATE provisiond.operations SET available_at=clock_timestamp()+interval '1 day' WHERE status='queued' AND id<>'{a['between'].op}'"
+            h.sql(alone)
         a['between'].waits('no_rate')
         with paused(w, 'hold-dispatch', 'test_dispatch_paused'):
-            # The other waiting attempts would fill the workers at the step where this one is held.
-            h.sql(f"UPDATE provisiond.operations SET available_at=clock_timestamp()+interval '1 day' WHERE status='queued' AND id<>'{a['between'].op}'")
+            h.sql(alone)
             claimed = w.control / 'hold-step-101'
             claimed.touch()
         eventually(lambda: any((e['operation'], e['step']) == (a['between'].op, 101) for e in events(w.engine, 'dispatch_step_held')))
