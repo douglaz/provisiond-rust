@@ -269,6 +269,39 @@ pub(super) async fn receipt(
         serde_json::from_str(&prior.get::<_, String>(2))?,
     )))
 }
+/// WIR-35: the shape of `payer_evidence`. What its values must show is PRV-51's, and a value that does
+/// not show it is a conflict and no field error.
+fn payer_evidence_errors(payer: &Value) -> Vec<String> {
+    let members = [
+        "payment_hash",
+        "payment",
+        "no_authorization_since",
+        "read_at",
+    ];
+    let mut bad = wire::unknown(payer, &members);
+    let hash = payer["payment_hash"].as_str().is_some_and(|hash| {
+        hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    let payment = matches!(
+        payer["payment"].as_str(),
+        Some("none" | "failed" | "in_flight" | "succeeded" | "unknown")
+    );
+    let instant = |member: &str| billing::wire_instant(&payer[member]).is_some();
+    let valid = [hash, payment, instant(members[2]), instant(members[3])];
+    if payer.is_object() {
+        bad.extend(
+            members
+                .iter()
+                .zip(valid)
+                .filter(|(_, ok)| !ok)
+                .map(|(m, _)| wire::pointer(m)),
+        );
+    }
+    bad.iter()
+        .map(|field| format!("/payer_evidence{field}"))
+        .collect()
+}
+
 /// WIR-35: the forms that settle an operation of this stored kind.
 pub(super) fn resolutions(kind: &str) -> &'static [&'static str] {
     match kind {
@@ -554,6 +587,10 @@ impl State {
             if !resolutions(record["kind"].as_str().unwrap_or("")).contains(&resolution) {
                 return Err(invalid("/resolution").into());
             }
+            // WIR-35: the kind of create is the one that was accepted, not the account's present terms.
+            let pay_first = pricing::pay_first(
+                &record["request_summary"]["offer"]["accepted_terms"]["pricing_descriptor"],
+            );
             let mut bad = wire::unknown(
                 &body,
                 if resolution == "observed" {
@@ -563,10 +600,15 @@ impl State {
                         "kept_duplicate",
                         "operator_ref",
                     ]
+                } else if resolution == "absent" && (pay_first || record["retired"] == true) {
+                    &["resolution", "operator_ref", "payer_evidence"]
                 } else {
                     &["resolution", "operator_ref"]
                 },
             );
+            if let Some(payer) = body.get("payer_evidence") {
+                bad.extend(payer_evidence_errors(payer));
+            }
             if resolution == "observed" && !body["external_id"].as_str().is_some_and(opaque) {
                 bad.push("/external_id".into());
             }
@@ -889,6 +931,33 @@ mod tests {
     use super::*;
     use crate::environment::child;
     use std::{os::unix::ffi::OsStringExt, path::PathBuf};
+
+    /// WIR-35: the shape of `payer_evidence`, by the field each fault names.
+    #[test]
+    fn wir35_payer_evidence_names_the_field_that_is_wrong() {
+        let good = json!({"payment_hash":"0f".repeat(32),"payment":"in_flight",
+            "no_authorization_since":"2026-12-28T10:05:00Z","read_at":"2026-12-28T10:00:00Z"});
+        assert!(payer_evidence_errors(&good).is_empty());
+        assert_eq!(payer_evidence_errors(&Value::Null), ["/payer_evidence"]);
+        for (member, value) in [
+            ("payment_hash", json!("0F".repeat(32))),
+            ("payment_hash", json!("0f")),
+            ("payment", json!("paid")),
+            ("no_authorization_since", json!("2026-12-28T10:05:00+00:00")),
+            ("read_at", Value::Null),
+            ("note", json!("more")),
+        ] {
+            let mut bad = good.clone();
+            bad[member] = value;
+            assert_eq!(
+                payer_evidence_errors(&bad),
+                [format!("/payer_evidence/{member}")]
+            );
+        }
+        let mut short = good.clone();
+        short.as_object_mut().unwrap().remove("payment");
+        assert_eq!(payer_evidence_errors(&short), ["/payer_evidence/payment"]);
+    }
 
     // Invented words, no credentials. Every token is at least the 24-byte floor.
     const FILE_A: &str = "inventedfiletokenalpha-0123456789";

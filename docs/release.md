@@ -450,7 +450,10 @@ Before this procedure, or any start of a component, uses a database that a build
    `solvency_check_stale` until the engine's first check, some seconds after its start.
    **Before the upgrade**, read `rate_conditions`: a currency listed with `started_at` null had no deadline until now and
    gets one that may already be past, and then its machines are cancelled when the engine starts. Restore a rate first.
-   Schema 26 makes the store refuse what the model of the books calls ill-formed (D-140). It is a contract step.
+   Schema 25 records on each `rate_outage` row when its outage ended (D-140), and fills that in for older rows where
+   the stored price history shows the return. It adds a nullable column, an index and a function body and takes nothing
+   away, so it is no contract step. Earlier binaries still refuse it, because each accepts one exact schema.
+   Schema 26 makes the store refuse what the model of the books calls ill-formed (D-141). It is a contract step.
    Existing rows are checked, and one that breaks a constraint refuses the migration, which then changes nothing. The
    diagnostic names the constraint; the row is found by the condition that migration 0026 gives for it. **Before the
    upgrade** this returns no row:

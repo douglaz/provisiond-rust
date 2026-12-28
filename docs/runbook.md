@@ -149,7 +149,7 @@ you, outside provisiond.
 | Kind | Resolution | When | Body fields |
 |---|---|---|---|
 | create | `observed` | the provider has the machine | `external_id` (the provider's id), optional `kept_duplicate`, `operator_ref` |
-| create | `absent` | the provider has no such machine | `operator_ref` |
+| create | `absent` | the provider has no such machine | `operator_ref`; for [an unpaid order that the provider removed](#an-unpaid-order-that-the-provider-removed) also `payer_evidence` |
 | create | `abandoned` | you cannot tell, and stop trying | `operator_ref` |
 | delete | `applied` | the machine is gone at the provider | `operator_ref` |
 | delete | `not_applied` | the machine is still there | `operator_ref` |
@@ -171,6 +171,43 @@ For a pay-first create, choose `absent` only when a provider read shows that no 
 can still settle and the payer's own record shows no payment to any of them (PRV-51 step 6). The
 engine refuses it until its own read agrees. An order killed before its invoice was requested
 qualifies once a complete invoice list comes back empty.
+
+#### An unpaid order that the provider removed
+
+A provider can remove an unpaid order, with its invoice, before the engine reads that the invoice has expired. LNVPS
+does so about an hour after the order. The engine can then prove nothing, and `absent` alone is refused. Your own paying
+node can take the place of the provider's record (PRV-51). Work in this order:
+
+1. Read the invoice's hash and expiry from the restricted record. Without a recorded invoice this way is closed, and only
+   `abandoned` is left.
+
+   ```sh
+   psql -X -v ON_ERROR_STOP=1 -v id="$ID" service=provisiond-owner <<'SQL'
+   SELECT outcome->'decoded'->>'payment_hash' AS hash, outcome->'decoded'->>'expires_at' AS expires_at
+   FROM provisiond.pay_first_steps WHERE operation_id=:'id'::uuid AND step='invoice';
+   SQL
+   ```
+
+2. Stop the payer from paying that hash, and withdraw any open approval of it. Write down the time: it is
+   `no_authorization_since`.
+3. Wait until the expiry is more than 300 seconds past. Then read all payments of that hash from the paying node, and
+   write down that time as `read_at`. With LND, run `lncli listpayments --include_incomplete` and search every page
+   for the hash.
+4. Choose `payment` from what the node shows: `none`, `failed` (every attempt has finally failed), `in_flight`, or
+   `succeeded`. Use `unknown` if the node was restored from a copy, its failed payments were deleted, or the list
+   is not whole. Only `none` and `failed` can end the order.
+
+```sh
+auth | curl -s -X POST -H @- -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: resolve-ticket-124' \
+  -d '{"resolution":"absent","operator_ref":"ticket-124","payer_evidence":{"payment_hash":"'"$HASH"'","payment":"none","no_authorization_since":"2026-12-28T10:00:00Z","read_at":"2026-12-28T10:05:00Z"}}' \
+  "$OP/v1/operations/$ID/actions/resolve" | jq
+```
+
+The answer is `409` with `details.reason: "state"` while a condition is not met. The usual ones are a `read_at` inside the
+300 seconds, and an engine that has not yet read, after them, that the provider shows no invoice and no machine for the
+order. Let the engine run for a few sweeps and send it again with a new key. The customer gets the whole reserve back and
+nothing is charged. The service trusts your statement about the node: if the order was paid, that cost is yours.
 
 ## After an engine start
 
@@ -426,7 +463,7 @@ in `accrued_months` until a provider invoice covers that month.
 
 `bitcoin_direct` in a provider account's descriptor is your statement that the held bitcoin pays
 that provider directly, with no exchange in between
-([LDG-76](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L2324)). The software cannot check it.
+([LDG-76](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L2345)). The software cannot check it.
 
 **A wrong `true` is dangerous.** The solvency check then passes, lifts a halt and takes new
 deposits although the held bitcoin could not pay that provider while an exchange is closed.

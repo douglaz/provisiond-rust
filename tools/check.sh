@@ -24,7 +24,7 @@ for expected, rel in rows:
     assert len(expected) == 64 and all(c in "0123456789abcdef" for c in expected), expected
     actual = hashlib.sha256((lean_dir / rel).read_bytes()).hexdigest()
     assert actual == expected, f"lean/{rel}: expected {expected}, got {actual}"
-# D-140: the service links what these two files import. The oracle's modules stay out of it.
+# D-141: the service links what these two files import. The oracle's modules stay out of it.
 linked = {line for name in ("Provisiond.lean", "GuardFfi.lean")
           for line in (lean_dir / name).read_text().splitlines() if line.startswith("import ")}
 assert linked == {f"import Provisiond.{name}" for name in ("Req", "Meter", "Runway")}, linked

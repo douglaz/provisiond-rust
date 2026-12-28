@@ -117,8 +117,11 @@ const MIGRATIONS: &[(&str, i64, bool)] = &[
         5,
         true,
     ),
-    // The number of a change that is made beside this one.
-    ("SELECT 1;", 5, false),
+    (
+        include_str!("../../migrations/0025-outage-ends.sql"),
+        5,
+        false,
+    ),
     (
         include_str!("../../migrations/0026-books-constraints.sql"),
         5,
@@ -290,7 +293,7 @@ impl Store {
             (
                 MIN_SCHEMA_VERSION,
                 SCHEMA_VERSION,
-                "1..=5, 9..=11, 14..=16, 18 and 20",
+                "1..=5, 9..=11, 14..=16, 18, 20 and 24",
             )
         };
         let migrations = &MIGRATIONS[..max as usize];

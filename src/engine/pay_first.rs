@@ -15,6 +15,9 @@ use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::future::Future;
 
+/// PRV-51: the largest clock difference accepted between this deployment and an invoice's issuer.
+const CLOCK_MARGIN: chrono::TimeDelta = chrono::TimeDelta::seconds(300);
+
 pub(super) struct Terms<'a> {
     template: OrderTemplate<'a>,
     public_key: &'a str,
@@ -565,7 +568,7 @@ fn invoice_refusal(
         Some("hash")
     } else if invoice.amount_msat.is_none_or(|amount| amount > limit_msat) {
         Some("amount")
-    } else if invoice.timestamp - now > chrono::TimeDelta::seconds(300) {
+    } else if invoice.timestamp - now > CLOCK_MARGIN {
         Some("future_timestamp")
     } else if invoice.expires_at - invoice.timestamp > chrono::TimeDelta::hours(24) {
         Some("excessive_expiry")

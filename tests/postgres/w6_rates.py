@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 import json
 from math import ceil
+from pathlib import Path
+import re
 from uuid import uuid4
 
 from harness import eventually
@@ -14,6 +16,7 @@ from w5 import events, external, publish_control
 from w6_extension import at, cancellations, priced, seconds
 from workflow import PARAMETERS, RATES
 
+FILL = re.search(r'UPDATE provisiond\.operator_deficiencies.*?;', Path('migrations/0025-outage-ends.sql').read_text(), re.S)[0]
 SOURCES = ['simulator-a', 'simulator-b', 'simulator-c']
 HONEST = [('11:40', '11:40'), ('11:50', '11:50'), ('12:00', '12:00')]
 DAY = 86400
@@ -124,17 +127,23 @@ def machines(w, tenant, count):
     return [w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{op}'") for op in ops]
 
 
-def charged(w, machine, through):
-    """LDG-64: the last charge was for the time through this instant, and the mark stands there."""
+def charged(w, machine, through, mark=None):
+    """LDG-64: the last charge was for the time through this instant, and the mark stands there or at `mark`."""
     w.h.sql(f"""SET session_replication_role=replica;
         UPDATE provisiond.ledger_entries SET increment_end='{through.isoformat()}' WHERE machine_id='{machine}' AND kind='usage_debit';
-        UPDATE provisiond.meter_totals SET high_water_mark='{through.isoformat()}' WHERE subject_id='{machine}'""")
+        UPDATE provisiond.meter_totals SET high_water_mark='{(mark or through).isoformat()}' WHERE subject_id='{machine}'""")
 
 
 def outages(w, machine):
     return [(at(d['absorbed_from']), d['absorbed_until'] and at(d['absorbed_until']), d['absorbed_seconds'])
             for d in json.loads(w.h.sql(f"""SELECT COALESCE(jsonb_agg(to_jsonb(d) ORDER BY absorbed_from),'[]')
                 FROM provisiond.operator_deficiencies d WHERE subject_id='{machine}' AND cause='rate_outage'"""))]
+
+
+def ends(w, machine):
+    """STO-37: when the outage of each row ended, oldest row first."""
+    return [end and at(end) for end in json.loads(w.h.sql(f"""SELECT COALESCE(jsonb_agg(outage_ended_at ORDER BY absorbed_from),'[]')
+        FROM provisiond.operator_deficiencies WHERE subject_id='{machine}' AND cause='rate_outage'"""))]
 
 
 class Timed:
@@ -160,7 +169,7 @@ class Timed:
         moved = f"interval '{(zero - self.zero).total_seconds():.6f} seconds'"
         self.zero = zero
         self.w.h.sql(f"""UPDATE provisiond.rate_observations SET observed_at=observed_at+{moved},accepted_at=accepted_at+{moved} WHERE currency='{self.currency}';
-            UPDATE provisiond.operator_deficiencies SET absorbed_from=absorbed_from+{moved},absorbed_until=absorbed_until+{moved}
+            UPDATE provisiond.operator_deficiencies SET absorbed_from=absorbed_from+{moved},absorbed_until=absorbed_until+{moved},outage_ended_at=outage_ended_at+{moved}
                 WHERE cause='rate_outage' AND currency='{self.currency}'""")
         for name in self.first if self.unknown else ():
             charged(self.w, self.ids[name], zero + self.first[name])
@@ -199,6 +208,7 @@ class Timed:
                     closed = end if end and end <= self.marks[name] else None
                     wanted.append((self.zero + start, closed and self.zero + closed, ceil(seconds(start, closed)) if closed else 0))
             assert outages(self.w, machine) == wanted, (self.name, name, outages(self.w, machine), wanted)
+            assert ends(self.w, machine) == [end for _, end, _ in wanted], (self.name, name, ends(self.w, machine), wanted)
             # LDG-38: each second is charged at the rate in force then, and none of an outage is.
             cost = sum(seconds(start, min(end or self.marks[name], self.marks[name])) * price / 50 for start, end, price in spans if price)
             paid, credit = self.before[machine]
@@ -229,6 +239,74 @@ ANSWERS = """SET statement_timeout='500ms'; SELECT count(provisiond.rate_outage_
     min(provisiond.recovery_rate_present('DAY',clock_timestamp()-interval '3 hours',clock_timestamp()))::int FROM generate_series(1,100)"""
 
 
+def ended(w, tenant, ids, currency, maximum, post):
+    """CNF-184, LDG-64, STO-37: an outage that a real pass ended never gives the start of the next one, for a
+    machine that ran on, E, or for one that an exit had stopped, F. It yields where the pass runs."""
+    h, (e, f) = w.h, ids
+    h.sql(f"UPDATE provisiond.machines SET native_terms=jsonb_set(native_terms,'{{offer,currency}}','\"{currency}\"') WHERE id IN ('{e}','{f}')")
+    ten = now() - timedelta(hours=1)
+    stopped = ten + timedelta(minutes=59)
+
+    def reported(state, until):
+        """F is in this state at the provider first, and then in the store, so that no account pass puts it back."""
+        resource = w.external()['resources'][h.sql(f"SELECT external_id FROM provisiond.machines WHERE id='{f}'")]
+        w.provider_control(fixture_resource=dict(resource, state=state))
+        h.sql(f"UPDATE provisiond.machines SET state='{state}',effective_cancellation_date={until},state_observed_at=clock_timestamp() WHERE id='{f}'")
+
+    h.sql(f"""INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,staleness_bound_seconds,rate_num,rate_den,source,
+            haircut_bps,minor_scale,rounding_version,window_rate_num,window_rate_den)
+            SELECT '{currency}',1,t,t,300,10,1,'stamped',0,2,'ceil-v1',10,1 FROM (SELECT '{ten.isoformat()}'::timestamptz-interval '300 seconds' AS t) o""")
+    reported('cancellation_scheduled', f"'{stopped.isoformat()}'")
+    for machine in ids:
+        charged(w, machine, ten)
+    post(e, f)
+    left = (ten, stopped, 59 * 60)
+    assert (outages(w, e), outages(w, f), ends(w, e) + ends(w, f)) == ([(ten, None, 0)], [left], [None, None])
+    # Nothing is charged after the return, so only the record of it says that the outage ended.
+    h.sql(f"UPDATE provisiond.machines SET meter_quarantined=true WHERE id='{e}'")
+    yield
+    returned = at(json.loads(h.sql(f"""SELECT to_json(min(accepted_at)) FROM provisiond.rate_observations
+        WHERE currency='{currency}' AND acceptance_order>1 AND window_rate_num IS NOT NULL""")))
+    closed = (ten, returned, ceil(seconds(ten, returned)))
+    assert (outages(w, e), outages(w, f), ends(w, e) + ends(w, f)) == ([closed], [left], [returned] * 2), ('an exit closed its row once', outages(w, e), outages(w, f), ends(w, e), ends(w, f), returned)
+    # The upgrade reads the same end from the stored history.
+    every = f"SELECT jsonb_agg(jsonb_build_array(id,outage_ended_at) ORDER BY id) FROM provisiond.operator_deficiencies WHERE currency='{currency}'"
+    recorded = h.sql(every)
+    h.sql('UPDATE provisiond.operator_deficiencies SET outage_ended_at=NULL;' + FILL)
+    assert h.sql(every) == recorded, 'STO-37: the migration and the accepting write disagree'
+    # An hour goes by. F was reported running ten minutes after the return, and the history is lost.
+    reported('running', 'NULL')
+    h.sql(f"""UPDATE provisiond.operator_deficiencies SET absorbed_from=absorbed_from-interval '1 hour',absorbed_until=absorbed_until-interval '1 hour',
+            outage_ended_at=outage_ended_at-interval '1 hour' WHERE subject_id IN ('{e}','{f}');
+        UPDATE provisiond.machines SET meter_quarantined=false WHERE id='{e}';
+        DELETE FROM provisiond.rate_observations WHERE currency='{currency}'""")
+    first, starts = ten - timedelta(hours=1), {e: returned - timedelta(hours=1), f: returned - timedelta(minutes=50)}
+    # E's mark is where the last posting before the return left it.
+    charged(w, e, first, first + timedelta(minutes=30))
+    charged(w, f, first, starts[f])
+
+    def deadlines(starts):
+        for machine, start in starts.items():
+            shown = at(w.request('GET', f'/v1/machines/{machine}', tenant=tenant)['rate_outage_deadline'])
+            assert shown == (start + timedelta(seconds=maximum)).replace(microsecond=0), (machine, shown, starts)
+
+    deadlines(starts)
+    post(e, f)
+    for machine, start in starts.items():
+        assert (outages(w, machine)[1:], ends(w, machine)[1:]) == ([(start, None, 0)], [None]), outages(w, machine)
+    deadlines(starts)
+    # An upgrade can record the end on an open row. That row then closes, and another holds the next start.
+    h.sql(f"UPDATE provisiond.operator_deficiencies SET outage_ended_at=absorbed_from+interval '1 second' WHERE subject_id='{f}' AND absorbed_until IS NULL")
+    mark = at(json.loads(h.sql(f"SELECT to_json(max(high_water_mark)) FROM provisiond.meter_totals WHERE subject_id='{f}'")))
+    deadlines({e: starts[e], f: mark})
+    post(e, f)
+    assert outages(w, f)[1:] == [(starts[f], mark, ceil(seconds(starts[f], mark))), (mark, None, 0)], outages(w, f)
+    deadlines({e: starts[e], f: mark})
+    # A store restored to a time before the return: the row counts as the present outage's.
+    h.sql(f"UPDATE provisiond.operator_deficiencies SET outage_ended_at=NULL WHERE subject_id='{e}'")
+    deadlines({e: first})
+
+
 def replay(w):
     """CNF-99, CNF-184: the timed cases, by the engine's own meter over stamped rows, then a real pass."""
     from test_cleanup_journey import alarms
@@ -239,10 +317,17 @@ def replay(w):
         hold.touch()
         eventually(lambda: len(events(w.engine, 'test_held')) > seen)
 
+    def post(*machines):
+        """The meter runs until it has posted for these. A machine that has stopped is not due again."""
+        since = now().isoformat()
+        hold.unlink()
+        eventually(lambda: h.sql(f"SELECT count(*) FROM provisiond.meter_schedule WHERE machine_id::text=ANY('{{{','.join(machines)}}}') AND mark<='{since}'") == '0', 60)
+        held()
+
     with fifth(w):
         w.start_engine()
         tenant = funded(w, 'timed', 1_000_000)
-        ids = machines(w, tenant, sum(len(case['marks']) for case in TIMED.values()))
+        ids = machines(w, tenant, sum(len(case['marks']) for case in TIMED.values()) + 2)
         held()
         histories, taken = [], iter(ids)
         for number, (name, case) in enumerate(TIMED.items()):
@@ -302,6 +387,11 @@ def replay(w):
         h.sql(quarantine % 'false')
         h.sql(f"UPDATE provisiond.machines SET meter_quarantined=false WHERE id='{lost.ids['D']}'")
 
+        for history in histories:
+            history.set_marks('')
+        finished = ended(w, tenant, list(taken), 'TTZ', 11 * DAY, post)
+        next(finished)
+
         # STO-49, LDG-64: three real passes. The first two find each window thin and the third gives a
         # rate. Its write closes every open row, and pruning loses no answer that a meter still needs.
         w.stop_engine()
@@ -313,16 +403,16 @@ def replay(w):
         before = replayed(w, wanted)
         h.sql(DAY_OF_PASSES)
         assert h.sql(ANSWERS).splitlines()[-1] == '100|3900', 'a long history must not slow its readers'
-        currencies = {code: dict(window_seconds=300, quorum=3, minor_scale=2, haircut_bps=0) for code in [*wanted, *PRINTS]}
+        currencies = {code: dict(window_seconds=300, quorum=3, minor_scale=2, haircut_bps=0) for code in [*wanted, 'TTZ', *PRINTS]}
         for code, (honest_prices, _, _) in PRINTS.items():
             for order, price in enumerate(honest_prices, 1):
                 h.sql(f"""INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,staleness_bound_seconds,rate_num,rate_den,source,
                     haircut_bps,minor_scale,rounding_version) SELECT '{code}',{order},t,t,3600,{price},1,'stamped',0,2,'ceil-v1' FROM (SELECT clock_timestamp()-interval '{60 - order} seconds' AS t) i""")
         configure(w, dict(sources=SOURCES, cadence_seconds=1, currencies=currencies))
-        quote(w, **{currency: 10 for currency in wanted}, **{code: price for code, (_, price, _) in PRINTS.items()})
+        quote(w, **{currency: 10 for currency in [*wanted, 'TTZ']}, **{code: price for code, (_, price, _) in PRINTS.items()})
         opened = int(h.sql("SELECT count(*) FROM provisiond.operator_deficiencies WHERE cause='rate_outage' AND absorbed_until IS NULL"))
         w.start_engine()
-        passes = {history.currency: [] for history in histories}
+        passes = {currency: [] for currency in [*wanted, 'TTZ']}
         eventually(lambda: [passes.update({c: [e for e in events(w.engine, 'rate_pass') if e['currency'] == c]}) for c in passes]
                    and all(len(p) >= 4 for p in passes.values()), 120)
         assert all([e['window_rate'] for e in p[:4]] == [None, None, [10, 1], [10, 1]] for p in passes.values()), passes
@@ -342,9 +432,15 @@ def replay(w):
         w.stop_engine()
         for history in histories:
             history.check(history.ids)
+        configure(w)
+        hold.touch()
+        w.start_engine()
+        eventually(lambda: events(w.engine, 'test_held'))
+        next(finished, None)
+        w.stop_engine()
+        hold.unlink()
         h.event('w6_rate_replay', histories={history.name: history.currency for history in histories}, machines=len(ids),
                 closed_by_the_accepting_write=opened, pruned=sorted(pruned))
-        configure(w)
 
 
 
@@ -535,9 +631,9 @@ def worker(w):
         w.start_engine()
         tenant, other = funded(w, 'orders', 1_000_000), funded(w, 'orders-suspended', 1_000_000)
         lapsed = 'extended cut fresh fresh_funded gone lowered forgotten suspended'.split()
-        bound = 'returned returned_spent bound_recorded bound_live bound_quarantined bound_scheduled forgotten_mark forgotten_row'.split()
+        bound = 'returned returned_spent bound_recorded bound_live bound_quarantined bound_scheduled forgotten_mark forgotten_row forgotten_exit'.split()
         late = 'between lost raced raced_unrecorded raced_late'.split()
-        a = arms(w, (tenant, [n for n in lapsed if n != 'suspended'] + bound + late + ['forgotten_early']), (other, ['suspended']))
+        a = arms(w, (tenant, [n for n in lapsed if n != 'suspended'] + bound + late + ['forgotten_early', 'forgotten_ended']), (other, ['suspended']))
         with paused(w, 'hold-dispatch', 'test_dispatch_paused'):
             a['bound_recorded'].history(PAST_BOUND)
             eventually(lambda: outages(w, a['bound_recorded'].machine))
@@ -553,14 +649,16 @@ def worker(w):
                 a[name].history(PAST_BOUND if not name.startswith('forgotten') else [])
             # LDG-64: with no row of the currency left, the outage counts from the last charge: from the
             # record of it where there is one, whose machine's mark moves on, or else from the mark.
-            for name, seconds in dict(forgotten_mark=700, forgotten_row=700, forgotten_early=300).items():
+            for name, seconds in dict(forgotten_mark=700, forgotten_row=700, forgotten_exit=700, forgotten_ended=700, forgotten_early=300).items():
                 a[name].history([])
                 charged(w, a[name].machine, now() - timedelta(seconds=seconds))
-            recorded = a['forgotten_row'].machine
-            h.sql(f"""INSERT INTO provisiond.operator_deficiencies(provider_account,subject_kind,subject_id,operation_id,cause,native_minor,currency,idempotency_key,absorbed_from)
-                    SELECT m.provider_account,'machine',m.id,(SELECT id FROM provisiond.operations WHERE machine_id=m.id LIMIT 1),'rate_outage',0,'{a['forgotten_row'].currency}','forgotten',t.high_water_mark
-                    FROM provisiond.machines m JOIN provisiond.meter_totals t ON t.subject_id=m.id WHERE m.id='{recorded}';
-                UPDATE provisiond.meter_totals SET high_water_mark=clock_timestamp() WHERE subject_id='{recorded}'""")
+            # A row that an exit closed counts as well, unless it records that its outage ended (ADR-0064).
+            for name, until, end in (('forgotten_row', None, None), ('forgotten_exit', 100, None), ('forgotten_ended', 400, 400)):
+                recorded, after = a[name].machine, lambda s: 'NULL' if s is None else f"t.high_water_mark+interval '{s} seconds'"
+                h.sql(f"""INSERT INTO provisiond.operator_deficiencies(provider_account,subject_kind,subject_id,operation_id,cause,native_minor,currency,idempotency_key,absorbed_from,absorbed_until,absorbed_seconds,outage_ended_at)
+                        SELECT m.provider_account,'machine',m.id,(SELECT id FROM provisiond.operations WHERE machine_id=m.id LIMIT 1),'rate_outage',0,'{a[name].currency}','{name}',t.high_water_mark,{after(until)},{until or 0},{after(end)}
+                        FROM provisiond.machines m JOIN provisiond.meter_totals t ON t.subject_id=m.id WHERE m.id='{recorded}';
+                    UPDATE provisiond.meter_totals SET high_water_mark={'high_water_mark' if end else 'clock_timestamp()'} WHERE subject_id='{recorded}'""")
             for name in lapsed + bound:
                 a[name].queued()
 
@@ -590,7 +688,8 @@ def worker(w):
         # LDG-65: before the bound the attempt waits, whatever claims come.
         for name in ('fresh', 'fresh_funded', 'lowered', 'forgotten'):
             a[name].waits('no_rate')
-        assert not cancellations(w, a['forgotten_early'].machine), 'LDG-64: enqueued before its own deadline'
+        for name in ('forgotten_early', 'forgotten_ended'):
+            assert not cancellations(w, a[name].machine), 'LDG-64: enqueued before its own deadline: ' + name
         w.wait_status(a['gone'].op, 'succeeded')
         state = a['gone'].state()
         assert state['operation']['result'] == dict(no_mutation_required=True) and not external(w, a['gone'].op)
@@ -609,8 +708,9 @@ def worker(w):
         w.start_engine()
         a['lowered'].cancelled()
         a['forgotten'].cancelled()
-        a['forgotten_early'].queued()
-        a['forgotten_early'].cancelled('rate_outage_bound')
+        for name in ('forgotten_early', 'forgotten_ended'):
+            a[name].queued()
+            a[name].cancelled('rate_outage_bound')
 
         # OPS-39: neither sweep routes a machine recorded gone, with a rate or past the bound.
         ended = [a[name] for name in ('fresh', 'returned_spent', 'bound_live', 'bound_recorded')]

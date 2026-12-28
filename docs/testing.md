@@ -296,7 +296,7 @@ is refused, no manifest is written.
 ## The books against the model
 
 Every case built on `Workflow` ends by replaying what its database recorded through the specification's model of
-the books ([D-140](decisions.md#d-140-the-recorded-books-are-replayed-through-the-specifications-model) says which row becomes which
+the books ([D-141](decisions.md#d-141-the-recorded-books-are-replayed-through-the-specifications-model) says which row becomes which
 event, and what is not covered). That includes the W5, W6 and W7 cases and the restart, metering and solvency journeys.
 The runner builds the oracle with the service; by hand it is `lake build oracle` in `lean/`, about four minutes the first time.
 

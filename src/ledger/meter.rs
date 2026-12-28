@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 struct OpenOutage {
     id: String,
     from: DateTime<Utc>,
+    /// STO-37: set on an open row only by the migration that added the column.
+    ended: Option<DateTime<Utc>>,
 }
 
 impl Transaction {
@@ -86,7 +88,7 @@ impl Transaction {
             .transpose()?;
         let mut outage = self
             .rows(
-                "SELECT id::text,absorbed_from::text FROM provisiond.operator_deficiencies
+                "SELECT id::text,absorbed_from::text,outage_ended_at::text FROM provisiond.operator_deficiencies
                  WHERE subject_kind='machine' AND subject_id=$1::text::uuid AND cause='rate_outage'
                    AND absorbed_until IS NULL
                  FOR UPDATE /* LDG-64: orders this mark against the accepting write that closes the row */",
@@ -98,6 +100,10 @@ impl Transaction {
                 anyhow::Ok(OpenOutage {
                     id: row.get(0),
                     from: parse_pg_time(row.get(1))?,
+                    ended: row
+                        .get::<_, Option<&str>>(2)
+                        .map(parse_pg_time)
+                        .transpose()?,
                 })
             })
             .transpose()?;
@@ -126,6 +132,7 @@ impl Transaction {
                 let returned = self
                     .rate_return(currency, &outage.from)
                     .await?
+                    .or(outage.ended)
                     .map(|at| mark.map_or(at, |mark| at.max(mark)))
                     .filter(|at| *at <= stop);
                 if let Some(end) = returned.or(ended.then_some(stop)) {
@@ -140,6 +147,14 @@ impl Transaction {
                 self.close_outage(&outage, &terms, stop).await?;
             }
             return Ok(());
+        }
+        // LDG-64, STO-37: a row of an ended outage is not this outage's row. It closes at its own end,
+        // also where the history that showed the return is gone.
+        if let Some(ended) = outage.as_ref().and_then(|outage| outage.ended)
+            && ended <= stop
+            && let Some(outage) = outage.take()
+        {
+            self.close_outage(&outage, &terms, ended.max(start)).await?;
         }
         let descriptor: Value = serde_json::from_str(row.get(2))?;
         let offer = &terms["offer"];
@@ -380,9 +395,11 @@ impl Transaction {
         Ok(OpenOutage {
             id: id.get(0),
             from,
+            ended: None,
         })
     }
-    /// STO-37, LDG-64/75: the one write that states the absorbed seconds and the native cost.
+    /// STO-37, LDG-64/75: the one write that states the absorbed seconds and the native cost. It also
+    /// records the outage's end where the history shows the return, and else leaves it unknown.
     async fn close_outage(
         &mut self,
         outage: &OpenOutage,
@@ -391,7 +408,7 @@ impl Transaction {
     ) -> Result<()> {
         let until = until.max(outage.from);
         let native = pricing::outage_close_minor(terms, outage.from, until)?;
-        self.rows("UPDATE provisiond.operator_deficiencies SET absorbed_until=$2::text::timestamptz,absorbed_seconds=ceil(extract(epoch FROM $2::text::timestamptz-absorbed_from))::bigint,native_minor=$3::text::numeric WHERE id=$1::text::uuid AND absorbed_until IS NULL RETURNING id",&[&outage.id,&until.to_rfc3339(),&native.to_string()]).await?;
+        self.rows("UPDATE provisiond.operator_deficiencies SET absorbed_until=$2::text::timestamptz,absorbed_seconds=ceil(extract(epoch FROM $2::text::timestamptz-absorbed_from))::bigint,native_minor=$3::text::numeric,outage_ended_at=COALESCE(outage_ended_at,provisiond.rate_return(currency,absorbed_from)) WHERE id=$1::text::uuid AND absorbed_until IS NULL RETURNING id",&[&outage.id,&until.to_rfc3339(),&native.to_string()]).await?;
         Ok(())
     }
     async fn meter_deficiency(
