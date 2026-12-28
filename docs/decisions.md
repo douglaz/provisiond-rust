@@ -9090,3 +9090,21 @@ and the engine, and a separate payer's folder.
   or amount (payments are never changed). One that is not final yet is traced and left to the watcher, which credits it once
   it is. **Every other error still stops recovery**: a store that fails, and anything not known to be permanent.
 - **The ordinary watcher keeps its rule** for a reference that conflicts: it traces it as pending and asks again.
+
+### D-143. One tenant's cancellations are decided in turn
+
+- **The claim leaves a tenant's second system cancellation queued while the first is being decided (LDG-35, OPS-41, `pvr-udli`).** Each
+  decision takes the tenant's lock, reads the money and the rate, and is asked again after a second until it is made. With several
+  machines of one tenant waiting on a busy computer, the decisions kept the lock almost all the time. Another transaction behind them met its
+  lock timeout until its retries were over, and the engine stopped for every tenant.
+- **A turn ends with the fence.** From there on the attempt waits for the provider and needs the lock no more than any other
+  operation, so the deletions themselves still run side by side. It also ends when the attempt is put back or has ended. The
+  condition is read from the operations and the machines' fences: no column, table or migration is new.
+- **What a lock timeout counts as is unchanged (OPS-49).** Putting one attempt off instead of counting against the engine was the
+  other way, and would have hidden a store that is really stuck.
+- **Cancellations that a customer asked for are not in it.** They are one request each, and are not asked again every second.
+- **An account may declare `provision_bare_metal` (DOM-10, CNF-19).** The check of a descriptor knew the virtual kind only, so the
+  service did not start with such an account, and the create's own refusal of the wrong kind could not be reached. Either kind
+  needs `allow_orders`. The hosted driver still declares and offers virtual machines only.
+- **An enrolment is judged by its admission token first (API-33, API-40, WIR-12, CNF-8).** A body that does not parse holds no
+  token. It is refused as any other without one, and the parser's words are kept for a caller whose token is good.
