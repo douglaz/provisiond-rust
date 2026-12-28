@@ -9,6 +9,7 @@ import fcntl
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 LEAN = Path(__file__).resolve().parents[2]/'lean'
@@ -112,7 +113,9 @@ def translate(raw):
               order_tenant=(owner or {}).get('tenant_id'),
               order_machine=order['machine_id'] if order else None)
         for w in writes:
-            if w['old'] and w['old']['state'] == 'open' and w['new']['reserved_sats'] != w['old']['reserved_sats'] and w['new']['state'] == 'open':
+            if (w['old'] or {}).get('state') != w['new']['state']:
+                missing['a commitment that a test opened or closed'] += 1
+            elif w['new']['state'] == 'open' and w['new']['reserved_sats'] != w['old']['reserved_sats']:
                 missing['a reserve that a test set'] += 1
                 event(w['at'], 0, 'reserve_by_hand', row, commitment=c['id'], tenant=c['tenant_id'], reserved=w['new']['reserved_sats'])
         for r in raw['idempotency_records']:
@@ -190,6 +193,8 @@ def translate(raw):
             missing[{'late_attach_cleanup': "a late attach's wind-down cost"}.get(cause, 'a pay-first loss, or one whose order is retired')] += 1
     result['events'] = [e for _, e in sorted(events, key=lambda e: e[0])]
 
+    missing['a recovery incident'] = len(raw['recovery_incidents'])
+
     # LDG-38/64: marks, stops and the time without a rate.
     totals = {}
     for t in raw['meter_totals']:
@@ -228,10 +233,10 @@ def translate(raw):
             outages=[dict(row='operator_deficiencies/'+o['id'], until=micros(o['absorbed_until']), seconds=o['absorbed_seconds'],
                           **{'from': micros(o['absorbed_from'])}) for o in outages.get(m['id'], ())])
         covered['meter_totals'] += 0 if reason else len(marks)
-        covered['machines'] += 1
+        covered['machines'] += not reason
         result['machines'].append(dict(row='machines/'+m['id'], machine=m['id'], tenant=m['tenant_id'],
                                        account=m['provider_account'], stop=stop, metered=not reason, **meter, **fence))
-    return result, covered, missing
+    return result, covered, +missing
 
 
 def build():
@@ -239,7 +244,7 @@ def build():
     (LEAN/'.lake').mkdir(exist_ok=True)
     with (LEAN/'.lake/guard-build.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        subprocess.run(['lake', 'build', 'oracle'], cwd=LEAN, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(['lake', 'build', 'oracle'], cwd=LEAN, check=True, stdout=sys.stderr)
 
 
 def judge(command, *histories):

@@ -9017,5 +9017,5 @@ and the engine, and a separate payer's folder.
   row keeps the amount that a commitment opened with (a wind-down floor), the least possible one is used, and counted.
 - **A promotion** compares what the old primary had acknowledged with what the new one holds: every row there, unchanged and in the same
   order, no mark earlier, no stop moved. After a restore that loses commits on purpose the same comparison must refuse.
-- **Left out:** recovery incidents, and the mark of a machine that still runs against the present. The first are single rows that
+- **Left out:** recovery incidents (counted), and the mark of a machine that still runs against the present. The first are single rows that
   the store already constrains (one open at a time). The second needs the provider's clock.
