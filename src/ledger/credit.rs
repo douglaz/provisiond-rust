@@ -12,6 +12,16 @@ pub struct Payment {
     pub observed_at: String,
     pub settled_at: String,
 }
+/// The payment's reference is already stored for another deposit, rail or amount. Payments are kept
+/// for good, so a repeat meets the same row.
+#[derive(Debug)]
+pub struct PaymentConflict;
+impl std::fmt::Display for PaymentConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("payment identity conflict")
+    }
+}
+impl std::error::Error for PaymentConflict {}
 impl Transaction {
     pub async fn serialize_tenants(&mut self, tenants: &[&str]) -> Result<()> {
         let result = serialize(self, tenants).await;
@@ -37,7 +47,7 @@ impl Transaction {
                 row.get::<_, String>(1) == p.deposit
                     && row.get::<_, String>(2) == p.rail
                     && row.get::<_, i64>(3) == p.amount_sats,
-                "payment identity conflict"
+                PaymentConflict
             );
             return Ok(row.get(0));
         }

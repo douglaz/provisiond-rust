@@ -108,7 +108,9 @@ there is no asynchronous fallback, automatic promotion, connection authority or 
    suspension parents require a disposition. The API requires step 2, reconstructs unexpired
    watches and independently replays both rails through retained destination bindings, including
    deposits that expired after settlement. Expired deposits stay outside the active watch set;
-   missing bindings remain unresolved and create no entitlement. It reseeds surviving counters,
+   missing bindings remain unresolved and create no entitlement. A payment to a known deposit that can never be
+   credited is passed over with one `subject_skipped` alarm on the API's standard error (pass `recovery_replay`);
+   compare it with the wallet's own record. It reseeds surviving counters,
    bumps credential generations and skips allocation forward, then atomically marks step 3 with
    its original grace end. Its listener stays down until acknowledgment. Before stopping an engine
    to retry after step 2, observe both its persisted mark and its post-COMMIT

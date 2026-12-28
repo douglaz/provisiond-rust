@@ -5,7 +5,7 @@ pub(super) mod nodes;
 use super::auth;
 use crate::{
     http,
-    ledger::Payment,
+    ledger::{Payment, PaymentConflict},
     local::Parameters,
     store::{CommitOutcome, Component, Store},
     wire::Error,
@@ -620,6 +620,7 @@ pub(super) async fn watch(
     let mut sightings = Sightings::new(&p, batches);
     let mut next_holdings = tokio::time::Instant::now() + Duration::from_secs(1);
     let mut asked = BTreeSet::new();
+    let mut uncancelled = Uncancelled::new();
     loop {
         hold(&component).await;
         sightings.schedule_retry()?;
@@ -629,7 +630,8 @@ pub(super) async fn watch(
                 component.trace(json!({"event":"holdings_publication_pending"}));
             }
         }
-        if cancel_halted_invoices(&store, &component, &rail, &p, Some(&mut sightings))
+        let sighted = Some(&mut sightings);
+        if cancel_halted_invoices(&store, &component, &rail, &p, sighted, &mut uncancelled)
             .await
             .is_err()
         {
@@ -721,13 +723,24 @@ pub(super) async fn recover(store: Arc<Store>, p: &Parameters, rail: &Rail) -> R
         // retained binding. STO-32's expiry bound applies only to active watches.
         // History loss can remove a binding; keep that observation unresolved
         // rather than mint a destination or entitlement from rail evidence.
-        let rail = observation["rail"].as_str().context("replay rail")?;
-        let destination = observation["destination"]
-            .as_str()
-            .context("replay destination")?;
-        let bound=store.value("SELECT to_json(EXISTS(SELECT 1 FROM provisiond.deposits WHERE ($1='lightning' AND invoice=$2) OR ($1='onchain' AND address=$2)))::text", &[&rail,&destination]).await?;
-        if bound == true {
-            credit(&component, &store, p, observation).await?;
+        let (rail, destination) = (
+            observation["rail"].as_str(),
+            observation["destination"].as_str(),
+        );
+        // An output without an address, for example, names no destination and so no deposit.
+        let deposit=store.value("SELECT COALESCE((SELECT to_json(id) FROM provisiond.deposits WHERE ($1='lightning' AND invoice=$2) OR ($1='onchain' AND address=$2)),'null'::json)::text", &[&rail,&destination]).await?;
+        if !deposit.is_null() {
+            match credit(&component, &store, p, observation).await {
+                Ok(true) => (),
+                // Not settled, or not deep enough yet: it is no payment, and the watcher goes on with it.
+                Ok(false) => component.trace(
+                    json!({"event":"recovery_observation_not_final","incident":id,"deposit":deposit}),
+                ),
+                Err(error) if invalid_settlement(&error) || error.is::<PaymentConflict>() => {
+                    passed_over(&component, id, &deposit, observation, &error)
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             component.trace(json!({"event":"recovery_unbound_rail_observation","incident":id,"observation_digest":crate::wire::digest(observation.to_string().as_bytes())}));
         }
@@ -755,50 +768,127 @@ pub(super) async fn recover(store: Arc<Store>, p: &Parameters, rail: &Rail) -> R
     Ok(())
 }
 
+/// When each invoice that could not be cancelled last failed, by its deposit.
+type Uncancelled = BTreeMap<String, Instant>;
+
+/// After a failure a pass begins no further cancellation later than this. The watcher has other work.
+const CANCELLING: Duration = Duration::from_secs(2);
+
+/// STO-54(3), D-142: tell a person about a payment to a deposit that no attempt can ever credit.
+fn passed_over(
+    component: &Component,
+    incident: &str,
+    deposit: &Value,
+    observation: &Value,
+    error: &anyhow::Error,
+) {
+    let digest = crate::wire::digest(observation.to_string().as_bytes());
+    component.trace(
+        json!({"event":"subject_skipped","pass":"recovery_replay","subject":deposit,
+        "observation_digest":digest,"error":format!("{error:#}")}),
+    );
+    // The server's own message can repeat a value of the rail, so its code stands for it.
+    let reason = match crate::store::sqlstate(error) {
+        Some(code) => format!("SQLSTATE {code}"),
+        None => error
+            .chain()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": "),
+    };
+    provisiond::alarm::named_alarm(
+        "api",
+        "subject_skipped",
+        &uuid::Uuid::new_v4().to_string(),
+        "the recovery passed over one payment that can never be credited, and goes on with the others",
+        &json!({"pass":"recovery_replay","subject":deposit,"incident":incident,
+            "rail":observation["rail"],"observation_digest":digest,"error":reason}),
+    );
+}
+
 // LDG-20/54/55: closing the invoice cannot close an on-chain address.
+/// One invoice that cannot be cancelled keeps no other one payable (D-142). The pass goes on, and
+/// the ones that failed go last in the next, so a rail that is slow to refuse one delays no other
+/// for longer than that. The pass still returns the first failure.
 async fn cancel_halted_invoices(
     store: &Arc<Store>,
     component: &Component,
     rail: &Rail,
     p: &Parameters,
     mut sightings: Option<&mut Sightings>,
+    failed: &mut Uncancelled,
 ) -> Result<()> {
     let invoices=store.value("SELECT COALESCE(jsonb_agg(jsonb_build_object('id',d.id,'invoice',d.invoice,'payment_hash',d.payment_hash) ORDER BY d.created_at,d.id),'[]'::jsonb)::text FROM provisiond.deposits d CROSS JOIN provisiond.funding_health h WHERE h.solvency_halt AND d.expires_at>clock_timestamp() AND NOT d.lightning_cancelled AND d.invoice IS NOT NULL AND NOT EXISTS(SELECT 1 FROM provisiond.payments p WHERE p.deposit_id=d.id AND p.rail='lightning')",&[]).await?;
-    for invoice in invoices.as_array().context("cancellable invoices")? {
-        // OPS-12 (ADR-0059): a lost reply leaves the flag unset, so the next pass or the next
-        // process repeats this same request, naming the same invoice. A cancelled invoice stays
-        // cancelled and a settled one answers with its payment, so the repeat changes nothing.
-        let reply = {
-            let _call = component.external(crate::store::ExternalKind::Rail)?;
-            rail.cancel(invoice).await?
-        };
-        if reply["cancelled"] != true {
-            // LDG-20: a settlement that won the cancel race is already known
-            // to the rail. Handle it even if expiry passed during cancellation.
-            if let Some(observation) = reply.get("settlement") {
-                ensure!(
-                    observation["rail"] == "lightning"
-                        && observation["destination"] == invoice["invoice"]
-                        && observation["settled"] == true
-                        && observation["preimage_known"] == true,
-                    "cancel returned a settlement for the wrong invoice or without finality"
-                );
-                observe(component, store, p, observation, sightings.as_deref_mut()).await;
-            } else {
-                component
-                    .trace(json!({"event":"invoice_cancellation_pending","deposit":invoice["id"]}));
-            }
-            continue;
+    let id = |invoice: &Value| invoice["id"].as_str().unwrap_or_default().to_owned();
+    let mut invoices: Vec<_> = invoices
+        .as_array()
+        .context("cancellable invoices")?
+        .iter()
+        .collect();
+    failed.retain(|deposit, _| invoices.iter().any(|invoice| id(invoice) == *deposit));
+    invoices.sort_by_key(|invoice| failed.get(&id(invoice)).copied());
+    let started = Instant::now();
+    let mut first = None;
+    for invoice in invoices {
+        if first.is_some() && started.elapsed() >= CANCELLING {
+            break;
         }
-        let mut tx = component.begin().await?;
-        tx.rows("UPDATE provisiond.deposits SET lightning_cancelled=true WHERE id=$1::text::uuid AND NOT lightning_cancelled RETURNING id",&[&invoice["id"].as_str()]).await?;
-        ensure!(
-            component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
-            "invoice cancellation flag unacknowledged"
+        let sightings = sightings.as_deref_mut();
+        let cancelled = cancel_halted_invoice(store, component, rail, p, sightings, invoice).await;
+        let Err(error) = cancelled else {
+            failed.remove(&id(invoice));
+            continue;
+        };
+        component.trace(
+            json!({"event":"invoice_cancellation_failed","deposit":invoice["id"],
+            "error_contexts":error.chain().take(3).map(ToString::to_string).collect::<Vec<_>>()}),
         );
-        component
-            .trace(json!({"event":"invoice_cancellation_acknowledged","deposit":invoice["id"]}));
+        failed.insert(id(invoice), Instant::now());
+        first.get_or_insert(error);
     }
+    first.map_or(Ok(()), Err)
+}
+
+async fn cancel_halted_invoice(
+    store: &Arc<Store>,
+    component: &Component,
+    rail: &Rail,
+    p: &Parameters,
+    sightings: Option<&mut Sightings>,
+    invoice: &Value,
+) -> Result<()> {
+    // OPS-12 (ADR-0059): a lost reply leaves the flag unset, so the next pass or the next
+    // process repeats this same request, naming the same invoice. A cancelled invoice stays
+    // cancelled and a settled one answers with its payment, so the repeat changes nothing.
+    let reply = {
+        let _call = component.external(crate::store::ExternalKind::Rail)?;
+        rail.cancel(invoice).await?
+    };
+    if reply["cancelled"] != true {
+        // LDG-20: a settlement that won the cancel race is already known
+        // to the rail. Handle it even if expiry passed during cancellation.
+        if let Some(observation) = reply.get("settlement") {
+            ensure!(
+                observation["rail"] == "lightning"
+                    && observation["destination"] == invoice["invoice"]
+                    && observation["settled"] == true
+                    && observation["preimage_known"] == true,
+                "cancel returned a settlement for the wrong invoice or without finality"
+            );
+            observe(component, store, p, observation, sightings).await;
+        } else {
+            component
+                .trace(json!({"event":"invoice_cancellation_pending","deposit":invoice["id"]}));
+        }
+        return Ok(());
+    }
+    let mut tx = component.begin().await?;
+    tx.rows("UPDATE provisiond.deposits SET lightning_cancelled=true WHERE id=$1::text::uuid AND NOT lightning_cancelled RETURNING id",&[&invoice["id"].as_str()]).await?;
+    ensure!(
+        component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
+        "invoice cancellation flag unacknowledged"
+    );
+    component.trace(json!({"event":"invoice_cancellation_acknowledged","deposit":invoice["id"]}));
     Ok(())
 }
 

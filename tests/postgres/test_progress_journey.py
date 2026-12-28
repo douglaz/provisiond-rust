@@ -1,5 +1,5 @@
-"""STO-55, PRV-51, OPS-48 (D-142): unpaid pay-first orders stop no other work, and a cancellation that did
-not finish is reported. Real PostgreSQL, with the loopback provider, rail and pay-first fixtures."""
+"""STO-55, OPS-48, LDG-20, STO-54 (D-142): one order, machine, invoice or payment that cannot go on stops
+no other. Real PostgreSQL, with the loopback provider, rail and pay-first fixtures."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -14,8 +14,9 @@ from test_cleanup_journey import alarms
 from test_lnvps_journey import iteration_only, journey_database, simulated_invoice
 from w4_regressions import funded
 from w6 import deletion, operation_state, operator, proof
-from w7 import seed_cleanup
-from workflow import Workflow
+from w6_subjects import refused
+from w7 import new_incident, record, seed_cleanup
+from workflow import Workflow, http
 
 HOUR = 3600
 NAME = 'cancellation_unfinished'
@@ -119,6 +120,11 @@ def journey(kind):
             assert h.cleanup()
 
 
+def control(w, **value):
+    """Set the rail simulator's faults."""
+    http(w.h.ports[6], 'POST', '/control', value)
+
+
 def queue_state(w, op):
     return json.loads(w.h.sql(f"""SELECT jsonb_build_array(status,claim_number,revision)
         FROM provisiond.operations WHERE id='{op}'"""))
@@ -193,6 +199,31 @@ class ProgressTests(unittest.TestCase):
                 DELETE FROM provisiond.provider_accounts WHERE account='{LNVPS}'""")
             w.start_engine(dict(PROVISIOND_WORKERS='1'))
 
+    def test_refused_cancellation_keeps_no_other_invoice_payable(self):
+        with journey(lambda h: Workflow(h, default_build=True)) as w:
+            tenant = funded(w, 'halted-invoices')
+            deposits = [w.request('POST', '/v1/deposits', {'amount_sats': 60}, tenant, f'halted-{n}') for n in range(3)]
+            stuck, *others = deposits
+
+            def cancelled(deposit):
+                return w.request('GET', '/v1/deposits/' + deposit['id'], tenant=tenant)['lightning']['cancelled']
+
+            # The rail refuses the invoice that the pass takes first.
+            control(w, cancel_refused=stuck['lightning']['invoice'])
+            w.h.sql('UPDATE provisiond.funding_health SET solvency_halt=true')
+            for deposit in others:
+                eventually(lambda: cancelled(deposit))
+            self.assertFalse(cancelled(stuck))
+            failures = [e['deposit'] for e in w.events('api', 'invoice_cancellation_failed')]
+            self.assertEqual(set(failures), {stuck['id']})
+            # The pass is still a failed one, and it is repeated.
+            pending = lambda: len([e for e in w.events('api', 'invoice_cancellation_pending') if 'deposit' not in e])
+            seen = pending()
+            eventually(lambda: pending() >= seen + 2 and seen)
+            control(w, cancel_refused=None)
+            eventually(lambda: cancelled(stuck))
+            w.h.sql('UPDATE provisiond.funding_health SET solvency_halt=false')
+
     def test_unfinished_cancellation_alarms_once(self):
         with journey(lambda h: Workflow(h, default_build=True, operator=True)) as w:
             w.start_engine()
@@ -247,3 +278,49 @@ class ProgressTests(unittest.TestCase):
             w.wait_status(retry('retry-cancellation-again'), 'succeeded')
             eventually(lambda: w.h.sql(f"SELECT count(*) FROM provisiond.alarm_episodes WHERE name='{NAME}'") == '0')
             self.assertEqual([a['details']['operation'] for a in alarms(w, NAME)], [failed, unknown])
+
+    def test_recovery_passes_over_only_what_can_never_be_credited(self):
+        with journey(lambda h: Workflow(h, default_build=True, operator=True)) as w:
+            tenant = funded(w, 'recovered')
+            stored, later, good = (w.request('POST', '/v1/deposits', {'amount_sats': 60}, tenant, 'recovered-' + name)
+                                   for name in ('stored', 'later', 'good'))
+
+            def credited(deposit):
+                return w.h.sql(f"""SELECT COALESCE(string_agg(amount_sats::text,',' ORDER BY amount_sats),'')
+                    FROM provisiond.payments WHERE deposit_id='{deposit['id']}'""")
+
+            def output(deposit, number, sats, confirmations=2):
+                value = dict(rail='onchain', destination=deposit and deposit['onchain']['address'],
+                             txid=f'{number:064x}', vout=0, confirmations=confirmations, amount_sats=sats,
+                             settled_at=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+                self.assertEqual(w.settlement(value)[1], {'ok': True})
+
+            output(stored, 1, 40)
+            eventually(lambda: credited(stored) == '40')
+            w.stop_api()
+            output(stored, 1, 41)
+            output(stored, 2, 0)
+            output(None, 3, 50)
+            output(later, 4, 42, confirmations=1)
+            output(good, 5, 46)
+            incident = new_incident(w, api=False)
+            w.stop_engine()
+            # The store refuses the payment that can be credited: the API stays closed.
+            with refused(w, 'payments', 'INSERT', 'deposit_id', good['id'], code='53100'):
+                with self.assertRaisesRegex(AssertionError, 'current API startup failed before readiness'):
+                    w.launch_api()
+                self.assertEqual((record(w)['steps_completed'], credited(good)), (2, ''))
+            w.launch_api()
+            self.assertEqual(record(w)['steps_completed'], 3)
+            self.assertEqual([credited(d) for d in (stored, later, good)], ['40', '', '46'])
+            lines = [json.loads(line) for line in w.api.error.read_text().splitlines() if line.startswith('{')]
+            passed = [a['details'] for a in lines if a.get('name') == 'subject_skipped']
+            self.assertEqual([(d['pass'], d['incident'], d['subject'], d['rail']) for d in passed],
+                             [('recovery_replay', incident, stored['id'], 'onchain')] * 2)
+            self.assertEqual([d['error'].split(':')[0] for d in passed],
+                             ['payment identity conflict', 'invalid rail settlement'])
+            self.assertEqual(len(w.events('api', 'recovery_unbound_rail_observation')), 2, 'one for each start')
+            self.assertEqual({e['deposit'] for e in w.events('api', 'recovery_observation_not_final')}, {later['id']})
+            # What was not final then is credited once it is.
+            output(later, 4, 42)
+            eventually(lambda: credited(later) == '42')

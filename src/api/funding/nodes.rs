@@ -587,6 +587,7 @@ pub(super) async fn watch(
         gap: 0,
         reopen: Instant::now(),
     };
+    let mut uncancelled = super::Uncancelled::new();
     let pending = |event: &str, error: anyhow::Error| {
         component.trace(json!({"event":event,
             "error_contexts":error.chain().take(3).map(ToString::to_string).collect::<Vec<_>>()}));
@@ -606,7 +607,7 @@ pub(super) async fn watch(
                 {
                     pending("holdings_publication_pending", error);
                 }
-                if let Err(error) = super::cancel_halted_invoices(&store, &component, &rail, &p, None).await {
+                if let Err(error) = super::cancel_halted_invoices(&store, &component, &rail, &p, None, &mut uncancelled).await {
                     pending("invoice_cancellation_pending", error);
                 }
                 if let Err(error) = watcher.chain().await {

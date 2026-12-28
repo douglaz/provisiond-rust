@@ -9003,3 +9003,15 @@ and the engine, and a separate payer's folder.
   it fails before the next check. The one attempt stays deliberate; nothing is repeated by itself.
 - **A deletion that never left the host is unchanged.** OPS-11, CNF-31b and CNF-323 leave it to the operator even
   when the driver reports `accepted: false` (`pvr-7ykb`). It is now at least heard of when the system asked for it.
+- **An invoice that cannot be cancelled keeps no other one payable (LDG-20).** During a halt the pass over the open invoices
+  ended at the first error and began with the same invoice again. It now goes on, traces `invoice_cancellation_failed` with
+  the deposit, and returns the first error at the end, so the pass still counts as failed and is repeated. A call to a node
+  that hangs takes seconds, and the watcher also has payments to credit. So once an invoice has failed, a pass begins no
+  cancellation later than two seconds after its start, and the next pass takes the failed ones last.
+- **Recovery passes over a payment that can never be credited (STO-54(3)).** One such observation kept the customer API
+  closed at every start. An observation that names no deposit is traced, as before, now also when it names no
+  destination at all. One for a known deposit is passed over with a `subject_skipped` alarm only when no later attempt
+  could end differently: its identity, amount or time is not valid, or its reference is stored for another deposit, rail
+  or amount (payments are never changed). One that is not final yet is traced and left to the watcher, which credits it once
+  it is. **Every other error still stops recovery**: a store that fails, and anything not known to be permanent.
+- **The ordinary watcher keeps its rule** for a reference that conflicts: it traces it as pending and asks again.
