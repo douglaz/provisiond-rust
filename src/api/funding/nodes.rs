@@ -635,7 +635,6 @@ pub(super) async fn watch(
 mod tests {
     use super::*;
     use crate::http::exact;
-    use serde_json::value::RawValue;
 
     /// WIR-14, SEC-48: the instant is read from a regtest invoice only.
     #[test]
@@ -662,7 +661,7 @@ mod tests {
         ] {
             let text = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
             let reply = format!(r#"{{"result":[{{"amount": {text}, "vout": 7}}]}}"#);
-            let reply = exact(&RawValue::from_string(reply).unwrap()).unwrap();
+            let reply = exact(reply.as_bytes()).unwrap();
             assert_eq!(reply, json!({"result":[{"amount":text, "vout":7}]}));
             assert_eq!(satoshis(&reply["result"][0]["amount"]).unwrap(), sats);
         }
@@ -676,6 +675,8 @@ mod tests {
         ] {
             assert!(satoshis(&json!(text)).is_err(), "{text}");
         }
+        let nested = |depth| exact(["[".repeat(depth), "]".repeat(depth)].concat().as_bytes());
+        assert!(nested(100).is_ok() && nested(200).is_err());
     }
 
     /// LDG-21/48: only a settled invoice is a payment, and its preimage goes no further.
