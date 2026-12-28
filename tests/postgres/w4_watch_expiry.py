@@ -44,6 +44,10 @@ def watch_expiry(w):
                     payment_hash=payment_hash, settled=True, preimage_known=True, amount_sats=amount,
                     settled_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
 
+    def closing(request, deposit):
+        """LDG-51/57 (D-138): the one read of this process's own invoice after its expiry."""
+        return request['watch'] == {'lightning': [deposit['lightning']['invoice']], 'onchain': []}
+
     def polls(after, deposits, observations, follow=()):
         expected = dict(lightning=sorted(d['lightning']['invoice'] for d in deposits),
                         onchain=sorted(d['onchain']['address'] for d in deposits))
@@ -213,12 +217,14 @@ def watch_expiry(w):
             gate.release()
         eventually(lambda: len(w.events('api', 'rail_credit_retry_pending')) > before_errors)
         try:
-            w.processed(observation, True)
+            # The retry of a Lightning sighting works from the stored fields, so its digest is not the rail's.
+            eventually(lambda: h.sql(f"SELECT count(*) FROM provisiond.payments WHERE deposit_id='{deposit['id']}'") == '1')
         except AssertionError as error:
             raise AssertionError('LDG-51: retry the first refused sighting after expiry') from error
         assert api is w.api and api.poll() is None
         requests = [r for r in trace_events(requests_log) if r['sequence'] > after]
-        assert requests and all(r['watch'] == {'lightning': [], 'onchain': []} for r in requests)
+        assert requests and sum(closing(r, deposit) for r in requests) <= 1
+        assert all(r['watch'] == {'lightning': [], 'onchain': []} for r in requests if not closing(r, deposit))
         if rail == 'onchain':
             assert any(r['follow_onchain'] == [reference] for r in requests)
         credits.append((deposit['id'], amount))
@@ -309,11 +315,12 @@ def watch_expiry(w):
     # LDG-20: let a settlement win once the cancellation query selected the
     # invoice, then expire the deposit before the cancellation call goes out.
     racing = mint('watch-cancel-race')
+    eventually(lambda: any(racing['lightning']['invoice'] in r['watch']['lightning'] for r in trace_events(requests_log)))
     settled = invoice_payment(racing, 100)
     held_before = len(w.events('api', 'funding_held'))
     hold.touch()
     eventually(lambda: len(w.events('api', 'funding_held')) > held_before)
-    predicate = "SELECT COALESCE(jsonb_agg(jsonb_build_object('id',d.id,'invoice',d.invoice)"
+    predicate = "SELECT COALESCE(jsonb_agg(jsonb_build_object('id',d.id,'invoice',d.invoice"
     gate = h.proxy.arm(predicate, 'execute_reply')
     try:
         h.sql('UPDATE provisiond.funding_health SET solvency_halt=true')
@@ -330,6 +337,7 @@ def watch_expiry(w):
         w.processed(settled, True)
     except AssertionError as error:
         raise AssertionError('LDG-20: a Lightning settlement that won cancellation must be credited') from error
+    eventually(lambda: any(closing(r, racing) for r in trace_events(requests_log)))
     polls(trace_events(requests_log)[-1]['sequence'], [], [])
     credits.append((racing['id'], 100))
     money(credits)

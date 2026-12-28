@@ -464,13 +464,21 @@ def pause_dispatch(w,p):
 
 def periodic_held(w,p):
     """With hold-resolution-sweep set before the start and hold-reconciliation-record set, wait until
-    neither the sweep nor any account's pass can begin a transaction."""
+    neither the sweep, nor the cancellations, nor any account's pass can begin a transaction."""
     from harness import eventually
-    eventually(lambda:any(e['hold']=='hold-resolution-sweep' for e in events(p,'test_held')))
+    eventually(lambda:{'operations','cancellations'}<={e['subject'] for e in events(p,'test_held') if e['hold']=='hold-resolution-sweep'})
     accounts=set(w.h.sql('SELECT account FROM provisiond.provider_accounts').splitlines())
     held=eventually(lambda:(rows:=events(p,'reconciliation_evidence_held')) and accounts<={e['subject'] for e in rows} and rows)
     assert all(e['checkout_held'] is False for e in held)
     return held
+
+
+def began(w,marker):
+    """The sessions that sent a BEGIN after the marker, and the ones of them left out: the API works beside the
+    program under test, through the same proxy, and names each session it admits. Any other session counts."""
+    sent=[e['session'] for e in w.h.events[marker:] if e['event']=='bytes_transmitted' and e.get('query','').startswith('BEGIN')]
+    api={e['session'] for e in events(w.api,'session_admitted')}
+    return [s for s in sent if s not in api],[s for s in sent if s in api]
 
 
 def stop_record(w):
@@ -508,7 +516,10 @@ def stop_record(w):
                 gate.release();reaped(w,p)
                 assert w.status(op)=='succeeded'
                 assert snapshot(w,op)['operation']['error'] is None
-                assert any(e.get('operation')==op and e.get('landed') for e in events(p,'settlement_finished'))
+                # The result is published before the settling task writes its line, so the program may end
+                # without the line. It ends for this reason only after it has seen the record land.
+                finished=[e['landed'] for e in events(p,'settlement_finished') if e.get('operation')==op]
+                assert finished==[True] or not finished and 'fixture stop recorded' in p.error.read_text(), finished
                 h.event('w5_first_stop_after_return',operation=op,final_outcome='succeeded',cut_off=False,record=original,engine_exit=p.returncode)
             else:
                 marker=len(h.events);started=len(events(p,'stop_record_started'))
@@ -519,7 +530,7 @@ def stop_record(w):
                 h.event('w5_later_stop_arbitration_observed',operation=op,arm=arm,original=original,after=later[-1])
                 assert later[-1]['record']==original and later[-1]['fatal'] and 'later stop' in (later[-1]['error'] or ''), 'OPS-21 later stop arbitration must preserve original absolute deadline'
                 assert len(events(p,'stop_record_started'))==started
-                assert not any(e['event']=='bytes_transmitted' and e.get('query','').startswith('BEGIN') for e in h.events[marker:])
+                assert not began(w,marker)[0]
                 h.event('w5_later_stop_activated',operation=op,arm=arm,session=connection['pid'],original_record=start[0],record_state=original,record_count=started,no_transaction_after_later_stop=True,engine_exit=p.returncode)
         finally:
             if gate:gate.release()
@@ -556,7 +567,7 @@ def generation_record(w):
         assert refused, 'OPS-50 stale generation record must refuse without retry'
         assert not events(p,'whole_transaction_retry')
         # No business entry follows the refused first statement; ROLLBACK is allowed.
-        assert not any(e['event']=='bytes_transmitted' and e.get('query','').startswith('BEGIN') for e in h.events[marker:])
+        assert not began(w,marker)[0]
     finally:
         if gate:gate.release()
         for path in (hold,sweep_hold,w.control/'hold-dispatch',w.control/'stop-operation'):
@@ -977,16 +988,29 @@ CASES.append('w5_claim_precommit')
 SCENARIOS['w5_claim_precommit']=claim_precommit
 
 
+BACKOFF_TRIES=8
+
+
 def backoff_budget(w):
-    """OPS-49 supplemental real-runtime probe: backoff cannot buy another attempt."""
-    import json
-    import time
+    """OPS-49 supplemental real-runtime probe: backoff cannot buy another attempt.
+
+    The connection must be lost in the last 10 ms of the retry bound. A try that misses this window, on a
+    busy machine for instance, shows nothing: it is recorded, and a fresh operation tries again."""
     from core import core_probe
-    h=w.h;t,body,op=admit(w,'w5-backoff-budget')
+    h=w.h
     h.run(['cargo','build','--example','core-probe','--features','store-test-hooks','--locked'],timeout=120)
     executable=h.target/'debug/examples/core-probe'
     h.event('workflow_binary_started',component='core-probe',case=w.case,**w.build_identity(executable,['store-test-hooks']))
-    p=core_probe(h);p.command('engine_start');claim=p.command('claim')['value']
+    activated=any(backoff_try(w,core_probe(h),attempt) for attempt in range(1,BACKOFF_TRIES+1))
+    assert activated, 'backoff exhaustion boundary did not activate'
+
+
+def backoff_try(w,p,attempt):
+    """Whether this try landed in the window. If it did, every assertion of the case has held."""
+    import json
+    import time
+    h=w.h;t,body,op=admit(w,f'w5-backoff-budget-{attempt}')
+    p.command('engine_start');claim=p.command('claim')['value']
     assert claim['id']==op
     gate=h.proxy.arm('BEGIN READ WRITE','send')
     try:
@@ -995,25 +1019,35 @@ def backoff_budget(w):
         connection=gate.wait()
         # Hold an idle physical session before BEGIN, so the independent idle-
         # transaction timeout cannot supply this failure. The actual retry trace
-        # below must prove activation in the final backoff window, or fail.
-        time.sleep(1.993)
+        # below must prove activation in the final backoff window, or the try does not count.
+        # The wait counts from the statement and not from this thread's turn after it.
+        until=gate.activated_at+1.991
+        time.sleep(max(0,until-.004-time.monotonic()))
+        while time.monotonic()<until:pass
         h.proxy.close_connection(connection,'w5_backoff_last_window');gate.release()
+        held=round((time.monotonic()-gate.activated_at)*1000)
         from harness import eventually
         eventually(lambda:p.p.poll() is not None or any(e.get('event')=='result' and e.get('command')=='defer' for e in p.events))
         result=next((e for e in p.events if e.get('event')=='result' and e.get('command')=='defer'),None)
         fatal=any(e.get('event')=='engine_fatal' and 'store retry exhausted' in e.get('reason','') for e in p.events)
         p.expected_status=71 if fatal else 0;p.finish()
         retries=[e for e in p.events if e.get('event')=='whole_transaction_retry']
-        assert len(retries)==1 and 1990<=retries[0]['spent_ms']<2000, 'backoff exhaustion boundary did not activate'
-        begins=[e for e in h.events[marker:] if e['event']=='bytes_transmitted' and e.get('query')=='BEGIN READ WRITE']
-        h.event('w5_backoff_budget_observed',operation=op,spent_before_backoff_ms=retries[0]['spent_ms'],backoff_ms=10,
-                retry_bound_ms=2000,new_begin_after_backoff=len(begins),result=result,probe_exit=p.p.returncode,fatal_exhaustion=fatal)
-        assert not begins and fatal and p.p.returncode==71, 'OPS-49 backoff exhaustion must forbid another transaction'
+        landed=len(retries)==1 and 1990<=retries[0]['spent_ms']<2000
+        h.event('w5_backoff_try',operation=op,attempt=attempt,landed=landed,spent_ms=[e['spent_ms'] for e in retries],held_ms=held,fatal=fatal)
+        if landed:backoff_forbids(w,p,op,marker,retries[0]['spent_ms'],result,fatal)
     finally:
         gate.release()
     successor(w,op,'failed')
     assert not orders(w,op)
-    trace(w,op,'backoff crosses original retry bound',supplemental_runtime_probe=True)
+    if landed:trace(w,op,'backoff crosses original retry bound',supplemental_runtime_probe=True)
+    return landed
+
+
+def backoff_forbids(w,p,op,marker,spent,result,fatal):
+    begins,api=began(w,marker)
+    w.h.event('w5_backoff_budget_observed',operation=op,spent_before_backoff_ms=spent,backoff_ms=10,
+            retry_bound_ms=2000,new_begin_after_backoff=len(begins),counted_sessions=begins,api_sessions_left_out=api,result=result,probe_exit=p.p.returncode,fatal_exhaustion=fatal)
+    assert not begins and fatal and p.p.returncode==71, 'OPS-49 backoff exhaustion must forbid another transaction'
 
 
 CASES.append('w5_backoff_budget')
@@ -1046,7 +1080,7 @@ def generation_after_lost_record(w):
         assert new!=old
         marker=len(h.events);repeat.release();reaped(w,p)
         assert events(p,'engine_superseded') and snapshot(w,op)==committed
-        assert not any(e['event']=='bytes_transmitted' and e.get('query','').startswith('BEGIN') for e in h.events[marker:])
+        assert not began(w,marker)[0]
         h.event('w5_generation_after_lost_commit',operation=op,committed_session=pid,refused_session=refused['pid'],old_generation=old,new_generation=new,
                 prior_record_committed=True,prior_application_acknowledgement=False,whole_retries=1,engine_exit=p.returncode,unchanged_rows=committed)
     finally:

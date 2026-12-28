@@ -307,14 +307,17 @@ impl Nodes {
     }
 
     /// LDG-53: three totals, each a read. What the node holds in outgoing payments that are still
-    /// open is its encumbered part. The node's own on-chain wallet is held as well (SEC-48).
+    /// open is its encumbered part: LND has taken it from the local balance and reports it as the
+    /// other side's unsettled balance. Its own unsettled balance is incoming payments that can
+    /// still fail, so nothing of that is held. The node's own on-chain wallet is held as well (SEC-48).
     pub(super) async fn holdings(&self, depth: i64) -> (Result<Value>, Result<Value>) {
         let channels = async {
             let reply = self.lnd("GET", "/v1/balance/channels", None).await?;
             let reply = reply.context("the Lightning node refused the channel balance")?;
-            let open = whole(&reply["unsettled_local_balance"]["sat"])?;
-            let local = whole(&reply["local_balance"]["sat"])?;
-            Ok(json!({"local_sats":local + open, "encumbered_sats":open}))
+            let outgoing = whole(&reply["unsettled_remote_balance"]["msat"])?;
+            let local = whole(&reply["local_balance"]["msat"])?;
+            let total = local.checked_add(outgoing).context("balance")? / 1000;
+            Ok(json!({"local_sats":total, "encumbered_sats":total - local / 1000}))
         };
         let wallet = async {
             let target = format!("/v1/balance/blockchain?min_confs={depth}");

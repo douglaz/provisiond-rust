@@ -3,6 +3,7 @@ import concurrent.futures
 import hashlib
 from http.client import HTTPConnection
 import json
+import os
 import re
 from pathlib import Path
 import socket
@@ -24,7 +25,7 @@ PARAMETERS=dict(activation_sats=100,deposit_seconds=3600,finality_seconds=600,te
  destroyed_limit=100,operator_resolution_limit=100,operator_retry_limit=100,operator_keep_limit=100,
  operator_account_status_limit=100,operator_billing_limit=100,
  spend_limit=1000000,ceiling_seconds=3600,retention_seconds=86400,receipt_seconds=86400,
- listing_age_seconds=3600,listing_refresh_seconds=1800,account_sweep_seconds=1,rederivation_seconds=3600,rates=RATES,lightning_floor_sats=1,onchain_floor_sats=20,confirmation_depth=2)
+ listing_age_seconds=3600,listing_refresh_seconds=1800,solvency_check_age_seconds=86400,account_sweep_seconds=1,rederivation_seconds=3600,rates=RATES,lightning_floor_sats=1,onchain_floor_sats=20,confirmation_depth=2)
 
 
 def trace_events(path):
@@ -207,6 +208,10 @@ class Workflow:
             h.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) VALUES('%s',true,'%s')"%(account,json.dumps(d)))
             h.sql("INSERT INTO provisiond.offer_listings VALUES('%s','%s',clock_timestamp())"%(account,json.dumps([self.offer])))
         h.sql("INSERT INTO provisiond.rates VALUES('USD','%s',true)"%json.dumps(self.rate))
+        # LDG-40: a check has counted. Only a case that enables the check, or that needs an old one, moves it.
+        # The old build of the W7 controls has no such rule and no such column.
+        if os.environ.get('PROVISIOND_HARNESS_BUILD_VARIANT')!='candidate':
+            h.sql("UPDATE provisiond.funding_health SET solvency_checked_at=clock_timestamp()")
         self.provider=self.simulator('provider',5)
         self.rail=self.simulator('rail',6)
         if holdings_sats is not None:

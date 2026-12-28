@@ -537,8 +537,10 @@ class BillingJourneyTests(unittest.TestCase):
                 order=dict(vm_id='7'), invoice=dict(decoded=invoice),
                 resolution_read=dict(paid_seen=True, recorded_payment_seen=False, recorded_invoice_paid=False)))
             refused = plant_order(h, tenant, dict(order=dict(vm_id='9')))
-            # An episode committed by a pass that stopped before writing its line.
+            # An episode committed by a pass that stopped before writing its line. The lock waits for a pass
+            # that has read the conditions already: it would see the episode without its condition.
             h.sql(f"""BEGIN;
+                LOCK TABLE provisiond.pay_first_decisions;
                 INSERT INTO provisiond.pay_first_decisions(operation_id,provider_account,decided_at,status,
                   reason,pilot) VALUES('{refused}','lab',clock_timestamp(),'refused','daily_ceiling',true);
                 INSERT INTO provisiond.alarm_episodes(name,subject) VALUES('spend_window_ceiling','{refused}');

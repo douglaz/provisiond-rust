@@ -173,6 +173,11 @@ impl Engine {
                 })
                 .collect();
             schedule.start(now, &ages);
+            // An account that left the configuration has no pass that could end its episode.
+            self.subjects_left(&component, "offers", |id| accounts.iter().any(|a| a == id))
+                .await?;
+            self.subjects_left(&component, "account", |id| d.catalog.contains_key(id))
+                .await?;
             component.trace(json!({"event":"offer_listing_refresh_started","accounts":accounts,
                 "interval_ms":schedule.interval.as_millis() as u64,"period_ms":schedule.period.as_millis() as u64,
                 "due_now":schedule.due(now)}));
@@ -183,22 +188,24 @@ impl Engine {
                 schedule.attempted(&account, Instant::now());
                 continue;
             };
+            let refresh = self.refresh_account(&component, d, &account, descriptor);
             let at = self
-                .refresh_account(&component, d, &account, descriptor)
+                .subject(&component, "offers", &account, refresh)
                 .await?;
-            schedule.attempted(&account, at);
+            schedule.attempted(&account, at.unwrap_or_else(Instant::now));
         }
         Ok(())
     }
     /// One account: the stop check, the driver read and the publication. Returns the instant
-    /// the read was dispatched, or decided against for the authentication stop.
+    /// the read was dispatched, or decided against for the authentication stop, and whether the
+    /// account's listing is now as it should be.
     async fn refresh_account(
         &self,
         component: &Component,
         d: &Dispatcher,
         account: &str,
         descriptor: &Value,
-    ) -> Result<Instant> {
+    ) -> Result<(Instant, bool)> {
         // PRV-41: the credential stop and the committed status row come before the read. A
         // terminated account (write-once, 05-persistence.md) is not read either. No transaction or
         // checkout is held across the call (the component's external permit refuses one).
@@ -222,7 +229,7 @@ impl Engine {
                 "status":if stopped {"credentials_rejected"} else {"terminated"},
                 "scheduled_retry":false}),
             );
-            return Ok(Instant::now());
+            return Ok((Instant::now(), !stopped));
         };
         let offers = match result {
             Ok(offers) if offers.is_array() => offers,
@@ -231,14 +238,18 @@ impl Engine {
                     json!({"event":"offer_listing_read_failed","provider_account":account,
                     "kind":"invalid_reply","row_unchanged":true}),
                 );
-                return Ok(dispatched);
+                return Ok((dispatched, false));
             }
             Err(error) => {
                 component.trace(
                     json!({"event":"offer_listing_read_failed","provider_account":account,
                     "kind":error.0["kind"],"retryable":error.0["retryable"],"row_unchanged":true}),
                 );
-                return Ok(dispatched);
+                // The provider repeats what it sent: the operator hears of it, once.
+                if crate::engine::provider::was_unreadable(&error) {
+                    return Err(error.into());
+                }
+                return Ok((dispatched, false));
             }
         };
         let stamp = read_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
@@ -255,7 +266,7 @@ impl Engine {
             .await?;
         component.trace(json!({"event":if published {"offer_listing_published"} else {"offer_listing_not_replaced"},
             "provider_account":account,"read_at":read_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),"offers":count}));
-        Ok(dispatched)
+        Ok((dispatched, true))
     }
 }
 
@@ -297,6 +308,7 @@ mod tests {
             ("receipt_seconds", 86400),
             ("listing_age_seconds", 3600),
             ("listing_refresh_seconds", 1800),
+            ("solvency_check_age_seconds", 60),
             ("lightning_floor_sats", 1),
             ("onchain_floor_sats", 20),
             ("confirmation_depth", 2),

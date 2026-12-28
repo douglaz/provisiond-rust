@@ -674,7 +674,9 @@ impl Session {
         }
     }
     async fn query(&self, sql: &str) -> Result<Vec<SimpleQueryMessage>> {
-        ensure!(!self.tainted.load(Ordering::Acquire), "unusable session");
+        if self.tainted.load(Ordering::Acquire) {
+            return Err(Unusable("unusable session").into());
+        }
         // A caller that drops this future mid-call leaves a reply outstanding; the
         // guard closes the session so recycling rejects it.
         let mut in_flight = CloseUnlessFinished(Some(self));
@@ -885,6 +887,16 @@ impl std::fmt::Display for CheckoutRefused {
 }
 impl std::error::Error for CheckoutRefused {}
 
+/// STO-7: the session or transaction can run no statement any more.
+#[derive(Debug)]
+struct Unusable(&'static str);
+impl std::fmt::Display for Unusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Unusable {}
+
 /// STO-7: pre-COMMIT cancellation or failure closes the physical session before
 /// another checkout can use it. This guard never sends a PostgreSQL cancel packet.
 pub struct Transaction {
@@ -951,6 +963,19 @@ pub fn sqlstate(error: &anyhow::Error) -> Option<&str> {
         .code()
         .map(tokio_postgres::error::SqlState::code)
 }
+/// OPS-49: whether the store could not do its work, so that the same transaction may succeed later.
+/// SQL classes 22 and 23 refuse the data they were given, and refuse it again. An error that never
+/// came from the store is no fault of it either.
+pub(crate) fn is_fault(error: &anyhow::Error) -> bool {
+    if let Some(error) = error.downcast_ref::<tokio_postgres::Error>() {
+        return !error
+            .code()
+            .is_some_and(|code| code.code().starts_with("22") || code.code().starts_with("23"));
+    }
+    error.is::<tokio::time::error::Elapsed>()
+        || error.is::<Unusable>()
+        || error.is::<CheckoutRefused>()
+}
 fn next_transaction() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -958,6 +983,12 @@ fn next_transaction() -> u64 {
 impl Transaction {
     pub(crate) fn identity(&self) -> u64 {
         self.id
+    }
+    fn usable(&self) -> Result<()> {
+        if self.failed {
+            return Err(Unusable("transaction has a failed/cancelled statement").into());
+        }
+        Ok(())
     }
     pub fn trace(&self, value: Value) {
         (self.checkout.as_ref().expect("live transaction").trace)(value);
@@ -973,9 +1004,12 @@ impl Transaction {
     }
     #[cfg(feature = "store-test-hooks")]
     async fn execute_internal(&mut self, statement: &str) -> Result<u64> {
-        ensure!(!self.failed, "transaction has a failed/cancelled statement");
+        self.usable()?;
         self.failed = true;
-        let session = self.checkout.as_ref().context("transaction consumed")?;
+        let session = self
+            .checkout
+            .as_ref()
+            .ok_or(Unusable("transaction consumed"))?;
         let mut in_flight = CloseUnlessFinished(if test_defect("execute_cancel") {
             None
         } else {
@@ -1017,7 +1051,7 @@ impl Transaction {
     pub async fn test_scalar(&self, sql: &str) -> Result<String> {
         self.checkout
             .as_ref()
-            .context("transaction consumed")?
+            .ok_or(Unusable("transaction consumed"))?
             .scalar(sql)
             .await
     }
@@ -1028,7 +1062,7 @@ impl Transaction {
     pub async fn rollback(mut self) -> Result<()> {
         self.checkout
             .as_ref()
-            .context("transaction consumed")?
+            .ok_or(Unusable("transaction consumed"))?
             .query(&format!("ROLLBACK /* store transaction {} */", self.id))
             .await?;
         let session = self.checkout.as_ref().expect("checkout");
@@ -1165,7 +1199,7 @@ impl Transaction {
         let bound = self
             .checkout
             .as_ref()
-            .context("transaction consumed")?
+            .ok_or(Unusable("transaction consumed"))?
             .settings
             .call_bound;
         self.rows_bound(sql, params, bound).await
@@ -1176,9 +1210,12 @@ impl Transaction {
         params: &[Param<'_>],
         bound: Duration,
     ) -> Result<Vec<tokio_postgres::Row>> {
-        ensure!(!self.failed, "transaction has a failed/cancelled statement");
+        self.usable()?;
         self.failed = true;
-        let session = self.checkout.as_ref().context("transaction consumed")?;
+        let session = self
+            .checkout
+            .as_ref()
+            .ok_or(Unusable("transaction consumed"))?;
         let mut in_flight = CloseUnlessFinished(Some(session));
         let outcome = tokio::time::timeout(bound, session.client.query(sql, params)).await;
         in_flight.0 = None;
@@ -1207,11 +1244,11 @@ impl Transaction {
         .await
     }
     pub(crate) async fn batch(&mut self, sql: &str) -> Result<()> {
-        ensure!(!self.failed, "transaction has a failed/cancelled statement");
+        self.usable()?;
         self.failed = true;
         self.checkout
             .as_ref()
-            .context("transaction consumed")?
+            .ok_or(Unusable("transaction consumed"))?
             .query(sql)
             .await?;
         self.failed = false;

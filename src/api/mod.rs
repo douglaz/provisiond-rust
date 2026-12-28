@@ -85,6 +85,12 @@ struct State {
     operators: Option<operator::Authority>,
     rail: Arc<funding::Rail>,
 }
+impl State {
+    /// A panic inside one of these locks fails every later request that takes it.
+    fn poisoned(&self) -> bool {
+        self.sources.is_poisoned() || self.rates.is_poisoned() || self.admission.poisoned()
+    }
+}
 /// WIR-10a: the closed values of an operation view that a list may be filtered by.
 const STATUSES: [&str; 5] = [
     "queued",
@@ -711,22 +717,23 @@ impl State {
         }
         Ok(())
     }
-    /// LDG-20, API-34: the latest instant a deposit minted now may expire, or why there is none.
+    /// LDG-20/40, API-34: the latest instant a deposit minted now may expire, or why there is none.
     async fn deposit_expiry(
         &self,
         tx: &mut Transaction,
         tenant: &str,
         status: &str,
     ) -> Result<i64> {
-        let halted: bool = tx
+        let health = tx
             .rows(
-                "SELECT solvency_halt FROM provisiond.funding_health WHERE singleton",
-                &[],
+                "SELECT halted,stale FROM provisiond.solvency_verdict($1)",
+                &[&self.p.n("solvency_check_age_seconds")],
             )
-            .await?[0]
-            .get(0);
-        if halted {
-            return Err(gate("solvency").into());
+            .await?;
+        for (column, name) in [(0, "solvency"), (1, "solvency_check_stale")] {
+            if health[0].get(column) {
+                return Err(gate(name).into());
+            }
         }
         let mut expiry = auth::now() + self.p.n("deposit_seconds");
         if status == "pending" {
@@ -922,6 +929,9 @@ impl State {
         }
         if snapshot["solvency"] == true || snapshot["ledger_valid"] != true {
             refusals.push(gate("solvency"));
+        }
+        if snapshot["check_stale"] != false {
+            refusals.push(gate("solvency_check_stale"));
         }
         if !rate {
             refusals.push(gate("rate_unavailable"));
@@ -1319,7 +1329,8 @@ fn decode_query(s: &str) -> Option<String> {
             other => other,
         });
     }
-    String::from_utf8(value).ok()
+    // D-138: as in a body, the store cannot hold U+0000.
+    String::from_utf8(value).ok().filter(|v| !v.contains('\0'))
 }
 /// D-119: how long the API waits for its traced lines to be written before it accepts a
 /// connection or sends a reply. An output that stalls delays each by this much and no longer.
@@ -1467,18 +1478,22 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
                     return task_stopped("settlement sighting retry", result);
                 }
                 Some(result) = requests.join_next(), if !requests.is_empty() => {
-                    ensure!(result.is_ok(), "API request task panicked");
+                    if result.is_err() {
+                        // D-138: a panic is that request's alone, unless it left shared state
+                        // half changed.
+                        trace(json!({"event":"api_request_task_failed"}));
+                        ensure!(!state.poisoned(), "API request task panicked in shared state");
+                    }
                 }
-                accepted = listener.accept() => {
-                    let (socket, peer) = accepted?;
+                (socket, peer) = accepted(&listener, &trace) => {
                     let state = state.clone();
                     requests.spawn(async move {
                         // Caller disconnects carry no secret diagnostic.
                         let _ = connection(socket, peer, state, false).await;
                     });
                 }
-                accepted = async {match &operator_listener {Some(listener)=>listener.accept().await,None=>std::future::pending().await}} => {
-                    let (socket,peer)=accepted?;let state=state.clone();
+                (socket, peer) = async {match &operator_listener {Some(listener)=>accepted(listener, &trace).await,None=>std::future::pending().await}} => {
+                    let state=state.clone();
                     requests.spawn(async move {let _=connection(socket,peer,state,true).await;});
                 }
             }
@@ -1534,6 +1549,19 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     trace(json!({"event":"api_tasks_finished","requests_drained":drained}));
     result
 }
+/// D-138: the next connection. A refused accept says nothing about the one after it: the caller
+/// left, or the process has no free descriptor until a request ends.
+async fn accepted(listener: &TcpListener, trace: &Trace) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                trace(json!({"event":"api_accept_failed","error":error.to_string()}));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
 fn task_stopped(
     name: &str,
     result: std::result::Result<Result<()>, tokio::task::JoinError>,
@@ -1559,6 +1587,12 @@ async fn connection(
     operator: bool,
 ) -> Result<()> {
     let r = tokio::time::timeout(Duration::from_secs(5), http::read(&mut socket)).await??;
+    #[cfg(feature = "store-test-hooks")]
+    if std::env::var("PROVISIOND_TEST_CONTROL").is_ok_and(|root| {
+        std::fs::remove_file(std::path::Path::new(&root).join("panic-request")).is_ok()
+    }) {
+        panic!("the test asked for it");
+    }
     // D-88: test-hook builds count the strict parses this request causes, the decision's included.
     #[cfg(feature = "store-test-hooks")]
     let parses = wire::PARSES.load(std::sync::atomic::Ordering::SeqCst);
@@ -1736,6 +1770,14 @@ fn lock_wait(error: &anyhow::Error) -> bool {
     matches!(crate::store::sqlstate(error), Some("55P03" | "40P01"))
 }
 
+/// STO-7/55 (D-70, D-93, D-138): a housekeeping pass that failed is tried again on the next tick.
+fn skipped(component: &crate::store::Component, stage: &str, error: &anyhow::Error) {
+    let contexts: Vec<_> = error.chain().take(2).map(ToString::to_string).collect();
+    component.trace(
+        json!({"event":"housekeeping_tick_skipped","stage":stage,"error_contexts":contexts}),
+    );
+}
+
 // API-34/42, STO-14/25: only expired pending credentials and settled request records.
 async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
     let component = store.component();
@@ -1746,7 +1788,7 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
             Ok(false) => {}
             Ok(true) => continue,
             Err(error) => {
-                component.trace(json!({"event":"housekeeping_tick_skipped","stage":"freeze_read","error_contexts":error.chain().take(2).map(ToString::to_string).collect::<Vec<_>>()}));
+                skipped(&component, "freeze_read", &error);
                 continue;
             }
         }
@@ -1756,7 +1798,7 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
         let work = match store.value(&probe, &[&p.n("retention_seconds")]).await {
             Ok(work) => work,
             Err(error) => {
-                component.trace(json!({"event":"housekeeping_tick_skipped","stage":"work_probe","error_contexts":error.chain().take(2).map(ToString::to_string).collect::<Vec<_>>()}));
+                skipped(&component, "work_probe", &error);
                 continue;
             }
         };
@@ -1766,7 +1808,7 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
         let mut tx = match component.begin().await {
             Ok(tx) => tx,
             Err(error) => {
-                component.trace(json!({"event":"housekeeping_tick_skipped","stage":"transaction_entry","error_contexts":error.chain().take(2).map(ToString::to_string).collect::<Vec<_>>()}));
+                skipped(&component, "transaction_entry", &error);
                 continue;
             }
         };
@@ -1805,20 +1847,33 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
         match pass {
             Ok(true) => {}
             Ok(false) => {
-                tx.rollback().await?;
+                if let Err(error) = tx.rollback().await {
+                    skipped(&component, "rollback", &error);
+                }
                 continue;
             }
-            Err(error) if lock_wait(&error) => {
-                component.trace(json!({"event":"housekeeping_tick_skipped","stage":"transaction_lock","error_contexts":error.chain().take(2).map(ToString::to_string).collect::<Vec<_>>()}));
+            Err(error) => {
+                let stage = if lock_wait(&error) {
+                    "transaction_lock"
+                } else {
+                    "transaction"
+                };
+                skipped(&component, stage, &error);
                 drop(tx);
                 continue;
             }
-            Err(error) => return Err(error),
         }
-        ensure!(
-            component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
-            "housekeeping unacknowledged"
-        );
+        // D-138: the pass only removes what is due, so the next one finds what a lost COMMIT left.
+        let committed = async {
+            ensure!(
+                component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
+                "housekeeping unacknowledged"
+            );
+            Ok(())
+        };
+        if let Err(error) = committed.await {
+            skipped(&component, "commit", &error);
+        }
     }
 }
 
@@ -1840,7 +1895,11 @@ mod query_tests {
             Some("a")
         );
         assert_eq!(query("/v1/machines?other=%", "state").unwrap(), None);
-        for target in ["/v1/machines?state=%", "/v1/machines?state=&state=%"] {
+        for target in [
+            "/v1/machines?state=%",
+            "/v1/machines?state=&state=%",
+            "/v1/machines?state=%00",
+        ] {
             assert!(query(target, "state").is_err(), "{target}");
         }
     }

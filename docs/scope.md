@@ -1,6 +1,6 @@
 # Scope
 
-Specification pin: `douglaz/provisiond@9180ff3eb8d281632e9e8c6c6366c1209203eff8` (see
+Specification pin: `douglaz/provisiond@e26e3106375662dbfdf58d01515249eb7cb25639` (see
 `spec-lock.json`). The pinned requirement bodies own every behavioural rule. This file records what
 this repository does and does not claim; it adds no requirement of its own.
 
@@ -8,15 +8,15 @@ this repository does and does not claim; it adds no requirement of its own.
 exposed as a public provisiond service, pointed at real provider accounts, or given real funds.
 
 The pinned specification allows one constrained pilot under
-[OVR-20](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/00-overview.md#L368).
-The [dedicated wallet option](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/00-overview.md#L440) and [small-cap profile](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/00-overview.md#L486) require hosted evidence,
+[OVR-20](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/00-overview.md#L368).
+The [dedicated wallet option](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/00-overview.md#L440) and [small-cap profile](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/00-overview.md#L486) require hosted evidence,
 separate approve-and-pay authority, a rehearsed stop and independent reconciliation and cleanup.
-The repository has no admission record or complete [CNF-374](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5081) evidence. Real provider access
+The repository has no admission record or complete [CNF-374](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md#L5143) evidence. Real provider access
 requires the owner's recorded go-ahead after admission and review.
 
-The API and engine apply [DOM-16](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/01-domain-model.md#L611) to the effective descriptor at startup. With
+The API and engine apply [DOM-16](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/01-domain-model.md#L611) to the effective descriptor at startup. With
 `allow_orders: false`, a new create for a listed offer is refused and a previously queued,
-unclaimed create stops at [OPS-43 step 3](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/03-operation-lifecycle.md#L904) as exercised for [CNF-55](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L397).
+unclaimed create stops at [OPS-43 step 3](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/03-operation-lifecycle.md#L904) as exercised for [CNF-55](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md#L404).
 Read, refresh and delete capabilities remain available for existing machines. Under OVR-20,
 a previously claimed create still counts against the pilot until its outcome is resolved.
 
@@ -26,11 +26,11 @@ transaction's start instant. The record survives retention and restart. An open 
 withholds payer handoff. LNVPS invoices carry a recovered signing key. Confirmed payment of
 a payable invoice establishes account continuity, and the schema owner can record a verified
 key rotation. Invoice lifetime is limited to 24 hours with up to
-five minutes of future clock skew. See [OVR-21](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/00-overview.md#L613)
+five minutes of future clock skew. See [OVR-21](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/00-overview.md#L613)
 and [D-112](decisions.md#d-112-utc-pilot-spend-and-invoice-guards).
 
-The local LNVPS journeys cover selected [CNF-375](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5168) pay-first and lifecycle cases.
-The standalone probe and named journey exercise the first-contact request for [CNF-376](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md#L5222).
+The local LNVPS journeys cover selected [CNF-375](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md#L5230) pay-first and lifecycle cases.
+The standalone probe and named journey exercise the first-contact request for [CNF-376](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md#L5284).
 Both also have a run against the provider's own software in regtest
 ([evidence](../evidence/real-provider-purchase.md)). Full checklist evidence for both items remains open.
 
@@ -68,12 +68,12 @@ the owner's explicit approval and pilot admission.
 After every start the engine begins its first resolution sweep and one pass per provider account at
 once, each in a loop of its own so that none waits for another account's provider. It claims no
 create on an account until a complete pass of its own has run there
-([OPS-15](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/03-operation-lifecycle.md#L393)), and then logs one summary of what needs a
+([OPS-15](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/03-operation-lifecycle.md#L393)), and then logs one summary of what needs a
 person. A provider's refusal of a credential stops it for the whole process and records each account
 that uses it; once that record commits, a restart does not try it again until an operator replaces the
 credential and records the account `healthy`. A process that exits before the record commits lets the
-next start present the credential once more ([PRV-41](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/02-provider-contract.md#L1434),
-[API-63](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/04-api-contract.md#L1513)). The [restart journeys](../evidence/m15b/restart-journey-report.json) run this
+next start present the credential once more ([PRV-41](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/02-provider-contract.md#L1434),
+[API-63](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/04-api-contract.md#L1519)). The [restart journeys](../evidence/m15b/restart-journey-report.json) run this
 against simulators only. Power operations and tenant suspension do not exist here, and the pay-first
 channel has no correlator, so an interrupted pay-first create still needs an operator.
 [D-116](decisions.md#d-116-the-startup-wait-its-summary-and-the-recorded-credential-stop).
@@ -94,7 +94,9 @@ profile enables the holdings check. The API funding side reads the rail's local 
 balances and watch-only outputs, at the simulator or at the regtest nodes. A computed shortfall sets the stored halt. Unavailable holdings
 raise an alarm and preserve the stored verdict. The check includes LDG-76's forward stress term
 for each account declared `bitcoin_direct`. Only a complete passing check on current holdings
-lifts the halt. See [D-133](decisions.md#d-133-observed-holdings-for-the-local-solvency-check)
+lifts the halt. Each counted check stores its time. Once that is older than the stated greatest age, deposits,
+creates and extensions are refused until a check counts again, and nothing else changes
+([D-139](decisions.md#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage)). See [D-133](decisions.md#d-133-observed-holdings-for-the-local-solvency-check)
 and [D-124](decisions.md#d-124-allowed-repeats-and-the-forward-stress-term).
 The simulator listing and create gate require a billing unit, traffic bound and cancellation
 bound from the offer or descriptor. The LNVPS driver reports calendar-month units under PRV-51.
@@ -199,7 +201,7 @@ worker write checkouts before backoff. Blocked settlement runs an actual success
 the same operation, complete durable snapshot and single provider order. D-36 is settled by that
 evidence.
 
-Under [OPS-49](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/03-operation-lifecycle.md#L2104) and [STO-7](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/05-persistence.md#L180), sampled synchronous standby wait is excluded from retry
+Under [OPS-49](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/03-operation-lifecycle.md#L2106) and [STO-7](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/05-persistence.md#L180), sampled synchronous standby wait is excluded from retry
 accounting and unsampled wait may count. After a retryable failure this can cause one ordinary
 alarmed retry-budget exit, with a single purchase and at-most-once money posting through restart.
 A live transport that answers keepalives but withholds the COMMIT reply indefinitely triggers no
@@ -263,10 +265,10 @@ connections. A failure closes the listener, cancels and joins both periodic task
 request handlers one second to finish before cancelling and joining the remainder. The existing
 Process then has its unchanged one-second drain bound. A sent COMMIT remains process-owned even
 after its handler is cancelled; unresolved work at that bound requires exit 1, with no rollback or
-nonexecution inferred. D-70 supersedes the earlier background-checkout exit behavior: pretransaction
-housekeeping checkout/probe failures skip the tick and try again after one second. Errors after
-transaction entry still end the service under the existing ownership policy; API components do not
-run the engine's whole-transaction retry loop. Recovery from such an exit uses the supervisor/operator
+nonexecution inferred. D-138: a failed housekeeping pass skips the tick and tries again after one second,
+also when its COMMIT was not acknowledged; a refused accept and a panicked request are traced, and the
+service goes on. Errors of the funding tasks still end it; API components do not run the engine's
+whole-transaction retry loop. Recovery from such an exit uses the supervisor/operator
 and ordinary keyed request or adapter replay after the underlying problem is addressed. This is
 bounded failure handling, not an availability guarantee.
 The engine dispatches queued creates after its acknowledged startup generation and ordinary restart
@@ -357,7 +359,8 @@ address included. The rest of this paragraph is about the simulated rail.
 Its watcher queries unexpired deposits on every pass, including its first pass after
 startup, and asks the simulator only for their addresses and invoices (LDG-54/55/57, STO-32). An
 expired on-chain address remains payable. Ordinary polls stop asking for it, so a late payment
-can go unnoticed. A final observation from a poll already in flight can still credit.
+can go unnoticed. An invoice cannot be paid after its expiry; the process that watched it asks once more after
+that, for a payment in its last moment (D-138).
 A payment seen with at least one on-chain confirmation while the address was watched is
 recorded before credit and followed by outpoint through the deposit's configured finality
 window. Zero-confirmation broadcasts create no follow entry. The watcher reloads the uncredited
@@ -435,8 +438,10 @@ settlement and the eligible seed still commit; runway re-derivation stops and th
 runway/rate/protection fields stay null until a rate returns, when the engine derives the date. A machine
 whose date has passed is cancelled ([D-127](decisions.md#d-127-the-end-of-a-runway)). The engine derives every
 live machine's date again on a stated interval, so it follows the rate. The rate comes from a window over
-accepted observations, and an outage has a start, an end and a bound that cancels
-([D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate)). The only source is a simulator in test
+accepted observations, each no older than its oldest counted quote allows. An outage has a start, also when the
+history holds none, an end and a bound that cancels every machine but a pay-first one
+([D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate),
+[D-139](decisions.md#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage)). The only source is a simulator in test
 builds. An ordinary build has no source, so it has no rate and sells nothing in a billed currency.
 
 `tests/postgres/workflow.py` owns the disclosed local parameter fixture: activation 100 sats, a 3600 s
@@ -829,6 +834,8 @@ The [fixture report](../evidence/fixtures/report.md) records the older P1 requir
 
 The ordinary-checkout iteration failed setup, exit 1 in 129.395170911 seconds: the selected private socket path was too long. Inputs had loaded, but no database phase ran. It was not rerun. With only the private harness root shortened, the one canonical invocation exited 1 in 2519.849645005 seconds: eleven phases passed, and core failed later in stops()/poll_lock with failed cleanup. Its earlier generation-advance reply-loss check passed, so this is not the pvr-wlm site. Exact phase/control verdicts, source bindings and limits are in [validation](../evidence/fixtures/validation.json). Publication does not turn a failed invocation into a pass.
 
+The working tree no longer holds the copy of the old build. `tests/postgres/historical_inputs.py` reads it from the published commit that added it and checks the same hashes, so the controls phase needs a clone with the history of `master`; a shallow one gets an error that says so.
+
 No product code, production bound, scenario assertion, accepted profile or conformance status changes. Four standalone replay inputs and 129 citation-only references in the original audit cohort remain unchanged. P3 pvr-tel and pvr-lba, and P2 pvr-s48, stay open and uncorrected; pvr-aqm, pvr-wlm, pvr-kd7, pvr-scn and pvr-x16 remain open.
 
 P3 pvr-7ty and pvr-h0e additionally track an evidence-to-bead navigation key and an off-by-one diagnostic citation. Both remain open and uncorrected.
@@ -877,7 +884,7 @@ decision and the runs. What a reader of the service's output can rely on:
 - **Where the record goes.** One JSON line on the API process's standard output, which the shipped
   unit appends to its events file (`deploy/systemd/provisiond-api@.service`). It is outside the
   database, so a compromise of the database alone does not erase it, which is what
-  [SEC-33](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/07-security-requirements.md#L297)
+  [SEC-33](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/07-security-requirements.md#L297)
   asks. It is not further protected: the file is on the same host and owned by the service's own
   account, so a compromise of that account or of the host can rewrite it, and how long it is kept is
   the deployment's choice. Nothing in this prototype ships it elsewhere.

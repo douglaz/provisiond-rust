@@ -1,10 +1,10 @@
 # Allowed repeats and the forward stress term
 
 Stage served is M16d of P1, between batches 3 and 4. The clause tables refer to the
-[pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
+[pinned checklist](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md).
 The choices are in [D-124](../docs/decisions.md#d-124-allowed-repeats-and-the-forward-stress-term).
 
-The [current recording](runs/real-provider-purchase/manifest.json) repeats all 34 scenarios of
+The [current recording](runs/price-and-check-ages/manifest.json) repeats all 34 scenarios of
 this page. The manifest in commit `52e5f48` records them on clean commit
 `46e65576e67a90b547fec73d891dd8d274086d11`. The run started at `2026-12-24T23:55:22Z` and finished
 at `2026-12-25T00:58:42Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is

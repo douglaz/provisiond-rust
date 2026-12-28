@@ -9,12 +9,15 @@ use serde_json::{Value, json};
 
 // API-7 step 5d, API-69: one READ COMMITTED statement supplies both selection
 // and the purchase tail. Bind the runtime descriptor's channel and currency.
+// LDG-40: the caller holds the tenant's lock, so this statement's snapshot is
+// taken after it. Its instant orders the purchase and a halt, and dates the check.
 const SNAPSHOTS: &str = r"
 SELECT c.account, jsonb_build_object(
     'status', s.status,
     'offer', matched.offer,
     'stale', l.read_at IS NULL OR l.read_at < transaction_timestamp() - $3::bigint * interval '1 second',
-    'solvency', (SELECT solvency_halt FROM provisiond.funding_health WHERE singleton),
+    'solvency', health.halted,
+    'check_stale', health.stale,
     'ledger_valid', (SELECT ledger_valid FROM provisiond.spending_health WHERE singleton),
     'rate', CASE WHEN r.available THEN r.value END,
     'closed_ms', greatest(0, ceil(extract(epoch FROM ch.closed_until-transaction_timestamp())*1000))::bigint,
@@ -34,6 +37,7 @@ LEFT JOIN LATERAL (
     SELECT o AS offer FROM jsonb_array_elements(l.offers) o WHERE o->'id'=to_jsonb($2::text) LIMIT 1
 ) matched ON true
 CROSS JOIN ({balance}) AS funds(balance, reserved)
+CROSS JOIN provisiond.solvency_verdict($5) AS health
 WHERE EXISTS (
     SELECT 1 FROM provisiond.tenant_provider_accounts a
     WHERE a.tenant_id=$1 AND a.provider_account=c.account
@@ -133,17 +137,16 @@ impl State {
             }
         }
         let sql = SNAPSHOTS.replace("{balance}", ledger::BALANCE_QUERY);
-        // API-7, WIR-17: identifiers that cannot occur in a stored offer are absent.
         let offer = request["offer"].as_str().context("offer")?;
-        let stored_id = (!offer.contains('\0')).then_some(offer);
         let rows = tx
             .rows(
                 &sql,
                 &[
                     &tenant,
-                    &stored_id,
+                    &offer,
                     &self.p.n("listing_age_seconds"),
                     &json!(accounts).to_string(),
+                    &self.p.n("solvency_check_age_seconds"),
                 ],
             )
             .await?;

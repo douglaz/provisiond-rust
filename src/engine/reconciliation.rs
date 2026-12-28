@@ -294,6 +294,7 @@ impl Engine {
         self.database.ensure_new_work()?;
         self.test_hold("hold-resolution-sweep", "operations")
             .await?;
+        self.test_hold("hold-provider-read", "operations").await?;
         // OPS-32/LDG-69: no worker permit or machine hold is acquired, and no
         // pool checkout is retained across the provider reads below. STO-55: this
         // periodic component checks out from the write checkout set aside for it.
@@ -320,39 +321,59 @@ impl Engine {
              )",&[]).await?;
             Ok(serde_json::from_str::<Value>(&rows[0].get::<_,String>(0))?)
         })).await?;
-        for row in pending.as_array().context("pending operations")? {
+        let pending = pending.as_array().context("pending operations")?;
+        for row in pending {
             self.database.ensure_new_work()?;
+            let id = row["id"].as_str().context("pending operation")?;
             let Some(account) = row["provider_account"].as_str() else {
                 continue;
             };
             let Some(descriptor) = d.catalog.get(account) else {
                 continue;
             };
-            if row["kind"] == "create" {
-                if crate::pricing::pay_first(descriptor) {
-                    let id = row["id"].as_str().context("pay-first operation")?;
-                    self.read_pay_first_resolution(&component, d, account, id)
-                        .await?;
-                } else {
-                    self.reconcile_create(&component, d, descriptor, row)
+            let resolution = async {
+                if row["kind"] == "create" {
+                    if crate::pricing::pay_first(descriptor) {
+                        self.read_pay_first_resolution(&component, d, account, id)
+                            .await?;
+                    } else {
+                        self.reconcile_create(&component, d, descriptor, row)
+                            .await?;
+                    }
+                } else if row["kind"] == "delete" {
+                    self.reconcile_delete(&component, d, descriptor, row)
                         .await?;
                 }
-            } else if row["kind"] == "delete" {
-                self.reconcile_delete(&component, d, descriptor, row)
-                    .await?;
-            }
+                Ok(((), true))
+            };
+            self.subject(&component, "resolution", id, resolution)
+                .await?;
         }
+        self.subjects_left(&component, "resolution", |id| {
+            pending.iter().any(|row| row["id"] == id)
+        })
+        .await?;
         // OPS-33 is local money bookkeeping, independent of PRV-36 read
         // eligibility and credential health. Run after the pending-operation reads
         // so a newly observed in-progress match is retained before this check.
-        self.transaction(&component,|tx|Box::pin(async move {
-            let expired=tx.rows("SELECT o.id::text,o.tenant_id FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.kind='create' AND o.status='needs_reconciliation' AND o.resolution IS NULL AND COALESCE(o.error->'details'->'reconciliation'->>'in_progress','false')<>'true' AND COALESCE(o.error->'details'->'reconciliation'->>'single_match','false')<>'true' AND NOT (COALESCE(o.error->'details'->'reconciliation'->>'authoritative','false')='true' AND COALESCE(o.error->'details'->'reconciliation'->>'matches','0')='1') AND clock_timestamp()>=COALESCE(o.mutation_wait_ended_at,o.updated_at)+(a.descriptor->>'negative_seconds')::bigint*interval '1 second' AND EXISTS(SELECT 1 FROM provisiond.commitments c WHERE c.id=o.commitment_id AND c.state='open') ORDER BY o.tenant_id,o.id",&[]).await?;
-            for row in expired {
-                let id:String=row.get(0);let tenant:String=row.get(1);
-                tx.release_negative(&id,&tenant).await?;
-            }
-            Ok(())
+        let expired=self.transaction(&component,|tx|Box::pin(async move {
+            let rows=tx.rows("SELECT o.id::text,o.tenant_id FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.kind='create' AND o.status='needs_reconciliation' AND o.resolution IS NULL AND COALESCE(o.error->'details'->'reconciliation'->>'in_progress','false')<>'true' AND COALESCE(o.error->'details'->'reconciliation'->>'single_match','false')<>'true' AND NOT (COALESCE(o.error->'details'->'reconciliation'->>'authoritative','false')='true' AND COALESCE(o.error->'details'->'reconciliation'->>'matches','0')='1') AND clock_timestamp()>=COALESCE(o.mutation_wait_ended_at,o.updated_at)+(a.descriptor->>'negative_seconds')::bigint*interval '1 second' AND EXISTS(SELECT 1 FROM provisiond.commitments c WHERE c.id=o.commitment_id AND c.state='open') ORDER BY o.tenant_id,o.id",&[]).await?;
+            Ok(rows.iter().map(|row|(row.get(0),row.get(1))).collect::<Vec<(String,String)>>())
         })).await?;
+        for (id, tenant) in &expired {
+            self.database.ensure_new_work()?;
+            let (operation, tenant) = (id.clone(), tenant.clone());
+            let release = self.transaction(&component, move |tx| {
+                let (id, tenant) = (operation.clone(), tenant.clone());
+                Box::pin(async move { tx.release_negative(&id, &tenant).await })
+            });
+            let release = async { Ok((release.await?, true)) };
+            self.subject(&component, "release", id, release).await?;
+        }
+        self.subjects_left(&component, "release", |id| {
+            expired.iter().any(|(e, _)| e == id)
+        })
+        .await?;
         // LDG-39: reads for resolved or retired orders track payer exposure after
         // OPS-33 has released eligible customer commitments.
         let exposures = self
@@ -360,17 +381,22 @@ impl Engine {
                 Box::pin(async move { tx.pay_first_exposures().await })
             })
             .await?;
-        for (id, account, readable) in exposures {
+        for (id, account, readable) in &exposures {
             self.database.ensure_new_work()?;
-            if readable
+            if *readable
                 && d.catalog
-                    .get(&account)
+                    .get(account)
                     .is_some_and(crate::pricing::pay_first)
             {
-                self.read_pay_first_resolution(&component, d, &account, &id)
-                    .await?;
+                let read = self.read_pay_first_resolution(&component, d, account, id);
+                let read = async { Ok((read.await?, true)) };
+                self.subject(&component, "exposure", id, read).await?;
             }
         }
+        self.subjects_left(&component, "exposure", |id| {
+            exposures.iter().any(|(e, ..)| e == id)
+        })
+        .await?;
         component.trace(json!({"event":"resolution_sweep_complete"}));
         Ok(())
     }
@@ -392,14 +418,25 @@ impl Engine {
             })
             .await?;
         let end = match status.as_deref() {
-            Some("terminated") => None,
+            Some("terminated") => {
+                self.subjects_left(&component, "account", |id| id != account)
+                    .await?;
+                None
+            }
             // PRV-41: the stop skips the pass.
             Some("credentials_rejected") => Some(PassEnd::stopped("authentication")),
             _ if d.credential(account)?.refused() => Some(PassEnd::stopped("authentication")),
-            _ => Some(
-                self.account_pass(&component, d, account, descriptor)
-                    .await?,
-            ),
+            _ => {
+                let pass = async {
+                    let end = self
+                        .account_pass(&component, d, account, descriptor)
+                        .await?;
+                    let complete = end.error_kind.is_none();
+                    Ok((end, complete))
+                };
+                let end = self.subject(&component, "account", account, pass).await?;
+                Some(end.unwrap_or_else(|| PassEnd::stopped("internal")))
+            }
         };
         if self.pass_ended(account, end) == d.catalog.len() {
             self.startup_summary().await?;
@@ -535,6 +572,9 @@ impl Engine {
                 .context("managed identity")?;
             known.insert(external.to_owned());
             if !machine["meter_stopped_at"].is_null() {
+                let id = &machine["id"];
+                self.subjects_left(component, "observation", |open| *id != open)
+                    .await?;
                 continue;
             }
             let observation = if let Some(resource) = resources.get(external) {
@@ -594,6 +634,7 @@ impl Engine {
         }
         // OPS-32: a later read can interrupt the pass. Present states already observed remain
         // usable, but an interrupted pass records none of its absences.
+        let mut unwritten = false;
         for (machine, (gone, resource, at, source)) in observations {
             if gone && !complete {
                 continue;
@@ -607,7 +648,8 @@ impl Engine {
                 .context("machine tenant")?
                 .to_owned();
             let (account, started) = (account.to_owned(), started.clone());
-            self.transaction(component,move|tx|{let id=id.clone();let tenant=tenant.clone();let resource=resource.clone();let (account,started)=(account.clone(),started.clone());Box::pin(async move{
+            let subject = id.clone();
+            let write=self.transaction(component,move|tx|{let id=id.clone();let tenant=tenant.clone();let resource=resource.clone();let (account,started)=(account.clone(),started.clone());Box::pin(async move{
                     crate::ledger::serialize(tx,&[&tenant]).await?;
                     // STO-53/54: a sample committed since the pass began can have widened the window.
                     if gone && !absence_past_window(tx,&account,&started,&observed_at,&id).await? {
@@ -634,7 +676,12 @@ impl Engine {
                             &[&id,&restricted,&at.to_rfc3339()]).await?;
                     }
                     Ok(())
-                })}).await?;
+                })});
+            let write = async { Ok((write.await?, true)) };
+            unwritten |= self
+                .subject(component, "observation", &subject, write)
+                .await?
+                .is_none();
         }
         drop(exit_reads);
         let mut unowned = Vec::new();
@@ -657,7 +704,9 @@ impl Engine {
         // can also leave behind. Without that listing this is no complete pass for recovery, and
         // the creates go on waiting.
         let listed = keys.is_some() || descriptor["temporary_keys"] != true;
-        if listed {
+        // The listing is complete also when one machine's observation could not be written. Recovery
+        // still waits for a pass that recorded everything it saw.
+        if listed && !unwritten {
             let account = account.to_owned();
             self.transaction(component,move|tx|{let (account,started)=(account.clone(),started.clone());Box::pin(async move {
                 let recovery_absence=recovery_absence && past_recovery_window(tx,&account,&started).await?;

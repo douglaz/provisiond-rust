@@ -29,19 +29,24 @@ impl Engine {
                 })
             })
             .await?;
-        for (machine, tenant) in reached {
-            let id = machine.clone();
+        for (machine, tenant) in &reached {
+            let (id, owner) = (machine.clone(), tenant.clone());
+            let routing = self.transaction(&component, move |tx| {
+                let (machine, tenant) = (id.clone(), owner.clone());
+                Box::pin(async move { tx.route_outage_bound(&machine, &tenant).await })
+            });
+            let routing = async { Ok((routing.await?, true)) };
             let routed = self
-                .transaction(&component, move |tx| {
-                    let (machine, tenant) = (machine.clone(), tenant.clone());
-                    Box::pin(async move { tx.route_outage_bound(&machine, &tenant).await })
-                })
+                .subject(&component, "outage_bound", machine, routing)
                 .await?;
-            if routed {
-                component.trace(json!({"event":"outage_bound_machine_routed","machine":id}));
+            if routed == Some(true) {
+                component.trace(json!({"event":"outage_bound_machine_routed","machine":machine}));
             }
         }
-        Ok(())
+        self.subjects_left(&component, "outage_bound", |id| {
+            reached.iter().any(|(machine, _)| machine == id)
+        })
+        .await
     }
     async fn route_exhausted_machines(&self) -> Result<()> {
         self.database.ensure_new_work()?;
@@ -63,19 +68,24 @@ impl Engine {
                 })
             })
             .await?;
-        for (machine, tenant) in exhausted {
-            let id = machine.clone();
+        for (machine, tenant) in &exhausted {
+            let (id, owner) = (machine.clone(), tenant.clone());
+            let routing = self.transaction(&component, move |tx| {
+                let (machine, tenant) = (id.clone(), owner.clone());
+                Box::pin(async move { tx.route_exhausted(&machine, &tenant).await })
+            });
+            let routing = async { Ok((routing.await?, true)) };
             let routed = self
-                .transaction(&component, move |tx| {
-                    let (machine, tenant) = (machine.clone(), tenant.clone());
-                    Box::pin(async move { tx.route_exhausted(&machine, &tenant).await })
-                })
+                .subject(&component, "exhausted", machine, routing)
                 .await?;
-            if routed {
-                component.trace(json!({"event":"exhausted_machine_routed","machine":id}));
+            if routed == Some(true) {
+                component.trace(json!({"event":"exhausted_machine_routed","machine":machine}));
             }
         }
-        Ok(())
+        self.subjects_left(&component, "exhausted", |id| {
+            exhausted.iter().any(|(machine, _)| machine == id)
+        })
+        .await
     }
     pub(super) async fn run_delete(
         &self,

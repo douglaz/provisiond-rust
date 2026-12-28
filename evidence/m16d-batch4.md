@@ -1,9 +1,9 @@
 # M16d scenario batch 4
 
 Stage served is M16d of P1. The clause tables refer to the
-[pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
+[pinned checklist](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md).
 
-The [current recording](runs/real-provider-purchase/manifest.json) repeats every scenario of this page. The
+The [current recording](runs/price-and-check-ages/manifest.json) repeats every scenario of this page. The
 manifest in commit `7a5b4b8` records 49 passing scenarios on clean commit
 `713ec74919d9e8bbf51dd2a8fff48a4ff62bf0a4`: the 41 of the previous recording, repeated because one
 manifest covers all whole items, and eight more. The run started at `2026-12-25T19:40:27Z` and finished

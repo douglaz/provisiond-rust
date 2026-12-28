@@ -287,7 +287,7 @@ class SelectionCases:
             ('unassigned-account', dict(self.body, provider_account=LNVPS), (404, 'not_found')),
             ('unloaded-account', dict(self.body, provider_account=next_account), (404, 'not_found')),
             ('numeric-offer', dict(self.body, provider_account=A), (400, 'invalid_request')),
-            ('absent-text-offer', dict(self.body, provider_account=A, offer='\0'), (400, 'invalid_request')),
+            ('absent-text-offer', dict(self.body, provider_account=A, offer='not-listed'), (400, 'invalid_request')),
         ]:
             code, value, _ = http(w.h.ports[4], 'POST', MACHINES, body, t['spending_token'], 'selection-' + key)
             error = value.get('error') or {}

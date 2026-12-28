@@ -404,12 +404,12 @@ def runway_over_timestamptz_range(w):
     last="timestamptz '294276-12-31 23:59:59.999999+00'"
     derive(w.h.sql(f"SELECT ({last}-{seconds}*interval '1 second')::text"),ahead+f' AND m.runway_until={last}')
     derive(seed,ahead)
-    # One microsecond more has no timestamptz. The refusal ends the engine and keeps the stored date.
+    # One microsecond more has no timestamptz. The refusal keeps the stored date and is this machine's alone (D-137).
     w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark={last}-{seconds}*interval '1 second'+interval '1 microsecond' WHERE subject_id='{machine}'")
     stored=w.h.sql(f"SELECT runway_until::text FROM provisiond.machines WHERE id='{machine}'")
     refused=p.command('derive_runway '+machine,ok=False)
     assert 'outside timestamptz range' in refused['error'],refused
-    p.expected_status=71;p.finish()
+    p.finish()
     assert w.h.sql(f"SELECT runway_until::text FROM provisiond.machines WHERE id='{machine}'")==stored
     w.h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark='{seed}' WHERE subject_id='{machine}'")
     w.h.event('w6_runway_range',machine=machine,observed=observed,refused=refused['error'])

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""The API on loopback, with its own PostgreSQL pair, taking deposits through a running regtest network.
+"""The API and the engine on loopback, with their own PostgreSQL pair, taking deposits through a regtest network.
 
 It needs `network.py start` in another terminal and `cargo build --bins`. It runs until Ctrl-C, and then
 stops and removes everything it made. Each start is a new, empty ledger. Started by itself it has no
-engine: it is for deposits and balances, and sells no machine. `lab.py` gives it a provider, and then it has one."""
+provider: it is for deposits and balances, and sells no machine. `lab.py` gives it a provider."""
 import argparse
 import json
 import os
@@ -26,12 +26,12 @@ PARAMETERS = dict(
     read_limit=1000, write_limit=1000, created_limit=100, destroyed_limit=100, operator_resolution_limit=100,
     operator_retry_limit=100, operator_keep_limit=100, operator_account_status_limit=100, operator_billing_limit=100,
     spend_limit=1000000, ceiling_seconds=3600, rate_interval_ms=1000, retention_seconds=86400, receipt_seconds=86400,
-    listing_age_seconds=3600, listing_refresh_seconds=1800, account_sweep_seconds=60, rederivation_seconds=3600,
+    listing_age_seconds=3600, listing_refresh_seconds=1800, account_sweep_seconds=5, rederivation_seconds=3600,
+    # LDG-40, D-133: no deposit or sale without a recent check of what is owed against what the nodes hold.
+    channel_balance_treatment='exclude_encumbered', solvency_check_age_seconds=60,
     lightning_floor_sats=1, onchain_floor_sats=330, confirmation_depth=2,
     rates=dict(sources=[], staleness_seconds=3600, deviation_band_bps=500, cadence_seconds=300, currencies=dict(
         USD=dict(window_seconds=86400, quorum=3, minor_scale=2, haircut_bps=0))))
-# D-133: a service that owes a provider compares what it owes with what its nodes hold.
-SELLING = dict(PARAMETERS, account_sweep_seconds=5, channel_balance_treatment='exclude_encumbered')
 # `fsync = off`: this database is thrown away, and shows nothing about surviving a crash.
 SERVER = """listen_addresses = '{host}'
 port = {port}
@@ -122,17 +122,20 @@ class Service:
         self.database()
         wait()
         parameters = self.folder/'parameters.json'
-        parameters.write_text(json.dumps(PARAMETERS if self.provider is None else SELLING))
+        parameters.write_text(json.dumps(PARAMETERS))
         settings = dict(self.settings('app'), PROVISIOND_LOCAL_PARAMETERS=str(parameters))
-        operator = {} if self.provider is None else self.provider_account()
+        credentials = self.folder/'credentials'
+        credentials.mkdir()
+        operator = {} if self.provider is None else self.provider_account(credentials)
         self.component('api', 'api_listening', dict(
             settings, **operator, PROVISIOND_API_LISTEN=f'{HOST}:{self.port}',
             PROVISIOND_RAIL_NODES=str(self.network/'service/rail-nodes.json'),
             CREDENTIALS_DIRECTORY=str(self.network/'service/credentials')))
-        if self.provider:
-            self.component('engine', 'restart_pass_complete', dict(
-                settings, PROVISIOND_STARTUP_WAIT_MS='500', PROVISIOND_PROVIDER_SIMULATOR='',
-                CREDENTIALS_DIRECTORY=str(self.folder/'credentials')))
+        self.component('engine', 'restart_pass_complete', dict(
+            settings, PROVISIOND_STARTUP_WAIT_MS='500', PROVISIOND_PROVIDER_SIMULATOR='',
+            CREDENTIALS_DIRECTORY=str(credentials)))
+        until(lambda: self.sql('SELECT 1 FROM provisiond.funding_health WHERE solvency_checked_at IS NOT NULL'), 30,
+              'the first check of the holdings is complete')
 
     def component(self, name, ready, env):
         process = self.launch(name, [self.binary(name)], env)
@@ -143,10 +146,8 @@ class Service:
             return ready in (self.folder/f'{name}.out').read_text()
         until(started, 30, f'the {name} starts')
 
-    def provider_account(self):
+    def provider_account(self, credentials):
         """One account at the provider with a new key, the payer's role, and the operator's own login."""
-        credentials = self.folder/'credentials'
-        credentials.mkdir()
         private(credentials/'lnvps', secrets.token_hex(32))
         self.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) "
                  f"VALUES('lnvps',true,'{json.dumps(self.provider.account())}')")
@@ -189,7 +190,7 @@ def main():
         while all(child.poll() is None for child in service.children):
             time.sleep(.5)
         print('a process stopped by itself; see the end of its output below', file=sys.stderr)
-        print((service.folder/'api.err').read_text()[-2000:], file=sys.stderr)
+        print(*((service.folder/f'{name}.err').read_text()[-2000:] for name in ('api', 'engine')), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print('stopped', flush=True)

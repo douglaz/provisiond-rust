@@ -1,12 +1,12 @@
 # Periodic metering, the end of a runway and extensions
 
 Stage served is M16e of P1, part 1. The clause tables refer to the
-[pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
+[pinned checklist](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md).
 The choices are in [D-126](../docs/decisions.md#d-126-the-periodic-meter),
 [D-127](../docs/decisions.md#d-127-the-end-of-a-runway) and
 [D-128](../docs/decisions.md#d-128-extend-runway).
 
-The [current recording](runs/real-provider-purchase/manifest.json) repeats every scenario of this page. The
+The [current recording](runs/price-and-check-ages/manifest.json) repeats every scenario of this page. The
 manifest in commit `e0df855` records 41 passing scenarios on clean commit
 `cf803715f1a058d072740b0aacaacfee81bb30c8`: the 34 of the previous recording, repeated because
 every machine is now metered, and seven more. The run started at `2026-12-25T13:48:23Z` and finished
@@ -65,14 +65,14 @@ partial.
 
 | Clause | Witness |
 |---|---|
-| Each fault alone and in combination, for an extension | `w6_extension_refusals`: fence, solvency and rate in all 8 states, with and without a cap, for a price the balance covers and one it does not |
-| The same for a create | Four account states, the offer sellable or not, the channel open or closed, solvency and rate, with and without a cap, at both prices |
+| Each fault alone and in combination, for an extension | `w6_extension_refusals`: fence, solvency halt, old check and rate in all 16 states, with and without a cap, for a price the balance covers and one it does not |
+| The same for a create | Four account states, the offer sellable or not, the channel open or closed, solvency halt, old check and rate (each alone and all three), with and without a cap, at both prices |
 | Order, headline, retryability, pacing, skipped checks and their reasons | One function compares each whole reply with the expected list |
 | Nothing is written and no provider is called | Seven tables and the provider's journal are equal before and after |
 | Earlier refusals come first and carry no list | Authentication, ownership, body, key, suspension and ceiling, each with both gates closed. A deposit keeps its shape. |
 | The guards still hold | A fence, and an unhealthy account, that land after the snapshot are refused by the conditional write |
 | The same key is admitted after the faults clear | One create and one extension. Three equal extension requests reserve once. |
-| A subordinate entry's longer delay never replaces the headline's | Shown with a closed channel under an account or offer headline. The solvency and rate delays are one constant, so they cannot differ. |
+| A subordinate entry's longer delay never replaces the headline's | Shown with a closed channel under an account or offer headline. The delays of the three gates are one constant, so they cannot differ. |
 
 ## CNF-312
 

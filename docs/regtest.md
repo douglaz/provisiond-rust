@@ -31,8 +31,9 @@ cargo build --locked --bins
 python3 tools/regtest/service.py --network run/network --dir run/service
 ```
 
-It prints `ready` and the API's address. It made its own PostgreSQL pair and an empty ledger. It starts
-no engine, so it sells no machine.
+It prints `ready` and the API's address. It made its own PostgreSQL pair and an empty ledger, and its engine
+has compared what is owed with what the nodes hold: no deposit is made without such a check of the last minute.
+It has no provider, so it sells no machine.
 
 ## 3. Enrol, deposit and pay
 

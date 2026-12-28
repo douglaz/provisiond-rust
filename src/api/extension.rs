@@ -30,18 +30,20 @@ impl State {
     ) -> Result<(u16, Value)> {
         let limit = self.p.n("spend_limit");
         self.ceiling(tx, tenant, "spend", 0, limit, false).await?;
+        // LDG-40: this one statement, after the lock, supplies the solvency verdict, its age and the rate.
         let rows = tx
             .rows(
                 "SELECT m.native_terms::text,m.provider_account,m.destroy_committed IS NOT NULL,
                     m.meter_stopped_at IS NOT NULL OR m.meter_quarantined,
-                    c.id::text,f.solvency_halt OR NOT s.ledger_valid,
+                    c.id::text,f.halted OR NOT s.ledger_valid,
                     (SELECT value::text FROM provisiond.current_rates r
-                     WHERE r.currency=m.native_terms->'offer'->>'currency' AND r.available)
-                 FROM provisiond.machines m CROSS JOIN provisiond.funding_health f
+                     WHERE r.currency=m.native_terms->'offer'->>'currency' AND r.available),
+                    f.stale
+                 FROM provisiond.machines m CROSS JOIN provisiond.solvency_verdict($3) f
                  CROSS JOIN provisiond.spending_health s
                  LEFT JOIN provisiond.commitments c ON c.machine_id=m.id AND c.state='open'
                  WHERE m.id::text=$1 AND m.tenant_id=$2",
-                &[&machine, &tenant],
+                &[&machine, &tenant, &self.p.n("solvency_check_age_seconds")],
             )
             .await?;
         let row = rows.first().ok_or_else(Error::missing)?;
@@ -65,6 +67,9 @@ impl State {
         }
         if row.get::<_, bool>(5) {
             refusals.push(gate("solvency"));
+        }
+        if row.get::<_, bool>(7) {
+            refusals.push(gate("solvency_check_stale"));
         }
         let cap = v["max_commitment_sats"].as_i64();
         let seconds = v["additional_seconds"].as_i64().context("seconds")?;

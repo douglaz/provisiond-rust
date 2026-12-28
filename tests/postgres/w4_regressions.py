@@ -810,3 +810,6 @@ CASES.update(POOL_CASES)
 
 from w4_listing import CASES as LISTING_CASES  # noqa: E402
 CASES.update(LISTING_CASES)
+
+from w4_api_faults import CASES as API_FAULTS  # noqa: E402
+CASES.update(API_FAULTS)

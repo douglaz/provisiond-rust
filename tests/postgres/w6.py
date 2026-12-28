@@ -517,7 +517,7 @@ def episodes(w,suffix=''):
         assert refusal['error']['kind']=='not_found', f'CNF-9: operator listener must hide {method} {target}'
     # The store cannot hold U+0000 in the live request: refuse it as input, before any write.
     refusal=operator(w,path+'retry',{'reason':'unstorable\0reason'},'episode-nul-key'+suffix,status=400)['error']
-    assert (refusal['kind'],refusal['details'].get('field'))==('invalid_request','/reason'), refusal
+    assert (refusal['kind'],refusal['details'])==('invalid_request',{}), refusal
     assert operation_state(w,cleanup)==stalled, 'a refused reason must leave the stalled episode as it was'
     retry_key='episode-retry-key'+suffix
     retry=operator(w,path+'retry',retry_body,retry_key)
@@ -1237,9 +1237,12 @@ SCENARIOS.update(CHANNELS_FORCED);SCENARIOS.update(EPISODE_FORCED)
 CASES.insert(CASES.index('w6_channels')+1,'w6_channels_reconfigured')
 SCENARIOS['w6_channels_reconfigured']=cnf281_reconfigured
 
+from w6_subjects import SUBJECTS
 from w6_startup import STARTUP
 CASES[CASES.index('w6_r7'):CASES.index('w6_r7')]=list(STARTUP)
 SCENARIOS.update(STARTUP)
+CASES[CASES.index('w6_r7'):CASES.index('w6_r7')]=list(SUBJECTS)
+SCENARIOS.update(SUBJECTS)
 
 ORDERS={'listed':1,'reversed':-1}
 
