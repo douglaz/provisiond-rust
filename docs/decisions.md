@@ -8982,3 +8982,17 @@ and the engine, and a separate payer's folder.
   sources did not change with the pin. A stopped machine that is reported running again is not metered again in this
   build, so the re-entry clause of CNF-184 has nothing to run on. Extending a pay-first machine stays
   `unsupported` (D-128) with or without a rate.
+
+### D-142. One order, machine, invoice or payment that cannot go on stops no other
+
+- **An unpaid pay-first order holds a worker, and may not hold the last one (STO-55, OPS-49, PRV-51).** The create of an
+  account that is paid first waits in its worker until its invoice is paid or expires. As many unpaid orders as
+  workers stopped every create and every deletion on every account. At most one worker fewer may now run such a
+  create. The claim passes over the ones past that limit: they stay `queued` with nothing written, and the claim takes the
+  next operation behind them. When one ends, the oldest waiting one is claimed.
+- **The count is the workers of this process.** Each holds a permit in memory for as long as its place, like the permit of
+  the worker itself. A process that ends leaves nothing counted. No row, column or migration takes part.
+- **One worker and a pay-first account** do not start: no such create could ever run beside a free worker. The engine
+  refuses when it reads the configured accounts, before it claims anything.
+- **Not covered here.** The waiting order still holds its worker and its queue place (`pvr-4vys`), so pay-first orders wait
+  for each other once `PROVISIOND_WORKERS` less one of them are unpaid.

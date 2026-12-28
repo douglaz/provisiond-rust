@@ -82,10 +82,16 @@ impl Outcome {
         }
     }
 }
+/// One worker's place, held from before its claim until its outcome is recorded.
+struct Slot {
+    _worker: tokio::sync::OwnedSemaphorePermit,
+    /// D-142: the place among the pay-first creates. A claim of anything else gives it back.
+    pay_first: Option<tokio::sync::OwnedSemaphorePermit>,
+}
 struct RecordState {
     deadline: Option<Instant>,
     result: Option<std::result::Result<bool, String>>,
-    slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    slot: Option<Arc<Slot>>,
 }
 struct Record {
     state: Mutex<RecordState>,
@@ -135,7 +141,7 @@ impl std::fmt::Display for ExecutionStopped {
 }
 impl std::error::Error for ExecutionStopped {}
 struct Worker {
-    slot: Arc<tokio::sync::OwnedSemaphorePermit>,
+    slot: Arc<Slot>,
     claim: Claim,
     component: Component,
     // OPS-6/21: execution and record retain this claim's result across replacement.
@@ -152,6 +158,8 @@ pub struct Engine {
     // current operation-id worker. Entries end with their terminal result.
     records: Mutex<BTreeMap<(String, i64), Arc<Record>>>,
     worker_slots: Arc<tokio::sync::Semaphore>,
+    /// D-142: one fewer than the workers. A pay-first create waits for its payment in its worker.
+    pay_first_slots: Arc<tokio::sync::Semaphore>,
     /// LDG-38/74: the reads the meter must not charge past.
     exit_reads: Mutex<Vec<std::sync::Weak<metering::ExitRead>>>,
     lock_observation: tokio::sync::Mutex<()>,
@@ -175,7 +183,9 @@ impl Engine {
             "retry and stop bounds must be positive"
         );
         let database = EngineDatabase::start_with_retry_bound(store, wait_ms, retry_bound).await?;
-        let worker_slots = Arc::new(tokio::sync::Semaphore::new(database.worker_limit()));
+        let slots = |count| Arc::new(tokio::sync::Semaphore::new(count));
+        let worker_slots = slots(database.worker_limit());
+        let pay_first_slots = slots(database.worker_limit() - 1);
         let engine = Arc::new(Self {
             database,
             process,
@@ -183,6 +193,7 @@ impl Engine {
             startup: Arc::default(),
             records: Mutex::new(BTreeMap::new()),
             worker_slots,
+            pay_first_slots,
             exit_reads: Mutex::default(),
             lock_observation: tokio::sync::Mutex::new(()),
             skipped: Mutex::default(),
@@ -616,6 +627,10 @@ impl Engine {
             .clone()
             .try_acquire_owned()
             .context("all configured workers occupied")?;
+        let slot = Slot {
+            _worker: slot,
+            pay_first: self.pay_first_slots.clone().try_acquire_owned().ok(),
+        };
         self.database.ensure_new_work()?;
         let component = self.component();
         if crate::store::test_defect("claim_cancel") {
@@ -635,7 +650,7 @@ impl Engine {
     async fn claim_owned(
         self: &Arc<Self>,
         component: Component,
-        slot: tokio::sync::OwnedSemaphorePermit,
+        mut slot: Slot,
     ) -> Result<Option<Claim>> {
         // Ordinary pre-COMMIT failures consume OPS-49's whole-transaction budget.
         // Once a claim might have committed, a lost reply is fatal, never retried.
@@ -662,7 +677,7 @@ impl Engine {
             }
             let started = Instant::now();
             // OPS-15: a create waits for its account's first complete pass; nothing waits behind it.
-            let creates = self.claimable_creates();
+            let creates = self.claimable_creates(slot.pay_first.is_some());
             let attempt = async {
                 let mut tx = component.begin_new_work().await?;
                 let claim = tx.claim(creates.as_deref()).await?;
@@ -713,6 +728,12 @@ impl Engine {
             spent += backoff.elapsed();
         };
         self.test_boundary("claim_registration").await;
+        let claim = claim.map(|(claim, account)| {
+            if claim.kind != "create" || !self.is_pay_first(&account) {
+                slot.pay_first = None;
+            }
+            claim
+        });
         if let Some(c) = &claim {
             self.workers.lock().expect("workers").insert(
                 c.id.clone(),
@@ -828,7 +849,7 @@ impl Engine {
         &self,
         c: Claim,
         component: Component,
-        slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+        slot: Option<Arc<Slot>>,
     ) -> Result<bool> {
         let id = c.id.clone();
         let number = c.number;

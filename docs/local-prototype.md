@@ -26,7 +26,8 @@ The named `local-simulator` profile uses D-6's provisional settings. Configure
 The startup-lock keepalives explicitly share the local pooled values (idle 2 s, interval 1 s,
 count 2), validated and observed on the dedicated session; D-6 remains Open for production.
 Engine startup also requires `PROVISIOND_STARTUP_WAIT_MS`, an integer in 1..2147483647;
-its local worker count is `PROVISIOND_WORKERS` (default 3). Startup budgets its pools, lock,
+its local worker count is `PROVISIOND_WORKERS` (default 3), at least 2 with an account that is paid first
+([D-142](decisions.md#d-142-one-order-machine-invoice-or-payment-that-cannot-go-on-stops-no-other)). Startup budgets its pools, lock,
 dedicated observer, transient generation session and check-message connection (D-119). Each API
 replica uses eight ordinary connections: three read and four write checkouts and its
 check-message connection.

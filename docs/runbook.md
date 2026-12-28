@@ -172,6 +172,14 @@ can still settle and the payer's own record shows no payment to any of them (PRV
 engine refuses it until its own read agrees. An order killed before its invoice was requested
 qualifies once a complete invoice list comes back empty.
 
+## Unpaid orders and the queue
+
+A create on an account that is paid first keeps its worker until its invoice is paid or expires. One worker always
+stays free of them, so at most `PROVISIOND_WORKERS` less one such orders are open at a time. The next one stays
+`queued`, is not sent to the provider and has no invoice yet. It goes on when an open one ends. If customers wait for
+their invoices, raise `PROVISIOND_WORKERS` and restart the engine; each worker needs one more database connection.
+The engine does not start with one worker and such an account.
+
 ## After an engine start
 
 Every start, planned or after a crash, lists each provider account in full before it buys on it

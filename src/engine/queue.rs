@@ -121,11 +121,12 @@ impl Transaction {
         }
         Ok(())
     }
-    /// OPS-15: `creates` names the accounts whose creates may be claimed; `None` applies no wait.
+    /// OPS-15, D-142: `creates` names the accounts whose creates may be claimed; `None` names all.
+    /// The claim comes with its operation's account.
     pub(in crate::engine) async fn claim(
         &mut self,
         creates: Option<&[String]>,
-    ) -> Result<Option<Claim>> {
+    ) -> Result<Option<(Claim, String)>> {
         self.engine_only()?;
         let result = self.claim_inner(creates).await;
         self.spoil(result.is_err());
@@ -287,24 +288,25 @@ impl Transaction {
     pub(in crate::engine) async fn claim_inner(
         &mut self,
         creates: Option<&[String]>,
-    ) -> Result<Option<Claim>> {
+    ) -> Result<Option<(Claim, String)>> {
         let rows=self.rows("SELECT o.id::text FROM provisiond.operations o WHERE status='queued' AND kind NOT IN ('install','rescue_inventory','suspend_tenant') AND available_at<=clock_timestamp() AND (kind<>'create' OR $1::text[] IS NULL OR provider_account=ANY($1)) AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_waiting_parents p JOIN provisiond.recovery_incidents r ON r.id=p.incident_id WHERE p.operation_id=o.id AND p.disposition IS NULL AND r.closed_at IS NULL) ORDER BY available_at,created_at,id FOR UPDATE OF o SKIP LOCKED LIMIT 1",&[&creates]).await?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
         let id: String = row.get(0);
         self.batch("SAVEPOINT machine_claim").await?;
-        let result=self.rows("UPDATE provisiond.operations SET status='running',claim_number=claim_number+1,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND status='queued' RETURNING tenant_id,kind,claim_number",&[&id]).await;
+        let result=self.rows("UPDATE provisiond.operations SET status='running',claim_number=claim_number+1,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND status='queued' RETURNING tenant_id,kind,claim_number,COALESCE(provider_account,'')",&[&id]).await;
         match result {
             Ok(rows) => {
                 self.batch("RELEASE SAVEPOINT machine_claim").await?;
                 let row = &rows[0];
-                Ok(Some(Claim {
+                let claim = Claim {
                     id,
                     tenant: row.get(0),
                     kind: row.get(1),
                     number: row.get(2),
-                }))
+                };
+                Ok(Some((claim, row.get(3))))
             }
             Err(error) if store::sqlstate(&error) == Some("23505") => {
                 self.undo_to("machine_claim").await?;
@@ -611,5 +613,5 @@ pub async fn test_step(tx: &mut Transaction, step: &str, claim: &Claim) -> Resul
 /// Claims in a transaction that holds the generation row without the fence.
 #[cfg(feature = "store-test-hooks")]
 pub async fn test_claim(tx: &mut Transaction) -> Result<Option<Claim>> {
-    tx.claim_inner(None).await
+    Ok(tx.claim_inner(None).await?.map(|(claim, _)| claim))
 }

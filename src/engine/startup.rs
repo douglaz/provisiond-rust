@@ -62,6 +62,8 @@ pub(super) struct Startup {
     /// How each account's first pass ended; `None` for a terminated account, which takes none.
     first: BTreeMap<String, Option<PassEnd>>,
     logged: bool,
+    /// D-142: the configured accounts whose creates wait for a payment.
+    pay_first: BTreeSet<String>,
     #[cfg(feature = "store-test-hooks")]
     unfenced: bool,
 }
@@ -139,14 +141,30 @@ const SUMMARY: &str = "SELECT jsonb_build_object(
 
 impl Engine {
     /// The accounts whose creates may be claimed, or `None` where a fixture drives claims without
-    /// any pass.
-    pub(super) fn claimable_creates(&self) -> Option<Vec<String>> {
+    /// any pass. Without `pay_first` the claim passes over the creates that wait for a payment.
+    pub(super) fn claimable_creates(&self, pay_first: bool) -> Option<Vec<String>> {
         let startup = self.startup.lock().expect("startup wait");
         #[cfg(feature = "store-test-hooks")]
         if startup.unfenced {
             return None;
         }
-        Some(startup.converged.iter().cloned().collect())
+        let accounts = startup.converged.iter();
+        let claimable = accounts.filter(|a| pay_first || !startup.pay_first.contains(*a));
+        Some(claimable.cloned().collect())
+    }
+    pub(super) fn is_pay_first(&self, account: &str) -> bool {
+        let startup = self.startup.lock().expect("startup wait");
+        startup.pay_first.contains(account)
+    }
+    /// D-142: with one worker no pay-first create could ever run beside a free one.
+    pub(super) fn pay_first_accounts(&self, accounts: BTreeSet<String>) -> Result<()> {
+        ensure!(
+            accounts.is_empty() || self.database.worker_limit() > 1,
+            "PROVISIOND_WORKERS is 1, and these provider accounts are paid first: {accounts:?}. \
+             An unpaid order would hold the only worker; set at least 2"
+        );
+        self.startup.lock().expect("startup wait").pay_first = accounts;
+        Ok(())
     }
     /// Store fixtures claim creates with no provider and so no pass to wait for.
     #[cfg(feature = "store-test-hooks")]
