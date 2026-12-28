@@ -62,7 +62,7 @@ Follow the numbered [offline release procedure](release.md) to stop/mask all com
 disable every application login and drain its PostgreSQL sessions before running the installed
 `migrate`. `PROVISIOND_APPLICATION_ROLES` must name all application login roles; migration refuses
 LOGIN roles or any residual backend before DDL. Only acknowledged migration completion permits
-new components to start. This release requires schema 23 and shared-row semantics 5 with the
+new components to start. This release requires schema 25 and shared-row semantics 5 with the
 declared contract and rollback guards. The runner accepts exact historical prefixes for upgrade. No down-migration
 or CONCURRENTLY statement is used. Lock retries are bounded; failed acquisition exits immediately
 with release/stage/reason/SQLSTATE. For connection exhaustion, including loss of observer access,
@@ -93,11 +93,11 @@ and `system_reason` `exhausted`, visible in the operation list. If the machine t
 that operation runs, as after an extension, it settles `succeeded` with
 `{"no_mutation_required": true}`, the machine stays and `runway_until` is worked out again.
 
-**While the machine's currency has no rate, that cancellation waits** ([LDG-65](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L1700)).
+**While the machine's currency has no rate, that cancellation waits** ([LDG-65](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L1711)).
 Use in that time is not charged, then or later. When a rate returns, the machine's date is worked out
 again at that rate and the machine is cancelled if it has passed.
 
-**The wait has a limit** ([LDG-64](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/12-billing-and-ledger.md#L1581)).
+**The wait has a limit** ([LDG-64](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/12-billing-and-ledger.md#L1581)).
 Each offer states it as `max_rate_outage_seconds`, which is `null` for a prepaid term. While there is no rate, `rate_outage_deadline` in the
 machine view is the start of the outage plus that limit, and it is `null` otherwise. If the store no longer knows when
 the outage started, it counts from the time through which the machine was last charged. When that instant
@@ -108,7 +108,7 @@ same.
 
 ### Extending a runway
 
-`POST /v1/machines/{id}/actions/extend-runway` ([WIR-24](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/13-wire-contract.md#L843)) reserves more
+`POST /v1/machines/{id}/actions/extend-runway` ([WIR-24](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/13-wire-contract.md#L843)) reserves more
 balance for a machine and calls no provider:
 
 ```json

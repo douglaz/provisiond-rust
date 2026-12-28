@@ -138,19 +138,6 @@
       ]
     },
     {
-      "id": "CNF-88",
-      "arms": [
-        {
-          "requirement": "CNF-88",
-          "map_arm": "Unrecorded machine is reported and absent from tenant inventory",
-          "scenario": "unrecorded_account_inventory",
-          "witnesses": [
-            "w6_account"
-          ]
-        }
-      ]
-    },
-    {
       "id": "CNF-89",
       "arms": [
         {
@@ -1566,19 +1553,6 @@
         {
           "requirement": "CNF-120",
           "map_arm": "seven deposits of two tenants share no invoice, payment hash or address",
-          "scenario": "regtest_deposits",
-          "witnesses": [
-            "regtest_payments"
-          ]
-        }
-      ]
-    },
-    {
-      "id": "CNF-121",
-      "arms": [
-        {
-          "requirement": "CNF-121",
-          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address",
           "scenario": "regtest_deposits",
           "witnesses": [
             "regtest_payments"
@@ -6376,9 +6350,10 @@
         },
         {
           "id": "CNF-121",
-          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address",
+          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address. `regtest_unreachable`: with a node away the deposit is refused `502` `network`, retryable, naming neither rail and leaving no deposit and no idempotency record, and the same key succeeds afterwards. The second arm is not recorded yet.",
           "witnesses": [
-            "regtest_payments"
+            "regtest_payments",
+            "regtest_unreachable"
           ]
         },
         {
