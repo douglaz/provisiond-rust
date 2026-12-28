@@ -6,7 +6,10 @@ the rows read through the harness's own database session, the calls the provider
 journalled (a refresh read carries no operation), the replies of the API and the lines the engine
 printed. Short listing ages and refresh intervals are set through the profile, as a deployment would.
 """
+from datetime import datetime, timezone
 import json
+from pathlib import Path
+import re
 import time
 from workflow import PARAMETERS
 from w4_regressions import funded
@@ -178,6 +181,32 @@ def publication(w):
             'the withheld read must fail at the read bound')
     checked(failed, unchanged and all(unchanged), 'a failed read must leave the row unchanged')
     checked(failed, recovered and recovered[subject][0] > before[0], 'a later read must succeed and replace the row')
+    # CNF-166: `read_at` is the instant of the dispatch. The reply is held for longer than the clocks can differ.
+    hold = w.h.root / 'provider/hold-offers'
+    marker = len(w.external()['events'])
+    hold.touch()
+    asked = within(lambda: reads(w, marker, stage='request_held'), 7)
+    arrived = clock(w)
+    time.sleep(.5)
+    hold.unlink()
+    account = asked[0]['account']
+    stamped = within(lambda: (lambda r: r if r[account][0] > recovered[account][0] else None)(rows(w)), 7)
+    w.h.event('listing_read_at_is_the_dispatch', account=account, arrived=arrived, rows=stamped)
+    checked(failed, stamped and stamped[account][0] <= arrived, 'read_at must be the dispatch and not the reply or the publication')
+    # CNF-166: two reads that end in reverse order. The product's own statement publishes the first read of
+    # this case again, after the later ones. Without its condition it would replace the row.
+    (statement,) = re.findall(r'"(INSERT INTO provisiond\.offer_listings[^"]*OPS-51 offer-listing publication \*/)"', Path('src/engine/listing.rs').read_text())
+    condition = ' WHERE provisiond.offer_listings.read_at<EXCLUDED.read_at'
+    assert statement.count(condition) == 1
+    for n, value in enumerate((account, json.dumps(listed), datetime.fromtimestamp(replaced[account][0], timezone.utc).isoformat()), 1):
+        statement = statement.replace(f'${n}', f"'{value}'")
+    latest = rows(w)[account]
+    late, unconditional = (w.h.sql(f'BEGIN;{text};ROLLBACK').splitlines().count(account) for text in (statement, statement.replace(condition, '')))
+    w.h.sql(statement)
+    after = rows(w)[account]
+    w.h.event('listing_reads_ended_in_reverse', late=late, unconditional=unconditional, before=latest, after=after)
+    checked(failed, (late, unconditional) == (0, 1), 'only the condition on read_at keeps the later read')
+    checked(failed, after[0] >= latest[0] and after[1] == changed, 'the row must keep the later read, its read_at and its offers')
     restore(w)
     assert not failed, '; '.join(failed)
     w.h.results.append(dict(test='STO-60-publication-order-and-failed-read', result='pass'))

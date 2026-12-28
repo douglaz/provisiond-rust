@@ -4,6 +4,7 @@ SQL below prepares isolated fixtures and inspects independent state; the busines
 mutations under test go through the actual Rust transaction entry and owner.
 """
 import json
+import re
 import subprocess
 import time
 from contextlib import contextmanager, nullcontext
@@ -437,7 +438,14 @@ def claims(h,defect=None):
     h.event('stale_claim_guard_observed',old_number=1,new_number=2,affected=stale)
     assert not stale, 'stale claim must affect zero rows'
     assert not command(p,'settle',a)['value']['affected']
-    assert h.sql(f"SELECT status||':'||claim_number FROM provisiond.operations WHERE id='{op}'")=='running:2'
+    row=f"SELECT status||':'||claim_number FROM provisiond.operations WHERE id='{op}'"
+    assert h.sql(row)=='running:2'
+    # CNF-27: the product's own defer statement, with the first execution's number and then without the claim term.
+    (write,)=re.findall(r'"(UPDATE provisiond\.operations SET status=\'queued\'[^"]* AND \(claim_number=\$2 OR \$3\)[^"]*)"',Path('src/engine/queue.rs').read_text())
+    for n,value in enumerate((op,a['number'],'false','claims',a['kind']),1):write=write.replace(f'${n}',f"'{value}'")
+    reached=lambda statement:h.sql(f'BEGIN;{statement};ROLLBACK').splitlines().count(op)
+    assert (reached(write),reached(write.replace(f" AND (claim_number='{a['number']}' OR 'false')",'')))==(0,1),'CNF-27: only the claim term protects the second execution'
+    assert h.sql(row)=='running:2'
     b['external_id']='verified-simulator-claims'
     assert command(p,'verified',b)['value']['affected']
     before=h.sql(f"SELECT revision||':'||updated_at FROM provisiond.operations WHERE id='{op}'")
@@ -463,6 +471,8 @@ def claims(h,defect=None):
     raced=p.result('claim_race')['value']['claims']
     winners=[c for c in raced if c is not None]
     assert len(winners)==1 and sum(c is None for c in raced)==1
+    refusal='duplicate key value violates unique constraint "operation_machine_running"'
+    assert (h.root/'primary.log').read_text().count(refusal)==1,'CNF-27: the store refuses the second claim'
     holder=winners[0];assert holder['number']==1
     h.sql('DROP TRIGGER pause_claim ON provisiond.operations; DROP FUNCTION fixture.pause_machine_claim()',role='migrator')
     p.command('execute_pending '+holder['id'],ok=False)

@@ -70,6 +70,7 @@ def one_purchase(w,op):
 
 def positive(w):
     t,body,op,hold=lost(w,'reconcile-positive',search='normal')
+    lacking=json.dumps(snapshot(w,op))
     w.start_engine();hold.unlink()
     eventually(lambda:w.status(op)=='succeeded')
     w.stop_engine()
@@ -79,6 +80,13 @@ def positive(w):
     resource=next(e['value'] for e in external(w,op) if e['stage']=='resource_created')
     assert (resource['correlator'],result['machines'][0]['external_id'])==(
         result['operation']['correlator_value'],resource['external_id']), 'CNF-84 / OPS-29: exact match must attach the corresponding resource'
+    # CNF-90, PRV-27/32: nothing that the provider named was known before. The search went by the correlator alone.
+    assert resource['external_id'] not in lacking and 'provider_identifiers' not in lacking, lacking
+    # CNF-197, OPS-3: the sweep resolves without a claim. The number is that of the worker that is gone.
+    assert json.loads(lacking)['operation']['claim_number']==result['operation']['claim_number']==1
+    # CNF-85, OPS-28: from the lost reply to the settlement, the engine asked the provider for readings only.
+    journal=external(w,op);resolving=journal[next(i for i,e in enumerate(journal) if e['stage']=='reply_dropped')+1:]
+    assert resolving and {e['path'] for e in resolving if 'path' in e}<={'/search','/get','/constraints','/enumerate','/keys/list','/offers'},resolving
     assert result['commitment']['reserved_sats']==12
     assert result['machines'][0]['first_unit_debit_id'] is not None
     checkpoint(w,op,'independent exact search and direct present after real successor',resolution=result['operation']['resolution'])
@@ -235,8 +243,11 @@ def multiple(w):
     ref='duplicate-decision-'+op
     (w.h.root/ref).write_text(json.dumps(decision))
     body=dict(resolution='observed',external_id=kept,kept_duplicate=kept,operator_ref=ref)
+    # CNF-197, OPS-22: no engine runs, so no worker takes part in the operator's resolution.
+    assert w.engine is None
     operator(w,target+'/actions/resolve',body,'operator-keeps-duplicate')
     final=operation_state(w,op)
+    assert (final['operation']['status'],final['operation']['resolution'],final['operation']['claim_number'])==('succeeded','observed',result['operation']['claim_number'])
     assert final['machine']['external_id']==kept and final['operation']['resolution_evidence']==body, 'CNF-165: recorded choice must name the kept candidate and reference the rationale'
     w.h.event('duplicate_resolution_decision',operation=op,operator_ref=ref,decision=decision)
     one_purchase(w,op)
