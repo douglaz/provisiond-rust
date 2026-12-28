@@ -32,7 +32,8 @@ def saturate(h):
         p=child(h,'saturation-'+str(index),'psql','SELECT pg_backend_pid();',role='observer')
         clients.append(p)
         log=h.root/('saturation-'+str(index)+'.log')
-        eventually(lambda:p.poll() is not None or log.stat().st_size>0)
+        # Its process number admits a client. A refusal is written before the process ends.
+        eventually(lambda:p.poll() is not None or log.read_text().strip().isdigit())
         if p.poll() is not None:
             assert p.returncode!=0 and ('remaining connection slots' in log.read_text() or 'too many clients' in log.read_text()), 'STO-55 fresh observer refusal must be real capacity exhaustion'
             h.event('w8_fresh_observer_refused',occupied_observers=len(clients)-1,exit_status=p.returncode,ordinary_capacity_unavailable=True)
