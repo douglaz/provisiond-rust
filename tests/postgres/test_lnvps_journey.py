@@ -2209,6 +2209,12 @@ COMMIT /* store COMMIT */;
                 # LDG-39: the invoice can cost nothing any more, so the solvency check waits for nothing.
                 self.assertEqual(h.sql(f"SELECT count(*) FROM provisiond.pay_first_open_exposures WHERE operation_id='{op}'"), '0')
 
+            def swept(op):
+                """PRV-36: sweeps that began past the create's window, so that what they read could count."""
+                past = f"SELECT clock_timestamp()-COALESCE(mutation_wait_ended_at,updated_at)>interval '6 seconds' FROM provisiond.operations WHERE id='{op}'"
+                eventually(lambda: h.sql(past) == 't')
+                account_passes(w)
+
             def forget(op):
                 """PRV-9: a pruned row binds no key, and the provider takes no second one. So the sweep comes first."""
                 eventually(lambda: not upstream.keys)
@@ -2225,9 +2231,8 @@ COMMIT /* store COMMIT */;
                 upstream.stage, upstream.payments_status, upstream.enumeration_blocked = stage, status, blocked
                 w.start_engine()
                 w.wait_status(op, 'needs_reconciliation')
-                sweeps = len(w.events('engine', 'resolution_sweep_complete'))
-                eventually(lambda: len(w.events('engine', 'resolution_sweep_complete')) >= sweeps + 3)
-                self.assertIsNone(removed(op))
+                swept(op)
+                self.assertIsNone(removed(op), name)
                 refused(op, name, **good)
                 w.stop_engine()
             upstream.enumeration_blocked = False
@@ -2271,7 +2276,7 @@ COMMIT /* store COMMIT */;
             op, _ = removed_order(journey, upstream, 'removed-paid', '44' * 32)
             w.start_engine()
             w.wait_status(op, 'needs_reconciliation')
-            account_passes(w)
+            swept(op)
             refused(op, 'shown paid', **dict(good, payment_hash='44' * 32, read_at=clock(datetime.now(timezone.utc))))
 
     @iteration_only
