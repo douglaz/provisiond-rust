@@ -1,10 +1,10 @@
 # The rate window, time without a rate, and dates that follow the rate
 
 Stage served is M16e of P1, part 2. The clause tables refer to the
-[pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
+[pinned checklist](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md).
 The choices are in [D-130](../docs/decisions.md#d-130-the-rate-window-and-time-without-a-rate).
 
-The [current recording](runs/real-provider-purchase/manifest.json) repeats every scenario of this page. The
+The [current recording](runs/price-and-check-ages/manifest.json) repeats every scenario of this page. The
 manifest in commit `95fce64` records 59 passing scenarios on clean commit
 `967013e8758d98451bd53e9d1a0bc68877315ec7`: the 49 of the previous recording, repeated because one
 manifest covers all whole items, and ten more. The run started at `2026-12-26T05:39:25Z` and finished

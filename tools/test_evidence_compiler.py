@@ -351,6 +351,9 @@ class RepoCase(unittest.TestCase):
                 line.replace("| demonstrated |", "| implemented |")
                 if line.startswith("|") and any(cid in line.split("|")[1] for cid in recorded & ADDED_WHOLE) else line
                 for line in path.read_text().splitlines(keepends=True)))
+        # Nor does a run show part of an added item yet.
+        path = cls.template / ec.OPEN_ITEMS
+        path.write_text(ec.write_added_shown(path.read_text(), ()))
         universe = ec.load_universe(cls.template)
         required = ec.group({cid: "partial_named" if cid in recorded else state
                              for state, ids in universe.required.items() for cid in ids}, ec.REQUIRED_STATES)
@@ -606,11 +609,11 @@ class RealRepository(unittest.TestCase):
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
             "owner_gated_overlap_with_required_first": 0, "demonstrated": 89, "partial": 91, "partial_named": 36,
             "partial_cited": 55, "unrecorded": 24, "added_since_sort_total": 13, "added_since_sort_demonstrated": 1,
-            "added_since_sort_partial": 4, "added_since_sort_unrecorded": 8,
+            "added_since_sort_partial": 10, "added_since_sort_unrecorded": 2,
         })
         self.assertEqual(compiled["counts"], {
             **compiled["documented_counts"], "demonstrated": 0, "partial": 180, "partial_named": 125,
-            "added_since_sort_demonstrated": 0, "added_since_sort_partial": 5,
+            "added_since_sort_demonstrated": 0, "added_since_sort_partial": 11,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
 

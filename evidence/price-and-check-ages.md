@@ -5,6 +5,13 @@ The clause tables refer to the
 The choices are in
 [D-139](../docs/decisions.md#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage).
 
+The [recorded manifest](runs/price-and-check-ages/manifest.json) binds 73 passing scenarios to clean commit
+`9c11570fa86ea1c8d485de3f9aa6fefc4160ff23`: the 72 of the previous recording, repeated
+because product code changed, and the pay-first case that CNF-184 names. The run started at `2026-12-28T03:11:25Z`
+and finished at `2026-12-28T04:21:28Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
+`aa6c54de82ba0814024256bec5ce5248095669d20d5155f695b7451ff0d270f6`. The previous recording is
+in commit `c883740`.
+
 CNF-139 and CNF-390 are new as whole items. CNF-184 is new as a partial one. None of the three is among
 the 204 items of [open items](../docs/open-items.md).
 

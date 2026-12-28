@@ -142,3 +142,7 @@ These apply to the pilot and are not in the 204. The state is the map's.
 
 CNF-383 and CNF-384 were also added. They need a second provider account, so they do not apply to a
 pilot on one account. The map marks both `implemented`.
+
+### Added items partly shown by a recorded run
+
+CNF-377, CNF-378, CNF-379, CNF-380, CNF-381, CNF-382.

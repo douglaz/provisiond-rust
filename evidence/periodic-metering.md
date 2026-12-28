@@ -1,12 +1,12 @@
 # Periodic metering, the end of a runway and extensions
 
 Stage served is M16e of P1, part 1. The clause tables refer to the
-[pinned checklist](https://github.com/douglaz/provisiond/blob/9180ff3eb8d281632e9e8c6c6366c1209203eff8/10-conformance-checklist.md).
+[pinned checklist](https://github.com/douglaz/provisiond/blob/e26e3106375662dbfdf58d01515249eb7cb25639/10-conformance-checklist.md).
 The choices are in [D-126](../docs/decisions.md#d-126-the-periodic-meter),
 [D-127](../docs/decisions.md#d-127-the-end-of-a-runway) and
 [D-128](../docs/decisions.md#d-128-extend-runway).
 
-The [current recording](runs/real-provider-purchase/manifest.json) repeats every scenario of this page. The
+The [current recording](runs/price-and-check-ages/manifest.json) repeats every scenario of this page. The
 manifest in commit `e0df855` records 41 passing scenarios on clean commit
 `cf803715f1a058d072740b0aacaacfee81bb30c8`: the 34 of the previous recording, repeated because
 every machine is now metered, and seven more. The run started at `2026-12-25T13:48:23Z` and finished
