@@ -35,6 +35,9 @@ class BoundaryGate(unittest.TestCase):
                   'the_synchronous_routes_are_the_pinned_list', 'the_routes_not_built_are_named',
                   'the_closed_sets_are_the_pinned_ones')
 
+    def test_the_examples_of_the_contract_are_valid_input(self):
+        self.rust('routes', 'the_extract_is_of_the_pinned_specification', 'the_pinned_examples_are_valid_input')
+
     def test_the_pace_follows_the_kind_the_state_and_the_account(self):
         self.rust('pacing', 'the_pace_follows_the_kind_the_state_and_the_account',
                   'a_response_without_an_unfinished_operation_is_not_paced')

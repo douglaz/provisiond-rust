@@ -312,11 +312,7 @@ mod tests {
             let body =
                 wire::parse(example.as_bytes()).unwrap_or_else(|e| panic!("{e:?} {example}"));
             assert_eq!(body, document(example));
-            // WIR-43's statement stands for the customer's own words. No other text is left out.
-            assert!(
-                !example.contains("...") || body == json!({"body":"..."}),
-                "{example}"
-            );
+            assert!(!example.contains("..."), "{example}");
             for ((fields, validate), count) in writes.iter().zip(&mut validated) {
                 if fields.iter().all(|field| body.get(field).is_some()) {
                     validate(&body).unwrap_or_else(|e| panic!("{e:?} {example}"));

@@ -2255,6 +2255,40 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-130",
+      "arms": [
+        {
+          "requirement": "CNF-130",
+          "map_arm": "an expired deposit is asked about no more but for the one read that closes the watch of its invoice, and minting at the limit leaves the watch bounded",
+          "scenario": "deposit_watch_expiry",
+          "witnesses": [
+            "LDG-57/STO-32-active-set-through-restart"
+          ]
+        },
+        {
+          "requirement": "CNF-130",
+          "map_arm": "two late payments on the chain, one of them made while the API and the engine were down, are each credited once, and neither expiry moves",
+          "scenario": "regtest_deposits",
+          "witnesses": [
+            "regtest_expiry"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-176",
+      "arms": [
+        {
+          "requirement": "CNF-176",
+          "map_arm": "all 59 examples pass the parser, and each body of a write its validator",
+          "scenario": "credential_boundary",
+          "witnesses": [
+            "test_the_examples_of_the_contract_are_valid_input"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -6766,7 +6800,8 @@
         "test_the_compiler_refuses_each_forbidden_edge",
         "test_the_source_check_refuses_each_planted_change",
         "test_the_routing_table_is_the_pinned_surface",
-        "test_the_pace_follows_the_kind_the_state_and_the_account"
+        "test_the_pace_follows_the_kind_the_state_and_the_account",
+        "test_the_examples_of_the_contract_are_valid_input"
       ],
       "partial_claims": [
         {
@@ -6833,6 +6868,13 @@
           "witnesses": [
             "test_the_compiler_refuses_each_forbidden_edge",
             "test_the_source_check_refuses_each_planted_change"
+          ]
+        },
+        {
+          "id": "CNF-176",
+          "map_arm": "all 59 examples pass the parser, and each body of a write its validator",
+          "witnesses": [
+            "test_the_examples_of_the_contract_are_valid_input"
           ]
         }
       ],
@@ -7142,6 +7184,13 @@
           "map_arm": "a payer's attempt against the cancelled invoice fails at the node, and the payer has the funds",
           "witnesses": [
             "regtest_halt"
+          ]
+        },
+        {
+          "id": "CNF-130",
+          "map_arm": "two late payments on the chain, one of them made while the API and the engine were down, are each credited once, and neither expiry moves",
+          "witnesses": [
+            "regtest_expiry"
           ]
         }
       ],
@@ -8087,6 +8136,38 @@
           "witnesses": [
             "test_every_error_kind_of_a_create",
             "test_every_error_kind_of_a_deletion"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "deposit_watch_expiry",
+      "lifecycle_class": "payment_and_funding",
+      "title": "What is asked about a deposit once it has expired",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_watch_expiry --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "LDG-57/STO-32-active-set-through-restart"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-130",
+          "map_arm": "an expired deposit is asked about no more but for the one read that closes the watch of its invoice, and minting at the limit leaves the watch bounded",
+          "witnesses": [
+            "LDG-57/STO-32-active-set-through-restart"
           ]
         }
       ],

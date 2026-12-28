@@ -11,7 +11,7 @@ The catalogue declares the runs of this page. Their recording follows on the com
 CNF-1, CNF-2, CNF-8, CNF-10, CNF-11, CNF-14, CNF-15, CNF-19, CNF-23, CNF-27, CNF-79, CNF-85, CNF-86, CNF-90,
 CNF-97, CNF-125, CNF-155, CNF-166, CNF-169, CNF-174, CNF-189, CNF-197 and CNF-274 are new as whole items. So are, in a
 second group after them, CNF-78, CNF-91, CNF-179, CNF-237, CNF-242, CNF-247, CNF-286, CNF-292, CNF-324,
-CNF-325, CNF-343 and CNF-377, which was added after the sort.
+CNF-325, CNF-343 and CNF-377, which was added after the sort, and CNF-130 and CNF-176 by the text that the pin now has.
 
 ## CNF-1
 
@@ -324,6 +324,23 @@ CNF-325, CNF-343 and CNF-377, which was added after the sort.
 | Abandoned | Both deficiencies, and the balance is whole |
 | No unit | Nothing is parked for it. Observed has one debit and no reference, absent and abandoned have the deficiency of the fee alone. |
 
+## CNF-130
+
+| Clause | Witness |
+|---|---|
+| No request, no subscription and no entry after the expiry | `w4_watch_expiry`: neither the address nor the invoice of an expired deposit is in a read, in the running process or after a restart |
+| A set that stays bounded | 60 deposits, minted as fast as four a second allow, each with a life of two seconds: no read has more than sixteen, and the last read has none |
+| A late payment that is reported without such work | `regtest_expiry`: one read covers the wallet. A payment to an expired address, and one made before the expiry while both processes were down, are each credited once, and neither expiry moves. |
+| A rail that is asked about each address | `w4_watch_expiry`: it is asked about neither, and neither payment is credited |
+| The one read that closes the watch | An invoice is paid in its last moment, after its last ordinary read. It is credited once, one read follows the expiry, and no other does. An invoice that expired while no process ran is not asked for. |
+
+## CNF-176
+
+| Clause | Witness |
+|---|---|
+| Every example against the actual parser | `test_the_examples_of_the_contract_are_valid_input`: the 59 examples come from the pinned text by its hash. Each passes `wire::parse`, and the five bodies of writes with a validator of their own pass that too. |
+| No placeholder | None has three dots |
+
 ## Still partial or open
 
 Each clause below has no run. The rest of these items was not looked at again.
@@ -331,10 +348,8 @@ Each clause below has no run. The rest of these items was not looked at again.
 | Item | What is missing |
 |---|---|
 | CNF-32 | The release of an attachment, and the power call, are not built |
-| CNF-130 | "The service makes no request" after a deposit's expiry: the simulated rail reads each watched invoice once more, because one can be paid until its last moment |
 | CNF-152 | Nothing in the product closes an ordering channel for a second tenant (PRV-40) |
 | CNF-171 | The top-up of a scheduled cancellation (LDG-63) is not built |
-| CNF-176 | One pinned example has three dots for a value. All 59 pass the parser, in the unit test `the_pinned_examples_are_valid_input`. |
 | CNF-236 | The run with an attachment |
 | CNF-271 | A cancellation that the provider only schedules is not built |
 | CNF-275 | The exception branch of PRV-13c is not built |
