@@ -968,13 +968,16 @@ pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
             .as_array()
             .is_some_and(|a| a.iter().all(|v| matches!(
                 v.as_str(),
-                Some("provision_virtual" | "list_offers" | "delete_machine")
+                Some(
+                    "provision_virtual" | "provision_bare_metal" | "list_offers" | "delete_machine"
+                )
             )))
             && d["allow_orders"].is_boolean(),
         "unsupported local capability"
     );
     ensure!(
-        d["allow_orders"] == true || !has(d, "provision_virtual"),
+        d["allow_orders"] == true
+            || !(has(d, "provision_virtual") || has(d, "provision_bare_metal")),
         "ordering capability requires allow_orders"
     );
     ensure!(
