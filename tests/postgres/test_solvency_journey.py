@@ -327,11 +327,14 @@ class SolvencyJourneyTests(unittest.TestCase):
                 body = dict(w.create_body(tenant), offer='test-small', runway_seconds=3603, max_commitment_sats=1_000_000)
                 return pool.submit(http, w.h.ports[4], 'POST', '/v1/machines', body, tenant['spending_token'], key)
             # The failing check has decided and not yet written. It commits while the create holds its snapshot.
+            # The engine starts only when the gate is armed, so its first check cannot write the halt before that.
+            w.stop_engine()
             w.rail_holdings(1)
             eventually(lambda: w.h.sql('SELECT held_sats FROM provisiond.current_holdings') == '1')
             writing = w.h.proxy.arm('SET solvency_halt=$1', 'send')
             taken = w.h.proxy.arm('provisiond.solvency_verdict($5)', 'execute_reply')
             try:
+                w.start_engine()
                 writing.wait()
                 first = create('order-first')
                 taken.wait()
