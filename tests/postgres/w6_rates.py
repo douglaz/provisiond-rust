@@ -1224,6 +1224,17 @@ def runway(w):
         assert at(moved['at']) - rose <= timedelta(seconds=interval) and at(moved['until']) < rose + timedelta(seconds=60) < at(before['until']), (before, moved)
         eventually(lambda: cancellations(w, raised.machine), 90)
         raised.queued()
+        # CNF-169, LDG-16/33, PRV-13b: at the instant of the cancellation itself, what is left pays for the
+        # wind-down at the new price of 50 satoshis a second. The sweep that finds the passed date comes a
+        # moment after it. That moment is paid from the time margin, the last ten seconds of the allowance.
+        state = raised.state()
+        asked = at(state['operation']['created_at'])
+        remained = 2000 + sum(e['amount_sats'] for e in state['ledger'] if e['kind'] == 'usage_debit' and at(e['created_at']) <= asked)
+        current = dated(raised)
+        # At one satoshi a second the others protect as many satoshis as their wind-down has seconds.
+        wind_down = (protected['rederived_ahead'] + 9) * 50
+        assert (current['protected'], current['num'], current['den']) == (wind_down, 50, 1), (wind_down, current)
+        assert wind_down - 50 * 10 <= remained < 2000, ('the operator is out of pocket', wind_down, remained)
         raised.cancelled()
         state = raised.state()
         assert not state['deficiencies'], state['deficiencies']
@@ -1232,7 +1243,8 @@ def runway(w):
         w.stop_engine()
         h.sql("UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{\"margin_seconds\":1}'")
         configure(w)
-        h.event('w6_runway_writers', oldest_date_seconds=max(samples), interval=interval, raised=[before, moved], left_sats=left)
+        h.event('w6_runway_writers', oldest_date_seconds=max(samples), interval=interval, raised=[before, moved], left_sats=left,
+                at_cancellation=dict(reserved_sats=remained, wind_down_sats=wind_down))
 
 
 
@@ -1328,4 +1340,107 @@ def late(w):
         h.event('w6_late_no_rate', name=name, operation=op, cleanup=arm.op, decisions=arm.decisions(), snapshot=arm.state())
 
 
-RATE_CASES = dict(w6_late_no_rate=late, w6_rate_replay=replay, w6_rate_passes=passes, w6_outage_worker=worker, w6_outage_grace=grace, w6_runway_rate=runway)
+def moves(w):
+    """CNF-274, LDG-7/31/38/72, STO-45/49: time already billed keeps its price when the rate moves. The instants
+    are minutes from `base`. Each increment ends where the test says, so every amount is exact."""
+    from w6_meter import charged as posted, credits, meter
+    from w6 import operation_state
+    h, hold = w.h, w.control / 'hold-meter'
+    base = now().replace(second=0, microsecond=0) - timedelta(hours=2)
+    if (base + timedelta(hours=2)).month != base.month:
+        base -= timedelta(hours=3)
+    minute = lambda m: base + timedelta(minutes=m)
+
+    def accepted(arm, *rows):
+        """Rows of (observed, accepted, price), after those the currency has."""
+        for observed, moment, price in rows:
+            h.sql(f"""INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,staleness_bound_seconds,rate_num,rate_den,source,
+                haircut_bps,minor_scale,rounding_version,window_rate_num,window_rate_den) SELECT '{arm.currency}',COALESCE(max(acceptance_order),0)+1,
+                '{minute(observed).isoformat()}','{minute(moment).isoformat()}',{DAY},{price},1,'stamped',0,2,'ceil-v1',{price},1
+                FROM provisiond.rate_observations WHERE currency='{arm.currency}'""")
+
+    def increment(arm, start, end, *debits, credit='0/1', reserved=20_000):
+        """The meter runs once from `start` to `end` and leaves exactly these debits. A restart repeats none."""
+        before = meter(w, arm.op, start, end, credit, reserved)
+        w.start_engine()
+        state = eventually(lambda: (lambda s: s if max(at(m['high_water_mark']) for m in s['meter']) == end else None)(operation_state(w, arm.op)))
+        w.stop_engine()
+        posted(before, state, *debits)
+        assert all(e['amount_sats'] < 0 for e in state['ledger'] if e['kind'] == 'usage_debit'), 'LDG-7'
+        w.start_engine()
+        w.stop_engine()
+        after = operation_state(w, arm.op)
+        assert {k: after[k] for k in ('ledger', 'deficiencies')} == {k: state[k] for k in ('ledger', 'deficiencies')}, 'CNF-274: replay'
+        return state
+
+    with fifth(w):
+        w.start_engine()
+        tenant = funded(w, 'moves', 1_000_000)
+        a = arms(w, (tenant, ['stamped', 'killed']))
+        for arm in a.values():
+            arm.op = h.sql(f"SELECT id FROM provisiond.operations WHERE machine_id='{arm.machine}' AND kind='create'")
+            arm.history([])
+        w.stop_engine()
+        arm = a['stamped']
+        # At 10, 20, 30 and 5 a minor unit, a minute costs 12, 24, 36 and 6 satoshis.
+        accepted(arm, (-1, 0, 10))
+        increment(arm, minute(0), minute(4), (48, minute(4)))
+        # The rate goes up between two increments: only the second one has the new price.
+        accepted(arm, (4, 4, 20))
+        increment(arm, minute(4), minute(8), (96, minute(8)))
+        # Observed before a posting and accepted after it: the old rate holds until the acceptance.
+        accepted(arm, (10, 14, 30))
+        increment(arm, minute(8), minute(12), (96, minute(12)))
+        state = increment(arm, minute(12), minute(16), (48, minute(14)), (72, minute(16)))
+        observed = [at(e['rate_observed_at']) for e in state['ledger'] if e['kind'] == 'usage_debit'][-2:]
+        assert observed == [minute(4), minute(10)], ('the ledger keeps the time of the observation', observed)
+        # The rate goes down: smaller debits, and never one that gives something back.
+        accepted(arm, (18, 18, 5))
+        increment(arm, minute(16), minute(20), (72, minute(18)), (12, minute(20)))
+        # The clamp: 241 seconds cost 24.1 satoshis and 20 are reserved. The credit is that of the whole 25.
+        end = minute(24) + timedelta(seconds=1)
+        state = increment(arm, minute(20), end, (20, end), reserved=20)
+        (loss,) = state['deficiencies']
+        assert (loss['cause'], loss['clamped_sats']) == ('clamp_overflow', 5) and set(credits(state).values()) == {Fraction(9, 10)}, state
+        increment(arm, end, end + timedelta(seconds=9), credit='9/10')
+
+        # A move that this process accepted itself, a kill before the tick, and another price at the restart.
+        arm = a['killed']
+        ran = lambda: [e for e in events(w.engine, 'rate_pass') if e['currency'] == arm.currency]
+        shows = lambda price: any(e['window_rate'] == [price, 1] for e in ran())
+        feed(w, arm.currency, window=3)
+        hold.touch()
+        quote(w, **{arm.currency: 100})
+        w.start_engine()
+        eventually(lambda: shows(100))
+        quote(w, **{arm.currency: 200})
+        eventually(lambda: shows(200))
+        seen = len(ran())
+        eventually(lambda: len(ran()) >= seen + 3)
+        w.engine.kill()
+        w.engine.wait(timeout=5)
+        killed = at(h.sql("SELECT to_json(clock_timestamp())#>>'{}'"))
+        kept = [(at(moment), Fraction(num, den)) for moment, num, den in json.loads(h.sql(f"""SELECT jsonb_agg(jsonb_build_array(accepted_at,window_rate_num,window_rate_den)
+            ORDER BY acceptance_order) FROM provisiond.rate_observations WHERE currency='{arm.currency}' AND window_rate_num IS NOT NULL"""))]
+        begun, moved = kept[0][0], next(moment for moment, price in kept if price == 200)
+        assert kept[0][1] == 100 and kept[-1][1] == 200 and begun < moved < killed, kept
+        quote(w, **{arm.currency: 300})
+        w.start_engine()
+        eventually(lambda: shows(300))
+        w.stop_engine()
+        before = meter(w, arm.op, begun, killed, reserved=20_000)
+        hold.unlink()
+        w.start_engine()
+        state = eventually(lambda: (lambda s: s if max(at(m['high_water_mark']) for m in s['meter']) == killed else None)(operation_state(w, arm.op)))
+        ends = [moment for moment, _ in kept[1:]] + [killed]
+        costs = [(end, seconds(start, end) * price / 50) for (start, price), end in zip(kept, ends)]
+        entries = [e for e in state['ledger'] if e['kind'] == 'usage_debit'][len([e for e in before['ledger'] if e['kind'] == 'usage_debit']):]
+        for until in (moved, killed):
+            spent = -sum(e['amount_sats'] for e in entries if at(e['increment_end']) <= until)
+            assert spent == ceil(sum(cost for end, cost in costs if end <= until)), (until, entries, costs)
+        w.stop_engine()
+        configure(w)
+        h.event('w6_rate_moves', kept=[[str(moment), str(price)] for moment, price in kept], killed=str(killed), charged=[-e['amount_sats'] for e in entries])
+
+
+RATE_CASES = dict(w6_rate_moves=moves, w6_late_no_rate=late, w6_rate_replay=replay, w6_rate_passes=passes, w6_outage_worker=worker, w6_outage_grace=grace, w6_runway_rate=runway)
