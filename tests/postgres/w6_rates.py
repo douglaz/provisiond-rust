@@ -246,10 +246,17 @@ def ended(w, tenant, ids, currency, maximum, post):
     h.sql(f"UPDATE provisiond.machines SET native_terms=jsonb_set(native_terms,'{{offer,currency}}','\"{currency}\"') WHERE id IN ('{e}','{f}')")
     ten = now() - timedelta(hours=1)
     stopped = ten + timedelta(minutes=59)
+
+    def reported(state, until):
+        """F is in this state at the provider first, and then in the store, so that no account pass puts it back."""
+        resource = w.external()['resources'][h.sql(f"SELECT external_id FROM provisiond.machines WHERE id='{f}'")]
+        w.provider_control(fixture_resource=dict(resource, state=state))
+        h.sql(f"UPDATE provisiond.machines SET state='{state}',effective_cancellation_date={until},state_observed_at=clock_timestamp() WHERE id='{f}'")
+
     h.sql(f"""INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,staleness_bound_seconds,rate_num,rate_den,source,
             haircut_bps,minor_scale,rounding_version,window_rate_num,window_rate_den)
-            SELECT '{currency}',1,t,t,300,10,1,'stamped',0,2,'ceil-v1',10,1 FROM (SELECT '{ten.isoformat()}'::timestamptz-interval '300 seconds' AS t) o;
-        UPDATE provisiond.machines SET state='cancellation_scheduled',effective_cancellation_date='{stopped.isoformat()}' WHERE id='{f}'""")
+            SELECT '{currency}',1,t,t,300,10,1,'stamped',0,2,'ceil-v1',10,1 FROM (SELECT '{ten.isoformat()}'::timestamptz-interval '300 seconds' AS t) o""")
+    reported('cancellation_scheduled', f"'{stopped.isoformat()}'")
     for machine in ids:
         charged(w, machine, ten)
     post(e, f)
@@ -261,16 +268,17 @@ def ended(w, tenant, ids, currency, maximum, post):
     returned = at(json.loads(h.sql(f"""SELECT to_json(min(accepted_at)) FROM provisiond.rate_observations
         WHERE currency='{currency}' AND acceptance_order>1 AND window_rate_num IS NOT NULL""")))
     closed = (ten, returned, ceil(seconds(ten, returned)))
-    assert (outages(w, e), outages(w, f), ends(w, e) + ends(w, f)) == ([closed], [left], [returned] * 2), 'an exit closed its row once'
+    assert (outages(w, e), outages(w, f), ends(w, e) + ends(w, f)) == ([closed], [left], [returned] * 2), ('an exit closed its row once', outages(w, e), outages(w, f), ends(w, e), ends(w, f), returned)
     # The upgrade reads the same end from the stored history.
     every = f"SELECT jsonb_agg(jsonb_build_array(id,outage_ended_at) ORDER BY id) FROM provisiond.operator_deficiencies WHERE currency='{currency}'"
     recorded = h.sql(every)
     h.sql('UPDATE provisiond.operator_deficiencies SET outage_ended_at=NULL;' + FILL)
     assert h.sql(every) == recorded, 'STO-37: the migration and the accepting write disagree'
     # An hour goes by. F was reported running ten minutes after the return, and the history is lost.
+    reported('running', 'NULL')
     h.sql(f"""UPDATE provisiond.operator_deficiencies SET absorbed_from=absorbed_from-interval '1 hour',absorbed_until=absorbed_until-interval '1 hour',
             outage_ended_at=outage_ended_at-interval '1 hour' WHERE subject_id IN ('{e}','{f}');
-        UPDATE provisiond.machines SET state='running',effective_cancellation_date=NULL,meter_quarantined=false WHERE id IN ('{e}','{f}');
+        UPDATE provisiond.machines SET meter_quarantined=false WHERE id='{e}';
         DELETE FROM provisiond.rate_observations WHERE currency='{currency}'""")
     first, starts = ten - timedelta(hours=1), {e: returned - timedelta(hours=1), f: returned - timedelta(minutes=50)}
     # E's mark is where the last posting before the return left it.

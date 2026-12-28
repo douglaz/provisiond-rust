@@ -603,6 +603,8 @@ def removed_order(journey, upstream, key, payment_hash):
     made = datetime.now(timezone.utc).replace(microsecond=0)
     end, ended = made + timedelta(hours=1), made - timedelta(seconds=400)
     upstream.invoice, upstream.payment_expires = simulated_invoice(made, payment_hash=payment_hash), end.isoformat()
+    # PRV-9: the sweep removes the key of the order before, and the provider takes no second one until then.
+    eventually(lambda: not upstream.keys)
     op = submit_order(journey, key)
     wanted = 'payment' if upstream.paid else 'payable'
     eventually(lambda: journey.steps_for(op).get(wanted))
