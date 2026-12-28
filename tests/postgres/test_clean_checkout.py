@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LINT = 'cargo clippy --workspace --all-targets --all-features --locked -- -D warnings'
 
 
+@unittest.skipIf(os.environ.get('PROVISIOND_BLOCKING_UNITS') == '1', 'tools/iteration.sh and tools/postgres.sh run this full build')
 class CleanCheckout(unittest.TestCase):
     def test_cnf1_cnf2_ci_steps_and_lint_gate(self):
         with tempfile.TemporaryDirectory(prefix='clean-checkout-') as folder:
