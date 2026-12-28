@@ -137,8 +137,19 @@ def credential_stop(w):
     alarms = [json.loads(line) for line in engine.error.read_text().splitlines() if line.startswith('{')]
     named = [a['details']['provider_account'] for a in alarms if a.get('name') == 'provider_credential_refused']
     assert sorted(named) == sorted(SHARED), 'one alarm names each affected account'
-    # A prevented read is no evidence: the operations keep their error, evidence and reservation.
-    assert evidence() == before
+    # PRV-41: a prevented read is no evidence, so the operations keep their error, evidence and reservation.
+    # The one request that was sent may be the search for one of them: that one records an unanswered search.
+    (sent,), after = requests(w, mark), evidence()
+    for account, op in lost.items():
+        if (sent['path'], sent['command']) == ('/search', op):
+            changed, kept = after[account]['operation'], before[account]['operation']
+            details = changed['error']['details']
+            search, found = details.pop('reconciliation'), details.pop('provider_identifiers')
+            assert (search['authoritative'], search['matches'], found) == (False, 0, {'reconciliation': []}), search
+            for column in ('resolution_attempted_at', 'revision', 'updated_at'):
+                changed[column] = kept[column]
+    h.event('w6_credential_stop_sent', path=sent['path'], operation=sent['command'])
+    assert after == before
     tenant = tenants[A]
     refused_delete = deletion(w, tenant, machine, 'stop-delete')
     w.wait_status(refused_delete, 'failed')

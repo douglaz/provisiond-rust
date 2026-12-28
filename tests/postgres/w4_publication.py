@@ -218,7 +218,7 @@ def lock_dispatch_arm(w,mode):
         deaths=len(current('driver_dead'))
         assert h.sql(f"SELECT state FROM pg_stat_activity WHERE pid={lock_pid}")=='idle'
         assert h.sql(f'SELECT pg_terminate_backend({lock_pid})')=='t'
-        eventually(lambda:any(e['event']=='server_error_forwarded' and e['session']==lock_pid and e['sqlstate']=='57P01' for e in h.events))
+        forwarded=eventually(lambda:next((e for e in h.events if e['event']=='server_error_forwarded' and e['session']==lock_pid and e['sqlstate']=='57P01'),None))
         eventually(lambda:len(current('driver_dead'))==deaths+1)
         died=time.monotonic()
         h.event('lock_driver_death_attributed',lock_session=lock_pid,new_driver_dead_events=1,
@@ -255,7 +255,8 @@ def lock_dispatch_arm(w,mode):
             assert not completed,'sent claim COMMIT must retain its owner until process exit'
             assert not any(e.get('operation')==pending for e in events if e.get('event')=='claim_registered')
         else:
-            assert completed and time.monotonic()-died>=.8
+            # From the proxy's own time of the error: the harness can see the driver's death late.
+            assert completed and time.time()-forwarded['timestamp']>=.8
             if pending:
                 assert len([e for e in events if e.get('event')=='claim_registered' and e.get('operation')==pending])==1
         loss_index=next(i for i,e in enumerate(events) if e.get('event')=='startup_lock_lost')

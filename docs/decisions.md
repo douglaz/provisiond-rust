@@ -9057,3 +9057,36 @@ and the engine, and a separate payer's folder.
   order, no mark earlier, no stop moved. After a restore that loses commits on purpose the same comparison must refuse.
 - **Left out:** recovery incidents (counted), and the mark of a machine that still runs against the present. The first are single rows that
   the store already constrains (one open at a time). The second needs the provider's clock.
+
+### D-142. One order, machine, invoice or payment that cannot go on stops no other
+
+- **An unpaid pay-first order holds a worker, and may not hold the last one (STO-55, OPS-49, PRV-51).** The create of an
+  account that is paid first waits in its worker until its invoice is paid or expires. As many unpaid orders as
+  workers stopped every create and every deletion on every account. At most one worker fewer may now run such a
+  create. The claim passes over the ones past that limit: they stay `queued` with nothing written, and the claim takes the
+  next operation behind them. When one ends, the oldest waiting one is claimed.
+- **The count is the workers of this process.** Each holds a permit in memory for as long as its place, like the permit of
+  the worker itself. A process that ends leaves nothing counted. No row, column or migration takes part.
+- **One worker and a pay-first account** do not start: no such create could ever run beside a free worker. The engine
+  refuses when it reads the configured accounts, before it claims anything.
+- **Not covered here.** The waiting order still holds its worker and its queue place (`pvr-4vys`), so pay-first orders wait
+  for each other once `PROVISIOND_WORKERS` less one of them are unpaid.
+- **A system cancellation that did not finish is an alarm (OPS-48).** A `stalled` or `uncertain` episode is one that no timer
+  repeats, and nothing told the operator. The engine now raises `cancellation_unfinished` through the alarm episodes that
+  the other conditions use. It is read from `episodes`, so no table or migration is new. Its subject is the attempt, not
+  the episode: an attempt that goes from `uncertain` to `stalled` alarms once, and a retry that fails alarms again even if
+  it fails before the next check. The one attempt stays deliberate; nothing is repeated by itself.
+- **A deletion that never left the host is unchanged.** OPS-11, CNF-31b and CNF-323 leave it to the operator even
+  when the driver reports `accepted: false` (`pvr-7ykb`). It is now at least heard of when the system asked for it.
+- **An invoice that cannot be cancelled keeps no other one payable (LDG-20).** During a halt the pass over the open invoices
+  ended at the first error and began with the same invoice again. It now goes on, traces `invoice_cancellation_failed` with
+  the deposit, and returns the first error at the end, so the pass still counts as failed and is repeated. A call to a node
+  that hangs takes seconds, and the watcher also has payments to credit. So once an invoice has failed, a pass begins no
+  cancellation later than two seconds after its start, and the next pass takes the failed ones last.
+- **Recovery passes over a payment that can never be credited (STO-54(3)).** One such observation kept the customer API
+  closed at every start. An observation that names no deposit is traced, as before, now also when it names no
+  destination at all. One for a known deposit is passed over with a `subject_skipped` alarm only when no later attempt
+  could end differently: its identity, amount or time is not valid, or its reference is stored for another deposit, rail
+  or amount (payments are never changed). One that is not final yet is traced and left to the watcher, which credits it once
+  it is. **Every other error still stops recovery**: a store that fails, and anything not known to be permanent.
+- **The ordinary watcher keeps its rule** for a reference that conflicts: it traces it as pending and asks again.

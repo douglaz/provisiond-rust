@@ -10,7 +10,7 @@ mod payables;
 pub mod rates;
 pub(crate) mod runway;
 pub(crate) mod solvency;
-pub use credit::Payment;
+pub use credit::{Payment, PaymentConflict};
 
 /// Tenant IDs, rather than live tenant rows, define the primitive (LDG-35).
 pub(crate) async fn serialize(tx: &mut Transaction, tenants: &[&str]) -> Result<()> {
