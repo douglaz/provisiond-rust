@@ -690,6 +690,35 @@ def late(w):
         if arm=='wide_quote':w.h.sql(f"UPDATE provisiond.rates SET value='{old_rate}' WHERE currency='USD'")
         one_purchase(w,op);restore_resource(w,t)
     w.h.sql("UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{\"meter_seconds\":1}'")
+    # The replay that ends this case can refuse: one stored value changed in a copy of its history.
+    import oracle
+    w.h.event('books_refusals',verdicts=oracle.refusals(oracle.read(w.h)))
+    ill_formed(w.h)
+
+# STO-12: for each constraint of migration 0026 one write that breaks it, made from the rows of `late`.
+LEDGER="INSERT INTO provisiond.ledger_entries(tenant_id,seq,kind,amount_sats,balance_after,idempotency_key,commitment_id,deposit_id) SELECT %s FROM provisiond.ledger_entries l WHERE l.kind='%s' LIMIT 1"
+OUTAGE="INSERT INTO provisiond.operator_deficiencies(provider_account,subject_kind,subject_id,operation_id,cause,native_minor,currency,idempotency_key,absorbed_from,absorbed_until,absorbed_seconds) SELECT 'sim-a','machine',min(id::text)::uuid,gen_random_uuid(),'rate_outage',0,'USD','refused-'||n,now(),%s FROM provisiond.machines,generate_series(1,%d) n GROUP BY n"
+OTHERS="(SELECT %s FROM provisiond.%s o WHERE o.tenant_id<>%s.tenant_id LIMIT 1)"
+REFUSED=dict(
+    commitment_closed_holds_nothing="UPDATE provisiond.commitments SET reserved_sats=1 WHERE state='closed'",
+    commitment_machine_same_tenant="INSERT INTO provisiond.commitments(tenant_id,machine_id,reserved_sats,state) SELECT m.tenant_id,"+OTHERS%('o.id','machines','m')+",0,'open' FROM provisiond.machines m LIMIT 1",
+    machine_customer_rate="UPDATE provisiond.machines SET customer_rate_num=-1",
+    ledger_commitment_same_tenant=LEDGER%("tenant_id,100,kind,amount_sats,balance_after,'refused',"+OTHERS%('o.id','commitments','l')+",NULL",'usage_debit'),
+    ledger_debit_has_commitment=LEDGER%("tenant_id,100,kind,amount_sats,balance_after,'refused',NULL,NULL",'usage_debit'),
+    ledger_sign=LEDGER%("tenant_id,100,kind,-amount_sats,balance_after,'refused',commitment_id,NULL",'usage_debit'),
+    payment_credited_exactly="UPDATE provisiond.payments SET amount_sats=amount_sats+1",
+    deficiency_clamp_positive="UPDATE provisiond.operator_deficiencies SET cause='clamp_overflow',clamped_sats=0",
+    deficiency_outage_seconds=OUTAGE%("now()+interval '1500 milliseconds',1",1),
+    rate_outage_one_open=OUTAGE%('NULL,0',2),
+    machine_fence_own_episode="UPDATE provisiond.machines m SET meter_stopped_at=NULL,destroy_committed=(SELECT e.id FROM provisiond.episodes e WHERE e.machine_id<>m.id LIMIT 1)",
+    machine_gone_unfenced="UPDATE provisiond.machines m SET destroy_committed=e.id FROM provisiond.episodes e WHERE e.machine_id=m.id AND m.meter_stopped_at IS NOT NULL")
+
+def ill_formed(h):
+    for name,write in REFUSED.items():
+        try:h.sql(write)
+        except AssertionError as refusal:assert f'constraint "{name}"' in str(refusal),(name,str(refusal))
+        else:raise AssertionError(f'{name} must refuse: {write}')
+    h.event('ill_formed_refused',constraints=list(REFUSED))
 
 def gone_reply(w):
     from w6_gone_reply import probe

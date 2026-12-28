@@ -116,7 +116,8 @@ def step (j : Json) : Replay Unit := do
     write row "not a deposit" (bookDeposit (← get).books tid (← field j Int "sats"))
     balance row tid (← field? j Int "balance")
   | "entry_by_hand" =>
-    -- No component writes such an entry. It moves between the tenant and one outside the store.
+    -- No component writes such an entry, so the balance it states proves nothing; the next one's does.
+    -- It moves between the tenant and one outside the store.
     let sats ← field j Int "sats"
     let outside : TenantId := ⟨← ident "outside"⟩
     let _ ← enrolled row outside
@@ -124,7 +125,6 @@ def step (j : Json) : Replay Unit := do
       write row "not an amount" (bookDeposit (← get).books tid sats)
     else
       write row "more than is available" (bookAttribute (← get).books tid outside (-sats))
-    balance row tid (← field? j Int "balance")
   | "open" =>
     let owner ← field? j String "order_tenant"
     if let some owner := owner then

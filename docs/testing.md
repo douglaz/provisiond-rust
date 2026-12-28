@@ -310,6 +310,33 @@ The runner builds the oracle with the service; by hand it is `lake build oracle`
 - `w6_late_attach` shows that the replay can refuse. In a copy of its own history it changes an amount, a commitment's owner, a
   mark, a stop and a released reserve, one at a time, and each is refused at its row (`books_refusals`).
 
+### What the store refuses, and what it cannot
+
+Each part of the model's invariant that one row or one key can state is a constraint. Migration 0026 added those marked
+**new**; `ill_formed` in `tests/postgres/w6.py` breaks each of them once and reads its name in the refusal. "Replay" is the oracle.
+
+| Part of the invariant | What holds it |
+| --- | --- |
+| `TenantWf.noDupCommitments` | Primary key; one open commitment for a machine (`commitment_machine_open`) |
+| `TenantWf.reservedNonneg` | `reserved_sats>=0`. **New:** a closed commitment holds nothing |
+| `TenantWf.availableEq`, `availableNonneg` | Several rows: the balance less every open reserve. The ledger's code under the tenant's lock, and the replay |
+| `BooksWf.noDupTenants` | Primary key of `tenants` |
+| `BooksWf.balance` | One entry: `balance_after>=0`, unique `(tenant_id,seq)`. **New:** a payment and its credit have one tenant and one amount; credits add and debits subtract. The running sum: the ledger audit and the replay |
+| `BooksWf.postingsWf` | **New:** a clamped part is above zero. That customer and operator parts add up to the computed debit needs two rows: the replay |
+| Whose commitment pays (`Obligation`) | **New:** a debit names a commitment, of its own tenant; a machine's commitment is its tenant's. That it is its order's: the replay |
+| `SnapOk.noDupMachines`, `uniqueKey` | Primary key; unique `(provider_account,external_id)` |
+| `SnapOk.meter` | `credit_den>0`. **New:** the customer's rate is not negative. The credit's range is **not** a constraint: LDG-72 quarantines a meter with a bad credit and keeps the row, and a constraint would refuse the upgrade instead |
+| `SnapOk.gap`, `clipped`, `gapNoRow`, `row` | Need the provider's own counters. The meter's code; the replay checks the marks against the recorded stop |
+| `SnapOk.split` | **New:** an outage's seconds are those between its ends, and a subject has one open outage. That outages do not overlap each other or charged time: the replay |
+| `SnapOk.fees`, `unpaid`, `uncarried`, `orders`, `terminated` | Need rows of several tables and the provider's side. Code, and the replay for the fees that were booked |
+| `SnapOk.gone` | **New:** a gone machine has no fence. That its mark reached its stop: the replay |
+| `RunwayOk.marked` | Compares with the clock, which a constraint cannot read |
+| `RunwayOk.backed`, `spent`, `creates` | Several rows. The sweep and the worker's fence transaction |
+| `StateWf.stands` | One open episode for a machine (`episode_open`). **New:** a fence is an episode of the same machine. That it is open: the replay |
+| `StateWf.rows`, `snaps`, `acksRecord` | Compare two moments of one store: `books_retained` |
+| `StateWf.world`, `calls`, `facts`, `parked`, `sent`, `covered` | The provider's side and the calls to it. Not stored; the journeys |
+| `StateWf.passed`, `heldStopped` | One open incident (`recovery_one_open`). The rest is the recovery code; not replayed |
+
 ## Focused phases and cases
 
 ### Commits, regressions and W5

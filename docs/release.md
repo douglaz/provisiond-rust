@@ -341,14 +341,14 @@ Before this procedure, or any start of a component, uses a database that a build
    This keeps migration progress on the terminal and sends stderr, including LDG-72 meter
    quarantine alarms, to the journal. Read it with
    `journalctl --user --identifier=provisiond-migrate`.
-   The runner accepts exact historical prefixes 0 through 22 and the declared schema 23 history.
+   The runner accepts exact historical prefixes 0 through 25 and the declared schema 26 history.
    Migration 0015 refuses to complete if a retained incident already contains
    `legacy_termination_evidence`. Inspect the incident named in the diagnostic while components
    remain stopped. The migration preserves the existing evidence and history on refusal.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial
    acquisition or reconnect exits immediately without connection retry. Diagnostics identify
-   migrate, schema 23 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
+   migrate, schema 26 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
    Failed acquisition records nothing and retains prior completions. Unacknowledged completion
    is uncertain; inspect history and invoke migrate later, with components still stopped.
    Two migrators can serialize; neither starts components. Do not start components because a
@@ -372,7 +372,7 @@ Before this procedure, or any start of a component, uses a database that a build
    )
    ```
 
-   Require migration records for versions 1 through 19 and exit 0 from every schema check.
+   Require migration records for versions 1 through 26 and exit 0 from every schema check.
    The schema check compares every version's semantics and declarations with the release.
    Then proceed in this order.
 
@@ -415,8 +415,8 @@ Before this procedure, or any start of a component, uses a database that a build
    key after an uncertain reply; after 503 overloaded they obey retry_after_ms and Retry-After
    with bounded attempts. No receipt is created by a checkout refusal.
 
-7. **Apply the rollback rule.** The runtime binaries accept schema range `24..=24`, shared-row
-   semantics 5, contract steps 1–5, 9–11, 14–16, 18, 20 and 24, and rollback floor 5. The migrator also accepts
+7. **Apply the rollback rule.** The runtime binaries accept schema range `26..=26`, shared-row
+   semantics 5, contract steps 1–5, 9–11, 14–16, 18, 20, 24 and 26, and rollback floor 5. The migrator also accepts
    exact historical prefixes. Versions 1 through 5 are conservatively marked contract with floor
    equal to their semantics. The initial about_to_order_at release prohibits earlier
    claimers; legacy running backfills mean potentially dispatched, never proof of no dispatch.
@@ -450,6 +450,28 @@ Before this procedure, or any start of a component, uses a database that a build
    `solvency_check_stale` until the engine's first check, some seconds after its start.
    **Before the upgrade**, read `rate_conditions`: a currency listed with `started_at` null had no deadline until now and
    gets one that may already be past, and then its machines are cancelled when the engine starts. Restore a rate first.
+   Schema 26 makes the store refuse what the model of the books calls ill-formed (D-140). It is a contract step.
+   Existing rows are checked, and one that breaks a constraint refuses the migration, which then changes nothing. The
+   diagnostic names the constraint; the row is found by the condition that migration 0026 gives for it. **Before the
+   upgrade** this returns no row:
+
+   ```sql
+   SELECT 'commitment',id FROM provisiond.commitments c WHERE (state='closed' AND reserved_sats<>0)
+       OR EXISTS(SELECT FROM provisiond.machines m WHERE m.id=c.machine_id AND m.tenant_id<>c.tenant_id)
+   UNION ALL SELECT 'entry',id FROM provisiond.ledger_entries l
+       WHERE (kind='topup' AND amount_sats<0) OR (kind LIKE '%\_debit' AND amount_sats>0)
+       OR (kind IN ('usage_debit','setup_fee_debit','first_unit_debit') AND NOT EXISTS(
+           SELECT FROM provisiond.commitments c WHERE c.id=l.commitment_id AND c.tenant_id=l.tenant_id))
+   UNION ALL SELECT 'payment',p.id FROM provisiond.payments p JOIN provisiond.ledger_entries l ON l.id=p.ledger_entry_id
+       WHERE (l.tenant_id,l.amount_sats)<>(p.credited_tenant_id,p.amount_sats)
+   UNION ALL SELECT 'deficiency',id FROM provisiond.operator_deficiencies WHERE clamped_sats<=0 OR (cause='rate_outage'
+       AND (absorbed_from IS NULL OR absorbed_until<absorbed_from OR absorbed_seconds<>
+           COALESCE(ceil(extract(epoch FROM absorbed_until-absorbed_from)),0)))
+   UNION ALL SELECT 'machine',id FROM provisiond.machines m WHERE destroy_committed IS NOT NULL AND (meter_stopped_at IS NOT NULL
+       OR NOT EXISTS(SELECT FROM provisiond.episodes e WHERE e.id=m.destroy_committed AND e.machine_id=m.id));
+   ```
+
+   Such a row is a defect of the books. Keep it, stay on the older release, and settle it before the upgrade.
    Before a rollback, check that the older release's runtime is still rooted and present (step 1):
    `ldd` on its binaries must print no `not found`.
    Rollback uses an older binary against the

@@ -808,8 +808,8 @@ class StartupTests(unittest.TestCase):
             # OPS-15's third and fifth entries, listed while open and gone once ended.
             record_status(w, 'sim-b', 'healthy', 'summary-healthy')
             outage = h.sql(f"""INSERT INTO provisiond.operator_deficiencies(provider_account,subject_kind,subject_id,
-                    operation_id,cause,absorbed_seconds,native_minor,currency,idempotency_key)
-                VALUES('sim-a','operation','{create}','{create}','rate_outage',0,1,'USD','summary-outage')
+                    operation_id,cause,absorbed_seconds,native_minor,currency,idempotency_key,absorbed_from)
+                VALUES('sim-a','operation','{create}','{create}','rate_outage',0,1,'USD','summary-outage',clock_timestamp())
                 RETURNING id""").splitlines()[0]
             h.sql("""INSERT INTO provisiond.channel_closures(provider_account,channel,closed_until)
                 VALUES('sim-b','orders',clock_timestamp()+interval '1 hour')
@@ -824,7 +824,7 @@ class StartupTests(unittest.TestCase):
                              [dict(id=outage, subject_kind='operation', subject_id=create)])
             self.assertEqual(summary, {k: v for k, v in expected.items() if k in summary})
             h.sql("UPDATE provisiond.channel_closures SET closed_until=clock_timestamp()")
-            h.sql(f"UPDATE provisiond.operator_deficiencies SET absorbed_until=clock_timestamp() WHERE id='{outage}'")
+            h.sql(f"UPDATE provisiond.operator_deficiencies SET absorbed_until=absorbed_from WHERE id='{outage}'")
             self.assertEqual(restarted_summary(w), expected)
 
             # An account recorded terminated during its first pass, then before the restart.

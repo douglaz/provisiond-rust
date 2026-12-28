@@ -117,6 +117,13 @@ const MIGRATIONS: &[(&str, i64, bool)] = &[
         5,
         true,
     ),
+    // The number of a change that is made beside this one.
+    ("SELECT 1;", 5, false),
+    (
+        include_str!("../../migrations/0026-books-constraints.sql"),
+        5,
+        true,
+    ),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub const SEMANTIC_VERSION: i64 = 5;
