@@ -90,49 +90,56 @@ impl Engine {
         sql: &str,
         params: &[crate::store::Param<'_>],
     ) -> Result<Value> {
-        let mut spent = Duration::ZERO;
+        let mut tries = Tries::new(
+            self,
+            component,
+            "preflight store retry exhausted; no worker classification",
+        );
+        let running = || match e.stopped.load(Ordering::Acquire) {
+            true => Err(ExecutionStopped.into()),
+            false => Ok(()),
+        };
         loop {
-            if e.stopped.load(Ordering::Acquire) {
-                return Err(ExecutionStopped.into());
-            }
+            running()?;
             let started = Instant::now();
             let result = tokio::select! {
                 biased;
                 _ = async {while !e.stopped.load(Ordering::Acquire) {tokio::time::sleep(Duration::from_millis(1)).await;}} => return Err(ExecutionStopped.into()),
                 result = component.value(sql, params) => result,
             };
-            if e.stopped.load(Ordering::Acquire) {
-                return Err(ExecutionStopped.into());
-            }
+            running()?;
             let error = match result {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
-            let code = crate::store::sqlstate(&error);
-            if error.downcast_ref::<FatalEngine>().is_some()
-                || code.is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
-            {
+            if error.downcast_ref::<FatalEngine>().is_some() {
                 return Err(error);
             }
-            let serialization = code == Some("40001");
-            if !serialization {
-                spent += started.elapsed();
-            }
-            component.trace(json!({"event":"preflight_read_retry","operation":c.id,"claim_number":c.number,"site":site,"spent_ms":spent.as_millis(),"serialization":serialization,"external_call_repeated":false}));
-            if spent < self.retry_bound && !serialization {
-                let backoff = Instant::now();
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                spent += backoff.elapsed();
-            }
-            if e.stopped.load(Ordering::Acquire) {
-                return Err(ExecutionStopped.into());
-            }
-            if spent >= self.retry_bound {
-                component.trace(json!({"event":"preflight_read_exhausted","operation":c.id,"claim_number":c.number,"site":site,"spent_ms":spent.as_millis(),"bound_ms":self.retry_bound.as_millis()}));
-                return self.fatal_with_error(
-                    "preflight store retry exhausted; no worker classification",
-                    Some(&error),
-                );
+            let Some(class) = error_class(&error) else {
+                return Err(error);
+            };
+            tries.error = Some(error);
+            let read = json!({"operation":c.id,"claim_number":c.number,"site":site,"external_call_repeated":false});
+            let event = |name| {
+                let mut event = read.clone();
+                event["event"] = json!(name);
+                event
+            };
+            let next = tries.next(
+                class,
+                started.elapsed(),
+                Duration::ZERO,
+                event("preflight_read_retry"),
+                running,
+            );
+            if let Err(error) = next.await {
+                if error.is::<FatalEngine>() {
+                    let mut exhausted = event("preflight_read_exhausted");
+                    exhausted["spent_ms"] = json!(tries.spent_ms());
+                    exhausted["bound_ms"] = json!(self.retry_bound.as_millis());
+                    component.trace(exhausted);
+                }
+                return Err(error);
             }
         }
     }

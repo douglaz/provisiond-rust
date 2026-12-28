@@ -464,8 +464,10 @@ def RetryClass.consumes (g : RetryGuards) : RetryClass → Bool
   | .uniqueOnRepeat => false
   | .superseded => !g.generationRefusal
 
-/-- The time spent against the bound after one try. `elapsed` is the whole try, "connection,
-execution, commit, read-back and backoff together"; `standby` is the part of it observed waiting for
+/-- The time spent against the bound after one try. `elapsed` is the whole try without the pause
+that follows it. `OPS-49` counts "connection, execution, commit, read-back and backoff together", and
+the loop adds the pause itself (`retryPlan`), so a pause inside `elapsed` would count twice.
+`standby` is the part of `elapsed` observed waiting for
 the synchronous standby on the sent COMMIT, which `OPS-49` says accounting "MUST exclude". A wait
 that was not observed is not in `standby`, so it counts: `OPS-49` says "Standby wait the observer
 could not sample MAY count against the bound". -/
@@ -566,7 +568,7 @@ def TryResult.outcomes : TryResult → List StoreOutcome
   | .serialization | .uniqueOnRepeat | .superseded => []
 
 /-- One try with its times, and whether a later stop had arrived when it ended or by the end of the
-pause after it. -/
+pause after it. `elapsed` and `pause` do not overlap. -/
 structure RetryTry where
   result         : TryResult
   elapsed        : Nat := 1
@@ -576,7 +578,9 @@ structure RetryTry where
   stoppedInPause : Bool := false
   deriving DecidableEq, Repr
 
-/-- `unfinished` is a sequence that ends while the loop would still repeat. -/
+/-- How the loop ends. `acknowledged` says that the store's reply arrived, whether or not a stop had
+arrived by then: no decision is left to take. How a stop's record ends is `Provisiond.StopRecord`'s.
+`unfinished` is a sequence that ends while the loop would still repeat. -/
 inductive RetryEnding
   | acknowledged | landed | exited | unfinished
   deriving DecidableEq, Repr

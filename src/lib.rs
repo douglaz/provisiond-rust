@@ -12,6 +12,7 @@ pub mod http;
 pub mod ledger;
 pub mod local;
 pub mod pricing;
+mod retry;
 pub mod store;
 pub mod terms;
 pub mod wire;
