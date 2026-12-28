@@ -1,5 +1,5 @@
-"""STO-55, PRV-51 (D-142): unpaid pay-first orders stop no other work. Real PostgreSQL, with the loopback
-provider, rail and pay-first fixtures."""
+"""STO-55, PRV-51, OPS-48 (D-142): unpaid pay-first orders stop no other work, and a cancellation that did
+not finish is reported. Real PostgreSQL, with the loopback provider, rail and pay-first fixtures."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -10,11 +10,15 @@ from harness import eventually
 from journey import LNVPS_INVOICE_QUERY
 from multi_provider import A, B, LNVPS, MultiProviderWorkflow
 from test_canary_drill import kill_engine
+from test_cleanup_journey import alarms
 from test_lnvps_journey import iteration_only, journey_database, simulated_invoice
 from w4_regressions import funded
-from w6 import deletion, operation_state
+from w6 import deletion, operation_state, operator, proof
+from w7 import seed_cleanup
+from workflow import Workflow
 
 HOUR = 3600
+NAME = 'cancellation_unfinished'
 
 
 class PayFirstProvider:
@@ -188,3 +192,58 @@ class ProgressTests(unittest.TestCase):
                 DELETE FROM provisiond.provider_account_status WHERE provider_account='{LNVPS}';
                 DELETE FROM provisiond.provider_accounts WHERE account='{LNVPS}'""")
             w.start_engine(dict(PROVISIOND_WORKERS='1'))
+
+    def test_unfinished_cancellation_alarms_once(self):
+        with journey(lambda h: Workflow(h, default_build=True, operator=True)) as w:
+            w.start_engine()
+            tenant = funded(w, 'cancelled')
+            created = w.request('POST', '/v1/machines', w.create_body(tenant), tenant, 'cancelled', status=202)['id']
+            w.wait_status(created, 'succeeded')
+            machine = operation_state(w, created)['machine']['id']
+            # OPS-41: only a suspended tenant's cancellation goes on although its balance is enough.
+            w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant['tenant_id']}'")
+            w.stop_engine()
+
+            def mine(op):
+                return [a for a in alarms(w, NAME) if a['details']['operation'] == op]
+
+            def raised(op, state):
+                (alarm,) = eventually(lambda: mine(op))
+                self.assertEqual({k: alarm['details'][k] for k in ('episode', 'state', 'machine', 'provider_account')},
+                                 dict(episode=episode, state=state, machine=machine, provider_account=tenant['account']))
+
+            def not_repeated(op):
+                """Still one line for this attempt after more alarm passes and engine starts."""
+                for _ in range(2):
+                    swept = len(w.events('engine', 'resolution_sweep_complete'))
+                    eventually(lambda: len(w.events('engine', 'resolution_sweep_complete')) >= swept + 2)
+                    w.stop_engine()
+                    w.start_engine()
+                self.assertEqual(len(mine(op)), 1)
+
+            failed, episode = seed_cleanup(w, tenant, machine, 'refused-cancellation')
+            self.assertEqual(alarms(w, NAME), [])
+            proof(w, failed, delete='reject')
+            w.start_engine()
+            w.wait_status(failed, 'failed')
+            raised(failed, 'stalled')
+            not_repeated(failed)
+            w.stop_engine()
+
+            def retry(key):
+                return operator(w, f'/v1/episodes/{episode}/actions/retry', dict(reason='fixture retry'),
+                                key)['current_operation_id']
+            unknown = retry('retry-cancellation')
+            hold = w.h.root / 'provider/hold-reconciliation'
+            hold.touch()
+            proof(w, unknown, delete='unknown')
+            w.start_engine()
+            w.wait_status(unknown, 'needs_reconciliation')
+            raised(unknown, 'uncertain')
+            # The reads then show that the machine still runs. The attempt failed, and it is the same one.
+            hold.unlink()
+            w.wait_status(unknown, 'failed')
+            not_repeated(unknown)
+            w.wait_status(retry('retry-cancellation-again'), 'succeeded')
+            eventually(lambda: w.h.sql(f"SELECT count(*) FROM provisiond.alarm_episodes WHERE name='{NAME}'") == '0')
+            self.assertEqual([a['details']['operation'] for a in alarms(w, NAME)], [failed, unknown])

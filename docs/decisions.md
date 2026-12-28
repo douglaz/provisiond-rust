@@ -8996,3 +8996,10 @@ and the engine, and a separate payer's folder.
   refuses when it reads the configured accounts, before it claims anything.
 - **Not covered here.** The waiting order still holds its worker and its queue place (`pvr-4vys`), so pay-first orders wait
   for each other once `PROVISIOND_WORKERS` less one of them are unpaid.
+- **A system cancellation that did not finish is an alarm (OPS-48).** A `stalled` or `uncertain` episode is one that no timer
+  repeats, and nothing told the operator. The engine now raises `cancellation_unfinished` through the alarm episodes that
+  the other conditions use. It is read from `episodes`, so no table or migration is new. Its subject is the attempt, not
+  the episode: an attempt that goes from `uncertain` to `stalled` alarms once, and a retry that fails alarms again even if
+  it fails before the next check. The one attempt stays deliberate; nothing is repeated by itself.
+- **A deletion that never left the host is unchanged.** OPS-11, CNF-31b and CNF-323 leave it to the operator even
+  when the driver reports `accepted: false` (`pvr-7ykb`). It is now at least heard of when the system asked for it.
