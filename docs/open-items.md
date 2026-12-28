@@ -14,9 +14,9 @@ were split into a part the pilot needs and a part that waits. That leaves 204 to
 | State | Items |
 |---|---:|
 | Demonstrated as a whole | 125 |
-| Partial: the map names the item and a recorded run shows some of it | 34 |
-| Partial: only a requirement the item cites has a recorded run | 37 |
-| Open: no recorded run for the item or for a requirement it cites | 8 |
+| Partial: the map names the item and a recorded run shows some of it | 38 |
+| Partial: only a requirement the item cites has a recorded run | 35 |
+| Open: no recorded run for the item or for a requirement it cites | 6 |
 | **Not demonstrated as a whole** | **79** |
 
 An item counts as demonstrated only where the map says the whole item is, and the map says that of
@@ -49,21 +49,21 @@ CNF-319, CNF-324, CNF-325, CNF-327, CNF-343, CNF-345, CNF-359, CNF-364, CNF-368,
 
 ### Partial, named by the map
 
-CNF-18, CNF-32, CNF-55, CNF-56, CNF-57, CNF-149, CNF-188, CNF-198, CNF-228, CNF-233, CNF-236,
-CNF-245, CNF-248, CNF-250, CNF-251, CNF-253, CNF-271, CNF-275, CNF-278, CNF-284, CNF-290, CNF-294,
-CNF-295, CNF-296, CNF-298, CNF-312, CNF-313, CNF-316, CNF-340, CNF-362, CNF-365, CNF-366, CNF-367,
-CNF-373.
+CNF-18, CNF-31a, CNF-31b, CNF-32, CNF-55, CNF-56, CNF-57, CNF-149, CNF-188, CNF-198, CNF-228,
+CNF-233, CNF-236, CNF-245, CNF-248, CNF-250, CNF-251, CNF-253, CNF-271, CNF-275, CNF-278, CNF-284,
+CNF-290, CNF-294, CNF-295, CNF-296, CNF-298, CNF-312, CNF-313, CNF-316, CNF-322, CNF-323, CNF-340,
+CNF-362, CNF-365, CNF-366, CNF-367, CNF-373.
 
 ### Partial, through a cited requirement only
 
 CNF-29, CNF-34, CNF-63, CNF-64, CNF-69, CNF-70, CNF-80, CNF-82, CNF-144, CNF-175, CNF-191, CNF-217,
 CNF-220, CNF-238, CNF-241, CNF-257, CNF-277, CNF-279, CNF-288, CNF-289, CNF-303, CNF-305, CNF-310,
-CNF-318, CNF-322, CNF-323, CNF-329, CNF-330, CNF-339, CNF-342, CNF-352, CNF-354, CNF-358, CNF-360,
-CNF-361, CNF-371, CNF-374.
+CNF-318, CNF-329, CNF-330, CNF-339, CNF-342, CNF-352, CNF-354, CNF-358, CNF-360, CNF-361, CNF-371,
+CNF-374.
 
 ### Open
 
-CNF-16, CNF-20, CNF-31a, CNF-31b, CNF-54, CNF-152, CNF-171, CNF-344.
+CNF-16, CNF-20, CNF-54, CNF-152, CNF-171, CNF-344.
 
 ## Required in part for the pilot
 

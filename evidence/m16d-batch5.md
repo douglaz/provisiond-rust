@@ -6,7 +6,12 @@ Stage served is M16d of P1. The clause tables refer to the
 [D-145](../docs/decisions.md#d-145-no-floating-point-the-tenants-identifier-and-an-absence-that-is-recorded) record what changed in
 the product.
 
-The catalogue declares the runs of this page. Their recording follows on the commit that holds them.
+The [recorded manifest](runs/m16d-batch5/manifest.json) binds 99 passing scenarios to clean commit
+`8d90c2b0808d6118b7496a7f1470452d158f595e`: the 73 of the previous recording, repeated because product code and
+the pinned specification changed, and 26 more. The run started at `2026-12-28T21:26:09Z` and finished at
+`2026-12-28T23:18:53Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
+`60db9493e469465225b9668d7dea0ae498cb6dfe3a9af6c0a67d07e09eaf9ed4`. The previous recording is
+in commit `748ab99`.
 
 CNF-1, CNF-2, CNF-8, CNF-10, CNF-11, CNF-14, CNF-15, CNF-19, CNF-23, CNF-27, CNF-79, CNF-85, CNF-86, CNF-90,
 CNF-97, CNF-125, CNF-155, CNF-166, CNF-169, CNF-174, CNF-189, CNF-197 and CNF-274 are new as whole items. So are, in a

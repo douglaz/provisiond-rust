@@ -291,7 +291,8 @@ clean commit and writes their records and one manifest under `evidence/runs/`. I
 `PROVISIOND_HARNESS_*` variables as the harness. `--jobs N` runs N scenarios at a time, each with its own
 share of the ports up to 25999. Each builds about 3 GB below `PROVISIOND_HARNESS_ROOT`, which counts as
 memory when that is memory-backed: three at a time fit in 16 GB with `CARGO_INCREMENTAL=0`. If one scenario
-is refused, no manifest is written.
+is refused, no manifest is written. The scenario `purchase_real_provider` also needs the virtual machine that
+[its section](#a-purchase-from-the-real-provider-software) builds, in the checkout that records.
 
 ## The books against the model
 

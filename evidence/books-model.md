@@ -4,7 +4,8 @@ What [D-141](../docs/decisions.md#d-141-the-recorded-books-are-replayed-through-
 its runs showed. [Testing](../docs/testing.md#the-books-against-the-model) says how to read a refusal, and lists each
 part of the model's invariant with the constraint, the replay or the code that holds it.
 
-The [recorded manifest](runs/books-model/manifest.json) binds 73 passing scenarios to clean commit
+The [current recording](runs/m16d-batch5/manifest.json) repeats every scenario of this page. The
+manifest in commit `748ab99` binds 73 passing scenarios to clean commit
 `5601ac03aaeb96fc80219a57f8a8540b8a473e41`: those of the previous recording, repeated because product code, the store
 and the pinned specification changed. The run started at `2026-12-28T13:36:56Z` and finished at `2026-12-28T14:50:09Z` with
 PostgreSQL 18.6. The manifest SHA-256 is `18b5a762cde90b977f30b6ce0d809901c801eee6c39489a57ac3a8c72b04690d`. The previous
