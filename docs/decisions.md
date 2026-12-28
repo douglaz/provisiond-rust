@@ -9102,7 +9102,8 @@ and the engine, and a separate payer's folder.
 - **An error of the engine's own stays `internal`, and the statement does not reach that kind.** So an order or a deletion that a
   local failure held back past the boundary is now `needs_reconciliation`. Before, `accepted: false` settled it `failed`. The reads that
   follow settle it. A failed upload of a create's key is judged by the upload, and one held back here still settles `failed`.
-- **A create whose order never left leaves its uploaded key to the complete pass (PRV-9),** as any other failed create does.
+- **A create whose order never left asks once for the deletion of the key it uploaded (PRV-9),** as after any certain refusal, and the
+  complete pass removes what is left. On the pay-first channel only the pass does.
 - **Kept, and stricter than the text:** an unknown acceptance (`null`) leaves every error kind open. OPS-11 names only a redirect. The hosted
   driver reports `null` for no other certain kind.
 - **A timed-out read after an accepted order says that the order may still be pending** and must not be repeated (PRV-11).
