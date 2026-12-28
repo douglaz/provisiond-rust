@@ -292,7 +292,7 @@ def main():
                 self.reply({} if invalid else [e['value'] for e in rows]);return
             operation=body.get('operation')
             identity=dict(command=operation,account=body.get('account'),correlator=body.get('correlator'),path=self.path,resolution=body.get('resolution',False))
-            if self.path=='/search' and identity['resolution']:identity['channel']=body.get('channel')
+            if self.path=='/search' and (identity['resolution'] or state['evidence'].get(operation,{}).get('settling')):identity['channel']=body.get('channel')
             with late_lock:
                 armed=state.get('late_read')
                 if armed and armed['path']==self.path and armed.get('operation',operation)==operation:state['late_read']=None
@@ -466,7 +466,7 @@ def main():
                 return
             if self.path=='/search':
                 record('read_only',**identity)
-                if body.get('resolution') and proof:
+                if proof and (body.get('resolution') or proof.get('settling')):
                     search=proof.get('search','normal')
                     if search=='failed' or proof.get('failed_channel')==body['channel']:
                         record('resolution_search_failed',**identity)
@@ -530,7 +530,7 @@ def main():
                 if direct_fault in ('rate_limited', 0):
                     record('direct_read_refused',external_id=body.get('external_id'),**identity)
                     self.reply({'error':{'kind':'rate_limited','message':'controlled read throttle','retryable':True,'details':{'accepted':None,'retry_after_ms':1000}}});return
-                if body.get('resolution') and self.path=='/get' and proof.get('direct'):
+                if proof.get('direct') and self.path=='/get' and (body.get('resolution') or proof.get('settling')):
                     record('resolution_direct_activated',direct=proof['direct'],**identity)
                     if proof['direct']=='failed':
                         self.reply({'error':{'kind':'network','message':'controlled read failure','retryable':True,'details':{'accepted':None}}});return

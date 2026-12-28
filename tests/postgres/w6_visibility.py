@@ -132,4 +132,97 @@ def slow_delete(w):
         w.h.event('w6_lagging_delete', arm=arm, operation=op, external_id=resource, window=window, reads=[t - ended for t in read()], snapshot=settled)
 
 
-VISIBILITY = dict(w6_slow_listing=slow_listing, w6_slow_delete=slow_delete)
+def one_match(w):
+    """CNF-324, OPS-27/38, PRV-38: an accepted create settles on one resource of all channels that a direct read confirms."""
+    from w6 import eligible, operation_state, proof
+    single = json.loads(descriptor(w, 'sim-a'))['channels']
+    w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{"channels":["orders","alternate"]}'""")
+    hold = w.h.root / 'provider/hold-reconciliation'
+    searches = lambda op: len(asked(w, op, '/search'))
+    money = lambda op: [(c['state'], c['reserved_sats']) for c in operation_state(w, op)['commitments']]
+    elsewhere = lambda op: dict(account=account, channel='alternate', correlator=op, external_id='LISTED-' + op, state='running', present=True)
+
+    def ordered(name, **evidence):
+        """The worker's own proof, while no pass resolves anything beside it."""
+        nonlocal account
+        w.stop_engine()
+        hold.touch()
+        tenant, _, op = admit(w, 'one-match-' + name)
+        account = tenant['account']
+        proof(w, op, settling=True, **{k: v(op) if callable(v) else v for k, v in evidence.items()})
+        w.start_engine()
+        eventually(lambda: w.status(op) not in ('queued', 'running'))
+        w.stop_engine()
+        journal = external(w, op)
+        assert [e['stage'] for e in journal if e['path'] == '/order'] == ['request_received', 'accepted', 'resource_created', 'response_returned']
+        return op, [e['channel'] for e in journal if (e['path'], e['stage']) == ('/search', 'request_received')]
+
+    # The negative window is one minute.
+    aged = lambda op: w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '10 minutes' WHERE id='{op}'")
+
+    def resolve(op, status, **evidence):
+        proof(w, op, **evidence)
+        eligible(w, op) if status == 'succeeded' else aged(op)
+        w.start_engine()
+        hold.unlink(missing_ok=True)
+        w.wait_status(op, status)
+        w.stop_engine()
+        return operation_state(w, op)
+
+    account = None
+    op, channels = ordered('normal')
+    state = operation_state(w, op)
+    assert (state['operation']['status'], state['operation']['resolution'], channels) == ('succeeded', None, ['orders', 'alternate']), state
+    for name, matches, evidence in (
+            ('zero', 0, dict(search='empty')), ('many', 2, dict(search='many')),
+            ('one-on-each', 2, dict(channels=lambda op: dict(orders=[dict(elsewhere(op), channel='orders', external_id='OTHER-' + op)], alternate=[elsewhere(op)]))),
+            ('failed', None, dict(failed_channel='alternate')), ('not-authoritative', None, dict(incomplete_channel='alternate')),
+            ('read-failed', None, dict(direct='failed')), ('read-gone', None, dict(direct='absent'))):
+        op, channels = ordered(name, **evidence)
+        state = operation_state(w, op)
+        details = state['operation']['error']['details'] if state['operation']['error'] else None
+        assert state['operation']['status'] == 'needs_reconciliation' and state['machine'] is None and not state['ledger'], ('OPS-27', name, state['operation'])
+        assert channels == ['orders', 'alternate'] and details['accepted'] is True and details.get('matches') == matches, (name, channels, details)
+        if matches == 2:
+            # OPS-38: nor does a later search attach one of the duplicates.
+            proof(w, op, **{k: v(op) if callable(v) else v for k, v in evidence.items()})
+            eligible(w, op)
+            w.start_engine()
+            hold.unlink()
+            eventually(lambda: [e for e in events(w.engine, 'resolution_search') if e['operation'] == op and e['evidence']['matches'] == 2])
+            swept = sweeps(w)
+            eventually(lambda: sweeps(w) >= swept + 2)
+            assert w.status(op) == 'needs_reconciliation' and operation_state(w, op)['machine'] is None
+            w.stop_engine()
+        state = resolve(op, 'succeeded', search='normal')
+        created = next(e['resource'] for e in external(w, op) if e['stage'] == 'resource_created')
+        assert (state['machine']['external_id'], len(orders(w, op))) == (created, 1), state['machine']
+
+    # OPS-33: a matched order in progress outlives the negative window.
+    for name, search in (('progress', 'in_progress'), ('nothing', 'incomplete')):
+        op, _ = ordered(name, search='empty')
+        reserved = money(op)
+        assert reserved[0][0] == 'open' and reserved[0][1] > 0
+        proof(w, op, search=search)
+        aged(op)
+        w.start_engine()
+        hold.unlink()
+        if name == 'nothing':
+            eventually(lambda: money(op) == [('closed', 0)])
+        before, swept = searches(op), sweeps(w)
+        eventually(lambda: sweeps(w) >= swept + 4)
+        state = operation_state(w, op)
+        assert (state['operation']['status'], state['operation']['resolution']) == ('needs_reconciliation', None), ('OPS-33', name, state['operation'])
+        assert searches(op) >= before + 4, 'the passes go on searching both channels'
+        assert money(op) == (reserved if name == 'progress' else [('closed', 0)]), ('OPS-33', name, money(op))
+        w.stop_engine()
+        if name == 'progress':
+            assert resolve(op, 'succeeded', search='normal')['operation']['resolution'] == 'observed', 'the order was delivered'
+    # A complete search that finds nothing ends it.
+    state = resolve(op, 'failed', search='empty')
+    assert state['operation']['resolution'] == 'absent' and not state['ledger'] and state['machine'] is None
+    w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{json.dumps(dict(channels=single))}'")
+    w.h.event('w6_one_match', operation=op, resolution=state['operation']['resolution'])
+
+
+VISIBILITY = dict(w6_slow_listing=slow_listing, w6_slow_delete=slow_delete, w6_one_match=one_match)
