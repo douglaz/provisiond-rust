@@ -635,7 +635,7 @@ def worker(w):
         w.start_engine()
         tenant, other = funded(w, 'orders', 1_000_000), funded(w, 'orders-suspended', 1_000_000)
         lapsed = 'extended cut fresh fresh_funded gone lowered forgotten suspended'.split()
-        bound = 'returned returned_spent bound_recorded bound_live bound_quarantined bound_scheduled forgotten_mark forgotten_row forgotten_exit'.split()
+        bound = 'returned returned_spent bound_recorded bound_live bound_quarantined bound_scheduled forgotten_mark forgotten_row forgotten_closed'.split()
         late = 'between lost raced raced_unrecorded raced_late'.split()
         a = arms(w, (tenant, [n for n in lapsed if n != 'suspended'] + bound + late + ['forgotten_early', 'forgotten_ended']), (other, ['suspended']))
         with paused(w, 'hold-dispatch', 'test_dispatch_paused'):
@@ -653,11 +653,11 @@ def worker(w):
                 a[name].history(PAST_BOUND if not name.startswith('forgotten') else [])
             # LDG-64: with no row of the currency left, the outage counts from the last charge: from the
             # record of it where there is one, whose machine's mark moves on, or else from the mark.
-            for name, seconds in dict(forgotten_mark=700, forgotten_row=700, forgotten_exit=700, forgotten_ended=700, forgotten_early=300).items():
+            for name, seconds in dict(forgotten_mark=700, forgotten_row=700, forgotten_closed=700, forgotten_ended=700, forgotten_early=300).items():
                 a[name].history([])
                 charged(w, a[name].machine, now() - timedelta(seconds=seconds))
             # A row that an exit closed counts as well, unless it records that its outage ended (ADR-0064).
-            for name, until, end in (('forgotten_row', None, None), ('forgotten_exit', 100, None), ('forgotten_ended', 400, 400)):
+            for name, until, end in (('forgotten_row', None, None), ('forgotten_closed', 100, None), ('forgotten_ended', 400, 400)):
                 recorded, after = a[name].machine, lambda s: 'NULL' if s is None else f"t.high_water_mark+interval '{s} seconds'"
                 h.sql(f"""INSERT INTO provisiond.operator_deficiencies(provider_account,subject_kind,subject_id,operation_id,cause,native_minor,currency,idempotency_key,absorbed_from,absorbed_until,absorbed_seconds,outage_ended_at)
                         SELECT m.provider_account,'machine',m.id,(SELECT id FROM provisiond.operations WHERE machine_id=m.id LIMIT 1),'rate_outage',0,'{a[name].currency}','{name}',t.high_water_mark,{after(until)},{until or 0},{after(end)}
