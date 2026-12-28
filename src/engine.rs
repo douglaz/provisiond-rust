@@ -913,10 +913,11 @@ impl Engine {
                     .await;
             }
             let result = result.map_err(|e| format!("{e:#}"));
-            engine.finish_record(&pending, result.clone(), &id, number);
+            // Who waits for the record may end the process once it is published. The line comes first.
             component.trace(
                 json!({"event":"settlement_finished","operation":id,"landed":matches!(result,Ok(true)),"affected":result.as_ref().ok()}),
             );
+            engine.finish_record(&pending, result.clone(), &id, number);
             if let Err(error)=&result {engine.database.fatal(&format!("atomic settlement failed for {id}: {error}"));}
         })?;
         Ok(record)
@@ -1146,8 +1147,8 @@ impl Engine {
                     tx.settle(&claim,if ambiguous {"needs_reconciliation"}else{"failed"},&Value::Null,&error.0).await
                 })
             }).await.map_err(|e|format!("{e:#}"));
-            engine.finish_record(&record, result.clone(), &operation_id, number);
             component.trace(json!({"event":"stop_record_finished","operation":operation_id,"landed":matches!(result,Ok(true)) || (result.is_ok() && crate::store::test_defect("terminal_zero")),"affected":result.as_ref().ok(),"detail":result.as_ref().err()}));
+            engine.finish_record(&record, result, &operation_id, number);
         })?;
         Ok(())
     }
