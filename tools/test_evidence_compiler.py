@@ -44,7 +44,7 @@ EPISODES = "termination_episodes"
 PROMOTION = "recovery_promotion_and_close"  # all of W7: one child for each case
 LATE_POLL = "w7_lossy_late_poll"  # the child that holds a poll until its time limit
 MULTI_PROVIDER = "multi_provider_selection"  # a journey of the harness, whose manifest holds its report
-FIRST_BATCH = {f"CNF-{n}" for n in (25, 35, 89, 93, 103, 109, 158, 368)}
+FIRST_BATCH = {f"CNF-{n}" for n in (25, 35, 88, 89, 93, 103, 109, 158, 368)}
 SECOND_BATCH = {f"CNF-{n}" for n in (
     7, 9, 21, 24, 26, 30, 33, 59, 74, 95, 107, 110, 150, 154, 178, 190, 196, 203,
 )}
@@ -57,7 +57,7 @@ FOURTH_BATCH = {f"CNF-{n}" for n in (159, 160, 161, 162, 211, 212, 216, 235, 262
 RATE_WINDOW = {"CNF-99", "CNF-218", "CNF-308", "CNF-319"}
 CREDENTIAL_BOUNDARY = {f"CNF-{n}" for n in (58, 60, 61, 71, 72, 73, 81, 102, 104, 142, 151, 153, 157, 173)}
 COVER_AND_OFFERS = {f"CNF-{n}" for n in (92, 101, 126, 134, 219, 282)}
-REGTEST_DEPOSITS = {"CNF-118", "CNF-120", "CNF-122", "CNF-127", "CNF-128", "CNF-129", "CNF-254"}
+REGTEST_DEPOSITS = {"CNF-118", "CNF-120", "CNF-121", "CNF-122", "CNF-127", "CNF-128", "CNF-129", "CNF-254"}
 ADDED_WHOLE = {"CNF-390"}  # added since the sort
 PRICE_AND_CHECK_AGES = {"CNF-139"} | ADDED_WHOLE
 SCENARIO_COUNT = 90
@@ -607,7 +607,7 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 88, "partial": 92, "partial_named": 37,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 89, "partial": 91, "partial_named": 36,
             "partial_cited": 55, "unrecorded": 24, "added_since_sort_total": 13, "added_since_sort_demonstrated": 1,
             "added_since_sort_partial": 10, "added_since_sort_unrecorded": 2,
         })

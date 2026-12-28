@@ -138,6 +138,27 @@
       ]
     },
     {
+      "id": "CNF-88",
+      "arms": [
+        {
+          "requirement": "CNF-88",
+          "map_arm": "Unrecorded machine is reported and absent from tenant inventory",
+          "scenario": "unrecorded_account_inventory",
+          "witnesses": [
+            "w6_account"
+          ]
+        },
+        {
+          "requirement": "CNF-88",
+          "map_arm": "an unpaid pay-first order that the provider lists is not reported and leaves the solvency check complete",
+          "scenario": "pay_first_and_spend_ceilings",
+          "witnesses": [
+            "test_listed_order_is_unrecorded_only_once_its_reserve_is_released"
+          ]
+        }
+      ]
+    },
+    {
       "id": "CNF-89",
       "arms": [
         {
@@ -1561,6 +1582,20 @@
       ]
     },
     {
+      "id": "CNF-121",
+      "arms": [
+        {
+          "requirement": "CNF-121",
+          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address. `regtest_unreachable`: with a node away the deposit is refused `502` `network`, retryable, naming neither rail and leaving no deposit and no idempotency record, and the same key succeeds afterwards",
+          "scenario": "regtest_deposits",
+          "witnesses": [
+            "regtest_payments",
+            "regtest_unreachable"
+          ]
+        }
+      ]
+    },
+    {
       "id": "CNF-122",
       "arms": [
         {
@@ -1812,9 +1847,17 @@
         "test_cnf381_gross_survives_payment_debit_refund_and_delete_credit",
         "test_cnf382_month_boundary_retention_and_restart",
         "test_cnf382_lossless_promotion_refuses_while_incident_open",
-        "test_cnf382_disabling_after_claim_records_refused"
+        "test_cnf382_disabling_after_claim_records_refused",
+        "test_listed_order_is_unrecorded_only_once_its_reserve_is_released"
       ],
       "partial_claims": [
+        {
+          "id": "CNF-88",
+          "map_arm": "an unpaid pay-first order that the provider lists is not reported and leaves the solvency check complete",
+          "witnesses": [
+            "test_listed_order_is_unrecorded_only_once_its_reserve_is_released"
+          ]
+        },
         {
           "id": "CNF-55",
           "map_arm": "`test_stop_lever_refuses_queued_simulator_order`",
@@ -6350,7 +6393,7 @@
         },
         {
           "id": "CNF-121",
-          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address. `regtest_unreachable`: with a node away the deposit is refused `502` `network`, retryable, naming neither rail and leaving no deposit and no idempotency record, and the same key succeeds afterwards. The second arm is not recorded yet.",
+          "map_arm": "each request of one tenant has its own address, and the same key returns the same invoice and address. `regtest_unreachable`: with a node away the deposit is refused `502` `network`, retryable, naming neither rail and leaving no deposit and no idempotency record, and the same key succeeds afterwards",
           "witnesses": [
             "regtest_payments",
             "regtest_unreachable"

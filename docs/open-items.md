@@ -13,14 +13,14 @@ were split into a part the pilot needs and a part that waits. That leaves 204 to
 
 | State | Items |
 |---|---:|
-| Demonstrated as a whole | 88 |
-| Partial: the map names the item and a recorded run shows some of it | 37 |
+| Demonstrated as a whole | 89 |
+| Partial: the map names the item and a recorded run shows some of it | 36 |
 | Partial: only a requirement the item cites has a recorded run | 55 |
 | Open: no recorded run for the item or for a requirement it cites | 24 |
-| **Not demonstrated as a whole** | **116** |
+| **Not demonstrated as a whole** | **115** |
 
 An item counts as demonstrated only where the map says the whole item is, and the map says that of
-88. The second kind of partial is weak evidence: the run was made for the requirement, and nobody has
+89. The second kind of partial is weak evidence: the run was made for the requirement, and nobody has
 checked how much of the item it covers.
 
 **Batch 2 snapshot.** Against the map at `6957ff0`, no item moved between open and partial in batch 2.
@@ -36,20 +36,20 @@ CNF-361, CNF-374.
 ### Demonstrated as a whole
 
 CNF-3, CNF-7, CNF-9, CNF-21, CNF-22, CNF-24, CNF-25, CNF-26, CNF-30, CNF-33, CNF-35, CNF-58, CNF-59,
-CNF-60, CNF-61, CNF-62, CNF-71, CNF-72, CNF-73, CNF-74, CNF-76, CNF-81, CNF-84, CNF-87, CNF-89,
-CNF-92, CNF-93, CNF-95, CNF-96, CNF-99, CNF-100, CNF-101, CNF-102, CNF-103, CNF-104, CNF-106,
-CNF-107, CNF-109, CNF-110, CNF-126, CNF-134, CNF-142, CNF-150, CNF-151, CNF-153, CNF-154, CNF-157,
-CNF-158, CNF-159, CNF-160, CNF-161, CNF-162, CNF-163, CNF-164, CNF-165, CNF-168, CNF-173, CNF-178,
-CNF-190, CNF-196, CNF-199, CNF-203, CNF-211, CNF-212, CNF-216, CNF-218, CNF-219, CNF-235, CNF-259,
-CNF-260, CNF-262, CNF-282, CNF-291, CNF-299, CNF-304, CNF-307, CNF-308, CNF-309, CNF-311, CNF-315,
-CNF-317, CNF-319, CNF-327, CNF-345, CNF-359, CNF-364, CNF-368, CNF-369.
+CNF-60, CNF-61, CNF-62, CNF-71, CNF-72, CNF-73, CNF-74, CNF-76, CNF-81, CNF-84, CNF-87, CNF-88, CNF-89,
+CNF-92, CNF-93, CNF-95, CNF-96, CNF-99, CNF-100, CNF-101, CNF-102, CNF-103, CNF-104, CNF-106, CNF-107,
+CNF-109, CNF-110, CNF-126, CNF-134, CNF-142, CNF-150, CNF-151, CNF-153, CNF-154, CNF-157, CNF-158,
+CNF-159, CNF-160, CNF-161, CNF-162, CNF-163, CNF-164, CNF-165, CNF-168, CNF-173, CNF-178, CNF-190,
+CNF-196, CNF-199, CNF-203, CNF-211, CNF-212, CNF-216, CNF-218, CNF-219, CNF-235, CNF-259, CNF-260,
+CNF-262, CNF-282, CNF-291, CNF-299, CNF-304, CNF-307, CNF-308, CNF-309, CNF-311, CNF-315, CNF-317,
+CNF-319, CNF-327, CNF-345, CNF-359, CNF-364, CNF-368, CNF-369.
 
 ### Partial, named by the map
 
-CNF-18, CNF-32, CNF-55, CNF-56, CNF-57, CNF-85, CNF-88, CNF-149, CNF-188, CNF-198, CNF-228, CNF-233,
-CNF-236, CNF-245, CNF-248, CNF-250, CNF-251, CNF-253, CNF-271, CNF-274, CNF-275, CNF-278, CNF-284,
-CNF-290, CNF-294, CNF-295, CNF-296, CNF-298, CNF-312, CNF-313, CNF-316, CNF-340, CNF-362, CNF-365,
-CNF-366, CNF-367, CNF-373.
+CNF-18, CNF-32, CNF-55, CNF-56, CNF-57, CNF-85, CNF-149, CNF-188, CNF-198, CNF-228, CNF-233, CNF-236,
+CNF-245, CNF-248, CNF-250, CNF-251, CNF-253, CNF-271, CNF-274, CNF-275, CNF-278, CNF-284, CNF-290,
+CNF-294, CNF-295, CNF-296, CNF-298, CNF-312, CNF-313, CNF-316, CNF-340, CNF-362, CNF-365, CNF-366,
+CNF-367, CNF-373.
 
 ### Partial, through a cited requirement only
 

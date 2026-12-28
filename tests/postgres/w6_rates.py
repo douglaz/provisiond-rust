@@ -230,13 +230,13 @@ def replayed(w, wanted):
         FROM unnest('{{{','.join(times)}}}'::timestamptz[]) t,LATERAL provisiond.rate_at('{currency}',t) r""")) for currency, times in wanted.items()}
 
 
-# A day of passes, one a minute, that ended two hours ago. A page of machines and a waiting attempt ask
-# these of it, each inside the store's limit for one statement.
+# A day of passes, one a minute. A page of machines asks both of it once a machine, two hours after its end and
+# in one statement of half a second. The bound is on the pages read, since the time also depends on the computer.
 DAY_OF_PASSES = """INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,staleness_bound_seconds,rate_num,rate_den,source,
         haircut_bps,minor_scale,rounding_version,window_rate_num,window_rate_den) SELECT 'DAY',i,t,t,300,10,1,'stamped',0,2,'ceil-v1',10,1
         FROM generate_series(1,1440) i,LATERAL (SELECT clock_timestamp()-interval '2 hours'-(1440-i)*interval '1 minute' AS t) p"""
-ANSWERS = """SET statement_timeout='500ms'; SELECT count(provisiond.rate_outage_start('DAY',clock_timestamp())),
-    min(provisiond.recovery_rate_present('DAY',clock_timestamp()-interval '3 hours',clock_timestamp()))::int FROM generate_series(1,100)"""
+ANSWERS = """SELECT t-provisiond.rate_outage_start('DAY',t),provisiond.recovery_rate_present('DAY',t-interval '3 hours',t)::int
+    FROM (SELECT max(accepted_at)+interval '2 hours' AS t FROM provisiond.rate_observations WHERE currency='DAY') asked"""
 
 
 def ended(w, tenant, ids, currency, maximum, post):
@@ -402,7 +402,11 @@ def replay(w):
         wanted = {history.currency: instants(w, history) for history in histories}
         before = replayed(w, wanted)
         h.sql(DAY_OF_PASSES)
-        assert h.sql(ANSWERS).splitlines()[-1] == '100|3900', 'a long history must not slow its readers'
+        assert h.sql(ANSWERS) == '01:55:00|3900'
+        plan = json.loads(h.sql('EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ' + ANSWERS))[0]['Plan']
+        pages = plan['Shared Hit Blocks'] + plan['Shared Read Blocks']
+        h.event('w6_day_of_passes', pages=pages)
+        assert pages < 2_000, ('a long history must not slow its readers', pages)
         currencies = {code: dict(window_seconds=300, quorum=3, minor_scale=2, haircut_bps=0) for code in [*wanted, 'TTZ', *PRINTS]}
         for code, (honest_prices, _, _) in PRINTS.items():
             for order, price in enumerate(honest_prices, 1):

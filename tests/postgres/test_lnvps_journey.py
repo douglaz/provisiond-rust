@@ -2131,16 +2131,27 @@ COMMIT /* store COMMIT */;
     def test_listed_order_is_unrecorded_only_once_its_reserve_is_released(self):
         # PRV-51/OPS-32/33: the provider lists an unpaid order as a machine. While its create holds the
         # customer's reserve, that is no stray machine; after an abandonment it is the operator's problem.
-        with lnvps_database() as (journey, upstream):
+        def check_is_complete(w):
+            """LDG-20/40: only a complete check lifts a halt. Every account and balance is stated here."""
+            w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{"bitcoin_direct":true}';
+                UPDATE provisiond.funding_health SET solvency_halt=true""")
+            account_passes(w)
+            covered = operator(w, '/v1/provider-accounts/lab/billing', method='GET')['coverage']
+            self.assertIs(covered['halt_in_force'], not covered['complete'], covered)
+            return covered['complete']
+
+        with lnvps_database(held_sats=1_000_000) as (journey, upstream):
             h, w = journey.h, journey.workflow
             op = payable_order(journey, 'listed-order')
             account_passes(w)
             self.assertEqual(cleanup_reports(h, 'machine'), set(), 'the order that waits for its payer')
+            self.assertTrue(check_is_complete(w), 'CNF-88: the order that waits for its payer')
             w.stop_engine()
             w.start_engine()
             w.wait_status(op, 'needs_reconciliation')
             account_passes(w)
             self.assertEqual(cleanup_reports(h, 'machine'), set(), 'the order in reconciliation')
+            self.assertTrue(check_is_complete(w), 'CNF-88: the order in reconciliation')
             # CNF-88: a payment that only the payer reports changes nothing.
             refusal = operator(w, f'/v1/operations/{op}/actions/resolve', dict(
                 resolution='absent', operator_ref='payer-paid', payer_evidence=dict(
@@ -2152,6 +2163,7 @@ COMMIT /* store COMMIT */;
             operator(w, f'/v1/operations/{op}/actions/resolve',
                      dict(resolution='abandoned', operator_ref='payer-record-uncertain'), 'listed-order')
             eventually(lambda: cleanup_reports(h, 'machine') == {'1'})
+            self.assertFalse(check_is_complete(w), 'an unrecorded machine can still bill the operator')
             upstream.stage = 'absent'
             eventually(lambda: cleanup_reports(h, 'machine') == set())
         # The provider's record shows the invoice paid, or OPS-33 releases the reserve: it is reported.

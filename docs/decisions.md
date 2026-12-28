@@ -9015,9 +9015,9 @@ and the engine, and a separate payer's folder.
   arrives after its deposit expired, or while the service was down, is credited once and the deposit stays expired.
   The simulated rail is asked about single addresses. It is not asked after the expiry, and such a payment waits for the
   operator's recovery. CNF-130 now describes both.
-- **What the pin takes back.** CNF-88 now also asks for a complete solvency check while an unpaid order is listed, and no
-  run shows one (`pvr-he7c`). CNF-121 now also asks what a deposit answers without a node. `regtest_unreachable` shows it,
-  but no recorded run does yet. Both are partial until then. CNF-282 only gained an exception, and its run still shows it.
+- **What the pin takes back.** CNF-88 now also asks for a complete solvency check while an unpaid order is listed, and the
+  case for it states every account and balance. CNF-121 now also asks what a deposit answers without a node, which
+  `regtest_unreachable` shows. CNF-282 only gained an exception, and its run still shows it.
 
 ### D-141. The recorded books are replayed through the specification's model
 
