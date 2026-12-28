@@ -303,7 +303,7 @@ The runner builds the oracle with the service; by hand it is `lake build oracle`
 - A case fails with the first row that the model cannot write and the reason. Its history stays in
   `books-history.json` under the case's folder. `oracle.translate` turns that file into the input of `oracle replay`.
 - The `books_replayed` event of the case's manifest counts the rows that were covered and, by reason, those that were not.
-  Rows not covered are not a pass. A write of a test's own to a money table is noted by a trigger that the harness installs
+  Rows not covered are not a pass ([recorded counts](../evidence/books-model.md)). A write of a test's own to a money table is noted by a trigger that the harness installs
   (`tests/postgres/rate_fixture.sql`), so it is never taken for the product's.
 - `books_retained` compares the acknowledged history with the promoted one in every W7 case that promotes. After
   the lossy restore it must refuse.
