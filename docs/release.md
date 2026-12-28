@@ -463,14 +463,19 @@ Before this procedure, or any start of a component, uses a database that a build
        OR EXISTS(SELECT FROM provisiond.machines m WHERE m.id=c.machine_id AND m.tenant_id<>c.tenant_id)
    UNION ALL SELECT 'entry',id FROM provisiond.ledger_entries l
        WHERE (kind='topup' AND amount_sats<0) OR (kind LIKE '%\_debit' AND amount_sats>0)
-       OR (kind IN ('usage_debit','setup_fee_debit','first_unit_debit') AND NOT EXISTS(
-           SELECT FROM provisiond.commitments c WHERE c.id=l.commitment_id AND c.tenant_id=l.tenant_id))
+       OR (kind IN ('usage_debit','setup_fee_debit','first_unit_debit') AND commitment_id IS NULL)
+       OR EXISTS(SELECT FROM provisiond.commitments c WHERE c.id=l.commitment_id AND c.tenant_id<>l.tenant_id)
    UNION ALL SELECT 'payment',p.id FROM provisiond.payments p JOIN provisiond.ledger_entries l ON l.id=p.ledger_entry_id
        WHERE (l.tenant_id,l.amount_sats)<>(p.credited_tenant_id,p.amount_sats)
-   UNION ALL SELECT 'deficiency',id FROM provisiond.operator_deficiencies WHERE clamped_sats<=0 OR (cause='rate_outage'
-       AND (absorbed_from IS NULL OR absorbed_until<absorbed_from OR absorbed_seconds<>
+   UNION ALL SELECT 'deficiency',id FROM provisiond.operator_deficiencies d WHERE clamped_sats<=0
+       OR (cause<>'rate_outage' AND (absorbed_from IS NOT NULL OR absorbed_until IS NOT NULL))
+       OR (cause='rate_outage' AND (absorbed_from IS NULL OR absorbed_until<absorbed_from OR absorbed_seconds<>
            COALESCE(ceil(extract(epoch FROM absorbed_until-absorbed_from)),0)))
-   UNION ALL SELECT 'machine',id FROM provisiond.machines m WHERE destroy_committed IS NOT NULL AND (meter_stopped_at IS NOT NULL
+       OR (cause='rate_outage' AND absorbed_until IS NULL AND EXISTS(SELECT FROM provisiond.operator_deficiencies o
+           WHERE o.id<>d.id AND (o.subject_kind,o.subject_id)=(d.subject_kind,d.subject_id)
+           AND o.cause='rate_outage' AND o.absorbed_until IS NULL))
+   UNION ALL SELECT 'machine',id FROM provisiond.machines m WHERE customer_rate_num<0 OR customer_rate_den<=0
+       OR destroy_committed IS NOT NULL AND (meter_stopped_at IS NOT NULL
        OR NOT EXISTS(SELECT FROM provisiond.episodes e WHERE e.id=m.destroy_committed AND e.machine_id=m.id));
    ```
 
