@@ -1,12 +1,15 @@
 import Provisiond.Meter
 import Provisiond.Runway
+import Provisiond.Claim
 
-/-! Binary wire-bytes FFI entrypoint for `Provisiond.Meter` and `Provisiond.Runway`.
+/-! Binary wire-bytes FFI entrypoint for `Provisiond.Meter`, `Provisiond.Runway` and the retry
+decision of `Provisiond.Claim`.
 
 Frame layout (big-endian):
 - Bytes `0..4`: ASCII magic `"PRVD"` (`0x50 0x52 0x56 0x44`)
 - Byte `4`: wire version (`1`)
-- Byte `5`: request op (`0x01=METER_STEP`, `0x02=RUNWAY_DERIVE`, `0x03=METER_STREAM`)
+- Byte `5`: request op (`0x01=METER_STEP`, `0x02=RUNWAY_DERIVE`, `0x03=METER_STREAM`,
+            `0x04=RETRY_DECIDE`)
             or response status (`0x00=OK`, `0x01=MALFORMED`, `0x02=DOMAIN`,
             `0x03=BAD_VERSION`, `0x04=BOUNDS`)
 
@@ -29,6 +32,7 @@ private def wireVersion : UInt8 := 0x01
 private def opMeterStep : UInt8 := 0x01
 private def opRunwayDerive : UInt8 := 0x02
 private def opMeterStream : UInt8 := 0x03
+private def opRetryDecide : UInt8 := 0x04
 
 private def statusOk : UInt8 := 0x00
 private def statusMalformed : UInt8 := 0x01
@@ -220,6 +224,39 @@ private def handleMeterStream (bs : ByteArray) : Except UInt8 (Array UInt8) := d
   out ← pushVarNat out rFinal.den
   return out
 
+open Claim (RetryClass RetryDecision currentRetry retryCharge retryDecision)
+
+private def readRetryClass : UInt8 → Except UInt8 RetryClass
+  | 0x00 => .ok .storeError
+  | 0x01 => .ok .lostReply
+  | 0x02 => .ok .serialization
+  | 0x03 => .ok .uniqueOnRepeat
+  | 0x04 => .ok .superseded
+  | 0x05 => .ok .lostClaimReply
+  | _ => .error statusMalformed
+
+private def retryDecisionByte : RetryDecision → UInt8
+  | .repeatNow => 0x00
+  | .repeatAfterPause => 0x01
+  | .landed => 0x02
+  | .exit => 0x03
+
+/-- `OPS-49`: charge one failed try, then decide on what is spent with that charge. -/
+private def handleRetryDecide (bs : ByteArray) : Except UInt8 (Array UInt8) := do
+  let (classByte, pos) ← readU8 bs 6
+  let (flags, pos) ← readU8 bs pos
+  let (spentUs, pos) ← readU64BE bs pos
+  let (elapsedUs, pos) ← readU64BE bs pos
+  let (standbyUs, pos) ← readU64BE bs pos
+  let (boundUs, pos) ← readU64BE bs pos
+  checkNoTrailing bs pos
+  if (flags &&& 0xfe) != 0 then
+    throw statusMalformed
+  let c ← readRetryClass classByte
+  let spent := retryCharge currentRetry c spentUs elapsedUs standbyUs
+  let decision := retryDecision currentRetry c spent boundUs (flags != 0)
+  pushU64BE (okHeader.push (retryDecisionByte decision)) spent
+
 private def evalChecked (input : ByteArray) : Except UInt8 (Array UInt8) := do
   if input.size < 6 then
     throw statusMalformed
@@ -238,6 +275,8 @@ private def evalChecked (input : ByteArray) : Except UInt8 (Array UInt8) := do
       handleRunwayDerive input
     else if op == opMeterStream then
       handleMeterStream input
+    else if op == opRetryDecide then
+      handleRetryDecide input
     else
       throw statusMalformed
   if out.size > maxFrameBytes then

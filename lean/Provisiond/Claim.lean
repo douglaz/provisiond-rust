@@ -1,8 +1,8 @@
 import Provisiond.Types
 /-! `ADR-0022`'s claim model: the `operations` row as its guards see it, the claim, the worker's
 write and the defer as guarded writes, the settlement transaction under `OPS-49`'s
-whole-transaction retry, and the engine's claim step. The first **reference model**
-(`CONTEXT.md`).
+whole-transaction retry, that retry's bound and error classes, and the engine's claim step. The
+first **reference model** (`CONTEXT.md`).
 
 `OPS-41`'s original wall-clock gate is read at the claim: `graceDefers` tests `STO-56`'s open
 record and `defer` writes its end or the ordinary short delay. The paused check belongs to
@@ -16,11 +16,11 @@ What the model omits: `OPS-15`'s startup pass, except the generation advance
 `superseded_never_commits` models, and `OPS-27`'s resolution writes (made by no
 execution; `pv-vwe.5`), `API-58`'s fan-out transition (`pv-vwe.6`), `OPS-11`'s classification of a
 provider outcome into the state the worker writes (`Provisiond.Tables`), what reads
-`available_at`,
-the error classes `OPS-49` says "are not store errors and do not consume the bound" (a
-`StoreOutcome.refused` here is always a store error in that sense;
-`Provisiond.StopRecord` composes serialization repeats for a stop's record), the bound on repeating a
-refused claim (`engineClaim` claims again from `idle` without counting), and a second engine
+`available_at`, how a caller recognises
+the error classes `OPS-49` says "are not store errors and do not consume the bound"
+(`retryDecision` takes the class as given), the bound on repeating a refused claim (`engineClaim`
+claims again from `idle` without counting; `retryDecision` is the answer each such repeat asks
+for), and a second engine
 beyond `OPS-50`'s generation check, which `superseded_never_commits` models. Otherwise
 `OPS-47`'s single engine is assumed, as `OPS-6` says the number "is not a fence against a second
 engine". -/
@@ -326,8 +326,9 @@ def tryOnce (g : Guards) (s : Store) (t : Txn) : StoreOutcome → Store × Optio
   | .committed true => let (s', res) := runTxn g s t; (s', some res)
 
 /-- `OPS-49`: "the component MUST repeat the **whole transaction** ... for a stated bound". The
-list is the outcomes the store deals successive tries; its length is the bound, and running out
-of it is exhaustion, `none`: the worker learned nothing and the engine exits. What the store holds
+list is the outcomes the store deals the tries that ran, and running out of it is `none`: the
+worker learned nothing and the engine exits. Any list is admitted here; `retryPlan` computes which
+tries the bound lets run, and `retryBounded` runs this function over them. What the store holds
 then is whatever the tries committed — after a lost reply on the last try the row is written and
 the money posted once (`exhaustion_after_lost_reply`, in the witnesses), so `OPS-49`'s "the
 outcome in hand is thrown away and `OPS-15` classifies the row as interrupted" describes the
@@ -405,6 +406,327 @@ theorem retryLast_double_posts (g : Guards) (s : Store) (t : Txn)
     (retryLast g s t [.committed false]).1.ledger =
       s.ledger + t.money.sum + t.money.getLastD 0 := by
   simp [retryLast, runTxn, hm]
+
+/-! ## The bound and the error classes
+
+`retryDecision` is the one decision `OPS-49`'s loop takes after a try that was not acknowledged. It
+is total, reads a class, two durations and a stop, and has no proof argument, so an implementation
+can call the compiled function. Durations are naturals in any one unit. The caller classifies the
+error; that classification, the clock and the length of the pause are implementation obligations. -/
+
+/-- What a try that was not acknowledged met. `storeError` is `OPS-49`'s: a statement timeout, a
+lock timeout, or one of the "Ordinary checkout, connection and connection-check failures". A
+`lostReply` may or may not have committed. `uniqueOnRepeat` is `OPS-49`'s "A unique violation on a
+repeat is the repeat landing on its own earlier commit"; a violation on a first try, or on a repeat
+none of whose earlier tries can have committed, is not one, and `OPS-49` does not say what it is.
+`superseded` is the refused generation check (`OPS-50`), and `lostClaimReply` the claim's own lost
+reply. -/
+inductive RetryClass
+  | storeError | lostReply | serialization | uniqueOnRepeat | superseded | lostClaimReply
+  deriving DecidableEq, Repr
+
+/-- `landed` ends the loop with the transaction committed by an earlier try. `exit` ends it with
+the engine exiting non-zero. -/
+inductive RetryDecision
+  | repeatNow | repeatAfterPause | landed | exit
+  deriving DecidableEq, Repr
+
+def RetryDecision.repeats : RetryDecision → Bool
+  | .repeatNow | .repeatAfterPause => true
+  | .landed | .exit => false
+
+/-- The rules of `OPS-49` a witness turns off one at a time. `bounded` is the bound itself;
+`excludeStandby` leaves the observed standby wait out of it; `freeSerialization` repeats a
+serialization failure at once and uncharged; `generationRefusal` never repeats a refused generation
+check. With either of the last two off, its class is handled as a store error. -/
+structure RetryGuards where
+  bounded           : Bool
+  excludeStandby    : Bool
+  freeSerialization : Bool
+  generationRefusal : Bool
+  deriving DecidableEq, Repr
+
+/-- `OPS-49` as it stands. -/
+@[req "OPS-49"]
+def currentRetry : RetryGuards := {
+    bounded := true,
+    excludeStandby := true,
+    freeSerialization := true,
+    generationRefusal := true }
+
+/-- Whether a try that met this class counts against the bound. `OPS-49` says "Constraint
+violations and serialization failures are not store errors", and a refused generation check "is not
+a store error". -/
+@[req "OPS-49"]
+def RetryClass.consumes (g : RetryGuards) : RetryClass → Bool
+  | .storeError | .lostReply | .lostClaimReply => true
+  | .serialization => !g.freeSerialization
+  | .uniqueOnRepeat => false
+  | .superseded => !g.generationRefusal
+
+/-- The time spent against the bound after one try. `elapsed` is the whole try, "connection,
+execution, commit, read-back and backoff together"; `standby` is the part of it observed waiting for
+the synchronous standby on the sent COMMIT, which `OPS-49` says accounting "MUST exclude". A wait
+that was not observed is not in `standby`, so it counts: `OPS-49` says "Standby wait the observer
+could not sample MAY count against the bound". -/
+@[req "OPS-49"]
+def retryCharge (g : RetryGuards) (c : RetryClass) (spent elapsed standby : Nat) : Nat :=
+  if c.consumes g then spent + (elapsed - if g.excludeStandby then standby else 0) else spent
+
+/-- The decision after a try that was not acknowledged. `spent` already holds that try's charge.
+`laterStop` is `OPS-21`'s "A later stop, one arriving after the stop being recorded and before that
+record lands"; no other stop is passed here, and a lost lock connection is not one. After
+`repeatAfterPause` the caller waits, adds the pause to `spent` and asks again: `exit` ends the loop,
+and any other answer starts the next try. -/
+@[req "OPS-49"]
+def retryDecision (g : RetryGuards) (c : RetryClass) (spent bound : Nat) (laterStop : Bool) :
+    RetryDecision :=
+  let store := if laterStop || (g.bounded && decide (bound ≤ spent)) then .exit
+    else .repeatAfterPause
+  match c with
+  | .storeError | .lostReply => store
+  | .serialization =>
+    if g.freeSerialization then (if laterStop then .exit else .repeatNow) else store
+  | .uniqueOnRepeat => .landed
+  | .superseded => if g.generationRefusal then .exit else store
+  | .lostClaimReply => .exit
+
+/-- Once the bound is spent nothing repeats, except the serialization failure, which `OPS-49` puts
+among the errors that "do not consume the bound". -/
+@[req "OPS-49"]
+theorem no_repeat_past_bound (g : RetryGuards) (hb : g.bounded = true) (c : RetryClass)
+    (hc : c ≠ .serialization) (spent bound : Nat) (h : bound ≤ spent) (stop : Bool) :
+    (retryDecision g c spent bound stop).repeats = false := by
+  cases c <;> simp_all [retryDecision, RetryDecision.repeats]
+
+/-- No early exit: with time left and no later stop, a store error or a lost reply repeats. -/
+@[req "OPS-49"]
+theorem store_error_repeats_with_time_left (g : RetryGuards) (c : RetryClass)
+    (hc : c = .storeError ∨ c = .lostReply) (spent bound : Nat) (h : spent < bound) :
+    retryDecision g c spent bound false = .repeatAfterPause := by
+  rcases hc with rfl | rfl <;> simp [retryDecision, Nat.not_le.mpr h]
+
+/-- `OPS-49` says "A refused generation check (`OPS-50`) is not a store error and is never
+repeated." -/
+@[req "OPS-49"]
+theorem generation_refusal_exits (g : RetryGuards) (hg : g.generationRefusal = true)
+    (spent bound : Nat) (stop : Bool) :
+    retryDecision g .superseded spent bound stop = .exit := by
+  simp [retryDecision, hg]
+
+/-- `OPS-49` says "A lost reply on the claim itself is fatal, not retried blind." No guard and no
+time left changes it. `engineClaim` takes the same exit. -/
+@[req "OPS-49"]
+theorem lost_claim_reply_never_repeats (g : RetryGuards) (spent bound : Nat) (stop : Bool) :
+    retryDecision g .lostClaimReply spent bound stop = .exit := rfl
+
+/-- After a later stop nothing repeats, a serialization failure included. -/
+@[req "OPS-49"]
+theorem later_stop_never_repeats (g : RetryGuards) (c : RetryClass) (spent bound : Nat) :
+    (retryDecision g c spent bound true).repeats = false := by
+  cases c <;> simp [retryDecision, RetryDecision.repeats] <;> split <;> rfl
+
+/-- An unobserved standby wait can only add to the time spent, never remove from it. -/
+@[req "OPS-49"]
+theorem unsampled_wait_only_adds (g : RetryGuards) (c : RetryClass)
+    (spent elapsed sampled wait : Nat) (h : sampled ≤ wait) :
+    retryCharge g c spent elapsed wait ≤ retryCharge g c spent elapsed sampled := by
+  unfold retryCharge
+  split
+  · split <;> omega
+  · exact Nat.le_refl _
+
+/-! ### The loop built from the decision -/
+
+/-- What one try of the loop did. `lostReply durable` carries the store's fact, which the decision
+does not see. A claim is not in this loop, so its lost reply is not a value here. -/
+inductive TryResult
+  | acknowledged
+  | storeError
+  | lostReply (durable : Bool)
+  | serialization
+  | uniqueOnRepeat
+  | superseded
+  deriving DecidableEq, Repr
+
+def TryResult.retryClass : TryResult → Option RetryClass
+  | .acknowledged => none
+  | .storeError => some .storeError
+  | .lostReply _ => some .lostReply
+  | .serialization => some .serialization
+  | .uniqueOnRepeat => some .uniqueOnRepeat
+  | .superseded => some .superseded
+
+/-- What the store did in that try, for `retryWhole`. A lost reply that did not commit left the
+store as a refused try does. The last three changed nothing and are not `StoreOutcome` values. -/
+def TryResult.outcomes : TryResult → List StoreOutcome
+  | .acknowledged => [.committed true]
+  | .storeError | .lostReply false => [.refused]
+  | .lostReply true => [.committed false]
+  | .serialization | .uniqueOnRepeat | .superseded => []
+
+/-- One try with its times, and whether a later stop had arrived when it ended or by the end of the
+pause after it. -/
+structure RetryTry where
+  result         : TryResult
+  elapsed        : Nat := 1
+  standby        : Nat := 0
+  pause          : Nat := 0
+  stopped        : Bool := false
+  stoppedInPause : Bool := false
+  deriving DecidableEq, Repr
+
+/-- `unfinished` is a sequence that ends while the loop would still repeat. -/
+inductive RetryEnding
+  | acknowledged | landed | exited | unfinished
+  deriving DecidableEq, Repr
+
+structure RetryPlan where
+  outcomes : List StoreOutcome
+  ending   : RetryEnding
+  spent    : Nat
+  deriving DecidableEq, Repr
+
+/-- The tries that run, chosen by `retryDecision` alone, with the store's outcomes for them. The
+bound is read between tries: a try that began with time left runs to its own end, which `STO-7`'s
+timeouts limit. -/
+@[req "OPS-49"]
+def retryPlan (g : RetryGuards) (bound : Nat) : Nat → List RetryTry → RetryPlan
+  | spent, [] => ⟨[], .unfinished, spent⟩
+  | spent, t :: ts =>
+    let next (at_ : Nat) : RetryPlan :=
+      let rest := retryPlan g bound at_ ts
+      { rest with outcomes := t.result.outcomes ++ rest.outcomes }
+    match t.result.retryClass with
+    | none => ⟨t.result.outcomes, .acknowledged, spent⟩
+    | some c =>
+      let spent := retryCharge g c spent t.elapsed t.standby
+      match retryDecision g c spent bound t.stopped with
+      | .exit => ⟨t.result.outcomes, .exited, spent⟩
+      | .landed => ⟨t.result.outcomes, .landed, spent⟩
+      | .repeatNow => next spent
+      | .repeatAfterPause =>
+        if retryDecision g c (spent + t.pause) bound t.stoppedInPause = .exit then
+          ⟨t.result.outcomes, .exited, spent + t.pause⟩
+        else next (spent + t.pause)
+
+/-- The bounded loop on the store: `retryWhole` over the tries the plan lets run. -/
+@[req "OPS-49"]
+def retryBounded (rg : RetryGuards) (bound : Nat) (g : Guards) (s : Store) (t : Txn)
+    (ts : List RetryTry) : Store × RetryEnding :=
+  let plan := retryPlan rg bound 0 ts
+  ((retryWhole g s t plan.outcomes).1, plan.ending)
+
+/-- `posts_at_most_once` for the bounded loop: whatever each try meets, and whatever the guards,
+the money posts once or not at all. -/
+@[req "OPS-49"]
+theorem bounded_posts_at_most_once (rg : RetryGuards) (bound : Nat) (g : Guards) (s : Store)
+    (t : Txn) (ts : List RetryTry) :
+    (retryBounded rg bound g s t ts).1.ledger = s.ledger ∨
+    (retryBounded rg bound g s t ts).1.ledger = s.ledger + t.money.sum :=
+  posts_at_most_once g s t _
+
+/-- `retryWhole_fixed` for the bounded loop: a row the guard does not move stays as it is. -/
+@[req "OPS-49"]
+theorem bounded_fixed (rg : RetryGuards) (bound : Nat) (g : Guards) (s : Store) (t : Txn)
+    (ts : List RetryTry) (h : workerGuard g s.row t.status ≠ .moved) :
+    (retryBounded rg bound g s t ts).1 = s :=
+  retryWhole_fixed g s t _ h
+
+/-- The worker learns a result exactly when the plan ends acknowledged. -/
+@[req "OPS-49"]
+theorem bounded_reply_iff (rg : RetryGuards) (bound : Nat) (g : Guards) (t : Txn)
+    (ts : List RetryTry) (spent : Nat) (s : Store) :
+    (retryWhole g s t (retryPlan rg bound spent ts).outcomes).2.isSome = true ↔
+      (retryPlan rg bound spent ts).ending = .acknowledged := by
+  induction ts generalizing spent s with
+  | nil => simp [retryPlan, retryWhole]
+  | cons a ts ih =>
+    obtain ⟨r, e, w, p, st, sp⟩ := a
+    cases r with
+    | lostReply d =>
+      cases d <;> simp only [retryPlan, TryResult.retryClass, TryResult.outcomes] <;> split <;>
+        (try split) <;> simp [retryWhole, tryOnce, ih]
+    | _ =>
+      simp only [retryPlan, TryResult.retryClass, TryResult.outcomes] <;> (try split) <;>
+        (try split) <;> simp [retryWhole, tryOnce, ih]
+
+/-- A serialization failure met with no later stop. -/
+def RetryTry.freeRepeat (t : RetryTry) : Bool := t.result == .serialization && !t.stopped
+
+theorem retryPlan_free (g : RetryGuards) (hg : g.freeSerialization = true) (bound spent : Nat)
+    (t : RetryTry) (ht : t.freeRepeat = true) (ts : List RetryTry) :
+    retryPlan g bound spent (t :: ts) = retryPlan g bound spent ts := by
+  obtain ⟨r, e, w, p, st, sp⟩ := t
+  obtain ⟨hr, hs⟩ : r = .serialization ∧ st = false := by simpa [RetryTry.freeRepeat] using ht
+  subst hr hs
+  simp [retryPlan, TryResult.retryClass, TryResult.outcomes, retryDecision, retryCharge,
+    RetryClass.consumes, hg]
+
+/-- Serialization failures hide nothing from the bound: removing every one of them leaves the same
+tries, the same ending and the same time spent. A store error among them is therefore charged and
+decided as if they had not happened. -/
+@[req "OPS-49"]
+theorem serialization_hides_nothing (g : RetryGuards) (hg : g.freeSerialization = true)
+    (bound spent : Nat) (ts : List RetryTry) :
+    retryPlan g bound spent ts = retryPlan g bound spent (ts.filter (!·.freeRepeat)) := by
+  induction ts generalizing spent with
+  | nil => rfl
+  | cons a ts ih =>
+    by_cases hf : a.freeRepeat = true
+    · rw [retryPlan_free g hg bound spent a hf ts, List.filter_cons_of_neg (by simp [hf]), ih]
+    · rw [List.filter_cons_of_pos (by simp [hf])]
+      simp only [retryPlan, ← ih]
+
+/-- A store error that spends the bound ends the loop after any run of serialization failures, and
+no later try runs. -/
+@[req "OPS-49"]
+theorem store_error_past_bound_ends (g : RetryGuards) (hg : g.freeSerialization = true)
+    (hb : g.bounded = true) (bound spent n elapsed : Nat) (h : bound ≤ spent + elapsed)
+    (ts : List RetryTry) :
+    retryPlan g bound spent
+        (List.replicate n { result := .serialization } ++ { result := .storeError, elapsed } :: ts) =
+      ⟨[.refused], .exited, spent + elapsed⟩ := by
+  induction n with
+  | zero =>
+    simp [retryPlan, TryResult.retryClass, TryResult.outcomes, retryDecision, retryCharge,
+      RetryClass.consumes, hb, h]
+  | succ n ih =>
+    rw [List.replicate_succ, List.cons_append, retryPlan_free g hg bound spent _ rfl]
+    exact ih
+
+/-- Where every try takes some time beyond its observed standby wait, at most `bound` tries reach
+the store's outcome list. -/
+@[req "OPS-49"]
+theorem bounded_tries (g : RetryGuards) (hb : g.bounded = true) (hs : g.excludeStandby = true)
+    (bound spent : Nat) (ts : List RetryTry) (ht : ∀ t ∈ ts, t.standby < t.elapsed)
+    (h : spent < bound) :
+    (retryPlan g bound spent ts).outcomes.length + spent ≤ bound := by
+  induction ts generalizing spent with
+  | nil => simp [retryPlan]; omega
+  | cons a ts ih =>
+    have ha := ht a (by simp)
+    have ih := fun k => ih k (fun t m => ht t (by simp [m]))
+    obtain ⟨r, e, w, p, st, sp⟩ := a
+    simp only at ha
+    cases r <;>
+      simp only [retryPlan, TryResult.retryClass, TryResult.outcomes, retryDecision, retryCharge,
+        RetryClass.consumes, hb, hs, Bool.true_and] <;>
+      grind
+
+/-- `OPS-49` puts no limit on a run of serialization failures alone: however long the run, the loop
+is still repeating and has spent nothing. A stop's record has its own bound, which counts them
+(`Provisiond.StopRecord.serialization_exhausts`). -/
+@[req "OPS-49"]
+theorem serialization_run_unbounded (g : RetryGuards) (hg : g.freeSerialization = true)
+    (bound spent n : Nat) :
+    retryPlan g bound spent (List.replicate n { result := .serialization }) =
+      ⟨[], .unfinished, spent⟩ := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [List.replicate_succ, retryPlan_free g hg bound spent _ rfl]
+    exact ih
 
 /-! ## The claim's own lost reply -/
 

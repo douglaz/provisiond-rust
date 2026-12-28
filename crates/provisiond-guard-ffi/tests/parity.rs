@@ -1,6 +1,7 @@
 use provisiond_guard_ffi::{
-    BigNat, Error, MeterStepRequest, MeterStreamRequest, RunwayDeriveRequest, derive_runway,
-    derive_runway_async, meter_step, meter_step_async, meter_stream, wire::encode_meter_step,
+    BigNat, Error, MeterStepRequest, MeterStreamRequest, RetryClass, RetryDecision, RetryRequest,
+    RetryResponse, RunwayDeriveRequest, derive_runway, derive_runway_async, meter_step,
+    meter_step_async, meter_stream, retry_async, wire::encode_meter_step,
 };
 use std::cmp::Ordering;
 
@@ -993,4 +994,75 @@ async fn async_helpers_match_sync_results() {
     let r_sync = derive_runway(&r_req).unwrap();
     let r_async = derive_runway_async(&r_req).await.unwrap();
     assert_eq!(r_sync, r_async);
+}
+
+/// OPS-49: every class, with the time spent on each side of the bound, against the rule that the
+/// engine's loops held by hand until D-144. The one difference is `UniqueOnRepeat`, which they
+/// returned as an error.
+#[tokio::test]
+async fn ops49_the_compiled_decision_agrees_with_the_former_rule() {
+    use RetryClass::*;
+    const BOUND: u64 = 10_000_000;
+    let mut asked = 0;
+    for class in [
+        StoreError,
+        LostReply,
+        Serialization,
+        UniqueOnRepeat,
+        Superseded,
+        LostClaimReply,
+    ] {
+        for before in [0, 1, BOUND - 2, BOUND - 1, BOUND, BOUND + 1] {
+            for (elapsed_us, standby_us) in [
+                (0, 0),
+                (1, 0),
+                (2, 1),
+                (5, 5),
+                (5, 9),
+                (2 * BOUND, 2 * BOUND - 1),
+            ] {
+                for later_stop in [false, true] {
+                    let charged = matches!(class, StoreError | LostReply | LostClaimReply);
+                    let spent_us = if charged {
+                        before + elapsed_us.saturating_sub(standby_us)
+                    } else {
+                        before
+                    };
+                    let decision = match class {
+                        UniqueOnRepeat => RetryDecision::Landed,
+                        Superseded | LostClaimReply => RetryDecision::Exit,
+                        _ if later_stop => RetryDecision::Exit,
+                        Serialization => RetryDecision::RepeatNow,
+                        _ if spent_us >= BOUND => RetryDecision::Exit,
+                        _ => RetryDecision::RepeatAfterPause,
+                    };
+                    let request = RetryRequest {
+                        class,
+                        spent_us: before,
+                        elapsed_us,
+                        standby_us,
+                        bound_us: BOUND,
+                        later_stop,
+                    };
+                    assert_eq!(
+                        retry_async(&request).await,
+                        Ok(RetryResponse { decision, spent_us }),
+                        "{request:?}"
+                    );
+                    asked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(asked, 432);
+    // A time that leaves the frame's range is an error, never a wrapped sum.
+    let request = RetryRequest {
+        class: StoreError,
+        spent_us: u64::MAX,
+        elapsed_us: 1,
+        standby_us: 0,
+        bound_us: BOUND,
+        later_stop: false,
+    };
+    assert_eq!(retry_async(&request).await, Err(Error::Bounds));
 }

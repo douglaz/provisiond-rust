@@ -127,6 +127,8 @@ fn main() {
         "Provisiond/Req.lean",
         "Provisiond/Meter.lean",
         "Provisiond/Runway.lean",
+        "Provisiond/Types.lean",
+        "Provisiond/Claim.lean",
         "Provisiond.lean",
         "GuardFfi.lean",
         "GuardFfi/shim.c",
