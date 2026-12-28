@@ -728,9 +728,14 @@ def worker(w):
         claimed.touch()
         a['lost'].lapse()
         a['between'].history([(500, 10), (400, None)])
-        for name in ('lost', 'between'):
-            op = a[name].queued()
-            eventually(lambda: any(e['operation'] == op and e['step'] == 101 for e in events(w.engine, 'dispatch_step_held')))
+        ready = {a[name].queued(): a[name] for name in ('lost', 'between')}
+        held = lambda: [e['operation'] for e in events(w.engine, 'dispatch_step_held') if e['step'] == 101 and e['operation'] in ready]
+        # LDG-35: the two are one tenant's, so the second is claimed only after the first is decided.
+        first = ready[eventually(held)[0]]
+        seen = len(events(w.engine, 'resolution_sweep_complete'))
+        eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) >= seen + 3)
+        statuses = {op: arm.state()['operation']['status'] for op, arm in ready.items()}
+        assert statuses == {op: 'running' if arm is first else 'queued' for op, arm in ready.items()}, ('one decision of a tenant at a time', statuses)
         a['lost'].history([(500, 10), (100, None)])
         a['between'].history([(500, 10), (400, None), (0, 10)])
         contended = h.proxy.arm(STEP_5, 'send')
