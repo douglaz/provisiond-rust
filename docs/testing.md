@@ -80,7 +80,7 @@ separate real server faults from focused identity-predicate fixtures.
 
 Start the non-blocking warm-up in a capped unit when the packet begins. Run it again when
 the checkout or its build outputs change. Use the same private `CARGO_TARGET_DIR` for both
-commands:
+commands. The warm-up also compiles the oracle of [the books](#the-books-against-the-model), about four minutes the first time:
 
 ```sh
 nix develop --command bash tools/warm.sh
