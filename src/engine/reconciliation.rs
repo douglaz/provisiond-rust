@@ -4,6 +4,7 @@ use super::resolution::Resolution;
 use super::startup::{PassEnd, Unowned};
 use super::*;
 use crate::engine::provider::was_not_sent;
+use crate::store::parse_pg_time;
 use serde_json::Map;
 use std::collections::BTreeSet;
 
@@ -122,6 +123,24 @@ async fn resolve_past_window(
         return Ok(None);
     }
     tx.resolve(resolution).await.map(Some)
+}
+/// PRV-36: when the machine was read gone, if it was. No later read that shows it undoes that.
+async fn recorded_gone(
+    tx: &mut Transaction,
+    tenant: &str,
+    machine: &str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    crate::ledger::serialize(tx, &[tenant]).await?;
+    let rows = tx
+        .rows(
+            "SELECT state_observed_at::text FROM provisiond.machines
+             WHERE id=$1::text::uuid AND meter_stopped_at IS NOT NULL",
+            &[&machine],
+        )
+        .await?;
+    rows.first()
+        .map(|row| parse_pg_time(row.get(0)))
+        .transpose()
 }
 /// OPS-27/33: keep an unresolved create's search evidence for later passes.
 async fn record_search(
@@ -280,9 +299,18 @@ impl Engine {
                 observed_at,
             };
             let (account, wait_ended) = (account.to_owned(), wait_ended.to_owned());
+            let machine = machine.to_owned();
             self.transaction(component, move |tx| {
-                let (r, account, wait_ended) = (r.clone(), account.clone(), wait_ended.clone());
+                let (mut r, account, wait_ended) = (r.clone(), account.clone(), wait_ended.clone());
+                let machine = machine.clone();
                 Box::pin(async move {
+                    if r.verb == "not_applied"
+                        && let Some(gone) = recorded_gone(tx, &r.tenant, &machine).await?
+                    {
+                        r.verb = "applied".into();
+                        r.observed_at = gone;
+                        r.evidence["source"] = json!("recorded_absence");
+                    }
                     if resolve_past_window(tx, &account, &read_at, &wait_ended, &r)
                         .await?
                         .is_none()
