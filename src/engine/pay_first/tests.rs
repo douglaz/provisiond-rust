@@ -350,6 +350,17 @@ fn fixture(listener: &TcpListener, fault: Fault) -> Fixture {
     }
 }
 
+/// What the worker makes of a failure once a step-9 call has begun.
+fn settled(error: anyhow::Error) -> Outcome {
+    let mut error = driver_failure(&error).0;
+    let status = crate::engine::provider::settle_failure(&mut error, true, "create_machine");
+    Outcome::Settled {
+        status: status.into(),
+        result: Value::Null,
+        error,
+    }
+}
+
 async fn run_fixture(fault: Fault) -> (Outcome, Vec<(String, Value)>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = fixture(&listener, fault);
@@ -371,7 +382,7 @@ async fn run_fixture(fault: Fault) -> (Outcome, Vec<(String, Value)>) {
     );
     let outcome = timeout(Duration::from_secs(5), async {
         tokio::select! {
-            answer = run(&fixture, terms, "regtest", delivery, Duration::from_millis(10)) => answer.unwrap(),
+            answer = run(&fixture, terms, "regtest", delivery, Duration::from_millis(10)) => answer.unwrap_or_else(settled),
             () = provider(listener, &fixture, fault) => panic!("fixture listener stopped"),
         }
     }).await.unwrap_or_else(|_| panic!("{fault:?} did not settle within the test bound"));

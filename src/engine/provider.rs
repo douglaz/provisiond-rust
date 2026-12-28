@@ -22,24 +22,36 @@ const READS: [&str; 6] = [
     "/enumerate",
     "/keys/list",
 ];
-const NOT_SENT: &str = "provider request not sent";
 
 /// PRV-41: a local error for a request the engine decided not to send. The provider never saw it,
 /// so it is no refusal and no evidence about the operation that wanted it.
 pub(in crate::engine) fn not_sent(kind: &str, reason: &str) -> Error {
     Error::new(
         kind,
-        NOT_SENT,
+        "provider request not sent",
         false,
-        json!({"reason":reason,"accepted":false}),
+        json!({"reason":reason,"accepted":false,"never_sent":true}),
     )
 }
 pub(in crate::engine) fn credential_stopped() -> Error {
     not_sent("authentication", "token")
 }
-pub(in crate::engine) fn was_not_sent(error: &Error) -> bool {
-    error.0["message"] == NOT_SENT
+/// PRV-5 (ADR-0065): the statement that no byte of the operation's mutating request was sent.
+fn never_sent(error: &Value) -> bool {
+    error["details"]["never_sent"] == true
 }
+fn transport_failure(error: &Value) -> bool {
+    matches!(error["kind"].as_str(), Some("network" | "timeout"))
+}
+/// PRV-41: whether the request was held back here. A driver that tried to connect and could not
+/// makes the same statement as `network` or `timeout`, and that attempt is recorded.
+pub(in crate::engine) fn was_not_sent(error: &Error) -> bool {
+    never_sent(&error.0) && !transport_failure(&error.0)
+}
+
+/// PRV-5: the requests whose failure can say that an operation's mutating request never left. The
+/// key upload is one of them, because the order follows it. A later change is not.
+const OPERATION: [&str; 3] = ["/keys", "/order", "/delete"];
 
 const UNREADABLE: &str = "the provider's reply contains a control character";
 
@@ -73,15 +85,56 @@ pub(in crate::engine) fn acceptance_unknown(error: &Value) -> bool {
 }
 
 /// OPS-11: failure kinds that can hide an effect after dispatch.
-pub(in crate::engine) fn uncertain_failure(error: &Value) -> bool {
-    matches!(
-        error["kind"].as_str(),
-        Some("network" | "timeout" | "internal")
-    ) || error["kind"] == "provider"
-        && error["details"]["status"]
-            .as_u64()
-            .is_none_or(|status| status >= 500)
+fn uncertain_failure(error: &Value) -> bool {
+    transport_failure(error)
+        || error["kind"] == "internal"
+        || error["kind"] == "provider"
+            && error["details"]["status"]
+                .as_u64()
+                .is_none_or(|status| status >= 500)
         || error["kind"] == "conflict" && error["details"]["reason"] == "cut_off"
+}
+
+/// OPS-11, ADR-0065: the state a failed create or delete settles in, and what its error then says.
+/// `begun` is the worker's position: a step-9 call for a create, the write-started marker or an
+/// unclean rescue exit for a delete. `accepted: false` alone does not make a failure certain.
+pub(in crate::engine) fn settle_failure(
+    error: &mut Value,
+    begun: bool,
+    attempted: &str,
+) -> &'static str {
+    let accepted = error["details"]["accepted"] == true;
+    if accepted && let Some(details) = error["details"].as_object_mut() {
+        // PRV-5: a later request that was held back says nothing about the accepted one.
+        details.remove("never_sent");
+    }
+    let unsent = never_sent(error) && transport_failure(error);
+    let uncertain = uncertain_failure(error);
+    let ambiguous = accepted || begun && !unsent && (uncertain || acceptance_unknown(error));
+    if ambiguous {
+        // OPS-13/21, WIR-9a/10a: name the attempt that a person or later evidence decides.
+        error["details"]["attempted"] = json!(attempted);
+        error["retryable"] = json!(false);
+    } else if unsent || !begun && uncertain {
+        error["retryable"] = json!(true);
+    }
+    if error["details"].get("key_upload_accepted").is_some() {
+        // PRV-5: the operation's own fact is about the order, and none followed this upload.
+        error["details"]["accepted"] = json!(false);
+    }
+    if ambiguous {
+        "needs_reconciliation"
+    } else {
+        "failed"
+    }
+}
+
+/// PRV-9: whether the failed order of a create was certainly not accepted, so that the create
+/// itself removes the key that it registered.
+pub(in crate::engine) fn order_refused(error: &Value) -> bool {
+    error["details"]["accepted"] == false
+        && error["kind"] != "internal"
+        && (never_sent(error) || !transport_failure(error))
 }
 
 /// PRV-41, STO-47: the account's recorded status.
@@ -444,6 +497,7 @@ impl Client {
         let sent = std::time::SystemTime::now();
         let started = std::time::Instant::now();
         let request = v;
+        let mut on_wire = false;
         let (status, v) = http::call_with_status(
             self.address,
             if read { "GET" } else { "POST" },
@@ -451,6 +505,7 @@ impl Client {
             v,
             bound,
             on_accepted,
+            &mut on_wire,
         )
         .await
         .map_err(|e| {
@@ -472,12 +527,12 @@ impl Client {
                     "gave_up_unix_us":unix_us(gave_up),
                     "elapsed_us":started.elapsed().as_micros() as u64}));
             }
-            Error::new(
-                kind,
-                "simulator response unavailable",
-                true,
-                json!({"accepted":null}),
-            )
+            let details = if !on_wire && OPERATION.contains(&path) {
+                json!({"accepted":false,"never_sent":true})
+            } else {
+                json!({"accepted":null})
+            };
+            Error::new(kind, "simulator response unavailable", true, details)
         })?;
         // PRV-39: the transaction-listing 404 carries an authoritative empty result.
         // A different 404 or the same words from a different endpoint is still an error.
@@ -490,6 +545,10 @@ impl Client {
         }
         if v["error"].is_object() {
             let mut error = wire::redact(v["error"].clone());
+            // PRV-5: a reply proves that the request was sent, whatever it says.
+            if let Some(details) = error["details"].as_object_mut() {
+                details.remove("never_sent");
+            }
             if !matches!(
                 error["kind"].as_str(),
                 Some(
@@ -683,5 +742,110 @@ fn client_error(e: &anyhow::Error) -> &'static str {
         Some(UnexpectedEof) => "eof",
         Some(_) => "io",
         None => "invalid_reply",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cnf31b_the_statement_settles_only_a_transport_failure_without_acceptance() {
+        let failure = |kind: &str, mut details: Value, stated: bool| {
+            if stated {
+                details["never_sent"] = json!(true);
+            }
+            Error::new(kind, "fixture", false, details).0
+        };
+        let unsent = json!({"accepted":false});
+        // Each row: the failure, then its state past the boundary without and with the statement.
+        for (kind, details, without, with) in [
+            ("network", unsent.clone(), "needs_reconciliation", "failed"),
+            ("timeout", unsent.clone(), "needs_reconciliation", "failed"),
+            (
+                "internal",
+                unsent.clone(),
+                "needs_reconciliation",
+                "needs_reconciliation",
+            ),
+            (
+                "provider",
+                json!({"accepted":false,"status":503}),
+                "needs_reconciliation",
+                "needs_reconciliation",
+            ),
+            (
+                "provider",
+                json!({"accepted":false,"status":400}),
+                "failed",
+                "failed",
+            ),
+            (
+                "conflict",
+                json!({"accepted":false,"reason":"cut_off"}),
+                "needs_reconciliation",
+                "needs_reconciliation",
+            ),
+            (
+                "conflict",
+                json!({"accepted":false,"reason":"state"}),
+                "failed",
+                "failed",
+            ),
+            ("authentication", unsent.clone(), "failed", "failed"),
+            (
+                "network",
+                json!({"accepted":true}),
+                "needs_reconciliation",
+                "needs_reconciliation",
+            ),
+            (
+                "timeout",
+                json!({"accepted":true}),
+                "needs_reconciliation",
+                "needs_reconciliation",
+            ),
+        ] {
+            for (stated, expected) in [(false, without), (true, with)] {
+                let mut error = failure(kind, details.clone(), stated);
+                let status = settle_failure(&mut error, true, "delete_machine");
+                assert_eq!(status, expected, "{kind} {details} {stated}");
+                let retryable =
+                    stated && status == "failed" && matches!(kind, "network" | "timeout");
+                assert_eq!(error["retryable"], retryable, "{kind} {details} {stated}");
+                assert_eq!(
+                    error["details"].get("attempted").is_some(),
+                    status != "failed"
+                );
+                if details["accepted"] == true {
+                    assert!(error["details"].get("never_sent").is_none());
+                }
+            }
+            // Before the boundary only a known acceptance is left open.
+            let mut error = failure(kind, details.clone(), false);
+            let accepted = details["accepted"] == true;
+            let status = settle_failure(&mut error, false, "delete_machine");
+            assert_eq!(
+                status == "needs_reconciliation",
+                accepted,
+                "{kind} {details}"
+            );
+            assert_eq!(error["retryable"], !accepted && without != "failed");
+        }
+    }
+
+    #[test]
+    fn prv9_a_create_removes_its_key_only_after_a_certain_refusal() {
+        for (kind, stated, refused) in [
+            ("network", false, false),
+            ("network", true, true),
+            ("internal", true, false),
+            ("provider", false, true),
+        ] {
+            let error = json!({"kind":kind,"details":{"accepted":false,"never_sent":stated}});
+            assert_eq!(order_refused(&error), refused, "{kind} {stated}");
+        }
+        let lost = json!({"kind":"network","details":{"accepted":null}});
+        assert!(!order_refused(&lost));
     }
 }

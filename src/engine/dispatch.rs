@@ -192,22 +192,18 @@ impl Engine {
     Err(error) if error.downcast_ref::<ExecutionStopped>().is_some()=>{},
     Err(error) if error.downcast_ref::<FatalEngine>().is_some()=>{engine.database.fatal("dispatch store supervision failed");},
     Err(error)=>{
-     let reported=error.downcast_ref::<Error>();
-     let mut error=reported.cloned().unwrap_or_else(||Error::new("internal","worker could not complete",true,json!({})));
-     let dispatched=execution.dispatched.load(Ordering::Acquire);
-     let accepted=error.0["details"]["accepted"]==true;
-     // PRV-5: an unsent verification read cannot undo acceptance of the earlier mutation.
-     let unsent=(provider::was_not_sent(&error)&&!accepted)||(!dispatched&&reported.is_none());
-     // PRV-5/OPS-11: keep the driver's status and acceptance evidence through settlement.
-     let uncertain_kind=provider::uncertain_failure(&error.0);
-     let ambiguous=dispatched&&!unsent&&(uncertain_kind||provider::acceptance_unknown(&error.0)||accepted);
-     if !dispatched && uncertain_kind {error.0["retryable"]=json!(true);}
-     if ambiguous{error.0["retryable"]=json!(false);error.0["details"]["attempted"]=json!(if claim.kind=="delete" {"delete_machine"}else{"create_machine"});}
-     // OPS-21: interrupted verification also carries the order and key evidence.
-     if ambiguous && error.0["details"]["reason"]=="cut_off" {
-         execution.evidence.lock().expect("mutation evidence").add_to(&mut error.0["details"]);
-     }
-     *outcome.lock().expect("outcome")=Some(if claim.kind=="delete" && !unsent {Outcome::DeleteFailure{error:error.0}} else {Outcome::Settled{status:if ambiguous{"needs_reconciliation"}else{"failed"}.into(),result:Value::Null,error:error.0}});
+     let mut error=error.downcast_ref::<Error>().cloned().unwrap_or_else(||Error::new("internal","worker could not complete",true,json!({}))).0;
+     // PRV-5/OPS-11: keep the driver's status and acceptance evidence through settlement. A
+     // delete's position is its stored marker, which its settlement reads.
+     let settled=if claim.kind=="delete" {Outcome::DeleteFailure{error}} else {
+         let status=provider::settle_failure(&mut error,execution.dispatched.load(Ordering::Acquire),"create_machine");
+         // OPS-21: interrupted verification also carries the order and key evidence.
+         if status=="needs_reconciliation" && error["details"]["reason"]=="cut_off" {
+             execution.evidence.lock().expect("mutation evidence").add_to(&mut error["details"]);
+         }
+         Outcome::Settled{status:status.into(),result:Value::Null,error}
+     };
+     *outcome.lock().expect("outcome")=Some(settled);
     }
    }
    execution.done.store(true,Ordering::Release);
@@ -517,13 +513,9 @@ impl Engine {
                 // PRV-9/OPS-12: this create's one delete, which may name a fingerprint. Only the
                 // sweep can repeat a deletion, and it names a store-bound registration identifier.
                 if let Some(delete) = &owned_key
-                    && error.downcast_ref::<Error>().is_some_and(|error| {
-                        error.0["details"]["accepted"] == false
-                            && !matches!(
-                                error.0["kind"].as_str(),
-                                Some("network" | "timeout" | "internal")
-                            )
-                    })
+                    && error
+                        .downcast_ref::<Error>()
+                        .is_some_and(|error| provider::order_refused(&error.0))
                 {
                     let _ = self
                         .credential_mutation(c, component, d, "/keys/delete", delete, e)
