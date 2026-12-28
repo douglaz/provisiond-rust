@@ -2229,6 +2229,32 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-324",
+      "arms": [
+        {
+          "requirement": "CNF-324",
+          "map_arm": "of two channels, only one match that the direct read confirms settles the create, and an order in progress outlives the negative window",
+          "scenario": "one_verified_resource",
+          "witnesses": [
+            "w6_one_match"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-325",
+      "arms": [
+        {
+          "requirement": "CNF-325",
+          "map_arm": "the fee and the unit stay reserved and parked after an accepted reply, and each resolution settles both in one transaction",
+          "scenario": "unconfirmed_order_obligations",
+          "witnesses": [
+            "w6_unconfirmed"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -7899,6 +7925,70 @@
           "map_arm": "the limit of the account and that of the offer are listed and told before the purchase, and no other number is one",
           "witnesses": [
             "w6_throttled"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "one_verified_resource",
+      "lifecycle_class": "provisioning",
+      "title": "An accepted order and what the search of every channel finds",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_one_match --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_one_match"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-324",
+          "map_arm": "of two channels, only one match that the direct read confirms settles the create, and an order in progress outlives the negative window",
+          "witnesses": [
+            "w6_one_match"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "unconfirmed_order_obligations",
+      "lifecycle_class": "provisioning",
+      "title": "An accepted order whose proof fails, and every way it can end",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_unconfirmed --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_unconfirmed"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-325",
+          "map_arm": "the fee and the unit stay reserved and parked after an accepted reply, and each resolution settles both in one transaction",
+          "witnesses": [
+            "w6_unconfirmed"
           ]
         }
       ],

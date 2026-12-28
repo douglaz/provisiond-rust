@@ -60,11 +60,11 @@ COVER_AND_OFFERS = {f"CNF-{n}" for n in (92, 101, 126, 134, 219, 282)}
 REGTEST_DEPOSITS = {"CNF-118", "CNF-120", "CNF-121", "CNF-122", "CNF-127", "CNF-128", "CNF-129", "CNF-254"}
 FIFTH_BATCH = {f"CNF-{n}" for n in (
     1, 2, 8, 10, 11, 14, 15, 19, 23, 27, 78, 79, 85, 86, 90, 91, 97, 125, 155, 166, 169, 174, 179, 189, 197, 237, 242,
-    247, 274, 286, 292, 343,
+    247, 274, 286, 292, 324, 325, 343,
 )}
 ADDED_WHOLE = {"CNF-377", "CNF-390"}  # added since the sort
 PRICE_AND_CHECK_AGES = {"CNF-139"} | ADDED_WHOLE
-SCENARIO_COUNT = 111
+SCENARIO_COUNT = 113
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -611,12 +611,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 121, "partial": 74, "partial_named": 34,
-            "partial_cited": 40, "unrecorded": 9, "added_since_sort_total": 13, "added_since_sort_demonstrated": 2,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 123, "partial": 72, "partial_named": 34,
+            "partial_cited": 38, "unrecorded": 9, "added_since_sort_total": 13, "added_since_sort_demonstrated": 2,
             "added_since_sort_partial": 9, "added_since_sort_unrecorded": 2,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 195, "partial_named": 155,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 195, "partial_named": 157,
             "added_since_sort_demonstrated": 0, "added_since_sort_partial": 11,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])

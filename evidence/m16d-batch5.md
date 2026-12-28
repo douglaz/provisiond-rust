@@ -10,8 +10,8 @@ The catalogue declares the runs of this page. Their recording follows on the com
 
 CNF-1, CNF-2, CNF-8, CNF-10, CNF-11, CNF-14, CNF-15, CNF-19, CNF-23, CNF-27, CNF-79, CNF-85, CNF-86, CNF-90,
 CNF-97, CNF-125, CNF-155, CNF-166, CNF-169, CNF-174, CNF-189, CNF-197 and CNF-274 are new as whole items. So are, in a
-second group after them, CNF-78, CNF-91, CNF-179, CNF-237, CNF-242, CNF-247, CNF-286, CNF-292, CNF-343 and
-CNF-377, which was added after the sort.
+second group after them, CNF-78, CNF-91, CNF-179, CNF-237, CNF-242, CNF-247, CNF-286, CNF-292, CNF-324,
+CNF-325, CNF-343 and CNF-377, which was added after the sort.
 
 ## CNF-1
 
@@ -300,6 +300,30 @@ CNF-377, which was added after the sort.
 | Zero, negative and fractional | The service does not start on an account that declares one. An offer that reports one is not listed and not sold. |
 | Unlimited | Still `"unlimited"`, with no text |
 
+## CNF-324
+
+| Clause | Witness |
+|---|---|
+| Zero, one and many matches on every channel | `w6_one_match`: two channels are declared, and the worker searches both after each accepted reply. None, two on one channel, and one on each leave the create uncertain, without a machine or an entry. |
+| A failed and a non-authoritative search | On the second channel, with the match found on the first: uncertain |
+| A failed confirming read, inside the visibility window | One that fails and one that finds nothing: uncertain. CNF-286 has the later reads. |
+| One that is confirmed | The create succeeds by itself. Each uncertain one succeeds later, on the resource of its one order. |
+| No automatic attachment of duplicates | The passes find the two again, after the window, and attach neither |
+| A matched order in progress | Ten minutes later, at a negative window of one, the reservation is whole and nothing is resolved |
+| A negative search | The reservation is released in full at its window, and the passes go on searching both channels. A complete search that finds nothing then ends the create as absent. |
+
+## CNF-325
+
+| Clause | Witness |
+|---|---|
+| Accepted, and the direct read or the search fails | `w6_unconfirmed`: the reply arrives, and the error says `accepted` |
+| No debit yet, both reserved, both parked | 43 satoshis stay reserved, there is no entry, and the record has the native cost of the fee and of the unit |
+| Observed with the reservation open | Two debits and their decrements, the machine, the end of the operation and of what it parks. The engine is killed before the first debit and before each decrement, and nothing of it remains. |
+| Observed after the negative window | Two deficiencies, no debit. What the tenant has available changes only by the wind-down reservation, and that pays for neither. |
+| Absent, by evidence | Without evidence there is no deficiency. The fee alone, the unit alone and both each record what the provider charged. |
+| Abandoned | Both deficiencies, and the balance is whole |
+| No unit | Nothing is parked for it. Observed has one debit and no reference, absent and abandoned have the deficiency of the fee alone. |
+
 ## Still partial or open
 
 Each clause below has no run. The rest of these items was not looked at again.
@@ -359,4 +383,11 @@ unchanged copy passed every case.
 | The account's state is not tested at admission | `w6_one_in_flight` | The create of a terminated account is admitted |
 | A limit of zero is one | `w6_throttled` | The service starts with it |
 | The limit is not told | `w6_throttled` | The offer says `unlimited` |
+| Only the first channel is searched at the settlement | `w6_one_match` | The second is not asked |
+| The first of several matches is taken | `w6_one_match` | A create with two matches succeeds |
+| The search's record is taken for the resource | `w6_one_match` | A create whose resource is gone succeeds |
+| An order in progress counts as nothing found | `w6_one_match` | It is resolved as absent |
+| An accepted order gives up its reservation | `w6_unconfirmed` | It is closed before the resolution |
+| An open reservation counts as released | `w6_unconfirmed` | Two deficiencies instead of two debits |
+| Evidence of one charge counts for both | `w6_unconfirmed` | Two deficiencies instead of one |
 | A pinned example that no write accepts | `the_pinned_examples_are_valid_input` | The validator of the extension |
