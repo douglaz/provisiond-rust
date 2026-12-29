@@ -1,5 +1,6 @@
 //! OVR-9/STO-7/STO-55: sole transaction entry, admission, pools and COMMIT ownership.
 mod accounting;
+mod capacity;
 mod commit;
 mod component;
 mod customer;

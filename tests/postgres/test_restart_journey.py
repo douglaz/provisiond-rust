@@ -455,8 +455,12 @@ class StartupTests(unittest.TestCase):
             owner, waiting, other = (tenant_of(w, *t) for t in (
                 ('sim-a', 'wait-owner'), ('sim-a', 'wait-a'), ('sim-b', 'wait-b')))
             keeper = tenant_of(w, 'sim-a', 'wait-keeper')
+            # Keep a settled create whose history can retire while its commitment stays open.
+            w.provider_control(mode='unowned_key_reply')
             kept = queue_create(w, keeper, 'wait-kept')
             w.wait_status(kept, 'succeeded')
+            w.provider_control(mode='normal')
+            self.assertFalse(snapshot(w, kept)['operation']['request_summary'].get('temporary_key_ids'))
             faults = dict(throttled=dict(key_list_fault=dict(account='sim-a', fault='rate_limited')),
                           unreachable=dict(unreachable_account='sim-a'))
             for name, fault in faults.items():

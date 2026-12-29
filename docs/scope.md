@@ -65,6 +65,12 @@ the owner's explicit approval and pilot admission.
 [D-109](decisions.md#d-109-capped-internal-pilot-custom-orders),
 [D-110](decisions.md#d-110-hosted-lnvps-invoice-and-traffic-terms).
 
+A `hetzner_cloud` account sells hourly servers of one Hetzner Cloud project, under a cap on their number and
+one on their cost in a UTC month. It has run against a local stand-in only. Its offers have a traffic allowance,
+which the specification does not let anyone sell before a live test of the provider's counter: the engine deletes a
+machine at half of the allowance instead, by a recorded departure. Rescue, install, resize, power and
+reverse DNS are not built for it. [D-151 to D-154](decisions.md#d-151-a-driver-for-hetzner-cloud).
+
 After every start the engine begins its first resolution sweep and one pass per provider account at
 once, each in a loop of its own so that none waits for another account's provider. It claims no
 create on an account until a complete pass of its own has run there

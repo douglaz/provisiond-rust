@@ -30,7 +30,7 @@ impl Engine {
     }
     /// The latest instant a tick may charge to now. A read that begins after this call observes later
     /// than the instant returned, and both are taken from this process's clock.
-    fn meter_ceiling(&self, machine: &str) -> chrono::DateTime<chrono::Utc> {
+    pub(super) fn meter_ceiling(&self, machine: &str) -> chrono::DateTime<chrono::Utc> {
         let reads = self.exit_reads.lock().expect("exit reads");
         reads
             .iter()

@@ -365,7 +365,16 @@ pub(crate) struct ProviderReply {
     pub status: Option<u16>,
     /// Whether a byte of the request may have been handed to the connection.
     pub sent: bool,
+    /// The requests left in the provider's rate limit, where a success states them.
+    pub remaining: Option<u64>,
     pub body: std::io::Result<Vec<u8>>,
+}
+
+/// What a reply has said so far. It outlives a read that fails or runs out of time.
+#[derive(Default)]
+struct Seen {
+    status: Option<u16>,
+    remaining: Option<u64>,
 }
 
 /// One JSON exchange with a payment node. The status is `None` for a 404, and the body is empty
@@ -494,12 +503,12 @@ async fn public_exchange(
             retry_after = Some(value.trim().to_owned());
         }
     }
-    let mut status = None;
+    let mut seen = Seen::default();
     let reply = head.as_slice().chain(stream);
-    let body = read_provider_reply_observing(reply, false, &mut status, None).await?;
+    let body = read_provider_reply_observing(reply, false, &mut seen, None).await?;
     Ok(PublicReply {
         // That reader gives no status for a 404 (PRV-12).
-        status: status.unwrap_or(404),
+        status: seen.status.unwrap_or(404),
         retry_after,
         body,
     })
@@ -594,7 +603,7 @@ pub(crate) async fn call_provider(
     confirms_absence: bool,
     on_accepted: StatusObserver<'_>,
 ) -> ProviderReply {
-    let mut status = None;
+    let mut seen = Seen::default();
     let mut sent = false;
     let body = tokio::time::timeout_at(deadline, async {
         check_deadline(deadline)?;
@@ -619,7 +628,7 @@ pub(crate) async fn call_provider(
                     deadline,
                     confirms_absence,
                     &mut sent,
-                    &mut status,
+                    &mut seen,
                     on_accepted,
                 )
                 .await
@@ -644,7 +653,7 @@ pub(crate) async fn call_provider(
                         deadline,
                         confirms_absence,
                         &mut sent,
-                        &mut status,
+                        &mut seen,
                         on_accepted,
                     )
                     .await
@@ -655,7 +664,12 @@ pub(crate) async fn call_provider(
     })
     .await
     .unwrap_or_else(|_| Err(Error::from(ErrorKind::TimedOut)));
-    ProviderReply { status, sent, body }
+    ProviderReply {
+        status: seen.status,
+        sent,
+        remaining: seen.remaining,
+        body,
+    }
 }
 
 fn check_deadline(deadline: Instant) -> std::io::Result<()> {
@@ -671,7 +685,7 @@ async fn exchange(
     deadline: Instant,
     confirms_absence: bool,
     sent: &mut bool,
-    status: &mut Option<u16>,
+    seen: &mut Seen,
     on_accepted: StatusObserver<'_>,
 ) -> std::io::Result<Vec<u8>> {
     use std::{future::poll_fn, pin::Pin};
@@ -697,7 +711,7 @@ async fn exchange(
         Pin::new(&mut stream).poll_flush(cx)
     })
     .await?;
-    read_provider_reply_observing(stream, confirms_absence, status, on_accepted).await
+    read_provider_reply_observing(stream, confirms_absence, seen, on_accepted).await
 }
 
 const MAX_HEADERS: u64 = 16_384;
@@ -729,13 +743,16 @@ async fn read_provider_reply(
     confirms_absence: bool,
     status: &mut Option<u16>,
 ) -> std::io::Result<Vec<u8>> {
-    read_provider_reply_observing(stream, confirms_absence, status, None).await
+    let mut seen = Seen::default();
+    let reply = read_provider_reply_observing(stream, confirms_absence, &mut seen, None).await;
+    *status = seen.status;
+    reply
 }
 
 async fn read_provider_reply_observing(
     stream: impl AsyncRead + Unpin,
     confirms_absence: bool,
-    status: &mut Option<u16>,
+    seen: &mut Seen,
     on_accepted: StatusObserver<'_>,
 ) -> std::io::Result<Vec<u8>> {
     let invalid = invalid_response;
@@ -759,7 +776,7 @@ async fn read_provider_reply_observing(
         .filter(|code| (200..600).contains(code))
         .ok_or_else(invalid)?;
     if code != 404 {
-        *status = Some(code);
+        seen.status = Some(code);
         if (200..300).contains(&code)
             && let Some(accepted) = on_accepted
         {
@@ -801,7 +818,6 @@ async fn read_provider_reply_observing(
         let (key, value) = response_field(&line[..line.len() - 2])?;
         if key.eq_ignore_ascii_case("transfer-encoding") {
             if has_no_body
-                || code == 404
                 || !is_http11
                 || chunked
                 || !value
@@ -811,6 +827,9 @@ async fn read_provider_reply_observing(
                 return Err(invalid());
             }
             chunked = true;
+        }
+        if key.eq_ignore_ascii_case("ratelimit-remaining") {
+            seen.remaining = value.trim().parse().ok();
         }
         if key.eq_ignore_ascii_case("content-length") {
             let value = if code == 404 {
@@ -832,7 +851,13 @@ async fn read_provider_reply_observing(
         if length.is_some() {
             return Err(invalid());
         }
-        return read_chunked(stream.into_inner()).await;
+        let mut body = read_chunked(stream.into_inner()).await?;
+        // PRV-12: the last chunk ends the reply as surely as a length does.
+        if code == 404 {
+            seen.status = Some(code);
+            body.clear();
+        }
+        return Ok(body);
     }
     let mut body = Vec::new();
     let length = if has_no_body { Some(0) } else { length };
@@ -849,7 +874,7 @@ async fn read_provider_reply_observing(
     }
     // PRV-12: a 404 can prove the resource gone only with complete framing.
     if code == 404 {
-        *status = Some(code);
+        seen.status = Some(code);
         body.clear();
     }
     Ok(body)
@@ -1028,13 +1053,14 @@ mod tests {
                 "{headers}"
             );
         }
-        let response = b"HTTP/1.1 404 Missing\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-        let mut status = None;
-        assert!(
-            read_provider_reply(&response[..], true, &mut status)
-                .await
-                .is_err()
-        );
-        assert_eq!(status, None);
+        // PRV-12: a chunked 404 proves absence only with its last chunk.
+        for (ending, expected) in [("", None), ("0\r\n\r\n", Some(404))] {
+            let response = format!(
+                "HTTP/1.1 404 Missing\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n{ending}"
+            );
+            let mut status = None;
+            let reply = read_provider_reply(response.as_bytes(), true, &mut status).await;
+            assert_eq!((reply.is_ok(), status), (expected.is_some(), expected));
+        }
     }
 }

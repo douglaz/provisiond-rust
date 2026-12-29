@@ -34,6 +34,19 @@ impl Dispatcher {
             drivers.insert(account.clone(), driver);
             catalog.insert(account.clone(), descriptor);
         }
+        // D-151/152: a project has one account, because each account has caps of its own.
+        let mut markers = BTreeSet::new();
+        for accounts in shared.values() {
+            for marker in accounts
+                .iter()
+                .filter_map(|account| catalog[account]["project_marker"].as_str())
+            {
+                ensure!(
+                    accounts.len() == 1 && markers.insert(marker),
+                    "two provider accounts have the same project"
+                );
+            }
+        }
         let pay_first = catalog.iter().filter(|(_, d)| pricing::pay_first(d));
         engine.pay_first_accounts(pay_first.map(|(account, _)| account.clone()).collect())?;
         // LDG-59/64, OVR-19: the maximum tolerated outage is one duration for the deployment.
@@ -364,6 +377,9 @@ impl Engine {
         if !current.is_some_and(|o| {
             Some(o["kind"].as_str().unwrap_or("")) == kind && crate::terms::sellable(o, descriptor)
         }) {
+            if current.is_some_and(|offer| offer["sold_out"] == true) {
+                return Err(Error::sold_out().into());
+            }
             return Err(Error::new(
                 "invalid_request",
                 "offer not sellable",
@@ -403,6 +419,16 @@ impl Engine {
             data["admitted_sats"].as_i64().context("admitted reserve")?,
         )? {
             return Err(error.into());
+        }
+        // D-152: the caps count the accepted price, so nothing is ordered at a higher one.
+        if pricing::dearer(current, accepted)? {
+            return Err(Error::new(
+                "conflict",
+                "native price moved",
+                true,
+                json!({"reason":"price_moved","shortfall_native":0,"currency":current["currency"]}),
+            )
+            .into());
         }
         self.order_step(c, component, e, 7).await?;
         let driver = d.driver(account)?;
@@ -457,7 +483,7 @@ impl Engine {
         .into_iter()
         .filter_map(|key| r.get(key).map(|value| (key.to_owned(), value.clone())))
         .collect();
-        let command = json!({"account":account,"operation":c.id,"correlator":c.id,"channel":channel,"request":forwarded});
+        let mut command = json!({"account":account,"operation":c.id,"correlator":c.id,"channel":channel,"request":forwarded});
         // PRV-9 temporary-key mode is a real branch; it is separately exercised.
         let owned_key = if descriptor["temporary_keys"] == true {
             let key = self
@@ -492,6 +518,8 @@ impl Engine {
                     return Err(Error::conflict(Reason::State).into());
                 }
             }
+            // The order names the registration that is now bound to this operation.
+            command["key_id"] = json!(registration);
             owned.then(|| {
                 let mut delete = command.clone();
                 delete["key_id"] =
@@ -582,6 +610,16 @@ impl Engine {
             .into());
         }
         let external = resources.keys().next().context("resource")?;
+        // PRV-26: the order's reply named its machine. Another one with the same label is not it.
+        if external_id(&reply).is_some_and(|ordered| ordered != external) {
+            return Err(Error::new(
+                "provider",
+                "verification found another resource than the order's",
+                false,
+                json!({"accepted":true}),
+            )
+            .into());
+        }
         identifiers.single_match = identifiers.by_source.get("search").is_some_and(|ids| ids.contains(external));
         let machine = self.credential_read(
             component, d, descriptor, "/get",

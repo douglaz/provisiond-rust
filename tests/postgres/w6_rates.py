@@ -4,15 +4,16 @@ second costs `p`/50 satoshis."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from math import ceil
 from pathlib import Path
 import re
-from threading import Thread
+import sys
 import time
 from uuid import uuid4
 
+sys.path.insert(0, str(Path(__file__).parents[2]/'tools/regtest'))
+from exchange import Exchange
 from harness import eventually
 from w4_regressions import funded
 from w4_pools import transmitted, within
@@ -1515,35 +1516,15 @@ def fleet(w):
 def venue_stand_in(w):
     """Three venues on one loopback port, each with its own form of reply. `trades` holds the price that each
     gives, and `last` the time of a trade that no newer one follows."""
-    trades, last = dict(kraken='45010.00000', bitvavo='45000', binance='44990.25000000'), {}
-
-    class Venue(BaseHTTPRequestHandler):
-        def do_GET(self):
-            name = next(n for n, path in dict(kraken='/0/public/Trades?pair=XBTEUR', bitvavo='/v2/BTC-EUR/trades?',
-                                              binance='/api/v3/trades?symbol=BTCEUR').items() if self.path.startswith(path))
-            at, price = last.get(name, time.time_ns() // 10**6), trades[name]
-            body = dict(kraken='{"error":[],"result":{"XXBTZEUR":[["%s","0.0002",%d.%03d,"b","l","",7]],"last":"1"}}' % (price, at // 1000, at % 1000),
-                        bitvavo=json.dumps([dict(id='7', timestamp=at, amount='0.001', price=price, side='buy')]),
-                        binance=json.dumps([dict(id=7, price=price, qty='0.001', time=at, isBuyerMaker=False)]))[name].encode()
-            self.send_response(200)
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_):
-            pass
-
     port = w.h.ports[8]
     w.h.release_port(port)
-    server = ThreadingHTTPServer(('127.0.0.1', port), Venue)
-    Thread(target=server.serve_forever, daemon=True).start()
+    server = Exchange(port)
     (w.control / 'rates').mkdir(exist_ok=True)
     publish_control(w.control / 'rates/venues', f'http://127.0.0.1:{port}')
     try:
-        yield trades, last
+        yield server.trades, server.last
     finally:
-        server.shutdown()
-        server.server_close()
+        server.stop()
 
 
 def venues(w):

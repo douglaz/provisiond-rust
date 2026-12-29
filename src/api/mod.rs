@@ -843,6 +843,7 @@ impl State {
             )
             .into());
         }
+        crate::terms::check_user_data(v, descriptor)?;
         let accepted_rate = &selected.rate;
         let rate = !accepted_rate.is_null();
         if let Some(o) = offer {
@@ -875,7 +876,9 @@ impl State {
                 snapshot["status"] != "terminated",
             ));
         }
-        if !sellable {
+        if offer.is_some_and(|offer| offer["sold_out"] == true) {
+            refusals.push(Error::sold_out());
+        } else if !sellable {
             refusals.push(Error::new(
                 "invalid_request",
                 "offer not sellable",
@@ -963,6 +966,8 @@ impl State {
             )
             .into());
         }
+        // D-152: under the same row lock, and before any money is set aside.
+        tx.room_for(account, None, &o).await?;
         let declared =
             pricing::cancellation_date(&o, descriptor)?.map(|date| format!("{date}T00:00:00Z"));
         let request = CreateRequest {

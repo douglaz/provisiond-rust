@@ -2,9 +2,10 @@
 
 This page has two walks. The first takes one deposit by hand, from an empty ledger to a balance, through real
 Lightning and Bitcoin nodes. The second goes on [to a whole purchase](#a-whole-purchase): a machine bought from the
-real LNVPS software, used over SSH and deleted. The network is regtest: it is private to your machine and its coins
-have no value. The dual-rail configuration is regtest-only. The separate [shared Lightning
-configuration](lightning.md) also has a regtest mode.
+real LNVPS software, used over SSH and deleted. For client work, use the
+[Hetzner stand-in lab](#hetzner-cloud-machines-that-do-not-exist). Both labs use a private regtest
+network with coins that have no value. The [shared Lightning profile](lightning.md) also supports
+test-network deployments.
 
 # A deposit
 
@@ -256,7 +257,52 @@ and gRPC to the operator's LND. The operator's REST port stays closed. Use the p
 listener to [create an invitation](invitations.md). The [client API notes](client-funding.md)
 give the same request fields and view shape used by the shared rail.
 
-For a deposit-only lab without a provider VM, pass `--lightning-only` to both
-`network.py … start` and `service.py`. A lab that adds another provider can use the same
-`running(..., lightning_only=True)` and `Service(..., lightning_only=True)` calls, preserving its
-provider setup.
+For a deposit-only lab, pass `--lightning-only` to both `network.py … start` and `service.py`.
+For the Farseed purchase flow, use the combined Hetzner stand-in command below.
+
+# Hetzner Cloud machines that do not exist
+
+For work on a client: the same customer API and the same regtest Lightning, with a stand-in for the Hetzner Cloud API in place of a provider
+([D-151](decisions.md#d-151-a-driver-for-hetzner-cloud)). It needs no KVM and downloads nothing:
+
+```sh
+python3 tools/regtest/lab.py --dir run/lab --provider hetzner --lightning-only
+```
+
+Wait for `ready`. The customer API is `http://localhost:25490`, and the lab runs until Ctrl-C.
+[Create an invitation](invitations.md) at the printed operator listener. Send its code in the
+[enrolment request](client-funding.md#enrolment), then pay the deposit's Lightning invoice. Once
+the balance is credited, order a machine.
+
+```sh
+get /v1/providers/hetzner/offers
+ssh-keygen -q -t ed25519 -N '' -C customer -f run/lab/key
+order=$(post /v1/machines "{\"provider_account\": \"hetzner\", \"offer\": \"small\", \"region\": \"fsn1\",
+  \"hostname\": \"first\", \"image\": null, \"user_data\": \"#cloud-config\", \"labels\": {}, \"provider_options\": {},
+  \"ssh_public_keys\": [\"$(cat run/lab/key.pub)\"], \"runway_seconds\": 86400, \"max_commitment_sats\": 5000,
+  \"acknowledge_purchase\": true}" -H "Authorization: Bearer $token" -H 'Idempotency-Key: first-machine' | field id)
+sleep 8
+get /v1/operations/$order
+get /v1/machines
+```
+
+The machine is `running` about five seconds after the order, with addresses from the ranges for documentation. Nothing listens there. The price of a euro
+comes from stand-ins for three exchanges, at about 45,000 euros a bitcoin. The lab builds the service with its test hooks, because an ordinary build asks only the real
+provider and the real exchanges. Usage is charged each second, and no invoice of the provider has to be paid.
+
+The stand-in shows what it holds, and does what a real project does by chance. `traffic` moves a server's counter: at 10 TB the service deletes the machine.
+`stock` empties a server type, `refuse_token` refuses the service's token, and `faults` loses or delays one reply:
+
+```sh
+curl -sS http://localhost:25489/inspect | python3 -m json.tool
+control() { curl -sS -o /dev/null http://localhost:25489/control -d "$1"; }
+control '{"stock": {"cpx22": false}}'
+control '{"faults": [{"method": "POST", "path": "/v1/servers", "kind": "lose"}]}'
+server=$(curl -sS http://localhost:25489/inspect | python3 -c 'import json, sys; print(json.load(sys.stdin)["servers"][0]["id"])')
+control "{\"traffic\": {\"$server\": 10000000000000}}"
+sleep 15
+get /v1/machines
+```
+
+The last read shows the machine `deleted`, with `end_reason` `traffic_limit`. All controls are described at `Cloud.control` in
+[`hetzner.py`](../tools/regtest/hetzner.py). After `refuse_token` only a new start sells again.

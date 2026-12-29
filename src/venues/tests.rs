@@ -131,15 +131,22 @@ fn ldg59_what_is_no_dated_price_of_the_pair_is_no_quote() {
     assert_eq!(read("binance", "[]").err(), Some("no_trade"));
 }
 
-/// `pvr-03pb`: every price that is accepted leaves the runway arithmetic of a monthly offer in its range,
-/// at the highest margin and haircut that can be stated.
+/// `pvr-03pb`: every price that is accepted leaves the runway arithmetic of an offer in its range, at the
+/// highest margin and haircut that can be stated. An hourly price has at most eight digits after the point
+/// and is at most 100 (D-151).
 #[test]
 fn ldg33_the_longest_accepted_prices_keep_a_runway() {
     for text in ["9999999.99999", "0.00001", "45184.39", "1"] {
         let price = satoshis(text, 2).unwrap();
-        for recurring in ["0.01", "9999.99"] {
+        for (recurring, period) in [
+            ("0.01", 2_678_400),
+            ("9999.99", 2_678_400),
+            ("0.00000001", 3600),
+            ("0.00912347", 3600),
+            ("99.99999999", 3600),
+        ] {
             let offer =
-                json!({"currency":"EUR","recurring_price":recurring,"period_seconds":2_678_400});
+                json!({"currency":"EUR","recurring_price":recurring,"period_seconds":period});
             let descriptor = json!({"margin_bps":9_999,"meter_seconds":60,"call_seconds":60,
                 "visibility_seconds":60,"resolution_seconds":60,"read_seconds":60,"hold_seconds":60,
                 "margin_seconds":60});

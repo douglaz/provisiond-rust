@@ -7,6 +7,7 @@ reaches it by SSH, and its API through that. Its disk is made at the start and d
 import argparse
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,8 @@ Host *
 
 
 class Provider:
+    name = 'lnvps'
+
     def __init__(self, folder, network, port):
         """`port` is that of its SSH, and `port+1` that of its API."""
         self.folder, self.network, self.ssh_port, self.port = Path(folder).absolute(), network, port, port+1
@@ -121,6 +124,10 @@ class Provider:
                     margin_seconds=1, margin_bps=0, max_rate_outage_seconds=600, negative_seconds=900,
                     bitcoin_direct=True, traffic_bound={'1': 'unlimited'},
                     cancellation_bound={'1': time.strftime('%Y-%m-%d', time.gmtime())})
+
+    def credential(self):
+        """A new account's signing key."""
+        return secrets.token_hex(32)
 
     def stop(self):
         stop_process(self.tunnel)

@@ -54,7 +54,7 @@ SIGNATURE = TRAIT | {
     'BoxFuture', 'Option', 'Result', 'Send', 'String', 'Sync', 'Transaction', 'Value', 'bool', 'str', 'i64',
     'DateTime', 'Utc', 'chrono', 'crate', 'fn', 'for', 'impl', 'mut', 'pub', 'self', 'struct', 'trait'}
 # What owns or borrows a provider credential: no public item of the engine may name one of these.
-CREDENTIAL = {'Client', 'Credential', 'Driver', 'SigningKey', 'credential', 'lnvps', 'provider'}
+CREDENTIAL = {'Client', 'Credential', 'Driver', 'SigningKey', 'credential', 'hetzner', 'lnvps', 'provider'}
 # External crates with a power OVR-9/10a keeps in one place. `std::env` reads are placed below.
 CRATES = {
     'tokio_postgres': {'store'}, 'deadpool': {'store'}, 'socket2': {'store'},
@@ -89,7 +89,7 @@ CONTROL = re.compile(r'(?:^|;)\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK(?!
 COMPONENTS = {
     'meter_tick': 'ledger', 'accept_rate': 'ledger', 'prune_rates': 'ledger', 'due_runways': 'ledger',
     'rederive_runway': 'ledger', 'record_exclusions': 'ledger', 'leaves_wire_range': 'ledger', 'coverage': 'ledger',
-    'route_exhausted': 'engine', 'route_outage_bound': 'engine', 'reconcile_operations': 'engine',
+    'route_exhausted': 'engine', 'route_outage_bound': 'engine', 'route_traffic_bound': 'engine', 'reconcile_operations': 'engine',
     'sweep_account': 'engine', 'refresh_listings': 'engine', 'startup_summary': 'engine', 'dispatch_next': 'engine',
     'housekeeping': 'api', 'retry_sightings': 'api', 'watch': 'api'}
 # Every call the engine program's loops make on the engine, and every task the API spawns.

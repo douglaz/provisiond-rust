@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 
+from hetzner import Hetzner
 from network import HOST, NodeError, die_with_parent, interrupted, private, until
 import payer
 
@@ -31,7 +32,8 @@ PARAMETERS = dict(
     channel_balance_treatment='exclude_encumbered', solvency_check_age_seconds=60,
     lightning_floor_sats=1, onchain_floor_sats=330, confirmation_depth=2,
     rates=dict(sources=[], staleness_seconds=3600, deviation_band_bps=500, cadence_seconds=300, currencies=dict(
-        USD=dict(window_seconds=86400, quorum=3, minor_scale=2, haircut_bps=0))))
+        USD=dict(window_seconds=86400, quorum=3, minor_scale=2, haircut_bps=0),
+        EUR=dict(window_seconds=86400, quorum=3, minor_scale=2, haircut_bps=0))))
 # `fsync = off`: this database is thrown away, and shows nothing about surviving a crash.
 SERVER = """listen_addresses = '{host}'
 port = {port}
@@ -123,7 +125,8 @@ class Service:
         self.database()
         wait()
         parameters = self.folder/'parameters.json'
-        parameters.write_text(json.dumps(PARAMETERS))
+        venues = isinstance(self.provider, Hetzner)
+        parameters.write_text(json.dumps(dict(PARAMETERS, rates=self.provider.rates()) if venues else PARAMETERS))
         settings = dict(self.settings('app'), PROVISIOND_LOCAL_PARAMETERS=str(parameters))
         credentials = self.folder/'credentials'
         credentials.mkdir()
@@ -137,10 +140,13 @@ class Service:
             settings, **operator, **rail, PROVISIOND_API_LISTEN=f'{HOST}:{self.port}',
             CREDENTIALS_DIRECTORY=str(self.network/'service/credentials')))
         self.component('engine', 'restart_pass_complete', dict(
-            settings, PROVISIOND_STARTUP_WAIT_MS='500', PROVISIOND_PROVIDER_SIMULATOR='',
+            settings, **(self.provider.engine() if venues else {}), PROVISIOND_STARTUP_WAIT_MS='500', PROVISIOND_PROVIDER_SIMULATOR='',
             CREDENTIALS_DIRECTORY=str(credentials)))
         until(lambda: self.sql('SELECT 1 FROM provisiond.funding_health WHERE solvency_checked_at IS NOT NULL'), 30,
               'the first check of the holdings is complete')
+        if venues:
+            until(lambda: self.sql("SELECT 1 FROM provisiond.rate_at('EUR',now()) WHERE available"), 30,
+                  'there is a price of a euro')
 
     def component(self, name, ready, env):
         process = self.launch(name, [self.binary(name)], env)
@@ -152,11 +158,14 @@ class Service:
         until(started, 30, f'the {name} starts')
 
     def provider_account(self, credentials):
-        """One account at the provider with a new key, the payer's role, and the operator's own login."""
-        private(credentials/'lnvps', secrets.token_hex(32))
+        """Install the provider account and its local credential."""
+        account = self.provider.account()
+        private(credentials/account['credential_name'], self.provider.credential())
         self.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) "
-                 f"VALUES('lnvps',true,'{json.dumps(self.provider.account())}')")
-        self.sql(payer.ROLE.format(password=self.passwords['payer']))
+                 f"VALUES('{self.provider.name}',true,'{json.dumps(account)}')")
+        if account['kind'] == 'lnvps':
+            self.sql(payer.ROLE.format(password=self.passwords['payer']))
+
     def operator_settings(self):
         private(self.folder/'operator-token', secrets.token_hex(32))
         authority = self.folder/'operator-authority.json'

@@ -611,6 +611,7 @@ impl Engine {
             })
             .await?;
         let mut known: std::collections::BTreeSet<_> = ordered.into_iter().collect();
+        let capped = crate::terms::caps(descriptor)?.is_some();
         let pay_first = crate::pricing::pay_first(descriptor);
         let mut observations = Vec::new();
         let mut exit_reads = Vec::new();
@@ -619,7 +620,14 @@ impl Engine {
                 .as_str()
                 .context("managed identity")?;
             known.insert(external.to_owned());
-            if !machine["meter_stopped_at"].is_null() {
+            if let Some(stopped) = machine["meter_stopped_at"].as_str() {
+                // D-152: one that was recorded gone and is listed again after the provider's lag costs
+                // money that no cap counts, so it is reported like any other without an owner.
+                let seconds = descriptor["visibility_seconds"].as_i64().unwrap_or(1);
+                let lag = chrono::TimeDelta::seconds(seconds);
+                if capped && parse_pg_time(stopped)? + lag < parse_pg_time(&started)? {
+                    known.remove(external);
+                }
                 let id = &machine["id"];
                 self.subjects_left(component, "observation", |open| *id != open)
                     .await?;
@@ -711,6 +719,18 @@ impl Engine {
                     }
                     if gone {tx.record_gone(&id,&at).await?;} else if !pay_first && resource["present"]==true {
                         tx.rows("UPDATE provisiond.machines SET state=$2,state_observed_at=$3::text::timestamptz WHERE id=$1::text::uuid AND meter_stopped_at IS NULL AND (state_observed_at IS NULL OR state_observed_at<=$3::text::timestamptz) RETURNING id",&[&id,&resource["state"].as_str().unwrap_or("unknown"),&at.to_rfc3339()]).await?;
+                    }
+                    // D-153: the provider gives no time for its counter, so this is the time of the read.
+                    if !gone && let Some(allowance)=resource["traffic_allowance_bytes"].as_i64() {
+                        tx.rows("UPDATE provisiond.machines SET traffic_allowance_bytes=$2
+                            WHERE id=$1::text::uuid AND meter_stopped_at IS NULL",&[&id,&allowance]).await?;
+                    }
+                    if !gone && let Some(bytes)=resource["traffic_bytes"].as_i64() {
+                        tx.rows("UPDATE provisiond.machines
+                            SET traffic_bytes=$2,traffic_observed_at=$3::text::timestamptz
+                            WHERE id=$1::text::uuid AND meter_stopped_at IS NULL
+                            AND (traffic_observed_at IS NULL OR traffic_observed_at<=$3::text::timestamptz)",
+                            &[&id,&bytes,&at.to_rfc3339()]).await?;
                     }
                     // PRV-35: a successful mapped observation has its own provenance and time.
                     // An action lock or an absent mapping leaves the last network reading alone.
@@ -839,7 +859,8 @@ impl Engine {
             .filter(|(id, _)| !known.contains(*id))
             .map(|(id, resource)| {
                 json!({"kind":"machine","resource":id,"details":{"provider_account":account,
-                    "resource_kind":"machine","external_id":id,"channel":resource["channel"]}})
+                    "resource_kind":"machine","external_id":id,"channel":resource["channel"],
+                    "correlator":resource["correlator"]}})
             })
             .collect();
         let (mut deletions, mut unowned) = (Vec::new(), Vec::new());
@@ -894,6 +915,7 @@ impl Engine {
         }
         Ok((reports, deletions, unowned))
     }
+
     async fn reconcile_create(
         &self,
         component: &Component,
@@ -916,9 +938,17 @@ impl Engine {
         if age < visibility {
             return Ok(());
         }
+        let capped = crate::terms::caps(descriptor)?.is_some();
         let mut resources = BTreeSet::new();
         let mut complete_matches = BTreeSet::new();
-        let previous = &row["error"]["details"]["reconciliation"];
+        let details = &row["error"]["details"];
+        let previous = &details["reconciliation"];
+        // D-151 departs from OPS-27 where an account has caps: the machine that the order's reply named is
+        // read directly before an empty search ends the order, and another one is never attached for it.
+        let ordered = details["provider_identifiers"]["order_reply"][0].as_str();
+        let ordered = ordered
+            .or_else(|| super::dispatch::external_id(&details["order"]))
+            .filter(|_| capped);
         let mut charges = previous["charges_by_resource"]
             .as_object()
             .cloned()
@@ -943,8 +973,8 @@ impl Engine {
         // pass's authority/cardinality verdict. Partial rereads cannot erase them.
         let mut identifiers = BTreeSet::new();
         for prior in [
-            &row["error"]["details"]["provider_identifiers"]["reconciliation"],
-            &row["error"]["details"]["reconciliation"]["provider_identifiers"],
+            &details["provider_identifiers"]["reconciliation"],
+            &previous["provider_identifiers"],
         ] {
             if let Some(prior) = prior.as_array() {
                 identifiers.extend(
@@ -1027,6 +1057,33 @@ impl Engine {
                 }
             }
         }
+        // Where no list shows the named machine, it is read by that name. Found, it is a match like any
+        // other. Without an answer the order is not resolved absent, so it keeps its place under the caps.
+        let mut named = None;
+        if resources.is_empty()
+            && let Some(ordered) = ordered
+        {
+            let get =
+                json!({"account":account,"operation":id,"external_id":ordered,"resolution":true});
+            let read = self
+                .reconciliation_call(component, d, descriptor, "/get", &get)
+                .await?;
+            let ours = |v: &Value| v["external_id"] == ordered && v["account"] == account;
+            named = Some(match read {
+                Ok(v) if v.is_null() || v["present"] == false && ours(&v) => "absent",
+                Ok(v)
+                    if v["present"] == true
+                        && ours(&v)
+                        && v["correlator"] == row["correlator_value"] =>
+                {
+                    identifiers.insert(ordered.to_owned());
+                    complete_matches.insert(ordered.to_owned());
+                    resources.insert(ordered.to_owned());
+                    "present"
+                }
+                _ => "unproven",
+            });
+        }
         // CNF-281/PRV-38: a complete current listing may still omit the licensed channel.
         // OPS-27/33: coverage gates settlement without discarding positive evidence.
         let covered_order_channel =
@@ -1084,12 +1141,20 @@ impl Engine {
         };
         let mut evidence = json!({"source":"all_channel_search","authoritative":can_resolve,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"in_progress_channels":progress_evidence,"single_match":single_match,
             "setup_fee_charged":charged("setup_fee_charged"),"first_unit_charged":charged("first_unit_charged")});
+        if let Some(read) = named {
+            evidence["ordered_resource"] = json!({"external_id":ordered,"direct_read":read});
+        }
         if !charges.is_empty() {
             evidence["charges_by_resource"] = Value::Object(charges);
         }
         component.trace(json!({"event":"resolution_search","operation":id,"evidence":evidence}));
         let mut resolution = None;
-        if can_resolve && resources.len() == 1 && !in_progress {
+        let another = resources
+            .first()
+            .is_some_and(|found| ordered.is_some_and(|ordered| ordered != found));
+        if another {
+            component.trace(json!({"event":"resolution_found_another_resource","operation":id}));
+        } else if can_resolve && resources.len() == 1 && !in_progress {
             let external = resources.first().context("matched resource")?;
             if let Ok(machine)=self.reconciliation_call(component, d, descriptor,"/get",&json!({"account":account,"operation":id,"external_id":external,"resolution":true})).await? {
                 let observed_at=chrono::Utc::now();
@@ -1100,7 +1165,12 @@ impl Engine {
                     resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"absent".into(),resolver:"engine".into(),automatic:true,evidence:json!({"search":evidence,"direct_absence":true,"setup_fee_charged":evidence["setup_fee_charged"],"first_unit_charged":evidence["first_unit_charged"]}),machine:Value::Null,earliest_date:None,observed_at});
                 }
             }
-        } else if can_resolve && resources.is_empty() && !in_progress && age >= negative {
+        } else if can_resolve
+            && resources.is_empty()
+            && !in_progress
+            && age >= negative
+            && named.is_none_or(|read| read == "absent")
+        {
             resolution = Some(Resolution {
                 id: id.into(),
                 tenant: tenant.into(),

@@ -91,6 +91,15 @@ impl Error {
             json!({"reason":reason.word()}),
         )
     }
+    /// D-152: the provider has none left, or an operator's cap leaves no room for one more.
+    pub fn sold_out() -> Self {
+        Self::new(
+            "invalid_request",
+            "sold out",
+            true,
+            json!({"reason":"offer_not_sellable","sold_out":true}),
+        )
+    }
     pub fn missing() -> Self {
         Self::new("not_found", "resource not found", false, json!({}))
     }
