@@ -652,8 +652,11 @@ def expire_operation_receipts(w, op):
 
 
 def age_deleted_machine(w, machine):
-    assert w.h.sql(f"""UPDATE provisiond.machines SET meter_stopped_at=clock_timestamp()-interval '2 days'
-                        WHERE id='{machine}' AND state='deleted' RETURNING id""") == machine
+    aged = w.h.sql(f"""WITH aged AS (
+        UPDATE provisiond.machines SET meter_stopped_at=clock_timestamp()-interval '2 days'
+        WHERE id='{machine}' AND state='deleted' RETURNING id
+    ) SELECT id FROM aged""")
+    assert aged == machine
 
 
 def retire(w, op):

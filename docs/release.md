@@ -164,12 +164,14 @@ Before this procedure, or any start of a component, uses a database that a build
    LoadCredential=rail-bitcoind:%h/.config/provisiond/%i-api-rail-bitcoind
    ```
 
-   `rail-lnd` is a macaroon in hexadecimal that permits SEC-48's six operations and nothing else, and
-   `rail-bitcoind` is `user:password` of a login that may only read. [network.py](../tools/regtest/network.py)
-   makes both and is the reference for them. The API does not start while a node is unreachable, so start the
-   nodes first; once it runs, it waits for a node that went away. A database serves one rail and one pair of
-   nodes for its whole life. The schema gains one table for the positions at the nodes, and an earlier release
-   does not start on schema 23.
+   The dual-rail regtest profile uses a hexadecimal `rail-lnd` macaroon for its six SEC-48 operations
+   and a read-only `rail-bitcoind` login. [network.py](../tools/regtest/network.py) prepares those
+   credentials. Start its nodes before the API.
+
+   The [shared Lightning profile](lightning.md) uses its four named LND methods. Use
+   `lncli printmacaroon` to verify the exact method grant at issuance. The startup probes check
+   selected allowed and forbidden methods. On intact history the shared API can start while LND is
+   unreachable and resumes deposit minting after successful verification.
 
    Every component reads a credential only from the absolute directory systemd names in
    `CREDENTIALS_DIRECTORY`. An empty or relative value is treated as unset (pvr-qe54): the database

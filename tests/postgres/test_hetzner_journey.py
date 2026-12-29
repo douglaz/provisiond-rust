@@ -408,8 +408,12 @@ class HetznerJourneyTests(unittest.TestCase):
             self.assertEqual(found(w, TOKEN), [str(w.credentials/'hetzner-lab')])
             w.stop_engine()
             w.h.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) SELECT 'twin',false,descriptor FROM provisiond.provider_accounts")
-            with self.assertRaisesRegex(AssertionError, 'the same project'):
-                w.start_engine()
+            # The engine reads its accounts after the pass that start_engine() waits for.
+            engine = w.start('engine', dict(PROVISIOND_TEST_CONTROL=str(w.control)))
+            eventually(lambda: engine.poll() is not None)
+            self.assertNotEqual(engine.returncode, 0)
+            self.assertIn('the same project', engine.error.read_text())
+            self.assertEqual(len(w.cloud.requests), calls, 'a refused configuration sent a request')
 
     def test_the_traffic_bound_and_the_runway_end_a_machine(self):
         with hetzner_workflow(traffic_unread_seconds=3) as w:

@@ -9440,7 +9440,9 @@ every Lightning-only invoice that survives in the restored database. A destinati
 made after the restore point cannot be found by that procedure. Keep the recovery
 incident open for operator reconciliation of that interval. Restore a later durable
 copy where possible. Otherwise verify a deposit claim privately with the node
-administrator before reconciling it. An unavailable node delays incident replay.
+administrator before reconciling it. Replay includes final rows, as required by the shared
+profile, so missing node history can delay replay even when the restored row is final.
+Follow the recovery runbook before opening the listener.
 On intact history an unavailable node closes new deposits while other API routes
 serve. A runtime verification refusal triggers the full check again at most once
 per minute. The 32 watch slots admit at most 16 pending-tenant deposits and mint

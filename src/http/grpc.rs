@@ -134,6 +134,7 @@ impl Endpoint {
                 .max_header_list_size(16_384)
                 .handshake(tls)
                 .await
+                .map_err(transport)
                 .context("LND HTTP/2 handshake")?;
             Ok(Session {
                 authority: self.authority.clone(),

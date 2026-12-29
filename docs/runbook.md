@@ -674,14 +674,18 @@ creation accepts up to 2 MiB. Replies have a five-second write deadline.
 
 Set `PROVISIOND_TRUSTED_PROXIES` to comma-separated CIDRs or `none`. Mainnet and non-loopback
 customer binds require an explicit value. The operator listener remains loopback. Each trusted
-proxy must append its observed upstream address to `X-Forwarded-For`. The API uses the rightmost
+proxy must append its observed upstream address to `X-Forwarded-For`. Trust only the proxy's own
+addresses. Use network rules to let only the HTTPS proxy reach the cleartext customer API port.
+Keep other workloads and translated peers outside the trusted ranges. The API uses the rightmost
 nontrusted address for a trusted peer and refuses a chain with no usable address. Direct peers'
 forwarding headers are ignored. Source limits group IPv6 callers by /64. Each listener applies
 source limits before credential lookup and keeps source counters apart from principal counters.
 Each source table holds 4,096 counters and replaces the oldest when full.
 
 Each API replica needs `PROVISIOND_API_READ_REQUESTS + PROVISIOND_API_WRITE_REQUESTS + 6` ordinary
-PostgreSQL connections. Both settings default to 1. The six cover the two periodic read checkouts,
+PostgreSQL connections. Both settings default to 1. A public deployment must raise both request
+settings above 1 so a busy customer checkout leaves capacity for other requests. The ordinary pools
+serve both listeners. The six cover the two periodic read checkouts,
 three periodic write checkouts and one checked-message connection. Add all API replicas, the
 engine's budget and other ordinary users before setting PostgreSQL's connection limit. Keep the
 reserved administrative connections outside the sum. The checkout deadline remains 250 ms.

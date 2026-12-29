@@ -4,7 +4,7 @@ mod messages;
 use self::messages::*;
 use super::*;
 use crate::{http::grpc, store::ExternalKind};
-use bech32::{Bech32, Fe32, primitives::decode::CheckedHrpstring};
+use bech32::{Bech32, Fe32, Fe32IterExt, primitives::decode::CheckedHrpstring};
 use prost::Message;
 use serde::Deserialize;
 use std::sync::{
@@ -168,7 +168,7 @@ impl Lightning {
             (
                 "/lnrpc.Lightning/ListInvoices",
                 ListProbe {
-                    after: u64::MAX,
+                    after: (i64::MAX - 1) as u64,
                     maximum: 1,
                 }
                 .encode_to_vec(),
@@ -202,7 +202,7 @@ impl Lightning {
             );
         }
         self.channel_sats(&session).await?;
-        let made = self.add(&session, 1, 10).await?;
+        let (made, _) = self.add(&session, 1, 10).await?;
         let invoice: Invoice = self
             .call(
                 &session,
@@ -282,7 +282,7 @@ impl Lightning {
         Ok(())
     }
 
-    async fn add(&self, session: &grpc::Session, value: i64, expiry: i64) -> Result<Added> {
+    async fn add(&self, session: &grpc::Session, value: i64, expiry: i64) -> Result<(Added, i64)> {
         let made: Added = self
             .call(
                 session,
@@ -294,11 +294,14 @@ impl Lightning {
                 },
             )
             .await?;
-        ensure!(
-            made.hash.len() == 32 && !made.invoice.is_empty(),
-            "LND AddInvoice returned an invalid invoice"
-        );
-        Ok(made)
+        let prefix = match self.network.as_str() {
+            "bitcoin" => "lnbc",
+            "signet" => "lntbs",
+            _ => "lnbcrt",
+        };
+        let expires = invoice_expiry(&made.invoice, prefix, value, &made.hash)
+            .context("LND AddInvoice returned a mismatched network, hash, amount or expiry")?;
+        Ok((made, expires))
     }
 
     pub(in crate::api) async fn mint(
@@ -312,14 +315,7 @@ impl Lightning {
             let session = self.identity().await.inspect_err(|e| self.failed(e))?;
             let seconds = latest - auth::now() - 2;
             ensure!(seconds > 0, "no time remains for a Lightning deposit");
-            let made = self.add(&session, amount, seconds).await?;
-            let prefix = match self.network.as_str() {
-                "bitcoin" => "lnbc",
-                "signet" => "lntbs",
-                _ => "lnbcrt",
-            };
-            let expires = invoice_expiry(&made.invoice, prefix)
-                .context("LND returned an invoice on another network or with an invalid expiry")?;
+            let (made, expires) = self.add(&session, amount, seconds).await?;
             ensure!(
                 (latest - 4..=latest).contains(&expires) && expires > auth::now(),
                 "LND invoice expiry outside the configured clock tolerance"
@@ -413,11 +409,24 @@ fn decode_hash(text: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-/// WIR-14: the BOLT11 timestamp and x tag define the displayed expiry.
-fn invoice_expiry(invoice: &str, prefix: &str) -> Option<i64> {
+/// WIR-14: the BOLT11 amount and payment hash must match the minted deposit.
+fn invoice_expiry(invoice: &str, prefix: &str, sats: i64, hash: &[u8]) -> Option<i64> {
     let checked = CheckedHrpstring::new::<Bech32>(invoice).ok()?;
-    let suffix = checked.hrp().as_str().strip_prefix(prefix)?.to_owned();
-    if !suffix.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+    let hrp = checked.hrp();
+    let suffix = hrp.as_str().strip_prefix(prefix)?;
+    let (digits, pico_btc) = match suffix.as_bytes().last()? {
+        b'0'..=b'9' => (suffix, 1_000_000_000_000),
+        b'm' => (suffix.strip_suffix('m')?, 1_000_000_000),
+        b'u' => (suffix.strip_suffix('u')?, 1_000_000),
+        b'n' => (suffix.strip_suffix('n')?, 1_000),
+        b'p' => (suffix.strip_suffix('p')?, 1),
+        _ => return None,
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit())
+        || digits.parse::<u128>().ok()?.checked_mul(pico_btc)?
+            != u128::try_from(sats).ok()? * 10_000
+        || hash.len() != 32
+    {
         return None;
     }
     let mut data = checked.data_part_ascii_no_checksum();
@@ -429,14 +438,35 @@ fn invoice_expiry(invoice: &str, prefix: &str) -> Option<i64> {
     };
     let created = number(data.get(..7)?)?;
     data = data.get(7..data.len().checked_sub(104)?)?;
-    while !data.is_empty() {
-        let len = number(data.get(1..3)?)? as usize;
-        if data[0] == b'x' {
-            return created.checked_add(number(data.get(3..3 + len)?)?);
+    let mut matched = false;
+    let mut expiry = None;
+    while let [tag, high, low, rest @ ..] = data {
+        let (value, next) = rest.split_at_checked(number(&[*high, *low])? as usize)?;
+        match tag {
+            b'p' => {
+                let words: Vec<_> = value
+                    .iter()
+                    .filter_map(|d| Fe32::from_char((*d).into()).ok())
+                    .collect();
+                if matched
+                    || words.len() != 52
+                    || words.last()?.to_u8() & 15 != 0
+                    || !words.into_iter().fes_to_bytes().eq(hash.iter().copied())
+                {
+                    return None;
+                }
+                matched = true;
+            }
+            b'x' if expiry.is_none() => expiry = Some(number(value)?),
+            b'x' => return None,
+            _ => {}
         }
-        data = data.get(3 + len..)?;
+        data = next;
     }
-    created.checked_add(3600)
+    if !data.is_empty() || !matched {
+        return None;
+    }
+    created.checked_add(expiry.unwrap_or(3600))
 }
 
 #[derive(Deserialize)]
@@ -650,4 +680,17 @@ fn oversized_alarm(target: &Target) {
         "LND invoice reply exceeded the size limit. The invoice needs operator reconciliation",
         &json!({"deposit":target.id}),
     );
+}
+
+#[test]
+fn wir14_regtest_invoice_binds_its_amount_and_payment_hash() {
+    let invoice = "lnbcrt100u1p43a5qupp5kmyryry7auq72sns77gmpmnx34yv5tyzajqcndrelwk69493ckqqdpl2d6kyumrwf5hqarfdahzqur4wf3ksctnv5azq4jdxys8xatzwd3hy6tsw35k7mscqzzsxqzjcsp5e5qm6zkyekw05qn8a42dswzd4nta6c497m0jhmn5f5zh996qlyfs9qxpqysgqcdvykfhn42h0d7f7a5kp3xxqrm0pkz9stm9ucas7ehqxyvzxx388xw8s3a6wg9w0r0ehevv225sj43g3jw9eep3f47x07mqec5k9wyspjnufyp";
+    let hash =
+        decode_hash("b6c8320c9eef01e54270f791b0ee668d48ca2c82ec8189b479fbada2d4b1c580").unwrap();
+    assert_eq!(
+        invoice_expiry(invoice, "lnbcrt", 10_000, &hash),
+        Some(1_797_182_068)
+    );
+    assert_eq!(invoice_expiry(invoice, "lnbcrt", 9_999, &hash), None);
+    assert_eq!(invoice_expiry(invoice, "lnbcrt", 10_000, &[0; 32]), None);
 }

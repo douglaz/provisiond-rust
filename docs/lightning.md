@@ -31,12 +31,15 @@ lncli bakemacaroon --save_to=provisiond.macaroon \
     uri:/lnrpc.Lightning/ChannelBalance
 ```
 
-Startup checks the exact certificate and its server name, the node identity and network, then the
-macaroon. The check reads the local channel balance, makes a ten-second invoice whose payment
+Startup checks the exact certificate and its server name before sending the macaroon. Keep its
+private key exclusive to this node. The first authenticated call is GetInfo, whose reply supplies
+the identity key and network for comparison. The check then reads the local channel balance, makes
+a ten-second invoice whose payment
 request is never returned to a caller, and reads that invoice by hash. A missing permission names
 the method. The check also requires permission refusals from `SendCoins`, `SendPaymentV2`,
 `ListInvoices`, `CancelInvoice` and `NewAddress`. The probes use an invalid destination, an invalid
-payment request, a list capped at one row, a random hash and an invalid address type, respectively.
+payment request, a one-row list offset past any usable index, a random hash and an invalid address
+type, respectively.
 The probes supplement the exact URI list used to bake the macaroon. [LND's macaroon guide](https://docs.lightning.engineering/lightning-network-tools/lnd/macaroons)
 
 An offline node allows the API to start on intact history. New deposits return a retryable
