@@ -5,7 +5,7 @@ The clause tables refer to the
 The choices are in
 [D-139](../docs/decisions.md#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage).
 
-The [current recording](runs/m16d-batch5/manifest.json) repeats every scenario of this page. The
+The [current recording](runs/m16d-batch6/manifest.json) repeats every scenario of this page. The
 manifest in commit `86f52f1` binds 73 passing scenarios to clean commit
 `9c11570fa86ea1c8d485de3f9aa6fefc4160ff23`: the 72 of the previous recording, repeated
 because product code changed, and the pay-first case that CNF-184 names. The run started at `2026-12-28T03:11:25Z`

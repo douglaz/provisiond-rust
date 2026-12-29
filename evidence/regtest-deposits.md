@@ -5,7 +5,7 @@ loopback ([D-135](../docs/decisions.md#d-135-deposits-through-real-nodes-in-regt
 0.21.3-beta, PostgreSQL 18.6. The coins have no value. The nodes ran on the service's own host, so nothing here
 shows a separate Lightning host.
 
-The [current recording](runs/m16d-batch5/manifest.json) repeats the scenario of this page. The
+The [current recording](runs/m16d-batch6/manifest.json) repeats the scenario of this page. The
 manifest in commit `2027109` binds 71 passing scenarios to clean commit
 `78e4b21123fe0362bd7fb0d7f0609e5523b735a0`, from 2026-12-27T05:58:01Z to 06:52:06Z.
 

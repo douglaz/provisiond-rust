@@ -2,6 +2,19 @@
 
 Stage served is M16d of P1. The clause tables refer to the
 [pinned checklist](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/10-conformance-checklist.md).
+[D-146](../docs/decisions.md#d-146-what-the-store-may-hold-about-a-person) to
+[D-150](../docs/decisions.md#d-150-the-terms-of-a-provider-leave-core) record what changed in the product.
+
+The [recorded manifest](runs/m16d-batch6/manifest.json) binds 121 passing scenarios to clean commit
+`c5ee6d4364cb98d9e5738b05020d61518735be31`: the 99 of the previous recording, repeated because product code
+changed, and 22 more. The run started at `2026-12-29T12:39:05Z` and finished at `2026-12-29T15:14:42Z`
+with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
+`91f9880136a2ae5908d3b05563a256c1b0ac5a1c7a9377d080a5dd31643398a0`. The previous recording is
+in commit `bdd8327`.
+
+CNF-18, CNF-55, CNF-56, CNF-70, CNF-80, CNF-82, CNF-144, CNF-149, CNF-188, CNF-191, CNF-217, CNF-220, CNF-284,
+CNF-290, CNF-294, CNF-296, CNF-298, CNF-358, CNF-360, CNF-361, CNF-367, CNF-371 and CNF-373 are new as whole items.
+For the rest of this page, the pilot's part is shown and the item stays partial.
 
 ## CNF-55
 

@@ -4,7 +4,7 @@ Stage served is M16e of P1, part 2. The clause tables refer to the
 [pinned checklist](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/10-conformance-checklist.md).
 The choices are in [D-130](../docs/decisions.md#d-130-the-rate-window-and-time-without-a-rate).
 
-The [current recording](runs/m16d-batch5/manifest.json) repeats every scenario of this page. The
+The [current recording](runs/m16d-batch6/manifest.json) repeats every scenario of this page. The
 manifest in commit `95fce64` records 59 passing scenarios on clean commit
 `967013e8758d98451bd53e9d1a0bc68877315ec7`: the 49 of the previous recording, repeated because one
 manifest covers all whole items, and ten more. The run started at `2026-12-26T05:39:25Z` and finished

@@ -6,7 +6,7 @@ the deposit and the provider's invoice are paid over one private Lightning netwo
 ([D-136](../docs/decisions.md#d-136-a-whole-purchase-from-the-real-provider-software-in-regtest)). The coins have no
 value, and no hosted provider was called.
 
-The [current recording](runs/m16d-batch5/manifest.json) repeats the scenario of this page. The
+The [current recording](runs/m16d-batch6/manifest.json) repeats the scenario of this page. The
 manifest in commit `c883740` binds 72 passing scenarios to clean commit
 `9be82be64fd2f77ab6b35676ecde23d683f6538f`, from 2026-12-27T14:12:02Z to 15:13:08Z. The nodes
 are bitcoind 31.1 and LND 0.21.3-beta. The record of a purchase leaves out the acknowledged transactions of the engine's

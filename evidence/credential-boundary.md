@@ -4,7 +4,7 @@ Stage served is M16e of P1, part 3. The clause tables refer to the
 [pinned checklist](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/10-conformance-checklist.md).
 The choices are in [D-131](../docs/decisions.md#d-131-the-credential-boundary-in-the-code).
 
-The [current recording](runs/m16d-batch5/manifest.json) repeats every scenario of this page. The
+The [current recording](runs/m16d-batch6/manifest.json) repeats every scenario of this page. The
 manifest in commit `8214b97` records 66 passing scenarios on clean commit
 `bb219894d279dfa65da1263de324193b70e37cb8`: the 59 of the previous recording, repeated because one
 manifest covers all whole items, and seven more. The run started at `2026-12-26T13:26:04Z` and finished

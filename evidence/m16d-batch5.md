@@ -6,7 +6,8 @@ Stage served is M16d of P1. The clause tables refer to the
 [D-145](../docs/decisions.md#d-145-no-floating-point-the-tenants-identifier-and-an-absence-that-is-recorded) record what changed in
 the product.
 
-The [recorded manifest](runs/m16d-batch5/manifest.json) binds 99 passing scenarios to clean commit
+The [current recording](runs/m16d-batch6/manifest.json) repeats every scenario of this page. The
+manifest in commit `bdd8327` binds 99 passing scenarios to clean commit
 `8d90c2b0808d6118b7496a7f1470452d158f595e`: the 73 of the previous recording, repeated because product code and
 the pinned specification changed, and 26 more. The run started at `2026-12-28T21:26:09Z` and finished at
 `2026-12-28T23:18:53Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA-256 is
