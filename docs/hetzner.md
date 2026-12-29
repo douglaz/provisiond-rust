@@ -65,8 +65,9 @@ The provider refuses an image that it no longer has, and the create then fails w
 - **The same key twice:** a second order with a key that is still registered fails with a conflict that says so. The key is free again about a minute after
   the first machine runs.
 
-`user_data` can hold a secret, for example a first host key. It is in the stored request until the create settles, and then in no table. It is in no
-log. It is in the database's write-ahead log and in backups made in that time, and the server's own metadata service shows it to every program on the machine.
+`user_data` can hold a secret, for example a one-time key. The provider gets exactly the customer's text, and nothing is joined to it. It is in the
+stored request until the create settles, and then in no table. No log and no answer shows it. It is in the database's write-ahead log and in
+backups made in that time, and the server's own metadata service shows it to every program on the machine. A text with U+0000 is refused.
 
 ## Stop selling
 
@@ -110,7 +111,9 @@ Do it with `max_servers` 1 and a small `max_month_cents`, and record each answer
 3. **The billed hour.** Delete a machine after some minutes and read what the console charges. The caps assume a whole begun hour for the server and for the address.
 4. **Deletion.** After `succeeded`, look in the console for the server, both addresses and the key. Note how long it took.
 5. **The replies' form.** The first complete account pass shows that the lists are read. A `404` must be accepted as absence: the deletion above shows it.
-6. **The login.** Log in with the customer's key over IPv4 and IPv6, and see that `user_data` ran.
+6. **The login.** Log in with the customer's key over IPv4 and IPv6, and see that `user_data` ran. Note the time from the accepted create until port 22 answers.
+7. **Who can still read `user_data`.** See whether any reply of the provider's API gives it back, and whether the metadata service on the
+   machine still gives it a day later and after a restart. A one-time key in it must be of no use by then.
 
 ## Published facts
 

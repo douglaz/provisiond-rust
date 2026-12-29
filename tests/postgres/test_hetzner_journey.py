@@ -21,11 +21,13 @@ from test_cleanup_journey import alarms
 from test_lnvps_journey import cleanup_reports, iteration_only, journey_database
 from w4_regressions import funded
 from w5 import snapshot
-from w6 import deletion, operation_state
+from w6 import deletion, operation_state, operator
 from workflow import PARAMETERS, Workflow
 
 TOKEN = 'standintoken' * 5
 MARKER = 'first-boot-host-key-marker'
+# A first-boot script with everything that a careless copy changes: line ends, quotes, escapes, two forms of one letter.
+SCRIPT = f'''#!/bin/sh\r\nprintf '%s\\n' "it's {MARKER}" `id` $HOME \\\\ \\u0041\t\n{{"é": "e\u0301 鍵 🔑 \u2028"}}  \n\n'''
 
 
 class HetznerWorkflow(LnvpsWorkflow):
@@ -126,6 +128,18 @@ def found(w, marker):
     return held + [str(p) for p in files if marker.encode() in p.read_bytes()]
 
 
+def answers(w, tenant, op):
+    """Every customer and operator answer that is about this create, as one text."""
+    replies = [w.request('GET', path, tenant=tenant) for path in
+               ('/v1/machines', '/v1/operations', f'/v1/operations/{op}', '/v1/balance', '/v1/providers/lab/offers')]
+    machine = w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{op}'")
+    if machine:
+        replies.append(w.view(tenant, machine))
+    replies += [operator(w, path, method='GET', status=200) for path in
+                ('/v1/providers', '/v1/operations', f'/v1/operations/{op}', '/v1/episodes')]
+    return json.dumps(replies, ensure_ascii=False)
+
+
 @iteration_only
 class HetznerJourneyTests(unittest.TestCase):
     def test_a_whole_life_and_a_foreign_server(self):
@@ -133,22 +147,33 @@ class HetznerJourneyTests(unittest.TestCase):
             foreign = w.cloud.create_server(dict(name='foreign', server_type='cax11', image='debian-13'))[1]['server']['id']
             w.fault('POST', '/v1/servers', 'status', status=422, code='invalid_input')
             tenant = funded(w, 'life', 5000)
-            refused = w.order(tenant, 'refused', user_data=MARKER)
+            refused = w.order(tenant, 'refused', user_data=SCRIPT)
             w.wait_status(refused, 'failed')
             state = snapshot(w, refused)
             self.assertEqual((state['commitment']['state'], state['ledger']), ('closed', []))
             self.assertEqual(found(w, MARKER), [], 'a failed create left the first-boot script behind')
+            self.assertNotIn(MARKER, answers(w, tenant, refused))
+            large = w.order(tenant, 'large', 400, user_data=SCRIPT+'x'*32_768)
+            self.assertEqual(large['details'], dict(field='/user_data', max_bytes=32_768))
 
             (offer,) = [o for o in w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers'] if o['id'] == 'small']
             self.assertEqual(offer['traffic_bound'], dict(limit_bytes=10*hetzner.TB))
             self.assertIn('deleted', offer['traffic_disclosure'])
-            op = w.order(tenant, 'life', user_data=MARKER)
+            w.fault('POST', '/v1/servers', 'hold')
+            op = w.order(tenant, 'life', user_data=SCRIPT)
+            eventually(lambda: len(w.sent('POST', '/v1/servers')) == 2)
+            # Until the create settles, the stored request alone has the script, and no answer shows it.
+            self.assertEqual(found(w, MARKER), ['provisiond.operations'])
+            self.assertNotIn(MARKER, answers(w, tenant, op))
+            w.cloud.control(dict(release=True))
             w.wait_status(op, 'succeeded')
             machine = w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{op}'")
             (server,) = [s for s in w.cloud.inspect()['servers'] if s['id'] != foreign]
-            self.assertEqual((server['user_data'], server['labels']), (MARKER, dict(provisiond_operation=op)))
+            self.assertEqual((server['user_data'].encode(), server['labels']), (SCRIPT.encode(), dict(provisiond_operation=op)))
             self.assertEqual(found(w, MARKER), [], 'a create left the first-boot script behind')
-            self.assertEqual(w.order(tenant, 'life', user_data=MARKER), op, 'the fingerprint still knows the request')
+            self.assertNotIn(MARKER, answers(w, tenant, op))
+            self.assertEqual(w.order(tenant, 'life', user_data=SCRIPT), op, 'the fingerprint still knows the request')
+            self.assertNotIn(MARKER, json.dumps(w.order(tenant, 'life', 409, user_data=SCRIPT+'\n')))
 
             eventually(lambda: w.view(tenant, machine)['state'] == 'running')
             w.cloud.control(dict(traffic={str(server['id']): 10*hetzner.TB-1}))
