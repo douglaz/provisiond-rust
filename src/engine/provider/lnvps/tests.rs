@@ -983,13 +983,14 @@ fn cnf380_pilot_requires_representable_rate_age() {
 
 #[test]
 fn d109_custom_and_eur_require_the_pilot_and_proven_traffic_terms() {
-    use crate::pricing::{fresh_pay_first_rate, indicative_eur_rate, pay_first_rate, sellable};
+    use crate::pricing::indicative_eur_rate;
+    use crate::terms::{RATE_SOURCE, fresh_pay_first_rate, pay_first_rate, sellable};
     let mut descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":true,
         "capabilities":["delete_machine"],"currency":"EUR","margin_bps":0,
         "meter_seconds":1,"call_seconds":1,"visibility_seconds":1,"resolution_seconds":1,
         "read_seconds":1,"hold_seconds":1,"margin_seconds":1});
     let observed = Utc::now();
-    let quote = indicative_eur_rate("41218.25", observed).unwrap();
+    let quote = indicative_eur_rate("41218.25", observed, RATE_SOURCE).unwrap();
     let mut offer = json!({"id":"custom:fixture","kind":"virtual","currency":"EUR","recurring_price":"4.5",
         "setup_fee":"0","recurring_period":"month","period_seconds":MONTH_BOUND,
         "billing_unit":{"seconds":MONTH_BOUND,"native_floor":null},"cancellation_bound":Utc::now().date_naive().to_string(),

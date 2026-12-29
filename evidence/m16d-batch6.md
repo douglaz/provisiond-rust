@@ -429,3 +429,12 @@ Shown for a create and a deletion. Not shown for the pilot: a record that meets 
 | No claim after the loss | `ENG-02`: the process ends with its status after the records |
 
 Shown for a create in the cases (i) to (iii) and (v). Not shown for the pilot: a deletion in each case, a later stop after the loss (iv), and a create past its confirming read (vi). Not shown: an install, a rescue inventory, a power action, reverse DNS and the release of an attachment.
+
+## CNF-144
+
+| Clause | Witness |
+|---|---|
+| No module under `core` names a provider | `python3 -B tools/boundary.py` searches the whole text of each file of the layer, comments and unit tests too. The names are those of `08-provider-notes.md` and of each driver. |
+| None branches on one | The same check refuses a read of `kind` on an account or an offer in this layer, and a path from `core` to the layer `terms`. What a driver declares is all that `pricing` reads. |
+| No constant is a commercial term of a provider | Every number and every named constant in the code of `core` is on a list that says what it is: decimal places, satoshi conversions, statuses, field lengths and page sizes. Any other is refused, such as a month or an hour in seconds. |
+| Asserted against the source | The check reads the files. `test_the_source_check_refuses_each_planted_change` runs it, with one planted line for each rule. On the source before this change it fails 25 times. |

@@ -63,18 +63,18 @@ impl CreateOffer {
             snapshot["effective_visibility"].as_i64().unwrap_or(0),
         );
         let offer = &snapshot["offer"];
-        let rate = match pricing::lnvps_currency(&descriptor) {
+        let rate = match crate::terms::lnvps_currency(&descriptor) {
             Some("BTC") if pricing::pay_first(&descriptor) => pricing::btc_rate(),
             Some("EUR")
                 if pricing::pay_first(&descriptor)
                     && crate::terms::pilot_limit_msat(&descriptor)?.is_some() =>
             {
-                pricing::fresh_pay_first_rate(offer, &descriptor, now).unwrap_or(Value::Null)
+                crate::terms::fresh_pay_first_rate(offer, &descriptor, now).unwrap_or(Value::Null)
             }
             _ => snapshot["rate"].clone(),
         };
         let sellable =
-            !offer.is_null() && pricing::sellable_at(offer, &descriptor, now.date_naive());
+            !offer.is_null() && crate::terms::sellable_at(offer, &descriptor, now.date_naive());
         Ok(Self {
             account,
             descriptor,
@@ -116,7 +116,8 @@ impl CreateOffer {
         if self.rate.is_null() {
             return None;
         }
-        pricing::customer_quote_at_runway(self.offer()?, &self.descriptor, &self.rate, runway).ok()
+        crate::terms::customer_quote_at_runway(self.offer()?, &self.descriptor, &self.rate, runway)
+            .ok()
     }
 }
 

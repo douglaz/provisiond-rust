@@ -8686,8 +8686,9 @@ none of the forbidden module edges, apart from building a transaction outside `s
   clause ("`engine` MUST NOT depend on `api`") is the only one that needs a crate. `src/api/` is
   therefore compiled into the `api` program alone, and the library has no such module. Customer
   credentials (`auth`) and the payment rail live there, so `engine` cannot name them either.
-- **Modules and allowed edges.** *core* (`address`, `alarm`, `environment`, `local`, `pricing`, `terms`,
-  `wire`) names only core: no HTTP, no database. `http` and `store` each name core. `entry`, which
+- **Modules and allowed edges.** *core* (`address`, `alarm`, `environment`, `local`, `pricing`,
+  `wire`) names only core: no HTTP, no database. `terms` is a layer of its own since
+  [D-150](#d-150-the-terms-of-a-provider-leave-core). `http` and `store` each name core. `entry`, which
   opens a program's store, names core and `store`. `ledger` names core and `store`.
   `engine::provider` names core, `http` and `store`. `engine` names core, `store`, `entry`, `ledger`
   and its drivers. `api` names core, `http`, `store`, `entry` and `ledger`, and of `engine` only the
@@ -9205,3 +9206,13 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
   then has no rate, as LDG-66 asks. The specification names no amount. A reservation covers the operator's margin too, so the amount is an upper bound.
 - **The record is history and enters no sum.** No tenant's balance changes, and LDG-75 excludes the cause from the accrual. A second loss of the
   account adds no row for the same commitment, and `healthy` or `terminated` removes none.
+
+### D-150. The terms of a provider leave `core`
+
+- **`terms` is a layer between `core` and the drivers (OVR-14, OVR-15, PRV-13c, CNF-144).** It holds what a deployment states for a hosted account
+  and what its driver declares, as plain values without a credential or a request. The rules that decide whether such an offer is sold, and at which
+  rate, move there from `pricing`. `store`, `api`, `engine` and the drivers may name it. `core` may not.
+- **`pricing` reads only what is declared.** An order channel is paid first when the account declares `provider_payment: pay_first`, whatever its kind.
+  An account that has neither of the two known kinds is refused when its configuration is read, and so is a simulator that declares pay-first payment.
+- **`tools/boundary.py` asserts it on the source.** A provider's name anywhere in `core`, a read of an account's `kind`, and a number or named
+  constant that is not on the list each fail the gate. A number is added to the list with the word that says what it is.

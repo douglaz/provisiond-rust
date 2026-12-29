@@ -105,6 +105,8 @@ In the recorded development runs, cold warm-up took 137.9 seconds and warm block
   visibility or a module that its closed lists do not name. It then plants each violation it knows in
   memory and fails if one is accepted. A new top-level module, periodic component or exported `engine`
   name is added to its lists in the same change, after a look at the requirement the list names.
+  In the layer `core` it also refuses a provider's name and any number or constant that is not listed
+  ([D-150](decisions.md#d-150-the-terms-of-a-provider-leave-core)).
 - `python3 -B tools/boundary_compile.py` compiles the lines of `tools/boundary_cases.json`: each forbidden
   line must give its stated compiler error, and its twin must compile. It checks all of them in a few
   compiler runs and changes no file of the checkout.

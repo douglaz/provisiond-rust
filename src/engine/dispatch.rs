@@ -362,7 +362,7 @@ impl Engine {
             .as_array()
             .and_then(|a| a.iter().find(|o| o["id"] == r["offer"]));
         if !current.is_some_and(|o| {
-            Some(o["kind"].as_str().unwrap_or("")) == kind && pricing::sellable(o, descriptor)
+            Some(o["kind"].as_str().unwrap_or("")) == kind && crate::terms::sellable(o, descriptor)
         }) {
             return Err(Error::new(
                 "invalid_request",
@@ -738,7 +738,7 @@ fn validate_admission_fields(
                 snapshot["recurring_period"] == "month"
                     && accepted["recurring_period"] == "month"
                     && accepted["period_seconds"] == accepted["billing_unit"]["seconds"]
-                    && pricing::pay_first_rate(
+                    && crate::terms::pay_first_rate(
                         accepted,
                         &snapshot["accepted_terms"]["pricing_descriptor"],
                     )
