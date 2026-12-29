@@ -422,6 +422,7 @@ impl Engine {
         let mut tries = unspent();
         // LDG-38 (D-161): a gap that `operation` has to have charged before it can close a meter.
         let mut behind: Option<Box<crate::ledger::meter::Behind>> = None;
+        let mut capped: Option<String> = None;
         loop {
             check_stop()?;
             let started = Instant::now();
@@ -482,7 +483,15 @@ impl Engine {
                 Err(error) => {
                     if let Some(gap) = error.downcast_ref::<crate::ledger::meter::Behind>() {
                         component.trace(json!({"event":"meter_catch_up","machine":gap.machine}));
-                        behind = Some(Box::new(gap.clone()));
+                        let mut gap = Box::new(gap.clone());
+                        // Another reading that is not written yet may stop this meter earlier, so the parts
+                        // end before it. The operation charges the rest itself, and only a rest that is
+                        // again too long is charged up to its own stop.
+                        if capped.as_ref() != Some(&gap.machine) {
+                            gap.stop = gap.stop.min(self.meter_ceiling(&gap.machine));
+                            capped = Some(gap.machine.clone());
+                        }
+                        behind = Some(gap);
                         continue;
                     }
                     if error.downcast_ref::<FatalEngine>().is_some()

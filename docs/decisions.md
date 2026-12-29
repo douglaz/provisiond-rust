@@ -9307,7 +9307,8 @@ ended. Each start did the same again, and nothing was charged.
   and the carried credit are the same as in one transaction. The mark commits with them, so a crash between two parts repeats none and skips none.
 - **A tick posts one part a pass.** A machine far behind gets its next part in the next pass, which follows at once. The other machines are charged in between.
 - **A closing write still commits the last increments with the release.** When it meets more than one part, it is rolled back, the engine charges the time up
-  to that write's own stop in parts, and then repeats the write. A crash in between loses the reading, as in [D-132](#d-132-a-charge-never-passes-an-unwritten-reading):
+  to that write's own stop in parts, and then repeats the write. The parts end before any other reading that is not written yet: it may show the machine
+  gone earlier, and be written first. A crash in between loses the reading, as in [D-132](#d-132-a-charge-never-passes-an-unwritten-reading):
   the machine stays open with its mark at or before that reading, and the next reading closes it.
 - **A write on the API's transaction is refused instead:** the termination of an account, and an operator's resolution of a deletion. It answers `conflict` with the reason
   `state` and `retryable: true`, and records nothing. The caller's receipt commits with the closing, so the API cannot charge in parts. The engine's
