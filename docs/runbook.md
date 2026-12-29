@@ -653,11 +653,38 @@ This reads the venues for a stated number of seconds, as the engine would, and p
 PROVISIOND_LOCAL_PARAMETERS=/path/to/parameters.json engine --watch-rates 10800
 ```
 
-It opens no database and starts no engine. It uses only the `rates` block of the file. The last line,
+It opens no database and starts no engine. It reads the `rates` block after validating a complete local parameters file. The last line,
 `rate_watch_ended`, counts the passes, the accepted ones, how often each source was left out and why, and in
 `lapsed_before_a_pass` how often an accepted price had run out before the next pass. In service each of those is a short
 time in which nothing is sold and nothing is charged. If the count is not close to zero, raise `staleness_seconds`
 or add two sources.
+
+## Shared Lightning and customer API ingress
+
+Use the [Lightning rail runbook](lightning.md) to set up the node identity, four-method credential
+and invoice replay. Use the [invitation runbook](invitations.md) to admit customers.
+
+`PROVISIOND_API_CONNECTIONS` defaults to 128 and `PROVISIOND_OPERATOR_CONNECTIONS` to 16. Each
+listener stops accepting while its own slots are occupied. Headers have a 16 KiB bound and the
+request must reach the API within five seconds. Bodies have an 8 KiB limit. Authenticated machine
+creation accepts up to 2 MiB. Replies have a five-second write deadline.
+
+Set `PROVISIOND_TRUSTED_PROXIES` to comma-separated CIDRs or `none`. Mainnet and non-loopback
+customer binds require an explicit value. The operator listener remains loopback. Each trusted
+proxy must append its observed upstream address to `X-Forwarded-For`. The API uses the rightmost
+nontrusted address for a trusted peer and refuses a chain with no usable address. Direct peers'
+forwarding headers are ignored. Source limits group IPv6 callers by /64. Each listener applies
+source limits before credential lookup and keeps source counters apart from principal counters.
+
+Each API replica needs `PROVISIOND_API_READ_REQUESTS + PROVISIOND_API_WRITE_REQUESTS + 6` ordinary
+PostgreSQL connections. Both settings default to 1. The six cover the two periodic read checkouts,
+three periodic write checkouts and one checked-message connection. Add all API replicas, the
+engine's budget and other ordinary users before setting PostgreSQL's connection limit. Keep the
+reserved administrative connections outside the sum. The checkout deadline remains 250 ms.
+
+`PROVISIOND_PENDING_DEPOSIT_LIMIT` defaults to 2 and `PROVISIOND_ACTIVE_DEPOSIT_LIMIT` to 10. The
+limits include in-flight mint reservations. The dual-rail regtest configuration can declare
+`watch_range_end` as the inclusive high index of the imported range, default 9999.
 
 ## Profile parameters used here
 

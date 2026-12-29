@@ -30,3 +30,16 @@ The operator who sells machines publishes them with the rest of the terms.
 The operator who publishes these terms states the number behind `max_rate_outage_seconds`
 ([LDG-64](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L1583)) and the
 re-derivation interval. The software has no default for either.
+
+
+## Deposits
+
+This deployment issues Lightning invoices. Each payment is credited when Lightning settles it,
+in whole satoshis. A failed payment has no credit, and one invoice can settle once. The invoice
+shows its expiry. If it settles around expiry or while the service is unavailable, the credit may
+appear later. Previously issued invoices remain payable during a solvency halt through their
+expiry. Payments are non-refundable.
+
+In a test deployment that offers an on-chain address, the address stays payable after expiry and
+may no longer be watched. Payments that are observed during a solvency halt are credited as
+unsecured claims. A deployment that offers only Lightning displays no on-chain address.

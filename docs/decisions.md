@@ -9263,3 +9263,110 @@ ended. Each start did the same again, and nothing was charged.
   Repeated exclusion still raises the `rate_source_excluded` alarm.
 - **`engine --watch-rates SECONDS` runs the same reads and the same pass** without a store. It ends before any part of the engine exists, so it can hold no lock and write no
   row. Refused: a separate program, which would need the engine's source set and settings made public, and could differ from what the service does.
+
+### D-171. A shared Lightning-only profile
+
+LDG-46 says a funding request “MUST return *both* a Lightning destination and an
+on-chain destination” and that the deployment “MUST NOT select the rail”. WIR-14
+gives an object for `onchain` and disclosures for both destinations. The shared LND
+profile returns `onchain: null` and omits the two on-chain disclosures. It uses the
+invoice's expiry and the existing credit path. `test_only` is present only on test
+networks. LDG-49 binds by payment hash and LDG-47 credits the received whole sats.
+The dual-rail regtest profile keeps its existing view. This departure ends when the
+contract permits a Lightning-only profile or this profile has its own watched
+on-chain rail.
+
+SEC-48's permitted invoice methods include “Look up and list invoices”, “Subscribe
+to settlement” and cancellation. The shared rail uses only AddInvoice, LookupInvoice,
+GetInfo and ChannelBalance. GetInfo confirms the explicitly configured node and chain.
+The startup check requires the five described permission refusals. The node
+administrator bakes the four method URIs, since those probes cannot establish the
+absence of every unrelated permission. The TLS setting pins the exact certificate
+and verifies the configured name against its SAN. This departure ends when SEC-48
+allows this capability set or LND offers an equivalent per-invoice boundary for the
+omitted operations. [LND 0.21.3 protobuf contract](https://github.com/lightningnetwork/lnd/blob/v0.21.3-beta/lnrpc/lightning.proto)
+
+### D-172. Invoice finality after expiry and during a halt
+
+LDG-20 orders “Cancel unsettled Lightning invoices on unexpired deposits.” A shared
+node's cancel authority would also reach other services' invoices. This profile
+halts minting immediately and lets issued invoices expire. It credits every
+settlement during the halt. The departure ends when a cancellation capability
+can be scoped to the invoices provisiond minted, or when provisiond has a dedicated
+node that can safely delegate cancellation.
+
+LDG-57 permits “ask once more about an invoice that it was watching when it
+expired, repeating that read only until the rail answers it.” With hash-only lookup,
+an answer of OPEN or ACCEPTED can precede a settlement that arrived near expiry.
+Provisiond keeps the watch until LND confirms settlement or cancellation, including
+when a restart spans expiry. A cancellation retires the watch only after a lookup
+started at or after expiry. The global cap includes unresolved expired invoices.
+A pending signup can outlive its stated deadline while one of its invoices is still
+unresolved. It cannot obtain a new invoice in that time. This adapts API-34's
+expiry bound to preserve API-42's in-flight payment guard. The departure ends when a
+single post-expiry answer is decisive for payment finality or an authorized replay
+can recover later settlements independently.
+
+### D-173. Capped channel holdings
+
+LDG-53 says holdings “MUST include channel balances and confirmed on-chain outputs”.
+The shared rail has no on-chain deposits. It counts local channel balance at the
+lower of its whole-satoshi value and the configured allocation cap. It publishes no
+on-chain holdings. A stale or missing reading closes the gates under LDG-40. Reading
+failures and shortfalls reveal no node balance in diagnostics. This departure ends
+when the deployment has a dedicated on-chain rail under a separate watch-only key,
+or the contract permits channel-only coverage.
+
+### D-174. Invitation enrolment and operator management
+
+WIR-12 declares the enrolment body as `{"admission_token": …}`. The invitation profile
+also requires `invitation_code`. The field is accepted and ignored in the open profile.
+The code is hashed, and the first activation uses it in the same transaction as the
+credit. Other pending signups may still activate from received money. The private
+operator listener adds invitation create, list and withdraw methods outside API-48's
+closed surface. They require administrator authority. Enrolment retains WIR-12's
+single delivery of both credentials. This extension ends when an adopted
+specification defines private enrolment, or when the deployment goes open and no
+longer needs invitation administration.
+
+### D-175. Shared node recovery and bounded polling
+
+STO-54(3) requires “the watch set is re-derived (STO-32), both rails are replayed
+(STO-31)” before the first API request. For the shared profile, replay asks only about
+every Lightning-only invoice that survives in the restored database. A destination
+made after the restore point cannot be found by that procedure. Keep the recovery
+incident open for operator reconciliation of that interval. Restore a later durable
+copy where possible. Otherwise verify a deposit claim privately with the node
+administrator before reconciling it. An unavailable node delays incident replay.
+On intact history an unavailable node closes new deposits while other API routes
+serve. A lost reply to AddInvoice leaves an unpublished invoice that expires
+without a provisiond watch. The replay departure ends when a permitted recovery
+source can supply both omitted settlements and their tenant bindings.
+
+| Finding | Shared Lightning profile |
+| --- | --- |
+| pvr-ry71 | Four named RPCs are tried, and five forbidden RPCs must refuse access. Exact URI permissions are set when baking |
+| pvr-7vog | No bitcoind connection |
+| pvr-zjq2 | Stored hashes drive both polling and replay. There is no settlement cursor or watched wallet to move past a payment |
+| pvr-dv5n | No address allocation or invoice listing. Tenant and global watch caps include in-flight mint reservations |
+| pvr-75sd | Replies are bounded per invoice. The watcher retains a failing invoice for retry, raises an alarm and processes the other invoices. There is no unbounded history reply |
+| pvr-unkf | Intact-history startup and autonomous retry are independent of LND availability |
+
+These entries describe the shared profile. The dual-rail regtest findings remain open.
+
+### D-176. Listener budgets and temporary key retention
+
+API-29/36 and STO-55 bound listener slots, request bytes, source pacing and pool
+checkouts. Source pacing runs before credential lookup, including on the operator
+listener. Customer proxy sets are explicit and the rightmost untrusted forwarded
+address is the source. The API groups IPv6 sources by /64. Tenant counters and source
+counters have separate capacity. Deposit mints reserve the tenant's key and unpaid
+slot under its lock, commit, then call the rail without a checkout. A 15-second lease
+fences lost replies and stalled callers. A replacement attempt can publish only the
+invoice it owns.
+
+STO-14 says retention “MUST remove **settled** operations older than a configured
+age”. When a create recorded temporary keys, the implementation preserves the store's
+ownership evidence through the machine's life and the retention window after
+deletion. The ordinary operation view and idempotency horizon still expire on time.
+This departure ends when key ownership survives independently of the operation row.

@@ -9,7 +9,13 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::time::{Instant, MissedTickBehavior};
 
 const NETWORK: &str = "regtest";
@@ -36,6 +42,12 @@ struct Settings {
     bitcoind_url: String,
     wallet: String,
     descriptor: String,
+    #[serde(default = "default_watch_range")]
+    watch_range_end: i64,
+}
+
+fn default_watch_range() -> i64 {
+    9999
 }
 
 pub(in crate::api) struct Nodes {
@@ -45,13 +57,15 @@ pub(in crate::api) struct Nodes {
     login: [(String, String); 1],
     wallet: String,
     descriptor: Descriptor,
+    watch_range_end: i64,
+    range_alarm: AtomicBool,
 }
 
 /// The two destinations of one deposit, before the store or the customer knows them.
 pub(in crate::api) struct Minted {
     pub invoice: String,
     pub payment_hash: String,
-    pub address: String,
+    pub address: Option<String>,
     pub index: i64,
     pub expires: i64,
 }
@@ -118,6 +132,10 @@ impl Nodes {
             s.network == NETWORK,
             "payment nodes of another network than regtest are not supported"
         );
+        ensure!(
+            (1..=i64::from(i32::MAX)).contains(&s.watch_range_end),
+            "invalid watch_range_end"
+        );
         let bitcoind = Endpoint::parse(&s.bitcoind_url).context("bitcoind_url")?;
         ensure!(
             matches!(bitcoind, Endpoint::Loopback(_)),
@@ -145,6 +163,8 @@ impl Nodes {
             )],
             wallet: s.wallet,
             descriptor: Descriptor::parse(&s.descriptor)?,
+            watch_range_end: s.watch_range_end,
+            range_alarm: AtomicBool::new(false),
         })
     }
 
@@ -262,6 +282,21 @@ impl Nodes {
     /// WIR-14: the deposit ends when its invoice does. The node's clock writes that instant, so a
     /// clock that is off by more than the slack refuses the deposit.
     pub(in crate::api) async fn mint(&self, sats: i64, latest: i64, index: i64) -> Result<Minted> {
+        if index * 10 >= (self.watch_range_end + 1) * 7
+            && !self.range_alarm.swap(true, Ordering::Relaxed)
+        {
+            provisiond::alarm::named_alarm(
+                "api",
+                "deposit_address_range_low",
+                "deposit_address_range_low",
+                "At least 70% of the configured watched deposit address range has been used",
+                &json!({"index":index,"watch_range_end":self.watch_range_end}),
+            );
+        }
+        ensure!(
+            index <= self.watch_range_end,
+            "the configured watched address range is exhausted"
+        );
         let seconds = latest - auth::now() - SLACK_SECONDS;
         ensure!(seconds > 0, "no time is left for an invoice");
         let (invoice, address) =
@@ -273,7 +308,7 @@ impl Nodes {
         Ok(Minted {
             invoice: invoice.text,
             payment_hash: invoice.hash,
-            address,
+            address: Some(address),
             index,
             expires: invoice.expires,
         })

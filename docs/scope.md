@@ -253,11 +253,11 @@ while its sent COMMIT remains unacknowledged. W6 demonstrates selected ENG-05 si
 reconciliation; DB-10 deployment-wide saturation is now evidenced narrowly by [W8](../evidence/w8/report.md). Local pool
 budgets do not guarantee observer access or bound residual backends across process lifetimes.
 
-The API serves only the explicit loopback `local-simulator` profile after schema compatibility.
-It validates required parameter files and both API/rail socket addresses before binding or reporting
-readiness. Missing, malformed, zero-port and nonloopback addresses refuse startup; standalone
-`api --check-schema` requires no unused service parameters. Dedicated operator namespaces and the
-method-scoped operator list return 404 on the customer listener, including for pending credentials.
+The API serves the explicit `local-simulator` profile after schema compatibility. It validates
+its required parameters and addresses before binding. An explicit proxy setting permits a
+non-loopback customer bind, and the operator listener binds loopback. Standalone
+`api --check-schema` requires no unused service parameters. Dedicated operator namespaces
+return 404 on the customer listener, including for pending credentials.
 Shared customer methods retain their ordinary projections or explicit unsupported outcome.
 
 Periodic task errors, unexpected completion and panics are observed independently of customer
@@ -322,15 +322,16 @@ are shown once and stored hashed. Recovery credentials do not authenticate ordin
 credentials authorize only spending-token replacement, including pending/suspended maintenance.
 Other recovery/maintenance routes remain unsupported. W6 adds an isolated operator subset, described below. Traffic
 and enrolment concurrency state stays in
-memory without persisted caller addresses. Ordinary checked credential verification precedes the
-failed-auth source allowance, so a full abuse bucket cannot refuse a valid principal sharing the
-address. This source allowance is not a pre-database work bound. Principal create/spend ceilings are
-durable and share the admitted operation's transaction. Replays precede suspension and ceiling refusal.
+memory without persisted caller addresses. Source pacing precedes credential lookup, with a
+separate limiter for known principals. Principal create/spend ceilings are durable and share the
+admitted operation's transaction. Replays precede suspension and ceiling refusal.
 
-Deposits have two rails, and a configuration names one of them
-([D-135](decisions.md#d-135-deposits-through-real-nodes-in-regtest)).
+A configuration chooses one funding profile.
 
-- **Real, in regtest only:** the operator's LND makes, settles and cancels the invoices, and a watch-only
+- **Shared Lightning:** TLS gRPC to a named LND node. This profile watches stored invoice hashes,
+  caps counted channel holdings and offers an invitation-only enrolment mode. Local validation
+  used real regtest nodes. The [operator page](lightning.md) states the settings and limits.
+- **Dual-rail regtest:** the operator's LND makes, settles and cancels the invoices, and a watch-only
   `bitcoind` wallet sees the payments to addresses that this service derives. The nodes, their channels, the
   chain, the certificate and the limited credential are real. The coins have no value. The nodes run on the
   service's own host, so the separate host that SEC-48 requires is not shown, and neither are the ceiling and
@@ -342,7 +343,7 @@ Deposits have two rails, and a configuration names one of them
 - **Simulated:** nonpayable literal `TEST/SIMULATOR/NONPAYABLE` strings, with two independent simulator
   destinations. It forces a fault at an exact moment, and most suites use it.
 
-Both destinations are bound to one retained deposit. Final settled Lightning and sufficiently confirmed
+Each offered destination is bound to one retained deposit. Final settled Lightning and sufficiently confirmed
 on-chain observations enter one trusted internal credit boundary, using payment hash/outpoint identity
 and actual settled amounts. Trusted final payments below and above the requested amount credit
 the received value while preserving the deposit intent. Nonfinal observations cannot activate or credit.

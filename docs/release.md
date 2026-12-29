@@ -65,9 +65,9 @@ Before this procedure, or any start of a component, uses a database that a build
    OPS-32, LDG-74). Use `1` for the existing local profile. The engine refuses
    startup before acquiring its lock if the value is missing or invalid.
 
-   Set `LEAN_ABORT_ON_PANIC=1` in `local-engine.env`, `local-api.env` and `APP_ENV`. The engine and
-   API, and their `--check-schema` runs in step 6 and in [recovery](recovery.md), refuse to start
-   unless it is exactly `1`, before they open PostgreSQL. It is not a secret.
+   Both shipped systemd units set `LEAN_ABORT_ON_PANIC=1`. Set it in `APP_ENV` for manual
+   invocations, including the `--check-schema` runs in step 6 and in [recovery](recovery.md).
+   The engine and API require it before they open PostgreSQL.
 
    **Keep the Nix runtime of every release you may run.** The release's binaries, `migrate` and
    `recovery` included, load `libleanshared.so` and their other shared libraries from the Nix store

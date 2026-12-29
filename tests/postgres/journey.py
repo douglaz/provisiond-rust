@@ -629,6 +629,24 @@ class LnvpsWorkflow(Workflow):
                    f"VALUES('lab',true,'{descriptor}')")
         return super().launch_api()
 
+    def api_env(self):
+        env = super().api_env()
+        if self.account.get('internal_pilot', {}).get('operator_only'):
+            env['PROVISIOND_ENROLMENT'] = 'invitation'
+        return env
+
+    def enrol(self):
+        if self.api_env().get('PROVISIOND_ENROLMENT') != 'invitation':
+            return super().enrol()
+        from workflow import http
+        status, invitation, _ = http(self.h.ports[7], 'POST', '/v1/invitations', {}, self.operator_tokens[0])
+        assert status == 200
+        code = invitation['invitation_code']
+        token = self.request('POST', '/v1/enrol/token', {})['admission_token']
+        tenant = self.request('POST', '/v1/enrol', dict(admission_token=token, invitation_code=code))
+        self.private.extend([code, token, tenant['spending_token'], tenant['recovery_credential']])
+        return tenant
+
     def start_engine(self, extra=None):
         return super().start_engine(dict(PROVISIOND_PROVIDER_SIMULATOR='',
                                          CREDENTIALS_DIRECTORY=str(self.credentials)))

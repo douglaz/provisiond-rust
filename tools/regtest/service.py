@@ -46,8 +46,9 @@ log_min_error_statement = panic
 
 
 class Service:
-    def __init__(self, folder, network, port, provider=None):
+    def __init__(self, folder, network, port, provider=None, *, lightning_only=False):
         self.folder, self.network, self.port, self.provider = folder.absolute(), network.absolute(), port, provider
+        self.lightning_only = lightning_only
         self.primary, self.standby, self.operator = port+1, port+2, port+3
         self.passwords = {role: secrets.token_hex(24) for role in ('administrator', 'replicator', 'migrator', 'app', 'payer')}
         self.children = []
@@ -126,10 +127,14 @@ class Service:
         settings = dict(self.settings('app'), PROVISIOND_LOCAL_PARAMETERS=str(parameters))
         credentials = self.folder/'credentials'
         credentials.mkdir()
-        operator = {} if self.provider is None else self.provider_account(credentials)
+        if self.provider is not None:
+            self.provider_account(credentials)
+        operator = self.operator_settings() if self.provider is not None or self.lightning_only else {}
+        rail = (dict(PROVISIOND_RAIL_LIGHTNING=str(self.network/'service/rail-lightning.json'),
+                     PROVISIOND_ENROLMENT='invitation') if self.lightning_only
+                else dict(PROVISIOND_RAIL_NODES=str(self.network/'service/rail-nodes.json')))
         self.component('api', 'api_listening', dict(
-            settings, **operator, PROVISIOND_API_LISTEN=f'{HOST}:{self.port}',
-            PROVISIOND_RAIL_NODES=str(self.network/'service/rail-nodes.json'),
+            settings, **operator, **rail, PROVISIOND_API_LISTEN=f'{HOST}:{self.port}',
             CREDENTIALS_DIRECTORY=str(self.network/'service/credentials')))
         self.component('engine', 'restart_pass_complete', dict(
             settings, PROVISIOND_STARTUP_WAIT_MS='500', PROVISIOND_PROVIDER_SIMULATOR='',
@@ -152,6 +157,7 @@ class Service:
         self.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) "
                  f"VALUES('lnvps',true,'{json.dumps(self.provider.account())}')")
         self.sql(payer.ROLE.format(password=self.passwords['payer']))
+    def operator_settings(self):
         private(self.folder/'operator-token', secrets.token_hex(32))
         authority = self.folder/'operator-authority.json'
         authority.write_text(json.dumps([dict(principal='operator', token_env='OPERATOR_TOKEN', admin=True)]))
@@ -174,6 +180,7 @@ def main():
     parser.add_argument('--network', type=Path, required=True, help='the folder that `network.py start` was given')
     parser.add_argument('--dir', type=Path, required=True, help='the service\'s own folder; this command makes it')
     parser.add_argument('--port', type=int, default=25490, help='the first of 3 free ports (default: 25490)')
+    parser.add_argument('--lightning-only', action='store_true', help='use the shared gRPC rail and require invitations')
     args = parser.parse_args()
     if not (args.network/'network.json').exists():
         parser.error(f'no network runs in {args.network}')
@@ -183,10 +190,13 @@ def main():
         parser.error('no binaries; run `cargo build --bins` first')
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, interrupted)
-    service, started = Service(args.dir, args.network, args.port), time.monotonic()
+    service = Service(args.dir, args.network, args.port, lightning_only=args.lightning_only)
+    started = time.monotonic()
     try:
         service.start()
         print(f'ready in {time.monotonic()-started:.0f} s: http://{HOST}:{args.port}', flush=True)
+        if args.lightning_only:
+            print(f'operator   http://{HOST}:{service.operator}, with the token in {service.folder}/operator-token', flush=True)
         while all(child.poll() is None for child in service.children):
             time.sleep(.5)
         print('a process stopped by itself; see the end of its output below', file=sys.stderr)

@@ -790,8 +790,20 @@ def account(w):
     w.stop_engine();t,_,op=admit(w,'account-sweep')
     original=json.loads(w.h.sql(f"SELECT descriptor FROM provisiond.provider_accounts WHERE account='{t['account']}'"))
     w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(dict(original,temporary_keys=True)),t['account']))
-    w.provider_control(mode='normal');w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
+    w.provider_control(mode='normal',key_fault='delete_rate_limited')
+    w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
     machine=w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{op}'")
+    registered=next(e['key'] for e in external(w,op) if e['stage']=='key_registered')
+    w.provider_control(fixture_key=dict(registered,in_use=True),key_fault='normal')
+    w.h.sql(f"""UPDATE provisiond.machines SET created_at=created_at-interval '2 days' WHERE id='{machine}';
+        UPDATE provisiond.operations SET updated_at=updated_at-interval '2 days' WHERE id='{op}';
+        UPDATE provisiond.idempotency_records SET created_at=created_at-interval '2 days',
+            expires_at=expires_at-interval '2 days' WHERE resource_id='{op}'""")
+    seen=len([e for e in w.h.events if e.get('event')=='protocol_response' and e.get('tag')=='C'
+              and 'SELECT to_json(EXISTS(SELECT 1 FROM provisiond.enrolments' in e.get('query','')])
+    eventually(lambda:len([e for e in w.h.events if e.get('event')=='protocol_response' and e.get('tag')=='C'
+                           and 'SELECT to_json(EXISTS(SELECT 1 FROM provisiond.enrolments' in e.get('query','')])>=seen+2)
+    assert w.h.sql(f"SELECT count(*) FROM provisiond.operations WHERE id='{op}'")=='1', 'live machine lost temporary key ownership'
     actual=next(e['value'] for e in external(w,op) if e['stage']=='resource_created')
     w.provider_control(fixture_resource=dict(actual,state='stopped'))
     # Extra independent unrecorded resources force multiple local pages.
@@ -799,7 +811,7 @@ def account(w):
     w.start_engine()
     eventually(lambda:operation_state(w,op)['machine']['state']=='stopped')
     eventually(lambda:any(e['external_id']=='UNRECORDED-0' for e in w.events('engine','unrecorded_provider_resource')))
-    eventually(lambda:any(e['stage']=='key_deleted' for e in external(w,op)))
+    assert not any(e['stage']=='key_deleted' for e in external(w,op))
     assert w.h.sql("SELECT count(*) FROM provisiond.machines WHERE external_id LIKE 'UNRECORDED-%'")=='0'
     # CNF-245, STO-17: the pass reads the machines of one account, and the index of that constraint leads with the account.
     index=w.h.sql("SELECT pg_get_indexdef('provisiond.machines_provider_account_external_id_key'::regclass)")
@@ -815,7 +827,10 @@ def account(w):
     w.start_engine();eventually(lambda:any(e['stage']=='resolution_direct_activated' for e in w.external()['events'] if e.get('command') is None))
     assert operation_state(w,op)['machine']['meter_stopped_at'] is None
     w.stop_engine();proof(w,None);w.start_engine()
-    eventually(lambda:operation_state(w,op)['machine']['state']=='deleted');w.stop_engine()
+    eventually(lambda:operation_state(w,op)['machine']['state']=='deleted')
+    w.provider_control(fixture_key=dict(registered,in_use=False))
+    eventually(lambda:any(e['stage']=='key_deleted' for e in external(w,op)))
+    w.stop_engine()
     w.h.event('w6_causal_trace',scenario=w.case,operation=op,boundary='paginated complete account pass and direct confirmation',snapshot=operation_state(w,op),provider=w.external())
     w.h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(original),t['account']))
 

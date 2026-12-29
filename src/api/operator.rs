@@ -319,6 +319,8 @@ fn decision(act: Act) -> Option<(&'static str, &'static str)> {
         Act::Retry => ("episode", "retry"),
         Act::RecordStatus => ("provider_account", "record-status"),
         Act::RecordBilling => ("provider_account", "record-billing"),
+        Act::InvitationCreate => ("invitation", "create"),
+        Act::InvitationWithdraw => ("invitation", "withdraw"),
         _ => return None,
     })
 }
@@ -510,6 +512,15 @@ impl State {
         let Some((act, id, _)) = routes::act(&r.method, path, Listener::Operator) else {
             return Err(unsupported().into());
         };
+        if matches!(
+            act,
+            Act::InvitationList | Act::InvitationCreate | Act::InvitationWithdraw
+        ) {
+            if !admin || tenant_override.is_some() {
+                return Err(Error::missing().into());
+            }
+            return self.invitation_action(r, act, id, early_audit).await;
+        }
         if r.method == "GET" {
             return match act {
                 Act::Providers => Ok((200, self.operator_providers().await?)),

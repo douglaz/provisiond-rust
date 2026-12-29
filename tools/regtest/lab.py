@@ -21,6 +21,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--dir', type=Path, required=True, help='a new folder for all of it; this command makes it')
     parser.add_argument('--port', type=int, default=25480, help='the first of 14 free ports (default: 25480)')
+    parser.add_argument('--lightning-only', action='store_true', help='use LND gRPC and require invitations')
     args = parser.parse_args()
     if args.dir.exists():
         parser.error(f'{args.dir} exists already; name a new folder')
@@ -36,9 +37,10 @@ def main():
     folder.mkdir(parents=True, mode=0o700)
     provider = service = None
     try:
-        with running(folder/'network', args.port, True) as network:
+        with running(folder/'network', args.port, True, lightning_only=args.lightning_only) as network:
             provider = Provider(folder/'provider', network, args.port+8)
-            service = Service(folder/'service', network.folder, args.port+10, provider)
+            service = Service(folder/'service', network.folder, args.port+10, provider,
+                              lightning_only=args.lightning_only)
             try:
                 provider.start()
                 # The engine calls the provider at once, so it follows; the database need not wait.

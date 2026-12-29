@@ -11,13 +11,15 @@ commitments: closed_at id machine_id opened_at operation_id reserved_sats state 
 credential_replacements: created_at fingerprint key tenant_id
 current_holdings: held_sats read_at
 current_rates: available currency value
-deposits: address attributed_tenant_id created_at derivation_index expires_at id idempotency_key invoice lightning_cancelled payment_hash requested_sats tenant_id
-enrolments: created_at expires_at handle tenant_id
+deposit_mints: attempt bridge_until fingerprint key tenant_id
+deposits: address attributed_tenant_id created_at derivation_index expires_at id idempotency_key invoice lightning_cancelled lightning_final lightning_only payment_hash requested_sats tenant_id
+enrolments: created_at expires_at handle invitation_id tenant_id
 episode_views: body id opened_at state tenant_id
 episodes: close_reason closed_at current_operation_id id keep_evidence kept_by key machine_id opened_at reasons state
 exhausted_machines: machine_id runway_until tenant_id
 funding_health: singleton solvency_checked_at solvency_halt
-holdings_observation: channel_sats onchain_sats read_at singleton
+holdings_observation: channel_sats lightning_only onchain_sats read_at singleton
+invitations: code_digest created_at id used_at withdrawn_at
 idempotency_records: created_at expires_at fingerprint key resource_id resource_kind response_body scope_id scope_kind status
 ledger_entries: amount_sats balance_after billing_period commitment_id created_at deposit_id haircut_bps id idempotency_key increment_end kind machine_id native_currency native_minor operation_id rate_den rate_num rate_observed_at rate_source rounding_rule_version seq tenant_id
 machine_views: body created_at id tenant_id

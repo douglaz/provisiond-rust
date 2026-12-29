@@ -127,6 +127,14 @@ const MIGRATIONS: &[(&str, i64, bool)] = &[
         5,
         true,
     ),
+    // The parallel provider release supplies migration 0027. This slot lets
+    // the isolated Lightning branch exercise 0028 with the final numbering.
+    ("SELECT 1;", 5, false),
+    (
+        include_str!("../../migrations/0028-deposit-entrance.sql"),
+        5,
+        false,
+    ),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub const SEMANTIC_VERSION: i64 = 5;

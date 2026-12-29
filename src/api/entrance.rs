@@ -10,7 +10,8 @@ pub(super) struct Proxies(Vec<(IpAddr, u32)>);
 
 impl Proxies {
     pub(super) fn load(real_money: bool) -> Result<(SocketAddr, Self)> {
-        let address: SocketAddr = crate::environment::var("PROVISIOND_API_LISTEN")?
+        let address: SocketAddr = crate::environment::var("PROVISIOND_API_LISTEN")
+            .context("missing or invalid PROVISIOND_API_LISTEN")?
             .parse()
             .context("PROVISIOND_API_LISTEN must be a socket address")?;
         let stated = std::env::var_os(PROXIES).is_some();
@@ -20,7 +21,7 @@ impl Proxies {
         );
         ensure!(
             stated || (!real_money && address.ip().is_loopback()),
-            "{PROXIES} must name trusted CIDR ranges or be set to none"
+            "{PROXIES} must name trusted CIDR ranges or be set to none for PROVISIOND_API_LISTEN or mainnet"
         );
         let mut proxies = Self::default();
         if stated {

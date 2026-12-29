@@ -1,6 +1,7 @@
 //! OVR-10b/17, STO-30/31/46: the funding side. One credit path, fed by the regtest nodes or by the
 //! simulated rail.
 mod descriptor;
+pub(super) mod lightning;
 pub(super) mod nodes;
 use super::auth;
 use crate::{
@@ -24,19 +25,31 @@ use tokio::sync::{mpsc, oneshot};
 pub(super) enum Rail {
     Simulator(std::net::SocketAddr),
     Nodes(Box<nodes::Nodes>),
+    Lightning(Box<lightning::Lightning>),
 }
 
 impl Rail {
     pub(super) fn load() -> Result<Self> {
         const SIMULATOR: &str = "PROVISIOND_RAIL_SIMULATOR";
         const NODES: &str = "PROVISIOND_RAIL_NODES";
+        const LIGHTNING: &str = "PROVISIOND_RAIL_LIGHTNING";
+        ensure!(
+            [SIMULATOR, NODES, LIGHTNING]
+                .iter()
+                .filter(|&&name| std::env::var_os(name).is_some())
+                .count()
+                == 1,
+            "name one rail with {SIMULATOR}, {NODES}, or {LIGHTNING}"
+        );
+        if std::env::var_os(LIGHTNING).is_some() {
+            return Ok(Self::Lightning(Box::new(lightning::Lightning::load(
+                &crate::environment::var(LIGHTNING)?,
+            )?)));
+        }
         if std::env::var_os(NODES).is_some() {
-            ensure!(
-                std::env::var_os(SIMULATOR).is_none(),
-                "{SIMULATOR} and {NODES} are both set; name one rail"
-            );
-            let path = crate::environment::var(NODES)?;
-            return Ok(Self::Nodes(Box::new(nodes::Nodes::load(&path)?)));
+            return Ok(Self::Nodes(Box::new(nodes::Nodes::load(
+                &crate::environment::var(NODES)?,
+            )?)));
         }
         let address =
             crate::environment::var(SIMULATOR).context("missing PROVISIOND_RAIL_SIMULATOR")?;
@@ -46,12 +59,23 @@ impl Rail {
         Ok(Self::Simulator(address))
     }
 
+    pub(super) fn real_money(&self) -> bool {
+        matches!(self, Self::Lightning(lnd) if lnd.real_money())
+    }
+
     pub(super) async fn verify(&self, component: &Component, p: &Parameters) -> Result<()> {
-        let Self::Nodes(nodes) = self else {
-            return Ok(());
-        };
         let _call = component.external(crate::store::ExternalKind::Rail)?;
-        nodes.verify(p.n("confirmation_depth")).await
+        match self {
+            Self::Simulator(_) => Ok(()),
+            Self::Nodes(nodes) => nodes.verify(p.n("confirmation_depth")).await,
+            Self::Lightning(lnd) => {
+                ensure!(
+                    p.channel_balance_treatment().is_some(),
+                    "Lightning requires channel_balance_treatment"
+                );
+                lnd.verify().await
+            }
+        }
     }
 
     async fn cancel(&self, invoice: &Value) -> Result<Value> {
@@ -59,6 +83,9 @@ impl Rail {
             Self::Simulator(address) => {
                 let body = json!({"invoice":invoice["invoice"]});
                 http::call(*address, "POST", "/cancel", &body, Duration::from_secs(2)).await
+            }
+            Self::Lightning(_) => {
+                anyhow::bail!("invoice cancellation is unavailable on the shared rail")
             }
             Self::Nodes(nodes) => {
                 let text = |key: &str| invoice[key].as_str().context("invoice");
@@ -76,6 +103,12 @@ impl Rail {
                 tokio::join!(read("/channel-balance"), read("/watch-only-outputs"))
             }
             Self::Nodes(nodes) => nodes.holdings(depth).await,
+            Self::Lightning(lnd) => (
+                lnd.holdings()
+                    .await
+                    .map(|sats| json!({"local_sats":sats,"encumbered_sats":0})),
+                Ok(json!([])),
+            ),
         }
     }
 
@@ -94,6 +127,9 @@ impl Rail {
                 .await
             }
             Self::Nodes(nodes) => nodes.replay(depth).await,
+            Self::Lightning(_) => {
+                anyhow::bail!("shared rail recovery requires stored invoice hashes")
+            }
         }
     }
 }
@@ -105,7 +141,7 @@ pub(super) fn simulated(id: &str, index: i64, amount: i64, expires: i64) -> node
             "TEST/SIMULATOR/NONPAYABLE/LIGHTNING/{id}/SATS/{amount}/EXPIRES/{expires}"
         ),
         payment_hash: crate::wire::digest(id.as_bytes()),
-        address: format!("TEST/SIMULATOR/NONPAYABLE/ONCHAIN/INDEX/{index}"),
+        address: Some(format!("TEST/SIMULATOR/NONPAYABLE/ONCHAIN/INDEX/{index}")),
         index,
         expires,
     }
@@ -120,18 +156,35 @@ pub(super) fn deposit_body(
 ) -> Value {
     let expires = auth::time(to.expires);
     let test_only = match rail {
-        Rail::Simulator(_) => "NONPAYABLE TEST/SIMULATOR destinations. Never send real funds.",
-        Rail::Nodes(_) => "REGTEST destinations, whose coins have no value. Never send real funds.",
+        Rail::Simulator(_) => {
+            Some("NONPAYABLE TEST/SIMULATOR destinations. Never send real funds.")
+        }
+        Rail::Nodes(_) => {
+            Some("REGTEST destinations, whose coins have no value. Never send real funds.")
+        }
+        Rail::Lightning(_) if !rail.real_money() => {
+            Some("Test-network destinations. Never send real funds.")
+        }
+        _ => None,
     };
+    let mut disclosures = Vec::new();
+    if let Some(text) = test_only {
+        disclosures.push(json!({"code":"test_only","text":text}));
+    }
+    let onchain = to.address.as_ref().map(|address| {
+        disclosures.extend([
+            json!({"code":"onchain_expiry_unwatched","text":"After expires_at the on-chain address stays payable but is no longer watched; a late payment may be lost. During a solvency halt it stays payable and observed payments are credited as unsecured claims."}),
+            json!({"code":"double_pay_no_refund","text":"Paying both destinations credits both. Nothing is refundable."}),
+        ]);
+        json!({"address":address,"floor_sats":p.n("onchain_floor_sats"),"enforced":false})
+    });
+    disclosures.extend([
+        json!({"code":"below_activation_minimum","text":"Credits below the cumulative activation minimum leave the tenant pending and do not extend signup expiry."}),
+        json!({"code":"orphan_recovery_is_operator_only","text":"Expired signup credits are retained. Recovery requires contacting the operator with this deposit id; there is no self-serve recovery."}),
+    ]);
     json!({"id":id,"requested_sats":amount,"activation_minimum_sats":p.n("activation_sats"),"expires_at":expires,
- "lightning":{"invoice":to.invoice,"floor_sats":p.n("lightning_floor_sats"),"enforced":true},
- "onchain":{"address":to.address,"floor_sats":p.n("onchain_floor_sats"),"enforced":false},
- "disclosures":[
- {"code":"test_only","text":test_only},
- {"code":"onchain_expiry_unwatched","text":"After expires_at the on-chain address stays payable but is no longer watched; a late payment may be lost. During a solvency halt it stays payable and observed payments are credited as unsecured claims."},
- {"code":"double_pay_no_refund","text":"Paying both destinations credits both. Nothing is refundable."},
- {"code":"below_activation_minimum","text":"Credits below the cumulative activation minimum leave the tenant pending and do not extend signup expiry."},
- {"code":"orphan_recovery_is_operator_only","text":"Expired signup credits are retained. Recovery requires contacting the operator with this deposit id; there is no self-serve recovery."}]})
+        "lightning":{"invoice":to.invoice,"floor_sats":p.n("lightning_floor_sats"),"enforced":true},
+        "onchain":onchain,"disclosures":disclosures})
 }
 #[derive(Debug)]
 struct InvalidSettlement;
@@ -216,8 +269,20 @@ pub(super) async fn credit(
     let tenant:String=tx.rows("SELECT COALESCE(attributed_tenant_id,tenant_id) FROM provisiond.deposits WHERE id=$1::text::uuid",&[&payment.deposit]).await?[0].get(0);
     // API-35/57: serialize the same tenant, credit, activate and distribute atomically.
     let activated=tx.rows("UPDATE provisiond.tenants SET status='active',activated_at=transaction_timestamp() WHERE id=$1 AND status='pending' AND (SELECT COALESCE(sum(amount_sats),0) FROM provisiond.ledger_entries WHERE tenant_id=$1 AND kind IN ('topup','correction')) >= $2::bigint RETURNING id",&[&tenant,&p.n("activation_sats")]).await?;
-    if !activated.is_empty() && tx.assign_account(&tenant).await?.is_none() {
-        component.trace(json!({"event":"activation_without_healthy_assignment","tenant":tenant}));
+    if !activated.is_empty() {
+        super::invitations::activate(&mut tx, &tenant).await?;
+        if tx.assign_account(&tenant).await?.is_none() {
+            component
+                .trace(json!({"event":"activation_without_healthy_assignment","tenant":tenant}));
+        }
+    }
+    if rail == "lightning" {
+        tx.rows(
+            "UPDATE provisiond.deposits SET lightning_final=true WHERE id=$1::text::uuid
+                 AND lightning_only AND NOT lightning_final RETURNING id",
+            &[&payment.deposit],
+        )
+        .await?;
     }
     ensure!(
         component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
@@ -609,6 +674,7 @@ pub(super) async fn watch(
     let address = match &*rail {
         Rail::Simulator(address) => *address,
         Rail::Nodes(nodes) => return nodes::watch(store, p, rail.clone(), nodes).await,
+        Rail::Lightning(lnd) => return lightning::watch(store, p, rail.clone(), lnd).await,
     };
     let component = store.component();
     let mut sightings = Sightings::new(&p, batches);
@@ -708,36 +774,10 @@ pub(super) async fn recover(store: Arc<Store>, p: &Parameters, rail: &Rail) -> R
     let component = store.component();
     let watches=store.value("SELECT COALESCE(jsonb_agg(jsonb_build_object('id',id,'invoice',invoice,'address',address) ORDER BY expires_at,id),'[]'::jsonb)::text FROM provisiond.deposits WHERE expires_at>statement_timestamp()", &[]).await?;
     component.trace(json!({"event":"recovery_watch_set_derived","incident":id,"deposits":watches.as_array().context("watch set")?.iter().map(|v|v["id"].clone()).collect::<Vec<_>>(),"query_bound":"unexpired deposits"}));
-    let observations = {
-        let _permit = component.external(crate::store::ExternalKind::Rail)?;
-        rail.replay(p.n("confirmation_depth")).await?
-    };
-    for observation in observations.as_array().context("rail replay array")? {
-        // STO-54(3)/29/31: historical settlements resolve through every
-        // retained binding. STO-32's expiry bound applies only to active watches.
-        // History loss can remove a binding; keep that observation unresolved
-        // rather than mint a destination or entitlement from rail evidence.
-        let (rail, destination) = (
-            observation["rail"].as_str(),
-            observation["destination"].as_str(),
-        );
-        // An output without an address, for example, names no destination and so no deposit.
-        let deposit=store.value("SELECT COALESCE((SELECT to_json(id) FROM provisiond.deposits WHERE ($1='lightning' AND invoice=$2) OR ($1='onchain' AND address=$2)),'null'::json)::text", &[&rail,&destination]).await?;
-        if !deposit.is_null() {
-            match credit(&component, &store, p, observation).await {
-                Ok(true) => (),
-                // Not settled, or not deep enough yet: it is no payment, and the watcher goes on with it.
-                Ok(false) => component.trace(
-                    json!({"event":"recovery_observation_not_final","incident":id,"deposit":deposit}),
-                ),
-                Err(error) if invalid_settlement(&error) || error.is::<PaymentConflict>() => {
-                    passed_over(&component, id, &deposit, observation, &error)
-                }
-                Err(error) => return Err(error),
-            }
-        } else {
-            component.trace(json!({"event":"recovery_unbound_rail_observation","incident":id,"observation_digest":crate::wire::digest(observation.to_string().as_bytes())}));
-        }
+    if let Rail::Lightning(lnd) = rail {
+        lightning::replay(&component, &store, p, lnd).await?;
+    } else {
+        recover_rails(&store, p, rail, &component, id).await?;
     }
     let mut tx = component.begin().await?;
     crate::store::incident::lock(&mut tx).await?;
@@ -759,6 +799,47 @@ pub(super) async fn recover(store: Arc<Store>, p: &Parameters, rail: &Rail) -> R
         "API recovery phase 3 unacknowledged; listener remains closed"
     );
     component.trace(json!({"event":"recovery_step_acknowledged","incident":id,"step":3}));
+    Ok(())
+}
+
+async fn recover_rails(
+    store: &Arc<Store>,
+    p: &Parameters,
+    rail: &Rail,
+    component: &Component,
+    id: &str,
+) -> Result<()> {
+    let observations = {
+        let _permit = component.external(crate::store::ExternalKind::Rail)?;
+        rail.replay(p.n("confirmation_depth")).await?
+    };
+    for observation in observations.as_array().context("rail replay array")? {
+        // STO-54(3)/29/31: historical settlements resolve through every
+        // retained binding. STO-32's expiry bound applies only to active watches.
+        // History loss can remove a binding; keep that observation unresolved
+        // rather than mint a destination or entitlement from rail evidence.
+        let (rail, destination) = (
+            observation["rail"].as_str(),
+            observation["destination"].as_str(),
+        );
+        // An output without an address, for example, names no destination and so no deposit.
+        let deposit=store.value("SELECT COALESCE((SELECT to_json(id) FROM provisiond.deposits WHERE ($1='lightning' AND invoice=$2) OR ($1='onchain' AND address=$2)),'null'::json)::text", &[&rail,&destination]).await?;
+        if !deposit.is_null() {
+            match credit(component, store, p, observation).await {
+                Ok(true) => (),
+                // Not settled, or not deep enough yet: it is no payment, and the watcher goes on with it.
+                Ok(false) => component.trace(
+                    json!({"event":"recovery_observation_not_final","incident":id,"deposit":deposit}),
+                ),
+                Err(error) if invalid_settlement(&error) || error.is::<PaymentConflict>() => {
+                    passed_over(component, id, &deposit, observation, &error)
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            component.trace(json!({"event":"recovery_unbound_rail_observation","incident":id,"observation_digest":crate::wire::digest(observation.to_string().as_bytes())}));
+        }
+    }
     Ok(())
 }
 
@@ -939,12 +1020,13 @@ pub(super) async fn refresh_holdings(
     let mut tx = component.begin().await?;
     tx.rows(
         "UPDATE provisiond.holdings_observation SET
-         read_at=$1::text::timestamptz,channel_sats=$2,onchain_sats=$3
+         read_at=$1::text::timestamptz,channel_sats=$2,onchain_sats=$3,lightning_only=$4
          WHERE singleton",
         &[
             &totals.map(|_| started.as_str()),
             &totals.map(|(c, _)| c),
             &totals.map(|(_, o)| o),
+            &matches!(rail, Rail::Lightning(_)),
         ],
     )
     .await?;

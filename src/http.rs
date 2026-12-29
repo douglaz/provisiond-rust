@@ -1,4 +1,6 @@
 //! Bounded HTTP transport for loopback services and the LNVPS provider.
+pub mod grpc;
+
 use crate::address::Address;
 use anyhow::{Context, Result, ensure};
 use rustls::{
@@ -228,6 +230,10 @@ pub async fn read_head(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<(Requ
                     .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)),
             "invalid HTTP header name"
         );
+        ensure!(
+            v.bytes().all(|b| !b.is_ascii_control() || b == b'\t'),
+            "invalid HTTP header value"
+        );
         let k = k.to_ascii_lowercase();
         ensure!(
             headers.insert(k, v.trim().to_owned()).is_none(),
@@ -240,7 +246,13 @@ pub async fn read_head(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<(Requ
     );
     let len = headers
         .get("content-length")
-        .map(|v| v.parse::<usize>())
+        .map(|v| {
+            ensure!(
+                !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()),
+                "invalid Content-Length"
+            );
+            Ok::<_, anyhow::Error>(v.parse::<usize>()?)
+        })
         .transpose()?
         .unwrap_or(0);
     Ok((

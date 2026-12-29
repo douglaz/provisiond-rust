@@ -3,8 +3,8 @@
 This page has two walks. The first takes one deposit by hand, from an empty ledger to a balance, through real
 Lightning and Bitcoin nodes. The second goes on [to a whole purchase](#a-whole-purchase): a machine bought from the
 real LNVPS software, used over SSH and deleted. The network is regtest: it is private to your machine and its coins
-have no value. The service accepts no other network
-([D-135](decisions.md#d-135-deposits-through-real-nodes-in-regtest)).
+have no value. The dual-rail configuration is regtest-only. The separate [shared Lightning
+configuration](lightning.md) also has a regtest mode.
 
 # A deposit
 
@@ -247,3 +247,16 @@ from `run/provider-vm`; remove that link and run `nix-collect-garbage` to free i
 `tools/regtest/lnvps/`, build it again with `python3 tools/regtest/provider.py build`.
 
 The automatic cases for the same purchase are in [local tests](testing.md#a-purchase-from-the-real-provider-software).
+
+
+## Lightning-only lab
+
+Add `--lightning-only` to `lab.py` to run the same purchase lab with an invitation-only customer API
+and gRPC to the operator's LND. The operator's REST port stays closed. Use the printed operator
+listener to [create an invitation](invitations.md). The [client API notes](client-funding.md)
+give the same request fields and view shape used by the shared rail.
+
+For a deposit-only lab without a provider VM, pass `--lightning-only` to both
+`network.py … start` and `service.py`. A lab that adds another provider can use the same
+`running(..., lightning_only=True)` and `Service(..., lightning_only=True)` calls, preserving its
+provider setup.

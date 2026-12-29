@@ -39,6 +39,8 @@ PORTS = 10
 SERVICE_METHODS = ('/lnrpc.Lightning/AddInvoice', '/lnrpc.Lightning/LookupInvoice', '/lnrpc.Lightning/ListInvoices',
                    '/lnrpc.Lightning/SubscribeInvoices', '/invoicesrpc.Invoices/CancelInvoice',
                    '/lnrpc.Lightning/ChannelBalance', '/lnrpc.Lightning/WalletBalance')
+LIGHTNING_METHODS = tuple('/lnrpc.Lightning/'+method for method in
+                         ('AddInvoice', 'LookupInvoice', 'GetInfo', 'ChannelBalance'))
 # What the provider's software asks its own node: it can receive, and cannot pay.
 PROVIDER_METHODS = ('/lnrpc.Lightning/AddInvoice', '/lnrpc.Lightning/SubscribeInvoices', '/invoicesrpc.Invoices/CancelInvoice',
                     '/invoicesrpc.Invoices/LookupInvoiceV2', '/lnrpc.Lightning/GetTransactions',
@@ -140,11 +142,12 @@ def stop_process(process, seconds=30):
 
 
 class Network:
-    def __init__(self, folder, port, provider=False):
+    def __init__(self, folder, port, provider=False, *, lightning_only=False):
         self.folder, self.ports = Path(folder).absolute(), list(range(port, port+PORTS))
         self.children = {}
         self.logins = {}
-        self.operator = Lnd(self, 'operator', port+1, rest=port+2, p2p=port+3)
+        self.lightning_only = lightning_only
+        self.operator = Lnd(self, 'operator', port+1, rest=None if lightning_only else port+2, p2p=port+3)
         self.router = Lnd(self, 'router', port+4, p2p=port+5)
         self.customer = Lnd(self, 'customer', port+6)
         self.nodes = [self.operator, self.router, self.customer]
@@ -156,7 +159,7 @@ class Network:
     def attach(cls, folder):
         """The network that another process started below `folder`."""
         state = json.loads((Path(folder)/'network.json').read_text())
-        network = cls(folder, state['port'], state['provider'])
+        network = cls(folder, state['port'], state['provider'], lightning_only=state.get('lightning_only', False))
         network.logins = state['logins']
         return network
 
@@ -249,7 +252,7 @@ class Network:
         if self.provider:
             self.write_credential(self.folder/'for-provider', self.provider, PROVIDER_METHODS)
         private(self.folder/'network.json', json.dumps(dict(pid=os.getpid(), port=self.ports[0], logins=self.logins,
-                                                            provider=self.provider is not None)))
+                                                            provider=self.provider is not None, lightning_only=self.lightning_only)))
 
     def make_cold_key(self):
         """SEC-48: the key that can spend the deposits is made apart, and only its public half leaves."""
@@ -301,8 +304,15 @@ class Network:
         """SEC-3/48: the settings hold no secret; each credential is a file of its own, as systemd delivers it."""
         service = self.folder/'service'
         (service/'credentials').mkdir(parents=True)
-        macaroon = self.operator.cli('bakemacaroon', *('uri:'+method for method in SERVICE_METHODS))
+        methods = LIGHTNING_METHODS if self.lightning_only else SERVICE_METHODS
+        macaroon = self.operator.cli('bakemacaroon', *('uri:'+method for method in methods))
         private(service/'credentials'/'rail-lnd', macaroon)
+        if self.lightning_only:
+            (service/'rail-lightning.json').write_text(json.dumps(dict(
+                network='regtest', address=f'{HOST}:{self.operator.rpc}', tls_server_name='localhost',
+                certificate_file=str(self.operator.folder/'tls.cert'),
+                node_key=self.operator.cli('getinfo')['identity_pubkey']), indent=2)+'\n')
+            return
         private(service/'credentials'/'rail-bitcoind', ':'.join(self.logins['watch']))
         (service/'rail-nodes.json').write_text(json.dumps(dict(
             network='regtest', lnd_url=f'https://{HOST}:{self.operator.rest}',
@@ -340,9 +350,9 @@ class Network:
 
 
 @contextmanager
-def running(folder, port, provider=False):
+def running(folder, port, provider=False, *, lightning_only=False):
     """A started network that is stopped and removed at the end, also after a failure."""
-    network = Network(folder, port, provider)
+    network = Network(folder, port, provider, lightning_only=lightning_only)
     try:
         network.start()
         yield network
@@ -362,6 +372,7 @@ def main():
     start = commands.add_parser('start', help='run the network until Ctrl-C or `stop`, then remove it')
     start.add_argument('--port', type=int, default=25480, help=f'the first of {PORTS} free ports (default: 25480)')
     start.add_argument('--provider', action='store_true', help='add the node of a provider that the operator can pay')
+    start.add_argument('--lightning-only', action='store_true', help='disable operator LND REST and prepare the shared rail')
     commands.add_parser('stop', help='stop the network that `start` runs, and wait until it is gone')
     commands.add_parser('status', help='show the chain, the channels and the balances')
     pay = commands.add_parser('pay-invoice', help='pay an invoice from the customer\'s node')
@@ -382,7 +393,7 @@ def main():
             signal.signal(number, interrupted)
         started = time.monotonic()
         try:
-            with running(args.dir, args.port, args.provider) as network:
+            with running(args.dir, args.port, args.provider, lightning_only=args.lightning_only) as network:
                 print(f'ready in {time.monotonic()-started:.0f} s; service settings in {network.folder}/service', flush=True)
                 while all(child.poll() is None for child in network.children.values()):
                     time.sleep(.5)

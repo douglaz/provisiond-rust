@@ -5,9 +5,11 @@ mod auth;
 mod billing;
 mod catalogue;
 mod correlation;
+mod deposit_mint;
 mod entrance;
 mod extension;
 mod funding;
+mod invitations;
 mod operator;
 mod pacing;
 mod routes;
@@ -99,6 +101,8 @@ struct State {
     source_rates: Mutex<BTreeMap<(IpAddr, bool), (Instant, i64)>>,
     operator_sources: Mutex<BTreeMap<(IpAddr, bool), (Instant, i64)>>,
     proxies: entrance::Proxies,
+    enrolment: invitations::Mode,
+    deposit_limits: deposit_mint::Limits,
     trace: Trace,
     operators: Option<operator::Authority>,
     rail: Arc<funding::Rail>,
@@ -259,6 +263,7 @@ impl State {
         let component = self.store.component();
         let mut tx = component.begin().await?;
         tx.serialize_tenants(&[id]).await?;
+        deposit_mint::vacant(&mut tx, id, key, &fingerprint).await?;
         let prior = tx.rows("SELECT fingerprint FROM provisiond.credential_replacements WHERE tenant_id=$1 AND key=$2", &[&id,&key]).await?;
         if let Some(row) = prior.first() {
             audit.stage(Stage::Replay);
@@ -371,7 +376,6 @@ impl State {
         source: IpAddr,
         correlation: &str,
         audit: &Audit,
-        preauthenticated: Option<Value>,
     ) -> Result<(u16, Value)> {
         let path = r.target.split('?').next().unwrap_or(&r.target);
         let write = r.method != "GET";
@@ -422,7 +426,8 @@ impl State {
             let admission = self
                 .admission
                 .consume(v["admission_token"].as_str().unwrap_or(""))?;
-            wire::least(wire::unknown(&v, &["admission_token"]))?;
+            wire::least(wire::unknown(&v, &["admission_token", "invitation_code"]))?;
+            let invitation = invitations::digest(self.enrolment, &v)?;
             let spending = auth::secret("pvd_s_")?;
             let recovery = auth::secret("pvd_r_")?;
             let handle = uuid::Uuid::new_v4().to_string();
@@ -457,6 +462,7 @@ impl State {
                 }
                 return Err(error);
             }
+            let invitation = invitations::admit(&mut tx, &invitation).await?;
             let count: i64 = tx
                 .rows(
                     "SELECT count(*) FROM provisiond.tenants WHERE status='pending'",
@@ -479,7 +485,7 @@ impl State {
             )
             .await?;
             tx.rows("INSERT INTO provisiond.tenants(id,credential_digest,recovery_digest,status) VALUES($1,$2,$3,'pending') RETURNING id",&[&id,&wire::digest(spending.as_bytes()),&wire::digest(recovery.as_bytes())]).await?;
-            tx.rows("INSERT INTO provisiond.enrolments(handle,tenant_id,expires_at) VALUES($1::text::uuid,$2,$3::text::timestamptz) RETURNING handle",&[&handle,&id,&auth::time(expiry)]).await?;
+            tx.rows("INSERT INTO provisiond.enrolments(handle,tenant_id,expires_at,invitation_id) VALUES($1::text::uuid,$2,$3::text::timestamptz,$4::text::uuid) RETURNING handle",&[&handle,&id,&auth::time(expiry),&invitation]).await?;
             // SEC-32 (D-83): a signup is recorded once it writes, naming the tenant it creates;
             // there is no caller identity yet.
             audit.signup(&id);
@@ -506,10 +512,7 @@ impl State {
         if act == Some(Act::Revoke) {
             return self.revoke(r, correlation, audit).await;
         }
-        let tenant = match preauthenticated {
-            Some(tenant) => tenant,
-            None => self.authenticate(r).await?,
-        };
+        let tenant = self.authenticate(r).await?;
         let id = tenant["id"].as_str().context("tenant")?;
         // SEC-32: the spending token identified the caller; a changing request is recorded
         // whatever its outcome from here.
@@ -601,14 +604,6 @@ impl State {
         if tenant["status"] == "suspended" {
             return Err(Error::new("suspended", "tenant suspended", false, json!({})).into());
         }
-        // LDG-46: the invoice exists at the node before the store or the customer knows of it.
-        let minted = match (&*self.rail, act) {
-            (funding::Rail::Nodes(nodes), Some(Act::Deposit)) => {
-                let status = tenant["status"].as_str().unwrap_or_default();
-                Some(self.mint(nodes, id, status, &v).await?)
-            }
-            _ => None,
-        };
         // API-7 step 5a repeats under tenant serialization to close concurrent replay.
         let component = self.store.component();
         let mut tx = match component.begin().await {
@@ -647,27 +642,27 @@ impl State {
                 .await?
                 .context("replay disappeared");
         }
-        // API-3/34, WIR-5/9a: expiry can reap the authenticated pending
-        // principal before LDG-35 serialization. The lock needs no live row.
-        let rows = tx
-            .rows("SELECT status FROM provisiond.tenants WHERE id=$1", &[&id])
-            .await?;
-        let row = rows.first().ok_or_else(|| {
-            Error::new(
-                "authentication",
-                "authentication required",
-                false,
-                json!({"reason":"token"}),
-            )
-        })?;
-        let status: String = row.get(0);
-        if status == "suspended" {
-            return Err(Error::new("suspended", "tenant suspended", false, json!({})).into());
+        // API-3/34, WIR-5/9a: expiry can reap the authenticated pending principal.
+        let status = self.tenant_status(&mut tx, id).await?;
+        deposit_mint::vacant(&mut tx, id, key, &fingerprint).await?;
+        if act == Some(Act::Deposit) {
+            let amount = v["amount_sats"].as_i64().context("amount")?;
+            return self
+                .deposit_request(
+                    tx,
+                    deposit_mint::Request {
+                        tenant: id,
+                        key,
+                        fingerprint: &fingerprint,
+                        status: &status,
+                        amount,
+                    },
+                    audit,
+                    correlation,
+                )
+                .await;
         }
-        let response = if act == Some(Act::Deposit) {
-            self.deposit(&mut tx, id, key, &fingerprint, &v, &status, minted)
-                .await?
-        } else if let Some(machine) = delete_machine {
+        let response = if let Some(machine) = delete_machine {
             self.delete(&mut tx, id, machine, r, &v, correlation)
                 .await?
         } else if let Some(machine) = extended_machine {
@@ -708,6 +703,18 @@ impl State {
         }
         Ok(())
     }
+    /// API-3/34: recheck the tenant after acquiring its serialization lock.
+    async fn tenant_status(&self, tx: &mut Transaction, id: &str) -> Result<String> {
+        let rows = tx
+            .rows("SELECT status FROM provisiond.tenants WHERE id=$1", &[&id])
+            .await?;
+        let status: String = rows.first().ok_or_else(auth::spending_required)?.get(0);
+        if status == "suspended" {
+            return Err(Error::new("suspended", "tenant suspended", false, json!({})).into());
+        }
+        Ok(status)
+    }
+
     /// LDG-20/40, API-34: the latest instant a deposit minted now may expire, or why there is none.
     async fn deposit_expiry(
         &self,
@@ -715,6 +722,9 @@ impl State {
         tenant: &str,
         status: &str,
     ) -> Result<i64> {
+        if let funding::Rail::Lightning(lnd) = &*self.rail {
+            lnd.deposit_gate()?;
+        }
         let health = tx
             .rows(
                 "SELECT halted,stale FROM provisiond.solvency_verdict($1)",
@@ -726,7 +736,11 @@ impl State {
                 return Err(gate(name).into());
             }
         }
-        let mut expiry = auth::now() + self.p.n("deposit_seconds");
+        let mut expiry = auth::now()
+            + match &*self.rail {
+                funding::Rail::Lightning(lnd) => lnd.expiry,
+                _ => self.p.n("deposit_seconds"),
+            };
         if status == "pending" {
             let rows = tx.rows("SELECT floor(extract(epoch FROM expires_at))::bigint FROM provisiond.enrolments WHERE tenant_id=$1",&[&tenant]).await?;
             let remaining: i64 = rows
@@ -744,57 +758,6 @@ impl State {
     async fn derivation_index(tx: &mut Transaction) -> Result<i64> {
         let sql = "SELECT nextval('provisiond.deposit_derivation_index')";
         Ok(tx.rows(sql, &[]).await?[0].get(0))
-    }
-    /// LDG-46/50, WIR-14: the two destinations at the nodes. No transaction is open while the nodes
-    /// answer. What is made here and then not stored was shown to nobody: the invoice expires and
-    /// its index is not used again. The caller may repeat the request with the same key.
-    async fn mint(
-        &self,
-        nodes: &funding::nodes::Nodes,
-        tenant: &str,
-        status: &str,
-        v: &Value,
-    ) -> Result<funding::nodes::Minted> {
-        let amount = v["amount_sats"].as_i64().context("amount")?;
-        if amount > funding::nodes::LARGEST_SATS {
-            return Err(Error::field("/amount_sats").into());
-        }
-        let component = self.store.component();
-        let mut tx = component.begin().await?;
-        let latest = self.deposit_expiry(&mut tx, tenant, status).await?;
-        let index = Self::derivation_index(&mut tx).await?;
-        tx.rollback().await?;
-        let _call = component.external(crate::store::ExternalKind::Rail)?;
-        nodes.mint(amount, latest, index).await.map_err(|error| {
-            (self.trace)(json!({"event":"deposit_mint_failed","error":format!("{error:#}")}));
-            let message = "the payment nodes made no deposit; repeat the request";
-            Error::new("network", message, true, json!({})).into()
-        })
-    }
-    #[allow(clippy::too_many_arguments)]
-    async fn deposit(
-        &self,
-        tx: &mut Transaction,
-        tenant: &str,
-        key: &str,
-        fingerprint: &str,
-        v: &Value,
-        status: &str,
-        minted: Option<funding::nodes::Minted>,
-    ) -> Result<(u16, Value)> {
-        let latest = self.deposit_expiry(tx, tenant, status).await?;
-        let id = uuid::Uuid::new_v4().to_string();
-        let amount = v["amount_sats"].as_i64().context("amount")?;
-        let to = match minted {
-            Some(minted) => minted,
-            // STO-54 and the deposit schema: derive the simulator address from its
-            // index, so a rollback fixture can actually detect address reuse.
-            None => funding::simulated(&id, Self::derivation_index(tx).await?, amount, latest),
-        };
-        let body = funding::deposit_body(&id, &to, amount, &self.rail, &self.p);
-        tx.rows("INSERT INTO provisiond.deposits(id,tenant_id,requested_sats,payment_hash,address,derivation_index,idempotency_key,expires_at,invoice) VALUES($1::text::uuid,$2,$3,$4,$5,$9,$6,$7::text::timestamptz,$8) RETURNING id",&[&id,&tenant,&amount,&to.payment_hash,&to.address,&key,&auth::time(to.expires),&to.invoice,&to.index]).await?;
-        tx.rows("INSERT INTO provisiond.idempotency_records(scope_kind,scope_id,key,fingerprint,resource_kind,resource_id,status,response_body,expires_at) VALUES('tenant',$1,$2,$3,'deposit',$4::text::uuid,200,$5::text::jsonb,transaction_timestamp()+$6::bigint*interval '1 second') RETURNING resource_id",&[&tenant,&key,&fingerprint,&id,&body.to_string(),&self.p.n("receipt_seconds")]).await?;
-        Ok((200, body))
     }
 }
 impl State {
@@ -1360,6 +1323,19 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         read.periodic >= reads.periodic && write.periodic >= writes.periodic,
         "the store sets aside no checkout for the API's periodic components"
     );
+    let needed = read.checkouts() + write.checkouts() + crate::store::MESSAGE_CONNECTIONS;
+    let capacity = store
+        .value(
+            "SELECT to_json(current_setting('max_connections')::int
+        - current_setting('superuser_reserved_connections')::int
+        - current_setting('reserved_connections')::int)::text",
+            &[],
+        )
+        .await?;
+    ensure!(
+        capacity.as_u64().is_some_and(|n| n >= needed as u64),
+        "API pools and check message need {needed} ordinary PostgreSQL connections"
+    );
     let incident = crate::store::incident::current(&store).await?;
     trace(json!({"event":"recovery_startup_decision","component":"api","incident":incident}));
     ensure!(
@@ -1372,7 +1348,23 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     // OVR-10b, STO-13: validate the whole local service configuration before
     // binding or reporting readiness. --check-schema never enters this path.
     let rail = Arc::new(funding::Rail::load()?);
-    let (address, proxies) = entrance::Proxies::load(false)?;
+    let enrolment = invitations::Mode::load(rail.real_money())?;
+    let deposit_limits = deposit_mint::Limits::load()?;
+    let (address, proxies) = entrance::Proxies::load(rail.real_money())?;
+    if enrolment == invitations::Mode::Open {
+        let restricted = store.value("SELECT to_json(EXISTS(SELECT FROM provisiond.provider_accounts
+            WHERE assignable AND descriptor->'internal_pilot'->'operator_only'='true'::jsonb))::text", &[]).await?;
+        ensure!(
+            restricted != true,
+            "open enrolment is incompatible with an assignable operator_only account"
+        );
+    }
+    if let funding::Rail::Lightning(lnd) = &*rail {
+        ensure!(
+            lnd.expiry < p.n("tenant_seconds") - p.n("finality_seconds"),
+            "Lightning invoice_expiry_seconds must fit inside the signup window"
+        );
+    }
     let customer_connections = Arc::new(Semaphore::new(crate::environment::positive(
         "PROVISIOND_API_CONNECTIONS",
         128,
@@ -1443,6 +1435,8 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         source_rates: Mutex::default(),
         operator_sources: Mutex::default(),
         proxies,
+        enrolment,
+        deposit_limits,
         trace: trace.clone(),
         operators,
         rail: rail.clone(),
@@ -1629,7 +1623,7 @@ async fn connection(
             state.source_rate(ip, r.method != "GET", operator)?;
         }
         if len <= entrance::SMALL_BODY {
-            return Ok((None, entrance::SMALL_BODY));
+            return Ok(entrance::SMALL_BODY);
         }
         if operator || act != Some(Act::Create) || len > http::LARGE_BODY {
             return Err(Error::field("/body").into());
@@ -1644,14 +1638,16 @@ async fn connection(
             )
             .into());
         }
-        Ok((Some(tenant), http::LARGE_BODY))
+        // Authorize again at the normal handler entry after receiving the body. The credential
+        // and tenant state can change while the sender is still transmitting.
+        Ok(http::LARGE_BODY)
     }
     .await;
     let prepared = match prepared {
-        Ok((tenant, limit)) => {
+        Ok(limit) => {
             tokio::time::timeout_at(deadline, http::read_body(&mut reader, &mut r, len, limit))
                 .await??;
-            Ok(tenant)
+            Ok(())
         }
         Err(error) => Err(error),
     };
@@ -1680,13 +1676,14 @@ async fn connection(
         ),
         ("Access-Control-Allow-Origin".into(), "*".into()),
         ("Vary".into(), "Origin".into()),
+        ("Cache-Control".into(), "no-store".into()),
     ];
     let hidden = routes::hidden(&r.method, r.target.split('?').next().unwrap_or(&r.target));
     // SEC-32/33/34 (D-83): the customer request's audit context. Only `handle` fills it; it is
     // read and printed below, here only, so every customer route reaches the same record.
     let audit = Audit::new(&r.method, r.target.split('?').next().unwrap_or(&r.target));
     if operator || hidden {
-        headers.retain(|(k, _)| k == "X-Correlation-Id");
+        headers.retain(|(k, _)| k == "X-Correlation-Id" || k == "Cache-Control");
     }
     let (status, body) = if prepared.is_ok()
         && !operator
@@ -1714,12 +1711,12 @@ async fn connection(
             answered(&r, state.operator_handle(&r, &correlation)).await
         } else if r.target.split('?').next() == Some("/v1/enrol/token") && r.method == "POST" {
             let mut peek = [0];
-            tokio::select! {result=state.handle(&r,source?,&correlation,&audit,None)=>result,_=socket.peek(&mut peek)=>{(state.trace)(json!({"event":"token_request_abandoned","correlation_id":correlation}));return Ok(());}}
+            tokio::select! {result=state.handle(&r,source?,&correlation,&audit)=>result,_=socket.peek(&mut peek)=>{(state.trace)(json!({"event":"token_request_abandoned","correlation_id":correlation}));return Ok(());}}
         } else {
             // STO-7/CNF-296: cancel a real HTTP handler in a fixture while its
             // sent COMMIT remains owned by Process. Ordinary builds ignore it.
             tokio::select! {
-                result = answered(&r, state.handle(&r, source?, &correlation, &audit, prepared?)) => result,
+                result = answered(&r, state.handle(&r, source?, &correlation, &audit)) => result,
                 _ = async {
                     #[cfg(feature = "store-test-hooks")]
                     if std::env::var("PROVISIOND_TEST_CONTROL").is_ok_and(|root|std::path::Path::new(&root).join("cancel-disconnected").exists()) {
@@ -1812,7 +1809,9 @@ async fn reply(
         (state.trace)(event);
     }
     (state.trace)(
-        json!({"event":"http_response","method":r.method,"path":r.target.split('?').next(),"status":status,"correlation_id":correlation}),
+        json!({"event":"http_response","method":r.method,"path":r.target.split('?').next()
+            .filter(|path| !path.to_ascii_lowercase().contains(wire::CREDENTIAL_STEM)),
+            "status":status,"correlation_id":correlation}),
     );
     // SEC-32 (D-119): a client that has its reply finds the request's lines written.
     state.flush_trace().await;
@@ -1869,9 +1868,19 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
             }
         }
         let probe = format!(
-            "SELECT to_json(EXISTS(SELECT 1 FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE t.status='pending' AND e.expires_at<statement_timestamp()) OR EXISTS(SELECT 1 FROM {SETTLED_RETENTION} due))::text"
+            "SELECT to_json(EXISTS(SELECT 1 FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE t.status='pending' AND e.expires_at<statement_timestamp()
+                AND NOT EXISTS(SELECT FROM provisiond.deposits d WHERE d.tenant_id=t.id
+                  AND (d.expires_at+$2::bigint*interval '1 second'>statement_timestamp()
+                      OR (d.lightning_only AND NOT d.lightning_final))))
+                OR EXISTS(SELECT 1 FROM {SETTLED_RETENTION} due) OR EXISTS(SELECT FROM provisiond.deposit_mints WHERE bridge_until<=statement_timestamp()))::text"
         );
-        let work = match store.value(&probe, &[&p.n("retention_seconds")]).await {
+        let work = match store
+            .value(
+                &probe,
+                &[&p.n("retention_seconds"), &p.n("finality_seconds")],
+            )
+            .await
+        {
             Ok(work) => work,
             Err(error) => {
                 skipped(&component, "work_probe", &error);
@@ -1900,13 +1909,17 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
             }
             tx.rows("SELECT pg_advisory_xact_lock(1347572816,0)", &[])
                 .await?;
-        let expired=tx.rows("SELECT e.tenant_id FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE t.status='pending' AND e.expires_at<transaction_timestamp() AND NOT EXISTS(SELECT 1 FROM provisiond.deposits d WHERE d.tenant_id=t.id AND d.expires_at+$1::bigint*interval '1 second'>transaction_timestamp()) ORDER BY e.tenant_id",&[&p.n("finality_seconds")]).await?;
+        let expired=tx.rows("SELECT e.tenant_id FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE t.status='pending' AND e.expires_at<transaction_timestamp() AND NOT EXISTS(SELECT 1 FROM provisiond.deposits d WHERE d.tenant_id=t.id AND (d.expires_at+$1::bigint*interval '1 second'>transaction_timestamp()
+            OR (d.lightning_only AND NOT d.lightning_final))) ORDER BY e.tenant_id",&[&p.n("finality_seconds")]).await?;
         for row in expired {
             let tenant: String = row.get(0);
             tx.serialize_tenants(&[&tenant]).await?;
             tx.rows(
-                "DELETE FROM provisiond.tenants WHERE id=$1 AND status='pending' RETURNING id",
-                &[&tenant],
+                "DELETE FROM provisiond.tenants WHERE id=$1 AND status='pending'
+                 AND NOT EXISTS(SELECT FROM provisiond.deposits d WHERE d.tenant_id=$1
+                    AND (d.expires_at+$2::bigint*interval '1 second'>statement_timestamp()
+                    OR (d.lightning_only AND NOT d.lightning_final))) RETURNING id",
+                &[&tenant,&p.n("finality_seconds")],
             )
             .await?;
             tx.rows("DELETE FROM provisiond.enrolments e WHERE tenant_id=$1 AND NOT EXISTS(SELECT 1 FROM provisiond.tenants t WHERE t.id=e.tenant_id) RETURNING handle",&[&tenant]).await?;
@@ -1917,6 +1930,7 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
             "WITH due AS MATERIALIZED (SELECT id,retained_until FROM {SETTLED_RETENTION} eligible), removed AS (DELETE FROM provisiond.operations o USING due WHERE o.id=due.id RETURNING o.id,o.tenant_id,o.created_at,o.kind,o.machine_id) INSERT INTO provisiond.retired_operations(id,tenant_id,created_at,retained_until,kind,machine_id) SELECT o.id,o.tenant_id,o.created_at,due.retained_until,o.kind,o.machine_id FROM removed o JOIN due ON due.id=o.id RETURNING id"
         );
         tx.rows(&purge, &[&p.n("retention_seconds")]).await?;
+        tx.rows("DELETE FROM provisiond.deposit_mints WHERE bridge_until<=statement_timestamp() RETURNING attempt", &[]).await?;
             Ok(true)
         }
         .await;
@@ -2016,6 +2030,8 @@ mod reply_tests {
             source_rates: Mutex::default(),
             operator_sources: Mutex::default(),
             proxies: entrance::Proxies::default(),
+            enrolment: invitations::Mode::Open,
+            deposit_limits: deposit_mint::Limits::load()?,
             trace: process.trace(),
             operators: None,
             rail: Arc::new(funding::Rail::Simulator(([127, 0, 0, 1], 9).into())),
