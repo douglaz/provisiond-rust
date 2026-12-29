@@ -3,6 +3,7 @@
 The offer costs 1.23 an hour, so a one-second tick is worth 0.376 satoshis and some ticks post
 nothing. Every expected amount below is an exact fraction, computed here from the stored instants."""
 from contextlib import contextmanager
+from fractions import Fraction
 import json
 from math import ceil
 import subprocess
@@ -11,15 +12,16 @@ import unittest
 from harness import eventually
 from test_cleanup_journey import alarms
 from test_lnvps_journey import iteration_only, journey_database
-from w6 import deletion, operation_state
+from test_restart_journey import kill_engine, record_status
+from w6 import deletion, operation_state, operator
 from w6_extension import NATIVE, at, buy, check_books, mark, priced, seconds, usage
 from workflow import PARAMETERS, Workflow
 
 
 @contextmanager
-def metering_workflow():
+def metering_workflow(**options):
     with journey_database() as h:
-        w = Workflow(h, default_build=True)
+        w = Workflow(h, default_build=True, **options)
         try:
             with priced(w, unit=3600):
                 w.start_engine()
@@ -69,8 +71,88 @@ def tenant_lock(w, tenant):
         holder.communicate('COMMIT;\n', timeout=5)
 
 
+def change_rates(w, count):
+    """One accepted rate a second for the last `count` seconds, each at another price than the one before."""
+    w.h.sql(f"""INSERT INTO provisiond.fixture_rate_history(currency,value,available,accepted_at)
+        SELECT 'USD',r.value||jsonb_build_object('rate_num',10+g%7),true,transaction_timestamp()-({count}-g)*interval '1 second'
+        FROM provisiond.rates r,generate_series(1,{count}) g WHERE r.currency='USD' ORDER BY g""")
+
+
+def check_changing(w, start, op):
+    """LDG-38: what one increment for each rate would post, however the time was cut into transactions."""
+    state, history = operation_state(w, op), json.loads(w.h.sql("""SELECT jsonb_agg(jsonb_build_array(
+        accepted_at,rate_num) ORDER BY acceptance_order) FROM provisiond.rate_observations WHERE currency='USD'"""))
+    history = [(at(accepted), num) for accepted, num in history]
+    end, exact = mark(state), 0
+    for (since, num), (until, _) in zip(history, [*history[1:], (end, None)]):
+        since, until = max(since, start), min(until, end)
+        if since < until:
+            exact += seconds(since, until) * NATIVE * num * Fraction(11, 10)
+    entries = usage(state)
+    ends = [at(e['increment_end']) for e in entries]
+    assert ends == sorted(set(ends)) and not state['deficiencies']
+    assert -sum(e['amount_sats'] for e in entries) == ceil(exact), (entries, exact)
+    assert sum(e['native_minor'] for e in entries) == ceil(seconds(start, ends[-1]) * NATIVE)
+    return state
+
+
 @iteration_only
 class MeteringJourneyTests(unittest.TestCase):
+    CHANGES = 1440  # a day of rates a minute apart, here a second apart
+
+    def test_a_long_gap_is_charged_beside_the_runways_of_the_same_tenant(self):
+        """LDG-35/38, OPS-49: 1,440 rate changes behind one meter, and four runways due every two seconds."""
+        with metering_workflow() as w:
+            tenant, op, _ = buy(w, 'long-gap', sats=20_000)
+            for n in range(3):
+                body = dict(w.create_body(tenant), runway_seconds=7200, max_commitment_sats=1_000_000)
+                w.wait_status(w.request('POST', '/v1/machines', body, tenant, f'long-gap-{n}', status=202)['id'], 'succeeded')
+            w.stop_engine()
+            start = mark(rewind(w, op, self.CHANGES))
+            change_rates(w, self.CHANGES)
+            w.parameters.write_text(json.dumps(dict(PARAMETERS, rederivation_seconds=4)))
+            w.start_engine()
+            caught_up = 'SELECT count(*) FROM provisiond.meter_lateness'
+            eventually(lambda: w.engine.poll() is not None or w.h.sql(caught_up) == '0', 60)
+            self.assertIsNone(w.engine.poll(), w.engine.error.read_text())
+            w.stop_engine()
+            check_changing(w, start, op)
+
+    def test_an_exit_behind_a_long_gap_charges_up_to_its_stop_once(self):
+        """LDG-38/74, API-63: the closing write commits only once the time before it is charged in parts."""
+        with metering_workflow(operator=True) as w:
+            deleted, terminated = buy(w, 'deleted'), buy(w, 'terminated')
+            w.stop_engine()
+            # No tick is due for an hour: the exits meet the whole gap.
+            set_cadence(w, 3600)
+            start = [mark(rewind(w, op, self.CHANGES)) for _, op, _ in (deleted, terminated)]
+            change_rates(w, self.CHANGES)
+            w.start_engine()
+            delete = deletion(w, deleted[0], deleted[2], 'gap-delete')
+            eventually(lambda: usage(operation_state(w, deleted[1])))
+            kill_engine(w)
+            state = operation_state(w, deleted[1])
+            self.assertLess(len(usage(state)), self.CHANGES // 2)
+            self.assertEqual((state['machine']['meter_stopped_at'], state['commitments'][0]['state']), (None, 'open'))
+            w.start_engine()
+            w.wait_status(delete, 'succeeded', 60)
+            state = check_changing(w, start[0], deleted[1])
+            self.assertEqual(mark(state), at(state['machine']['meter_stopped_at']))
+            self.assertEqual(state['commitments'][0]['state'], 'closed')
+
+            # API-63: the operator's transaction is one, so it is refused, whole, until the meter has caught up.
+            account = terminated[0]['account']
+            body = dict(status='terminated', observed_at='2026-12-01T00:00:00Z', operator_ref='gap')
+            path = f'/v1/provider-accounts/{account}/actions/record-status'
+            refused = operator(w, path, body, 'gap-refused', 409)['error']
+            self.assertEqual((refused['details']['reason'], refused['retryable']), ('state', True))
+            self.assertEqual(usage(operation_state(w, terminated[1])), [])
+            set_cadence(w, 1)
+            eventually(lambda: w.h.sql('SELECT count(*) FROM provisiond.meter_lateness') == '0', 60)
+            record_status(w, account, 'terminated', 'gap-terminated')
+            state = check_changing(w, start[1], terminated[1])
+            self.assertEqual(mark(state), at(state['machine']['meter_stopped_at']))
+
     def check_books(self, before, after, unbilled=0):
         """LDG-31: what the ticks since `before` debited is what the commitment lost."""
         debited = check_books(mark(before), after, unbilled)

@@ -9217,3 +9217,22 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
   An account that has neither of the two known kinds is refused when its configuration is read, and so is a simulator that declares pay-first payment.
 - **`tools/boundary.py` asserts it on the source.** A provider's name anywhere in `core`, a read of an account's `kind`, and a number or named
   constant that is not on the list each fail the gate. A number is added to the list with the word that says what it is.
+
+### D-161. One transaction of the meter posts at most 32 increments
+
+**LDG-31/35/38/74, API-63, OPS-49** (`pvr-uf0o`). A tick posted one increment for every rate change since the mark, in one transaction, under the
+tenant's lock. With some 450 to 500 changes to catch up, everything else that waited for the lock used up its two seconds and the engine
+ended. Each start did the same again, and nothing was charged.
+
+- **The bound is a constant, `INCREMENTS` in `src/ledger/meter.rs`.** An increment takes about 5 ms on a busy host. Whoever waits for the
+  lock gives up after 500 ms, so 32 increments use about a third of that. It is not a setting: no deployment has a reason of its own for
+  another value, and no amount depends on it.
+- **No total changes.** A part ends only where the meter splits anyway, at a rate change, an outage's edge or a month's end. The increments, their keys
+  and the carried credit are the same as in one transaction. The mark commits with them, so a crash between two parts repeats none and skips none.
+- **A tick posts one part a pass.** A machine far behind gets its next part in the next pass, which follows at once. The other machines are charged in between.
+- **A closing write still commits the last increments with the release.** When it meets more than one part, it is rolled back, the engine charges the time up
+  to that write's own stop in parts, and then repeats the write. A crash in between loses the reading, as in [D-132](#d-132-a-charge-never-passes-an-unwritten-reading):
+  the machine stays open with its mark at or before that reading, and the next reading closes it.
+- **A write on the API's transaction is refused instead:** the termination of an account, and an operator's resolution of a deletion. It answers `conflict` with the reason
+  `state` and `retryable: true`, and records nothing. The caller's receipt commits with the closing, so the API cannot charge in parts. The engine's
+  meter catches up in seconds and the same request then succeeds. Refused: the whole gap in that one transaction, which ends the engine.
