@@ -117,7 +117,7 @@ root on [memory-backed storage](docs/testing.md#where-the-harness-root-lives).
   the service goes past its internal pilot
 - [Customer terms](docs/customer-terms.md): what the terms must say about charges and a machine's end
 - [Outage exposure](docs/exposure.md): what a control-plane outage could cost
-- [Rate-feed proposal](docs/rate-feed-proposal.md): an unbuilt design awaiting sign-off
+- [Rate feed](docs/rate-feed-proposal.md): where the BTC/EUR rate comes from, and what is open before go-live
 
 **Understand or change it**
 

@@ -9236,3 +9236,30 @@ ended. Each start did the same again, and nothing was charged.
 - **A write on the API's transaction is refused instead:** the termination of an account, and an operator's resolution of a deletion. It answers `conflict` with the reason
   `state` and `retryable: true`, and records nothing. The caller's receipt commits with the closing, so the API cannot charge in parts. The engine's
   meter catches up in seconds and the same request then succeeds. Refused: the whole gap in that one transaction, which ends the engine.
+
+### D-162. The exchange rate comes from the last trades of named venues
+
+**LDG-58/59/60/61, LDG-1/4, OVR-19** (`pvr-03pb`). The rules of [D-130](#d-130-the-rate-window-and-time-without-a-rate) do not change. The
+[rate feed](rate-feed-proposal.md) page has the venues and what is open for each.
+
+- **Five adapters, all off until named:** `kraken`, `bitvavo`, `binance`, `bitstamp` and `okx`. One table in `src/venues.rs` holds the host, the
+  path and where a reply has its price and time. The hosts are not settings, because whoever can redirect a source can move every price (LDG-61).
+- **A quote is the last trade's price with that trade's time.** With no trade time there is no quote. A trade more than 2 seconds ahead of the clock is
+  refused by name. One less far ahead goes to the pass, which leaves out any that is later than its own `observed_at`, as LDG-59 says.
+- **A price has at most seven digits before the point and five after it.** With these, the runway rate of a monthly
+  offer fits 64 bits at every margin and haircut that can be stated. Refused: carrying the runway rate in wider numbers, which changes a stored column for prices no venue gives.
+- **EUR alone.** The engine does not start when a venue is named and another currency is stated: that currency would be in an outage for ever.
+- **A venue that refuses is left alone** for the time in its `Retry-After`, from 60 seconds to a day. The process keeps this in memory. A restart asks once more.
+- **`venues` is a layer** beside the drivers. The engine alone names it. It uses the request code of `src/http.rs` through one new function, `read_public`,
+  which takes no credential, follows no redirect and reads at most 64 KiB.
+- **No test reaches a venue.** A build with the test hooks takes the address from the test's own directory and refuses any but a loopback one. The
+  replies in `src/venues/tests.rs` were read once by hand on 2026-12-29.
+
+### D-163. The operator sees each source's quote in the trace, and can watch the sources without a service
+
+**LDG-59/60.**
+
+- **The `rate_pass` line names every source** with its price, the time and age of its trade, and why it was left out. There is no new API route.
+  Repeated exclusion still raises the `rate_source_excluded` alarm.
+- **`engine --watch-rates SECONDS` runs the same reads and the same pass** without a store. It ends before any part of the engine exists, so it can hold no lock and write no
+  row. Refused: a separate program, which would need the engine's source set and settings made public, and could differ from what the service does.

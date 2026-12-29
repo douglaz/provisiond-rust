@@ -94,6 +94,7 @@ pub(crate) fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+#[derive(Debug)]
 pub enum Endpoint {
     Loopback(SocketAddr),
     Https {
@@ -385,6 +386,77 @@ fn node_request(
     }
 }
 
+/// What a public read came back with. The body is empty unless the status is in the 200s.
+pub(crate) struct PublicReply {
+    pub status: u16,
+    pub retry_after: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// One GET of public data, without a credential. No redirect is followed: it is a status like another.
+pub(crate) async fn read_public(
+    endpoint: &Endpoint,
+    target: &str,
+    bound: Duration,
+) -> std::io::Result<PublicReply> {
+    let head = format!(
+        "GET {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: http-client\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        endpoint.authority()
+    );
+    Box::pin(tokio::time::timeout(bound, async {
+        match endpoint {
+            Endpoint::Loopback(address) => {
+                public_exchange(TcpStream::connect(address).await?, &head).await
+            }
+            Endpoint::Https {
+                host,
+                port,
+                server_name,
+                tls,
+            } => {
+                let stream = TcpStream::connect((host.as_str(), *port)).await?;
+                let stream = tokio_rustls::TlsConnector::from(tls.clone())
+                    .connect(server_name.clone(), stream)
+                    .await
+                    .map_err(|_| Error::other("TLS handshake failed"))?;
+                public_exchange(stream, &head).await
+            }
+        }
+    }))
+    .await
+    .unwrap_or_else(|_| Err(Error::from(ErrorKind::TimedOut)))
+}
+
+async fn public_exchange(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    request: &str,
+) -> std::io::Result<PublicReply> {
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
+    let mut stream = BufReader::new(stream.take(MAX_PUBLIC));
+    let (mut head, mut retry_after, mut line) = (Vec::new(), None, 0);
+    while head[line..] != *b"\r\n" {
+        line = head.len();
+        if stream.read_until(b'\n', &mut head).await? == 0 {
+            return Err(Error::from(ErrorKind::UnexpectedEof));
+        }
+        if let Ok((key, value)) = response_field(head[line..].trim_ascii_end())
+            && key.eq_ignore_ascii_case("retry-after")
+        {
+            retry_after = Some(value.trim().to_owned());
+        }
+    }
+    let mut status = None;
+    let reply = head.as_slice().chain(stream);
+    let body = read_provider_reply_observing(reply, false, &mut status, None).await?;
+    Ok(PublicReply {
+        // That reader gives no status for a 404 (PRV-12).
+        status: status.unwrap_or(404),
+        retry_after,
+        body,
+    })
+}
+
 /// A reply without an end: one JSON value on each line, as the node sends them.
 pub struct Lines {
     stream: Box<dyn AsyncRead + Send + Sync + Unpin>,
@@ -582,6 +654,8 @@ async fn exchange(
 
 const MAX_HEADERS: u64 = 16_384;
 const MAX_BODY: u64 = 2_097_152;
+/// A public reply, its headers included. The largest that is read here is one minute of trades.
+const MAX_PUBLIC: u64 = 65_536;
 
 fn invalid_response() -> Error {
     Error::new(ErrorKind::InvalidData, "invalid provider HTTP response")

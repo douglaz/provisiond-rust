@@ -4,10 +4,13 @@ second costs `p`/50 satoshis."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from math import ceil
 from pathlib import Path
 import re
+from threading import Thread
+import time
 from uuid import uuid4
 
 from harness import eventually
@@ -1508,4 +1511,105 @@ def fleet(w):
         w.wait_status(op, 'succeeded')
 
 
-RATE_CASES = dict(w6_fleet=fleet, w6_rate_moves=moves, w6_late_no_rate=late, w6_rate_replay=replay, w6_rate_passes=passes, w6_outage_worker=worker, w6_outage_grace=grace, w6_runway_rate=runway)
+@contextmanager
+def venue_stand_in(w):
+    """Three venues on one loopback port, each with its own form of reply. `trades` holds the price that each
+    gives, and `last` the time of a trade that no newer one follows."""
+    trades, last = dict(kraken='45010.00000', bitvavo='45000', binance='44990.25000000'), {}
+
+    class Venue(BaseHTTPRequestHandler):
+        def do_GET(self):
+            name = next(n for n, path in dict(kraken='/0/public/Trades?pair=XBTEUR', bitvavo='/v2/BTC-EUR/trades?',
+                                              binance='/api/v3/trades?symbol=BTCEUR').items() if self.path.startswith(path))
+            at, price = last.get(name, time.time_ns() // 10**6), trades[name]
+            body = dict(kraken='{"error":[],"result":{"XXBTZEUR":[["%s","0.0002",%d.%03d,"b","l","",7]],"last":"1"}}' % (price, at // 1000, at % 1000),
+                        bitvavo=json.dumps([dict(id='7', timestamp=at, amount='0.001', price=price, side='buy')]),
+                        binance=json.dumps([dict(id=7, price=price, qty='0.001', time=at, isBuyerMaker=False)]))[name].encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    port = w.h.ports[8]
+    w.h.release_port(port)
+    server = ThreadingHTTPServer(('127.0.0.1', port), Venue)
+    Thread(target=server.serve_forever, daemon=True).start()
+    (w.control / 'rates').mkdir(exist_ok=True)
+    publish_control(w.control / 'rates/venues', f'http://127.0.0.1:{port}')
+    try:
+        yield trades, last
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def venues(w):
+    """LDG-58/59/60/61/64: three venues price a machine sold in euros. One stops trading, then one answers
+    nonsense. Sales stop both times and return, and the machine is metered right through."""
+    from w6 import operation_state
+    from w6_extension import mark, usage
+    with venue_stand_in(w) as (trades, last), fifth(w):
+        w.stop_engine()
+        w.stop_api()
+        configure(w, dict(sources=list(trades), staleness_seconds=5, deviation_band_bps=200, cadence_seconds=1,
+                          currencies=dict(EUR=dict(window_seconds=3600, quorum=3, minor_scale=2, haircut_bps=100))))
+        w.offer = dict(w.offer, currency='EUR')
+        w.provider_control(offers={a: [w.offer] for a in ('sim-a', 'sim-b')})
+        w.h.sql(f"UPDATE provisiond.offer_listings SET offers='{json.dumps([w.offer])}'")
+        w.launch_api()
+        (w.control / 'hold-meter').touch()
+        w.start_engine()
+        shown = lambda: events(w.engine, 'rate_pass')[-1]
+        eventually(lambda: any(e['window_rate'] for e in events(w.engine, 'rate_pass')))
+        tenant = funded(w, 'venues', 1_000_000)
+        (machine,) = machines(w, tenant, 1)
+        op = w.h.sql(f"SELECT id FROM provisiond.operations WHERE machine_id='{machine}'")
+        start = mark(operation_state(w, op))
+        (w.control / 'hold-meter').unlink()
+        good = eventually(lambda: (lambda e: e if e['accepted'] else None)(shown()))
+        assert (good['median'], good['observation']) == ('45000.00', dict(source='bitvavo', price=[10**6, 45000])), good
+        assert [(q['source'], q['price'], q['left_out']) for q in good['quotes']] == [
+            ('kraken', '45010.00', None), ('bitvavo', '45000.00', None), ('binance', '44990.25', None)], good
+        body = dict(w.create_body(tenant), runway_seconds=600, max_commitment_sats=1_000_000)
+
+        def left_out(source, why, excluded):
+            """Sales stop at the bound of what was accepted last, and not before."""
+            seen = eventually(lambda: (lambda e: e if e['excluded'] else None)(shown()))
+            assert not seen['accepted'] and seen['excluded'] == [[source, excluded]], seen
+            assert {q['source']: q['left_out'] for q in seen['quotes'] if q['left_out']} == {source: why}, seen
+            eventually(lambda: outages(w, machine) and outages(w, machine)[-1][1] is None)
+            error = w.request('POST', '/v1/machines', body, tenant, f'venues-{why}', status=503)['error']
+            assert (error['kind'], error['details']['gate']) == ('halted', 'rate_unavailable'), error
+
+        def returned(count):
+            eventually(lambda: shown()['accepted'])
+            eventually(lambda: [end is not None for _, end, _ in outages(w, machine)] == [True] * count)
+            w.wait_status(w.request('POST', '/v1/machines', body, tenant, f'venues-returned-{count}', status=202)['id'], 'succeeded')
+
+        last['kraken'] = time.time_ns() // 10**6
+        left_out('kraken', 'stale', 'stale')
+        assert shown()['quotes'][0]['age_ms'] >= 5000, 'the operator sees how old the last trade is'
+        last.clear()
+        returned(1)
+        trades['bitvavo'] = '0'
+        left_out('bitvavo', 'no_usable_price', 'silent')
+        trades['bitvavo'] = '45000'
+        returned(2)
+        charged_after = mark(operation_state(w, op))
+        eventually(lambda: mark(operation_state(w, op)) > charged_after)
+        w.stop_engine()
+        # LDG-38/64: every second is either charged at the one rate there was, or absorbed, and none is both.
+        state = operation_state(w, op)
+        absorbed = sum(seconds(since, until) for since, until, _ in outages(w, machine))
+        billed = seconds(start, mark(state)) - absorbed
+        rate = Fraction(72, 3600) * Fraction(10**6, 45000) * Fraction(101, 100)
+        assert absorbed > 0 and -sum(e['amount_sats'] for e in usage(state)) == ceil(billed * rate), (billed, absorbed, usage(state))
+        assert {(e['rate_num'], e['rate_den'], e['haircut_bps']) for e in usage(state)} == {(10**6, 45000, 100)}
+        w.h.event('w6_venue_rates', absorbed=str(absorbed), billed=str(billed))
+        configure(w)
+
+
+RATE_CASES = dict(w6_venue_rates=venues, w6_fleet=fleet, w6_rate_moves=moves, w6_late_no_rate=late, w6_rate_replay=replay, w6_rate_passes=passes, w6_outage_worker=worker, w6_outage_grace=grace, w6_runway_rate=runway)
