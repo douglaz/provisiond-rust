@@ -264,9 +264,9 @@ class HetznerJourneyTests(unittest.TestCase):
             w.cloud.control(dict(keep_addresses=True))
             asked = datetime.now(timezone.utc)
             w.wait_status(deletion(w, tenant, second, 'delete-kept'), 'succeeded', 40)
+            # The customer pays until the server is gone, so the deletion does not wait for its address (10 seconds).
+            self.assertLess((datetime.now(timezone.utc)-asked).total_seconds(), 7)
             w.ended(tenant, second, 'customer')
-            # The customer pays until the server is gone, not until its address is.
-            self.assertLess((at(operation_state(w, op)['machine']['meter_stopped_at'])-asked).total_seconds(), 8)
             self.assertIsNone(w.sold_out(tenant, 'beside-an-address'))
             self.assertEqual((len(w.cloud.addresses), w.sent('DELETE', '/v1/primary_ips')), (2, []))
             w.cloud.addresses.clear()
