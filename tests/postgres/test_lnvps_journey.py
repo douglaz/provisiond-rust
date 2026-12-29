@@ -1180,7 +1180,8 @@ class LnvpsJourneyTests(unittest.TestCase):
     @iteration_only
     def test_delete_acceptance_survives_recording_errors(self):
         # PRV-5/51 and OPS-11: an accepted DELETE and a provider 404 are different facts.
-        cases = [(status, kind) for status in (200, 404) for kind in ('conflict', 'internal')]
+        # CNF-238: where nothing fails, that 404 is the state that was asked for, and it ends the deletion.
+        cases = [(status, kind) for status in (200, 404) for kind in ('conflict', 'internal')] + [(404, None)]
         for status, error_kind in cases:
             with self.subTest(status=status, error_kind=error_kind), lnvps_database() as (journey, upstream):
                 w = journey.workflow
@@ -1198,13 +1199,19 @@ class LnvpsJourneyTests(unittest.TestCase):
                         INSERT INTO provisiond.pay_first_steps (operation_id, step, outcome)
                         SELECT id, 'delete_request', '{}'::jsonb FROM provisiond.operations
                         WHERE kind='delete' AND status='running'""")
-                else:
+                elif error_kind:
                     w.h.sql("""ALTER TABLE provisiond.pay_first_steps ADD CONSTRAINT fixture_no_delete_read
                                CHECK (step <> 'resolution_read')""")
                 op = deletion(w, journey.tenant, machine, 'delete-record')
                 eventually(lambda: w.status(op) not in ('queued', 'running'))
                 self.assertEqual(upstream.requests['DELETE', '/api/v1/vm/1', status], 1)
                 history = journey.steps_for(op)
+                if error_kind is None:
+                    state = operation_state(w, op)
+                    self.assertEqual((state['operation']['status'], state['machine']['state']), ('succeeded', 'deleted'))
+                    self.assertEqual([(c['state'], c['reserved_sats']) for c in state['commitments']], [('closed', 0)])
+                    self.assertIs(history['delete_request']['already_absent'], True)
+                    continue
                 if error_kind == 'internal':
                     self.assertNotIn('resolution_read', history)
                 else:

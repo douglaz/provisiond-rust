@@ -335,3 +335,97 @@ The pilot part is shown. Not shown: the summary of an install.
 | No path that the pilot sells leaves a billable attachment | `test_declared_offer_terms` and the hosted provider in [CNF-18](#cnf-18): both drivers declare an empty list of surviving attachments, and the test compares it with the table. A virtual machine is ordered with its address and is one subscription. |
 
 The pilot part is shown. Not shown: the paths of other providers.
+
+## CNF-31a
+
+| Clause | Witness |
+|---|---|
+| A 4xx before acceptance is `failed` | `test_every_error_kind_of_a_create`: each kind on `/order` with `accepted: false` |
+| A failure after acceptance waits for a resolution | The same case: every kind, a 4xx too, on each of the two reads that follow the order |
+| A 5xx, a network error or a timeout after step 9 begins | The same case, with the acceptance known to be false and unknown |
+| Except a request that never left | `test_never_left_create` |
+
+The pilot part is shown. Not shown: the rows of an install.
+
+## CNF-31b
+
+| Clause | Witness |
+|---|---|
+| Every kind has a class for a create and a deletion | `test_every_error_kind_of_a_create` and `test_every_error_kind_of_a_deletion` send each kind of `DOM-17` that a driver can answer |
+| The create on both sides of step 9 | The first of them: `/offers` before it, and `/order` and the two reads after it |
+| The deletion before and after its marker | The second: an error of the engine before the marker is `failed`, and the same kinds after it follow the acceptance |
+| With and without the statement that nothing left | `test_never_left_deletion`, `test_never_left_system_cancellation`, `test_never_left_create` and `test_never_left_pay_first_create`, each for `network` and `timeout` |
+| What the statement does not change | `cnf31b_the_statement_settles_only_a_transport_failure_without_acceptance` |
+| No failed operation is repeated by itself | Each case counts one request |
+
+The pilot part is shown. Not shown: an install, a rescue inventory, a power action, reverse DNS and the release of an attachment.
+
+## CNF-238
+
+| Clause | Witness |
+|---|---|
+| The provider says that the machine is already gone | `test_delete_acceptance_survives_recording_errors`: the hosted provider answers the deletion with `404`. The operation succeeds, the machine is recorded as gone and the commitment closes at 0. |
+| By the code and not by the text | The driver maps the status alone. The reply of the fixture has no message. |
+| A machine that the store already knows as gone | `w6_delete`: success without a request |
+
+The pilot part is shown. Not shown: a surviving attachment. No path that is sold has one ([CNF-354](#cnf-354)).
+
+## CNF-245
+
+| Clause | Witness |
+|---|---|
+| Pagination | `w6_account`: the simulator lists two machines to a page. The pass finds the third and later ones, and a listing that ends early records no absence. |
+| Yields when it is rate limited | `test_only_the_accounts_own_creates_wait`: a throttled listing ends the pass |
+| Does not delay the work of a caller | The same case: the create of another account and the deletion of this one finish meanwhile |
+| Reads by the index of `STO-17` | `w6_account`: the index leads with the account |
+| An unrecorded machine is only reported | `w6_account`: three of them, each named in an event and none attached or deleted |
+
+The pilot part is shown. Not shown: the deletion of an imported image. No path imports one.
+
+## CNF-303
+
+| Clause | Witness |
+|---|---|
+| Kept while the operation is open | `test_cnf387_complete_pass_deletes_owned_keys_and_reports_the_rest`, and `test_internal_pilot_payer_stop_and_cleanup` on the hosted provider |
+| Deleted by a complete pass once settled and bound | The same two |
+| Kept and reported when nothing binds it | `test_cnf303_unbound_registrations_are_kept_and_reported` and `test_cnf303_kill_before_key_binding` |
+| A failure before acceptance | `test_never_left_pay_first_create`: the key that was uploaded waits for the complete pass, which deletes it |
+
+The pilot part is shown. Not shown: rescue keys, and the cases of Robot, Cloud and DigitalOcean.
+
+## CNF-323
+
+| Clause | Witness |
+|---|---|
+| A refused read after acceptance decides nothing | `test_every_error_kind_of_a_create` and `test_every_error_kind_of_a_deletion`: each kind on a read after the accepted mutation. The operation waits, is not retryable and sends no second mutation. |
+| The search and the direct read of a create | Both are refused, one after the other |
+| The answer that the goal is reached | [CNF-238](#cnf-238) |
+| A rejection before acceptance, a transport failure, and an unknown acceptance | The same tables, with `test_never_left_create` and `test_never_left_deletion` for the statement that nothing left |
+| A timeout while an accepted order is polled | The message warns that the order may still be pending, and it is there for no other kind |
+
+The pilot part is shown. Not shown: an install, a rescue inventory, a power action, reverse DNS and the release of an attachment.
+
+## CNF-362
+
+| Clause | Witness |
+|---|---|
+| Stopped before the mutation | `w5_stop_record` for a create and `w6_interrupted_cancellation` for a deletion: `failed` with `cut_off` |
+| Stopped after dispatch, before a status | `test_cut_off_mutation_reply` for the order and the deletion: it waits for a resolution, with the attempted kind and without an acceptance |
+| Stopped after the status and within the body | The same case: `accepted: true` |
+| The control on the key upload | The same case: no order is sent |
+| The record is not cancelled by the stop | `test_stop_preserves_accepted_unrecorded_mutation` and `w4_live_stop` |
+| Bound and later stop | `w5_stop_record` and `stop-record-exits` |
+
+Shown for a create and a deletion. Not shown for the pilot: a record that meets only serialization failures until the bound, and each of the two bounds in turn the shorter one. Not shown: an install, a rescue inventory, a power action, reverse DNS and the release of an attachment.
+
+## CNF-366
+
+| Clause | Witness |
+|---|---|
+| (i) The loss during `execute` | `ENG-02`: a cut-off `conflict` for the create, by its row |
+| (ii) The loss while a settlement repeats | `ENG-02`: the create succeeds and its money posts once |
+| (iii) The loss while a stop record repeats | `ENG-02`: the record lands within its first bound |
+| (v) The store refuses past the bound | `stop-record-exits` |
+| No claim after the loss | `ENG-02`: the process ends with its status after the records |
+
+Shown for a create in the cases (i) to (iii) and (v). Not shown for the pilot: a deletion in each case, a later stop after the loss (iv), and a create past its confirming read (vi). Not shown: an install, a rescue inventory, a power action, reverse DNS and the release of an attachment.

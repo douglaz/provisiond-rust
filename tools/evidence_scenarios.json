@@ -5475,6 +5475,13 @@
           "witnesses": [
             "w6_account"
           ]
+        },
+        {
+          "id": "CNF-245",
+          "map_arm": "the pass follows every page of the listing and only reports a machine that nothing recorded",
+          "witnesses": [
+            "w6_account"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -9884,6 +9891,38 @@
           "map_arm": "the spend ceiling is checked before the capability and spends nothing on a refusal",
           "witnesses": [
             "W4-exhausted-spend-precedence"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "gone_machine_deletion",
+      "lifecycle_class": "termination",
+      "title": "A deletion whose machine is already gone, and one whose outcome cannot be written",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_lnvps_journey.py -k test_delete_acceptance_survives_recording_errors",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_delete_acceptance_survives_recording_errors"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-238",
+          "map_arm": "a deletion that the provider answers with 404 succeeds and closes its commitment",
+          "witnesses": [
+            "test_delete_acceptance_survives_recording_errors"
           ]
         }
       ],

@@ -801,6 +801,9 @@ def account(w):
     eventually(lambda:any(e['external_id']=='UNRECORDED-0' for e in w.events('engine','unrecorded_provider_resource')))
     eventually(lambda:any(e['stage']=='key_deleted' for e in external(w,op)))
     assert w.h.sql("SELECT count(*) FROM provisiond.machines WHERE external_id LIKE 'UNRECORDED-%'")=='0'
+    # CNF-245, STO-17: the pass reads the machines of one account, and the index of that constraint leads with the account.
+    index=w.h.sql("SELECT pg_get_indexdef('provisiond.machines_provider_account_external_id_key'::regclass)")
+    assert index.endswith('(provider_account, external_id)'),index
     w.stop_engine();w.provider_control(remove_resource=actual['external_id']);proof(w,None,enumeration='incomplete')
     w.start_engine();eventually(lambda:any(e['complete'] is False for e in events(w.engine,'account_pass_complete')))
     assert operation_state(w,op)['machine']['meter_stopped_at'] is None
