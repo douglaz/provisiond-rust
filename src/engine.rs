@@ -408,17 +408,20 @@ impl Engine {
             Ok(())
         };
         // Outside the retry budget, which measures the store and not the other loops.
-        let _turn = component.turn().await;
+        let mut turn = component.turn().await;
         const REPEATS: u32 = 3;
         let mut refused = 0;
-        let mut tries = Tries::new(
-            self,
-            component,
-            "store retry exhausted; outcome retained until process exit",
-        );
-        if stop.is_some() {
-            tries.boundary = "licensing_retry";
-        }
+        let unspent = || {
+            let exhausted = "store retry exhausted; outcome retained until process exit";
+            let mut tries = Tries::new(self, component, exhausted);
+            if stop.is_some() {
+                tries.boundary = "licensing_retry";
+            }
+            tries
+        };
+        let mut tries = unspent();
+        // LDG-38 (D-161): a gap that `operation` has to have charged before it can close a meter.
+        let mut behind: Option<Box<crate::ledger::meter::Behind>> = None;
         loop {
             check_stop()?;
             let started = Instant::now();
@@ -430,7 +433,13 @@ impl Engine {
                 transaction_id = Some(tx.identity());
                 check_stop()?;
                 operating = true;
-                let value = match operation(&mut tx).await {
+                let result = match &behind {
+                    None => operation(&mut tx).await.map(Ok),
+                    Some(gap) => Box::pin(tx.meter_part(&gap.machine, &gap.tenant, gap.stop))
+                        .await
+                        .map(Err),
+                };
+                let value = match result {
                     Ok(value) => value,
                     Err(error) => {
                         // OPS-49: end the failed transaction and release its
@@ -454,7 +463,16 @@ impl Engine {
                         .context(unknown)?;
                     check_stop()?;
                     if outcome == CommitOutcome::Acknowledged {
-                        return Ok(value);
+                        match value {
+                            Ok(value) => return Ok(value),
+                            Err(more) if !more => behind = None,
+                            Err(_) => {}
+                        }
+                        // Each part is a transaction of its own, with a budget and a turn of its own.
+                        (tries, refused) = (unspent(), 0);
+                        drop(turn.take());
+                        turn = component.turn().await;
+                        continue;
                     }
                     standby = waited;
                     let class = commit_class(&outcome);
@@ -462,6 +480,11 @@ impl Engine {
                     class
                 }
                 Err(error) => {
+                    if let Some(gap) = error.downcast_ref::<crate::ledger::meter::Behind>() {
+                        component.trace(json!({"event":"meter_catch_up","machine":gap.machine}));
+                        behind = Some(Box::new(gap.clone()));
+                        continue;
+                    }
                     if error.downcast_ref::<FatalEngine>().is_some()
                         || error.downcast_ref::<crate::wire::Error>().is_some()
                     {

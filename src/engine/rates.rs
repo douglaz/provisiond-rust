@@ -2,7 +2,13 @@
 //! holds the arithmetic and `ledger::observations` the writes; this module reads the sources between
 //! them.
 use super::*;
-use crate::ledger::rates::{Price, Quote, Settings, pass};
+use crate::ledger::rates::{Currency, Pass, Price, Quote, Settings, pass, window_rate};
+use crate::venues::{self, Venue};
+use chrono::{DateTime, TimeDelta, Utc};
+use std::collections::BTreeMap;
+
+/// What each source answered for one currency: its quote, or why it gave none.
+type Answers = Vec<(String, Result<Quote, String>)>;
 
 /// LDG-61: the stated settings and the source set, both fixed when the process starts.
 pub struct RateFeed {
@@ -16,8 +22,92 @@ impl RateFeed {
             .sources()
             .iter()
             .map(|name| Source::configured(name))
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        // LDG-59: a currency that no source quotes would be in an outage for ever.
+        let venues = sources.iter().any(|s| matches!(s, Source::Venue(_)));
+        for code in settings.currencies.keys().filter(|_| venues) {
+            ensure!(
+                code == venues::CURRENCY,
+                "no exchange-rate source quotes {code}: rates.currencies may state {} alone",
+                venues::CURRENCY
+            );
+        }
         Ok(Self { settings, sources })
+    }
+    /// One read of every source for every currency, side by side.
+    async fn answers(&self) -> BTreeMap<&str, Answers> {
+        let reads = self.settings.currencies.iter().map(|(code, stated)| async {
+            let each = self.sources.iter().map(|source| async {
+                let answer = source.read(code, stated.minor_scale).await;
+                (source.name().to_owned(), answer)
+            });
+            (code.as_str(), futures_util::future::join_all(each).await)
+        });
+        let answers = futures_util::future::join_all(reads).await;
+        answers.into_iter().collect()
+    }
+    /// LDG-58/60: poll the configured sources for `length` as the engine would, and show each pass. It has no
+    /// store: the window is kept in memory and ends with the process.
+    pub async fn watch_rates(&self, length: Duration, show: impl Fn(Value)) -> Result<()> {
+        ensure!(!self.sources.is_empty(), "rates.sources names no source");
+        let cadence = Duration::from_secs(self.settings.cadence_seconds.try_into()?);
+        let end = tokio::time::Instant::now() + length;
+        let mut passes = tokio::time::interval(cadence);
+        let mut windows: BTreeMap<&str, Vec<(Price, DateTime<Utc>)>> = BTreeMap::new();
+        let mut held: BTreeMap<&str, DateTime<Utc>> = BTreeMap::new();
+        let (mut count, mut accepted, mut lapsed) = (0, 0, 0);
+        let mut left_out: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        while tokio::time::timeout_at(end, passes.tick()).await.is_ok() {
+            count += 1;
+            for (code, answers) in self.answers().await {
+                let (stated, now) = (&self.settings.currencies[code], Utc::now());
+                let quotes = quotes(&answers);
+                let result = self.pass(&quotes, now, stated);
+                let mut line = shown(code, stated, &answers, &result, now);
+                // LDG-59: the time that the last accepted observation had is over before this pass.
+                lapsed += u64::from(held.get(code).is_some_and(|until| *until <= now));
+                if let Some((_, price, left)) = result.accepted {
+                    accepted += 1;
+                    let window = windows.entry(code).or_default();
+                    window.push((price, now));
+                    let length = TimeDelta::seconds(stated.window_seconds);
+                    window.retain(|(_, at)| now - at < length);
+                    held.insert(code, now + TimeDelta::seconds(left));
+                    line["window_median"] = json!(
+                        window_rate(window, stated.window_seconds, now)
+                            .map(|price| bitcoin(price, stated))
+                    );
+                }
+                for quote in line["quotes"].as_array().into_iter().flatten() {
+                    if let (Some(source), Some(why)) =
+                        (quote["source"].as_str(), quote["left_out"].as_str())
+                    {
+                        let reasons = left_out.entry(source.into()).or_default();
+                        *reasons.entry(why.into()).or_default() += 1;
+                    }
+                }
+                line["event"] = json!("rate_watch");
+                line["at"] = json!(now.to_rfc3339());
+                show(line);
+            }
+        }
+        show(
+            json!({"event":"rate_watch_ended","passes":count,"accepted":accepted,
+            "lapsed_before_a_pass":lapsed,"left_out":left_out}),
+        );
+        Ok(())
+    }
+    fn pass<'a>(
+        &self,
+        quotes: &'a [(String, Option<Quote>)],
+        observed_at: DateTime<Utc>,
+        stated: &Currency,
+    ) -> Pass<'a> {
+        let (staleness, band) = (
+            self.settings.staleness_seconds,
+            self.settings.deviation_band_bps,
+        );
+        pass(quotes, observed_at, staleness, band, stated.quorum)
     }
     /// OVR-19, PRV-13b: no start with an account whose billing currency has no stated haircut. A
     /// pay-first account converts at its own rate, whose haircut is zero (D-109).
@@ -31,6 +121,47 @@ impl RateFeed {
         }
         Ok(())
     }
+}
+
+fn quotes(answers: &Answers) -> Vec<(String, Option<Quote>)> {
+    let quote = |(name, answer): &(String, Result<Quote, String>)| {
+        (name.clone(), answer.as_ref().ok().cloned())
+    };
+    answers.iter().map(quote).collect()
+}
+
+/// The price of one bitcoin in the currency, rounded down to its minor unit, for a person to read.
+fn bitcoin(price: Price, stated: &Currency) -> String {
+    let minor = 100_000_000 * i128::from(price.den) / i128::from(price.num);
+    let digits = format!("{minor:0>width$}", width = stated.minor_scale as usize + 1);
+    let (whole, part) = digits.split_at(digits.len() - stated.minor_scale as usize);
+    format!("{whole}.{part}")
+}
+
+/// LDG-59/60: what one pass made of each source: its last trade's price and age, and why it was left out.
+fn shown(
+    code: &str,
+    stated: &Currency,
+    answers: &Answers,
+    result: &Pass<'_>,
+    observed_at: DateTime<Utc>,
+) -> Value {
+    let why = |name: &str| {
+        let excluded = result.excluded.iter().find(|(source, _)| *source == name);
+        excluded.map(|(_, why)| format!("{why:?}").to_lowercase())
+    };
+    let quotes: Vec<_> = answers
+        .iter()
+        .map(|(name, answer)| match answer {
+            Err(reason) => json!({"source":name,"left_out":reason}),
+            Ok(quote) => json!({"source":name,"price":bitcoin(quote.price, stated),
+                "quoted_at":quote.quoted_at.map(|at| at.to_rfc3339()),
+                "age_ms":quote.quoted_at.map(|at| (observed_at - at).num_milliseconds()),
+                "left_out":why(name)}),
+        })
+        .collect();
+    json!({"currency":code,"quotes":quotes,
+        "median":result.accepted.map(|(_, price, _)| bitcoin(price, stated))})
 }
 
 impl Engine {
@@ -81,13 +212,7 @@ impl Engine {
     ) -> Result<()> {
         self.database.ensure_new_work()?;
         let settings = &feed.settings;
-        let reads = feed.sources.iter().flat_map(|source| {
-            codes.iter().map(move |code| async move {
-                (code, source.name().to_owned(), source.read(code).await)
-            })
-        });
-        let answers: Vec<(&String, String, Option<Quote>)> =
-            futures_util::future::join_all(reads).await;
+        let answers = feed.answers().await;
         // LDG-59, STO-49: the store's clock dates the observation once the last answer is in, so that a
         // quote given while the pass read is not later than the pass. Each quote's age is taken then,
         // and the row's stamp leaves out that age, so a later instant here makes no price last longer.
@@ -98,11 +223,8 @@ impl Engine {
         self.test_hold("hold-rate-acceptance", "rates").await?;
         for (code, stated) in &settings.currencies {
             self.database.ensure_new_work()?;
-            let quotes: Vec<(String, Option<Quote>)> = answers
-                .iter()
-                .filter(|(currency, ..)| *currency == code)
-                .map(|(_, name, quote)| (name.clone(), quote.clone()))
-                .collect();
+            let answers = &answers[code.as_str()];
+            let quotes = quotes(answers);
             let (staleness, band) = (settings.staleness_seconds, settings.deviation_band_bps);
             let accepting = async {
                 let (currency, terms, given) = (code.clone(), stated.clone(), quotes.clone());
@@ -117,12 +239,14 @@ impl Engine {
                         })
                     })
                     .await?;
-                let result = pass(&quotes, observed_at, staleness, band, stated.quorum);
-                let shown = |price: Price| json!([price.num, price.den]);
+                let result = feed.pass(&quotes, observed_at, stated);
+                let pair = |price: Price| json!([price.num, price.den]);
+                let shown = shown(code, stated, answers, &result, observed_at);
                 component.trace(json!({"event":"rate_pass","currency":code,"accepted":accepted.written,
-                "observation":result.accepted.map(|(source, price, _)| json!({"source":source,"price":shown(price)})),
+                "observation":result.accepted.map(|(source, price, _)| json!({"source":source,"price":pair(price)})),
                 "staleness_bound_seconds":result.accepted.map(|(_, _, left)| left),
-                "window_rate":accepted.verdict.map(shown),"closed_outages":accepted.closed_outages,
+                "window_rate":accepted.verdict.map(pair),"closed_outages":accepted.closed_outages,
+                "quotes":shown["quotes"],"median":shown["median"],
                 "excluded":result.excluded.iter().map(|(source, why)| json!([source, format!("{why:?}").to_lowercase()]))
                     .collect::<Vec<_>>()}));
                 if accepted.written {
@@ -175,10 +299,11 @@ impl Engine {
     }
 }
 
-/// LDG-61: a member of the source set. The only kind is the simulator, and only in a test build:
-/// any other build refuses to start with a source named.
+/// LDG-61: a member of the source set. A build refuses to start with a source that it does not have. The
+/// simulator is in the test builds alone.
 #[derive(Debug)]
 pub enum Source {
+    Venue(Venue),
     #[cfg(feature = "store-test-hooks")]
     Simulator(String),
 }
@@ -189,20 +314,25 @@ impl Source {
         if name.starts_with("simulator-") {
             return Ok(Self::Simulator(name.to_owned()));
         }
-        anyhow::bail!("this build has no exchange-rate source named {name}")
-    }
-    pub fn name(&self) -> &str {
-        match *self {
-            #[cfg(feature = "store-test-hooks")]
-            Self::Simulator(ref name) => name,
+        match Venue::named(name) {
+            Some(venue) => Ok(Self::Venue(venue?)),
+            None => anyhow::bail!("this build has no exchange-rate source named {name}"),
         }
     }
-    /// LDG-59: this source's answer for one currency. Any failure is silence.
-    pub async fn read(&self, currency: &str) -> Option<Quote> {
-        let _ = currency;
-        match *self {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Venue(venue) => venue.name(),
             #[cfg(feature = "store-test-hooks")]
-            Self::Simulator(ref name) => simulated(name, currency),
+            Self::Simulator(name) => name,
+        }
+    }
+    /// LDG-59: this source's answer for one currency, or why it has none. Any failure is silence.
+    async fn read(&self, currency: &str, minor_scale: i64) -> Result<Quote, String> {
+        let _ = currency;
+        match self {
+            Self::Venue(venue) => venue.last_trade(minor_scale).await,
+            #[cfg(feature = "store-test-hooks")]
+            Self::Simulator(name) => simulated(name, currency).ok_or("silent".into()),
         }
     }
 }

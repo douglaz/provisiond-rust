@@ -5,11 +5,32 @@ use super::Entry;
 use crate::{
     pricing,
     store::{Transaction, parse_pg_time},
+    wire::{Error, Reason},
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, Utc};
 use provisiond_guard_ffi::BigNat;
 use serde_json::{Value, json};
+
+/// LDG-35, OPS-49: the most increments that one transaction posts for one machine. Each takes about 5 ms on
+/// a busy host and the tenant's lock is held for all of them, while whoever waits for it gives up after
+/// 500 ms. This many take about a third of that (D-161).
+const INCREMENTS: usize = 32;
+
+/// A closing write met more increments than one transaction posts. It wrote nothing: the time up to
+/// `stop` is charged first, in parts, and the write is then repeated (D-161).
+#[derive(Clone, Debug)]
+pub(crate) struct Behind {
+    pub machine: String,
+    pub tenant: String,
+    pub stop: DateTime<Utc>,
+}
+impl std::fmt::Display for Behind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the meter of machine {} is behind", self.machine)
+    }
+}
+impl std::error::Error for Behind {}
 
 /// LDG-64, STO-37: a machine's `rate_outage` row that no return or stop has closed yet.
 struct OpenOutage {
@@ -24,25 +45,36 @@ impl Transaction {
     /// state and the boundary are read under the lock that also orders the gone-write, so a tick
     /// that waited behind an exit finds the meter stopped. A reading that is not yet written is not
     /// in the store, so the caller gives the `ceiling` before it. It posts and enqueues nothing else.
+    /// Returns whether time is left that the next transaction has to charge.
     pub(crate) async fn meter_tick(
         &mut self,
         machine: &str,
         tenant: &str,
         ceiling: DateTime<Utc>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let now = self.rows("SELECT transaction_timestamp()::text", &[]);
+        let now = parse_pg_time(now.await?[0].get(0))?.min(ceiling);
+        self.meter_part(machine, tenant, now).await
+    }
+    /// One transaction's part of the time up to `now`, which the caller has read or been told.
+    pub(crate) async fn meter_part(
+        &mut self,
+        machine: &str,
+        tenant: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
         ensure!(self.engine_fenced, "the meter requires a generation fence");
         super::serialize(self, &[tenant]).await?;
         let rows = self
             .rows(
-                "SELECT state,effective_cancellation_date::text,transaction_timestamp()::text
+                "SELECT state,effective_cancellation_date::text
                  FROM provisiond.machines WHERE id=$1::text::uuid AND meter_stopped_at IS NULL",
                 &[&machine],
             )
             .await?;
         let Some(row) = rows.first() else {
-            return Ok(());
+            return Ok(false);
         };
-        let now = parse_pg_time(row.get(2))?.min(ceiling);
         let end = row
             .get::<_, Option<&str>>(1)
             .map(parse_pg_time)
@@ -51,16 +83,41 @@ impl Transaction {
         self.meter_increment(machine, tenant, &stop, stop < now)
             .await
     }
+    /// LDG-38/74: the last increments of a machine whose meter ends at `stop`. Its release commits with
+    /// them, so nothing may be left for a later transaction: a longer gap is refused as `Behind`, and the
+    /// engine charges it in parts first. The API's own transaction cannot, so its caller is asked to repeat
+    /// it once the engine's meter has caught up.
+    pub(crate) async fn meter_close(
+        &mut self,
+        machine: &str,
+        tenant: &str,
+        stop: &DateTime<Utc>,
+    ) -> Result<()> {
+        if !self.meter_increment(machine, tenant, stop, true).await? {
+            return Ok(());
+        }
+        if self.engine_fenced {
+            return Err(Behind {
+                machine: machine.into(),
+                tenant: tenant.into(),
+                stop: *stop,
+            }
+            .into());
+        }
+        let message = "a machine's usage is still being charged; repeat this in a few seconds";
+        Err(Error::conflicting(Reason::State, message, true).into())
+    }
     /// LDG-31/38/64/72: close every increment between the mark and `stop`, split at UTC months, rate
     /// changes and outage edges. `ended` says that `stop` ends the machine's metering, so an outage
-    /// still running there closes with it. Nothing at or before the mark is charged again.
-    pub(crate) async fn meter_increment(
+    /// still running there closes with it. Nothing at or before the mark is charged again. Returns
+    /// whether it reached `INCREMENTS` first: the mark is then where the next transaction goes on.
+    async fn meter_increment(
         &mut self,
         machine: &str,
         tenant: &str,
         stop: &DateTime<Utc>,
         ended: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let stop = *stop;
         let row = self
             .rows(
@@ -139,14 +196,14 @@ impl Transaction {
                     self.close_outage(&outage, &terms, end).await?;
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
         let mut start = mark.context("billable machine must have a seed")?;
         if stop <= start {
             if ended && let Some(outage) = outage {
                 self.close_outage(&outage, &terms, stop).await?;
             }
-            return Ok(());
+            return Ok(false);
         }
         // LDG-64, STO-37: a row of an ended outage is not this outage's row. It closes at its own end,
         // also where the history that showed the return is gone.
@@ -159,7 +216,12 @@ impl Transaction {
         let descriptor: Value = serde_json::from_str(row.get(2))?;
         let offer = &terms["offer"];
         let currency = offer["currency"].as_str().context("currency")?;
+        let mut posted = 0;
         while start < stop {
+            if posted == INCREMENTS {
+                return Ok(true);
+            }
+            posted += 1;
             let (year, month) = if start.month() == 12 {
                 (start.year() + 1, 1)
             } else {
@@ -235,7 +297,7 @@ impl Transaction {
         if ended && let Some(outage) = outage {
             self.close_outage(&outage, &terms, stop).await?;
         }
-        Ok(())
+        Ok(false)
     }
     /// LDG-8/31/38, STO-45: one priced increment inside one month at one rate: the debit, its
     /// commitment decrement, any operator excess and the advanced meter state.

@@ -41,8 +41,8 @@ impl Engine {
     }
     /// Charge every machine whose increment is due, each in its own transaction, so one tenant's
     /// lock or one machine's stopped meter delays no other charge. What is due is read from the
-    /// stored marks: a restart neither repeats nor skips an increment. Returns how long the pass
-    /// may sleep.
+    /// stored marks: a restart neither repeats nor skips an increment. A machine far behind gets one
+    /// part a pass, so it delays no other (D-161). Returns how long the pass may sleep.
     pub async fn meter_machines(&self) -> Result<Duration> {
         self.database.ensure_new_work()?;
         self.test_hold("hold-meter", "meter").await?;
@@ -75,7 +75,7 @@ impl Engine {
             })
             .await?;
         let due = scheduled.iter().take_while(|(.., wait)| *wait == 0);
-        let (mut tried, mut charged) = (0, 0);
+        let (mut tried, mut charged, mut behind) = (0, 0, false);
         for (id, tenant, _) in due {
             self.database.ensure_new_work()?;
             let (machine, tenant) = (id.clone(), tenant.clone());
@@ -87,6 +87,7 @@ impl Engine {
             let tick = async { Ok((tick.await?, true)) };
             let ticked = self.subject(&component, "metering", id, tick).await?;
             charged += usize::from(ticked.is_some());
+            behind |= ticked == Some(true);
             tried += 1;
         }
         self.subjects_left(&component, "metering", |id| {
@@ -95,6 +96,9 @@ impl Engine {
         .await?;
         if charged > 0 {
             component.trace(json!({"event":"meter_pass_complete","machines":charged}));
+        }
+        if behind {
+            return Ok(Duration::ZERO);
         }
         let next = scheduled.get(tried).map(|(.., wait)| *wait as u64);
         Ok(next.map_or(LONGEST_WAIT, |wait| {

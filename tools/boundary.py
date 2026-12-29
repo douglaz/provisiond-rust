@@ -26,6 +26,7 @@ TOKEN = re.compile(r'''
 LAYERS = {
     'address.rs': 'core', 'alarm.rs': 'core', 'environment.rs': 'core', 'local.rs': 'core',
     'pricing.rs': 'core', 'retry.rs': 'core', 'terms.rs': 'terms', 'wire.rs': 'core', 'lib.rs': 'root', 'http.rs': 'http',
+    'venues.rs': 'venues', 'venues/': 'venues',
     'store/': 'store', 'entry.rs': 'entry', 'ledger.rs': 'ledger', 'ledger/': 'ledger',
     'engine.rs': 'engine', 'engine/': 'engine', 'engine/provider.rs': 'provider',
     'engine/provider/': 'provider', 'api/': 'api', 'bin/api.rs': 'program', 'bin/engine.rs': 'program',
@@ -33,10 +34,12 @@ LAYERS = {
 # OVR-9: which layers each layer may name. `api` and the programs also need an `EXPORTS` entry.
 EDGES = {
     'root': set(), 'core': {'core'}, 'terms': {'core', 'terms'}, 'http': {'core', 'http'},
+    # LDG-58/61: public prices, read without a credential. The engine names the venues and never `http`.
+    'venues': {'core', 'http', 'ledger', 'venues'},
     'store': {'core', 'terms', 'store'},
     'entry': {'core', 'store', 'entry'}, 'ledger': {'core', 'store', 'ledger'},
     'provider': {'core', 'terms', 'http', 'store', 'provider'},
-    'engine': {'core', 'terms', 'store', 'entry', 'ledger', 'engine', 'provider'},
+    'engine': {'core', 'terms', 'store', 'entry', 'ledger', 'engine', 'provider', 'venues'},
     'api': {'core', 'terms', 'http', 'store', 'entry', 'ledger', 'engine', 'api'},
     'program': {'core', 'terms', 'http', 'store', 'entry', 'ledger', 'engine', 'api'}}
 # Everything `engine.rs` makes public, and who may name it. OVR-9: `api` gets the trait, its one

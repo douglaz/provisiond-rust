@@ -15,6 +15,7 @@ pub mod pricing;
 mod retry;
 pub mod store;
 pub mod terms;
+mod venues;
 pub mod wire;
 
 /// The specification commit this crate is written against.
