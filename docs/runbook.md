@@ -583,13 +583,13 @@ observations inside the window, worked out at that pass and stored with it. A pa
 changes nothing. When the newest observation passes its bound there is no rate, with or without a pass.
 
 The sources are trading venues, read for the last trade of BTC/EUR: `kraken`, `bitvavo`, `binance`, `bitstamp` and
-`okx`. The [rate feed](rate-feed-proposal.md) page has an example configuration and what must be settled for each venue
-before go-live. With no source named there is no rate, nothing priced in a billed currency is sold, and the
+`okx`. The [rate feed](rate-feed-proposal.md) page has an example configuration, the default set and what must be settled for any other
+venue. With no source named there is no rate, nothing priced in a billed currency is sold, and the
 engine says so at startup with `rate_sources_absent`.
 
 **With three sources, one failure stops new sales until it returns.** Machines keep running meanwhile, their customers are
 not charged for that time, and at `max_rate_outage_seconds` they are cancelled. Five sources tolerate two failures.
-After a start the first rate needs three accepted passes.
+The first rate of a new deployment needs three accepted passes. A restart keeps the stored window.
 
 These are in the local parameters file. The engine reads them once, at startup, and refuses to start if one
 is missing. None has a default.

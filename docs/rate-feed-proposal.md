@@ -5,22 +5,21 @@ The BTC/EUR rate for customer sales comes from the public last trades of several
 an outage are those of [D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate). A deployment
 names its venues in its parameters file, and no venue is on until it does.
 
-**Open before go-live:**
+Kraken, Bitvavo and Binance are the default sources, and their terms of use are accepted for this deployment. A free, public
+endpoint is not permission by itself: a venue added to the set needs its terms settled first.
 
-- The operator accepts the terms of each venue in the set. A free, public endpoint is not permission to price
-  sales with it.
-- The operator runs `engine --watch-rates` for a few hours with the configuration that will be used
-  ([runbook](runbook.md#watch-the-sources-before-go-live)).
+**Open before go-live:** a run of `engine --watch-rates` for a few hours with the configuration that will be used
+([runbook](runbook.md#watch-the-sources-before-go-live)).
 
 ## Venues
 
-| Name | State | What is known of its terms |
+| Name | State | Terms and independence |
 |---|---|---|
-| `kraken` | Pilot set | Its European terms forbid automated extraction in general. Its developer pages offer a public market data API. Which governs this use is not stated. |
-| `bitvavo` | Pilot set | Not read: a plain request does not return the page |
-| `binance` | Pilot set. A thin book: EUR 56 thousand within 2% of the middle on 2026-12-27. | Not read: a plain request does not return the page |
-| `bitstamp` | Built, not in the pilot set | Commercial use needs a signed data licence first |
-| `okx` | Built, not in the pilot set | Whether its European book is its own is not confirmed. LDG-58 counts only independent sources. |
+| `kraken` | Default set | Accepted |
+| `bitvavo` | Default set | Accepted |
+| `binance` | Default set. A thin book: EUR 56 thousand within 2% of the middle on 2026-12-27. | Accepted |
+| `bitstamp` | Built, not in the default set | Commercial use needs a signed data licence first |
+| `okx` | Built, not in the default set | Whether its European book is its own is not confirmed. LDG-58 counts only independent sources. |
 
 Coinbase is not built: its market data terms of 2026-08-07 forbid this use without written consent. Bybit EU, Bitfinex and
 Gemini trade BTC/EUR too rarely, and One Trading's market is closed. Price indexes average the venues above, so

@@ -9240,7 +9240,7 @@ ended. Each start did the same again, and nothing was charged.
 ### D-162. The exchange rate comes from the last trades of named venues
 
 **LDG-58/59/60/61, LDG-1/4, OVR-19** (`pvr-03pb`). The rules of [D-130](#d-130-the-rate-window-and-time-without-a-rate) do not change. The
-[rate feed](rate-feed-proposal.md) page has the venues and what is open for each.
+[rate feed](rate-feed-proposal.md) page has the venues and the default set.
 
 - **Five adapters, all off until named:** `kraken`, `bitvavo`, `binance`, `bitstamp` and `okx`. One table in `src/venues.rs` holds the host, the
   path and where a reply has its price and time. The hosts are not settings, because whoever can redirect a source can move every price (LDG-61).
