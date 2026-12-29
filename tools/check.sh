@@ -27,7 +27,7 @@ for expected, rel in rows:
 # D-141: the service links what these two files import. The oracle's modules stay out of it.
 linked = {line for name in ("Provisiond.lean", "GuardFfi.lean")
           for line in (lean_dir / name).read_text().splitlines() if line.startswith("import ")}
-assert linked == {f"import Provisiond.{name}" for name in ("Req", "Meter", "Runway")}, linked
+assert linked == {f"import Provisiond.{name}" for name in ("Req", "Meter", "Runway", "Claim")}, linked
 PY
 
 # OVR-9/10a, D-131: the module edges, read from the source.

@@ -11,7 +11,6 @@ use super::credentials::ReadTiming;
 use super::dispatch::Dispatcher;
 use super::*;
 use crate::pricing;
-use std::time::SystemTime;
 
 /// OVR-19's "Offer-listing refresh interval" (OPS-51), stated by the profile beside the listing
 /// age: a finite, positive duration shorter than the offer-listing age.
@@ -122,11 +121,6 @@ impl ListingSchedule {
     }
 }
 
-fn unix_seconds(t: SystemTime) -> f64 {
-    t.duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
-}
-
 impl Engine {
     /// One tick of the refresh pass: on its first tick it reads the stored listing ages, then
     /// reads every due listing account one after another. Each account's read is licensed by a
@@ -156,19 +150,19 @@ impl Engine {
             let stored = self
                 .transaction(&component, |tx| {
                     Box::pin(async move {
-                        let rows = tx.rows("SELECT COALESCE(jsonb_object_agg(provider_account,extract(epoch FROM read_at)),'{}'::jsonb)::text FROM provisiond.offer_listings", &[]).await?;
+                        let rows = tx.rows("SELECT COALESCE(jsonb_object_agg(provider_account,(extract(epoch FROM read_at)*1000000)::bigint),'{}'::jsonb)::text FROM provisiond.offer_listings", &[]).await?;
                         Ok(serde_json::from_str::<Value>(&rows[0].get::<_, String>(0))?)
                     })
                 })
                 .await?;
             let now = Instant::now();
-            let wall = unix_seconds(SystemTime::now());
+            let wall = chrono::Utc::now().timestamp_micros();
             let ages: Vec<(String, Option<chrono::Duration>)> = accounts
                 .iter()
                 .map(|account| {
-                    let age = stored[account].as_f64().map(|read_at| {
-                        chrono::Duration::microseconds(((wall - read_at) * 1e6) as i64)
-                    });
+                    let age = stored[account]
+                        .as_i64()
+                        .map(|read_at| chrono::Duration::microseconds(wall - read_at));
                     (account.clone(), age)
                 })
                 .collect();

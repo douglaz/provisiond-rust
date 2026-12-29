@@ -390,7 +390,8 @@ impl Engine {
     }
 }
 
-// OPS-11/PRV-5: a local failure before the permit has a known unsent request.
+// PRV-5: a local failure before the permit. It is `internal`, whose account of what was sent OPS-11
+// does not take: past the write-started marker or an earlier step-9 call it stays ambiguous.
 fn mutation_not_sent(error: anyhow::Error) -> anyhow::Error {
     if error.is::<ExecutionStopped>() || error.is::<FatalEngine>() || error.is::<Error>() {
         return error;

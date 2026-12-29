@@ -977,6 +977,12 @@ def claim_precommit(w):
         # OPS-15: attempts before the account's first pass find nothing to claim; the failed one is repeated once.
         assert sum(e.get('event')=='claim_attempt_started' for e in prefix[prefix.index(retries[0]):])==1
         w.stop_engine();assert len(orders(w,op))==1
+        # D-144: a failed try asks the compiled model, once after it and once after its pause. The
+        # transactions that succeeded, this engine's many others, asked nothing.
+        asked=[(e['class'],e['decision']) for e in events(p,'retry_decided')]
+        failed=[e for e in events(p) if e.get('event') in ('claim_precommit_retry','whole_transaction_retry','preflight_read_retry')]
+        committed=[e for e in events(p,'commit_classified') if e['outcome']=='acknowledged']
+        assert ('StoreError','RepeatAfterPause') in asked and len(asked)<=2*len(failed)<len(committed),(asked,len(failed),len(committed))
         successor(w,op,'succeeded')
         trace(w,op,'claim failed definitely before COMMIT dispatch',whole_claim_retried=True)
     finally:

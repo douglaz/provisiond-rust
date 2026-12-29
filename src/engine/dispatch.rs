@@ -90,49 +90,56 @@ impl Engine {
         sql: &str,
         params: &[crate::store::Param<'_>],
     ) -> Result<Value> {
-        let mut spent = Duration::ZERO;
+        let mut tries = Tries::new(
+            self,
+            component,
+            "preflight store retry exhausted; no worker classification",
+        );
+        let running = || match e.stopped.load(Ordering::Acquire) {
+            true => Err(ExecutionStopped.into()),
+            false => Ok(()),
+        };
         loop {
-            if e.stopped.load(Ordering::Acquire) {
-                return Err(ExecutionStopped.into());
-            }
+            running()?;
             let started = Instant::now();
             let result = tokio::select! {
                 biased;
                 _ = async {while !e.stopped.load(Ordering::Acquire) {tokio::time::sleep(Duration::from_millis(1)).await;}} => return Err(ExecutionStopped.into()),
                 result = component.value(sql, params) => result,
             };
-            if e.stopped.load(Ordering::Acquire) {
-                return Err(ExecutionStopped.into());
-            }
+            running()?;
             let error = match result {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
-            let code = crate::store::sqlstate(&error);
-            if error.downcast_ref::<FatalEngine>().is_some()
-                || code.is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
-            {
+            if error.downcast_ref::<FatalEngine>().is_some() {
                 return Err(error);
             }
-            let serialization = code == Some("40001");
-            if !serialization {
-                spent += started.elapsed();
-            }
-            component.trace(json!({"event":"preflight_read_retry","operation":c.id,"claim_number":c.number,"site":site,"spent_ms":spent.as_millis(),"serialization":serialization,"external_call_repeated":false}));
-            if spent < self.retry_bound && !serialization {
-                let backoff = Instant::now();
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                spent += backoff.elapsed();
-            }
-            if e.stopped.load(Ordering::Acquire) {
-                return Err(ExecutionStopped.into());
-            }
-            if spent >= self.retry_bound {
-                component.trace(json!({"event":"preflight_read_exhausted","operation":c.id,"claim_number":c.number,"site":site,"spent_ms":spent.as_millis(),"bound_ms":self.retry_bound.as_millis()}));
-                return self.fatal_with_error(
-                    "preflight store retry exhausted; no worker classification",
-                    Some(&error),
-                );
+            let Some(class) = error_class(&error) else {
+                return Err(error);
+            };
+            tries.error = Some(error);
+            let read = json!({"operation":c.id,"claim_number":c.number,"site":site,"external_call_repeated":false});
+            let event = |name| {
+                let mut event = read.clone();
+                event["event"] = json!(name);
+                event
+            };
+            let next = tries.next(
+                class,
+                started.elapsed(),
+                Duration::ZERO,
+                event("preflight_read_retry"),
+                running,
+            );
+            if let Err(error) = next.await {
+                if error.is::<FatalEngine>() {
+                    let mut exhausted = event("preflight_read_exhausted");
+                    exhausted["spent_ms"] = json!(tries.spent_ms());
+                    exhausted["bound_ms"] = json!(self.retry_bound.as_millis());
+                    component.trace(exhausted);
+                }
+                return Err(error);
             }
         }
     }
@@ -192,22 +199,18 @@ impl Engine {
     Err(error) if error.downcast_ref::<ExecutionStopped>().is_some()=>{},
     Err(error) if error.downcast_ref::<FatalEngine>().is_some()=>{engine.database.fatal("dispatch store supervision failed");},
     Err(error)=>{
-     let reported=error.downcast_ref::<Error>();
-     let mut error=reported.cloned().unwrap_or_else(||Error::new("internal","worker could not complete",true,json!({})));
-     let dispatched=execution.dispatched.load(Ordering::Acquire);
-     let accepted=error.0["details"]["accepted"]==true;
-     // PRV-5: an unsent verification read cannot undo acceptance of the earlier mutation.
-     let unsent=(provider::was_not_sent(&error)&&!accepted)||(!dispatched&&reported.is_none());
-     // PRV-5/OPS-11: keep the driver's status and acceptance evidence through settlement.
-     let uncertain_kind=provider::uncertain_failure(&error.0);
-     let ambiguous=dispatched&&!unsent&&(uncertain_kind||provider::acceptance_unknown(&error.0)||accepted);
-     if !dispatched && uncertain_kind {error.0["retryable"]=json!(true);}
-     if ambiguous{error.0["retryable"]=json!(false);error.0["details"]["attempted"]=json!(if claim.kind=="delete" {"delete_machine"}else{"create_machine"});}
-     // OPS-21: interrupted verification also carries the order and key evidence.
-     if ambiguous && error.0["details"]["reason"]=="cut_off" {
-         execution.evidence.lock().expect("mutation evidence").add_to(&mut error.0["details"]);
-     }
-     *outcome.lock().expect("outcome")=Some(if claim.kind=="delete" && !unsent {Outcome::DeleteFailure{error:error.0}} else {Outcome::Settled{status:if ambiguous{"needs_reconciliation"}else{"failed"}.into(),result:Value::Null,error:error.0}});
+     let mut error=error.downcast_ref::<Error>().cloned().unwrap_or_else(||Error::new("internal","worker could not complete",true,json!({}))).0;
+     // PRV-5/OPS-11: keep the driver's status and acceptance evidence through settlement. A
+     // delete's position is its stored marker, which its settlement reads.
+     let settled=if claim.kind=="delete" {Outcome::DeleteFailure{error}} else {
+         let status=provider::settle_failure(&mut error,execution.dispatched.load(Ordering::Acquire),"create_machine");
+         // OPS-21: interrupted verification also carries the order and key evidence.
+         if status=="needs_reconciliation" && error["details"]["reason"]=="cut_off" {
+             execution.evidence.lock().expect("mutation evidence").add_to(&mut error["details"]);
+         }
+         Outcome::Settled{status:status.into(),result:Value::Null,error}
+     };
+     *outcome.lock().expect("outcome")=Some(settled);
     }
    }
    execution.done.store(true,Ordering::Release);
@@ -517,13 +520,9 @@ impl Engine {
                 // PRV-9/OPS-12: this create's one delete, which may name a fingerprint. Only the
                 // sweep can repeat a deletion, and it names a store-bound registration identifier.
                 if let Some(delete) = &owned_key
-                    && error.downcast_ref::<Error>().is_some_and(|error| {
-                        error.0["details"]["accepted"] == false
-                            && !matches!(
-                                error.0["kind"].as_str(),
-                                Some("network" | "timeout" | "internal")
-                            )
-                    })
+                    && error
+                        .downcast_ref::<Error>()
+                        .is_some_and(|error| provider::order_refused(&error.0))
                 {
                     let _ = self
                         .credential_mutation(c, component, d, "/keys/delete", delete, e)

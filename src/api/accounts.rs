@@ -8,7 +8,7 @@ const STATUSES: [&str; 4] = [
     "terminated",
 ];
 
-fn validate(body: &Value) -> Result<(), Error> {
+pub(super) fn validate(body: &Value) -> Result<(), Error> {
     let fields = ["status", "observed_at", "operator_ref"];
     let mut bad = wire::unknown(body, &fields);
     if body.is_object() {

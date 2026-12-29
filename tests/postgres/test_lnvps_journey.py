@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from hashlib import sha256
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -19,6 +19,7 @@ from unittest.mock import Mock, mock_open, patch
 from uuid import UUID, uuid4
 
 import harness
+from gated_server import GatedServer
 from harness import Harness, eventually
 from journey import LNVPS_INVOICE_QUERY, Journey, LnvpsJourney, LnvpsWorkflow, appended_ledger
 from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
@@ -290,7 +291,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                invoice_issued=True, credential_refused=False, key_data={}, next_key_id=1,
                                attached_key=1 if paid else None, enumeration_blocked=False,
                                redirect_path=None, malformed_key_reply=False, delete_status=None,
-                               drop_reply=None, payments_status=None)
+                               drop_reply=None, payments_status=None, unreadable={})
     template = dict(id=1, name='Fixture monthly VM', region=dict(id=1), transfer_gb=None,
                     cost_plan=dict(currency='BTC', amount=price_msat, interval_amount=1, interval_type='month'))
     upstream.standard_template = template
@@ -378,6 +379,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             if upstream.credential_refused:
                 status, data = 401, None
             upstream.requests[self.command, self.path, status] += 1
+            data = upstream.unreadable.get((self.command, self.path), data)
             value = (dict(error='fixture refusal') if status >= 400 else
                      data if self.path.endswith('/payments') else dict(data=data))
             encoded = json.dumps(value).encode()
@@ -540,7 +542,8 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
         journey = journey_type(h, args)
         try:
             h.release_port(h.ports[5])
-            with ThreadingHTTPServer(('127.0.0.1', h.ports[5]), Provider) as server:
+            with GatedServer(('127.0.0.1', h.ports[5]), Provider) as server:
+                upstream.server = server
                 args.base_url = f'http://127.0.0.1:{server.server_port}'
                 thread = Thread(target=server.serve_forever)
                 thread.start()
@@ -572,6 +575,25 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
 def listed_offers(h):
     return eventually(lambda: json.loads(h.sql(
         "SELECT offers::text FROM provisiond.offer_listings WHERE provider_account='lab'") or '[]'))
+
+
+PROVIDER_SECRET = 'TEST-ONLY-PROVIDER-SECRET'
+
+
+def refresh_offers(w):
+    """The engine reads the catalogue again at its next start."""
+    w.stop_engine()
+    w.h.sql("UPDATE provisiond.offer_listings SET read_at=clock_timestamp()-interval '1 day'")
+    w.start_engine()
+
+
+def kept_in(w):
+    """Where a secret of the provider's replies is found: in the whole store, or in a log of the service."""
+    stored = w.h.run(['pg_dump', '-h', '127.0.0.1', '-p', str(w.h.ports[0]), '-U', 'administrator', '-d', 'postgres',
+                      '--data-only', '--inserts']).stdout
+    assert 'INSERT INTO provisiond.offer_listings' in stored
+    logs = [p.read_text() for child in w.children if getattr(child, 'name', None) in ('api', 'engine') for p in (child.log, child.error)]
+    return [place for place, text in (('store', stored), ('log', ''.join(logs))) if PROVIDER_SECRET in text]
 
 
 def submit_order(journey, key):
@@ -1305,7 +1327,8 @@ class LnvpsJourneyTests(unittest.TestCase):
 
     @iteration_only
     def test_local_admission_failure_leaves_mutation_unsent(self):
-        # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence.
+        # OPS-11/PRV-5: a store error before dispatch supplies no provider acceptance evidence. Its kind
+        # is `internal`, which the statement does not reach: past the boundary it stays open (ADR-0065).
         for action, method, path in [('/keys', 'POST', '/api/v1/ssh-key'),
                                      ('/order', 'POST', '/api/v1/vm'),
                                      ('/delete', 'DELETE', '/api/v1/vm/1')]:
@@ -1338,7 +1361,8 @@ COMMIT /* store COMMIT */;
                 error = state['operation']['error']
                 self.assertEqual(error['kind'], 'internal')
                 self.assertFalse(any((m, p) == (method, path) for m, p, _ in upstream.requests.copy()))
-                self.assertEqual(state['operation']['status'], 'failed')
+                self.assertEqual(state['operation']['status'],
+                                 'failed' if action == '/keys' else 'needs_reconciliation')
 
     @iteration_only
     def test_delete_redirect_reconciles_without_repeating_mutation(self):
@@ -1389,6 +1413,61 @@ COMMIT /* store COMMIT */;
                 self.assertEqual({key: count for key, count in requests.items() if key[:2] == ('DELETE', path)},
                                  {('DELETE', path, 303): 1})
                 self.assertFalse(any(p == '/redirect-target' for _, p, _ in requests))
+
+    @iteration_only
+    def test_cnf10_cnf11_cnf14_stored_ids_and_catalogue_secrets(self):
+        with lnvps_database() as (journey, upstream):
+            w = journey.workflow
+            # CNF-14, DOM-6: the keys of the requirement, inside objects and arrays of the catalogue.
+            keys = ('password', 'secret', 'private_key', 'token', 'api_key', 'authorization', 'credential', 'Root_PASSWORD_hash')
+            secret = dict.fromkeys(keys, PROVIDER_SECRET)
+            upstream.standard_template['notes'] = dict(secret, kept='plain', deep=[[dict(secret, kept=1)], dict(more=secret)])
+            refresh_offers(w)
+            (offer,) = eventually(lambda: [o for o in listed_offers(w.h) if 'notes' in o['metadata']])
+            hidden = dict.fromkeys(keys, '[redacted]')
+            self.assertEqual(offer['metadata']['notes'], dict(hidden, kept='plain', deep=[[dict(hidden, kept=1)], dict(more=hidden)]))
+            self.assertEqual(kept_in(w), [])
+
+            # CNF-10, CNF-11, PRV-6: the paths of the requests that the driver built, by the provider's own count.
+            create = payable_order(journey, 'stored-id-create')
+            upstream.paid, upstream.stage = True, 'delivered'
+            w.wait_status(create, 'succeeded', seconds=40)
+            machine = operation_state(w, create)['machine']['id']
+            targets = lambda: {path for _, path in upstream.received.copy()}
+            usual = targets()
+            self.assertIn('/api/v1/vm/1', usual)
+            # The account's list has no such machine, so each pass asks for it by the stored identifier.
+            refused = lambda: len([e for e in w.events('engine', 'account_pass_complete') if e.get('error_kind') == 'invalid_request'])
+            for external in ('1/../../other/endpoint', '1?admin=true', '1#fragment', '1%2F..%2F..%2Fother', '..', '1 '):
+                w.h.sql(f"UPDATE provisiond.machines SET external_id='{external}' WHERE id='{machine}'")
+                before = refused()
+                eventually(lambda: targets() - usual or refused() >= before + 2)
+                self.assertEqual(targets() - usual, set(), external)
+            w.h.sql(f"UPDATE provisiond.machines SET external_id='1' WHERE id='{machine}'")
+
+    @iteration_only
+    def test_cnf15_a_success_that_cannot_be_read(self):
+        # DOM-18, SEC-4: the order's 200 carries secrets and no machine that the driver can read.
+        with lnvps_database() as (journey, upstream):
+            w = journey.workflow
+            upstream.unreadable['POST', '/api/v1/vm'] = dict(
+                id=[PROVIDER_SECRET], password=PROVIDER_SECRET, text=PROVIDER_SECRET, nested=[dict(token=PROVIDER_SECRET)])
+            op = submit_order(journey, 'unreadable-success')
+            w.wait_status(op, 'needs_reconciliation', seconds=40)
+            self.assertEqual(upstream.requests['POST', '/api/v1/vm', 200], 1)
+            error = operation_state(w, op)['operation']['error']
+            self.assertEqual((error['kind'], error['message'], error['details']['status']),
+                             ('provider', 'invalid LNVPS response data', 200))
+            shown = w.request('GET', f'/v1/operations/{op}', tenant=journey.tenant)
+            self.assertNotIn(PROVIDER_SECRET, json.dumps(shown))
+            self.assertEqual(kept_in(w), [])
+            # CNF-85, OPS-28: what follows an unknown outcome only reads at the provider.
+            before, sweeps = upstream.received.copy(), lambda: len(w.events('engine', 'resolution_sweep_complete'))
+            seen = sweeps()
+            eventually(lambda: sweeps() >= seen + 4, 40)
+            asked = upstream.received.copy() - before
+            self.assertEqual({method for method, _ in asked}, {'GET'})
+            self.assertEqual(w.status(op), 'needs_reconciliation')
 
     @iteration_only
     def test_create_redirect_preserves_unknown_acceptance(self):

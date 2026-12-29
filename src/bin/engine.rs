@@ -32,6 +32,7 @@ async fn main() {
         )
         .await?;
         let dispatcher = Arc::new(provisiond::engine::Dispatcher::load(&engine).await?);
+        settings.rates.covers(&dispatcher)?;
         // OPS-47/STO-7: observe independently of a dispatch's possibly indefinite
         // claim COMMIT. Keep both futures alive until whole-process exit: neither
         // a pending claim receipt nor its sent transaction is a shutdown lever.

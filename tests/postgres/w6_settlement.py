@@ -2,6 +2,7 @@
 the reservation to every settlement. The ordinary offer reserves 20 for the fee, 11 for the unit and 12
 for use."""
 from datetime import timedelta
+from itertools import cycle
 import json
 
 from harness import eventually
@@ -53,18 +54,21 @@ def available(w, tenant):
     return sats
 
 
-def ambiguous(w, op, **evidence):
-    """The provider accepts the order and its reply is lost."""
+def ambiguous(w, op, mode='drop_reply', **evidence):
+    """The provider accepts the order. Its reply is lost, or the worker's own proof of the resource fails after it."""
     from w6 import proof
     proof(w, op, **evidence)
     hold = w.h.root / 'provider/hold-reconciliation'
     hold.touch()
-    w.provider_control(mode='drop_reply')
+    w.provider_control(mode=mode)
     w.start_engine()
     w.wait_status(op, 'needs_reconciliation')
     w.stop_engine()
     w.provider_control(mode='normal')
     hold.unlink()
+    if mode != 'drop_reply':
+        assert [e['mode'] for e in external(w, op) if e['stage'] == 'verification_fault_returned'] == [mode]
+        assert json.loads(w.h.sql(f"SELECT error->'details'->'accepted' FROM provisiond.operations WHERE id='{op}'")) is True
 
 
 def charges(w, op):
@@ -77,7 +81,7 @@ def charges(w, op):
 def parked(w, op):
     """LDG-67: the native cost of each, while the create still parks both for its resolution to settle."""
     amounts = w.h.sql(f"SELECT setup_fee->>'native_minor',first_unit->>'native_minor' FROM provisiond.pending_order_obligations WHERE operation_id='{op}'")
-    return tuple(map(int, amounts.split('|'))) if amounts else None
+    return tuple(int(amount or 0) for amount in amounts.split('|')) if amounts else None
 
 
 def order_requests(w, op):
@@ -243,16 +247,17 @@ def losses(w, tenant, op, subject, unit=1):
     return state
 
 
-def unsettled(w):
+def unsettled(w, prefix='unsettled', modes=('drop_reply',)):
     """CNF-162, CNF-211 and CNF-317: every row of LDG-39's table that debits nothing."""
     from w6 import eligible, operation_state, operator, proof
     operation = lambda state: ('operation', state['operation']['id'])
+    modes = cycle(modes)
 
     def ordered(name, native=1, unit=UNIT, **evidence):
         required = FEE + unit + USE
-        tenant, _, op = admit(w, 'unsettled-' + name)
+        tenant, _, op = admit(w, f'{prefix}-{name}')
         assert charges(w, op) == (FEE, unit) and available(w, tenant) == CREDIT - required
-        ambiguous(w, op, **evidence)
+        ambiguous(w, op, next(modes), **evidence)
         state = operation_state(w, op)
         assert parked(w, op) == (2, native) and charges(w, op) == (FEE, unit) and available(w, tenant) == CREDIT - required
         assert [c['reserved_sats'] for c in state['commitments']] == [required] and not state['ledger'] and not state['deficiencies']
@@ -262,7 +267,7 @@ def unsettled(w):
         w.h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
 
     # Refused before acceptance, and resolved absent without a charge: both are released in full.
-    tenant, _, op = admit(w, 'refused-create')
+    tenant, _, op = admit(w, prefix + '-refused-create')
     w.provider_control(mode='provider_400')
     w.start_engine()
     w.wait_status(op, 'failed')
@@ -302,7 +307,7 @@ def unsettled(w):
     tenant, op, _ = ordered('abandoned', 5, 55, search='incomplete')
     sell(w, usual)
     set_rate(w, 20)
-    operator(w, f'/v1/operations/{op}/actions/resolve', dict(resolution='abandoned', operator_ref='unsettled'), 'unsettled-abandoned')
+    operator(w, f'/v1/operations/{op}/actions/resolve', dict(resolution='abandoned', operator_ref='unsettled'), prefix + '-abandoned')
     assert losses(w, tenant, op, operation, 5)['operation']['resolution'] == 'abandoned' and available(w, tenant) == CREDIT
 
     # Resolved observed after the reservation was released. The losses are the operator's, and the
@@ -332,4 +337,61 @@ def unsettled(w):
     set_rate(w, 10)
 
 
-SETTLEMENT = dict(w6_reservation=reservation, w6_accepted=accepted, w6_unsettled=unsettled)
+def unconfirmed(w):
+    """CNF-325: the order's reply arrives, and the direct read or the search that must confirm it fails."""
+    from w6 import create, eligible, operation_state, operator, proof
+    seed = operation_state(w, create(w, 'unconfirmed-seed')[1])['machine']['external_id']
+    w.provider_control(verification_resource=seed)
+    hour, none = w.offer, dict(w.offer, billing_unit=dict(seconds=0, native_floor=None))
+
+    def finish(op, status):
+        eligible(w, op)
+        w.start_engine()
+        w.wait_status(op, status)
+        w.stop_engine()
+        assert not parked(w, op) and order_requests(w, op) == 1
+        return operation_state(w, op)
+
+    # The reservation is open: both debits, their decrements, the machine, the end of the operation and of
+    # what it parks are one transaction. An offer without a prepaid unit has one debit.
+    for name, offer, unit in (('search_network', hour, UNIT), ('get_error', hour, UNIT), ('none', none, 0)):
+        sell(w, offer)
+        tenant, _, op = admit(w, 'unconfirmed-' + name)
+        ambiguous(w, op, 'get_error' if name == 'none' else name, search='normal')
+        before = operation_state(w, op)
+        assert parked(w, op) == (2, int(unit > 0)) and charges(w, op) == (FEE, unit), (name, parked(w, op))
+        held = [(c['state'], c['reserved_sats']) for c in before['commitments']]
+        assert held == [('open', FEE + unit + USE)], ('LDG-39: an accepted order keeps its reservation', held)
+        assert not before['ledger'] and before['machine'] is None and available(w, tenant) == CREDIT - FEE - unit - USE, 'LDG-39: no debit yet'
+        if name == 'get_error':
+            whole = lambda: (*(operation_state(w, op)[k] for k in ('commitments', 'ledger', 'deficiencies', 'machine')), w.status(op), parked(w, op))
+            for statement, nth in ((DEBIT, 1), (DECREMENT, 1), (DECREMENT, 2)):
+                eligible(w, op)
+                kill_at(w, statement, whole, nth)
+        state = finish(op, 'succeeded')
+        assert state['operation']['resolution'] == 'observed' and not state['deficiencies'], ('LDG-39: the reservation pays', state['deficiencies'])
+        assert debits(state) == dict(setup_fee_debit=FEE, **({'first_unit_debit': unit} if unit else {})), state['ledger']
+        assert [c['reserved_sats'] for c in state['commitments']] == [USE] and available(w, tenant) == CREDIT - FEE - unit - USE
+
+    # Gone, with the provider's evidence of one charge alone, and without a unit to charge.
+    for name, offer, charged in (('fee', hour, dict(setup_fee_charged=True)), ('unit', hour, dict(first_unit_charged=True)),
+                                 ('only-fee', none, dict(setup_fee_charged=True, first_unit_charged=True)), ('given-up', none, None)):
+        sell(w, offer)
+        tenant, _, op = admit(w, 'unconfirmed-' + name)
+        ambiguous(w, op, 'search_network', search='incomplete')
+        if charged:
+            resource = next(e['value'] for e in external(w, op) if e['stage'] == 'resource_created')
+            w.provider_control(remove_resource=resource['external_id'])
+            proof(w, op, search='normal', direct='absent', resources=[dict(resource, **charged)])
+            state = finish(op, 'failed')
+        else:
+            operator(w, f'/v1/operations/{op}/actions/resolve', dict(resolution='abandoned', operator_ref='unsettled'), 'unconfirmed-given-up')
+            state = operation_state(w, op)
+        cause = 'unrecoverable_first_unit' if name == 'unit' else 'unrecoverable_setup_fee'
+        assert [d['cause'] for d in state['deficiencies']] == [cause], (name, state['deficiencies'])
+        assert not state['ledger'] and not parked(w, op) and available(w, tenant) == CREDIT
+    sell(w, hour)
+    unsettled(w, 'unconfirmed', ('get_error', 'search_network'))
+
+
+SETTLEMENT = dict(w6_reservation=reservation, w6_accepted=accepted, w6_unsettled=unsettled, w6_unconfirmed=unconfirmed)

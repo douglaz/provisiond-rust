@@ -20,11 +20,13 @@ mod rates;
 mod reconciliation;
 pub mod recovery;
 mod resolution;
+mod retry;
 mod settings;
 #[cfg(feature = "store-test-hooks")]
 mod simulated;
 mod startup;
 mod subjects;
+use crate::retry::RetryClass;
 use crate::store::{CommitOutcome, Component, EngineDatabase, FatalEngine, Store, Transaction};
 use anyhow::{Context, Result, ensure};
 use futures_util::future::BoxFuture;
@@ -32,6 +34,7 @@ pub use queue::{Claim, CreateRequest};
 #[cfg(feature = "store-test-hooks")]
 pub use queue::{test_claim, test_step};
 pub use resolution::Resolution;
+use retry::{Tries, commit_class, error_class};
 use serde_json::{Value, json};
 pub use settings::{EngineSettings, local_engine_settings};
 use std::{
@@ -169,6 +172,8 @@ pub struct Engine {
     test_hold: AtomicBool,
     retry_bound: Duration,
     stop_bound: Duration,
+    /// OPS-21: a later stop arrived. A lost lock connection is not one.
+    later_stopped: AtomicBool,
 }
 impl Engine {
     pub async fn start(
@@ -201,6 +206,7 @@ impl Engine {
             test_hold: AtomicBool::new(true),
             retry_bound,
             stop_bound,
+            later_stopped: AtomicBool::new(false),
         });
         engine.restart_pass().await?;
         engine.recovery_quarantine().await?;
@@ -317,6 +323,7 @@ impl Engine {
         self.database.is_fatal()
     }
     pub fn later_stop(&self) -> Result<()> {
+        self.later_stopped.store(true, Ordering::Release);
         self.fatal("later stop: exit without repeating pending records")
     }
     /// OPS-49/STO-55: post-admission startup checkout/check failures use the
@@ -355,9 +362,9 @@ impl Engine {
             Ok(serde_json::from_str(&rows[0].get::<_,String>(0))?)
         })).await
     }
-    /// OPS-49 excludes COMMIT's standby wait; elapsed precommit work is charged
-    /// separately. Constraint errors return to the caller, serialization retries
-    /// immediately, lock/connection/check errors consume one monotonic budget.
+    /// OPS-49 (D-144): the compiled model charges each failed try and decides what follows it. What
+    /// it has no class for stays here: a refused constraint or value returns to the caller, and an
+    /// error of our own is repeated a fixed number of times.
     async fn transaction<T: Send>(
         &self,
         component: &Component,
@@ -404,16 +411,16 @@ impl Engine {
         let _turn = component.turn().await;
         const REPEATS: u32 = 3;
         let mut refused = 0;
-        let mut spent = Duration::ZERO;
-        let mut last_error = None;
+        let mut tries = Tries::new(
+            self,
+            component,
+            "store retry exhausted; outcome retained until process exit",
+        );
+        if stop.is_some() {
+            tries.boundary = "licensing_retry";
+        }
         loop {
             check_stop()?;
-            if spent >= self.retry_bound {
-                return self.fatal_with_error(
-                    "store retry exhausted; outcome retained until process exit",
-                    last_error.as_ref(),
-                );
-            }
             let started = Instant::now();
             let mut transaction_id = None;
             // Only the operation can meet a subject's data. Everything before it is the store.
@@ -435,32 +442,24 @@ impl Engine {
                 anyhow::Ok((value, tx))
             }
             .await;
-            let mut serialization = false;
-            match attempt {
+            let mut standby = Duration::ZERO;
+            let class = match attempt {
                 Ok((value, tx)) => {
                     check_stop()?;
                     // OPS-49: without its outcome a COMMIT may have landed. No caller may go on.
                     let unknown =
                         FatalEngine("commit outcome unknown; exit without classification");
-                    let (outcome, standby_wait) =
-                        async { component.commit(tx)?.wait_accounted().await }
-                            .await
-                            .context(unknown)?;
-                    if !matches!(&outcome,CommitOutcome::Rejected{reason} if reason.contains("40001"))
-                    {
-                        spent += started.elapsed().saturating_sub(standby_wait);
-                    }
+                    let (outcome, waited) = async { component.commit(tx)?.wait_accounted().await }
+                        .await
+                        .context(unknown)?;
                     check_stop()?;
-                    match outcome {
-                        CommitOutcome::Acknowledged => return Ok(value),
-                        CommitOutcome::Rejected { reason } if reason.contains("40001") => {
-                            serialization = true
-                        }
-                        CommitOutcome::Rejected { reason } if reason.contains("23") => {
-                            anyhow::bail!("constraint rejected: {reason}")
-                        }
-                        _ => {}
+                    if outcome == CommitOutcome::Acknowledged {
+                        return Ok(value);
                     }
+                    standby = waited;
+                    let class = commit_class(&outcome);
+                    ensure!(class.is_some(), "constraint rejected: {outcome:?}");
+                    class
                 }
                 Err(error) => {
                     if error.downcast_ref::<FatalEngine>().is_some()
@@ -468,37 +467,31 @@ impl Engine {
                     {
                         return Err(error);
                     }
+                    let class = match error_class(&error) {
+                        None if !operating => Some(RetryClass::StoreError),
+                        class => class,
+                    };
                     // The store refuses the same data again. An error of our own can also come from a
                     // write that another transaction overtook, so it is repeated before it counts
                     // as the data's. The caller decides what it means.
-                    if operating && !subjects::store_fault(&error) {
-                        if refused == REPEATS || crate::store::sqlstate(&error).is_some() {
-                            return Err(error);
-                        }
-                        refused += 1;
+                    if class.is_none()
+                        && (refused == REPEATS || crate::store::sqlstate(&error).is_some())
+                    {
+                        return Err(error);
                     }
-                    serialization = crate::store::sqlstate(&error) == Some("40001");
-                    if !serialization {
-                        spent += started.elapsed();
-                    }
-                    last_error = Some(error);
+                    tries.error = Some(error);
+                    class
                 }
-            }
+            };
             check_stop()?;
-            if spent >= self.retry_bound {
-                return self.fatal_with_error(
-                    "store retry exhausted; outcome retained until process exit",
-                    last_error.as_ref(),
-                );
-            }
-            component.trace(json!({"event":"whole_transaction_retry","transaction":transaction_id,"spent_ms":spent.as_millis(),"serialization":serialization,"external_call_repeated":false}));
-            if stop.is_some() {
-                self.test_boundary("licensing_retry").await;
-            }
-            if !serialization {
-                let backoff = Instant::now();
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                spent += backoff.elapsed();
+            let event = json!({"event":"whole_transaction_retry","transaction":transaction_id,"external_call_repeated":false});
+            if let Some(class) = class {
+                tries
+                    .next(class, started.elapsed(), standby, event, check_stop)
+                    .await?;
+            } else {
+                refused += 1;
+                tries.repeat_own(started, event).await;
             }
         }
     }
@@ -654,15 +647,12 @@ impl Engine {
     ) -> Result<Option<Claim>> {
         // Ordinary pre-COMMIT failures consume OPS-49's whole-transaction budget.
         // Once a claim might have committed, a lost reply is fatal, never retried.
-        let mut spent = Duration::ZERO;
-        let mut last_error = None;
+        let mut tries = Tries::new(
+            self,
+            &component,
+            "claim store retry exhausted before dispatch",
+        );
         let claim = loop {
-            if spent >= self.retry_bound {
-                return self.fatal_with_error(
-                    "claim store retry exhausted before dispatch",
-                    last_error.as_ref(),
-                );
-            }
             self.test_boundary("claim_attempt").await;
             self.database.ensure_new_work()?;
             #[cfg(feature = "store-test-hooks")]
@@ -684,48 +674,34 @@ impl Engine {
                 anyhow::Ok((tx, claim))
             }
             .await;
-            match attempt {
-                Ok((tx, claim)) => {
-                    match component.commit(tx)?.wait().await? {
-                        CommitOutcome::Acknowledged => break claim,
-                        CommitOutcome::Rejected { reason } if reason.contains("40001") => continue,
-                        // No COMMIT was sent, so none of this interval is a
-                        // standby wait. Include owner queueing and delivery too.
-                        CommitOutcome::NotDispatched { .. } => spent += started.elapsed(),
-                        _ => {
-                            return self.fatal(
-                                "claim acknowledgment lost or rejected; no blind claim retry",
-                            );
-                        }
-                    }
-                }
+            let class = match attempt {
+                Ok((tx, claim)) => match component.commit(tx)?.wait().await? {
+                    CommitOutcome::Acknowledged => break claim,
+                    // OPS-49: a claim that may have committed is never retried blind.
+                    CommitOutcome::Unresolved { .. } => RetryClass::LostClaimReply,
+                    outcome => match commit_class(&outcome) {
+                        Some(class) => class,
+                        None => return self.fatal("claim refused by a constraint"),
+                    },
+                },
                 Err(error) => {
                     if self.database.lock_loss_state().is_some()
                         || error.downcast_ref::<FatalEngine>().is_some()
                     {
                         return Err(error);
                     }
-                    let code = crate::store::sqlstate(&error);
-                    if code == Some("40001") {
-                        continue;
-                    }
-                    if code.is_some_and(|c| c.starts_with("23")) {
+                    let Some(class) = error_class(&error) else {
                         return Err(error);
-                    }
-                    spent += started.elapsed();
-                    last_error = Some(error);
+                    };
+                    tries.error = Some(error);
+                    class
                 }
-            }
-            if spent >= self.retry_bound {
-                return self.fatal_with_error(
-                    "claim store retry exhausted before dispatch",
-                    last_error.as_ref(),
-                );
-            }
-            component.trace(json!({"event":"claim_precommit_retry","spent_ms":spent.as_millis()}));
-            let backoff = Instant::now();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            spent += backoff.elapsed();
+            };
+            // No standby wait to leave out: a refused claim sent no COMMIT, or had its answer.
+            let event = json!({"event":"claim_precommit_retry"});
+            tries
+                .next(class, started.elapsed(), Duration::ZERO, event, || Ok(()))
+                .await?;
         };
         self.test_boundary("claim_registration").await;
         let claim = claim.map(|(claim, account)| {
@@ -937,10 +913,11 @@ impl Engine {
                     .await;
             }
             let result = result.map_err(|e| format!("{e:#}"));
-            engine.finish_record(&pending, result.clone(), &id, number);
+            // Who waits for the record may end the process once it is published. The line comes first.
             component.trace(
                 json!({"event":"settlement_finished","operation":id,"landed":matches!(result,Ok(true)),"affected":result.as_ref().ok()}),
             );
+            engine.finish_record(&pending, result.clone(), &id, number);
             if let Err(error)=&result {engine.database.fatal(&format!("atomic settlement failed for {id}: {error}"));}
         })?;
         Ok(record)
@@ -1075,7 +1052,7 @@ impl Engine {
                     return Ok(());
                 }
                 if !lock_loss && loss.is_some() && !crate::store::test_defect("loss_stop") {
-                    return self.fatal("later stop: exit without repeating pending record");
+                    return self.later_stop();
                 }
                 if state.deadline.is_some() {
                     if lock_loss {
@@ -1085,14 +1062,14 @@ impl Engine {
                         state.deadline = Some(stopped_at + self.stop_bound);
                         return Ok(());
                     }
-                    return self.fatal("later stop: exit without repeating pending record");
+                    return self.later_stop();
                 }
                 state.deadline = Some(stopped_at + self.stop_bound);
                 worker.component.trace(json!({"event":"stop_record_started","operation":worker.claim.id,"bound_ms":self.stop_bound.as_millis(),"existing_settlement":true}));
                 return self.watch_record(record.clone());
             }
             if !lock_loss && loss.is_some() && !crate::store::test_defect("loss_stop") {
-                return self.fatal("later stop: exit without repeating pending record");
+                return self.later_stop();
             }
             let record = Arc::new(Record {
                 state: Mutex::new(RecordState {
@@ -1170,8 +1147,8 @@ impl Engine {
                     tx.settle(&claim,if ambiguous {"needs_reconciliation"}else{"failed"},&Value::Null,&error.0).await
                 })
             }).await.map_err(|e|format!("{e:#}"));
-            engine.finish_record(&record, result.clone(), &operation_id, number);
             component.trace(json!({"event":"stop_record_finished","operation":operation_id,"landed":matches!(result,Ok(true)) || (result.is_ok() && crate::store::test_defect("terminal_zero")),"affected":result.as_ref().ok(),"detail":result.as_ref().err()}));
+            engine.finish_record(&record, result, &operation_id, number);
         })?;
         Ok(())
     }

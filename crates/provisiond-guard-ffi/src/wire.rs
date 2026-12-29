@@ -12,6 +12,7 @@ pub const MAX_STREAM_COUNT: usize = 1024;
 pub const OP_METER_STEP: u8 = 0x01;
 pub const OP_RUNWAY_DERIVE: u8 = 0x02;
 pub const OP_METER_STREAM: u8 = 0x03;
+pub const OP_RETRY_DECIDE: u8 = 0x04;
 
 pub const STATUS_OK: u8 = 0x00;
 pub const STATUS_MALFORMED: u8 = 0x01;
@@ -342,6 +343,50 @@ pub struct MeterStreamResponse {
     pub final_credit_den: BigNat,
 }
 
+/// `OPS-49`: what one failed try of a store loop met. `Provisiond.Claim.RetryClass` has no other
+/// value, and a caller must not pass an error that is none of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RetryClass {
+    StoreError = 0x00,
+    LostReply = 0x01,
+    Serialization = 0x02,
+    /// A constraint violation on a repeat, where an earlier try may have committed.
+    UniqueOnRepeat = 0x03,
+    Superseded = 0x04,
+    LostClaimReply = 0x05,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryDecision {
+    RepeatNow,
+    /// Wait, then ask again with the pause as the time that passed.
+    RepeatAfterPause,
+    /// An earlier try committed the transaction.
+    Landed,
+    Exit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryRequest {
+    pub class: RetryClass,
+    /// What earlier tries and pauses spent.
+    pub spent_us: u64,
+    /// The whole of the try, or of the pause, that just ended.
+    pub elapsed_us: u64,
+    /// The part of `elapsed_us` observed waiting for the synchronous standby.
+    pub standby_us: u64,
+    pub bound_us: u64,
+    /// Only the later stop of `OPS-21`.
+    pub later_stop: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryResponse {
+    pub decision: RetryDecision,
+    pub spent_us: u64,
+}
+
 fn push_var_nat(out: &mut Vec<u8>, value: &BigNat) -> Result<(), Error> {
     let bytes = value.as_be_bytes();
     let len = u16::try_from(bytes.len()).map_err(|_| Error::Bounds)?;
@@ -466,6 +511,38 @@ pub fn decode_runway_derive(buf: &[u8]) -> Result<RunwayDeriveResponse, Error> {
         abort_date: (verdict_flags & 0x01) != 0,
         routed: (verdict_flags & 0x02) != 0,
     })
+}
+
+pub fn encode_retry(req: &RetryRequest) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40);
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&[
+        WIRE_VERSION,
+        OP_RETRY_DECIDE,
+        req.class as u8,
+        u8::from(req.later_stop),
+    ]);
+    for value in [req.spent_us, req.elapsed_us, req.standby_us, req.bound_us] {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+    out
+}
+
+pub fn decode_retry(buf: &[u8]) -> Result<RetryResponse, Error> {
+    check_response_header(buf)?;
+    let mut pos = MIN_FRAME_BYTES;
+    let decision = match read_u8(buf, &mut pos)? {
+        0x00 => RetryDecision::RepeatNow,
+        0x01 => RetryDecision::RepeatAfterPause,
+        0x02 => RetryDecision::Landed,
+        0x03 => RetryDecision::Exit,
+        _ => return Err(Error::UnexpectedResponse),
+    };
+    let spent_us = read_u64(buf, &mut pos)?;
+    if pos != buf.len() {
+        return Err(Error::UnexpectedResponse);
+    }
+    Ok(RetryResponse { decision, spent_us })
 }
 
 pub fn encode_meter_stream(req: &MeterStreamRequest) -> Result<Vec<u8>, Error> {

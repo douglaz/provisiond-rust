@@ -1,5 +1,5 @@
 """Extract the closed lists of the pinned specification that the routing table and the answers are
-compared with (CNF-149, CNF-151, CNF-248).
+compared with (CNF-149, CNF-151, CNF-248), and the examples of the wire contract (CNF-176).
 
 usage: pinned_surface.py SPECIFICATION [--write]
 
@@ -8,6 +8,7 @@ tools/pinned_surface.json. The gate has no such checkout: the tests compare the 
 hashes with spec-lock.json, so a moved pin fails them until this is run again.
 """
 
+import contextlib
 import hashlib
 import json
 import re
@@ -54,6 +55,12 @@ def extract(spec):
     variants = {json.loads(body)["strategy"]: json.loads(body)["source"]["type"]
                 for body in re.findall(r"```json\n(.*?)```", install, re.S)}
     variants.update(re.findall(r"^- `(\w+)`(?: \([^)]*\))?: `source\.type`(?: is)? `(\w+)`", install, re.M))
+    # WIR-37: a fenced example is a whole body. One in a sentence is, where it is JSON at all: some state a shape.
+    examples = [body.strip() for body in re.findall(r"^```json\n(.*?)^```", wire, re.S | re.M)]
+    for body in re.findall(r"`(\{[^`]+\})`", re.sub(r"^```.*?^```", "", wire, flags=re.S | re.M)):
+        with contextlib.suppress(ValueError):
+            json.loads(body)
+            examples.append(body)
     return {
         "sources": {name: hashlib.sha256((spec / name).read_bytes()).hexdigest() for name in SOURCES},
         "surface": surface,
@@ -63,6 +70,7 @@ def extract(spec):
         "resolutions": [[words(kinds), words(forms)] for kinds, forms in (created, acting)],
         "install_pairs": sorted([list(pair) for pair in pairs]),
         "install_variants": sorted([list(pair) for pair in variants.items()]),
+        "examples": list(dict.fromkeys(examples)),
     }
 
 

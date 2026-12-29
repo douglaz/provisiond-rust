@@ -58,9 +58,13 @@ RATE_WINDOW = {"CNF-99", "CNF-218", "CNF-308", "CNF-319"}
 CREDENTIAL_BOUNDARY = {f"CNF-{n}" for n in (58, 60, 61, 71, 72, 73, 81, 102, 104, 142, 151, 153, 157, 173)}
 COVER_AND_OFFERS = {f"CNF-{n}" for n in (92, 101, 126, 134, 219, 282)}
 REGTEST_DEPOSITS = {"CNF-118", "CNF-120", "CNF-121", "CNF-122", "CNF-127", "CNF-128", "CNF-129", "CNF-254"}
-ADDED_WHOLE = {"CNF-390"}  # added since the sort
+FIFTH_BATCH = {f"CNF-{n}" for n in (
+    1, 2, 8, 10, 11, 14, 15, 19, 23, 27, 78, 79, 85, 86, 90, 91, 97, 125, 130, 155, 166, 169, 174, 176, 179, 189, 197,
+    237, 242, 247, 274, 286, 292, 324, 325, 343,
+)}
+ADDED_WHOLE = {"CNF-377", "CNF-390"}  # added since the sort
 PRICE_AND_CHECK_AGES = {"CNF-139"} | ADDED_WHOLE
-SCENARIO_COUNT = 90
+SCENARIO_COUNT = 116
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -586,18 +590,18 @@ class RepoCase(unittest.TestCase):
         self.catalog.write_text(json.dumps({**json.loads(self.catalog.read_text()), **changes}))
 
     def make_added_whole(self) -> None:
-        """The map now says CNF-377 is demonstrated and links evidence, and the catalog marks it whole."""
+        """The map now says CNF-378 is demonstrated and links evidence, and the catalog marks it whole."""
         path = self.root / ec.CONFORMANCE_MAP
         lines = path.read_text().split("\n")
         for number, line in enumerate(lines):
-            if line.startswith("|") and "CNF-377" in line.split("|")[1] and line.endswith("| implemented |"):
+            if line.startswith("|") and "CNF-378" in line.split("|")[1] and line.endswith("| implemented |"):
                 cells = line.removesuffix("| implemented |").rstrip("| ")
                 lines[number] = f"{cells} [run](../evidence/w3-final-core.json) | demonstrated |"
         path.write_text("\n".join(lines))
         scenario = self.scenario("pay_first_and_spend_ceilings")
-        claim = next(c for c in scenario["partial_claims"] if c["id"] == "CNF-377")
-        self.edit_catalog(whole_items=[{"id": "CNF-377", "arms": [
-            {"requirement": "CNF-377", "map_arm": claim["map_arm"], "scenario": scenario["id"],
+        claim = next(c for c in scenario["partial_claims"] if c["id"] == "CNF-378")
+        self.edit_catalog(whole_items=[{"id": "CNF-378", "arms": [
+            {"requirement": "CNF-378", "map_arm": claim["map_arm"], "scenario": scenario["id"],
              "witnesses": claim["witnesses"]}]}])
         self.head = commit(self.root)
 
@@ -607,12 +611,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 89, "partial": 91, "partial_named": 36,
-            "partial_cited": 55, "unrecorded": 24, "added_since_sort_total": 13, "added_since_sort_demonstrated": 1,
-            "added_since_sort_partial": 10, "added_since_sort_unrecorded": 2,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 125, "partial": 73, "partial_named": 38,
+            "partial_cited": 35, "unrecorded": 6, "added_since_sort_total": 13, "added_since_sort_demonstrated": 2,
+            "added_since_sort_partial": 9, "added_since_sort_unrecorded": 2,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 180, "partial_named": 125,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 198, "partial_named": 163,
             "added_since_sort_demonstrated": 0, "added_since_sort_partial": 11,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
@@ -705,7 +709,7 @@ class RealRepository(unittest.TestCase):
         self.assertEqual(set(scenarios.whole_items),
                          FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS | PERIODIC_METERING | FOURTH_BATCH |
                          RATE_WINDOW | CREDENTIAL_BOUNDARY | COVER_AND_OFFERS | REGTEST_DEPOSITS |
-                         PRICE_AND_CHECK_AGES)
+                         PRICE_AND_CHECK_AGES | FIFTH_BATCH)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
@@ -1699,7 +1703,7 @@ class Accounting(RepoCase):
                  f"a recorded run shows some of it | {named - 1} |"),
                 (ec.OPEN_ITEMS, "the map says that of\nnone.", "the map says that of\n2."),
                 (ec.OPEN_ITEMS, "## The 204 required first", "## The 205 required first"),
-                (ec.OPEN_ITEMS, "CNF-1, CNF-2, CNF-10,", "CNF-1, CNF-2,")):
+                (ec.OPEN_ITEMS, "CNF-16, CNF-20, CNF-54,", "CNF-16, CNF-20,")):
             with self.subTest(new):
                 text = (self.root / name).read_text()
                 edit(self.root / name, old, new)
@@ -1721,8 +1725,8 @@ class Accounting(RepoCase):
                 ("That leaves 204 to be", "That leaves 213 to be", "count_mismatch"),
                 ("\n49 that may wait", "\n40 that may wait", "count_mismatch"),
                 # A waiting item cannot also be required, and a split one must be.
-                ("CNF-1, CNF-2, CNF-10,", "CNF-1, CNF-65, CNF-10,", "duplicate_cnf"),
-                ("CNF-15, CNF-16,", "CNF-15, CNF-9999,", "status_drift"),
+                ("CNF-16, CNF-20, CNF-54,", "CNF-16, CNF-65, CNF-54,", "duplicate_cnf"),
+                ("CNF-16, CNF-20, CNF-54,", "CNF-9999, CNF-20, CNF-54,", "status_drift"),
                 (row["CNF-16"], row["CNF-16"].replace("CNF-16]", "CNF-65]"), "duplicate_cnf"),
                 (row["CNF-16"], row["CNF-16"].replace("The rescue password", ""), "parse_error")):
             with self.subTest(new=new, code=code):
@@ -1733,12 +1737,12 @@ class Accounting(RepoCase):
     def test_status_drift_from_the_map_is_reported(self) -> None:
         open_items = self.root / ec.OPEN_ITEMS
         text = open_items.read_text()
-        # CNF-8 is promoted to named and CNF-55 is demoted to cited-only in this fixture.
-        edit(open_items, "CNF-55, CNF-56,", "CNF-8, CNF-56,")
-        edit(open_items, "\nCNF-8, CNF-23,", "\nCNF-55, CNF-23,")
-        self.assertIn("CNF-8:", self.refused("status_drift", self.compile))
+        # CNF-29 is promoted to named and CNF-55 is demoted to cited-only in this fixture.
+        edit(open_items, "CNF-55, CNF-56,", "CNF-29, CNF-56,")
+        edit(open_items, "\nCNF-29, CNF-34,", "\nCNF-55, CNF-34,")
+        self.assertIn("CNF-29:", self.refused("status_drift", self.compile))
         open_items.write_text(text)
-        edit(open_items, "\nCNF-8, CNF-23,", "\nCNF-56, CNF-23,")
+        edit(open_items, "\nCNF-29, CNF-34,", "\nCNF-56, CNF-34,")
         self.refused("duplicate_cnf", self.compile)
         open_items.write_text(text)
         # The state in the map is the map's: a run cannot change it.
@@ -1806,7 +1810,7 @@ class Accounting(RepoCase):
         path.write_text(text.replace(known, other))
         self.assertEqual(self.check()[2].count("error["), 1)
         sample = next(line for line in text.splitlines() if line.startswith("| CNF-22 |"))
-        ranged = sample.replace("| CNF-22 |", "| CNF-10–11/23 |", 1)
+        ranged = sample.replace("| CNF-22 |", "| CNF-63–64/69 |", 1)
         path.write_text(f"{text.rstrip()}\n{ranged}\n{ranged}\n")
         self.assertEqual(self.check()[2].count("error[status_drift]"), 3)
         path.write_text(text)
@@ -1832,13 +1836,13 @@ class Accounting(RepoCase):
         path = self.root / ec.CONFORMANCE_MAP
         original = path.read_text()
         sample = next(line for line in original.splitlines() if line.startswith("| CNF-22 |"))
-        ranged = sample.replace("| CNF-22 |", "| CNF-10–11/23 |", 1)
+        ranged = sample.replace("| CNF-22 |", "| CNF-63–64/69 |", 1)
         path.write_text(f"{original.rstrip()}\n{ranged}\n")
         universe = ec.load_universe(self.root)
-        for cid in ("CNF-10", "CNF-11", "CNF-23"):
-            self.assertEqual(universe.rows_for(cid)[-1].requirement, "CNF-10–11/23")
+        for cid in ("CNF-63", "CNF-64", "CNF-69"):
+            self.assertEqual(universe.rows_for(cid)[-1].requirement, "CNF-63–64/69")
         self.assertEqual({finding.subject for finding in universe.map_drift},
-                         ec.EXISTING_MAP_DRIFT.keys() | {"CNF-10", "CNF-11", "CNF-23"})
+                         ec.EXISTING_MAP_DRIFT.keys() | {"CNF-63", "CNF-64", "CNF-69"})
 
     def test_malformed_map_status_and_broken_evidence_link_are_refused(self) -> None:
         path = self.root / ec.CONFORMANCE_MAP
@@ -3450,10 +3454,10 @@ class Regeneration(RepoCase):
         gate = self.docs()[ec.LAUNCH_GATE]
         # One open item gets a claim too: the map names it as implemented, and a run shows an arm.
         path = self.root / ec.CONFORMANCE_MAP
-        edit(path, "| CNF-310 (subset) |", "| CNF-1, CNF-310 (subset) |")
+        edit(path, "| CNF-310 (subset) |", "| CNF-20, CNF-310 (subset) |")
         scenario = self.scenario(BILLING)
         claim = next(c for c in scenario["partial_claims"] if c["id"] == "CNF-310")
-        self.edit_scenario(BILLING, partial_claims=[*scenario["partial_claims"], {**claim, "id": "CNF-1"}])
+        self.edit_scenario(BILLING, partial_claims=[*scenario["partial_claims"], {**claim, "id": "CNF-20"}])
         self.head = commit(self.root)
         manifest = self.manifest(self.entry(BILLING))
         status, _, err = self.cli("regenerate", "--manifest", manifest, "--check")
@@ -3474,8 +3478,8 @@ class Regeneration(RepoCase):
         self.assertEqual(after[ec.LAUNCH_GATE], gate)
         for options in ({"manifest": manifest}, {}):
             compiled = self.compile(**options)
-            self.assertTrue({"CNF-1", "CNF-310"} <= set(compiled["required_first"]["partial_named"]))
-            self.assertFalse({"CNF-1", "CNF-310"} & {
+            self.assertTrue({"CNF-20", "CNF-310"} <= set(compiled["required_first"]["partial_named"]))
+            self.assertFalse({"CNF-20", "CNF-310"} & {
                 *compiled["required_first"]["partial_cited"], *compiled["required_first"]["unrecorded"]})
             self.assertIn("CNF-385", compiled["added_since_sort"]["partial"])
             self.assertEqual(compiled["counts"], compiled["documented_counts"])
@@ -3516,14 +3520,14 @@ class Regeneration(RepoCase):
         self.assertEqual(self.docs()[ec.LAUNCH_GATE], before[ec.LAUNCH_GATE])
         # When the map says demonstrated, a partial run writes that state, and still counts as partial.
         self.make_added_whole()
-        manifest = self.manifest(self.entry("pay_first_and_spend_ceilings", claims=["CNF-377"]))
+        manifest = self.manifest(self.entry("pay_first_and_spend_ceilings", claims=["CNF-378"]))
         self.edit_catalog(whole_items=[])
         self.head = commit(self.root)
-        manifest = self.manifest(self.entry("pay_first_and_spend_ceilings", claims=["CNF-377"]))
+        manifest = self.manifest(self.entry("pay_first_and_spend_ceilings", claims=["CNF-378"]))
         self.assertEqual(self.cli("regenerate", "--write", "--manifest", manifest)[::2], (0, ""))
         universe = ec.load_universe(self.root)
-        self.assertEqual((universe.added["CNF-377"], universe.added_states["CNF-377"]), ("demonstrated", "partial"))
-        self.assertEqual(universe.added_shown, ("CNF-377", "CNF-385", "CNF-387"))
+        self.assertEqual((universe.added["CNF-378"], universe.added_states["CNF-378"]), ("demonstrated", "partial"))
+        self.assertEqual(universe.added_shown, ("CNF-378", "CNF-385", "CNF-387"))
         self.assertIn("and 13 of the 13 added since", self.docs()[ec.LAUNCH_GATE])
         self.assertEqual(self.compile(manifest)["counts"], self.compile()["counts"])
 
@@ -3574,13 +3578,13 @@ class Regeneration(RepoCase):
 
     def test_whole_run_of_an_added_item_updates_its_state_and_the_gate(self) -> None:
         self.make_added_whole()
-        self.assertIn("CNF-377: implemented", self.check()[2])
+        self.assertIn("CNF-378: implemented", self.check()[2])
         manifest = self.manifest(self.entry("pay_first_and_spend_ceilings"))
         self.assertEqual(self.cli("regenerate", "--manifest", manifest, "--write")[::2], (0, ""))
         after = self.docs()
-        self.assertRegex(after[ec.OPEN_ITEMS], r"(?m)^\| \[CNF-377\]\(.* \| demonstrated \|$")
+        self.assertRegex(after[ec.OPEN_ITEMS], r"(?m)^\| \[CNF-378\]\(.* \| demonstrated \|$")
         self.assertIn("204 of the 204 required first, and 12 of the 13 added since", after[ec.LAUNCH_GATE])
-        self.assertEqual(self.compile(manifest)["added_since_sort"]["demonstrated"], ["CNF-377"])
+        self.assertEqual(self.compile(manifest)["added_since_sort"]["demonstrated"], ["CNF-378"])
 
     def test_regenerate_refuses_without_a_valid_run(self) -> None:
         self.make_whole()

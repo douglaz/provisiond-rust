@@ -10,8 +10,10 @@ import signal
 import socket
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from itertools import chain
+
+from gated_server import GatedServer
 
 
 def main():
@@ -138,7 +140,24 @@ def main():
         def log_message(self,*_):pass
         def do_GET(self):self.dispatch()
         def do_POST(self):self.dispatch()
+        def handle(self):
+            # CNF-322: once, the request for the named path is cut after its first byte.
+            cut=state.get('cut_request')
+            while cut and b'\r\n' not in (line:=self.connection.recv(4096,socket.MSG_PEEK)) and line:pass
+            if not cut or cut.encode() not in line.split(b' ')[1:2]:return super().handle()
+            state['cut_request']=None
+            record('request_cut',path=cut,received=len(self.connection.recv(1)))
         def reply(self,value,status=200):
+            # CNF-31b: no connection is taken after this reply, until the file is removed. A read of no
+            # operation, such as the periodic listing, does not count.
+            closing=state.get('close_after')
+            if closing and closing['path']==self.path and (self.operation or self.path=='/control'):
+                state['close_after']=None;closed=args.root/'closed';closed.touch()
+                record('connections_closed',**closing);self.server.close_gate(closing['kind'])
+                def reopen():
+                    while closed.exists():time.sleep(.002)
+                    self.server.open_gate()
+                threading.Thread(target=reopen,daemon=True).start()
             data=json.dumps(value).encode();started=time.monotonic_ns();delivered=None
             error=value.get('error') if self.path=='/order' and isinstance(value,dict) else None
             status=error.get('details',{}).get('status',400) if isinstance(error,dict) else status
@@ -156,6 +175,7 @@ def main():
             timing=current.timing=timings.get(self.request);current.durable=self.command!='GET'
             if timing is not None:timing.update(handler_ns=time.monotonic_ns(),method=self.command,path=self.path)
             body=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))) or b'{}')
+            self.operation=(body or {}).get('operation')  # The body of a rail's read is null.
             if self.path=='/control':
                 if 'late_read' in body and body['late_read'] is not None and (body['late_read'].get('point') not in ('receive','journal','reply')
                         or not isinstance(body['late_read'].get('path'),str) or not isinstance(body['late_read'].get('seconds'),(int,float))):
@@ -188,7 +208,8 @@ def main():
                     if args.kind == 'rail' and 'holdings' in body:
                         state['holdings'] = body['holdings']
                     for setting in ('cancel_refused', 'holdings_delay', 'direct_read_fault', 'key_lists_remaining', 'key_list_fault',
-                                    'unreachable_account', 'enumeration_delay', 'refused_accounts'):
+                                    'unreachable_account', 'enumeration_delay', 'refused_accounts',
+                                    'close_after', 'cut_request', 'refuse'):
                         if setting in body:
                             state[setting] = body[setting]
                     if 'offers' in body:state['offers']=body['offers']
@@ -292,7 +313,7 @@ def main():
                 self.reply({} if invalid else [e['value'] for e in rows]);return
             operation=body.get('operation')
             identity=dict(command=operation,account=body.get('account'),correlator=body.get('correlator'),path=self.path,resolution=body.get('resolution',False))
-            if self.path=='/search' and identity['resolution']:identity['channel']=body.get('channel')
+            if self.path=='/search' and (identity['resolution'] or state['evidence'].get(operation,{}).get('settling')):identity['channel']=body.get('channel')
             with late_lock:
                 armed=state.get('late_read')
                 if armed and armed['path']==self.path and armed.get('operation',operation)==operation:state['late_read']=None
@@ -346,6 +367,11 @@ def main():
             if fault and body.get('account')==fault['account'] and self.path==fault['path'] and ('operation' not in fault or operation==fault['operation']):
                 record('authentication_rejected',**identity)
                 self.reply({'error':{'kind':'authentication','message':'controlled credential rejection','retryable':False,'details':{'accepted':False,'status':401}}});return
+            # CNF-31b, CNF-323: until it is cleared, each request of an operation for the path gets this error.
+            refuse=state.get('refuse')
+            if refuse and refuse['path']==self.path and operation:
+                record('request_refused',error=refuse['error'],**identity)
+                self.reply({'error':refuse['error']});return
             if self.path=='/enumerate':
                 delay=state.get('enumeration_delay')
                 if delay and delay['account']==body['account']:time.sleep(delay['seconds'])
@@ -466,7 +492,7 @@ def main():
                 return
             if self.path=='/search':
                 record('read_only',**identity)
-                if body.get('resolution') and proof:
+                if proof and (body.get('resolution') or proof.get('settling')):
                     search=proof.get('search','normal')
                     if search=='failed' or proof.get('failed_channel')==body['channel']:
                         record('resolution_search_failed',**identity)
@@ -530,7 +556,7 @@ def main():
                 if direct_fault in ('rate_limited', 0):
                     record('direct_read_refused',external_id=body.get('external_id'),**identity)
                     self.reply({'error':{'kind':'rate_limited','message':'controlled read throttle','retryable':True,'details':{'accepted':None,'retry_after_ms':1000}}});return
-                if body.get('resolution') and self.path=='/get' and proof.get('direct'):
+                if proof.get('direct') and self.path=='/get' and (body.get('resolution') or proof.get('settling')):
                     record('resolution_direct_activated',direct=proof['direct'],**identity)
                     if proof['direct']=='failed':
                         self.reply({'error':{'kind':'network','message':'controlled read failure','retryable':True,'details':{'accepted':None}}});return
@@ -567,7 +593,7 @@ def main():
                 if self.reply(reply):record('delete_response_returned',gone=reply.get('gone',False),**identity)
                 return
             self.reply({'error':{'kind':'unsupported','message':'test route unsupported','retryable':False,'details':{'accepted':False}}})
-    class Server(ThreadingHTTPServer):
+    class Server(GatedServer):
         def process_request(self,request,client_address):
             timings[request]=dict(accepted_ns=time.monotonic_ns(),accepted_unix_ns=time.time_ns(),journal=[],reply=[])
             super().process_request(request,client_address)

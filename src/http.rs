@@ -6,7 +6,7 @@ use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::{
     collections::BTreeMap,
     io::{Error, ErrorKind},
@@ -269,10 +269,11 @@ pub async fn call(
     body: &Value,
     bound: Duration,
 ) -> Result<Value> {
-    let (_, body) = call_with_status(address, method, path, body, bound, None).await?;
+    let (_, body) = call_with_status(address, method, path, body, bound, None, &mut false).await?;
     Ok(body)
 }
 
+/// `sent` is set once a byte of the request may have been handed to the connection (PRV-5).
 pub(crate) async fn call_with_status(
     address: SocketAddr,
     method: &str,
@@ -280,12 +281,14 @@ pub(crate) async fn call_with_status(
     body: &Value,
     bound: Duration,
     on_accepted: StatusObserver<'_>,
+    sent: &mut bool,
 ) -> Result<(u16, Value)> {
     ensure!(address.ip().is_loopback(), "simulator must use loopback");
     tokio::time::timeout(bound, async {
         let mut stream = TcpStream::connect(address).await?;
         let body = body.to_string();
         let request = format!("{method} {path} HTTP/1.1\r\nHost: simulator\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        *sent = true;
         stream.write_all(request.as_bytes()).await?;
         let mut bytes = Vec::new();
         let mut reader = BufReader::new(stream.take(2_097_153));
@@ -311,6 +314,7 @@ pub(crate) async fn call_with_status(
 
 pub(crate) struct ProviderReply {
     pub status: Option<u16>,
+    /// Whether a byte of the request may have been handed to the connection.
     pub sent: bool,
     pub body: std::io::Result<Vec<u8>>,
 }
@@ -330,12 +334,34 @@ pub async fn call_node(
     let reply = call_provider(endpoint, &request, deadline, false, None).await;
     let bytes = reply.body.context("payment node call")?;
     let value = if reply.status == Some(200) {
-        serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("the payment node's answer is not JSON"))?
+        exact(&bytes).map_err(|_| anyhow::anyhow!("the payment node's answer is not JSON"))?
     } else {
         Value::Null
     };
     Ok((reply.status, value))
+}
+
+/// LDG-1: the value, with each number that is no integer as the text that the node wrote.
+pub fn exact(bytes: &[u8]) -> serde_json::Result<Value> {
+    // The first parse refuses what is nested too deep to walk.
+    serde_json::from_slice::<Value>(bytes)?;
+    exact_value(serde_json::from_slice(bytes)?)
+}
+
+fn exact_value(raw: &RawValue) -> serde_json::Result<Value> {
+    let text = raw.get();
+    match text.as_bytes()[0] {
+        b'{' => serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(text)?
+            .into_iter()
+            .map(|(name, raw)| Ok((name, exact_value(&raw)?)))
+            .collect(),
+        b'[' => serde_json::from_str::<Vec<Box<RawValue>>>(text)?
+            .iter()
+            .map(|raw| exact_value(raw))
+            .collect(),
+        b'-' | b'0'..=b'9' if text.contains(['.', 'e', 'E']) => Ok(text.into()),
+        _ => serde_json::from_str(text),
+    }
 }
 
 fn node_request(
@@ -535,14 +561,14 @@ async fn exchange(
             let written = poll_fn(|cx| {
                 // PRV-5: readiness can resume after the timer has expired.
                 check_deadline(deadline)?;
+                // With TLS, a write can fail after part of its record reached the connection.
+                *sent = true;
                 Pin::new(&mut stream).poll_write(cx, remaining)
             })
             .await?;
             if written == 0 {
                 return Err(Error::from(ErrorKind::WriteZero));
             }
-            // With TLS, bytes accepted by the stream can reach the peer on flush.
-            *sent = true;
             remaining = &remaining[written..];
         }
     }

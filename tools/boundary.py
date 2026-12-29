@@ -25,7 +25,7 @@ TOKEN = re.compile(r'''
 # The layer of each file: the longest matching prefix decides. A new top-level file needs a line here.
 LAYERS = {
     'address.rs': 'core', 'alarm.rs': 'core', 'environment.rs': 'core', 'local.rs': 'core',
-    'pricing.rs': 'core', 'terms.rs': 'core', 'wire.rs': 'core', 'lib.rs': 'root', 'http.rs': 'http',
+    'pricing.rs': 'core', 'retry.rs': 'core', 'terms.rs': 'core', 'wire.rs': 'core', 'lib.rs': 'root', 'http.rs': 'http',
     'store/': 'store', 'entry.rs': 'entry', 'ledger.rs': 'ledger', 'ledger/': 'ledger',
     'engine.rs': 'engine', 'engine/': 'engine', 'engine/provider.rs': 'provider',
     'engine/provider/': 'provider', 'api/': 'api', 'bin/api.rs': 'program', 'bin/engine.rs': 'program',

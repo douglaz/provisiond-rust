@@ -19,6 +19,18 @@ impl RateFeed {
             .collect::<Result<_>>()?;
         Ok(Self { settings, sources })
     }
+    /// OVR-19, PRV-13b: no start with an account whose billing currency has no stated haircut. A
+    /// pay-first account converts at its own rate, whose haircut is zero (D-109).
+    pub fn covers(&self, dispatcher: &Dispatcher) -> Result<()> {
+        for (account, descriptor) in &dispatcher.catalog {
+            if !crate::pricing::pay_first(descriptor)
+                && let Some(code) = descriptor["currency"].as_str()
+            {
+                self.settings.covers(account, code)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Engine {

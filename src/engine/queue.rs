@@ -289,7 +289,10 @@ impl Transaction {
         &mut self,
         creates: Option<&[String]>,
     ) -> Result<Option<(Claim, String)>> {
-        let rows=self.rows("SELECT o.id::text FROM provisiond.operations o WHERE status='queued' AND kind NOT IN ('install','rescue_inventory','suspend_tenant') AND available_at<=clock_timestamp() AND (kind<>'create' OR $1::text[] IS NULL OR provider_account=ANY($1)) AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_waiting_parents p JOIN provisiond.recovery_incidents r ON r.id=p.incident_id WHERE p.operation_id=o.id AND p.disposition IS NULL AND r.closed_at IS NULL) ORDER BY available_at,created_at,id FOR UPDATE OF o SKIP LOCKED LIMIT 1",&[&creates]).await?;
+        // LDG-35, OPS-41: one tenant's cancellations are decided in turn. Each decision takes the tenant's
+        // lock, and a waiting one is asked again every second, so together they would time out on it. A
+        // fence ends the turn: from there on the attempt only waits for the provider.
+        let rows=self.rows("SELECT o.id::text FROM provisiond.operations o WHERE status='queued' AND kind NOT IN ('install','rescue_inventory','suspend_tenant') AND available_at<=clock_timestamp() AND (kind<>'create' OR $1::text[] IS NULL OR provider_account=ANY($1)) AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_waiting_parents p JOIN provisiond.recovery_incidents r ON r.id=p.incident_id WHERE p.operation_id=o.id AND p.disposition IS NULL AND r.closed_at IS NULL) AND (kind<>'delete' OR episode_id IS NULL OR NOT EXISTS(SELECT 1 FROM provisiond.operations d JOIN provisiond.machines m ON m.id=d.machine_id WHERE d.status='running' AND d.kind='delete' AND d.episode_id IS NOT NULL AND d.tenant_id=o.tenant_id AND m.destroy_committed IS DISTINCT FROM d.episode_id)) ORDER BY available_at,created_at,id FOR UPDATE OF o SKIP LOCKED LIMIT 1",&[&creates]).await?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };

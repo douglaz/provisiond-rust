@@ -18,7 +18,7 @@ BALANCE_READ = "jsonb_build_object('balance_sats'"
 
 # LDG-61: most cases state no source and set the rate through the harness's input (rate_fixture.sql).
 RATES=dict(sources=[],staleness_seconds=3600,deviation_band_bps=500,cadence_seconds=300,
- currencies=dict(USD=dict(window_seconds=86400,quorum=3,minor_scale=2,haircut_bps=0)))
+ currencies=dict.fromkeys(('USD','EUR'),dict(window_seconds=86400,quorum=3,minor_scale=2,haircut_bps=0)))
 PARAMETERS=dict(activation_sats=100,deposit_seconds=3600,finality_seconds=600,tenant_seconds=10800,
  pending_limit=64,admission_delay_ms=50,admission_validity_seconds=60,admission_capacity=256,
  source_concurrency=2,rate_interval_ms=1000,read_limit=1000,write_limit=1000,created_limit=100,

@@ -95,7 +95,10 @@ mutation, not an ancillary request. Unknown acceptance retains the mutating requ
 failure kind. This Boolean records known acceptance; `redirectUnknown` records a 3xx with null
 acceptance.
 `beforeStep9` records the worker's position: `OPS-11` says "before any step-9 request
-(before any per-order key upload or order request)". It reads no stored column or marker. -/
+(before any per-order key upload or order request)". It reads no stored column or marker.
+`neverSent` is the driver's `details.never_sent: true`, which `PRV-5` defines as "no byte of the
+operation's mutating request was sent". `accepted = false` is no such statement: here it also stands
+for unknown acceptance. -/
 structure Failure where
   kind          : ErrorKind
   cutOff        : Bool
@@ -103,6 +106,7 @@ structure Failure where
   goalStateHeld : Bool
   accepted      : Bool
   beforeStep9   : Bool
+  neverSent     : Bool
   deriving DecidableEq, Repr
 
 /-- `OPS-45`'s two markers: `write_started_at` set, and "no rescue session was opened or the one
@@ -123,19 +127,29 @@ disk is untouched and no rescue session was left open" (2026-09-02), and the las
 `acceptanceRule`:
 `ADR-0035`, "A failure of an operation whose mutating request the provider accepted is ambiguous,
 whatever its kind" (2026-10-08). `preStep9Rule`: the create row's "MUST settle `failed`,
-whatever its kind" before any step-9 request (2026-10-18). -/
+whatever its kind" before any step-9 request (2026-10-18). `statedUnsent`: `OPS-11`, "The engine
+MUST NOT infer the statement from the error kind, the time spent or `details.accepted: false`"
+(2026-12-28); without it the classification reads "not known accepted" as "never sent". -/
 structure Rules where
   goalStateRow : Bool
   markerRule   : Bool
   acceptanceRule : Bool
   preStep9Rule : Bool
+  statedUnsent : Bool
   deriving DecidableEq, Repr
 
 /-- `OPS-11` as it stands: every amendment rule present. -/
 @[req "OPS-11"]
-def currentRules : Rules := { goalStateRow := true, markerRule := true, acceptanceRule := true, preStep9Rule := true }
+def currentRules : Rules := { goalStateRow := true, markerRule := true, acceptanceRule := true, preStep9Rule := true, statedUnsent := true }
 
-/-- `OPS-11`: "A failure is **ambiguous** when" the kind is `network`, `timeout` or `internal`;
+/-- `ADR-0065`: whether a failure counts as a request that never left. The rule reads the driver's
+statement; the refuted variant infers it from missing acceptance. -/
+@[req "OPS-11"]
+def neverLeft (r : Rules) (f : Failure) : Bool :=
+  if r.statedUnsent then f.neverSent else !f.accepted
+
+/-- `OPS-11`: "A failure is **ambiguous** when" the kind is `network`, `timeout` or `internal`,
+the first two "unless the request never left";
 `conflict` from a mid-flight cut-off; `provider` with a 5xx or no recorded status; a mutating
 request with a 3xx and unknown acceptance; or "the operation's mutating request was accepted by
 the provider". `acceptanceRule` restores the
@@ -146,7 +160,8 @@ def ambiguous (r : Rules) (f : Failure) : Bool :=
   (r.acceptanceRule && f.accepted) ||
     (!f.kind.admissionOnly && f.upstream == .redirectUnknown) ||
     match f.kind with
-  | .network | .timeout | .internal => true
+  | .network | .timeout => !neverLeft r f
+  | .internal => true
   | .conflict => f.cutOff
   | .provider => f.upstream == .status5xx || f.upstream == .unrecorded
   | .invalidRequest | .notFound | .unsupported | .authentication | .rateLimited | .integrity
@@ -214,24 +229,24 @@ per-order key upload or order request) MUST settle `failed`, whatever its kind."
 of the step-9 mutation excludes this case; every other failure fact and marker is arbitrary. -/
 @[req "OPS-11"]
 theorem create_before_step9_failed :
-    ∀ (goal marker accept : Bool) (e : ErrorKind) (c : Bool) (u : Upstream) (g w x : Bool),
-      classify ⟨goal, marker, accept, true⟩ .createMachine ⟨e, c, u, g, false, true⟩
-        ⟨w, x⟩ = some .failed := by decide
+    ∀ (goal marker accept stated : Bool) (e : ErrorKind) (c : Bool) (u : Upstream) (g n w x : Bool),
+      classify ⟨goal, marker, accept, true, stated⟩ .createMachine ⟨e, c, u, g, false, true, n⟩
+        ⟨w, x⟩ = some .failed := by intros; rfl
 
 /-- `OPS-11`'s create row from step 9 onward: "`needs_reconciliation` if the failure is
 *ambiguous*, otherwise `failed`". The other amendment switches are arbitrary. -/
 @[req "OPS-11"]
-theorem create_after_step9_mutation_row (goal marker accept : Bool) (f : Failure) (m : Markers) :
-    classify ⟨goal, marker, accept, true⟩ .createMachine { f with beforeStep9 := false } m =
-      some (mutationRow ⟨goal, marker, accept, true⟩ f) := rfl
+theorem create_after_step9_mutation_row (goal marker accept stated : Bool) (f : Failure) (m : Markers) :
+    classify ⟨goal, marker, accept, true, stated⟩ .createMachine { f with beforeStep9 := false } m =
+      some (mutationRow ⟨goal, marker, accept, true, stated⟩ f) := rfl
 
 /-- The `OPS-11` boundary "before any step-9 request" belongs only to create: changing that
 fact leaves every other kind's arm unchanged. -/
 @[req "OPS-11"]
-theorem before_step9_other_kinds (goal marker accept : Bool) (k : Kind) (f : Failure)
+theorem before_step9_other_kinds (goal marker accept stated : Bool) (k : Kind) (f : Failure)
     (m : Markers) (h : k ≠ .createMachine) :
-    classify ⟨goal, marker, accept, true⟩ k { f with beforeStep9 := true } m =
-      classify ⟨goal, marker, accept, true⟩ k { f with beforeStep9 := false } m := by
+    classify ⟨goal, marker, accept, true, stated⟩ k { f with beforeStep9 := true } m =
+      classify ⟨goal, marker, accept, true, stated⟩ k { f with beforeStep9 := false } m := by
   cases k <;> first | contradiction | rfl
 
 /-- "Every kind in `DOM-17` MUST have a defined classification for every operation kind. There is
@@ -239,9 +254,11 @@ no implicit default": over every kind, failure and marker pair, the one row with
 the parent's. Decided over the whole domain. -/
 @[req "OPS-11"]
 theorem classify_total :
-    ∀ (k : Kind) (e : ErrorKind) (c : Bool) (u : Upstream) (g : Bool) (a b w x : Bool),
+    ∀ (k : Kind) (e : ErrorKind) (c : Bool) (u : Upstream) (g : Bool) (a b n w x : Bool),
       k ≠ .suspendTenant →
-        (classify currentRules k ⟨e, c, u, g, a, b⟩ ⟨w, x⟩).isSome = true := by decide
+        (classify currentRules k ⟨e, c, u, g, a, b, n⟩ ⟨w, x⟩).isSome = true := by
+  intro k e c u g a b n w x h
+  cases k <;> first | contradiction | rfl
 
 /-- The admission-only seven: "any pre-provider occurrence classifies deterministically as `failed`
 for every operation kind". Pre-provider means `accepted = false` and the markers clear —
@@ -249,9 +266,9 @@ nothing dispatched, no rescue opened; a worker or driver "MUST NOT" emit these k
 is not asked about them past that point. -/
 @[req "OPS-11"]
 theorem admission_only_failed :
-    ∀ (k : Kind) (e : ErrorKind) (c : Bool) (u : Upstream) (g b : Bool),
+    ∀ (k : Kind) (e : ErrorKind) (c : Bool) (u : Upstream) (g b n : Bool),
       e.admissionOnly = true → k ≠ .suspendTenant →
-        classify currentRules k ⟨e, c, u, g, false, b⟩ ⟨false, true⟩ = some .failed := by decide
+        classify currentRules k ⟨e, c, u, g, false, b, n⟩ ⟨false, true⟩ = some .failed := by decide
 
 /-- The kinds in `OPS-11`'s create row and last row. -/
 @[req "OPS-11"]
@@ -266,26 +283,56 @@ produce `succeeded`; this is not a claim that every accepted failure needs recon
 The other amendment switches remain arbitrary. -/
 @[req "OPS-11"]
 theorem accepted_never_failed :
-    ∀ (goal marker s : Bool) (k : Kind) (e : ErrorKind) (c : Bool) (u : Upstream)
-      (g b w x : Bool), k.lastRow = true →
-      classify ⟨goal, marker, true, s⟩ k ⟨e, c, u, g, true, b⟩ ⟨w, x⟩ ≠ some .failed := by decide +kernel
+    ∀ (goal marker s stated : Bool) (k : Kind) (e : ErrorKind) (c : Bool) (u : Upstream)
+      (g b n w x : Bool), k.lastRow = true →
+      classify ⟨goal, marker, true, s, stated⟩ k ⟨e, c, u, g, true, b, n⟩ ⟨w, x⟩ ≠ some .failed := by
+  intro goal marker s stated k e c u g b n w x h
+  cases k <;> simp_all [Kind.lastRow, classify, mutationRow, ambiguous] <;> split <;> simp
 
 /-- `OPS-11`'s last row: "any failure the worker records while `OPS-45`'s write-started marker
 is unset … MUST settle `failed`, whatever its kind", below the goal-state success rule. -/
 @[req "OPS-11"]
 theorem last_row_marker_unset_failed :
-    ∀ (k : Kind) (e : ErrorKind) (c : Bool) (u : Upstream) (b : Bool),
+    ∀ (k : Kind) (e : ErrorKind) (c : Bool) (u : Upstream) (b n : Bool),
       k.lastRow = true → k ≠ .createMachine →
-        classify currentRules k ⟨e, c, u, false, false, b⟩ ⟨false, true⟩ = some .failed := by decide
+        classify currentRules k ⟨e, c, u, false, false, b, n⟩ ⟨false, true⟩ = some .failed := by decide
 
 /-- `OPS-11`: "Otherwise `needs_reconciliation` if the failure is *ambiguous*, otherwise
 `failed`." Dispatched reverse-DNS without known acceptance, with a clean rescue marker. -/
 @[req "OPS-11"]
 theorem reverse_dns_dispatched_ambiguous_needs_reconciliation :
-    ∀ (e : ErrorKind) (c : Bool) (u : Upstream) (g b : Bool),
-      ambiguous currentRules ⟨e, c, u, g, false, b⟩ = true →
-        classify currentRules .reverseDns ⟨e, c, u, g, false, b⟩ ⟨true, true⟩ =
+    ∀ (e : ErrorKind) (c : Bool) (u : Upstream) (g b n : Bool),
+      ambiguous currentRules ⟨e, c, u, g, false, b, n⟩ = true →
+        classify currentRules .reverseDns ⟨e, c, u, g, false, b, n⟩ ⟨true, true⟩ =
           some .needsReconciliation := by decide
+
+/-- `ADR-0065`: on the create row and the last row, a `network` or `timeout` failure whose driver
+states that the request never left settles `failed`, whatever the markers, the boundary and the
+other switches. Known acceptance and a recorded redirect contradict the statement and are excluded.
+Its `retryable: true` is not modelled. -/
+@[req "OPS-11"]
+theorem never_sent_failed :
+    ∀ (goal marker accept s : Bool) (k : Kind) (e : ErrorKind) (c : Bool) (u : Upstream)
+      (g b w x : Bool), k.lastRow = true → e = .network ∨ e = .timeout → u ≠ .redirectUnknown →
+      classify ⟨goal, marker, accept, s, true⟩ k ⟨e, c, u, g, false, b, true⟩ ⟨w, x⟩ =
+        some .failed := by
+  intro goal marker accept s k e c u g b w x hk he hu
+  rcases he with rfl | rfl <;> cases k <;>
+    simp_all [Kind.lastRow, classify, goalState, mutationRow, ambiguous, neverLeft]
+
+/-- `OPS-11`: "The statement changes nothing else". Every other error kind and every kind of
+operation outside those two rows classifies the same with the statement and without it, and so does
+a mutation known to be accepted. -/
+@[req "OPS-11"]
+theorem statement_changes_nothing_else (r : Rules) (ha : r.acceptanceRule = true) (k : Kind)
+    (f : Failure) (m : Markers)
+    (h : k.lastRow = false ∨ (f.kind ≠ .network ∧ f.kind ≠ .timeout) ∨ f.accepted = true) :
+    classify r k { f with neverSent := true } m = classify r k { f with neverSent := false } m := by
+  rcases h with h | ⟨h1, h2⟩ | h
+  · cases k <;> first | rfl | simp [Kind.lastRow] at h
+  · obtain ⟨e, c, u, g, a, b, n⟩ := f
+    cases e <;> first | contradiction | rfl
+  · cases k <;> simp [classify, goalState, mutationRow, ambiguous, h, ha]
 
 /-- `refresh` "Always `failed`. It is read-only; a failure changed nothing." -/
 @[req "OPS-11"]
@@ -297,10 +344,10 @@ theorem refresh_always_failed (r : Rules) (f : Failure) (m : Markers) :
 kind at all is `needs_reconciliation`. -/
 @[req "OPS-11"]
 theorem install_marker_directions :
-    ∀ (e : ErrorKind) (c : Bool) (u : Upstream) (g : Bool) (a b : Bool),
+    ∀ (e : ErrorKind) (c : Bool) (u : Upstream) (g : Bool) (a b n : Bool),
       (installKindRow e = .needsReconciliation →
-        classify currentRules .install ⟨e, c, u, g, a, b⟩ ⟨true, true⟩ ≠ some .failed) ∧
-      classify currentRules .install ⟨e, c, u, g, a, b⟩ ⟨false, true⟩ ≠ some .needsReconciliation := by
+        classify currentRules .install ⟨e, c, u, g, a, b, n⟩ ⟨true, true⟩ ≠ some .failed) ∧
+      classify currentRules .install ⟨e, c, u, g, a, b, n⟩ ⟨false, true⟩ ≠ some .needsReconciliation := by
   decide
 
 /-- `pv-x8r`'s decision (2026-09-15): past the write-started marker with a clean rescue exit, the

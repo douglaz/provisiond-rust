@@ -70,6 +70,7 @@ def one_purchase(w,op):
 
 def positive(w):
     t,body,op,hold=lost(w,'reconcile-positive',search='normal')
+    lacking=json.dumps(snapshot(w,op))
     w.start_engine();hold.unlink()
     eventually(lambda:w.status(op)=='succeeded')
     w.stop_engine()
@@ -79,6 +80,13 @@ def positive(w):
     resource=next(e['value'] for e in external(w,op) if e['stage']=='resource_created')
     assert (resource['correlator'],result['machines'][0]['external_id'])==(
         result['operation']['correlator_value'],resource['external_id']), 'CNF-84 / OPS-29: exact match must attach the corresponding resource'
+    # CNF-90, PRV-27/32: nothing that the provider named was known before. The search went by the correlator alone.
+    assert resource['external_id'] not in lacking and 'provider_identifiers' not in lacking, lacking
+    # CNF-197, OPS-3: the sweep resolves without a claim. The number is that of the worker that is gone.
+    assert json.loads(lacking)['operation']['claim_number']==result['operation']['claim_number']==1
+    # CNF-85, OPS-28: from the lost reply to the settlement, the engine asked the provider for readings only.
+    journal=external(w,op);resolving=journal[next(i for i,e in enumerate(journal) if e['stage']=='reply_dropped')+1:]
+    assert resolving and {e['path'] for e in resolving if 'path' in e}<={'/search','/get','/constraints','/enumerate','/keys/list','/offers'},resolving
     assert result['commitment']['reserved_sats']==12
     assert result['machines'][0]['first_unit_debit_id'] is not None
     checkpoint(w,op,'independent exact search and direct present after real successor',resolution=result['operation']['resolution'])
@@ -131,9 +139,12 @@ def empty(w):
             if fee:
                 reply=resource
         proof(w,op,search='normal',direct='absent',resources=[reply])
-        eligible(w,op);w.start_engine();hold.unlink(missing_ok=True);w.wait_status(op,'failed');w.stop_engine()
+        eligible(w,op);w.start_engine();hold.unlink(missing_ok=True);eventually(lambda:w.status(op)!='needs_reconciliation');w.stop_engine()
         final=operation_state(w,op)
-        assert final['operation']['resolution']=='absent' and not final['ledger'] and final['machine'] is None
+        assert final['operation']['resolution']=='absent' and not final['ledger'] and final['machine'] is None,('PRV-43',final['operation']['resolution'],final['machine'])
+        # CNF-286, PRV-43: the order reads as delivered and the resource is gone, so nothing is attached or metered.
+        assert [(c['state'],c['machine_id']) for c in final['commitments']]==[('closed',None)] and not final['meter']
+        assert w.h.sql(f"SELECT count(*) FROM provisiond.machines WHERE external_id='{resource['external_id']}'")=='0'
         causes={d['cause'] for d in final['deficiencies']}
         assert causes==({'unrecoverable_setup_fee'} if fee else set())|({'unrecoverable_first_unit'} if unit else set()), (
             'LDG-39/67 only charges on the directly confirmed resource become deficiencies', causes)
@@ -235,8 +246,11 @@ def multiple(w):
     ref='duplicate-decision-'+op
     (w.h.root/ref).write_text(json.dumps(decision))
     body=dict(resolution='observed',external_id=kept,kept_duplicate=kept,operator_ref=ref)
+    # CNF-197, OPS-22: no engine runs, so no worker takes part in the operator's resolution.
+    assert w.engine is None
     operator(w,target+'/actions/resolve',body,'operator-keeps-duplicate')
     final=operation_state(w,op)
+    assert (final['operation']['status'],final['operation']['resolution'],final['operation']['claim_number'])==('succeeded','observed',result['operation']['claim_number'])
     assert final['machine']['external_id']==kept and final['operation']['resolution_evidence']==body, 'CNF-165: recorded choice must name the kept candidate and reference the rationale'
     w.h.event('duplicate_resolution_decision',operation=op,operator_ref=ref,decision=decision)
     one_purchase(w,op)
@@ -328,7 +342,7 @@ def human(w):
         body=dict(resolution=verb,operator_ref='opref-resolution')
         if verb=='observed':body.update(external_id=next(e['resource'] for e in external(w,op) if e['stage']=='resource_created'))
         path=f'/v1/operations/{op}/actions/resolve'
-        for bad in [dict(resolution='applied',operator_ref='opref-bad'),dict(body,unexpected=True),dict(body,operator_ref='name@example.invalid')]:
+        for bad in [dict(resolution='applied',operator_ref='opref-bad'),dict(resolution='not_applied',operator_ref='opref-bad'),dict(body,unexpected=True),dict(body,operator_ref='name@example.invalid')]:
             operator(w,path,bad,'invalid-resolution',status=400)
         before=len(orders(w,op))
         first=operator(w,path,body,'operator-resolution-'+verb)
@@ -364,6 +378,10 @@ def human(w):
         if verb=='observed':assert state['machines'][0]['earliest_cancellation_date'] is None
         if verb=='abandoned':assert w.h.sql(f"SELECT count(*) FROM provisiond.operator_deficiencies WHERE operation_id='{op}'")=='2'
         if verb=='abandoned':deficiency_fields(w,op,operation_state(w,op))
+        if verb=='absent':assert (state['commitment']['state'],state['commitment']['reserved_sats'])==('closed',0),'CNF-179: absent releases the commitment'
+        # CNF-179, WIR-34: the operator's retry is no customer route either.
+        episode=f"/v1/episodes/{'00000000-0000-4000-8000-000000000000'}/actions/retry"
+        assert http(w.h.ports[4],'POST',episode,dict(reason='none'),t['spending_token'],'customer-retry-'+verb)[1]['error']['kind']=='not_found'
         checkpoint(w,op,'authenticated synchronous '+verb,operator_reply=first)
         if verb=='absent':
             # Real terminal prefix, explicit fixture retention age, then actual
@@ -373,6 +391,24 @@ def human(w):
             after_retention=operator(w,'/v1/operations?limit=200',method='GET')
             assert all(isinstance(row,dict) and row['id']!=op for row in after_retention['operations'])
             w.h.event('w6_operator_retention_listing',operation=op,physically_retired=True,receipt_retained=True,page=after_retention)
+    # CNF-179, WIR-35: the other two forms of a delete. Each kind refuses the forms of the other.
+    for form,state in (('not_applied','running'),('abandoned','running')):
+        t,_,machine=create(w,'operator-delete-'+form)
+        op=deletion(w,t,machine,'operator-delete-key-'+form)
+        proof(w,op,delete='unknown')
+        hold=w.h.root/'provider/hold-reconciliation';hold.touch()
+        w.start_engine();w.wait_status(op,'needs_reconciliation');w.stop_engine();hold.unlink()
+        target=f'/v1/operations/{op}/actions/resolve'
+        before=operation_state(w,op)
+        for foreign in (dict(resolution='absent'),dict(resolution='observed',external_id=before['machine']['external_id'])):
+            refused=operator(w,target,dict(foreign,operator_ref='opref-foreign'),'delete-'+foreign['resolution']+'-'+form,status=400)['error']
+            assert refused['kind']=='invalid_request' and operation_state(w,op)==before,refused
+        body=dict(resolution=form,operator_ref='opref-'+form)
+        assert http(w.h.ports[4],'POST',target,body,t['spending_token'],'customer-delete-'+form)[1]['error']['kind']=='not_found'
+        assert operator(w,target,body,'delete-form-'+form)['status']=='failed'
+        after=operation_state(w,op)
+        assert (after['operation']['resolution'],after['operation']['status'],after['machine']['state'])==(form,'failed',state),after['operation']
+        assert after['commitments']==before['commitments'],'a delete that did not happen releases nothing'
     # CNF-259 / API-38: delete resolution uses the same receipt store but
     # validates a different body from create resolution.
     t,_,machine=create(w,'operator-delete-receipt')
@@ -1233,7 +1269,10 @@ from w6_settlement import SETTLEMENT
 from w6_endings import ENDINGS
 from w6_payables import PAYABLES
 from w6_rates import RATE_CASES
-for added in (METER,SETTLEMENT,ENDINGS,PAYABLES,RATE_CASES):
+from w6_callers import CALLERS
+from w6_requests import REQUESTS
+from w6_visibility import VISIBILITY
+for added in (METER,SETTLEMENT,ENDINGS,PAYABLES,RATE_CASES,CALLERS,REQUESTS,VISIBILITY):
     CASES[CASES.index('w6_cleanup_pricing'):CASES.index('w6_cleanup_pricing')]=list(added)
     SCENARIOS.update(added)
 from w6_repairs import REPAIRS

@@ -288,6 +288,41 @@ mod tests {
         );
     }
 
+    /// CNF-176, WIR-37: every example of the pinned wire contract goes through the parser of the
+    /// requests, and each body of a write with a validator of its own through that too.
+    #[test]
+    fn the_pinned_examples_are_valid_input() {
+        // The two fields that tell a write's body, and its validator.
+        type Write = ([&'static str; 2], fn(&Value) -> Result<(), wire::Error>);
+        let writes: [Write; 4] = [
+            (["acknowledge_purchase", "offer"], |v| {
+                wire::validate_create_fields(v, Some(3600))
+            }),
+            (
+                ["additional_seconds", "max_commitment_sats"],
+                api::extension::validate,
+            ),
+            (["voids_row_id", "operator_ref"], api::billing::validate),
+            (["observed_at", "operator_ref"], api::accounts::validate),
+        ];
+        let pinned = pinned();
+        let examples = texts(&pinned["examples"]);
+        let mut validated = [0; 4];
+        for example in &examples {
+            let body =
+                wire::parse(example.as_bytes()).unwrap_or_else(|e| panic!("{e:?} {example}"));
+            assert_eq!(body, document(example));
+            assert!(!example.contains("..."), "{example}");
+            for ((fields, validate), count) in writes.iter().zip(&mut validated) {
+                if fields.iter().all(|field| body.get(field).is_some()) {
+                    validate(&body).unwrap_or_else(|e| panic!("{e:?} {example}"));
+                    *count += 1;
+                }
+            }
+        }
+        assert_eq!((examples.len(), validated), (59, [1, 1, 2, 1]));
+    }
+
     #[test]
     fn a_request_reaches_its_own_listeners_row_only() {
         let act = |method, path, listener| super::act(method, path, listener).map(|a| (a.0, a.1));

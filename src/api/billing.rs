@@ -39,7 +39,7 @@ const FIELDS: [&str; 8] = [
 
 /// `WIR-53`/`STO-57`: every field explicit, nullable ones as `null`, and each kind's shape.
 /// Unknown and invalid known members are one rejected set (`WIR-2`, `WIR-9a`).
-fn validate(body: &Value) -> Result<(), Error> {
+pub(super) fn validate(body: &Value) -> Result<(), Error> {
     let mut bad = wire::unknown(body, &FIELDS);
     if !body.is_object() {
         return wire::least(bad);

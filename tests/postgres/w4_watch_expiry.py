@@ -5,7 +5,7 @@ import signal
 import time
 
 from harness import eventually
-from workflow import http, trace_events
+from workflow import PARAMETERS, http, trace_events
 
 
 def watch_expiry(w):
@@ -342,4 +342,47 @@ def watch_expiry(w):
     credits.append((racing['id'], 100))
     money(credits)
     assert h.sql(f"SELECT lightning_cancelled FROM provisiond.deposits WHERE id='{racing['id']}'") == 'f'
+
+    # CNF-130, LDG-57: an invoice is paid in its last moment, after the last ordinary read of it.
+    h.sql('UPDATE provisiond.funding_health SET solvency_halt=false')
+    last = mint('watch-last-moment')
+    asked = lambda: [r for r in trace_events(requests_log) if last['lightning']['invoice'] in r['watch']['lightning']]
+    eventually(asked)
+    held_before = len(w.events('api', 'funding_held'))
+    hold.touch()
+    eventually(lambda: len(w.events('api', 'funding_held')) > held_before)
+    settled = invoice_payment(last, 100)
+    assert w.settlement(settled)[0] == 200 and not expired(last)
+    before_expiry = len(asked())
+    expire(last, '-1 second')
+    hold.unlink()
+    w.processed(settled, True)
+    credits.append((last['id'], 100))
+    for _ in range(3):
+        polls(trace_events(requests_log)[-1]['sequence'], [], [])
+    after_expiry = asked()[before_expiry:]
+    assert len(after_expiry) == 1 and closing(after_expiry[0], last), ('LDG-57: one read closes the watch', after_expiry)
+    money(credits)
+
+    # CNF-130: a tenant mints as fast as it may, for several times the life of a deposit.
+    limit, life = 4, 2
+    w.restart_api(dict(PARAMETERS, deposit_seconds=life, finality_seconds=3, tenant_seconds=60, write_limit=limit))
+    after, minted, begun = trace_events(requests_log)[-1]['sequence'], [], time.monotonic()
+    while len(minted) < 60:
+        code, reply, _ = http(h.ports[4], 'POST', '/v1/deposits', {'amount_sats': 100}, tenant['spending_token'], f'watch-many-{len(minted)}')
+        if code == 200:
+            minted.append(reply['lightning']['invoice'])
+        else:
+            assert reply['error']['retryable'], reply
+            time.sleep(.05)
+    lasted = time.monotonic() - begun
+    # Whole intervals within one life, the one that it began in, and one round of the watcher in between.
+    bound = limit * (life + 2)
+    sizes = [len(r['watch'][rail]) for r in trace_events(requests_log) if r['sequence'] > after for rail in ('lightning', 'onchain')]
+    assert lasted > 5 * life and 0 < max(sizes) <= bound < len(minted) / 3, ('LDG-57', lasted, max(sizes), bound)
+    eventually(lambda: h.sql('SELECT count(*) FROM provisiond.deposits WHERE expires_at>clock_timestamp()') == '0')
+    # The last of them are asked for once more, and then nothing is left.
+    eventually(lambda: trace_events(requests_log)[-1]['watch'] == {'lightning': [], 'onchain': []})
+    polls(trace_events(requests_log)[-1]['sequence'], [], [])
+    h.event('watch_set_bounded', minted=len(minted), seconds=lasted, largest=max(sizes), bound=bound)
     h.results.append(dict(test='LDG-57/STO-32-active-set-through-restart', result='pass'))

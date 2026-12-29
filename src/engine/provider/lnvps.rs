@@ -221,9 +221,8 @@ impl Client {
         Ok(reply
             .data
             .into_iter()
-            .map(|entry| {
-                let in_use = !entry.vms.as_ref().is_some_and(Vec::is_empty);
-                (entry.key, in_use)
+            .map(|SshKeyUsage { id, name, vms }| {
+                (SshKey { id, name }, !vms.is_some_and(|vms| vms.is_empty()))
             })
             .collect())
     }
@@ -436,7 +435,14 @@ impl Client {
         deadline: Instant,
         on_accepted: http::StatusObserver<'_>,
     ) -> Result<Decoded<T>> {
-        let mut contact = self.first_contact(deadline).await?;
+        let mut contact = self.first_contact(deadline).await.map_err(|failure| {
+            // PRV-5: the request itself waits for this one, so it was never written.
+            if starts_operation(method, path) {
+                never_sent(failure)
+            } else {
+                failure
+            }
+        })?;
         let result = self
             .send(method, path, body, write, deadline, on_accepted)
             .await;
@@ -633,12 +639,17 @@ async fn send_request<T: DeserializeOwned>(
             ErrorKind::InvalidData => "provider",
             _ => "network",
         };
-        error(
+        let failure = error(
             kind,
             "LNVPS request did not yield a complete response",
             reply.status,
             accepted,
-        )
+        );
+        if !reply.sent && starts_operation(&request.method, &request.target) {
+            never_sent(failure)
+        } else {
+            failure
+        }
     })?;
     let status = reply.status.expect("a complete HTTP response has a status");
     let data = serde_json::from_slice(&body).map_err(|_| bad_reply(status, write))?;
@@ -681,6 +692,23 @@ fn error(kind: &str, message: &str, status: Option<u16>, accepted: Option<bool>)
         false,
         json!({"status": status, "accepted": accepted}),
     )
+}
+
+/// PRV-5 (ADR-0065): the requests after which an operation may have changed something. The order
+/// follows the key upload, so an upload that never left is an order that never left.
+fn starts_operation(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("POST", SSH_KEYS_PATH | "/api/v1/vm" | CUSTOM_ORDER_PATH)
+    ) || method == "DELETE" && path.starts_with("/api/v1/vm/")
+}
+
+/// Only a transport failure carries the statement: a refused credential is an answer.
+fn never_sent(mut failure: wire::Error) -> wire::Error {
+    if matches!(failure.0["kind"].as_str(), Some("network" | "timeout")) {
+        failure.0["details"]["never_sent"] = json!(true);
+    }
+    failure
 }
 
 fn bad_reply(status: u16, write: bool) -> wire::Error {
@@ -1015,8 +1043,8 @@ pub(in crate::engine) struct SshKey {
 
 #[derive(Deserialize)]
 struct SshKeyUsage {
-    #[serde(flatten)]
-    key: SshKey,
+    id: u64,
+    name: String,
     vms: Option<Vec<u64>>,
 }
 

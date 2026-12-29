@@ -238,26 +238,10 @@ impl Transaction {
         ledger::serialize(self, &[&c.tenant]).await?;
         let row=self.rows("SELECT write_started_at IS NOT NULL,rescue_exited_cleanly IS NOT DISTINCT FROM false FROM provisiond.operations WHERE id=$1::text::uuid",&[&c.id]).await?;
         let row = row.first().context("delete attempt")?;
-        let ambiguous = error["details"]["accepted"] == true
-            || (row.get::<_, bool>(0) || row.get::<_, bool>(1))
-                && (provider::uncertain_failure(error) || provider::acceptance_unknown(error));
         let mut error = error.clone();
-        if ambiguous {
-            // OPS-13/21, WIR-9a/10a: include stops classified here from the stored markers.
-            error["details"]["attempted"] = json!("delete_machine");
-            error["retryable"] = json!(false);
-        }
-        self.settle_inner(
-            c,
-            if ambiguous {
-                "needs_reconciliation"
-            } else {
-                "failed"
-            },
-            &Value::Null,
-            &error,
-        )
-        .await
+        let begun = row.get(0) || row.get(1);
+        let status = provider::settle_failure(&mut error, begun, "delete_machine");
+        self.settle_inner(c, status, &Value::Null, &error).await
     }
     pub(in crate::engine) async fn settle_delete_gone(
         &mut self,

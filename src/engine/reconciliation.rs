@@ -4,6 +4,7 @@ use super::resolution::Resolution;
 use super::startup::{PassEnd, Unowned};
 use super::*;
 use crate::engine::provider::was_not_sent;
+use crate::store::parse_pg_time;
 use serde_json::Map;
 use std::collections::BTreeSet;
 
@@ -123,6 +124,24 @@ async fn resolve_past_window(
     }
     tx.resolve(resolution).await.map(Some)
 }
+/// PRV-36: when the machine was read gone, if it was. No later read that shows it undoes that.
+async fn recorded_gone(
+    tx: &mut Transaction,
+    tenant: &str,
+    machine: &str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    crate::ledger::serialize(tx, &[tenant]).await?;
+    let rows = tx
+        .rows(
+            "SELECT state_observed_at::text FROM provisiond.machines
+             WHERE id=$1::text::uuid AND meter_stopped_at IS NOT NULL",
+            &[&machine],
+        )
+        .await?;
+    rows.first()
+        .map(|row| parse_pg_time(row.get(0)))
+        .transpose()
+}
 /// OPS-27/33: keep an unresolved create's search evidence for later passes.
 async fn record_search(
     tx: &mut Transaction,
@@ -222,11 +241,10 @@ impl Engine {
         let wait_ended = row["wait_ended"].as_str().context("delete wait end")?;
         let wait = chrono::DateTime::parse_from_rfc3339(wait_ended)?;
         let read_at = chrono::Utc::now();
-        if ((read_at - wait.with_timezone(&chrono::Utc)).num_milliseconds() as f64)
-            < row["effective_visibility"]
-                .as_f64()
+        if (read_at - wait.with_timezone(&chrono::Utc)).num_milliseconds()
+            < row["effective_visibility_ms"]
+                .as_i64()
                 .context("effective window")?
-                * 1000.0
         {
             return Ok(());
         }
@@ -281,9 +299,18 @@ impl Engine {
                 observed_at,
             };
             let (account, wait_ended) = (account.to_owned(), wait_ended.to_owned());
+            let machine = machine.to_owned();
             self.transaction(component, move |tx| {
-                let (r, account, wait_ended) = (r.clone(), account.clone(), wait_ended.clone());
+                let (mut r, account, wait_ended) = (r.clone(), account.clone(), wait_ended.clone());
+                let machine = machine.clone();
                 Box::pin(async move {
+                    if r.verb == "not_applied"
+                        && let Some(gone) = recorded_gone(tx, &r.tenant, &machine).await?
+                    {
+                        r.verb = "applied".into();
+                        r.observed_at = gone;
+                        r.evidence["source"] = json!("recorded_absence");
+                    }
                     if resolve_past_window(tx, &account, &read_at, &wait_ended, &r)
                         .await?
                         .is_none()
@@ -325,7 +352,7 @@ impl Engine {
                 tx.rows("UPDATE provisiond.operations SET mutation_wait_ended_at=updated_at WHERE id=$1::text::uuid AND tenant_id=$2 AND status='needs_reconciliation' AND mutation_wait_ended_at IS NULL RETURNING id",&[&id,&tenant]).await?;
             }
             // OPS-27: a durable LNVPS absence is usable even after credential rejection.
-            let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(o)||jsonb_build_object('wait_ended',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_visibility',greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))),'[]')::text
+            let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(o)||jsonb_build_object('wait_ended',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_visibility_ms',ceil(1000*greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))::bigint)),'[]')::text
              FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account
              WHERE o.status='needs_reconciliation' AND o.resolution IS NULL AND (
                 EXISTS(SELECT 1 FROM provisiond.provider_account_status s WHERE s.provider_account=o.provider_account AND s.status NOT IN ('credentials_rejected','terminated'))
@@ -877,12 +904,11 @@ impl Engine {
         let read_at = chrono::Utc::now();
         let age = (read_at - wait.with_timezone(&chrono::Utc)).num_milliseconds();
         let negative = descriptor["negative_seconds"].as_i64().unwrap_or(60) * 1000;
-        let visibility = row["effective_visibility"]
-            .as_f64()
-            .context("visibility window")?
-            * 1000.0;
+        let visibility = row["effective_visibility_ms"]
+            .as_i64()
+            .context("visibility window")?;
         // PRV-36: no resolution read before the effective window from wait end.
-        if (age as f64) < visibility {
+        if age < visibility {
             return Ok(());
         }
         let mut resources = BTreeSet::new();
