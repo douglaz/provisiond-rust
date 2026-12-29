@@ -207,22 +207,29 @@ mod tests {
         }
     }
 
-    /// LDG-40, OVR-19, SEC-39, CNF-253: the solvency check's greatest age and every ceiling are stated,
+    /// LDG-40, OVR-19, SEC-39, CNF-70, CNF-253: the solvency check's greatest age and every ceiling are stated,
     /// and the override is one principal's, for one incident, until a stated instant within a day.
     #[test]
     fn ceilings_have_no_default_and_the_override_is_bounded() {
-        for name in [
+        // CNF-70: the runbook records each ceiling, what it counts and where it is enforced.
+        let runbook = include_str!("../docs/runbook.md");
+        let recorded = |name: &str| runbook.contains(&format!("\n| `{name}` | "));
+        let limits = [
             "created_limit",
             "destroyed_limit",
             "spend_limit",
-            "ceiling_seconds",
             "operator_resolution_limit",
             "operator_retry_limit",
             "operator_keep_limit",
             "operator_account_status_limit",
             "operator_billing_limit",
-            "solvency_check_age_seconds",
-        ] {
+        ];
+        assert!(limits.iter().all(|name| recorded(name)));
+        assert_eq!(runbook.matches("_limit` | ").count(), limits.len());
+        for name in limits
+            .into_iter()
+            .chain(["ceiling_seconds", "solvency_check_age_seconds"])
+        {
             let mut p = profile(Some(json!(1800)));
             p.as_object_mut().expect("object").remove(name);
             let error = Parameters::new(p).err().expect("refused").to_string();

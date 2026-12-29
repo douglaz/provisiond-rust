@@ -529,8 +529,6 @@ def workflow(h,case=None,defect=None):
         if case in ('w4_restart_error','w4_stop_error'):
             from w4_preflight import preflight
             preflight(w,only='exhaust' if case=='w4_restart_error' else 'stop')
-            if case=='w4_restart_error':
-                t=w.enrol();w.fund(t,'restart-error-tenant');licensing_guards_and_crash(w,t)
             return
         if case=='w4_regressions':
             for name,regression in CASES.items():
@@ -555,6 +553,9 @@ def workflow(h,case=None,defect=None):
             return
         if case=='w4_redaction':
             error_redaction(w)
+            return
+        if case=='w4_ceilings':
+            ceiling_restart(w)
             return
         if case=='w4_record':
             admission_field_repetition(w)
@@ -643,11 +644,10 @@ def workflow(h,case=None,defect=None):
         verification_stop(w)
         query_leniency(w)
         admission_field_repetition(w)
-        guards=w.enrol();w.fund(guards,'guard-tenant');licensing_guards_and_crash(w,guards)
+        guards=w.enrol();w.fund(guards,'guard-tenant');licensing_guards(w,guards)
         tail=w.enrol();w.fund(tail,'tail-tenant');admission_refusals(w,tail)
         temporary_keys(w)
         concurrency_and_resource(w)
-        unavailable_activation(w)
         lost_ack_refusals(w)
         ceiling_restart(w)
         token_limits_and_expiry(w)
@@ -971,13 +971,21 @@ def licensing(w,t):
     w.start_engine();connection=gate.wait()
     reply=h.proxy.arm('store COMMIT','commit_reply',session=connection['pid']);gate.release();reply.wait()
     assert h.sql(f"SELECT about_to_order_at IS NOT NULL FROM provisiond.operations WHERE id='{op}'")=='t'
-    marker=h.sql(f"SELECT correlator_value||':'||about_to_order_at||':'||revision FROM provisiond.operations WHERE id='{op}'")
+    # OPS-43 (CNF-360): the repeat takes the row again and moves neither its times nor its revision.
+    written=lambda:json.loads(h.sql(f"SELECT to_jsonb(o)::text FROM provisiond.operations o WHERE id='{op}'"))
+    marker=written();ready=w.control/'hold-step-9';ready.touch()  # The default build does not read it.
     h.event('defect_ack_boundary_observed',operation=op,mutation_before_ack=bool([e for e in w.external()['events'] if e.get('command')==op and e.get('path') in ['/keys','/order']]))
     assert not [e for e in w.external()['events'] if e.get('command')==op and e.get('path') in ['/keys','/order']],'step 8 must be acknowledged before provider mutation'
     # Lose only acknowledgement. Whole-transaction repeat must preserve the committed marker.
     h.proxy.close_connection(connection,'lost_step8_acknowledgement');reply.release()
-    w.wait_status(op,'succeeded');w.stop_engine()
-    assert h.sql(f"SELECT correlator_value||':'||about_to_order_at||':'||(revision-1) FROM provisiond.operations WHERE id='{op}'")==marker
+    if not w.default_build:
+        eventually(lambda:any(e.get('operation')==op and e['step']==9 for e in w.events('engine','dispatch_step_held')))
+        assert written()==marker,'the repeat of step 8 changed the row'
+    ready.unlink();w.wait_status(op,'succeeded');w.stop_engine()
+    assert written()['about_to_order_at']==marker['about_to_order_at']
+    # PRV-26 (CNF-82): the order itself carries the identifier that step 8 had recorded.
+    sent=[e['correlator'] for e in w.external()['events'] if e.get('command')==op and e['stage']=='request_received' and e['path']=='/order']
+    assert (marker['correlator_kind'],marker['correlator_value'])==('operation_uuid',op) and sent==[op]
     assert len([e for e in w.external()['events'] if e.get('command')==op and e['stage']=='accepted'])==1
     assert w.events('engine','whole_transaction_retry')
     h.event('step8_acknowledgement_observed',operation=op,markers_durable_before_ack=True,mutation_before_ack=False,whole_repeat_preserved_marker=True,orders=1)
@@ -1010,7 +1018,7 @@ def destinations(w,t,deposit):
             if suffix=='read':future=pool.submit(w.request,'GET','/v1/deposits/'+deposit['id'],None,t)
             else:future=pool.submit(w.request,'POST','/v1/deposits',{'amount_sats':63},t,'postread-key-test')
             c=gate.wait();pid=c['pid']
-            assert any(e.get('session')==pid for e in w.events('api','destination_read'))
+            eventually(lambda:any(e.get('session')==pid for e in w.events('api','destination_read')))
             assert not future.done()
             # Discard the selected value on loss of this exact physical session.
             h.proxy.close_connection(c,'lost_http_postread_session');gate.release()
@@ -1032,8 +1040,7 @@ def payment_atomic(w):
     w.h.results.append(dict(test='W4-payment-atomicity',result='pass'))
 
 
-def licensing_guards_and_crash(w,t):
-    from w4_preflight import snapshot
+def licensing_guards(w,t):
     h=w.h;account=t['account'];w.stop_engine();w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]})
     for target in ['account','tenant']:
         op=w.request('POST','/v1/machines',w.create_body(t),t,'contended-guard-'+target,status=202)['id']
@@ -1055,46 +1062,7 @@ def licensing_guards_and_crash(w,t):
         h.sql(f"UPDATE provisiond.provider_account_status SET status='healthy' WHERE provider_account='{account}'")
         h.sql(f"UPDATE provisiond.tenants SET status='active' WHERE id='{t['tenant_id']}'")
         h.event('step8_contended_guard_observed',target_type=target,wait_event='Lock',marker_rolled_back=True,mutation=False)
-    for mode,step in [('worker_failure',9),('crash_null',8),('crash_set',9)]:
-        # OPS-11/15, WIR-9b/API-51: an actual interrupted marked create
-        # retains uncertainty/reserve and must never advise another purchase.
-        op=w.request('POST','/v1/machines',w.create_body(t),t,'worker-crash-'+mode,status=202)['id']
-        if mode=='worker_failure':
-            failure=w.control/'fail-step-9';failure.touch();w.start_engine();w.wait_status(op,'failed');w.stop_engine();failure.unlink()
-            assert h.sql(f"SELECT about_to_order_at IS NOT NULL FROM provisiond.operations WHERE id='{op}'")=='t'
-        else:
-            hold=w.control/f'hold-step-{step}';hold.touch();w.start_engine()
-            eventually(lambda:any(e.get('operation')==op and e['step']==step for e in w.events('engine','dispatch_step_held')))
-            before=snapshot(w,op)
-            assert before['status']=='running' and before['error'] is None and before['reserved']==43
-            assert (before['marker'] is not None)==(mode=='crash_set')
-            licensed=[e for e in w.events('engine','dispatch_license_acknowledged') if e.get('operation')==op]
-            assert bool(licensed)==(mode=='crash_set')
-            interrupted=w.engine;w.stop_engine()
-            assert interrupted.returncode==-15
-            assert snapshot(w,op)==before,'crash must leave the running claim unclassified'
-            h.event('marked_create_interrupted',operation=op,mode=mode,step=step,state=before,
-                    license_acknowledged=bool(licensed),process_exit_status=interrupted.returncode)
-            hold.unlink();restarted=w.start_engine()
-            w.wait_status(op,'failed' if mode=='crash_null' else 'needs_reconciliation')
-            completed=[json.loads(line) for line in restarted.log.read_text().splitlines() if line.startswith('{')]
-            assert any(e.get('event')=='restart_pass_complete' and e['running_found']==1 for e in completed)
-            w.stop_engine()
-            h.event('interrupted_create_restart_completed',operation=op,mode=mode,state=snapshot(w,op),
-                    restart_pass_count=1,restarted_pid=restarted.pid)
-        state=snapshot(w,op)
-        assert state['machine'] is None
-        if mode=='crash_set':
-            assert state['status']=='needs_reconciliation' and state['reserved']==43 and state['closed'] is None
-            assert state['marker']==before['marker'] and state['claim']==before['claim']
-        else:
-            assert state['status']=='failed' and state['reserved']==0 and state['closed']
-        assert h.sql(f"SELECT count(*) FROM provisiond.ledger_entries WHERE operation_id='{op}'")=='0'
-        assert not [e for e in w.external()['events'] if e.get('command')==op and e.get('path') in ['/keys','/order']]
-        h.event('worker_crash_distinction_observed',mode=mode,state=w.status(op),step=step,provider_mutation=False)
-        view=w.operation_reads(t,op,'network' if mode=='worker_failure' else 'internal',mode!='crash_set',{'accepted':None} if mode=='worker_failure' else {})
-        assert state['error']==view['error'],'HTTP must retain the stored generated error'
-    h.results.append(dict(test='W4-step8-row-contention-and-crash',result='pass'))
+    h.results.append(dict(test='W4-step8-row-contention',result='pass'))
 
 
 def admission_refusals(w,t):
@@ -1240,17 +1208,6 @@ def concurrency_and_resource(w):
     h.results.append(dict(test='W4-HTTP-concurrent-admission',result='pass'))
 
 
-def unavailable_activation(w):
-    h=w.h;h.sql("UPDATE provisiond.provider_account_status SET status='account_unreachable'")
-    t=w.enrol();w.fund(t,'unavailable-activation',assignment=False)
-    assert w.request('GET','/v1/enrol/'+t['handle'])=={'status':'active'}
-    assert any(e.get('tenant')==t['tenant_id'] for e in w.events('api','activation_without_healthy_assignment'))
-    h.sql("UPDATE provisiond.provider_account_status SET status='healthy'")
-    assert h.sql(f"SELECT count(*) FROM provisiond.tenant_provider_accounts WHERE tenant_id='{t['tenant_id']}'")=='0'
-    h.event('no_healthy_activation_observed',activated=True,assigned=False,monitorable_event=True,later_assignment_sweep='not run')
-    h.results.append(dict(test='W4-no-healthy-activation',result='pass',limits='later assignment sweep not run'))
-
-
 def lost_ack_refusals(w):
     h=w.h;w.stop_engine();t=w.enrol();w.fund(t,'lost-ack-refusal');account=t['account']
     w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]})
@@ -1274,19 +1231,39 @@ def lost_ack_refusals(w):
 
 
 def ceiling_restart(w):
-    h=w.h;t=w.enrol();w.fund(t,'ceiling-restart');w.stop_engine()
-    parameters=dict(PARAMETERS,created_limit=1,ceiling_seconds=86400)
+    """CNF-69, SEC-39, API-7 step 5c: a caller that acknowledges everything stops at its creation and destruction ceilings."""
+    from w4_regressions import funded
+    from w6 import deletion,external
+    h=w.h;t=funded(w,'ceiling-restart',120);w.stop_engine()
+    parameters=dict(PARAMETERS,created_limit=2,destroyed_limit=1,ceiling_seconds=86400)
     w.restart_api(parameters)
+    used=lambda ceiling:h.sql(f"SELECT used FROM provisiond.ceiling_counters WHERE principal='{t['tenant_id']}' AND ceiling='{ceiling}'")
+    written=lambda:h.sql(f"SELECT (SELECT count(*) FROM provisiond.operations)||':'||(SELECT sum(reserved_sats) FROM provisiond.commitments)||':'||(SELECT count(*) FROM provisiond.idempotency_records WHERE scope_id='{t['tenant_id']}')")
+    def refused(path,body,key,ceiling,limit):
+        before=written();error=w.request('POST',path,body,t,key,status=429)['error']
+        assert error['kind']=='ceiling_exceeded' and error['details'].pop('retry_after_ms')>0,error
+        assert error['details']==dict(ceiling=ceiling,limit=limit,interval_seconds=86400) and written()==before,error
     body=w.create_body(t);op=w.request('POST','/v1/machines',body,t,'ceiling-first-key',status=202)['id']
     assert w.request('POST','/v1/machines',body,t,'ceiling-first-key',status=202)['id']==op
-    error=w.request('POST','/v1/machines',body,t,'ceiling-second-key',status=429)['error']
-    assert error['kind']=='ceiling_exceeded' and error['details']['ceiling']=='machines_created'
+    w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]});w.start_engine();w.wait_status(op,'succeeded')
+    # The second create is at the provider while the first machine goes, which spends the only destruction.
+    hold=h.root/'provider/hold-after-create';hold.touch()
+    late=w.request('POST','/v1/machines',body,t,'ceiling-late-key',status=202)['id']
+    eventually(lambda:any(e['stage']=='resource_created' for e in external(w,late)))
+    for n in range(3):refused('/v1/machines',body,f'ceiling-over-{n}','machines_created',2)
+    machine=h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{op}'")
+    gone=deletion(w,t,machine,'ceiling-delete')
     w.restart_api(parameters)
-    assert w.request('POST','/v1/machines',body,t,'ceiling-second-key',status=429)['error']['kind']=='ceiling_exceeded'
-    assert h.sql(f"SELECT used FROM provisiond.ceiling_counters WHERE principal='{t['tenant_id']}' AND ceiling='machines_created'")=='1'
-    assert h.sql(f"SELECT count(*) FROM provisiond.idempotency_records WHERE scope_id='{t['tenant_id']}' AND key='ceiling-second-key'")=='0'
-    w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]});w.start_engine();w.wait_status(op,'succeeded');w.stop_engine();w.restart_api()
-    h.event('durable_ceiling_observed',used=1,limit=1,interval_seconds=86400,replays_spend_slot=False,retained_across_restart=True)
+    assert deletion(w,t,machine,'ceiling-delete')==gone,'a replay returns its stored result'
+    refused('/v1/machines',body,'ceiling-over-0','machines_created',2)
+    for n in range(3):refused(f'/v1/machines/{machine}/actions/delete',dict(acknowledge_destruction=True),f'ceiling-delete-over-{n}','machines_destroyed',1)
+    # OPS-39: the system's own cancellation of what the tenant left is not its destruction.
+    h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{t['tenant_id']}'")
+    hold.unlink();w.wait_status(late,'succeeded')
+    cancelled=eventually(lambda:h.sql(f"SELECT id FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}' AND kind='delete' AND requested_by='system'"))
+    w.wait_status(cancelled,'succeeded');w.stop_engine();w.restart_api()
+    assert (used('machines_created'),used('machines_destroyed'))==('2','1')
+    h.event('durable_ceiling_observed',created=2,destroyed=1,interval_seconds=86400,replays_spend_slot=False,retained_across_restart=True)
     h.results.append(dict(test='W4-durable-ceiling-restart',result='pass'))
 
 

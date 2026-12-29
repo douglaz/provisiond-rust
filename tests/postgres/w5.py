@@ -152,12 +152,12 @@ def trace(w, op, boundary, **facts):
               snapshot=snapshot(w,op),provider=external(w,op),**facts)
 
 
-def socket_request(w,t,body,key,correlation):
+def socket_request(w,t,body,key,correlation,path='/v1/machines'):
     import json
     import socket
     data=json.dumps(body).encode()
     conn=socket.create_connection(('127.0.0.1',w.h.ports[4]),timeout=8)
-    header=(f'POST /v1/machines HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {t["spending_token"]}\r\n'
+    header=(f'POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {t["spending_token"]}\r\n'
             f'Idempotency-Key: {key}\r\nX-Correlation-Id: {correlation}\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n')
     conn.sendall(header.encode()+data)
     return conn
@@ -396,7 +396,7 @@ def settlement_blocked(w):
         p=w.start_engine();connection=gate.wait()
         # OPS-32: no machine is recorded yet. No account pass may read it again before its date is compared.
         listing.touch()
-        assert any(e.get('operation')==op for e in events(p,'execute_returned'))
+        eventually(lambda:any(e.get('operation')==op for e in events(p,'execute_returned')))
         pause_dispatch(w,p)
         verified=[e for e in events(p,'provider_verified') if e.get('operation')==op];assert len(verified)==1
         evidence=external(w,op)
@@ -404,7 +404,7 @@ def settlement_blocked(w):
         h.proxy.close_connection(connection,'w5_settlement_precommit_error');gate.release()
         repeat=again.wait()
         assert repeat['pid']!=connection['pid']
-        assert events(p,'whole_transaction_retry') and external(w,op)==evidence
+        eventually(lambda:events(p,'whole_transaction_retry'));assert external(w,op)==evidence
         failed_attempt_release(w,p,connection['pid'])
         h.event('w5_settlement_retry_activated',operation=op,failed_session=connection['pid'],repeat_session=repeat['pid'],final_outcome=verified[0],attempts=2,release_evidence='w5_failed_attempt_release')
         again.release();w.wait_status(op,'succeeded')
@@ -498,7 +498,7 @@ def stop_record(w):
                 publish_control(w.control/'stop-operation',op)
             else:
                 hold.unlink();gate.wait()
-                assert any(e.get('operation')==op for e in events(p,'execute_returned'))
+                eventually(lambda:any(e.get('operation')==op for e in events(p,'execute_returned')))
                 publish_control(w.control/'stop-operation',op)
                 eventually(lambda:any(e.get('operation')==op for e in events(p,'stop_record_started')))
             connection=gate.wait()
@@ -648,11 +648,16 @@ def lock_loss(w):
 
 def retained_checkouts(w):
     """DB-02/CNF-296/299: actual API cancellation retains original checkout."""
+    import time
     from harness import eventually
     from scenarios import pause_standby,resume_standby
     from w4_regressions import funded
     from workflow import BALANCE_READ, commit_owner, http
-    h=w.h;t=funded(w,'w5-retained');body=w.create_body(t);key='w5-retained-key';correlation='w5-retained'
+    h=w.h;t=funded(w,'w5-retained',1000);body=w.create_body(t);key='w5-retained-key';correlation='w5-retained'
+    # The meter waits to charge this tenant's machine, whose first unit is over.
+    w.start_engine();first=w.request('POST','/v1/machines',body,t,'w5-retained-first',status=202)['id'];w.wait_status(first,'succeeded')
+    meter=w.control/'hold-meter';meter.touch();eventually(lambda:events(w.engine,'test_held'))
+    h.sql(f"UPDATE provisiond.meter_totals SET high_water_mark=clock_timestamp()-interval '2 seconds' WHERE subject_id IN (SELECT id FROM provisiond.machines WHERE tenant_id='{t['tenant_id']}')")
     # D-93 reserves one request slot in each pool alongside periodic slots.
     # Establish a checked read connection before the pause. Any checked session
     # can serve the later read while the sent write retains its request slot.
@@ -661,13 +666,16 @@ def retained_checkouts(w):
     hold=w.control/'hold-funding';hold.touch()
     eventually(lambda: len(events(w.api, 'funding_held')) > held_before)
     cancel=w.control/'cancel-disconnected';cancel.touch()
-    gate=h.proxy.arm('store COMMIT','send');conn=None;paused=False
+    gate=h.proxy.arm('UPDATE provisiond.operations SET request=$2','send');conn=None;paused=False
     try:
         conn=socket_request(w,t,body,key,correlation)
         connection=gate.wait();pid=connection['pid']
+        written,gate=gate,h.proxy.arm('store COMMIT','send',session=pid);written.release();gate.wait()
+        # OPS-49: this create holds its tenant, and the meter's charge has begun to wait for it.
+        meter.unlink();eventually(lambda:h.sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%LDG-35%'")!='0')
+        pause_standby(h);paused=True;gate.release()
         owner=commit_owner(w.h,w.api,pid)
         admitted_sessions={e['session'] for e in events(w.api,'session_admitted')}
-        pause_standby(h);paused=True;gate.release()
         eventually(lambda:h.sql(f"SELECT count(*) FROM pg_stat_activity WHERE pid={pid} AND wait_event='SyncRep'")=='1')
         conn.close()
         eventually(lambda:any(e.get('correlation_id')==correlation for e in events(w.api,'http_handler_cancelled')))
@@ -703,19 +711,49 @@ def retained_checkouts(w):
         read_session=eventually(checked_read,seconds=3)
         assert h.sql(f"SELECT count(*) FROM pg_stat_activity WHERE pid={pid} AND wait_event='SyncRep'")=='1'
         h.event('w5_retained_overload',session=pid,fresh_key_business_begin=False,receipt=False,read_succeeded=True)
+        # CNF-296 (OPS-49): the charge was repeated as a whole, and the engine left at its bound while the standby stalled.
+        status=w.engine.wait(timeout=10);repeats=events(w.engine,'whole_transaction_retry')
+        h.event('w5_stalled_engine_exit',exit_status=status,repeats=len(repeats))
+        assert status==1 and repeats and '"event":"alarm"' in w.engine.error.read_text(),(status,repeats)
     finally:
         if conn:conn.close()
         if paused:resume_standby(h)
         gate.release()
-        for path in (cancel,hold):
+        for path in (cancel,hold,meter):
             if path.exists():path.unlink()
     eventually(lambda:any(e.get('owner')==owner for e in events(w.api,'commit_owner_completed')))
     classified=[e for e in events(w.api,'commit_classified') if e.get('owner')==owner]
     assert len(classified)==1 and classified[0]['outcome']=='acknowledged', 'STO-7 original cancelled admission must be acknowledged after standby recovery'
     op=original_receipt(w,t,key)
     assert w.request('POST','/v1/machines',body,t,key,status=202)['id']==op, 'API-11 replay must return original acknowledged admission'
-    w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
+    w.start_engine();w.wait_status(op,'succeeded')
     assert len(orders(w,op))==1
+    # CNF-296 (OVR-18, API-45, STO-31): a stall that the engine lives through and tells of, the funding request
+    # that ended in it, sent again, and its money, seen again.
+    gate=h.proxy.arm('INSERT INTO provisiond.deposits','send');funding,conn=dict(amount_sats=70),None
+    told=lambda:w.engine.error.read_text().count('The designated synchronous standby has confirmed no COMMIT for 2000 ms')
+    try:
+        conn=socket_request(w,t,funding,'w5-retained-funding','w5-retained-funding','/v1/deposits');pid=gate.wait()['pid']
+        pause_standby(h);gate.release()
+        engine={str(e['session']) for e in events(w.engine,'session_admitted')}
+        waiting=lambda:(lambda pids:str(pid) in pids and pids&engine)(set(h.sql("SELECT pid FROM pg_stat_activity WHERE wait_event='SyncRep'").splitlines()))
+        eventually(waiting);assert told()==0;eventually(told)
+        assert waiting() and told()==1 and w.engine.poll() is None,'OVR-18: one alarm for the stall, in a live engine'
+    finally:
+        if conn:conn.close()
+        resume_standby(h);gate.release()
+    w.stop_engine()
+    stored="SELECT id,payment_hash FROM provisiond.deposits WHERE requested_sats=70 AND tenant_id='"+t['tenant_id']+"'"
+    deposit,payment_hash=eventually(lambda:h.sql(stored)).split('|')
+    again=eventually(lambda:(v:=http(h.ports[4],'POST','/v1/deposits',funding,t['spending_token'],'w5-retained-funding'))[0]==200 and v[1])
+    assert again['id']==deposit and h.sql(stored)==f'{deposit}|{payment_hash}','API-45: the funding request sent again returns its deposit'
+    w.settlement(dict(rail='lightning',destination=again['lightning']['invoice'],payment_hash=payment_hash,amount_sats=70,settled=True,preimage_known=True,settled_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())))
+    credits=lambda:h.sql(f"SELECT count(*)||':'||COALESCE(sum(amount_sats),0) FROM provisiond.ledger_entries WHERE deposit_id='{deposit}'")
+    eventually(lambda:credits()=='1:70')
+    w.restart_api()
+    eventually(lambda:events(w.api,'rail_observation_processed'))
+    assert credits()=='1:70','STO-31: a settlement seen again credits nothing'
+    http(h.ports[6],'POST','/control',{'clear':True})
     from scenarios import Probe
     h.run(['cargo','build','--example','store-probe','--features','store-test-hooks','--locked'],timeout=120)
     executable=h.target/'debug/examples/store-probe'
@@ -762,6 +800,11 @@ def process_death(w):
     from scenarios import pause_standby,resume_standby
     from w4_regressions import funded
     t=funded(w,'w5-process-death');h=w.h;body=w.create_body(t);key='w5-process-death-key'
+    # CNF-373: a purchase that the provider accepted. Its reply is lost with the engine.
+    buyer=funded(w,'w5-process-death-buyer');sent=w.h.root/'provider/hold-after-create';sent.touch()
+    bought=w.request('POST','/v1/machines',w.create_body(buyer),buyer,'w5-process-death-bought',status=202)['id'];w.start_engine()
+    eventually(lambda:any(e['stage']=='resource_created' for e in external(w,bought)))
+    w.engine.kill();w.engine.wait(timeout=5);w.stop_engine();sent.unlink();assert w.status(bought)=='running'
     hold=w.control/'hold-funding';hold.touch()
     gate=h.proxy.arm('store COMMIT','send');conn=None;paused=False
     try:
@@ -800,8 +843,9 @@ def process_death(w):
         if hold.exists():hold.unlink()
     w.launch_api()
     assert w.request('POST','/v1/machines',body,t,key,status=202)['id']==op, 'API-11 replay after process death must return original persisted admission'
-    w.start_engine();w.wait_status(op,'succeeded');w.stop_engine()
-    assert len(orders(w,op))==1
+    w.start_engine();w.wait_status(op,'succeeded')
+    assert w.status(bought)=='needs_reconciliation' and snapshot(w,bought)['commitment']['state']=='open'
+    w.stop_engine();assert len(orders(w,op))==len(orders(w,bought))==1 and h.proxy.cancel_requests==0
     trace(w,op,'process killed with residual SyncRep backend',replacement_attempts=attempts,operator_recovery_completed=True,
           deployment_saturation='not run (W8)',promotion_incident='not run (W7)',automatic_reconciliation='read-only simulator barrier for named interrupted-state assertions; W6 separately verified')
 
@@ -828,7 +872,7 @@ def contention(w):
         held=periodic_held(w,p)
         h.event('w5_periodic_read_held_before_contention',operation=op,evidence_boundary=held)
         gate=h.proxy.arm('SET status=$3,result=','send');hold.unlink();connection=gate.wait()
-        provider=external(w,op);assert any(e.get('operation')==op for e in events(p,'execute_returned'))
+        provider=external(w,op);eventually(lambda:any(e.get('operation')==op for e in events(p,'execute_returned')))
         output=h.root/'w5-locker.stdout';error=h.root/'w5-locker.stderr'
         with output.open('w') as out,error.open('w') as err:
             locker=subprocess.Popen(['psql','-XAt','-v','ON_ERROR_STOP=1','-h','127.0.0.1','-p',str(h.ports[0]),'-U','app','-d','postgres'],
@@ -1102,3 +1146,6 @@ def generation_after_lost_record(w):
 from w5_accounting import CASES as ACCOUNTING_CASES
 CASES.extend(ACCOUNTING_CASES)
 SCENARIOS.update(ACCOUNTING_CASES)
+from w5_superseded import CASES as SUPERSEDED_CASES
+CASES.extend(SUPERSEDED_CASES)
+SCENARIOS.update(SUPERSEDED_CASES)

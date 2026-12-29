@@ -15,6 +15,8 @@ use tokio::sync::{Notify, oneshot};
 
 // Local measurement precision, not a production retry or availability setting.
 const PERIOD: Duration = Duration::from_millis(20);
+// OVR-18, STO-7: how long one COMMIT waits for the standby before the engine alarms.
+const STALL: Duration = Duration::from_millis(2000);
 const SAMPLE: &str = "SELECT pid, backend_start::text, query_start::text, state, wait_event_type, wait_event, query FROM pg_stat_activity WHERE pid = ANY($1) /* OPS-49 observer */";
 
 #[derive(Default)]
@@ -36,6 +38,8 @@ impl Attempt {
 #[derive(Default)]
 struct State {
     attempts: BTreeMap<u64, Attempt>,
+    /// OVR-18: the present stall of the standby has its alarm. A COMMIT that ends ends the stall.
+    stalled: bool,
     exhausted: Option<String>,
 }
 pub(super) struct Accounting {
@@ -109,6 +113,7 @@ impl Accounting {
     }
     pub(super) fn finish(&self, owner: u64, deliver: impl FnOnce(Duration)) {
         let mut state = self.state.lock().expect("accounting");
+        state.stalled = false;
         let mut attempt = state.attempts.remove(&owner).expect("registered COMMIT");
         attempt.end_run();
         (self.trace)(
@@ -164,7 +169,7 @@ impl Accounting {
         in_flight.0 = None;
         let received = Instant::now();
         let mut state = self.state.lock().expect("accounting");
-        let mut missing = false;
+        let (mut missing, mut waited) = (false, Duration::ZERO);
         for (owner, attempt) in state.attempts.iter_mut() {
             // A registration made after this statement's submission has no sample.
             if !pids.contains(&attempt.pid) || attempt.dispatched.is_some_and(|d| d > sent) {
@@ -186,14 +191,22 @@ impl Accounting {
                             == Some("COMMIT /* store COMMIT */")
                 });
             if matching {
-                attempt.first_received.get_or_insert(received);
+                let since = *attempt.first_received.get_or_insert(received);
                 attempt.last_sent = Some(sent);
+                waited = waited.max(sent.saturating_duration_since(since));
             } else {
                 attempt.end_run();
             }
             missing |= !identity || !visible;
             (self.trace)(
                 json!({"event":"commit_observer_sample","owner":owner,"session":attempt.pid,"backend_start":attempt.backend_start,"observer_session":session.pid,"sent_us":self.instant(sent),"received_us":self.instant(received),"identity_matches":identity,"matching":matching,"observed_backend_start":row.and_then(|r|r.get::<_,Option<String>>(1)),"query_start":row.and_then(|r|r.get::<_,Option<String>>(2)),"state":row.and_then(|r|r.get::<_,Option<String>>(3)),"wait_event_type":row.and_then(|r|r.get::<_,Option<String>>(4)),"wait_event":row.and_then(|r|r.get::<_,Option<String>>(5)),"store_commit":row.is_some_and(|r|r.get::<_,Option<String>>(6).as_deref()==Some("COMMIT /* store COMMIT */"))}),
+            );
+        }
+        if waited >= STALL && !std::mem::replace(&mut state.stalled, true) {
+            crate::alarm::alarm(
+                "engine",
+                "The designated synchronous standby has confirmed no COMMIT for 2000 ms, and every write waits for it: restore the standby",
+                2000,
             );
         }
         ensure!(

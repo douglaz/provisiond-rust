@@ -116,20 +116,20 @@ fn offer_rows(
     let pay_first = pricing::pay_first(d);
     let mut out = Vec::new();
     for o in v["offers"].as_array().context("listing")? {
-        if !pricing::sellable_at(o, d, now.date_naive()) {
+        if !crate::terms::sellable_at(o, d, now.date_naive()) {
             continue;
         }
         let min = pricing::wind_seconds(d)?;
         let rate = if pay_first {
             // OVR-20: withhold a converted quote without a fresh approved rate.
-            let Some(rate) = pricing::fresh_pay_first_rate(o, d, now) else {
+            let Some(rate) = crate::terms::fresh_pay_first_rate(o, d, now) else {
                 continue;
             };
             rate
         } else {
             v["rate"].clone()
         };
-        let Ok(price) = pricing::customer_quote(o, d, &rate, min) else {
+        let Ok(price) = crate::terms::customer_quote(o, d, &rate, min) else {
             continue;
         };
         // LDG-64, WIR-30: the bound does not reach a pay-first machine, whose period is already paid.

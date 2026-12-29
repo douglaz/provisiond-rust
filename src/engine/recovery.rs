@@ -229,6 +229,7 @@ pub async fn prepare(store: std::sync::Arc<Store>) -> Result<()> {
         // STO-47: the operator runs this step. `driver_observation` belongs to PRV-41's stop alone.
         for (name, status) in statuses {
             tx.rows("UPDATE provisiond.provider_account_status SET status=$2,source='operator_record',observed_at=transaction_timestamp(),updated_at=transaction_timestamp() WHERE provider_account=$1 AND status NOT IN ('terminated','credentials_rejected') RETURNING provider_account", &[&name,&status]).await?;
+            tx.carry_exposure(&[name]).await?;
         }
         tx.rows("UPDATE provisiond.recovery_incidents SET steps_completed=1 WHERE id=$1::text::uuid AND steps_completed=0 RETURNING id", &[&id]).await?;
     }

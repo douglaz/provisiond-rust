@@ -21,6 +21,16 @@ impl super::Session {
         }
     }
 }
+impl super::Transaction {
+    /// API-57, SEC-43, STO-36: the assignment policy. The tenant gets the healthy assignable account with the
+    /// fewest tenants, or none where no such account exists.
+    pub async fn assign_account(&mut self, tenant: &str) -> Result<Option<String>> {
+        self.rows("SELECT pg_advisory_xact_lock(1347572815,0)", &[])
+            .await?;
+        let assigned=self.rows("INSERT INTO provisiond.tenant_provider_accounts(tenant_id,provider_account,policy_version) SELECT $1,a.account,'least-assigned-v1' FROM provisiond.provider_accounts a JOIN provisiond.provider_account_status s ON s.provider_account=a.account WHERE a.assignable AND s.status='healthy' ORDER BY (SELECT count(*) FROM provisiond.tenant_provider_accounts t WHERE t.provider_account=a.account),a.account LIMIT 1 FOR UPDATE OF s RETURNING provider_account",&[&tenant]).await?;
+        Ok(assigned.first().map(|row| row.get(0)))
+    }
+}
 impl Store {
     pub async fn value(&self, sql: &str, params: &[Param<'_>]) -> Result<Value> {
         self.read_session().await?.value(sql, params).await

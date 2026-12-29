@@ -196,7 +196,7 @@ def translate(raw):
             # LDG-39: the row has the native cost alone. The order keeps the satoshis that it was computed as.
             event(at, 4, 'debit', row, kind=fee, absorbed=order['request_summary'][fee]['sats'], paired=False, **common)
         elif cause != 'clamp_overflow':
-            missing[{'late_attach_cleanup': "a late attach's wind-down cost"}.get(cause, 'a pay-first loss, or one whose order is retired')] += 1
+            missing[{'late_attach_cleanup': "a late attach's wind-down cost", 'account_loss': 'exposure on a lost account'}.get(cause, 'a pay-first loss, or one whose order is retired')] += 1
     result['events'] = [e for _, e in sorted(events, key=lambda e: e[0])]
 
     missing['a recovery incident'] = len(raw['recovery_incidents'])

@@ -18,6 +18,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "tools/pinned_surface.json"
 SOURCES = ("01-domain-model.md", "04-api-contract.md", "13-wire-contract.md")
+REQUIREMENTS = tuple(sorted({*SOURCES, "00-overview.md", "02-provider-contract.md", "03-operation-lifecycle.md",
+                             "05-persistence.md", "07-security-requirements.md",
+                             "12-billing-and-ledger.md"}))
 
 
 def words(text):
@@ -37,8 +40,17 @@ def requirement(text, name):
     return re.split(r"\n\*\*[A-Z]{3}-\d+[a-z]?\*\*", text.split(f"\n**{name}**")[1])[0]
 
 
+def mandated(text):
+    """The routes that requirement bodies name, outside the surface table and without a withdrawn one."""
+    text = re.sub(r"^\| (?:GET|POST) \|.*$", "", text, flags=re.M)
+    text = re.sub(r"\n\*`[A-Z]{3}-\d+` — [^\n]* is withdrawn .*?\*\n", "", text, flags=re.S)
+    named = re.findall(r"(?:(GET|POST) )?(/v1/[a-z_/{}-]+)", text)
+    return {(method, re.sub(r"\{\w*\}", "{}", path.rstrip("/"))) for method, path in named}
+
+
 def extract(spec):
-    domain, api, wire = ((spec / name).read_text() for name in SOURCES)
+    texts = {name: (spec / name).read_text() for name in REQUIREMENTS}
+    domain, api, wire = (texts[name] for name in SOURCES)
     surface = []
     for method, path, synchronous, purpose in re.findall(
             r"^\| (GET|POST) \| `(/v1/[^`]+)` \| (✓?) ?\| (.*) \|$", api, re.M):
@@ -62,11 +74,14 @@ def extract(spec):
             json.loads(body)
             examples.append(body)
     return {
-        "sources": {name: hashlib.sha256((spec / name).read_bytes()).hexdigest() for name in SOURCES},
+        "sources": {name: hashlib.sha256((spec / name).read_bytes()).hexdigest() for name in REQUIREMENTS},
         "surface": surface,
+        "mandated": [list(route) for route in sorted(set().union(*map(mandated, texts.values())))],
         "synchronous": [list(item) for item in items[1:]],
         "conflict_reasons": re.findall(r'"([a-z_]+)"`', reasons),
         "enums": {name: enum(name) for name in ("kind", "status", "requested_by", "system_reason")},
+        "emitted": {name: sorted(set(re.findall(rf"`{name}: ([a-z_]+)`", "\n".join(texts.values()))))
+                    for name in ("requested_by", "system_reason")},
         "resolutions": [[words(kinds), words(forms)] for kinds, forms in (created, acting)],
         "install_pairs": sorted([list(pair) for pair in pairs]),
         "install_variants": sorted([list(pair) for pair in variants.items()]),

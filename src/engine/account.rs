@@ -41,6 +41,7 @@ impl Transaction {
         let (affected, released) = if status == "terminated" {
             self.terminate_account(account).await?
         } else {
+            self.carry_exposure(&[account.to_owned()]).await?;
             (Vec::new(), 0)
         };
         let assigned = self.tenants("SELECT tenant_id FROM provisiond.tenant_provider_accounts WHERE provider_account=$1 ORDER BY tenant_id COLLATE \"C\"", account).await?;
@@ -49,6 +50,26 @@ impl Transaction {
             "observed_at":body["observed_at"],"affected_tenants":affected,
             "assigned_tenants":assigned,"commitments_released":released}),
         )
+    }
+    /// SEC-46, LDG-66: while an account is unreachable or refuses its credential, the operator carries what
+    /// its open commitments cover, and each has one record of that. The amount is the reservation in the
+    /// provider's currency, at the rate in force, or at the accepted one where there is none (D-149). The
+    /// caller holds the status row, so no commitment opens on the account meanwhile. LDG-75 excludes the cause.
+    pub(in crate::engine) async fn carry_exposure(&mut self, accounts: &[String]) -> Result<()> {
+        self.rows("INSERT INTO provisiond.operator_deficiencies(provider_account,machine_id,subject_kind,subject_id,absorbed_seconds,operation_id,cause,native_minor,currency,rate_num,rate_den,idempotency_key)
+            SELECT s.provider_account,m.id,CASE WHEN m.id IS NULL THEN 'operation' ELSE 'machine' END,COALESCE(m.id,o.id),0,c.operation_id,'account_loss',
+                ceil(c.reserved_sats*COALESCE(r.den,(t.terms#>>'{rate,rate_den}')::numeric)/COALESCE(r.num,(t.terms#>>'{rate,rate_num}')::numeric)),
+                t.terms#>>'{offer,currency}',r.num,r.den,'account_loss:'||c.id
+            FROM provisiond.commitments c LEFT JOIN provisiond.machines m ON m.id=c.machine_id LEFT JOIN provisiond.operations o ON o.id=c.operation_id
+            JOIN provisiond.provider_account_status s ON s.provider_account=COALESCE(m.provider_account,o.provider_account)
+            CROSS JOIN LATERAL (SELECT COALESCE(m.native_terms,o.request_summary#>'{offer,accepted_terms}') AS terms) t
+            LEFT JOIN LATERAL (SELECT (v->>'rate_num')::bigint AS num,(v->>'rate_den')::bigint AS den FROM (
+                SELECT value AS v FROM provisiond.current_rates WHERE currency=t.terms#>>'{offer,currency}' AND available
+                UNION ALL SELECT t.terms->'rate' WHERE t.terms#>>'{offer,currency}'='BTC') v LIMIT 1) r ON true
+            WHERE c.state='open' AND s.provider_account=ANY($1) AND s.status IN ('account_unreachable','credentials_rejected')
+              AND t.terms#>>'{offer,currency}' IS NOT NULL AND t.terms#>>'{rate,rate_num}' IS NOT NULL
+            ON CONFLICT(idempotency_key) DO NOTHING RETURNING id", &[&accounts]).await?;
+        Ok(())
     }
     async fn tenants(&mut self, sql: &str, account: &str) -> Result<Vec<String>> {
         let rows = self.rows(sql, &[&account]).await?;
@@ -100,5 +121,24 @@ impl Transaction {
         }
         let after: i64 = self.rows(open, &[&affected]).await?[0].get(0);
         Ok((affected, before - after))
+    }
+
+    /// API-57: a tenant that is active without a healthy account gets one as soon as there is one. Every
+    /// resolution pass looks at the stored state, so neither a crash nor a missed event leaves a tenant without.
+    pub(in crate::engine) async fn assign_tenants(
+        &mut self,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        let waiting = self.tenants("SELECT t.id FROM provisiond.tenants t WHERE t.status='active'
+            AND EXISTS(SELECT 1 FROM provisiond.provider_accounts a JOIN provisiond.provider_account_status s ON s.provider_account=a.account
+                WHERE a.assignable AND s.status=$1)
+            AND NOT EXISTS(SELECT 1 FROM provisiond.tenant_provider_accounts p JOIN provisiond.provider_account_status s USING(provider_account)
+                WHERE p.tenant_id=t.id AND s.status=$1)
+            ORDER BY t.activated_at,t.id LIMIT 32", "healthy").await?;
+        let mut assigned = Vec::new();
+        for tenant in waiting {
+            let account = self.assign_account(&tenant).await?;
+            assigned.push((tenant, account));
+        }
+        Ok(assigned)
     }
 }

@@ -108,6 +108,12 @@ def bad_subject(w):
                 assert alarmed(w) == expected, alarmed(w)
             running(w, lambda: w.h.sql(OPEN) == '0')
 
+        # OPS-32: the first condition is stored while an alarm pass is between its two reads.
+        gate = w.h.proxy.arm('WITH current AS (SELECT DISTINCT ON (name,subject)', 'send')
+        gate.wait()
+        w.h.sql(f"""INSERT INTO provisiond.alarm_episodes(name,subject,details)
+            VALUES('{SKIPPED}','metering/{bad}','{json.dumps({'pass': 'metering', 'subject': bad})}')""")
+        gate.release()
         for _ in range(2):
             with skipped('metering', bad, 'meter_totals', 'INSERT OR UPDATE', 'subject_id', bad):
                 behind = mark(w, bad)

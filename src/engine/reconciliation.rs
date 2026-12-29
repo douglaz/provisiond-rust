@@ -337,12 +337,11 @@ impl Engine {
         self.database.ensure_new_work()?;
         self.test_hold("hold-resolution-sweep", "operations")
             .await?;
-        self.test_hold("hold-provider-read", "operations").await?;
         // OPS-32/LDG-69: no worker permit or machine hold is acquired, and no
         // pool checkout is retained across the provider reads below. STO-55: this
         // periodic component checks out from the write checkout set aside for it.
         let component = self.database.reconciliation_component();
-        let pending=self.transaction(&component,|tx|Box::pin(async move {
+        let (pending,assigned)=self.transaction(&component,|tx|Box::pin(async move {
             // OPS-33: normalize older unresolved rows once, before any mutable
             // evidence write. New startup classifications already have an origin.
             let legacy=tx.rows("SELECT id::text,tenant_id FROM provisiond.operations WHERE status='needs_reconciliation' AND mutation_wait_ended_at IS NULL ORDER BY tenant_id,id",&[]).await?;
@@ -362,8 +361,14 @@ impl Engine {
                        AND s.outcome->>'http_status'='404'
                        AND s.outcome->>'external_id'=o.request_summary->>'external_id'))
              )",&[]).await?;
-            Ok(serde_json::from_str::<Value>(&rows[0].get::<_,String>(0))?)
+            Ok((serde_json::from_str::<Value>(&rows[0].get::<_,String>(0))?,tx.assign_tenants().await?))
         })).await?;
+        for (tenant, account) in assigned {
+            component.trace(
+                json!({"event":"tenant_assigned","tenant":tenant,"provider_account":account}),
+            );
+        }
+        self.test_hold("hold-provider-read", "operations").await?;
         let pending = pending.as_array().context("pending operations")?;
         for row in pending {
             self.database.ensure_new_work()?;

@@ -216,14 +216,8 @@ pub(super) async fn credit(
     let tenant:String=tx.rows("SELECT COALESCE(attributed_tenant_id,tenant_id) FROM provisiond.deposits WHERE id=$1::text::uuid",&[&payment.deposit]).await?[0].get(0);
     // API-35/57: serialize the same tenant, credit, activate and distribute atomically.
     let activated=tx.rows("UPDATE provisiond.tenants SET status='active',activated_at=transaction_timestamp() WHERE id=$1 AND status='pending' AND (SELECT COALESCE(sum(amount_sats),0) FROM provisiond.ledger_entries WHERE tenant_id=$1 AND kind IN ('topup','correction')) >= $2::bigint RETURNING id",&[&tenant,&p.n("activation_sats")]).await?;
-    if !activated.is_empty() {
-        tx.rows("SELECT pg_advisory_xact_lock(1347572815,0)", &[])
-            .await?;
-        let assigned=tx.rows("INSERT INTO provisiond.tenant_provider_accounts(tenant_id,provider_account,policy_version) SELECT $1,a.account,'least-assigned-v1' FROM provisiond.provider_accounts a JOIN provisiond.provider_account_status s ON s.provider_account=a.account WHERE a.assignable AND s.status='healthy' ORDER BY (SELECT count(*) FROM provisiond.tenant_provider_accounts t WHERE t.provider_account=a.account),a.account LIMIT 1 FOR UPDATE OF s RETURNING provider_account",&[&tenant]).await?;
-        if assigned.is_empty() {
-            component
-                .trace(json!({"event":"activation_without_healthy_assignment","tenant":tenant}));
-        }
+    if !activated.is_empty() && tx.assign_account(&tenant).await?.is_none() {
+        component.trace(json!({"event":"activation_without_healthy_assignment","tenant":tenant}));
     }
     ensure!(
         component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,

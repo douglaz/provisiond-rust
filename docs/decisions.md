@@ -8686,8 +8686,9 @@ none of the forbidden module edges, apart from building a transaction outside `s
   clause ("`engine` MUST NOT depend on `api`") is the only one that needs a crate. `src/api/` is
   therefore compiled into the `api` program alone, and the library has no such module. Customer
   credentials (`auth`) and the payment rail live there, so `engine` cannot name them either.
-- **Modules and allowed edges.** *core* (`address`, `alarm`, `environment`, `local`, `pricing`, `terms`,
-  `wire`) names only core: no HTTP, no database. `http` and `store` each name core. `entry`, which
+- **Modules and allowed edges.** *core* (`address`, `alarm`, `environment`, `local`, `pricing`,
+  `wire`) names only core: no HTTP, no database. `terms` is a layer of its own since
+  [D-150](#d-150-the-terms-of-a-provider-leave-core). `http` and `store` each name core. `entry`, which
   opens a program's store, names core and `store`. `ledger` names core and `store`.
   `engine::provider` names core, `http` and `store`. `engine` names core, `store`, `entry`, `ledger`
   and its drivers. `api` names core, `http`, `store`, `entry` and `ledger`, and of `engine` only the
@@ -9166,3 +9167,53 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
 - **An unresolved delete whose machine was read gone ends as applied (PRV-36, CNF-237).** Before, a resolution read that showed the
   machine once more ended it as not applied, although the machine was recorded as gone and its money was released. The
   resolution now takes the recorded absence and its instant. The machine's own record never changed back.
+
+### D-146. What the store may hold about a person
+
+- **Every column is on a reviewed list (STO-21, CNF-80).** `tests/postgres/columns.txt` names each column of the schema, and the migration
+  test fails when one is added. The question to answer for a new column is at the head of that file.
+- **A create's SSH key is stored and sent without its comment.** The comment often is an address such as `name@host`, and no order needs it.
+  The fingerprint of the idempotency key (WIR-3) still covers the body as it was sent.
+- **Text that the caller chooses is not read for its meaning:** the hostname, the labels, the user data and the idempotency key. The
+  specification requires these fields, and the service asks for no personal data in them. The request, with labels and user data, is
+  removed when the operation settles.
+
+### D-147. The engine alarms a standby that confirms nothing
+
+- **One alarm for each stall (OVR-18, STO-7, CNF-296).** When a COMMIT of the engine has waited two seconds for the synchronous standby,
+  the engine writes one alarm line. The next COMMIT that ends closes the stall, so a second stall alarms again. The engine goes on waiting: the
+  commit policy does not change, and nothing is reported as done that the standby has not confirmed.
+- **The threshold is measured where the wait is seen.** The observer of OPS-49 already reads which COMMIT waits in `SyncRep`. Two seconds is far
+  above the time of a normal confirmation and below the time in which a caller gives up. It is no parameter of the specification.
+- **The alarm is no episode in the store,** because a stalled store can confirm no row. The API does not alarm: it shares the store with the engine, and the
+  engine commits at least once in every resolution pass.
+
+### D-148. A tenant without a healthy account gets one in the next pass
+
+- **The engine assigns, from the stored state (API-57, CNF-191).** Each resolution pass looks for active tenants that hold no healthy provider account
+  and gives each the healthy assignable account with the fewest tenants. The activation transaction uses the same statement. The pass does it in the
+  transaction that it already opens to read the waiting operations, so it takes no further connection of the write pool. It
+  runs every second, which is more often than the account sweep that API-57 names, so a recorded `healthy` or a new account needs no wake-up of its own.
+- **A tenant whose only account stopped being healthy gets a second one.** The first assignment stays, because its machines are still there. The operator's
+  re-assignment of API-62 is not built.
+- One pass assigns at most 32 tenants, and the next one goes on.
+
+### D-149. What the operator carries on a lost account is a record of its own
+
+- **One record for each open commitment (SEC-46, LDG-66, STO-37, CNF-188).** When an account is recorded `account_unreachable` or
+  `credentials_rejected`, by the operator, by a refusal that the driver saw or by recovery, the same transaction writes an
+  `operator_deficiencies` row with the cause `account_loss` for each commitment that is open on the account. The commitment stays open.
+- **The amount is the reservation in the provider's currency,** at the rate in force, or at the accepted rate where there is none. The row
+  then has no rate, as LDG-66 asks. The specification names no amount. A reservation covers the operator's margin too, so the amount is an upper bound.
+- **The record is history and enters no sum.** No tenant's balance changes, and LDG-75 excludes the cause from the accrual. A second loss of the
+  account adds no row for the same commitment, and `healthy` or `terminated` removes none.
+
+### D-150. The terms of a provider leave `core`
+
+- **`terms` is a layer between `core` and the drivers (OVR-14, OVR-15, PRV-13c, CNF-144).** It holds what a deployment states for a hosted account
+  and what its driver declares, as plain values without a credential or a request. The rules that decide whether such an offer is sold, and at which
+  rate, move there from `pricing`. `store`, `api`, `engine` and the drivers may name it. `core` may not.
+- **`pricing` reads only what is declared.** An order channel is paid first when the account declares `provider_payment: pay_first`, whatever its kind.
+  An account that has neither of the two known kinds is refused when its configuration is read, and so is a simulator that declares pay-first payment.
+- **`tools/boundary.py` asserts it on the source.** A provider's name anywhere in `core`, a read of an account's `kind`, and a number or named
+  constant that is not on the list each fail the gate. A number is added to the list with the word that says what it is.

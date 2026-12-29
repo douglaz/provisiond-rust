@@ -3,8 +3,10 @@ import json
 import time
 import unittest
 
-from test_lnvps_journey import iteration_only, journey_database
+from test_lnvps_journey import check_declarations, iteration_only, journey_database
 from w4_regressions import funded
+from w5 import snapshot
+from w6 import deletion
 from workflow import Workflow
 
 
@@ -18,7 +20,7 @@ class OfferTests(unittest.TestCase):
                 date = time.strftime('%Y-%m-%d', time.gmtime())
                 account = 'sim-a'
                 good = dict(w.offer, id='declared', billing_unit=None, traffic_bound=None)
-                changes = dict(cancellation_bound={name: date for name in
+                changes = dict(channels=['orders', 'alternate'], cancellation_bound={name: date for name in
                                ('declared', 'allowance', 'no-traffic', 'no-unit')},
                                traffic_bound={'declared': 'unlimited', 'no-traffic': None},
                                billing_unit={'declared': dict(seconds=60, native_floor='0.02')})
@@ -60,6 +62,22 @@ class OfferTests(unittest.TestCase):
                     FROM provisiond.machines WHERE id=(SELECT machine_id
                     FROM provisiond.operations WHERE id='{op}')""")
                 self.assertEqual(seconds, '60')
+                state = snapshot(w, op)
+                w.wait_status(deletion(w, tenant, state['machines'][0]['id'], 'declared-delete'), 'succeeded')
+                asked = {(e['path'], e.get('channel')) for e in map(json.loads, (h.root/'provider/timing.jsonl').read_text().splitlines())
+                         if e.get('account') == account}
+                paths = {path for path, _ in asked}
+                check_declarations(
+                    self, state, dict(list_offers='/offers' in paths, provision_virtual='/order' in paths, delete_machine='/delete' in paths),
+                    dict(account=account, kind='local_simulator', ordering_channels=[dict(
+                        name=name, provider_payment='invoiced_later', correlator='operation_id', offer_is_resource=False,
+                        order_budget=dict(limit=20, per=86400)) for name in ('orders', 'alternate')],
+                        evidence_sources=dict(delete=['write_goal_state', 'resource_read']),
+                        visibility_window=dict(declared_seconds=1, sample_size=0, unmeasured=True),
+                        rescue_address_family=None, surviving_attachments=[],
+                        **{k: changes[k] for k in ('cancellation_bound', 'traffic_bound', 'billing_unit')}),
+                    dict(ordering_channels={('/enumerate', 'orders'), ('/enumerate', 'alternate')} <= asked,
+                         evidence_sources='/get' in paths, traffic_bound=quote['traffic_bound'] == 'unlimited', billing_unit=seconds == '60'))
             finally:
                 try:
                     w.close()

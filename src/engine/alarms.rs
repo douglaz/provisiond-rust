@@ -126,7 +126,8 @@ impl Engine {
                     current.extend(solvency::stale(tx, check_age_seconds).await?);
                     // Pending rows: this pass's new episodes and every stored episode whose line
                     // is unwritten, by its persisted id, even if its condition has since cleared.
-                    // Only an episode whose line is written ends when its condition clears.
+                    // Only an episode whose line is written ends when its condition clears. A
+                    // `subject_skipped` stored after the first read has not ended: the next pass has it.
                     let pending = tx
                         .rows(
                             "WITH current AS (SELECT DISTINCT ON (name,subject) name,subject,details
@@ -141,7 +142,7 @@ impl Engine {
                                 WHERE e.alerted_at IS NULL RETURNING e.id,e.name,e.subject,e.details),
                              pending AS (SELECT id,name,subject,details,false AS clear FROM raised UNION ALL
                                 SELECT id,name,subject,details,true FROM provisiond.alarm_episodes e
-                                WHERE e.alerted_at IS NULL AND NOT EXISTS (
+                                WHERE e.alerted_at IS NULL AND (e.name<>'subject_skipped' OR e.details ? 'ended') AND NOT EXISTS (
                                     SELECT 1 FROM current c WHERE c.name=e.name AND c.subject=e.subject))
                              SELECT COALESCE(jsonb_agg(jsonb_build_object('id',id,'name',name,'details',details,
                                 'clear',clear) ORDER BY name,subject),'[]')::text FROM pending",

@@ -4,7 +4,7 @@ Stage served is M16e of P1, part 3. The clause tables refer to the
 [pinned checklist](https://github.com/douglaz/provisiond/blob/d0b97194366c17f3a0867c493d80725b7286a304/10-conformance-checklist.md).
 The choices are in [D-131](../docs/decisions.md#d-131-the-credential-boundary-in-the-code).
 
-The [current recording](runs/m16d-batch5/manifest.json) repeats every scenario of this page. The
+The [current recording](runs/m16d-batch6/manifest.json) repeats every scenario of this page. The
 manifest in commit `8214b97` records 66 passing scenarios on clean commit
 `bb219894d279dfa65da1263de324193b70e37cb8`: the 59 of the previous recording, repeated because one
 manifest covers all whole items, and seven more. The run started at `2026-12-26T13:26:04Z` and finished
@@ -13,7 +13,7 @@ at `2026-12-26T14:01:15Z` with PostgreSQL 18.6 and Rust 1.97.1. The manifest SHA
 in commit `95fce64`.
 
 CNF-58, CNF-60, CNF-61, CNF-71, CNF-72, CNF-73, CNF-81, CNF-102, CNF-104, CNF-142, CNF-151, CNF-153,
-CNF-157 and CNF-173 are new as whole items. CNF-149, CNF-248, CNF-251 and CNF-253 are partial. Each
+CNF-157 and CNF-173 are new as whole items. CNF-248, CNF-251 and CNF-253 are partial, and CNF-149 was until the [sixth batch](m16d-batch6.md#cnf-149). Each
 table below says what is missing.
 
 "Every case" is the whole PostgreSQL suite. Every reply of the service in it passes `wire_rules`, and
@@ -139,7 +139,7 @@ by the source check and not by the compiler.
 |---|---|
 | Every row of the surface table is a route, and every route is a row | `test_the_routing_table_is_the_pinned_surface`. The rows without a handler are named by the test. |
 | `DOM-13`'s pairs against `WIR-20`; `WIR-10a`'s values; `WIR-35`'s two sets | The same test |
-| **Every endpoint that the requirements mandate is in the table** | **Not true at the pin.** `WIR-52` defines two attachment routes that the table lacks. The routing table holds both as a named addition. |
+| Every endpoint that the requirements mandate is in the table | Since the pin moved, the table has the two attachment routes of `WIR-52`. The sixth batch adds [the comparison](m16d-batch6.md#cnf-149) with the requirement bodies. |
 
 ## CNF-157
 

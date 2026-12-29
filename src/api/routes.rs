@@ -232,6 +232,31 @@ mod tests {
         assert!(own.is_empty(), "not in the pinned table: {own:?}");
     }
 
+    /// CNF-149, the same diff over the requirement bodies: each route has one that names it, and each
+    /// route that one names is here.
+    #[test]
+    fn the_requirements_name_each_route() {
+        let shape = |path: &str| {
+            let part = |part| match str::starts_with(part, '{') {
+                true => "{}",
+                false => part,
+            };
+            path.split('/').map(part).collect::<Vec<_>>().join("/")
+        };
+        let own: BTreeSet<_> = ROUTES.iter().map(|r| (r.method, shape(r.path))).collect();
+        let pinned = pinned();
+        let named = pinned["mandated"].as_array().expect("mandated").iter();
+        let (bare, routes): (Vec<_>, Vec<_>) = named
+            .map(|route| (route[0].as_str().unwrap(), route[1].as_str().unwrap()))
+            .partition(|(method, _)| method.is_empty());
+        let routes: BTreeSet<_> = routes.into_iter().map(|(m, p)| (m, p.to_owned())).collect();
+        assert_eq!(own, routes);
+        let paths: BTreeSet<_> = own.iter().map(|(_, path)| path.as_str()).collect();
+        let others = bare.iter().filter(|(_, path)| !paths.contains(path));
+        // API-2 names it as the beginning of a path.
+        assert_eq!(others.collect::<Vec<_>>(), [&("", "/v1/tenants/{}")]);
+    }
+
     /// CNF-151, API-48: a changing route answers at once exactly where the pinned list says so.
     #[test]
     fn the_synchronous_routes_are_the_pinned_list() {
@@ -361,6 +386,22 @@ mod tests {
             assert_eq!(
                 api::operator::resolutions(stored),
                 texts(&set.expect("set")[1])
+            );
+        }
+        // WIR-35, OPS-11: the two sets reach every kind but the two that are never left unresolved.
+        let sets = pinned["resolutions"].as_array().expect("sets");
+        let resolved: Vec<_> = sets.iter().flat_map(|set| texts(&set[0])).collect();
+        let mut kinds = texts(&enums["kind"]);
+        assert!(resolved.iter().all(|kind| kinds.contains(kind)));
+        kinds.retain(|kind| !resolved.contains(kind));
+        assert_eq!(kinds, ["refresh", "suspend_tenant"]);
+        for name in ["requested_by", "system_reason"] {
+            let emitted = texts(&pinned["emitted"][name]);
+            assert!(!emitted.is_empty());
+            assert!(
+                emitted
+                    .iter()
+                    .all(|word| texts(&enums[name]).contains(word))
             );
         }
         // DOM-13 against WIR-20. No install is built, so the two pinned lists are compared.

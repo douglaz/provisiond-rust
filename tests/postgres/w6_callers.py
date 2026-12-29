@@ -1,15 +1,17 @@
 """API-7/10/36/40/43/50/52, STO-4/35: what a caller without a credential, a pending tenant, and two
 principals with one key can reach."""
+from collections import Counter
 from hashlib import sha256
 from http.client import HTTPConnection
 import json
 from pathlib import Path
 import re
+from secrets import token_hex
 from uuid import uuid4
 
 from harness import eventually
 from w4_regressions import funded
-from workflow import PINNED, http
+from workflow import PINNED, SSH_KEY, http
 
 # None of these is a body that any write accepts, and the last does not parse.
 BODIES = (b'{"unknown_field":true}', b'{"acknowledge_purchase":"yes","amount_sats":-1}', b'{"unfinished')
@@ -185,14 +187,25 @@ def secrets(w):
     # A used token in operation records and logs as well: this one buys a machine.
     active = funded(w, 'secrets-active')
     raw += [active['spending_token'], active['recovery_credential']]
+    # CNF-16, SEC-3: a private key that is sent for a public one is refused and is not repeated.
+    private = token_hex(40)
+    sent = dict(w.create_body(active), ssh_public_keys=['-----BEGIN OPENSSH PRIVATE KEY-----\n' + private])
+    code, reply, _ = http(w.h.ports[4], 'POST', '/v1/machines', sent, active['spending_token'], 'secrets-private-key')
+    assert (code, reply['error']['details']) == (400, dict(field='/ssh_public_keys/0')) and private not in json.dumps(reply), reply
     w.start_engine()
-    op = w.request('POST', '/v1/machines', w.create_body(active), active, 'secrets-create', status=202)['id']
+    # CNF-289, STO-50: none of the caller's own values outlives the purge of the request.
+    own = dict(hostname='payload-host', user_data='payload-user-data', labels=dict(payload='payload-label'),
+               ssh_public_keys=[SSH_KEY + ' payload@comment'])
+    op = w.request('POST', '/v1/machines', dict(w.create_body(active), **own), active, 'secrets-create', status=202)['id']
     w.wait_status(op, 'succeeded')
     w.stop_engine()
+    purged, summary = json.loads(w.h.sql(f"SELECT jsonb_build_array(request IS NULL,request_summary) FROM provisiond.operations WHERE id='{op}'"))
+    assert purged and not [v for v in ('payload', SSH_KEY.split()[1]) if v in json.dumps(summary)], summary
+    assert set(summary) == {'kind', 'offer', 'setup_fee', 'first_unit', 'provider_account', 'correlator'}, sorted(summary)
     text = stored_and_logged(w)
     assert op in text['the store'] and {'primary.log', 'api-0.stdout', 'engine-0.stdout'} <= set(text), sorted(text)
-    kept = [name for name, content in text.items() for value in raw if value in content]
-    assert not kept, ('API-39: a raw credential was kept', kept)
+    kept = [name for name, content in text.items() for value in [*raw, private] if value in content]
+    assert not kept, ('API-39, SEC-3: a raw credential was kept', kept)
     hashed = [sha256(value.encode()).hexdigest() for value in raw[1:]]
     assert all(value in text['the store'] for value in hashed), 'STO-34: the hashes of the credentials in force'
     # The comparison is of the hash, and by the one function that takes the same time wherever they differ.
@@ -293,4 +306,51 @@ def identifiers(w):
     w.h.event('identifiers_observed', reaped=tenant['tenant_id'], refused=len(refusals), newcomer=newcomer['tenant_id'])
 
 
-CALLERS = dict(w6_identifiers=identifiers, w6_enrolment_secrets=secrets, w6_unauthenticated_writes=unauthenticated, w6_pending_surface=pending, w6_one_key=one_key, w6_no_caller_address=no_address)
+def late_assignment(w):
+    """API-57, SEC-43, STO-36 (CNF-191): who gets which provider account, at once or after an account is healthy again."""
+    from w5 import events
+    from w6_startup import record_status
+    accounts, sweep = ('sim-a', 'sim-b'), w.control/'hold-resolution-sweep'
+    w.stop_engine()
+
+    def assigned():
+        rows = w.h.sql("SELECT tenant_id,provider_account FROM provisiond.tenant_provider_accounts ORDER BY tenant_id,assigned_at").splitlines()
+        return [row.split('|') for row in rows]
+
+    def spread():
+        held = Counter(account for _, account in assigned())
+        return abs(held['sim-a'] - held['sim-b']) <= 1
+    for n in range(3):
+        w.fund(w.enrol(), f'assigned-{n}')
+        assert spread(), assigned()
+    before = assigned()
+    w.h.sql("UPDATE provisiond.provider_account_status SET status='account_unreachable'")
+    waiting = [w.enrol() for _ in range(3)]
+    for n, tenant in enumerate(waiting):
+        w.fund(tenant, f'unassigned-{n}', assignment=False)
+        assert w.request('GET', '/v1/enrol/' + tenant['handle']) == {'status': 'active'}
+    assert {e['tenant'] for e in w.events('api', 'activation_without_healthy_assignment')} == {t['tenant_id'] for t in waiting}
+    # Killed after both accounts are recorded healthy and before the pass that assigns.
+    sweep.touch()
+    engine = w.start_engine()
+    eventually(lambda: any(e['hold'] == sweep.name for e in events(engine, 'test_held')))
+    for account in accounts:
+        record_status(w, account, 'healthy', 'assign-' + account)
+    engine.kill()
+    engine.wait(timeout=5)
+    sweep.unlink()
+    assert assigned() == before
+    w.start_engine()
+    eventually(lambda: len(assigned()) == len(before) + 3)
+    w.stop_engine()
+    assert spread() and {t for t, _ in assigned()} == {t for t, _ in before} | {t['tenant_id'] for t in waiting}
+    for tenant in waiting:
+        assert len(w.request('GET', '/v1/providers', tenant=tenant)['providers']) == 1
+    # STO-36: a tenant whose only account is no longer healthy gets another one.
+    record_status(w, 'sim-a', 'account_unreachable', 'assign-lost')
+    w.start_engine()
+    eventually(lambda: {t for t, account in assigned() if account == 'sim-b'} == {t for t, _ in assigned()})
+    w.h.event('late_assignment_observed', assigned=assigned())
+
+
+CALLERS = dict(w6_late_assignment=late_assignment, w6_identifiers=identifiers, w6_enrolment_secrets=secrets, w6_unauthenticated_writes=unauthenticated, w6_pending_surface=pending, w6_one_key=one_key, w6_no_caller_address=no_address)

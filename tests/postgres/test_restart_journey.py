@@ -84,6 +84,13 @@ def operation(w, op):
 WAITING = ['queued', 0, 'open', True]
 
 
+def carried(w, op):
+    """SEC-46, LDG-66: what the operator carries for an order's commitment while its account is lost."""
+    return json.loads(w.h.sql(f"""SELECT COALESCE(jsonb_agg(jsonb_build_array(provider_account,subject_kind,subject_id,
+        native_minor,currency,rate_num,rate_den)),'[]') FROM provisiond.operator_deficiencies
+        WHERE operation_id='{op}' AND cause='account_loss' AND absorbed_seconds=0"""))
+
+
 def claimed_after_wait(w, op, account):
     """The claim and the end of the wait in the engine's own trace order."""
     trace = events(w.engine)
@@ -190,6 +197,8 @@ def unsettled_after_paid_read(test, journey, upstream, op, refused):
         test.assertEqual(w.h.sql("SELECT status FROM provisiond.provider_account_status WHERE provider_account='lab'"),
                          'credentials_rejected')
         test.assertEqual(w.status(op), 'needs_reconciliation', 'the recorded delivery survives the refusal')
+        reserved = snapshot(w, op)['commitment']['reserved_sats']
+        test.assertEqual(carried(w, op), [['lab', 'operation', op, reserved * 1000, 'BTC', 1, 1000]])
     # PRV-33: this channel declares no correlator, so attaching the machine is an operator action.
     operator(w, f'/v1/operations/{op}/actions/resolve',
              dict(resolution='observed', external_id='1', operator_ref='restart-observed'), 'restart-observed')
@@ -478,8 +487,29 @@ class StartupTests(unittest.TestCase):
             kill_engine(w)
             waiting = tenant_of(w, 'sim-a', 'wait-successor')
             create = queue_create(w, waiting, 'wait-successor')
-            w.h.sql(f"UPDATE provisiond.operations SET available_at=now()+interval '1 hour' WHERE id='{create}'")
+            late = tenant_of(w, 'sim-a', 'wait-late')
+            refused = queue_create(w, late, 'wait-refused')
+            w.h.sql(f"UPDATE provisiond.operations SET available_at=now()+interval '1 hour' WHERE id IN ('{create}','{refused}')")
             restart(w, 'sim-a')
+
+            # CNF-188: the pass has completed, and the account is lost before the claim. That create fails and releases
+            # its own. Each commitment has one record of what the operator carries, and no tenant's money moves.
+            books = "SELECT md5(string_agg(l::text,'' ORDER BY id)) FROM provisiond.ledger_entries l"
+            entries, held = w.h.sql(books), {op: snapshot(w, op) for op in (kept, refused)}
+            record_status(w, 'sim-a', 'account_unreachable', 'wait-lost')
+            w.h.sql(f"UPDATE provisiond.operations SET available_at=now() WHERE id='{refused}'")
+            w.wait_status(refused, 'failed')
+            self.assertEqual(operation(w, refused), ['failed', 1, 'closed', False])
+            self.assertEqual(external(w, refused), [])
+            self.assertEqual(snapshot(w, kept)['commitment']['state'], 'open')
+            num, den = json.loads(w.h.sql("""SELECT jsonb_build_array(value->'rate_num',value->'rate_den')
+                FROM provisiond.current_rates WHERE currency='USD' AND available"""))
+            records = {op: [['sim-a', kind, subject, -(-held[op]['commitment']['reserved_sats'] * den // num), 'USD', num, den]]
+                       for op, kind, subject in ((kept, 'machine', held[kept]['machines'][0]['id']),
+                                                 (refused, 'operation', refused))}
+            self.assertEqual({op: carried(w, op) for op in records}, records)
+            self.assertEqual(w.h.sql(books), entries)
+            record_status(w, 'sim-a', 'healthy', 'wait-found')
             kill_engine(w)
             w.h.sql(f"UPDATE provisiond.operations SET available_at=now() WHERE id='{create}'")
             w.provider_control(key_list_fault=dict(account='sim-a', fault='rate_limited'))
@@ -497,6 +527,7 @@ class StartupTests(unittest.TestCase):
             retire(w, kept)
             opened = "SELECT count(*) FROM provisiond.commitments WHERE state='open'"
             before = int(w.h.sql(opened))
+            self.assertEqual({op: carried(w, op) for op in records}, records, 'one record for each commitment')
             released = record_status(w, 'sim-a', 'terminated', 'wait-terminated')['commitments_released']
             self.assertGreater(released, 1)
             self.assertEqual(released, before - int(w.h.sql(opened)))

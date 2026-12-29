@@ -331,7 +331,7 @@ impl PublicReads<'_> {
 impl ExchangeRates {
     fn eur_snapshot(&self) -> anyhow::Result<Value> {
         let rate = self.rates.get("EUR").context("missing EUR exchange rate")?;
-        crate::pricing::indicative_eur_rate(rate.get(), self.updated)
+        crate::pricing::indicative_eur_rate(rate.get(), self.updated, crate::terms::RATE_SOURCE)
     }
 }
 

@@ -1,5 +1,6 @@
 //! DOM-9, DOM-16, PRV-13/44/47/51: the terms a deployment states for an LNVPS account, and what the
-//! LNVPS driver declares. Plain values: nothing here holds a credential or sends a request.
+//! LNVPS driver declares. Plain values: nothing here holds a credential or sends a request. CNF-144:
+//! this layer is the only place outside the driver that may state such a term; `core` cannot name it.
 use crate::{address::Address, pricing, wire};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,8 @@ pub const NETWORKS: &[&str] = &["bitcoin", "regtest", "testnet", "signet", "simn
 
 pub const MONTH_BOUND: u64 = 31 * 24 * 3600;
 const DEFAULT_DELETE_SECONDS: u64 = 30;
+/// OVR-20: the only source that an approved EUR basis may name.
+pub(crate) const RATE_SOURCE: &str = "lnvps_exchange_rate";
 
 /// OVR-20, D-109/110: the pilot admission record carried on the account.
 #[derive(Deserialize)]
@@ -66,7 +69,7 @@ fn pilot(config: &Value) -> Result<Option<Pilot>> {
                 && p.dedicated_payer
                 && p.operator_only
                 && p.eur_rate.as_ref().is_none_or(|basis| {
-                    basis.source == "lnvps_exchange_rate"
+                    basis.source == RATE_SOURCE
                         && basis.max_age().is_some()
                         && !basis.offers.is_empty()
                         && !basis.approval.trim().is_empty()
@@ -114,6 +117,11 @@ pub fn order_template<'a>(
 /// the capability and channel declarations.
 pub fn engine_descriptor(account: &str, config: &Value) -> Result<Value> {
     let mut descriptor = config.clone();
+    ensure!(
+        config["kind"] == "lnvps"
+            || config["kind"] == "local_simulator" && !pricing::pay_first(config),
+        "unsupported provider account kind"
+    );
     if config["kind"] == "lnvps" {
         pilot_limit_msat(config)?;
         let allow_orders = config["allow_orders"]
@@ -123,7 +131,7 @@ pub fn engine_descriptor(account: &str, config: &Value) -> Result<Value> {
         Address::parse(base)
             .map_err(|_| invalid("expected HTTPS or localhost HTTP with an explicit port"))?;
         custom_offers(config)?;
-        let currency = pricing::lnvps_currency(config).context("invalid LNVPS currency")?;
+        let currency = lnvps_currency(config).context("invalid LNVPS currency")?;
         // PRV-13: keep existing A2 account records usable with a finite bound.
         let delete_seconds = config
             .get("delete_seconds")
@@ -403,5 +411,288 @@ impl CustomOffer {
             "disk_type":self.disk_type, "disk_interface":self.disk_interface, "transfer_gb":self.transfer_gb,
             "ip4_count":self.ip4_count, "ip6_count":self.ip6_count,
         })
+    }
+}
+
+pub fn sellable(o: &Value, d: &Value) -> bool {
+    sellable_at(o, d, chrono::Utc::now().date_naive())
+}
+
+pub fn sellable_at(o: &Value, d: &Value, today: chrono::NaiveDate) -> bool {
+    let Some(unit) = pricing::declared_billing_unit(o, d) else {
+        return false;
+    };
+    // PRV-13b/31/51: both products need a provider cost stop and delete path.
+    let product = if pricing::pay_first(d) {
+        o["kind"] == "virtual"
+            && o["recurring_period"] == "month"
+            && o["period_seconds"] == MONTH_BOUND
+            && o["period_seconds"] == unit["seconds"]
+            && o["setup_fee"] == "0"
+            && lnvps_sale_terms(o, d)
+    } else {
+        o["period_seconds"] == 3600
+    };
+    product
+        && pricing::traffic_sellable(o, d)
+        && d["stop_cost"] == true
+        && pricing::has(d, "delete_machine")
+        && o["attachments"].as_array().is_some_and(|a| a.is_empty())
+        && o["sellable"] == true
+        && pricing::cancellation_date(o, d).is_ok_and(|date| date.is_some_and(|date| date <= today))
+}
+
+pub fn lnvps_currency(descriptor: &Value) -> Option<&str> {
+    match descriptor.get("currency") {
+        None => Some("BTC"),
+        Some(value) => value.as_str().filter(|code| matches!(*code, "BTC" | "EUR")),
+    }
+}
+
+/// PRV-13b/44/51, D-109: keep the strict BTC profile as the default.
+pub(crate) fn lnvps_sale_terms(offer: &Value, descriptor: &Value) -> bool {
+    offer["id"]
+        .as_str()
+        .is_some_and(|id| order_template(id, descriptor).is_ok())
+        && approved_pair(offer, descriptor).is_some_and(|scale| {
+            offer["recurring_price"]
+                .as_str()
+                .is_some_and(|price| pricing::positive(price, scale))
+        })
+}
+
+/// PRV-51 step 3, OVR-20: BTC pays BTC; EUR needs the pilot's basis for this offer.
+/// The claim re-check uses the accepted rate, so sale does not need a current one.
+fn approved_pair(offer: &Value, descriptor: &Value) -> Option<u32> {
+    let pilot = pilot_limit_msat(descriptor).ok()?;
+    match (lnvps_currency(descriptor)?, offer["currency"].as_str()?) {
+        ("BTC", "BTC") => Some(pricing::BTC_SCALE),
+        ("EUR", "EUR") if pilot.is_some() => {
+            eur_basis(descriptor, offer["id"].as_str()?).map(|_| 2)
+        }
+        _ => None,
+    }
+}
+
+/// LDG-4/28 and D-109: select the conversion carried by the offer for this profile.
+pub(crate) fn pay_first_rate(offer: &Value, descriptor: &Value) -> Option<Value> {
+    match approved_pair(offer, descriptor)? {
+        pricing::BTC_SCALE => Some(pricing::btc_rate()),
+        _ => {
+            let rate = &offer["metadata"]["quote_rate"];
+            (rate["currency"] == "EUR"
+                && rate["minor_scale"] == 2
+                && rate["source"] == RATE_SOURCE
+                && rate["haircut_bps"] == 0
+                && rate["rate_num"].as_i64().is_some_and(|n| n > 0)
+                && rate["rate_den"].as_i64().is_some_and(|n| n > 0)
+                && rate["observed_at"]
+                    .as_str()
+                    .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()))
+            .then(|| rate.clone())
+        }
+    }
+}
+
+/// OVR-20: quotes and acceptance need a positive observation within the approved age.
+pub fn fresh_pay_first_rate(
+    offer: &Value,
+    descriptor: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Value> {
+    let rate = pay_first_rate(offer, descriptor)?;
+    if rate["currency"] == "BTC" {
+        return Some(rate);
+    }
+    let basis = eur_basis(descriptor, offer["id"].as_str()?)?;
+    let observed = chrono::DateTime::parse_from_rfc3339(rate["observed_at"].as_str()?).ok()?;
+    let age = now.signed_duration_since(observed);
+    let bound = basis.max_age()?;
+    (chrono::TimeDelta::zero()..=bound)
+        .contains(&age)
+        .then_some(rate)
+}
+
+/// WIR-30, API-7 and PRV-51: price customer quotes and verify pay-first conversion.
+pub fn customer_quote(
+    offer: &Value,
+    descriptor: &Value,
+    rate: &Value,
+    runway: i64,
+) -> Result<pricing::Price> {
+    ensure!(
+        runway >= pricing::wind_seconds(descriptor)?,
+        "runway below wind-down floor"
+    );
+    customer_quote_at_runway(offer, descriptor, rate, runway)
+}
+
+/// API-69: rank using the requested runway and the account's winding costs.
+/// WIR-17 validates the runway floor on the chosen account.
+pub fn customer_quote_at_runway(
+    offer: &Value,
+    descriptor: &Value,
+    rate: &Value,
+    runway: i64,
+) -> Result<pricing::Price> {
+    let price = pricing::calculate_at_runway(
+        offer,
+        descriptor,
+        rate,
+        runway,
+        pricing::wind_seconds(descriptor)?,
+    )?;
+    if pricing::pay_first(descriptor) {
+        let cap = pilot_limit_msat(descriptor)?;
+        pricing::invoice_basis(offer, rate, [cap; 2])?;
+    }
+    Ok(price)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pricing::{Traffic, declared_traffic, traffic_disclosure};
+
+    #[test]
+    fn prv51_sale_opens_only_the_monthly_pay_first_gate() {
+        let mut descriptor = json!({"kind":"lnvps","provider_payment":"pay_first","stop_cost":true,
+            "capabilities":["delete_machine"]});
+        let mut offer = json!({"id":"1","kind":"virtual","currency":"BTC","recurring_period":"month","recurring_price":"0.0001",
+            "period_seconds":2678400,"billing_unit":{"seconds":2678400,"native_floor":null},"setup_fee":"0",
+            "cancellation_bound":chrono::Utc::now().date_naive().to_string(),
+            "traffic_bound":"unlimited","attachments":[],"sellable":true});
+        assert!(sellable(&offer, &descriptor));
+        descriptor["cancellation_bound"] = json!(false);
+        assert!(!sellable(&offer, &descriptor));
+        descriptor["cancellation_bound"] = Value::Null;
+        assert!(!sellable(
+            &offer,
+            &json!({"stop_cost":true,"capabilities":["delete_machine"]})
+        ));
+        descriptor["stop_cost"] = json!(false);
+        assert!(!sellable(&offer, &descriptor));
+        descriptor["stop_cost"] = json!(true);
+        descriptor["capabilities"] = json!([]);
+        assert!(!sellable(&offer, &descriptor));
+        descriptor["capabilities"] = json!(["delete_machine"]);
+        for (key, invalid) in [
+            ("period_seconds", json!(3600)),
+            ("currency", json!("USD")),
+            ("setup_fee", json!("0.1")),
+            ("recurring_period", json!("hour")),
+            ("traffic_bound", Value::Null),
+            ("traffic_bound", json!({"throttled_no_overage_gb":500})),
+            ("sellable", json!(false)),
+        ] {
+            let valid = std::mem::replace(&mut offer[key], invalid);
+            assert!(!sellable(&offer, &descriptor), "{key}");
+            offer[key] = valid;
+        }
+        descriptor["currency"] = json!("EUR");
+        assert!(!sellable(&offer, &descriptor));
+        offer["currency"] = json!("EUR");
+        assert!(!sellable(&offer, &descriptor));
+    }
+
+    #[test]
+    fn cnf377_cnf378_throttle_is_typed_disclosed_and_evidence_gated() {
+        let today = chrono::Utc::now().date_naive();
+        let evidence = |offer: &str, gb: u64| {
+            json!({"offer":offer,"throttled_no_overage_gb":gb,"billed_overage":false,
+                "post_pay_traffic":false,"observed_on":today.to_string(),"reference":"notes"})
+        };
+        let throttle = json!({"throttled_no_overage_gb":500});
+        let mut offer = json!({"id":"s1","period_seconds":3600,"traffic_bound":throttle,
+            "billing_unit":{"seconds":3600,"native_floor":null},
+            "attachments":[],"sellable":true,"cancellation_bound":today.to_string()});
+        let mut descriptor = json!({"stop_cost":true,"capabilities":["delete_machine"],
+            "traffic_bound":{"s1":null},"traffic_evidence":[evidence("s1", 500)]});
+        let disclosed = |o: &Value, d: &Value| {
+            let (bound, text) = traffic_disclosure(o, d);
+            assert!(text.as_str().unwrap().contains("above 500 GB is throttled"));
+            assert!(text.as_str().unwrap().contains("no traffic overage charge"));
+            bound
+        };
+        // An offer-reported value under a null descriptor entry, then the descriptor entry.
+        assert!(sellable(&offer, &descriptor));
+        assert_eq!(disclosed(&offer, &descriptor), throttle);
+        offer["traffic_bound"] = Value::Null;
+        descriptor["traffic_bound"]["s1"] = throttle.clone();
+        assert!(sellable(&offer, &descriptor));
+        assert_eq!(disclosed(&offer, &descriptor), throttle);
+        offer["traffic_bound"] = json!({"throttled_no_overage_gb":400});
+        assert_eq!(
+            declared_traffic(&offer, &descriptor),
+            None,
+            "pv-2s6 conflict"
+        );
+        descriptor["traffic_bound"]["s1"] = Value::Null;
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("500"),
+            json!(1_u64 << 32),
+        ] {
+            offer["traffic_bound"] = json!({"throttled_no_overage_gb":invalid});
+            assert_eq!(declared_traffic(&offer, &descriptor), None, "{invalid}");
+            assert!(!sellable(&offer, &descriptor));
+        }
+        offer["traffic_bound"] = json!({"throttled_no_overage_gb":500,"extra":1});
+        assert_eq!(declared_traffic(&offer, &descriptor), None);
+        offer["traffic_bound"] = json!("unlimited");
+        descriptor["traffic_evidence"] = json!([]);
+        assert!(sellable(&offer, &descriptor));
+        assert_eq!(
+            traffic_disclosure(&offer, &descriptor),
+            (json!("unlimited"), Value::Null)
+        );
+        // CNF-341 stays closed: allowance and headroom need the live counter gate.
+        offer["traffic_bound"] = json!({"allowance_bytes":10,"headroom_bytes":1});
+        assert_eq!(
+            declared_traffic(&offer, &descriptor),
+            Some(Traffic::Allowance)
+        );
+        assert!(!sellable(&offer, &descriptor));
+
+        offer["traffic_bound"] = throttle;
+        let tomorrow = (today + chrono::Days::new(1)).to_string();
+        for (key, value) in [
+            ("offer", json!("s2")),
+            ("throttled_no_overage_gb", json!(400)),
+            ("billed_overage", json!(true)),
+            ("post_pay_traffic", json!(true)),
+            ("observed_on", json!(tomorrow)),
+        ] {
+            let mut changed = evidence("s1", 500);
+            changed[key] = value;
+            descriptor["traffic_evidence"] = json!([changed]);
+            assert!(!sellable(&offer, &descriptor), "{key}");
+        }
+        descriptor
+            .as_object_mut()
+            .unwrap()
+            .remove("traffic_evidence");
+        assert!(!sellable(&offer, &descriptor));
+        descriptor["internal_pilot"] = json!({"max_invoice_sats":12_000,
+            "max_daily_invoice_sats":21_285,"max_monthly_invoice_sats":31_929,
+            "dedicated_payer":true,"operator_only":true,"traffic_evidence":[evidence("s1", 500)]});
+        assert!(
+            sellable(&offer, &descriptor),
+            "pilot admission record evidence"
+        );
+        let mut billed = evidence("s1", 500);
+        billed["billed_overage"] = json!(true);
+        descriptor["internal_pilot"]["traffic_evidence"][0]["observed_on"] =
+            json!((today - chrono::Days::new(1)).to_string());
+        descriptor["traffic_evidence"] = json!([billed]);
+        assert!(!sellable(&offer, &descriptor), "newer billed traffic terms");
+        let mut blank = evidence("s1", 500);
+        blank["reference"] = json!(" ");
+        for malformed in [json!({"offer":"s1"}), json!([blank])] {
+            descriptor["traffic_evidence"] = malformed;
+            assert!(pricing::traffic_evidence(&descriptor).is_err());
+        }
     }
 }

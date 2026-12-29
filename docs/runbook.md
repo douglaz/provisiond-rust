@@ -323,7 +323,17 @@ so the API and the engine do not start without them:
 | `operator_account_status_limit` | record a provider account's status | `operator_account_statuses` |
 | `operator_billing_limit` | record provider billing | `operator_billing_records` |
 
-`destroyed_limit`, the customer's limit on deletes, is stated the same way.
+Each tenant has three more, counted over the same interval and stated the same way:
+
+| Parameter | What it counts | `ceiling` in the refusal |
+|---|---|---|
+| `created_limit` | machines created | `machines_created` |
+| `destroyed_limit` | deletes | `machines_destroyed` |
+| `spend_limit` | satoshis reserved by creates and runway extensions | `spend` |
+
+This control plane enforces all eight itself. The API counts the use in the transaction that admits the
+request, after the replay of an earlier key and before any other write. Nothing in front of the API
+enforces one.
 
 A use past the limit answers `429`, `ceiling_exceeded`, with the ceiling, its limit, its interval and
 `retry_after_ms`. Nothing was written. A replay of an earlier key spends nothing. First ask why the
@@ -537,6 +547,11 @@ the next pass, is a new episode with a new `episode_id`.
 | `rate_source_excluded` | One source was left out of three or more passes in a row (LDG-60). `details` has the source, the currency, the first pass's time, the count, and the last reason: `silent` (no usable answer), `stale` (its price has reached the bound, is dated in the future or has no time) or `deviating` (outside the band around the median). | Compare the source with the others. The source set can only be changed in the configuration, with a restart. It clears when the source counts again. |
 | `provider_credential_refused` | The provider refused the credential this account uses (`details.provider_account`). One line for each account configured with it. The engine sends nothing more on them. It is not an episode: each refusal writes its own line, with its own `episode_id`. | [Replace the credential](#replace-a-refused-provider-credential). |
 | `unrecorded_provider_resource` | A complete account pass listed a billable machine that no `machines` row records (`details.provider_account`, `details.external_id`). It is never auto-attached. | Identify the machine at the provider. Attach it to a tenant only as an operator action, or delete it at the provider; the episode clears when a complete pass no longer lists it unrecorded. |
+
+The engine also writes one line with no episode when the store itself waits: "The designated synchronous standby has confirmed no COMMIT for
+2000 ms, and every write waits for it: restore the standby". Requests then hang or time out, and nothing is lost: a caller that repeats its
+request with the same idempotency key gets the first answer. Restore the standby as in [recovery.md](recovery.md). Do not remove it
+from `synchronous_standby_names` to make the writes go on.
 
 ## Metering cadence
 

@@ -8,6 +8,7 @@ import time
 
 from harness import eventually
 from w5 import events, external, snapshot
+from workflow import trace_events
 
 A, B, GOOD = 'sim-stop-a', 'sim-stop-b', 'sim-b'
 SHARED = (A, B)
@@ -70,7 +71,7 @@ def stop_write(w, at):
 
 def credential_stop(w):
     from w4_regressions import funded
-    from w6 import deletion
+    from w6 import deletion, eligible, operation_state
     h = w.h
     w.stop_engine()
     for account in SHARED:
@@ -197,6 +198,33 @@ def credential_stop(w):
     w.stop_engine()
     healthy(w, 'stop-while-waiting-cleared')
 
+    # Prevented reads: a resolution pass has a delete whose reply was lost before it when another request is refused.
+    sweep, reading = w.control/'hold-resolution-sweep', w.control/'hold-provider-read'
+    sweep.touch()
+    w.provider_control(mode='drop_reply')
+    engine = w.start_engine()
+    unknown = deletion(w, tenant, machine, 'stop-lost-delete')
+    w.wait_status(unknown, 'needs_reconciliation')
+    w.provider_control(mode='normal')
+    eligible(w, unknown)
+    reading.touch()
+    sweep.unlink()
+    eventually(lambda: any(e['hold'] == reading.name for e in events(engine, 'test_held')))
+    # The machine is gone, and an account pass that began before the refusal records that. It is no part of the comparison.
+    eventually(lambda: operation_state(w, unknown)['machine']['state'] == 'deleted')
+    before, mark = operation_state(w, unknown), len(w.external()['events'])
+    w.provider_control(refused_accounts=list(SHARED))
+    stop_recorded(engine)
+    reading.unlink()
+    eventually(lambda: events(engine, 'resolution_sweep_complete'))
+    assert not [e for e in requests(w, mark) if e['command'] == unknown], 'PRV-41 the provider receives no such read'
+    assert any((e['provider_account'], e['path'], e['error']['details'].get('status')) == (A, '/get', None)
+               for e in events(engine, 'provider_read_prevented')), 'the read reached the stop'
+    assert operation_state(w, unknown) == before, 'PRV-41 a prevented read is no evidence'
+    assert before['operation']['error']['kind'] != 'authentication' and len(stop_recorded(engine)) == 1
+    w.stop_engine()
+    healthy(w, 'stop-prevented')
+
     # A replacement the provider also refuses: one refusal, recorded again.
     w.provider_control(refused_accounts=list(SHARED))
     mark = len(w.external()['events'])
@@ -257,6 +285,8 @@ def credential_stop(w):
     engine.wait(timeout=10)
     assert engine.returncode != 0 and events(engine, 'engine_superseded')
     assert not events(engine, 'provider_credentials_stop_recorded')
+    logged = [e['event'] for e in trace_events(engine.log)]
+    assert 'whole_transaction_retry' not in logged[logged.index('engine_superseded'):]
     assert {status for status, _ in statuses(w).values()} == {'healthy'}
     w.engine = None
 
@@ -269,6 +299,8 @@ def credential_stop(w):
     stop_recorded(engine)
     w.stop_engine()
     assert statuses(w) == {A: STOPPED[A], B: ['terminated', 'operator_record']}
+    record_status(w, A, 'terminated', 'stop-ended')
+    assert statuses(w)[A] == ['terminated', 'operator_record'], 'a closed account replaces the stop'
     w.provider_control(refused_accounts=[])
     h.event('w6_causal_trace', scenario=w.case, operation=lost[A], boundary='authentication stop, its record and its repeats',
             before=before, snapshot=snapshot(w, lost[A]), provider=external(w, lost[A]))

@@ -25,19 +25,20 @@ TOKEN = re.compile(r'''
 # The layer of each file: the longest matching prefix decides. A new top-level file needs a line here.
 LAYERS = {
     'address.rs': 'core', 'alarm.rs': 'core', 'environment.rs': 'core', 'local.rs': 'core',
-    'pricing.rs': 'core', 'retry.rs': 'core', 'terms.rs': 'core', 'wire.rs': 'core', 'lib.rs': 'root', 'http.rs': 'http',
+    'pricing.rs': 'core', 'retry.rs': 'core', 'terms.rs': 'terms', 'wire.rs': 'core', 'lib.rs': 'root', 'http.rs': 'http',
     'store/': 'store', 'entry.rs': 'entry', 'ledger.rs': 'ledger', 'ledger/': 'ledger',
     'engine.rs': 'engine', 'engine/': 'engine', 'engine/provider.rs': 'provider',
     'engine/provider/': 'provider', 'api/': 'api', 'bin/api.rs': 'program', 'bin/engine.rs': 'program',
     'bin/migrate.rs': 'program', 'bin/recovery.rs': 'program'}
 # OVR-9: which layers each layer may name. `api` and the programs also need an `EXPORTS` entry.
 EDGES = {
-    'root': set(), 'core': {'core'}, 'http': {'core', 'http'}, 'store': {'core', 'store'},
+    'root': set(), 'core': {'core'}, 'terms': {'core', 'terms'}, 'http': {'core', 'http'},
+    'store': {'core', 'terms', 'store'},
     'entry': {'core', 'store', 'entry'}, 'ledger': {'core', 'store', 'ledger'},
-    'provider': {'core', 'http', 'store', 'provider'},
-    'engine': {'core', 'store', 'entry', 'ledger', 'engine', 'provider'},
-    'api': {'core', 'http', 'store', 'entry', 'ledger', 'engine', 'api'},
-    'program': {'core', 'http', 'store', 'entry', 'ledger', 'engine', 'api'}}
+    'provider': {'core', 'terms', 'http', 'store', 'provider'},
+    'engine': {'core', 'terms', 'store', 'entry', 'ledger', 'engine', 'provider'},
+    'api': {'core', 'terms', 'http', 'store', 'entry', 'ledger', 'engine', 'api'},
+    'program': {'core', 'terms', 'http', 'store', 'entry', 'ledger', 'engine', 'api'}}
 # Everything `engine.rs` makes public, and who may name it. OVR-9: `api` gets the trait, its one
 # implementation and the plain values its signatures carry.
 TRAIT = {'CreateRequest', 'DeleteRequest', 'Enqueue', 'EpisodeAction', 'Queue', 'Resolution'}
@@ -64,6 +65,20 @@ MACROS = set('''json format ensure bail anyhow matches vec println eprintln writ
 # Names of the material OVR-10b keeps out of the engine and the ledger, in code or in SQL.
 CUSTOMER = re.compile(r'credential_digest|recovery_digest|settlement_(?:key|token)|PROVISIOND_RAIL|rail-(?:lnd|bitcoind)|'
                       r'PROVISIOND_OPERATOR|pending_settlements|rail_cursors|^Rail$')
+# CNF-144: `core` names no provider, not even in a comment or a test, and branches on no account's kind.
+PROVIDER = re.compile(r'lnvps|hetzner|hcloud|\brobot\b|digital ?ocean|cherry ?servers|servarica|latitude', re.I)
+# CNF-144, PRV-13c: every number and every named constant that the code of `core` holds. None is a provider's
+# minimum term, notice, billing unit, traffic threshold or price: a new one is refused until it is stated here.
+CORE_NUMBERS = {
+    'address.rs': {0, 443},                 # the default HTTPS port
+    'alarm.rs': {0}, 'environment.rs': {0}, 'retry.rs': set(),
+    'local.rs': {0, 1, 3, 999, 1000},       # milliseconds, and three fleet reads for one cadence
+    'pricing.rs': {0, 1, 2, 6, 10, 11, 12,  # decimal places, and the months of a year
+                   100, 1000, 10_000, 1_000_000},   # cents, millisatoshis, basis points, satoshis for a cent
+    'wire.rs': {0, 1, 2, 15, 200, 400, 401, 402, 403, 404, 409, 410, 422, 429, 500, 501, 502, 503,
+                8, 16, 50, 64, 128, 253, 256, 16_384, 1_048_576, 2**53-1}}  # statuses, field lengths, page sizes
+CORE_CONSTANTS = {'MARK', 'BTC_SCALE', 'SAFE_INTEGER', 'ALL', 'PARSES', 'REDACTED', 'CREDENTIAL_STEM', 'CREDENTIAL_HEX',
+                  'CREDENTIAL_PIECE'}
 CONTROL = re.compile(r'(?:^|;)\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK(?!\s+TO\b)|END|PREPARE\s+TRANSACTION)\b\s*'
                      r'(?:;|$|READ|WORK|TRANSACTION|ISOLATION|/\*)')
 # OVR-17: where each component that runs without a caller is defined. The last two rows of the
@@ -84,7 +99,7 @@ TASKS = {'housekeeping', 'funding::retry_sightings', 'funding::watch'}
 
 class File:
     def __init__(self, name, text):
-        self.name, self.tokens = name, []
+        self.name, self.text, self.tokens = name, text, []
         at = 0
         while at < len(text):
             if text.startswith('/*', at):
@@ -172,6 +187,9 @@ def check(files):
         if f.layer is None:
             bad('file', 1, 'no layer is stated for this file')
             continue
+        if f.layer == 'core':
+            for hit in PROVIDER.finditer(f.text):
+                bad('neutral', f.text.count('\n', 0, hit.start())+1, f'`core` names the provider `{hit[0]}`')
         t, inside, depth = f.tokens, [], 0
         words = [v for _, v, _ in t]
         i = 0
@@ -186,6 +204,14 @@ def check(files):
                 while inside and inside[-1][1] > depth:
                     inside.pop()
             here = f.module + [m for m, _ in inside]
+            if f.layer == 'core' and 'tests' not in here:
+                if value == '"kind"' and before == '[' and f.name != 'wire.rs':
+                    bad('neutral', line, '`core` reads the kind of an account')
+                number = re.match(r'[\d_]+', value) if kind == 'num' else None
+                if number and int(number[0].replace('_', '')) not in CORE_NUMBERS.get(f.name, ()):
+                    bad('neutral', line, f'the number {value} is not listed for `core`')
+                if value in ('const', 'static') and after != 'fn' and after not in CORE_CONSTANTS:
+                    bad('neutral', line, f'the constant `{after}` is not listed for `core`')
             if kind == 'str':
                 body = value.strip('bcr#')[1:-1]
                 if f.layer != 'store' and CONTROL.search(body):
@@ -412,6 +438,11 @@ PLANTS = [
     ('component', 'bin/engine.rs', 'async fn p(engine: Arc<Engine>) { engine.sweep_everything().await }'),
     ('component', 'api/meter.rs', 'fn meter_tick() {}'),
     ('file', 'sweeper.rs', 'fn p() {}'),
+    ('edge', 'pricing.rs', 'use crate::terms::MONTH_BOUND;'),
+    ('neutral', 'pricing.rs', '// Hetzner bills by the hour.'),
+    ('neutral', 'pricing.rs', 'fn p(d: &Value) -> bool { d["kind"] == "dedicated" }'),
+    ('neutral', 'pricing.rs', 'fn p(o: &Value) -> bool { o["period_seconds"] == 3600 }'),
+    ('neutral', 'wire.rs', 'const NOTICE_DAYS: i64 = 1;'),
 ]
 
 

@@ -35,7 +35,7 @@ pub(in crate::engine) fn engine_offer(offer: Offer, descriptor: &Value) -> Value
             }
         }
         mapped["sellable"] =
-            json!(traffic_matches && crate::pricing::lnvps_sale_terms(&mapped, descriptor));
+            json!(traffic_matches && crate::terms::lnvps_sale_terms(&mapped, descriptor));
     }
     mapped
 }

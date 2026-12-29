@@ -45,8 +45,8 @@ def engine_profile(h):
     return dict(PROVISIOND_LOCAL_PARAMETERS=str(path))
 
 
-def core_probe(h,defect=None,boundary=None):
-    env=environment(h)
+def core_probe(h,defect=None,boundary=None,**extra):
+    env=dict(environment(h),**extra)
     if boundary: env["STORE_TEST_BOUNDARY"]=boundary
     return Probe(h,defect=defect,program='core-probe',extra_env=env)
 
@@ -183,6 +183,11 @@ def migrations(h):
     transactions=h.sql('SELECT count(DISTINCT completed_at) FROM provisiond.schema_migrations')
     h.event('migration_transaction_partition_observed',history_rows=len(RELEASE_HISTORY),transactions=int(transactions))
     assert int(transactions)==len(RELEASE_HISTORY),'each migration must commit in its own transaction'
+    # CNF-80 (STO-21, ADR-0005): each column was read against the prohibition; an unread one fails here.
+    found=set(h.sql("SELECT table_name||'.'||column_name FROM information_schema.columns WHERE table_schema='provisiond' AND table_name<>'rates' AND table_name NOT LIKE 'fixture%'").splitlines())
+    reviewed={f'{table}.{column}' for table,_,columns in (line.partition(':') for line in Path('tests/postgres/columns.txt').read_text().splitlines() if not line.startswith('#')) for column in columns.split()}
+    assert found==reviewed,f'CNF-80: columns not reviewed {sorted(found-reviewed)}; reviewed and gone {sorted(reviewed-found)}'
+    h.results.append(dict(test='reviewed-columns',result='pass',columns=len(found)))
     assert h.sql('SELECT count(*) FROM provisiond.startup_generation')=='1'
     binary(h,'migrate',role='migrator')
     # STO-12/13: a populated release-1 database upgrades without reapplying its DDL
@@ -376,6 +381,7 @@ def core_scenarios(h,case=None,defect=None):
         licensed_uncertainty(h)
         advance_warning(h)
         startup_contracts(h)
+        second_engine(h)
     if case in (None,'external'): external(h)
     if case in (None,'stops'):
         stops(h)
@@ -538,6 +544,29 @@ def settlement_loss(h):
     assert len([e for e in p.events if e.get('event')=='simulator_effect'])==1
     p.finish()
     h.results.append(dict(test='ENG-06',result='pass',arms='whole verified-create write set repeated; no external repeat'))
+    # CNF-294 (OPS-8, OPS-49): the repeat of a defer that landed finds its row queued, and the worker goes on.
+    empty_queue(h);op=enqueue(h,'defer-loss','defer-loss')
+    p=core_probe(h);p.command('engine_start');c=p.command('claim')['value'];assert c['id']==op
+    row=f"SELECT status||':'||claim_number||':'||revision||':'||updated_at FROM provisiond.operations WHERE id='{op}'"
+    gate=h.proxy.arm('store COMMIT','commit_reply');p.send('defer '+json.dumps(c));connection=gate.wait()
+    before=h.sql(row);assert before.startswith('queued:1:')
+    h.proxy.close_connection(connection,'lost_defer_reply');gate.release()
+    assert not p.result('defer')['value']['affected'] and h.sql(row)==before,'CNF-294: the repeated defer affects no row'
+    time.sleep(.06);c=p.command('claim')['value'];assert (c['id'],c['number'])==(op,2)
+    # The server refuses the settlement's first try at its statement timeout. The repeat finds the row running.
+    h.sql("""CREATE SEQUENCE fixture.slow_settlement; GRANT USAGE ON SEQUENCE fixture.slow_settlement TO app;
+        CREATE FUNCTION fixture.slow_settlement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+            IF NEW.status='succeeded' AND nextval('fixture.slow_settlement')=1 THEN PERFORM pg_sleep(3); END IF; RETURN NEW; END $$;
+        CREATE TRIGGER slow_settlement BEFORE UPDATE OF status ON provisiond.operations FOR EACH ROW EXECUTE FUNCTION fixture.slow_settlement()""",role='migrator')
+    marker,refused=len(p.events),'canceling statement due to statement timeout';log=(h.root/'primary.log').read_text().count(refused)
+    c['external_id']='simulator-after-timeout'
+    assert command(p,'verified',c)['value']['affected']
+    repeats=[e for e in p.events[marker:] if e.get('event')=='whole_transaction_retry']
+    assert (h.root/'primary.log').read_text().count(refused)==log+1 and len(repeats)==1,(log,repeats)
+    assert h.sql(row).startswith('succeeded:2:') and h.sql(f"SELECT count(*)||':'||sum(-amount_sats) FROM provisiond.ledger_entries WHERE operation_id='{op}'")=='2:15'
+    h.sql('DROP TRIGGER slow_settlement ON provisiond.operations; DROP FUNCTION fixture.slow_settlement(); DROP SEQUENCE fixture.slow_settlement',role='migrator')
+    p.finish()
+    h.results.append(dict(test='defer-reply-and-settlement-timeout',result='pass'))
 
 
 def claim_loss(h):
@@ -592,7 +621,8 @@ def generation(h,defect=None):
     empty_queue(h)
     # Each exposed engine entry invokes the shared generation-first path. Suppress
     # only old lock-session death delivery so its generation check must refuse it.
-    paths=['begin'] if defect else ['begin','admit','payment','claim','defer','settle','verified','license','record_stop']
+    # `w5_superseded` drives the paths that an engine's own loops take (CNF-367).
+    paths=['begin'] if defect else ['begin','defer','record_stop']
     for index,path in enumerate(paths):
         active=enqueue(h,'stale-record','stale-record') if path=='record_stop' else None
         p=core_probe(h,defect);old=p.command('engine_start')['value']
@@ -602,16 +632,11 @@ def generation(h,defect=None):
         marker=len(h.events)
         c=dict(id='00000000-0000-0000-0000-000000000001',tenant='stale',kind='create',number=1)
         if path=='begin': r=p.command('begin',ok=None)
-        elif path=='admit':r=command(p,'admit',request('stale','stale'),ok=None)
-        elif path=='payment':r=command(p,'payment',dict(deposit=c['id'],rail='lightning',reference='stale-payment',amount=1),ok=None)
-        elif path=='claim':r=p.command('claim',ok=None)
         elif path=='defer':
             # OPS-50: defer's process owner exits even with a live unpolled
             # receipt. Observe that exit rather than requiring API delivery.
             p.send('defer_unpolled '+json.dumps(c,separators=(',',':')))
             refused=p.p.wait(timeout=3)==71
-        elif path in ('settle','verified','license'):
-            c['external_id']='stale-external';r=command(p,path,c,ok=None)
         else:
             p.command('record_stop '+active)
             r=p.command('wait_records',ok=None)
@@ -707,6 +732,13 @@ def external(h):
     eventually(lambda:any(e.get('event')=='commit_owner_completed' and e.get('session')==c['pid'] for e in p.events[marker:]))
     for interface in ('provider','rail','rescue'):p.command('external '+interface)
     assert len([e for e in p.events if e.get('event')=='simulator_effect'])==3
+    # CNF-298 (STO-7): the server ends a transaction that is held open past its bound.
+    ended='terminating connection due to idle-in-transaction timeout';log=lambda:(h.root/'primary.log').read_text().count(ended);before=log()
+    p.command('begin');open_="SELECT count(*) FROM pg_stat_activity WHERE usename='app' AND state LIKE 'idle in transaction%'"
+    assert h.sql(open_)=='1';began=time.monotonic();eventually(lambda:h.sql(open_)=='0');held=time.monotonic()-began
+    assert log()==before+1 and held<2.5,(before,log(),held);p.command('commit')
+    outcome=p.command('await',ok=None);assert not outcome['ok'] or outcome['value']['outcome']!='acknowledged',outcome
+    h.results.append(dict(test='idle-transaction-ended-by-the-server',result='pass'))
     p.finish()
     h.results.append(dict(test='ENG-08',result='pass',arms='provider/rail/rescue and original sent-COMMIT component ownership'))
 
@@ -854,6 +886,54 @@ def startup_contracts(h):
     assert r.returncode!=0 and 'read-only transaction' in r.stderr
     h.event('provider_licensing_mode_observed',read_only_share_refused=True,engine_share_mode='BEGIN READ WRITE',app_has_generation_update_privilege=True)
     h.results.append(dict(test='startup-configuration-and-licensing-mode',result='pass'))
+
+
+def second_engine(h):
+    """CNF-290 (OPS-47, STO-51, STO-55): an engine at a held startup lock, then at a store it cannot reach."""
+    empty_queue(h);op=enqueue(h,'second-engine','second-engine')
+    generation=lambda:h.sql('SELECT generation FROM provisiond.startup_generation')
+    def start(name,wait):
+        with (h.root/f'second-engine-{name}.log').open('w') as output:
+            p=subprocess.Popen([str(h.target/'debug/engine')],env=dict(h.env,**dict(environment(h),PROVISIOND_STARTUP_WAIT_MS=str(wait)),**engine_profile(h)),stdout=output,stderr=output,text=True)
+        h.extra.append(p);return p,lambda:(h.root/f'second-engine-{name}.log').read_text()
+    first=core_probe(h);first.command('engine_start');held=generation()
+    began=time.monotonic();p,log=start('refused',500);status=p.wait(timeout=8);waited=time.monotonic()-began
+    h.event('second_engine_refused',exit_status=status,waited_ms=round(waited*1000),bound_ms=500)
+    assert status==1 and waited>=.5 and 'startup lock refused within wait bound; no work performed' in log(),log()
+    assert not any(name in log() for name in ('startup_lock_acquired','generation_advanced','dispatch_step','external_entry')),'CNF-290: a refused engine does no work'
+    assert (generation(),h.sql(f"SELECT status||':'||claim_number FROM provisiond.operations WHERE id='{op}'"))==(held,'queued:0')
+    empty_queue(h)
+    waiting,log=start('released',8000);lock="SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_try_advisory_lock(%'"
+    eventually(lambda:h.sql(lock)=='1');assert waiting.poll() is None and 'startup_lock_acquired' not in log()
+    first.finish()
+    eventually(lambda:'restart_pass_complete' in log());assert generation()!=held
+    waiting.terminate();waiting.wait(timeout=8)
+    # STO-55 (OVR-19): the harness is the supervisor and starts the engine as the deployed unit states.
+    unit=dict(line.split('=',1) for line in Path('deploy/systemd/provisiond-engine@.service').read_text().splitlines() if '=' in line and not line.startswith('#'))
+    assert unit['Restart']=='on-failure';delay=int(unit['RestartSec'].removesuffix('s'))
+    limit=int(unit['StartLimitBurst'])
+    def supervise(name,returns=None):
+        """The starts of one outage: the exit status and the connections of each that failed, and the engine that runs at last."""
+        held=generation();h.proxy.refuse_after=len(h.proxy.connections);failed=[]
+        try:
+            for attempt in range(limit):
+                before=len(h.proxy.connections);p,log=start(f'{name}-{attempt}',500)
+                eventually(lambda:p.poll() is not None or 'restart_pass_complete' in log())
+                if p.poll() is None:break
+                failed.append((p.returncode,len(h.proxy.connections)-before));assert '"event":"alarm"' in log(),'CNF-373: each failed start is alarmed'
+                assert 'startup_lock_acquired' not in log() and generation()==held,'CNF-290: no work without the store'
+                if attempt==returns:h.proxy.refuse_after=None
+                if attempt+1<limit:time.sleep(delay*2**attempt)
+        finally:h.proxy.refuse_after=None
+        h.event('engine_restarts_observed',outage=name,failed_starts=failed,start_limit=limit,first_delay_s=delay)
+        return failed,p
+    failed,p=supervise('returns',returns=1)
+    assert [status for status,_ in failed]==[1,1] and p.poll() is None,failed
+    p.terminate();p.wait(timeout=8)
+    # CNF-373: an outage that outlasts the policy. The starts stop at the limit, each with one connection.
+    failed,p=supervise('lasts');assert failed==[(1,1)]*limit and p.poll()==1,failed
+    h.results.append(dict(test='second-engine-at-the-startup-lock',result='pass'))
+    h.results.append(dict(test='engine-restarts-follow-the-deployed-policy',result='pass'))
 
 
 def schema_constraints(h):

@@ -1,0 +1,74 @@
+# CNF-80 (STO-21, ADR-0005): every column of the schema `provisiond`, one line for each table.
+# Before a new column goes on this list, read what writes it and answer: can its value identify, locate or
+# contact a person, or does it derive from the caller's network path? If so, the column may not be added.
+# No column here takes such a value. The free text that the item excepts, `abuse_statements.body` and
+# `abuse_cases.sent_statement`, is not in this schema: this release takes no abuse statements.
+alarm_episodes: alerted_at details id name raised_at subject
+ceiling_counters: ceiling interval_start principal used
+channel_closures: channel closed_until provider_account
+cleanup_reports: details observed_at provider_account resource_id resource_kind
+commitments: closed_at id machine_id opened_at operation_id reserved_sats state tenant_id version
+credential_replacements: created_at fingerprint key tenant_id
+current_holdings: held_sats read_at
+current_rates: available currency value
+deposits: address attributed_tenant_id created_at derivation_index expires_at id idempotency_key invoice lightning_cancelled payment_hash requested_sats tenant_id
+enrolments: created_at expires_at handle tenant_id
+episode_views: body id opened_at state tenant_id
+episodes: close_reason closed_at current_operation_id id keep_evidence kept_by key machine_id opened_at reasons state
+exhausted_machines: machine_id runway_until tenant_id
+funding_health: singleton solvency_checked_at solvency_halt
+holdings_observation: channel_sats onchain_sats read_at singleton
+idempotency_records: created_at expires_at fingerprint key resource_id resource_kind response_body scope_id scope_kind status
+ledger_entries: amount_sats balance_after billing_period commitment_id created_at deposit_id haircut_bps id idempotency_key increment_end kind machine_id native_currency native_minor operation_id rate_den rate_num rate_observed_at rate_source rounding_rule_version seq tenant_id
+machine_views: body created_at id tenant_id
+machines: billing_unit_seconds correlator_kind correlator_value created_at customer_rate_den customer_rate_num declared_cancellation_bound destroy_committed earliest_cancellation_date effective_cancellation_date external_id first_unit_debit_id id install_strategies kind metadata meter_quarantined meter_seed_at meter_stopped_at name native_terms offer_id protected_sats provider_account provider_observed_at provider_restricted public_ips region runway_derived_at runway_until state state_observed_at tenant_id updated_at
+meter_alerts: machine_id observed_at reason
+meter_lateness: details provider_account
+meter_schedule: cadence_seconds due_at machine_id mark provider_account tenant_id
+meter_totals: billing_period credit_den credit_num high_water_mark native_carry subject_id subject_kind
+offer_listings: offers provider_account read_at
+operation_views: body created_at id tenant_id
+operation_views_before_recovery: body created_at id tenant_id
+operations: about_to_order_at admitted_sats available_at claim_number commitment_id correlation_id correlator_kind correlator_value created_at episode_id error id idempotency_key kind machine_id mutation_wait_ended_at provider_account request request_summary requested_by rescue_address rescue_exited_cleanly rescue_port resolution resolution_attempted_at resolution_evidence resolved_at resolved_by restore_markers_untrusted result revision status system_reason tenant_id updated_at write_started_at yielded_at
+operator_deficiencies: absorbed_from absorbed_seconds absorbed_until cause clamped_sats currency id idempotency_key machine_id native_minor opened_at operation_id outage_ended_at provider_account rate_den rate_num subject_id subject_kind
+outage_bound_machines: deadline machine_id tenant_id
+outage_deadlines: deadline machine_id tenant_id
+pay_first_active_payees: provider_account pubkey sequence
+pay_first_attribution: basis discharged invoice native_currency operation_id paid_msat provider_account provider_subscription provider_vm tenant_id
+pay_first_billing_orders: body operation_id provider_account
+pay_first_decisions: decided_at decoded_amount_msat operation_id pilot provider_account reason status
+pay_first_invoice_payments: amount_msat confirmed_at discharges operation_id
+pay_first_open_exposures: operation_id provider_account tenant_id
+pay_first_order_costs: cause currency discharged month native_minor operation_id provider_account record record_id
+pay_first_orders: native_currency operation_id provider_account recorded_at tenant_id
+pay_first_paid_payees: payment_step provider_account pubkey
+pay_first_payable: invoice operation_id
+pay_first_payee_history: operator_ref payment_step provider_account pubkey recorded_at sequence
+pay_first_payees: provider_account pubkey
+pay_first_steps: operation_id outcome recorded_at sequence step
+pay_first_uncovered_cost: currency month native_minor provider_account
+payments: amount_sats created_at credited_tenant_id deposit_id id ledger_entry_id observed_at payment_ref rail settled_at
+pending_order_obligations: first_unit operation_id provider_account setup_fee
+pending_settlements: amount_sats deposit_id first_seen lightning_observation payment_ref rail
+provider_account_status: observed_at operator_ref provider_account source status updated_at
+provider_accounts: account assignable descriptor
+provider_billing: amount_minor billing_period created_at currency id kind occurred_at operator_ref provider_account provider_ref voids_row_id
+provider_cost_records: absorbed_from absorbed_until cause currency discharged month native_minor native_terms provider_account record record_id
+provider_observations: dispatched_at observed_at operation_id provider_account
+rail_cursors: block_hash settle_hash settle_index singleton
+rate_conditions: details name subject
+rate_observations: acceptance_order accepted_at currency haircut_bps minor_scale observed_at rate_den rate_num rounding_version source staleness_bound_seconds window_rate_den window_rate_num
+rate_source_exclusions: currency passes reason since source
+reconciliation_conditions: details name subject
+recovery_account_passes: first_completed_at incident_id provider_account second_completed_at
+recovery_incidents: closed_at derivation_gap grace_ends_at history_evidence history_evidence_ref id legacy loss_end_at lost_window_starts_at rederivation_seconds restore_instant steps_completed supersedes_incident_id
+recovery_waiting_parents: disposition incident_id operation_id
+resource_exclusions: offer_id operation_id ordering_channel provider_account
+retired_operations: created_at id kind machine_id retained_until tenant_id
+routable_machines: billing_unit_seconds correlator_kind correlator_value created_at customer_rate_den customer_rate_num declared_cancellation_bound destroy_committed earliest_cancellation_date effective_cancellation_date external_id first_unit_debit_id id install_strategies kind metadata meter_quarantined meter_seed_at meter_stopped_at name native_terms offer_id protected_sats provider_account public_ips region runway_until state state_observed_at tenant_id updated_at
+schema_migrations: completed_at contract_step rollback_floor semantics stop_order version
+spending_health: ledger_valid singleton
+startup_generation: generation singleton
+tenant_identities: id
+tenant_provider_accounts: assigned_at policy_version provider_account tenant_id
+tenants: activated_at created_at credential_digest credential_generation id issued_credential_generation recovery_digest status

@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import time
 from w5 import admit, snapshot, unchanged, external, orders, events, restore_resource
 
@@ -340,7 +341,12 @@ def human(w):
         operator(w,listing,method='GET',token=t['spending_token'],status=404)
         w.h.event('w6_operator_listing',operation=op,page=page,selected_tenant=selected,intersection_empty=True,principal_and_override_cursor_scope=True)
         body=dict(resolution=verb,operator_ref='opref-resolution')
-        if verb=='observed':body.update(external_id=next(e['resource'] for e in external(w,op) if e['stage']=='resource_created'))
+        if verb=='observed':
+            body.update(external_id=next(e['resource'] for e in external(w,op) if e['stage']=='resource_created'))
+            # CNF-257, DOM-30: the offer has a strategy by now. The machine keeps the list that its create recorded.
+            changed=dict(w.offer,install_strategies=['provider_catalogue'])
+            w.provider_control(offers={'sim-a':[changed],'sim-b':[changed]})
+            w.h.sql("UPDATE provisiond.offer_listings SET offers='%s'"%json.dumps([changed]))
         path=f'/v1/operations/{op}/actions/resolve'
         for bad in [dict(resolution='applied',operator_ref='opref-bad'),dict(resolution='not_applied',operator_ref='opref-bad'),dict(body,unexpected=True),dict(body,operator_ref='name@example.invalid')]:
             operator(w,path,bad,'invalid-resolution',status=400)
@@ -375,7 +381,13 @@ def human(w):
         state=snapshot(w,op)
         assert state['operation']['resolved_by']=='operator-a' and state['operation']['resolution_evidence']==body
         assert len(orders(w,op))==before
-        if verb=='observed':assert state['machines'][0]['earliest_cancellation_date'] is None
+        if verb=='observed':
+            (machine,)=state['machines']
+            assert machine['earliest_cancellation_date'] is None
+            view=w.request('GET','/v1/machines/'+machine['id'],tenant=t)
+            assert view['install_strategies']==[]==state['operation']['request_summary']['offer']['install_strategies'],view
+            w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]})
+            w.h.sql("UPDATE provisiond.offer_listings SET offers='%s'"%json.dumps([w.offer]))
         if verb=='abandoned':assert w.h.sql(f"SELECT count(*) FROM provisiond.operator_deficiencies WHERE operation_id='{op}'")=='2'
         if verb=='abandoned':deficiency_fields(w,op,operation_state(w,op))
         if verb=='absent':assert (state['commitment']['state'],state['commitment']['reserved_sats'])==('closed',0),'CNF-179: absent releases the commitment'
@@ -392,7 +404,7 @@ def human(w):
             assert all(isinstance(row,dict) and row['id']!=op for row in after_retention['operations'])
             w.h.event('w6_operator_retention_listing',operation=op,physically_retired=True,receipt_retained=True,page=after_retention)
     # CNF-179, WIR-35: the other two forms of a delete. Each kind refuses the forms of the other.
-    for form,state in (('not_applied','running'),('abandoned','running')):
+    for form,status,state in (('not_applied','failed','running'),('abandoned','failed','running'),('applied','succeeded','deleted')):
         t,_,machine=create(w,'operator-delete-'+form)
         op=deletion(w,t,machine,'operator-delete-key-'+form)
         proof(w,op,delete='unknown')
@@ -405,10 +417,13 @@ def human(w):
             assert refused['kind']=='invalid_request' and operation_state(w,op)==before,refused
         body=dict(resolution=form,operator_ref='opref-'+form)
         assert http(w.h.ports[4],'POST',target,body,t['spending_token'],'customer-delete-'+form)[1]['error']['kind']=='not_found'
-        assert operator(w,target,body,'delete-form-'+form)['status']=='failed'
+        assert operator(w,target,body,'delete-form-'+form)['status']==status
         after=operation_state(w,op)
-        assert (after['operation']['resolution'],after['operation']['status'],after['machine']['state'])==(form,'failed',state),after['operation']
-        assert after['commitments']==before['commitments'],'a delete that did not happen releases nothing'
+        assert (after['operation']['resolution'],after['operation']['status'],after['machine']['state'])==(form,status,state),after['operation']
+        # CNF-279, OPS-45: the marker outlives the payload.
+        assert after['operation']['write_started_at']==before['operation']['write_started_at']!=None and w.h.sql(f"SELECT request IS NULL FROM provisiond.operations WHERE id='{op}'")=='t'
+        if form=='applied':assert all(c['state']=='closed' for c in after['commitments']),after['commitments']
+        else:assert after['commitments']==before['commitments'],'a delete that did not happen releases nothing'
     # CNF-259 / API-38: delete resolution uses the same receipt store but
     # validates a different body from create resolution.
     t,_,machine=create(w,'operator-delete-receipt')
@@ -558,6 +573,13 @@ def episodes(w,suffix=''):
     retry_key='episode-retry-key'+suffix
     retry=operator(w,path+'retry',retry_body,retry_key)
     fresh=retry['current_operation_id']
+    # CNF-279/288, OPS-4/45: an attempt of its own, whose marker starts unset. The one that failed keeps its marker, and no
+    # statement of the service takes an operation back to `queued` except from `running`.
+    attempt=json.loads(w.h.sql(f"SELECT to_jsonb(o) FROM provisiond.operations o WHERE id='{fresh}'"))
+    assert (attempt['status'],attempt['write_started_at'],attempt['episode_id'])==('queued',None,episode) and json.loads(old_row)['write_started_at'],attempt
+    source=''.join(p.read_text() for p in (Path(__file__).parents[2]/'src').rglob('*.rs'))
+    returned=re.findall(r"SET status='queued'[^\"]*",source)
+    assert len(returned)==2 and all("AND status='running' AND" in s for s in returned),returned
     assert fresh!=cleanup, 'CNF-110: retry must create a separate operation'
     fresh_sql=f"SELECT row_to_json(o)::text FROM provisiond.operations o WHERE id='{fresh}'"
     pending=json.loads(w.h.sql(fresh_sql))
@@ -779,6 +801,9 @@ def account(w):
     eventually(lambda:any(e['external_id']=='UNRECORDED-0' for e in w.events('engine','unrecorded_provider_resource')))
     eventually(lambda:any(e['stage']=='key_deleted' for e in external(w,op)))
     assert w.h.sql("SELECT count(*) FROM provisiond.machines WHERE external_id LIKE 'UNRECORDED-%'")=='0'
+    # CNF-245, STO-17: the pass reads the machines of one account, and the index of that constraint leads with the account.
+    index=w.h.sql("SELECT pg_get_indexdef('provisiond.machines_provider_account_external_id_key'::regclass)")
+    assert index.endswith('(provider_account, external_id)'),index
     w.stop_engine();w.provider_control(remove_resource=actual['external_id']);proof(w,None,enumeration='incomplete')
     w.start_engine();eventually(lambda:any(e['complete'] is False for e in events(w.engine,'account_pass_complete')))
     assert operation_state(w,op)['machine']['meter_stopped_at'] is None
@@ -1272,7 +1297,8 @@ from w6_rates import RATE_CASES
 from w6_callers import CALLERS
 from w6_requests import REQUESTS
 from w6_visibility import VISIBILITY
-for added in (METER,SETTLEMENT,ENDINGS,PAYABLES,RATE_CASES,CALLERS,REQUESTS,VISIBILITY):
+from w6_before_order import BEFORE_ORDER
+for added in (METER,SETTLEMENT,ENDINGS,PAYABLES,RATE_CASES,CALLERS,REQUESTS,VISIBILITY,BEFORE_ORDER):
     CASES[CASES.index('w6_cleanup_pricing'):CASES.index('w6_cleanup_pricing')]=list(added)
     SCENARIOS.update(added)
 from w6_repairs import REPAIRS

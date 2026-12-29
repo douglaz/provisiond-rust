@@ -4,7 +4,7 @@ The acceptance set uses the pinned checklist and loopback rails and providers, w
 18.6, Rust 1.97.1, Cargo 1.97.0 and Python 3.14.7. Each result below names the witness or the
 clause that remains open.
 
-The [current recording](runs/m16d-batch5/manifest.json) repeats every scenario of this page. The
+The [current recording](runs/m16d-batch6/manifest.json) repeats every scenario of this page. The
 manifest in commit `aafb473` binds 70 passing scenarios to clean commit
 `1ea8cb3d26430a305b0fde4620cd036a44ff6aa7`, from 2026-12-27T01:45:10Z to 02:30:48Z. The long
 suites passed on `2c2a29d2764ad3c5533e06c948686c2338937df3`; the only later change makes one test count the

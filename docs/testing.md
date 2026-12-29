@@ -105,6 +105,8 @@ In the recorded development runs, cold warm-up took 137.9 seconds and warm block
   visibility or a module that its closed lists do not name. It then plants each violation it knows in
   memory and fails if one is accepted. A new top-level module, periodic component or exported `engine`
   name is added to its lists in the same change, after a look at the requirement the list names.
+  In the layer `core` it also refuses a provider's name and any number or constant that is not listed
+  ([D-150](decisions.md#d-150-the-terms-of-a-provider-leave-core)).
 - `python3 -B tools/boundary_compile.py` compiles the lines of `tools/boundary_cases.json`: each forbidden
   line must give its stated compiler error, and its twin must compile. It checks all of them in a few
   compiler runs and changes no file of the checkout.
@@ -404,8 +406,8 @@ records the unchanged-baseline failure, fixed outcomes and tested limits.
 `--phase workflow --case w4_preflight`; its
 `w4_restart_error` and `w4_stop_error` selectors isolate the existing restart and survived-stop arms.
 These cases check complete operation errors through authenticated detail and list HTTP reads.
-The restart selector also interrupts a create after acknowledged licensing and checks that
-its reconciliation-pending error and operation view both return `retryable: false`.
+`--phase w6 --case w6_kill_before_order` interrupts a create on both sides of its licence, and
+`w6_failure_before_order` records a failure or a stop there. Both read the error and the operation view.
 The `--phase workflow --case w4_simulator` selector forces two separate-process HTTP orders through
 overlapping acceptance/allocation, checks their four effect stages, and retains both resources through
 simulator restart and durable replay. It also holds an active search iterator while another order

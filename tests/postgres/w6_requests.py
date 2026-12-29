@@ -26,7 +26,7 @@ class Sale:
         self.account, self.number = self.tenant['account'], 0
 
     def declare(self, *capabilities, **changes):
-        change = json.dumps(dict(changes, capabilities=[*capabilities, *COMMON]))
+        change = json.dumps(dict(dict(capabilities=[*capabilities, *COMMON]), **changes))
         self.w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{change}' WHERE account='{self.account}'")
         self.w.restart_api()
 
@@ -39,7 +39,7 @@ class Sale:
 
     def create(self, offer, status=202, **changes):
         self.number += 1
-        body = dict(self.w.create_body(self.tenant), offer=offer, max_commitment_sats=1000, **changes)
+        body = {**self.w.create_body(self.tenant), 'offer': offer, 'max_commitment_sats': 1000, **changes}
         return self.w.request('POST', '/v1/machines', body, self.tenant, f'sale-{self.account}-{self.number}', status=status)
 
     def refused(self, offer, status, kind, *refusals, **details):
@@ -110,6 +110,11 @@ def offer_kinds(w):
     # The present declaration has bare_metal alone. The other create meets it at its claim, by the kind it kept.
     assert sale.claimed(admitted['virtual'], 'failed', 'unsupported', beside=[admitted['bare_metal']], **missing('virtual')) == []
     assert [e['stage'] for e in external(w, admitted['bare_metal'])].count('accepted') == 1
+    # CNF-20, PRV-2: a deletion that the account does not declare is no operation either. The machine is still read.
+    machine = snapshot(w, admitted['bare_metal'])['machines'][0]['id']
+    sale.declare(capabilities=['list_offers'])
+    error = w.request('POST', f'/v1/machines/{machine}/actions/delete', dict(acknowledge_destruction=True), sale.tenant, 'offer-kinds-delete', status=501)['error']
+    assert error['kind'] == 'unsupported' and w.request('GET', f'/v1/machines/{machine}', tenant=sale.tenant)['id'] == machine, error
 
     # An offer that no listing has: no capability is guessed, not even with neither declared.
     for declared in ((), ('provision_virtual', 'provision_bare_metal')):
@@ -138,6 +143,60 @@ def offer_kinds(w):
         asked = sale.claimed(op, 'failed', 'invalid_request', reason='offer_not_sellable')
         assert set(asked) == {'/offers'}, asked
     w.h.event('offer_kinds_observed', creates=sale.number)
+
+
+def ordering_off(w):
+    """CNF-55, DOM-16, API-7 step 5d, OPS-43 step 3: neither the account's opt-in nor the caller's word buys alone. First
+    with an offer that is one machine, then with an hourly product of a catalogue. The provider would sell both."""
+    sale = Sale(w, 'ordering-off')
+    hourly = dict(w.offer, setup_fee='0.00')
+    off = dict(provider_account=sale.account, capability='provision_virtual')
+    bought = lambda: (sum(e['stage'] == 'request_received' and e['path'] == '/order' for e in w.external()['events']), len(w.external()['resources']))
+    listed = lambda: next(p for p in w.request('GET', '/v1/providers', tenant=sale.tenant)['providers'] if p['account'] == sale.account)['capabilities']
+    kept = lambda op: w.h.sql(f"SELECT request_summary#>>'{{offer,machine_kind}}' FROM provisiond.operations WHERE id='{op}'")
+
+    def allow(orders):
+        """A restart in which only this flag has another value."""
+        w.h.sql(f"""UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(descriptor,'{{allow_orders}}','{json.dumps(orders)}')
+            WHERE account='{sale.account}'""")
+        w.restart_api()
+        assert ('provision_virtual' in listed()) == orders, listed()
+
+    for resource, offer in ((True, w.offer), (False, hourly)):
+        sale.declare('provision_virtual', offer_is_resource=resource)
+        sale.list(offer)
+        w.provider_control(offers={sale.account: [offer]})
+        before = bought()
+        for given in ({}, dict(acknowledge_purchase=False)):
+            body = {k: v for k, v in w.create_body(sale.tenant).items() if k != 'acknowledge_purchase'} | given
+            counted = [w.h.sql(f'SELECT count(*) FROM provisiond.{table}') for table in WRITES], w.external()['events']
+            error = w.request('POST', '/v1/machines', body, sale.tenant, f'unacknowledged-{resource}-{len(given)}', status=400)['error']
+            assert (error['kind'], error['details'], error['retryable']) == ('invalid_request', dict(field='/acknowledge_purchase'), False), error
+            assert counted == ([w.h.sql(f'SELECT count(*) FROM provisiond.{table}') for table in WRITES], w.external()['events'])
+        op = sale.create(offer['id'])['id']
+        assert '/order' in sale.claimed(op, 'succeeded') and kept(op) == 'virtual'
+        after = bought()
+        assert [now - then for now, then in zip(after, before)] == [1, 1], 'one order, and one machine that costs money'
+
+        # Admitted while both allowed it, and claimed when one does not.
+        body, key = dict(w.create_body(sale.tenant), max_commitment_sats=1000), f'admitted-{resource}'
+        admitted = w.request('POST', '/v1/machines', body, sale.tenant, key, status=202)
+        assert len(snapshot(w, admitted['id'])['exclusions']) == resource
+        allow(False)
+        for age, price in ((0, None), (7200, None), (0, '900.00')):  # The last one costs more than the tenant has.
+            sale.list(dict(offer, recurring_price=price or offer['recurring_price']), age=age)
+            assert sale.refused(offer['id'], 501, 'unsupported', **off)['retryable'] is False
+        sale.list(offer)
+        assert w.request('POST', '/v1/machines', body, sale.tenant, key, status=202)['id'] == admitted['id'], 'the stored result'
+        assert sale.claimed(admitted['id'], 'failed', 'unsupported', **off) == []
+        w.operation_reads(sale.tenant, admitted['id'], 'unsupported', details=off)
+        allow(True)
+        op = sale.create(offer['id'])['id']
+        w.h.sql(f"UPDATE provisiond.operations SET request=request-'acknowledge_purchase' WHERE id='{op}'")
+        assert sale.claimed(op, 'failed', 'invalid_request', field='/acknowledge_purchase') == []
+        w.operation_reads(sale.tenant, op, 'invalid_request', details=dict(field='/acknowledge_purchase'))
+        assert bought() == after, 'no order and no machine more'
+    w.h.event('ordering_off_observed', creates=sale.number, orders=bought()[0])
 
 
 def sale_terms(w):
@@ -452,4 +511,4 @@ def busy_tenant(w):
                   samples=len(samples), least_rest=low)
 
 
-REQUESTS = dict(w6_throttled=throttled, w6_one_in_flight=one_in_flight, w6_busy_tenant=busy_tenant, w6_offer_kinds=offer_kinds, w6_sale_terms=sale_terms, w6_running_create=running_create)
+REQUESTS = dict(w6_throttled=throttled, w6_one_in_flight=one_in_flight, w6_busy_tenant=busy_tenant, w6_offer_kinds=offer_kinds, w6_ordering_off=ordering_off, w6_sale_terms=sale_terms, w6_running_create=running_create)
