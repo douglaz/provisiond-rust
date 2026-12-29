@@ -9230,7 +9230,7 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
   authoritative and returns nothing on any channel, and the negative window has elapsed". Here the engine first reads the named server by its identifier. If it is there with the
   order's label, it is attached like a single match, and the customer keeps the reservation. If the read gets no answer, the order is not resolved absent and keeps its place
   under the caps, and `ordered_resource` in the evidence says so. Another server with the same label is reported and not attached. Without this, a server that runs and that a
-  list leaves out would cost money that no cap counts. The rest is as OPS-27 and OPS-33 say: a direct 404 past the visibility window ends the order without a longer wait, and
+  list leaves out would cost money that no cap counts. The rest is as OPS-27 and OPS-33 say: past the visibility window, a direct 404 of a server that the search did list ends the order without a longer wait, and
   the reservation is released after the negative window when nothing proves the server present. A longer wait in those two cases was considered and not taken, because it contradicts
   them. The departure ends if the first live test shows that lists and direct reads agree within `visibility_seconds`, or if the specification adopts it.
 - **The token goes to `https://api.hetzner.cloud` alone, and only its own project is believed.** The host is a constant. Only a build with the test hooks asks a stand-in,
@@ -9275,7 +9275,8 @@ deleted since 2026-05-01. The `datacenter` property of a server was removed on 2
   series of creates and deletions counts at least what the provider bills. The caps count what the provider charges, without tax or with it as `price_basis` says.
 - **Something unknown in the project stops purchases.** While the last complete account pass found a server or an address that no record here owns, nothing is
   ordered: it costs money that no cap counts. It can be a late server of an order whose outcome was unknown, or one that was recorded gone and is listed
-  again `visibility_seconds` after that. Such a server is not attached again, and nobody is charged for it. The check is made with the licence of an order. Some seconds pass until the order is
+  again `visibility_seconds` after that. Such a server is not attached again, and nobody is charged for it. Two servers with the label of one order, none of them named by the
+  order's reply, are unknown too. The check is made with the licence of an order. Some seconds pass until the order is
   sent, and what a pass finds in them does not stop it. Licences of one account follow each other under the row lock, so only what is already on its way gets through. A
   server that appears after its order was resolved absent is found by the next pass.
 - **Nothing is ordered at a higher price than the accepted one.** The caps count the accepted price. If the provider's is higher at the claim, the create fails with
@@ -9317,7 +9318,8 @@ No field is changed. The offer's bound has the shape that WIR-30 gives for this 
 - **In the machine view, `traffic`:** `{"limit_bytes": 10000000000000, "used_bytes": 1234, "observed_at": "2026-12-29T17:00:00Z"}`. It is outgoing
   traffic in the provider's current billing month. `used_bytes` and `observed_at` are `null` until the first reading of each UTC month. `traffic` is `null` for a machine without a limit.
 - **In the machine view, `end_reason`:** `null` while the machine lives, and for one that ended before schema 27; else `customer`, `runway_over`, `rate_outage`, `traffic_limit` or `other`. It is
-  set with the licence of the deletion, so it does not change when the reasons of the cancellation do. `other` covers a suspended tenant, an operator's act and a
+  set with the licence of the deletion, so it does not change when the reasons of the cancellation do. Where a cancellation has more than one reason, it is
+  `traffic_limit` only if the last reading is past the limit. `other` covers a suspended tenant, an operator's act and a
   machine that vanished at the provider.
 
 ### D-161. One transaction of the meter posts at most 32 increments

@@ -29,7 +29,7 @@ The operator who sells machines publishes them with the rest of the terms.
 - **Where an offer has a traffic limit, a machine that reaches it is deleted and its disk destroyed,** however much
   runway it has. The limit is `limit_bytes` in the offer's `traffic_bound`, for the outgoing traffic of a calendar month. `traffic` in the
   machine view shows the use so far and when it was read. The reading can be late, so a machine can pass the limit before it is
-  deleted. Nothing is charged for that traffic.
+  deleted. Nothing is charged for that traffic. A reading of a month's first six hours (UTC) deletes nothing.
 - **`end_reason` in the machine view says why a machine ended:** `customer`, `runway_over`, `rate_outage`, `traffic_limit` or `other`.
 
 The operator who publishes these terms states the number behind `max_rate_outage_seconds`

@@ -38,7 +38,7 @@ const HELD: &str = "WITH month AS (
 
 /// The machines and addresses that the last complete account pass found in the project of account $1 and
 /// that nothing here owns, also one that was recorded gone and is there again. An order still at work
-/// owns the machine with its label, unless the provider named another one for it.
+/// owns the machine that the provider named for it, or else the only one with its label.
 const UNKNOWN: &str = "SELECT 1 FROM provisiond.cleanup_reports r
      WHERE r.provider_account=$1 AND r.resource_kind='machine'
        AND NOT EXISTS (SELECT 1 FROM provisiond.machines m
@@ -50,7 +50,10 @@ const UNKNOWN: &str = "SELECT 1 FROM provisiond.cleanup_reports r
            WHERE o.provider_account=$1 AND o.kind='create' AND o.id::text=r.details->>'correlator'
              AND o.status IN ('queued','running','needs_reconciliation')
              AND COALESCE(o.error#>>'{details,provider_identifiers,order_reply,0}',
-                 o.error#>>'{details,order,external_id}',r.resource_id)=r.resource_id)
+                 o.error#>>'{details,order,external_id}',
+                 (SELECT CASE WHEN count(*)=1 THEN min(c.resource_id) END FROM provisiond.cleanup_reports c
+                  WHERE c.provider_account=$1 AND c.resource_kind='machine'
+                    AND c.details->>'correlator'=o.id::text))=r.resource_id)
      LIMIT 1";
 
 impl Transaction {

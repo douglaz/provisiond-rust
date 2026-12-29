@@ -140,7 +140,8 @@ impl Transaction {
         }
         Ok("dispatch".into())
     }
-    /// D-153: store the counter that was just read, and say whether it is past the machine's bound.
+    /// D-153: store the counter that was just read, unless a newer reading is there already, and say
+    /// whether the stored one is past the machine's bound.
     async fn traffic_reached(
         &mut self,
         machine: &str,
@@ -151,7 +152,9 @@ impl Transaction {
         };
         let rows = self
             .rows(
-                "UPDATE provisiond.machines SET traffic_bytes=$2,traffic_observed_at=$3::text::timestamptz
+                "UPDATE provisiond.machines
+                 SET traffic_bytes=CASE WHEN traffic_observed_at>$3::text::timestamptz THEN traffic_bytes ELSE $2 END,
+                     traffic_observed_at=GREATEST(traffic_observed_at,$3::text::timestamptz)
                  WHERE id=$1::text::uuid
                  RETURNING provisiond.traffic_reached(traffic_bytes,traffic_observed_at,native_terms)",
                 &[&machine, &bytes, &at.to_rfc3339()],
@@ -255,9 +258,11 @@ impl Transaction {
             );
         }
         // D-154: the machine keeps why this deletion was sent; the operation is purged after a while.
+        // Traffic is the reason only where it is past the bound now, or where there is no other.
         self.rows("UPDATE provisiond.machines m SET end_reason=CASE
                 WHEN o.requested_by='caller' THEN 'customer'
-                WHEN e.reasons ? 'traffic_allowance' THEN 'traffic_limit'
+                WHEN e.reasons ? 'traffic_allowance' AND (jsonb_array_length(e.reasons)=1
+                    OR provisiond.traffic_reached(m.traffic_bytes,m.traffic_observed_at,m.native_terms)) THEN 'traffic_limit'
                 WHEN e.reasons ? 'rate_outage_bound' THEN 'rate_outage'
                 WHEN e.reasons ? 'exhausted' THEN 'runway_over' ELSE 'other' END
              FROM provisiond.operations o LEFT JOIN provisiond.episodes e ON e.id=o.episode_id

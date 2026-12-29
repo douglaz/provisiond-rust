@@ -88,8 +88,8 @@ class Cloud:
         `keep_addresses`: a server's addresses outlive it; `elsewhere`: the token is one of another project, which is empty;
         `refuse_token`, `delete_seconds`, `boot_seconds`, `budget`;
         `faults`: requests to spoil, each {method, path (its start), kind, times}, where kind is `lose` (do it, then
-        close without a reply), `hold` (do it, then wait for `release` before the reply), `slow` (wait `seconds`
-        first) or `status` (do nothing and answer `status`)."""
+        close without a reply), `hold` (do it, wait for `release`, then close without a reply, or answer if
+        `answer` is set), `slow` (wait `seconds` first) or `status` (do nothing and answer `status`)."""
         for kind, available in change.pop('stock', {}).items():
             self.stock.update({(kind, place): available for place in LOCATIONS})
         self.prices.update(change.pop('prices', {}))
