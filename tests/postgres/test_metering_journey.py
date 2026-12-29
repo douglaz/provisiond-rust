@@ -100,6 +100,18 @@ class MeteringJourneyTests(unittest.TestCase):
                              dict(provider_account=account, cadence_seconds=1, machines=1))
             self.check_books(before, operation_state(w, op))
 
+            # CNF-294 (OPS-49): while the lock is held a tick is repeated as a whole. At the bound the engine leaves.
+            repeats = len(w.events('engine', 'whole_transaction_retry'))
+            with tenant_lock(w, tenant):
+                held = operation_state(w, op)
+                self.assertEqual(w.engine.wait(timeout=10), 1)
+                self.assertGreaterEqual(len(w.events('engine', 'whole_transaction_retry')), repeats + 2)
+                self.assertIn('Engine stopped', w.engine.error.read_text())
+                self.assertEqual([operation_state(w, op)[k] for k in ('meter', 'ledger')], [held[k] for k in ('meter', 'ledger')])
+            start_and_sweep(w)
+            eventually(lambda: len(usage(operation_state(w, op))) > len(usage(held)))
+            self.check_books(before, operation_state(w, op))
+
             # LDG-38: a tick queued behind the exit on the tenant's lock finds the meter stopped.
             hold = w.h.root / 'provider/hold-delete'
             hold.touch()
