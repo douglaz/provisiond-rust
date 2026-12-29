@@ -396,7 +396,7 @@ def settlement_blocked(w):
         p=w.start_engine();connection=gate.wait()
         # OPS-32: no machine is recorded yet. No account pass may read it again before its date is compared.
         listing.touch()
-        assert any(e.get('operation')==op for e in events(p,'execute_returned'))
+        eventually(lambda:any(e.get('operation')==op for e in events(p,'execute_returned')))
         pause_dispatch(w,p)
         verified=[e for e in events(p,'provider_verified') if e.get('operation')==op];assert len(verified)==1
         evidence=external(w,op)
@@ -404,7 +404,7 @@ def settlement_blocked(w):
         h.proxy.close_connection(connection,'w5_settlement_precommit_error');gate.release()
         repeat=again.wait()
         assert repeat['pid']!=connection['pid']
-        assert events(p,'whole_transaction_retry') and external(w,op)==evidence
+        eventually(lambda:events(p,'whole_transaction_retry'));assert external(w,op)==evidence
         failed_attempt_release(w,p,connection['pid'])
         h.event('w5_settlement_retry_activated',operation=op,failed_session=connection['pid'],repeat_session=repeat['pid'],final_outcome=verified[0],attempts=2,release_evidence='w5_failed_attempt_release')
         again.release();w.wait_status(op,'succeeded')
@@ -498,7 +498,7 @@ def stop_record(w):
                 publish_control(w.control/'stop-operation',op)
             else:
                 hold.unlink();gate.wait()
-                assert any(e.get('operation')==op for e in events(p,'execute_returned'))
+                eventually(lambda:any(e.get('operation')==op for e in events(p,'execute_returned')))
                 publish_control(w.control/'stop-operation',op)
                 eventually(lambda:any(e.get('operation')==op for e in events(p,'stop_record_started')))
             connection=gate.wait()
@@ -872,7 +872,7 @@ def contention(w):
         held=periodic_held(w,p)
         h.event('w5_periodic_read_held_before_contention',operation=op,evidence_boundary=held)
         gate=h.proxy.arm('SET status=$3,result=','send');hold.unlink();connection=gate.wait()
-        provider=external(w,op);assert any(e.get('operation')==op for e in events(p,'execute_returned'))
+        provider=external(w,op);eventually(lambda:any(e.get('operation')==op for e in events(p,'execute_returned')))
         output=h.root/'w5-locker.stdout';error=h.root/'w5-locker.stderr'
         with output.open('w') as out,error.open('w') as err:
             locker=subprocess.Popen(['psql','-XAt','-v','ON_ERROR_STOP=1','-h','127.0.0.1','-p',str(h.ports[0]),'-U','app','-d','postgres'],

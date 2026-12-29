@@ -1018,7 +1018,7 @@ def destinations(w,t,deposit):
             if suffix=='read':future=pool.submit(w.request,'GET','/v1/deposits/'+deposit['id'],None,t)
             else:future=pool.submit(w.request,'POST','/v1/deposits',{'amount_sats':63},t,'postread-key-test')
             c=gate.wait();pid=c['pid']
-            assert any(e.get('session')==pid for e in w.events('api','destination_read'))
+            eventually(lambda:any(e.get('session')==pid for e in w.events('api','destination_read')))
             assert not future.done()
             # Discard the selected value on loss of this exact physical session.
             h.proxy.close_connection(c,'lost_http_postread_session');gate.release()
