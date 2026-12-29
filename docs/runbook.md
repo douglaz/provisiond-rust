@@ -323,7 +323,17 @@ so the API and the engine do not start without them:
 | `operator_account_status_limit` | record a provider account's status | `operator_account_statuses` |
 | `operator_billing_limit` | record provider billing | `operator_billing_records` |
 
-`destroyed_limit`, the customer's limit on deletes, is stated the same way.
+Each tenant has three more, counted over the same interval and stated the same way:
+
+| Parameter | What it counts | `ceiling` in the refusal |
+|---|---|---|
+| `created_limit` | machines created | `machines_created` |
+| `destroyed_limit` | deletes | `machines_destroyed` |
+| `spend_limit` | satoshis reserved by creates and runway extensions | `spend` |
+
+This control plane enforces all eight itself. The API counts the use in the transaction that admits the
+request, after the replay of an earlier key and before any other write. Nothing in front of the API
+enforces one.
 
 A use past the limit answers `429`, `ceiling_exceeded`, with the ceiling, its limit, its interval and
 `retry_after_ms`. Nothing was written. A replay of an earlier key spends nothing. First ask why the

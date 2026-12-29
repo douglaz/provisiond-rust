@@ -1,7 +1,13 @@
 {
  "sources": {
+  "00-overview.md": "7838d5095fe6978f416afbd68db1cd5e0de15a14e00d7f1b0990e25c53cf371c",
   "01-domain-model.md": "31d42f3eae041b82dcd32c0c352658133f17ca39ee1f05cf7fbff95286a2e1dd",
+  "02-provider-contract.md": "fe2e6d67b2fff34582726fa65ddee036263577af9377df10da206c377dd479c5",
+  "03-operation-lifecycle.md": "c1518d29961f1bd63375c05d438f9f04cde38a129d12786bcecdde9e0b1576c2",
   "04-api-contract.md": "c3197bbff0630c5ffcbcca6ee3b985502b460feae936c08f20afbffa49348425",
+  "05-persistence.md": "4b3da90028e20c04aa6ae772ed93d8373c493704625250b2cfdfc1ac6949078a",
+  "07-security-requirements.md": "aadcd37a218ba06410022d14d19144d5d105eafd5b105142481203c52d47c7ca",
+  "12-billing-and-ledger.md": "9a90964b15b9b9029059d67618f93d5a56123557ae82b99ca64cebcc6112b9c2",
   "13-wire-contract.md": "759faa03a5f248202844dea7a6175673bcfea9b89f0e0f980245ce069d7338a5"
  },
  "surface": [
@@ -270,6 +276,204 @@
    true
   ]
  ],
+ "mandated": [
+  [
+   "",
+   "/v1/abuse-cases"
+  ],
+  [
+   "",
+   "/v1/machines"
+  ],
+  [
+   "",
+   "/v1/machines/{}/actions/install"
+  ],
+  [
+   "",
+   "/v1/operations"
+  ],
+  [
+   "",
+   "/v1/tenants/{}"
+  ],
+  [
+   "GET",
+   "/v1/abuse-cases"
+  ],
+  [
+   "GET",
+   "/v1/abuse-cases/{}"
+  ],
+  [
+   "GET",
+   "/v1/address-resolution"
+  ],
+  [
+   "GET",
+   "/v1/balance"
+  ],
+  [
+   "GET",
+   "/v1/deposits/{}"
+  ],
+  [
+   "GET",
+   "/v1/enrol/{}"
+  ],
+  [
+   "GET",
+   "/v1/episodes"
+  ],
+  [
+   "GET",
+   "/v1/episodes/{}"
+  ],
+  [
+   "GET",
+   "/v1/machines"
+  ],
+  [
+   "GET",
+   "/v1/machines/{}"
+  ],
+  [
+   "GET",
+   "/v1/machines/{}/attachments"
+  ],
+  [
+   "GET",
+   "/v1/operations"
+  ],
+  [
+   "GET",
+   "/v1/operations/{}"
+  ],
+  [
+   "GET",
+   "/v1/provider-accounts/{}/billing"
+  ],
+  [
+   "GET",
+   "/v1/providers"
+  ],
+  [
+   "GET",
+   "/v1/providers/{}/offers"
+  ],
+  [
+   "POST",
+   "/v1/abuse-cases"
+  ],
+  [
+   "POST",
+   "/v1/abuse-cases/{}/actions/close"
+  ],
+  [
+   "POST",
+   "/v1/abuse-cases/{}/actions/record-transmission"
+  ],
+  [
+   "POST",
+   "/v1/abuse-cases/{}/actions/revise-deadline"
+  ],
+  [
+   "POST",
+   "/v1/abuse-cases/{}/statements"
+  ],
+  [
+   "POST",
+   "/v1/deposits"
+  ],
+  [
+   "POST",
+   "/v1/deposits/{}/actions/attribute"
+  ],
+  [
+   "POST",
+   "/v1/enrol"
+  ],
+  [
+   "POST",
+   "/v1/enrol/token"
+  ],
+  [
+   "POST",
+   "/v1/episodes/{}/actions/keep"
+  ],
+  [
+   "POST",
+   "/v1/episodes/{}/actions/retry"
+  ],
+  [
+   "POST",
+   "/v1/machines"
+  ],
+  [
+   "POST",
+   "/v1/machines/{}/actions/delete"
+  ],
+  [
+   "POST",
+   "/v1/machines/{}/actions/extend-runway"
+  ],
+  [
+   "POST",
+   "/v1/machines/{}/actions/install"
+  ],
+  [
+   "POST",
+   "/v1/machines/{}/actions/power"
+  ],
+  [
+   "POST",
+   "/v1/machines/{}/actions/record-network-restriction"
+  ],
+  [
+   "POST",
+   "/v1/machines/{}/actions/refresh"
+  ],
+  [
+   "POST",
+   "/v1/machines/{}/actions/rescue-inventory"
+  ],
+  [
+   "POST",
+   "/v1/machines/{}/actions/reverse-dns"
+  ],
+  [
+   "POST",
+   "/v1/machines/{}/attachments/{}/actions/release"
+  ],
+  [
+   "POST",
+   "/v1/operations/{}/actions/resolve"
+  ],
+  [
+   "POST",
+   "/v1/provider-accounts/{}/actions/record-billing"
+  ],
+  [
+   "POST",
+   "/v1/provider-accounts/{}/actions/record-status"
+  ],
+  [
+   "POST",
+   "/v1/recovery/revoke"
+  ],
+  [
+   "POST",
+   "/v1/tenants/{}/actions/assign-provider-account"
+  ],
+  [
+   "POST",
+   "/v1/tenants/{}/actions/resume"
+  ],
+  [
+   "POST",
+   "/v1/tenants/{}/actions/suspend"
+  ]
+ ],
  "synchronous": [
   [
    "POST",
@@ -398,6 +602,18 @@
    "late_attach_cleanup",
    "tenant_suspended",
    "rate_outage_bound"
+  ]
+ },
+ "emitted": {
+  "requested_by": [
+   "caller",
+   "operator",
+   "system"
+  ],
+  "system_reason": [
+   "late_attach_cleanup",
+   "rate_outage_bound",
+   "tenant_suspended"
   ]
  },
  "resolutions": [
