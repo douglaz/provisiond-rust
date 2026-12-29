@@ -409,7 +409,9 @@ class HetznerJourneyTests(unittest.TestCase):
             w.stop_engine()
             w.h.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) SELECT 'twin',false,descriptor FROM provisiond.provider_accounts")
             # The engine reads its accounts after the pass that start_engine() waits for.
-            engine = w.start('engine', dict(PROVISIOND_TEST_CONTROL=str(w.control)))
+            engine = w.start('engine', dict(
+                PROVISIOND_TEST_CONTROL=str(w.control), PROVISIOND_PROVIDER_SIMULATOR='',
+                CREDENTIALS_DIRECTORY=str(w.credentials)))
             eventually(lambda: engine.poll() is not None)
             self.assertNotEqual(engine.returncode, 0)
             self.assertIn('the same project', engine.error.read_text())
