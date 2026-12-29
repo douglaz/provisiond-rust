@@ -371,7 +371,7 @@ impl Transaction {
             .transpose()?;
         let stop = exit_boundary(row.get(0), paid_end, *observed);
         self.meter_close(machine, &tenant, &stop).await?;
-        self.rows("UPDATE provisiond.machines SET state='deleted',end_reason=COALESCE(end_reason,'other'),state_observed_at=$2::text::timestamptz,meter_stopped_at=$3::text::timestamptz,destroy_committed=NULL,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND meter_stopped_at IS NULL RETURNING id",&[&machine,&observed.to_rfc3339(),&stop.to_rfc3339()]).await?;
+        self.rows("UPDATE provisiond.machines SET state='deleted',state_observed_at=$2::text::timestamptz,end_reason=COALESCE(end_reason,'other'),meter_stopped_at=$3::text::timestamptz,destroy_committed=NULL,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND meter_stopped_at IS NULL RETURNING id",&[&machine,&observed.to_rfc3339(),&stop.to_rfc3339()]).await?;
         self.rows("UPDATE provisiond.episodes SET state='closed',close_reason='resource_gone',closed_at=transaction_timestamp() WHERE machine_id=$1::text::uuid AND state<>'closed' RETURNING id",&[&machine]).await?;
         self.rows("UPDATE provisiond.commitments SET state='closed',reserved_sats=0,version=version+1,closed_at=clock_timestamp() WHERE machine_id=$1::text::uuid AND state='open' RETURNING id",&[&machine]).await?;
         Ok(())
