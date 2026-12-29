@@ -8,6 +8,14 @@ use provisiond::{
 use std::{sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() {
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some("--watch-rates") {
+        if let Err(error) = watch_rates(arguments.next()).await {
+            eprintln!("provisiond engine: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // D-119: one trace writer thread prints every event this process traces.
     let mut process = Process::new(Arc::new(|event| println!("{event}")));
     let trace = process.trace();
@@ -100,6 +108,17 @@ async fn main() {
     if result.is_err() || shutdown.is_err() {
         process.exit(1);
     }
+}
+/// LDG-58/60: show what the configured rate sources answer, for a stated number of seconds. It opens no
+/// store and starts no engine; of the parameters file it uses the block `rates` alone.
+async fn watch_rates(seconds: Option<String>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let seconds = seconds.and_then(|text| text.parse().ok());
+    let length = Duration::from_secs(seconds.context("usage: --watch-rates SECONDS")?);
+    let parameters = provisiond::local::Parameters::load()?;
+    let settings = provisiond::ledger::rates::Settings::new(parameters.value["rates"].clone())?;
+    let show = |line| println!("{line}");
+    RateFeed::new(settings)?.watch_rates(length, show).await
 }
 /// OPS-27/33: the resolution sweep. Like every loop here, an error ends the engine through the lock
 /// observation, while the other loops stay polled.

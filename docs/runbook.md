@@ -285,6 +285,10 @@ their commitments, and fails eligible never-claimed queued cancellations and epi
 potentially dispatched create keeps its commitment at termination and follows the ordinary
 resolution rules. Record this status only when the provider account is lost.
 
+A `409` with `reason: "state"` and `retryable: true` means that the meter is still charging a long gap of one of the machines.
+Nothing was recorded. Send the same request again after a few seconds. The resolution of a delete as `applied` can answer the same
+([D-161](decisions.md#d-161-one-transaction-of-the-meter-posts-at-most-32-increments)).
+
 If such a create is resolved `observed` later, its machine's cleanup cannot reach the provider: the
 attempt fails with reason `account_terminated` and the episode waits as `stalled`
 ([episodes](#keep-or-retry-a-delete-episode)).
@@ -578,9 +582,14 @@ and accepts the median if at least `quorum` sources remain. The rate is the lowe
 observations inside the window, worked out at that pass and stored with it. A pass below the quorum
 changes nothing. When the newest observation passes its bound there is no rate, with or without a pass.
 
-**No exchange-rate source is built.** The [proposal](rate-feed-proposal.md) for one is unsigned. With no
-source there is no rate, nothing priced in a billed currency is sold, and the engine says so at startup
-with `rate_sources_absent`.
+The sources are trading venues, read for the last trade of BTC/EUR: `kraken`, `bitvavo`, `binance`, `bitstamp` and
+`okx`. The [rate feed](rate-feed-proposal.md) page has an example configuration, the default set and what must be settled for any other
+venue. With no source named there is no rate, nothing priced in a billed currency is sold, and the
+engine says so at startup with `rate_sources_absent`.
+
+**With three sources, one failure stops new sales until it returns.** Machines keep running meanwhile, their customers are
+not charged for that time, and at `max_rate_outage_seconds` they are cancelled. Five sources tolerate two failures.
+The first rate of a new deployment needs three accepted passes. A restart keeps the stored window.
 
 These are in the local parameters file. The engine reads them once, at startup, and refuses to start if one
 is missing. None has a default.
@@ -588,7 +597,7 @@ is missing. None has a default.
 | Parameter | Meaning | What a change does |
 |---|---|---|
 | `rederivation_seconds` | The longest a live machine's `runway_until` may go without being worked out again (PRV-13e). Give the [recovery](recovery.md) commands the same number as `PROVISIOND_RECOVERY_INTERVAL_SECONDS`: it is the length of the grace after a restore. | A longer interval reacts later to a rising rate, so more of a machine's reservation can be spent before it is cancelled |
-| `rates.sources` | The fixed source set (LDG-61): an odd number, three or more, or none | |
+| `rates.sources` | The fixed source set (LDG-61): an odd number, three or more, or none. The engine does not start with a name it does not know. | Only at a restart. With a venue in the set, `rates.currencies` may state `EUR` alone. |
 | `rates.cadence_seconds` | Time between passes. A window must hold at least three of them. | |
 | `rates.staleness_seconds` | The age at which a source's price no longer counts, from the source's own time for it. An accepted observation gives a rate until its oldest counted price reaches that age (LDG-59). State at least the usual age of a price when it is read, plus the time between passes, plus the passes that may fail in a row: with prices up to 60 seconds old, a pass every 60 seconds and two failures, 240. | Applies to observations accepted from then on. A longer bound does not bring an ended rate back. |
 | `rates.deviation_band_bps` | How far from the median a source may be, in hundredths of a percent (LDG-60) | |
@@ -615,6 +624,40 @@ SELECT currency, source, reason, passes, since FROM provisiond.rate_source_exclu
 ```
 
 Never write to `provisiond.rate_observations`. Its rows decide what past time was charged.
+
+Each pass writes one `rate_pass` line with what every source answered:
+
+```json
+{"event": "rate_pass", "currency": "EUR", "accepted": false, "median": null,
+ "quotes": [{"source": "kraken", "price": "45310.00", "quoted_at": "2026-12-29T17:15:29Z", "age_ms": 2100, "left_out": null},
+            {"source": "bitvavo", "left_out": "status_503"}]}
+```
+
+`price` is the price of one bitcoin, `age_ms` the age of that trade, and `left_out` why the source did not count:
+
+| `left_out` | Meaning |
+|---|---|
+| `stale` | The last trade is older than `staleness_seconds`, or later than the pass |
+| `deviating` | Outside the band around the median |
+| `resting` | The venue asked for a pause, and it is not over |
+| `deadline`, `unreachable` | No whole reply within 5 seconds, or no verified connection |
+| `status_NNN`, `refused` | The venue refused. A redirect is `status_30x`. |
+| `unreadable_reply`, `not_json`, `unexpected_reply`, `wrong_pair` | Not the reply this venue is known for. If it lasts, the venue has changed its interface: that needs a new release. |
+| `no_trade`, `no_trade_time`, `trade_in_the_future`, `no_usable_price` | A reply without a trade that can be used |
+
+### Watch the sources before go-live
+
+This reads the venues for a stated number of seconds, as the engine would, and prints one line for each pass:
+
+```bash
+PROVISIOND_LOCAL_PARAMETERS=/path/to/parameters.json engine --watch-rates 10800
+```
+
+It opens no database and starts no engine. It uses only the `rates` block of the file. The last line,
+`rate_watch_ended`, counts the passes, the accepted ones, how often each source was left out and why, and in
+`lapsed_before_a_pass` how often an accepted price had run out before the next pass. In service each of those is a short
+time in which nothing is sold and nothing is charged. If the count is not close to zero, raise `staleness_seconds`
+or add two sources.
 
 ## Profile parameters used here
 

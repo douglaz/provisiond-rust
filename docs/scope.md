@@ -113,7 +113,7 @@ after restart under the same episode identifier, even if its condition has clear
 (`POST /v1/deposits/{id}/actions/attribute`) and suspend or resume a tenant
 (`POST /v1/tenants/{id}/actions/suspend` and `.../resume`) are hidden from customers and
 answer `unsupported` on the operator listener: they are not implemented. The [runbook](runbook.md) covers the loopback stack; the
-[rate-feed proposal](rate-feed-proposal.md) is unbuilt: no real exchange-rate source exists.
+[rate feed](rate-feed-proposal.md) reads public trades of named venues and has not run in service.
 [D-114](decisions.md#d-114-operator-billing-payables-and-reconciliation-alarms).
 
 ## What exists
@@ -441,8 +441,10 @@ live machine's date again on a stated interval, so it follows the rate. The rate
 accepted observations, each no older than its oldest counted quote allows. An outage has a start, also when the
 history holds none, an end and a bound that cancels every machine but a pay-first one
 ([D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate),
-[D-139](decisions.md#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage)). The only source is a simulator in test
-builds. An ordinary build has no source, so it has no rate and sells nothing in a billed currency.
+[D-139](decisions.md#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage)). The sources are the public
+last trades of BTC/EUR at venues that the deployment names ([D-162](decisions.md#d-162-the-exchange-rate-comes-from-the-last-trades-of-named-venues)).
+With none named there is no rate, and nothing is sold in a billed currency. No other currency has a source. The tests use a simulator and a
+local stand-in, and never a venue.
 
 `tests/postgres/workflow.py` owns the disclosed local parameter fixture: activation 100 sats, a 3600 s
 deposit, 600 s finality allowance, 10800 s pending lifetime, 64 pending tenants, a 50 ms admission delay,

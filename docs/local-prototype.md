@@ -166,10 +166,11 @@ The engine also requires `rederivation_seconds` and the `rates` block ([D-130](d
            "currencies": {"USD": {"window_seconds": 86400, "quorum": 3, "minor_scale": 2, "haircut_bps": 0}}}}
 ```
 
-Every value must be stated and none has a default. **`sources` is empty in every ordinary build, because no
-exchange-rate source is built.** The engine then writes one `rate_sources_absent` line at startup, there is
-no rate, and purchases in a billed currency are refused. A name in `sources` stops an ordinary engine at
-startup. Only a test build has a source, a simulator that reads a local file. The numbers above are the test
+Every value must be stated and none has a default. **With `sources` empty** the engine
+writes one `rate_sources_absent` line at startup, there is no rate, and purchases in a billed currency are
+refused. An ordinary build knows the venues of the [rate feed](rate-feed-proposal.md), which quote EUR alone, and
+does not start with any other name. A test build also has a simulator that reads a local file, and asks a
+stand-in on the loopback interface in place of a venue. The numbers above are the test
 fixture's and recommend nothing. The [runbook](runbook.md#the-exchange-rate) explains each one.
 
 ### Operation replay and retention
