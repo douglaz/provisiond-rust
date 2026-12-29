@@ -113,6 +113,13 @@ class Cloud:
         self.next += 1
         return self.next
 
+    def remove(self, server):
+        del self.servers[server]
+        for address in [a for a in self.addresses.values() if a['assignee_id'] == server]:
+            address['assignee_id'] = None
+            if not self.keep_addresses:
+                del self.addresses[address['id']]
+
     def settle(self):
         """What the provider finishes by itself: a start, and a deletion with the addresses."""
         at = time.monotonic()
@@ -120,11 +127,7 @@ class Cloud:
             if server['status'] == 'initializing' and at >= server['since']+self.boot_seconds:
                 server['status'] = 'running'
             if server['deleting'] and at >= server['deleting']+self.delete_seconds:
-                del self.servers[server['id']]
-                for address in [a for a in self.addresses.values() if a['assignee_id'] == server['id']]:
-                    address['assignee_id'] = None
-                    if not self.keep_addresses:
-                        del self.addresses[address['id']]
+                self.remove(server['id'])
 
     def action(self, command, resource):
         return dict(id=self.id(), command=command, status='running', started=now(), finished=None, progress=0,
@@ -398,7 +401,7 @@ class Hetzner:
         return dict(PROVISIOND_TEST_CONTROL=str(self.folder/'control'))
 
     def rates(self):
-        return dict(sources=['kraken', 'bitvavo', 'binance'], staleness_seconds=60, deviation_band_bps=200, cadence_seconds=5,
+        return dict(sources=['kraken', 'bitvavo', 'binance'], staleness_seconds=60, deviation_band_bps=200, cadence_seconds=1,
                     currencies=dict(EUR=dict(window_seconds=900, quorum=3, minor_scale=2, haircut_bps=100)))
 
     def ready(self):
