@@ -35,7 +35,11 @@ class Shop:
         self.controls = []
 
     def buy(self, sale):
-        op = sale.create(f'lot-{next(self.lots)}', ssh_public_keys=[SSH_KEY + ' person@example.org'])['id']
+        return sale.create(f'lot-{next(self.lots)}', ssh_public_keys=[SSH_KEY + ' person@example.org'])['id']
+
+    def bought(self, sale):
+        """A create as its admission left it: no engine runs that could end it before it is read."""
+        op = self.buy(sale)
         held = snapshot(self.w, op)
         stored = self.w.h.sql(f"SELECT request->>'ssh_public_keys' FROM provisiond.operations WHERE id='{op}'")
         assert json.loads(stored) == [SSH_KEY], 'CNF-80 (STO-21): a key is stored without its comment'
@@ -106,7 +110,7 @@ def kills(w):
     for sale in shop.sales:
         for point in ('list', 'validated', 'write', 'committed', 'ordered'):
             for recorded in (False, True) if point in ('list', 'validated', 'write') else (False,):
-                op, gate = shop.buy(sale), None
+                op, gate = shop.bought(sale), None
                 path = shop.hold(dict(list='hold-offers', ordered='hold-after-create').get(point, 'hold-step-8'), point in ('list', 'ordered'))
                 if point in ('write', 'committed'):
                     path.unlink()

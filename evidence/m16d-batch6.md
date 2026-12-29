@@ -438,3 +438,80 @@ Shown for a create in the cases (i) to (iii) and (v). Not shown for the pilot: a
 | None branches on one | The same check refuses a read of `kind` on an account or an offer in this layer, and a path from `core` to the layer `terms`. What a driver declares is all that `pricing` reads. |
 | No constant is a commercial term of a provider | Every number and every named constant in the code of `core` is on a list that says what it is: decimal places, satoshi conversions, statuses, field lengths and page sizes. Any other is refused, such as a month or an hour in seconds. |
 | Asserted against the source | The check reads the files. `test_the_source_check_refuses_each_planted_change` runs it, with one planted line for each rule. On the source before this change it fails 25 times. |
+
+## Still partial or open
+
+`docs/open-items.md` lists every item that is not whole. For the twenty items that the first pilot needs in part, the
+tables above are the pilot's part. Two of them still lack a clause there, named in their tables: CNF-362 and CNF-366.
+These five need work or a decision, not a verb that the first pilot leaves out:
+
+| Item | What is missing |
+|---|---|
+| CNF-57 | The backfill of a populated earlier release: there is no release before the first |
+| CNF-175 | The reference client that accepts a reply with one more field: this repository ships none |
+| CNF-241 | Both races on a `per_order_key` channel: the hosted channel declares `correlator: none` and uploads a key for each order |
+| CNF-329 | The enforced cadence of the resolution read (`pvr-zady`) |
+| CNF-365 | The certified upper endpoint of a loss (`loss_end_at`): nothing stores one |
+
+## Each clause broken once
+
+Each defect below was built into a copy of the product, and the case failed on it for the reason named. The
+unchanged copy passed every case.
+
+| Defect | Case | What failed |
+|---|---|---|
+| A restart ends a create without asking for its licence | `w6_kill_before_order` | The create with a licence does not wait for its resolution |
+| The licence is not stored before the order | `w6_kill_before_order` | A commitment is given back for a create that may have ordered |
+| The restart overwrites a stored error | `w6_kill_before_order` | The error is another |
+| The settlement asks for no status, or for no claim number | `w6_step8_guards` | The settlement that came too late is not refused |
+| The account is not checked again before the order | `w6_step8_guards` | The order is sent |
+| A settlement in two transactions | `w6_step8_guards` | One of its writes survives alone |
+| The commitment is released without the operation's row | `w6_step8_guards` | It is closed after a refused settlement |
+| Every failure counts as sent, or none does | `w6_failure_before_order` | The create ends in the other status |
+| Step 8 begins again after a stop | `w6_failure_before_order` | It is refused, and not left out |
+| An order for a terminated account | `w6_failure_before_order` | It is sent |
+| A machine is attached by its number alone | `w6_standard_channel` | The ledger has a debit |
+| The switch is not read at step 3, or the acknowledgement not at admission | `w6_ordering_off` | The create goes on |
+| The generation is not compared, or a superseded engine goes on | `w5_superseded` | It writes, or begins another transaction |
+| A restored create counts as an ordinary restart | `w7_step8_restore` | It ends as failed, with its order at the provider |
+| The repeat of step 8 writes the row again | `w4_ack` | The row has moved |
+| The order carries another correlator | `w4_ack` | It is not the operation's identifier |
+| The claim is taken inside the tenant's lock | `w4_ack` | The claim waits for the lock |
+| The row does not name the order's key | `test_internal_pilot_payer_stop_and_cleanup` | The provider sees an order whose key the row does not hold |
+| The hold is left out of the reserve | `w6_waiting_cancellation` | The reserve does not cover the wait |
+| A route, or a word of a closed set, that no requirement has | `api::routes::tests` | The comparison with the pinned text |
+| A ceiling that the runbook leaves out | `ceilings_have_no_default` | The runbook's table |
+| Two reads of the pending subjects | `w6_bad_subject` | One subject is alarmed twice |
+| A column that nobody reviewed | `migrations` | Its name |
+| A key is stored with its comment | `w6_kill_before_order` | The comment is in the table |
+| The start does not ask who holds the lock, or does not wait for it | `generation` | The second engine starts, or ends at once |
+| A failed start is not alarmed | `generation` | The alarm |
+| The meter has no connection of its own | `w4_pools_fleet` | It waits for one |
+| The API writes the verdict of funding | `w4_pools_fleet` | The API's sessions run a component of the ledger |
+| A longer idle bound | `external` | The transaction lives longer than declared |
+| A stalled standby is not alarmed, is alarmed again, or is waited for without a bound | `w5_retained_checkouts` | The alarm, its number, the exit |
+| A deposit is not replayed after its lost reply, or is credited again | `w5_retained_checkouts` | The replay, the credits |
+| A repeated defer has no status guard | `claims` | It changes a row |
+| A timeout of a statement is not repeated | `claims` | The command fails |
+| A purchase of a dead process is given back | `w5_process_death` | The create does not wait for its resolution |
+| The meter's stall has no bound | `test_ticks` | The engine goes on |
+| A read that was prevented counts as evidence, or is sent | `w6_credential_stop` | The operation has evidence, the provider a request |
+| The stop refuses to end for a terminated account | `w6_credential_stop` | The answer is `409` |
+| The credential is in the event | `test_refusal_under_two_credentials` | The event has another form |
+| Only the first channel is searched | `test_offer_journey` | The declaration does not match what was seen |
+| A term is left out of the declaration, or a capability is not declared | `test_msat_btc` | Its name |
+| A call budget is not validated | `dom16_disabled` | The configuration is accepted |
+| No tenant is assigned later, all to one account, or an unhealthy account counts | `w6_late_assignment` | The assignments |
+| The loss of an account records nothing, records again, or closes the commitment | `test_only_the_accounts_own_creates_wait` | The records, the commitment |
+| A driver does not tell what it carries | `test_kill_after_the_payment` | The record |
+| A raw key is logged | `w6_enrolment_secrets` | It is in the API's log |
+| The view shows the offer of today | `w6_operator` | The strategies differ from the purchase |
+| A resolution clears the time of the order | `w6_operator` | The time is gone |
+| A defer writes `queued` from any status | `w6_episodes` | The statement has no status guard |
+| Destructions have no ceiling, or the product's own count | `w4_ceilings` | One more is accepted, or the count is higher |
+| The capability to delete is not checked | `w6_offer_kinds` | The deletion is admitted |
+| A restored deletion of a machine that is gone is sent again | `w7_step8_restore` | The second deletion |
+| The external identifier is unique across accounts | `w6_account` | The index |
+| A machine that is gone is an error | `test_delete_acceptance_survives` | The deletion waits for a resolution |
+| A term of the hosted provider in the core | `tools/boundary.py` | The name, the constant or the read of `kind` |
+| A pass's assignment has a transaction of its own | `w5_settlement_blocked` | Its connection waits beside the blocked settlement |

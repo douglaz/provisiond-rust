@@ -72,6 +72,10 @@ def superseded(w):
         spent = create(w, fresh())[2]
         h.sql(f"UPDATE provisiond.machines SET runway_until=clock_timestamp() WHERE id='{spent}'")
 
+    def aged():
+        """The listing is due again, however soon this run follows the one before."""
+        h.sql("UPDATE provisiond.offer_listings SET read_at=read_at-interval '1 minute'")
+
     def leaving():
         owner, _, old = create(w, fresh())
         deletion(w, owner, old, fresh())
@@ -90,6 +94,12 @@ def superseded(w):
         currencies = dict(RATES['currencies'], TTZ=RATES['currencies']['USD'])
         w.parameters.write_text(json.dumps(dict(PARAMETERS, rates=dict(RATES, sources=SOURCES, cadence_seconds=1, currencies=currencies))))
         quote(w, TTZ=10)
+
+    def settled(unfinished):
+        """The window of an account is its longest lag so far, over every case before this one: no read waits for it."""
+        h.sql("""UPDATE provisiond.operations SET mutation_wait_ended_at=mutation_wait_ended_at-interval '1 hour'
+            WHERE status='needs_reconciliation' AND mutation_wait_ended_at>clock_timestamp()-interval '1 hour'""")
+        return h.sql(f"SELECT count(*) FROM provisiond.operations WHERE status IN ({unfinished})") == '0'
 
     def probe():
         return core_probe(h, PROVISIOND_LOCAL_PARAMETERS=str(w.parameters), PROVISIOND_TEST_CONTROL=str(w.control))
@@ -148,7 +158,7 @@ def superseded(w):
         ('pass account ' + account, bought, {'UPDATE machines'}),
         ('pass alarms', lambda: h.sql(f"INSERT INTO provisiond.alarm_episodes(name,subject,details) VALUES('meter_late','{fresh()}','{{}}')"),
          {'INSERT INTO alarm_episodes', 'UPDATE alarm_episodes'}),
-        ('listing_refresh 1', nothing, {'INSERT INTO offer_listings'}),
+        ('listing_refresh 1', aged, {'INSERT INTO offer_listings'}),
         # From here on a create that is refused between its licence and its order stays open for an operator.
         ('dispatch_provider', lambda: admit(w, fresh()), {'UPDATE operations', 'INSERT INTO ledger_entries', 'INSERT INTO machines'}),
         ('pass rates', priced, {'INSERT INTO rate_observations'}),
@@ -161,7 +171,7 @@ def superseded(w):
             # The engine itself ends what the run before left open.
             unfinished = "'queued','running'" + ('' if (command, prepare) in [path[:2] for path in paths[-2:]] else ",'needs_reconciliation'")
             w.start_engine()
-            eventually(lambda: h.sql(f"SELECT count(*) FROM provisiond.operations WHERE status IN ({unfinished})") == '0')
+            eventually(lambda: settled(unfinished))
             w.stop_engine()
             run(prepare, command, wanted, found.index(kind))
     h.event('w5_causal_trace', scenario=w.case, seen=shown)
