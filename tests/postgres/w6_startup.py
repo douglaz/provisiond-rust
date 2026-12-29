@@ -210,6 +210,8 @@ def credential_stop(w):
     reading.touch()
     sweep.unlink()
     eventually(lambda: any(e['hold'] == reading.name for e in events(engine, 'test_held')))
+    # The machine is gone, and an account pass that began before the refusal records that. It is no part of the comparison.
+    eventually(lambda: operation_state(w, unknown)['machine']['state'] == 'deleted')
     before, mark = operation_state(w, unknown), len(w.external()['events'])
     w.provider_control(refused_accounts=list(SHARED))
     stop_recorded(engine)
