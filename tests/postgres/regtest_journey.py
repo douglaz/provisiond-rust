@@ -754,6 +754,16 @@ def lightning(w, net):
     assert not w.credits(t, second)
     eventually(lambda: w.h.sql(f"SELECT lightning_final FROM provisiond.deposits WHERE id='{late['id']}'") == 't')
 
+    # Unfunded signups can fill half the global watch slots. A funded customer can still mint.
+    shared_code = w.invite()['invitation_code']
+    for n in range(8):
+        pending = w.signup(shared_code)
+        w.deposit(pending, f'pending-{n}-a')
+        w.deposit(pending, f'pending-{n}-b')
+    excess = w.signup(shared_code)
+    full = w.request('POST', '/v1/deposits', dict(amount_sats=1_000), excess,
+                     'regtest-allotment', status=503)
+    assert full['error']['kind'] == 'overloaded'
     halted = w.deposit(t, 'halted')
     w.start_engine()
     bill = dict(kind='invoice', currency='USD', amount_minor=2_000_000, provider_ref='regtest',

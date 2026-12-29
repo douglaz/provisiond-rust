@@ -41,15 +41,17 @@ The probes supplement the exact URI list used to bake the macaroon. [LND's macar
 
 An offline node allows the API to start on intact history. New deposits return a retryable
 `network` error until the node passes the check. An identity or credential failure at startup
-refuses startup. A failure discovered later closes new deposits and raises an alarm. After fixing a
-configuration or credential fault, restart the API.
+refuses startup. A failure discovered later closes new deposits and raises an alarm. Restart the
+API after changing its configuration or credential file. For a refusal during operation, the API
+retries the entire check once per minute. Deposit minting resumes only after the whole check passes.
 
 ## Watching and solvency
 
 Run one funding API replica for this profile. It looks up at most 32 unresolved invoices in a batch,
-starting batches at least three seconds apart. Each gRPC call has a two-second deadline and a
-256 KiB reply limit. Outstanding invoices count against the 32-slot cap even after expiry and
-across restarts. A slot is freed when LND confirms finality and PostgreSQL acknowledges the result.
+starting batches at least three seconds apart. Pending tenants share at most 16 of those slots.
+Each gRPC call has a two-second deadline and a 256 KiB reply limit. Outstanding invoices count
+against the cap even after expiry and across restarts. A slot is freed when LND confirms finality
+and PostgreSQL acknowledges the result.
 A lost `AddInvoice` reply leaves an invoice that nobody was shown. It expires on LND.
 
 Set `channel_balance_treatment` in the local parameters to enable solvency checks. The shared rail
@@ -64,12 +66,38 @@ settlements are credited.
 | Alarm | Meaning and response |
 | --- | --- |
 | `lightning_rail_unreachable` | No timely answer from LND. Check reachability and readiness. The API retries and emits `lightning_rail_restored` after verification |
-| `lightning_rail_refused` | Identity, TLS, credential or RPC contract checks failed. Read the named check, correct it, then restart |
+| `lightning_rail_refused` | Identity, TLS, credential or RPC contract checks failed. Correct the named check. Restart if the API configuration or credential file changed |
 | `lightning_invoice_reply_too_large` | One invoice exceeds the reply cap. Look up the named deposit with the node administrator. Other invoices continue to be credited |
 | `lightning_watch_pending` | At least one invoice observation or credit failed. Compare known deposit IDs with LND privately and verify the store and invoice history. A failed lookup stays unresolved |
 | `holdings_unavailable`, `solvency_check_stale` | The balance observation or counted verdict expired. Check LND and PostgreSQL |
 | `payables_headroom_shortfall` | Counted holdings fell below the required cover. Confirm the allocated cap and liabilities before restoring cover |
 | `deposit_address_range_low` | The dual-rail regtest wallet has used at least 70% of its configured range. Import a wider range and update `watch_range_end` together |
+
+## Release a slot for a forgotten invoice
+
+Find the deposit ID and payment hash in the store. Use the authoritative LND invoice history to
+check that the invoice ended cancelled and unpaid. If LND has forgotten the invoice, use retained
+history from before it was removed. Keep the slot unresolved when the evidence is ambiguous. If
+the invoice was paid, reconcile the payment under the recovery procedure.
+
+After the invoice expires and its unpaid cancellation is established, stop the API for maintenance.
+Use the checked primary and designated standby, and bind both the deposit ID and payment hash
+as SQL parameters. This update releases only the matching unpaid slot.
+
+```sql
+UPDATE provisiond.deposits AS d
+SET lightning_final = true
+WHERE d.id = :'deposit_id'::uuid
+  AND d.payment_hash = :'payment_hash'
+  AND d.lightning_only
+  AND NOT d.lightning_final
+  AND d.expires_at < statement_timestamp()
+  AND NOT EXISTS (SELECT FROM provisiond.payments AS p WHERE p.deposit_id = d.id)
+RETURNING d.id;
+```
+
+Check that exactly the intended ID was returned. Keep the evidence with the maintenance record
+and start the API.
 
 ## After a restore
 

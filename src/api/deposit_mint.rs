@@ -118,10 +118,18 @@ impl State {
                 // The watch set is shared by tenants and includes unresolved expired invoices.
                 // Serialize reservations of its last slots with each other across API replicas.
                 tx.rows(WATCH_SLOT_LOCK, &[]).await?;
-                let live: i64 = tx.rows("SELECT (SELECT count(*) FROM provisiond.deposits WHERE lightning_only AND NOT lightning_final)
-                    + (SELECT count(*) FROM provisiond.deposit_mints WHERE bridge_until>statement_timestamp())", &[])
-                    .await?[0].get(0);
-                if live >= funding::lightning::WATCH_LIMIT {
+                let counts = tx.rows(
+                    "WITH slots AS (
+                       SELECT tenant_id FROM provisiond.deposits WHERE lightning_only AND NOT lightning_final
+                       UNION ALL SELECT tenant_id FROM provisiond.deposit_mints WHERE bridge_until>statement_timestamp())
+                     SELECT count(*), count(*) FILTER (WHERE t.status='pending')
+                     FROM slots LEFT JOIN provisiond.tenants t ON t.id=slots.tenant_id",
+                    &[],
+                ).await?;
+                let live: i64 = counts[0].get(0);
+                let pending: i64 = counts[0].get(1);
+                let limit = funding::lightning::WATCH_LIMIT;
+                if live >= limit || status == "pending" && pending >= limit / 2 {
                     return Err(Error::new(
                         "overloaded",
                         "Lightning deposit watch is full",

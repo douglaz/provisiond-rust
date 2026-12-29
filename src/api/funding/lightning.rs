@@ -7,7 +7,10 @@ use crate::{http::grpc, store::ExternalKind};
 use bech32::{Bech32, Fe32, primitives::decode::CheckedHrpstring};
 use prost::Message;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU8, Ordering},
+};
 
 const ADD: &str = "/lnrpc.Lightning/AddInvoice";
 const LOOKUP: &str = "/lnrpc.Lightning/LookupInvoice";
@@ -24,6 +27,7 @@ const REFUSED: u8 = 3;
 pub(in crate::api) const WATCH_LIMIT: i64 = 32;
 const POLL: Duration = Duration::from_secs(3);
 const HOLDINGS: Duration = Duration::from_secs(1);
+const REFUSAL_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +55,7 @@ pub(in crate::api) struct Lightning {
     pub(in crate::api) expiry: i64,
     cap: i64,
     state: AtomicU8,
+    next_refusal_retry: Mutex<Instant>,
 }
 
 impl Lightning {
@@ -99,6 +104,7 @@ impl Lightning {
             expiry: s.invoice_expiry_seconds,
             cap,
             state: AtomicU8::new(UNKNOWN),
+            next_refusal_retry: Mutex::new(Instant::now()),
         })
     }
 
@@ -216,7 +222,10 @@ impl Lightning {
     pub(super) async fn verify(&self) -> Result<()> {
         match self.check().await {
             Ok(()) => {
-                if self.state.swap(READY, Ordering::AcqRel) == UNREACHABLE {
+                if matches!(
+                    self.state.swap(READY, Ordering::AcqRel),
+                    UNREACHABLE | REFUSED
+                ) {
                     eprintln!(
                         "{}",
                         json!({"event":"lightning_rail_restored","component":"api"})
@@ -238,7 +247,8 @@ impl Lightning {
         } else {
             REFUSED
         };
-        // A concurrent timeout cannot undo a permanent identity or authorization refusal.
+        // Only a complete successful recheck can lift an identity or authorization refusal.
+        let mut next = self.next_refusal_retry.lock().expect("LND refusal retry");
         let previous = self
             .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
@@ -246,6 +256,10 @@ impl Lightning {
             })
             .unwrap_or(REFUSED);
         if previous != state && previous != REFUSED {
+            if state == REFUSED {
+                *next = Instant::now() + REFUSAL_RETRY;
+            }
+            drop(next);
             let name = if state == UNREACHABLE {
                 "lightning_rail_unreachable"
             } else {
@@ -342,9 +356,24 @@ impl Lightning {
         Ok(local.min(self.cap as u64) as i64)
     }
 
+    fn should_recheck(&self) -> bool {
+        match self.state.load(Ordering::Acquire) {
+            UNKNOWN | UNREACHABLE => true,
+            REFUSED => {
+                let mut next = self.next_refusal_retry.lock().expect("LND refusal retry");
+                let now = Instant::now();
+                if now < *next {
+                    return false;
+                }
+                *next = now + REFUSAL_RETRY;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(super) async fn holdings(&self) -> Result<i64> {
-        let state = self.state.load(Ordering::Acquire);
-        if matches!(state, UNKNOWN | UNREACHABLE)
+        if self.should_recheck()
             && let Err(error) = self.verify().await
         {
             self.failed(&error);

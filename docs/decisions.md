@@ -9339,9 +9339,11 @@ incident open for operator reconciliation of that interval. Restore a later dura
 copy where possible. Otherwise verify a deposit claim privately with the node
 administrator before reconciling it. An unavailable node delays incident replay.
 On intact history an unavailable node closes new deposits while other API routes
-serve. A lost reply to AddInvoice leaves an unpublished invoice that expires
-without a provisiond watch. The replay departure ends when a permitted recovery
-source can supply both omitted settlements and their tenant bindings.
+serve. A runtime verification refusal triggers the full check again at most once
+per minute. The 32 watch slots admit at most 16 pending-tenant deposits and mint
+reservations, leaving the other slots available to funded tenants. A lost reply to AddInvoice
+leaves an unpublished invoice that expires without a provisiond watch. The replay departure ends
+when a permitted recovery source can supply both omitted settlements and their tenant bindings.
 
 | Finding | Shared Lightning profile |
 | --- | --- |
