@@ -202,7 +202,7 @@ class Within(unittest.TestCase):
         self.addCleanup(release.set)
         launch,children=self.launches(release=release)
         events=[]
-        fake=SimpleNamespace(workers=self.workers,nodes={'primary':{}},stopped=[],config={},
+        fake=SimpleNamespace(tenant_lock_traffic=list,workers=self.workers,nodes={'primary':{}},stopped=[],config={},
                              pgpass=self.record.parent/'pgpass',root=self.record.parent,
                              port_reservations=[],ports=[],
                              cleanup_paths=lambda:set(),
