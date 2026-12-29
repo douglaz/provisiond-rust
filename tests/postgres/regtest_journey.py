@@ -749,10 +749,12 @@ def lightning(w, net):
     actual = net.operator.cli('lookupinvoice', w.hash(last))
     assert int(actual['settle_date']) == end-1, 'last-second settlement did not occur in the selected window'
     w.credited(t, last, ('lightning', 1_000))
-    not_paid('', lambda invoice: net.pay_amount(invoice, 1_000, seconds=3), late['lightning']['invoice'])
-    assert w.view(t, late)['expired'] and not w.credits(t, late)
-    assert not w.credits(t, second)
+    eventually(lambda: w.view(t, late)['expired'])
+    not_paid('invoice expired', net.pay_invoice, late['lightning']['invoice'])
     eventually(lambda: w.h.sql(f"SELECT lightning_final FROM provisiond.deposits WHERE id='{late['id']}'") == 't')
+    not_paid('FAILURE_REASON_INCORRECT_PAYMENT_DETAILS',
+             lambda invoice: net.pay_amount(invoice, 1_000, seconds=3), late['lightning']['invoice'])
+    assert not w.credits(t, late) and not w.credits(t, second)
 
     # Unfunded signups can fill half the global watch slots. A funded customer can still mint.
     shared_code = w.invite()['invitation_code']

@@ -9362,7 +9362,8 @@ API-29/36 and STO-55 bound listener slots, request bytes, source pacing and pool
 checkouts. Source pacing runs before credential lookup, including on the operator
 listener. Customer proxy sets are explicit and the rightmost untrusted forwarded
 address is the source. The API groups IPv6 sources by /64. Tenant counters and source
-counters have separate capacity. Deposit mints reserve the tenant's key and unpaid
+counters have separate capacity. A full source table replaces its oldest counter
+for a new caller. Deposit mints reserve the tenant's key and unpaid
 slot under its lock, commit, then call the rail without a checkout. A 15-second lease
 fences lost replies and stalled callers. A replacement attempt can publish only the
 invoice it owns.

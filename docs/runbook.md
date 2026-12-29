@@ -675,6 +675,7 @@ proxy must append its observed upstream address to `X-Forwarded-For`. The API us
 nontrusted address for a trusted peer and refuses a chain with no usable address. Direct peers'
 forwarding headers are ignored. Source limits group IPv6 callers by /64. Each listener applies
 source limits before credential lookup and keeps source counters apart from principal counters.
+Each source table holds 4,096 counters and replaces the oldest when full.
 
 Each API replica needs `PROVISIOND_API_READ_REQUESTS + PROVISIOND_API_WRITE_REQUESTS + 6` ordinary
 PostgreSQL connections. Both settings default to 1. The six cover the two periodic read checkouts,

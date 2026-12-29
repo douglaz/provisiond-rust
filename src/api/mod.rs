@@ -173,7 +173,7 @@ fn as_error(e: anyhow::Error) -> Error {
 }
 impl State {
     fn rate(&self, principal: &str, write: bool) -> Result<()> {
-        self.rate_in(&self.rates, format!("{principal}:{write}"), write)
+        self.rate_in(&self.rates, format!("{principal}:{write}"), write, false)
     }
     fn source_rate(&self, ip: IpAddr, write: bool, operator: bool) -> Result<()> {
         let table = if operator {
@@ -181,25 +181,35 @@ impl State {
         } else {
             &self.source_rates
         };
-        self.rate_in(table, (ip, write), write)
+        self.rate_in(table, (ip, write), write, true)
     }
-    fn rate_in<K: Ord>(
+    fn rate_in<K: Clone + Ord>(
         &self,
         table: &Mutex<BTreeMap<K, (Instant, i64)>>,
         key: K,
         write: bool,
+        source: bool,
     ) -> Result<()> {
         let mut rates = table.lock().expect("rates");
         let interval = Duration::from_millis(self.p.n("rate_interval_ms") as u64);
         rates.retain(|_, (start, _)| start.elapsed() < interval);
         if !rates.contains_key(&key) && rates.len() >= 4096 {
-            return Err(Error::new(
-                "rate_limited",
-                "traffic capacity",
-                true,
-                json!({"retry_after_ms":self.p.n("rate_interval_ms")}),
-            )
-            .into());
+            if !source {
+                return Err(Error::new(
+                    "rate_limited",
+                    "traffic capacity",
+                    true,
+                    json!({"retry_after_ms":self.p.n("rate_interval_ms")}),
+                )
+                .into());
+            }
+            // A burst of distinct sources must not close admission to a new caller.
+            let oldest = rates
+                .iter()
+                .min_by_key(|(_, (start, _))| *start)
+                .map(|(key, _)| key.clone())
+                .expect("full source rates");
+            rates.remove(&oldest);
         }
         let entry = rates.entry(key).or_insert((Instant::now(), 0));
         let limit = self.p.n(if write { "write_limit" } else { "read_limit" });
@@ -2020,7 +2030,7 @@ mod reply_tests {
                 process.trace(),
             )?),
             p: Parameters {
-                value: json!({"source_concurrency":2}),
+                value: json!({"source_concurrency":2,"rate_interval_ms":60_000,"read_limit":1}),
             },
             admission: Admission::new(1, 60, 16)?,
             catalog: BTreeMap::new(),
@@ -2036,6 +2046,35 @@ mod reply_tests {
             operators: None,
             rail: Arc::new(funding::Rail::Simulator(([127, 0, 0, 1], 9).into())),
         }))
+    }
+
+    #[tokio::test]
+    async fn a_full_source_table_does_not_close_customer_admission() {
+        let mut process = Process::new(Arc::new(|_| {}));
+        let (first, second, entries, tenant) = {
+            let state = state(&process).unwrap();
+            let mut sources = state.source_rates.lock().unwrap();
+            let now = Instant::now();
+            sources.extend((0..4096u128).map(|n| {
+                let ip = std::net::Ipv6Addr::from(n << 64).into();
+                ((ip, false), (now, 1))
+            }));
+            drop(sources);
+            let caller = std::net::Ipv6Addr::from(4096u128 << 64).into();
+            let first = state.source_rate(caller, false, false);
+            let second = state.source_rate(caller, false, false);
+            let entries = state.source_rates.lock().unwrap().len();
+            (first, second, entries, state.rate("tenant", false))
+        };
+        Arc::get_mut(&mut process)
+            .unwrap()
+            .shutdown(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(first.is_ok(), "full source table refused a new caller");
+        assert!(second.is_err());
+        assert_eq!(entries, 4096);
+        assert!(tenant.is_ok());
     }
 
     /// Serves one `POST /v1/enrol/token`, which needs no database, with `serve`. The process's

@@ -85,6 +85,8 @@ Use the checked primary and designated standby, and bind both the deposit ID and
 as SQL parameters. This update releases only the matching unpaid slot.
 
 ```sql
+BEGIN;
+SET LOCAL synchronous_commit = 'remote_apply';
 UPDATE provisiond.deposits AS d
 SET lightning_final = true
 WHERE d.id = :'deposit_id'::uuid
@@ -96,8 +98,8 @@ WHERE d.id = :'deposit_id'::uuid
 RETURNING d.id;
 ```
 
-Check that exactly the intended ID was returned. Keep the evidence with the maintenance record
-and start the API.
+Commit only if exactly the intended ID was returned. Keep the evidence with the maintenance
+record and start the API.
 
 ## After a restore
 
