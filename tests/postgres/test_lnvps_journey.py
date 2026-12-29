@@ -139,7 +139,14 @@ def journey_database():
     unit = os.environ['PROVISIOND_HARNESS_UNIT']
     with patch.multiple(harness, ROOT=root, UNIT=unit), \
             invocation(root, 1, journey_variant='default', prepared=prepared), worker_slot():
-        yield Harness('journey', 20261124)
+        h = Harness('journey', 20261124)
+        try:
+            yield h
+        except BaseException:
+            # A test that fails before its own cleanup would leave servers and a listener that keep the process.
+            if not any(e['event'] == 'cleanup_complete' for e in h.events):
+                h.cleanup()
+            raise
 
 
 def disable_orders(w, account):

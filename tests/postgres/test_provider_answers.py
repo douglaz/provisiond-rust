@@ -25,6 +25,7 @@ class ProviderAnswerTests(unittest.TestCase):
                     w.start_engine()
                     statuses = [('sim-a', 'account_unreachable'), ('sim-b', 'credentials_rejected'),
                                 ('sim-c', 'terminated')]
+                    moved = []
                     for account, status in statuses:
                         with self.subTest(status=status):
                             tenant = tenant_of(w, account, status)
@@ -45,13 +46,17 @@ class ProviderAnswerTests(unittest.TestCase):
 
                             answer = record_status(w, account, status, 'record-' + status)
                             self.assertEqual((answer['affected_tenants'], answer['assigned_tenants'],
-                                              answer['commitments_released']), ([], [tenant['tenant_id']], 0))
+                                              answer['commitments_released']), ([], sorted([*moved, tenant['tenant_id']]), 0))
                             held = operation_state(w, op)
                             after = eventually(lambda: self.posted_after(w, op, held))
                             self.assertEqual(after['commitments'][0]['state'], 'open')
                             self.assertLess(after['commitments'][0]['reserved_sats'],
                                             held['commitments'][0]['reserved_sats'])
                             if status == 'account_unreachable':
+                                # API-57: a tenant without a healthy account gets the next one.
+                                eventually(lambda: h.sql(f"""SELECT provider_account FROM provisiond.tenant_provider_accounts
+                                    WHERE tenant_id='{tenant['tenant_id']}' AND provider_account<>'sim-a'""") == 'sim-b')
+                                moved = [tenant['tenant_id']]
                                 recovery = record_status(w, account, 'healthy', 'recover-unreachable')
                                 self.assertEqual((recovery['affected_tenants'], recovery['commitments_released']),
                                                  ([], 0))
