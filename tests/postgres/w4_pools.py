@@ -7,11 +7,9 @@ gates and the core probe's existing commands, then observe the real components t
 statements the proxy saw, the rows they changed and the lines the processes printed.
 """
 import concurrent.futures
-import json
 import time
 import uuid
-from harness import eventually
-from workflow import BALANCE_READ, http, trace_events
+from workflow import BALANCE_READ, http
 from core import core_probe
 from w4_regressions import funded
 from w4_round2 import api_events
@@ -384,70 +382,7 @@ def housekeeping_lock(w):
     w.h.results.append(dict(test='STO-55-housekeeping-lock-wait-skips', result='pass'))
 
 
-# CNF-298 (OVR-17): a statement that only this component of the engine sends.
-LEDGER = dict(meter='FROM provisiond.meter_schedule', rates='INSERT INTO provisiond.rate_observations',
-              solvency='UPDATE provisiond.funding_health SET solvency_halt=')
-SENT = dict(LEDGER, runways='ORDER BY m.runway_derived_at', exhaustion='FROM provisiond.exhausted_machines', outage_bound='FROM provisiond.outage_bound_machines',
-            listing='INSERT INTO provisiond.offer_listings')
-TRACED = dict(accounts='account_pass_complete', resolution='resolution_sweep_complete')
-
-
-def fleet(w):
-    """CNF-298: every periodic component beside a full worker set, over more machines than one batch of 32."""
-    from w6_rates import SOURCES, configure, machines, quote
-    size, workers = 36, 3
-    tenant = funded(w, 'pools-fleet', 2_000_000)
-    if w.engine is None:
-        w.start_engine()
-    ids = machines(w, tenant, size)
-    w.stop_engine()
-    price = w.h.sql("SELECT (value->>'rate_num')||'/'||(value->>'rate_den') FROM provisiond.current_rates WHERE currency='USD'")
-    configure(w, dict(sources=SOURCES, cadence_seconds=1, currencies={'USD': dict(window_seconds=86400, quorum=3, minor_scale=2, haircut_bps=0)}),
-              channel_balance_treatment='face_value', listing_refresh_seconds=2, rederivation_seconds=2)
-    w.h.sql("UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{\"call_seconds\":60}'")
-    w.restart_api(json.loads(w.parameters.read_text()))
-    quote(w, USD=price)
-    w.rail_holdings(10_000_000)
-    # OPS-15: one interrupted refresh for each machine, which the startup pass ends in more than one batch.
-    w.h.sql(f"""INSERT INTO provisiond.operations(tenant_id,idempotency_key,kind,status,machine_id,provider_account,request_summary,correlation_id)
-        SELECT tenant_id,'fleet-'||id,'refresh','running',id,provider_account,'{{"kind":"refresh"}}','fleet' FROM provisiond.machines WHERE id IN ({','.join(f"'{i}'" for i in ids)})""")
-    hold = w.h.root / 'provider/hold-after-create'
-    hold.touch()
-    marker = len(w.h.events)
-    try:
-        creates = [w.request('POST', '/v1/machines', w.create_body(tenant), tenant, f'pools-fleet-{n}', status=202)['id'] for n in range(workers)]
-        w.start_engine(dict(PROVISIOND_WORKERS=str(workers)))
-        eventually(lambda: {e.get('command') for e in w.external()['events'] if e['stage'] == 'resource_created'} >= set(creates))
-        held, traced = len(w.h.events), len(trace_events(w.engine.log))
-        w.h.sql(f"""UPDATE provisiond.meter_totals SET high_water_mark=high_water_mark-interval '2 hours'
-            WHERE subject_id IN ({','.join(f"'{i}'" for i in ids)})""")
-        sessions = lambda name: {e['session'] for e in w.events(name, 'session_admitted')}
-        sent = lambda since, names: {name: {e['session'] for e in transmitted(w, since, SENT[name])} for name in names}
-        charged = lambda: sum(e['machines'] for e in trace_events(w.engine.log) if e.get('event') == 'meter_pass_complete')
-
-        def missing():
-            passed = {e.get('event') for e in trace_events(w.engine.log)[traced:]}
-            return [*(name for name, users in sent(held, SENT).items() if not users), *(set(TRACED.values()) - passed), *['charges'] * (charged() < size)]
-        # One pass of the runways takes a transaction for each machine, all in turn, before the cancellations.
-        within(lambda: not missing(), 90)
-        assert not missing(), (missing(), charged())
-        assert all(w.status(op) == 'running' for op in creates), 'every worker is still busy'
-        seen, api = sent(marker, SENT), sessions('api')
-        assert all(users <= sessions('engine') for users in seen.values()) and not any(seen[name] & api for name in LEDGER), (
-            'the API runs no component of the ledger', seen, api)
-        whole = trace_events(w.engine.log)
-        assert not [e for e in whole if e.get('event') == 'pool_checkout_waiting'], 'a component waited for a connection'
-        assert w.h.sql("SELECT count(*) FROM provisiond.operations WHERE correlation_id='fleet' AND status='failed'") == str(size)
-        assert w.engine.poll() is None and 'already owns transaction' not in w.engine.error.read_text()
-        w.h.event('pool_fleet_observed', machines=size, workers=workers, components=sorted([*SENT, *TRACED]), api_sessions=len(api))
-    finally:
-        hold.unlink()
-    for op in creates:
-        w.wait_status(op, 'succeeded')
-    w.h.results.append(dict(test='CNF-298-fleet-and-full-worker-set', result='pass'))
-
-
-CASES = dict(w4_pools_fleet=fleet, w4_pools_engine_periodic=engine_periodic, w4_pools_engine_workers=engine_workers,
+CASES = dict(w4_pools_engine_periodic=engine_periodic, w4_pools_engine_workers=engine_workers,
              w4_pools_api_write=api_write, w4_pools_api_read=api_read,
              w4_pools_api_served_write=api_served_write, w4_pools_api_served_read=api_served_read,
              w4_pools_housekeeping_lock=housekeeping_lock)

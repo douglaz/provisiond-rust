@@ -167,7 +167,7 @@ Stage served is M16d of P1. The clause tables refer to the
 
 | Clause | Witness |
 |---|---|
-| Every periodic component and a full worker set | `CNF-298-fleet-and-full-worker-set`: 36 machines, where a batch has 32, and three workers that all wait for the provider. The meter, the rates, the solvency check, the runways, both cancellation sweeps, the offer listings, the account pass and the resolution pass all run meanwhile. The pool has its stated size. |
+| Every periodic component and a full worker set | `w6_fleet`: 36 machines, where a batch has 32, and three workers that all wait for the provider. The meter, the rates, the solvency check, the runways, both cancellation sweeps, the offer listings, the account pass and the resolution pass all run meanwhile. The pool has its stated size. |
 | No component waits for a second connection | No checkout waited, and no component asked for a transaction beside its own |
 | No provider, rail or rescue-host call within a transaction | `Component::external` is the only way to such a call and refuses it while its component has one. `ENG-08` provokes the refusal for each of the three. |
 | A transaction that is left open | `idle-transaction-ended-by-the-server`: the server ends it at `idle_in_transaction_session_timeout`, and its commit fails |
@@ -486,8 +486,8 @@ unchanged copy passed every case.
 | A key is stored with its comment | `w6_kill_before_order` | The comment is in the table |
 | The start does not ask who holds the lock, or does not wait for it | `generation` | The second engine starts, or ends at once |
 | A failed start is not alarmed | `generation` | The alarm |
-| The meter has no connection of its own | `w4_pools_fleet` | It waits for one |
-| The API writes the verdict of funding | `w4_pools_fleet` | The API's sessions run a component of the ledger |
+| The meter has no connection of its own | `w6_fleet` | It waits for one |
+| The API writes the verdict of funding | `w6_fleet` | The API's sessions run a component of the ledger |
 | A longer idle bound | `external` | The transaction lives longer than declared |
 | A stalled standby is not alarmed, is alarmed again, or is waited for without a bound | `w5_retained_checkouts` | The alarm, its number, the exit |
 | A deposit is not replayed after its lost reply, or is credited again | `w5_retained_checkouts` | The replay, the credits |

@@ -973,14 +973,16 @@ def licensing(w,t):
     assert h.sql(f"SELECT about_to_order_at IS NOT NULL FROM provisiond.operations WHERE id='{op}'")=='t'
     # OPS-43 (CNF-360): the repeat takes the row again and moves neither its times nor its revision.
     written=lambda:json.loads(h.sql(f"SELECT to_jsonb(o)::text FROM provisiond.operations o WHERE id='{op}'"))
-    marker=written();ready=w.control/'hold-step-9';ready.touch()
+    marker=written();ready=w.control/'hold-step-9';ready.touch()  # The default build does not read it.
     h.event('defect_ack_boundary_observed',operation=op,mutation_before_ack=bool([e for e in w.external()['events'] if e.get('command')==op and e.get('path') in ['/keys','/order']]))
     assert not [e for e in w.external()['events'] if e.get('command')==op and e.get('path') in ['/keys','/order']],'step 8 must be acknowledged before provider mutation'
     # Lose only acknowledgement. Whole-transaction repeat must preserve the committed marker.
     h.proxy.close_connection(connection,'lost_step8_acknowledgement');reply.release()
-    eventually(lambda:any(e.get('operation')==op and e['step']==9 for e in w.events('engine','dispatch_step_held')))
-    assert written()==marker,'the repeat of step 8 changed the row'
+    if not w.default_build:
+        eventually(lambda:any(e.get('operation')==op and e['step']==9 for e in w.events('engine','dispatch_step_held')))
+        assert written()==marker,'the repeat of step 8 changed the row'
     ready.unlink();w.wait_status(op,'succeeded');w.stop_engine()
+    assert written()['about_to_order_at']==marker['about_to_order_at']
     # PRV-26 (CNF-82): the order itself carries the identifier that step 8 had recorded.
     sent=[e['correlator'] for e in w.external()['events'] if e.get('command')==op and e['stage']=='request_received' and e['path']=='/order']
     assert (marker['correlator_kind'],marker['correlator_value'])==('operation_uuid',op) and sent==[op]
