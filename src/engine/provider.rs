@@ -1,4 +1,5 @@
 //! PRV-44/47/50: independent local simulator driver, private to engine.
+mod hetzner;
 pub(in crate::engine) mod lnvps;
 use crate::{
     http, pricing,
@@ -11,6 +12,7 @@ use std::{borrow::Cow, net::SocketAddr, time::Duration};
 pub(in crate::engine) enum Driver {
     Simulator(Client),
     Lnvps(Box<lnvps::Client>),
+    Hetzner(Box<hetzner::Client>),
 }
 
 /// The driver calls that change nothing at the provider.
@@ -211,6 +213,17 @@ impl Driver {
                     );
                 },
             )?))
+        } else if descriptor["kind"] == crate::terms::HETZNER {
+            let component = component.clone();
+            let account = account.to_owned();
+            Self::Hetzner(Box::new(hetzner::Client::configured(
+                &descriptor,
+                move |request| {
+                    component.trace(
+                        json!({"event":"hetzner_request","account":account,"request":request}),
+                    );
+                },
+            )?))
         } else {
             Self::Simulator(Client::configured()?)
         };
@@ -220,7 +233,7 @@ impl Driver {
     /// PRV-9: fingerprint-only providers cannot identify an individual registration.
     pub(in crate::engine) fn has_key_registration_ids(&self, descriptor: &Value) -> bool {
         match self {
-            Self::Lnvps(_) => true,
+            Self::Lnvps(_) | Self::Hetzner(_) => true,
             Self::Simulator(_) => descriptor["key_identity"] != "fingerprint",
         }
     }
@@ -230,6 +243,7 @@ impl Driver {
     pub(in crate::engine) fn credential_id(&self, account: &str, descriptor: &Value) -> String {
         match self {
             Self::Lnvps(client) => format!("lnvps:{}", client.credential_id()),
+            Self::Hetzner(client) => format!("hetzner:{}", client.credential_id()),
             Self::Simulator(_) => format!(
                 "simulator:{}",
                 descriptor["simulator_credential"]
@@ -251,7 +265,7 @@ impl Driver {
                 .call(component, descriptor, path, body)
                 .await
                 .and_then(|reply| readable(path, reply)),
-            Self::Lnvps(_) => {
+            Self::Lnvps(_) | Self::Hetzner(_) => {
                 let _permit = component.external(ExternalKind::Provider).map_err(|_| {
                     Error::new(
                         "internal",
@@ -289,6 +303,7 @@ impl Driver {
                     .await
             }
             Self::Lnvps(client) => lnvps_call(client, descriptor, path, body, on_accepted).await,
+            Self::Hetzner(client) => client.call(descriptor, path, body, on_accepted).await,
         };
         readable(path, reply?)
     }
@@ -303,6 +318,7 @@ impl Driver {
         match self {
             Self::Simulator(client) => client.validate(request, descriptor, offer, operation),
             Self::Lnvps(_) => lnvps::validate_create(request, descriptor, offer),
+            Self::Hetzner(client) => client.validate(request, offer),
         }
     }
 }

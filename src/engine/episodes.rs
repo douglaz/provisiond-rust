@@ -44,7 +44,7 @@ impl Transaction {
             return Ok("deferred".into());
         }
         ledger::serialize(self, &[&c.tenant]).await?;
-        let rows=self.rows("SELECT o.machine_id::text,o.episode_id::text,o.requested_by,m.state,m.destroy_committed::text,e.state,COALESCE(t.status,'active'),s.status IS NOT DISTINCT FROM 'terminated',m.meter_quarantined FROM provisiond.operations o JOIN provisiond.machines m ON m.id=o.machine_id LEFT JOIN provisiond.episodes e ON e.id=o.episode_id LEFT JOIN provisiond.tenants t ON t.id=o.tenant_id LEFT JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id=$1::text::uuid AND o.status='running' AND o.claim_number=$2 FOR UPDATE OF o,m",&[&c.id,&c.number]).await?;
+        let rows=self.rows("SELECT o.machine_id::text,o.episode_id::text,o.requested_by,m.state,m.destroy_committed::text,e.state,COALESCE(t.status,'active'),s.status IS NOT DISTINCT FROM 'terminated',m.meter_quarantined,COALESCE(e.reasons ? 'traffic_allowance',false) FROM provisiond.operations o JOIN provisiond.machines m ON m.id=o.machine_id LEFT JOIN provisiond.episodes e ON e.id=o.episode_id LEFT JOIN provisiond.tenants t ON t.id=o.tenant_id LEFT JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id=$1::text::uuid AND o.status='running' AND o.claim_number=$2 FOR UPDATE OF o,m",&[&c.id,&c.number]).await?;
         let Some(row) = rows.first() else {
             return Ok("finished".into());
         };
@@ -71,7 +71,9 @@ impl Transaction {
             let retry = row.get::<_, String>(2) == "operator"
                 && row.get::<_, Option<String>>(4).as_deref() == Some(&episode);
             let suspended = row.get::<_, String>(6) == "suspended";
-            if !retry && !suspended {
+            // D-153: money does not lift the traffic bound, so there is no funding to test.
+            let traffic: bool = row.get(9);
+            if !retry && !suspended && !traffic {
                 // OPS-41 steps 3 to 5. `None` is a machine the outage's bound cancels unfunded.
                 let funded = match self.derive_runway(&machine).await? {
                     Some(funded) => Some(funded),
@@ -181,24 +183,24 @@ impl Transaction {
         }
         Ok(routed)
     }
-    /// LDG-64/65: the bound's one cancellation for a machine, whether or not the meter opened a
-    /// record. The worker decides again before it fences.
-    pub(in crate::engine) async fn route_outage_bound(
+    /// LDG-64/65, D-153: the one cancellation for a machine at a bound: the outage's, whether or not the
+    /// meter opened a record, or the traffic that its customer accepted. The worker decides again before
+    /// it fences.
+    pub(in crate::engine) async fn route_bound(
         &mut self,
         machine: &str,
         tenant: &str,
+        bound: &str,
+        reason: &str,
     ) -> Result<bool> {
         ensure!(self.engine_fenced, "the sweep requires a generation fence");
         ledger::serialize(self, &[tenant]).await?;
-        let routed = !self
-            .rows(
-                "SELECT machine_id FROM provisiond.outage_bound_machines WHERE machine_id=$1::text::uuid",
-                &[&machine],
-            )
-            .await?
-            .is_empty();
+        let sql = format!(
+            "SELECT machine_id FROM provisiond.{bound}_machines WHERE machine_id=$1::text::uuid"
+        );
+        let routed = !self.rows(&sql, &[&machine]).await?.is_empty();
         if routed {
-            self.enqueue_cleanup(machine, "rate_outage_bound").await?;
+            self.enqueue_cleanup(machine, reason).await?;
         }
         Ok(routed)
     }
@@ -223,6 +225,15 @@ impl Transaction {
                 Error::conflicting(Reason::State, "provider account unavailable", false).into(),
             );
         }
+        // D-154: the machine keeps why this deletion was sent; the operation is purged after a while.
+        self.rows("UPDATE provisiond.machines m SET end_reason=CASE
+                WHEN o.requested_by='caller' THEN 'customer'
+                WHEN e.reasons ? 'traffic_allowance' THEN 'traffic_limit'
+                WHEN e.reasons ? 'rate_outage_bound' THEN 'rate_outage'
+                WHEN e.reasons ? 'exhausted' THEN 'runway_over' ELSE 'other' END
+             FROM provisiond.operations o LEFT JOIN provisiond.episodes e ON e.id=o.episode_id
+             WHERE o.id=$1::text::uuid AND o.status='running' AND o.claim_number=$2 AND m.id=o.machine_id
+             RETURNING m.id",&[&c.id,&c.number]).await?;
         Ok(!self.rows("UPDATE provisiond.operations SET write_started_at=COALESCE(write_started_at,transaction_timestamp()),request_summary=request_summary||jsonb_build_object('write_started_at',COALESCE(write_started_at,transaction_timestamp()),'rescue_exited_cleanly',rescue_exited_cleanly),revision=revision+CASE WHEN write_started_at IS NULL THEN 1 ELSE 0 END WHERE id=$1::text::uuid AND status='running' AND claim_number=$2 AND kind='delete' RETURNING id",&[&c.id,&c.number]).await?.is_empty())
     }
     pub(in crate::engine) async fn delete_failure(
@@ -331,7 +342,7 @@ impl Transaction {
             .transpose()?;
         let stop = exit_boundary(row.get(0), paid_end, *observed);
         self.meter_increment(machine, &tenant, &stop, true).await?;
-        self.rows("UPDATE provisiond.machines SET state='deleted',state_observed_at=$2::text::timestamptz,meter_stopped_at=$3::text::timestamptz,destroy_committed=NULL,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND meter_stopped_at IS NULL RETURNING id",&[&machine,&observed.to_rfc3339(),&stop.to_rfc3339()]).await?;
+        self.rows("UPDATE provisiond.machines SET state='deleted',end_reason=COALESCE(end_reason,'other'),state_observed_at=$2::text::timestamptz,meter_stopped_at=$3::text::timestamptz,destroy_committed=NULL,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND meter_stopped_at IS NULL RETURNING id",&[&machine,&observed.to_rfc3339(),&stop.to_rfc3339()]).await?;
         self.rows("UPDATE provisiond.episodes SET state='closed',close_reason='resource_gone',closed_at=transaction_timestamp() WHERE machine_id=$1::text::uuid AND state<>'closed' RETURNING id",&[&machine]).await?;
         self.rows("UPDATE provisiond.commitments SET state='closed',reserved_sats=0,version=version+1,closed_at=clock_timestamp() WHERE machine_id=$1::text::uuid AND state='open' RETURNING id",&[&machine]).await?;
         Ok(())

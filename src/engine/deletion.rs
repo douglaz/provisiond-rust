@@ -3,22 +3,40 @@ use super::*;
 use crate::wire::{Error, Reason};
 impl Engine {
     /// LDG-13/16/64: the exhaustion sweep, then the sweep at an outage's bound. A currency with a rate
-    /// has only the first and one without has only the second. Each machine is routed in its own
+    /// has only the first and one without has only the second. Then the machines at their traffic bound,
+    /// which neither rate nor money changes (D-153). Each machine is routed in its own
     /// transaction.
     pub async fn route_cancellations(&self) -> Result<()> {
         self.route_exhausted_machines().await?;
-        self.route_outage_bound().await
+        self.route_outage_bound().await?;
+        self.route_traffic_bound().await
     }
     async fn route_outage_bound(&self) -> Result<()> {
+        self.route_bound("outage_bound", "deadline", "rate_outage_bound")
+            .await
+    }
+    async fn route_traffic_bound(&self) -> Result<()> {
+        self.route_bound("traffic_bound", "traffic_observed_at", "traffic_allowance")
+            .await
+    }
+    /// The machines of one bound's view, each cancelled once with the bound's reason.
+    async fn route_bound(
+        &self,
+        bound: &'static str,
+        order: &'static str,
+        reason: &'static str,
+    ) -> Result<()> {
         self.database.ensure_new_work()?;
         let component = self.database.reconciliation_component();
         let reached = self
-            .transaction(&component, |tx| {
+            .transaction(&component, move |tx| {
                 Box::pin(async move {
                     let rows = tx
                         .rows(
-                            "SELECT machine_id::text,tenant_id FROM provisiond.outage_bound_machines
-                             ORDER BY deadline,machine_id",
+                            &format!(
+                                "SELECT machine_id::text,tenant_id FROM provisiond.{bound}_machines
+                                 ORDER BY {order},machine_id"
+                            ),
                             &[],
                         )
                         .await?;
@@ -33,17 +51,16 @@ impl Engine {
             let (id, owner) = (machine.clone(), tenant.clone());
             let routing = self.transaction(&component, move |tx| {
                 let (machine, tenant) = (id.clone(), owner.clone());
-                Box::pin(async move { tx.route_outage_bound(&machine, &tenant).await })
+                Box::pin(async move { tx.route_bound(&machine, &tenant, bound, reason).await })
             });
             let routing = async { Ok((routing.await?, true)) };
-            let routed = self
-                .subject(&component, "outage_bound", machine, routing)
-                .await?;
+            let routed = self.subject(&component, bound, machine, routing).await?;
             if routed == Some(true) {
-                component.trace(json!({"event":"outage_bound_machine_routed","machine":machine}));
+                component
+                    .trace(json!({"event":format!("{bound}_machine_routed"),"machine":machine}));
             }
         }
-        self.subjects_left(&component, "outage_bound", |id| {
+        self.subjects_left(&component, bound, |id| {
             reached.iter().any(|(machine, _)| machine == id)
         })
         .await

@@ -1,5 +1,5 @@
-//! DOM-9, DOM-16, PRV-13/44/47/51: the terms a deployment states for an LNVPS account, and what the
-//! LNVPS driver declares. Plain values: nothing here holds a credential or sends a request. CNF-144:
+//! DOM-9, DOM-16, PRV-13/44/47/51: the terms a deployment states for an LNVPS or a Hetzner Cloud account,
+//! and what their drivers declare. Plain values: nothing here holds a credential or sends a request. CNF-144:
 //! this layer is the only place outside the driver that may state such a term; `core` cannot name it.
 use crate::{address::Address, pricing, wire};
 use anyhow::{Context, Result, ensure};
@@ -119,7 +119,8 @@ pub fn engine_descriptor(account: &str, config: &Value) -> Result<Value> {
     let mut descriptor = config.clone();
     ensure!(
         config["kind"] == "lnvps"
-            || config["kind"] == "local_simulator" && !pricing::pay_first(config),
+            || matches!(config["kind"].as_str(), Some("local_simulator" | HETZNER))
+                && !pricing::pay_first(config),
         "unsupported provider account kind"
     );
     if config["kind"] == "lnvps" {
@@ -170,6 +171,12 @@ pub fn engine_descriptor(account: &str, config: &Value) -> Result<Value> {
                 "currency": currency,
             }))?,
         );
+    } else if config["kind"] == HETZNER {
+        let declared = hetzner_declaration(account, config)?;
+        descriptor
+            .as_object_mut()
+            .context("Hetzner account configuration")?
+            .extend(declared);
     } else if config["allow_orders"] == false
         && let Some(capabilities) = descriptor["capabilities"].as_array_mut()
     {
@@ -228,7 +235,135 @@ pub fn decimal_id(id: &str) -> Result<u64, wire::Error> {
     id.parse()
         .ok()
         .filter(|_| id.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| invalid("expected a decimal LNVPS id"))
+        .ok_or_else(|| invalid("expected a decimal provider id"))
+}
+
+pub const HETZNER: &str = "hetzner_cloud";
+/// Published limit of a server's `user_data` (read 2026-12-29).
+const HETZNER_USER_DATA: usize = 32 * 1024;
+
+/// D-151: one product that the operator sells: a server type at a location with an image.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HetznerOffer {
+    pub id: String,
+    pub name: String,
+    pub server_type: String,
+    pub location: String,
+    pub image: String,
+}
+
+pub fn hetzner_offers(config: &Value) -> Result<Vec<HetznerOffer>> {
+    let offers: Vec<HetznerOffer> = serde_json::from_value(config["offers"].clone())
+        .map_err(|_| anyhow::anyhow!("invalid Hetzner offers"))?;
+    let mut ids = BTreeSet::new();
+    for offer in &offers {
+        let slug = |s: &str| valid_offer_name(&s.replace('.', "-"));
+        ensure!(
+            valid_offer_name(&offer.id)
+                && ids.insert(offer.id.as_str())
+                && !offer.name.trim().is_empty()
+                && !offer.name.chars().any(char::is_control)
+                && slug(&offer.server_type)
+                && slug(&offer.location)
+                && slug(&offer.image),
+            "invalid or duplicate Hetzner offer"
+        );
+    }
+    Ok(offers)
+}
+
+/// D-152: the most that one account may hold and may cost in a UTC month.
+#[derive(Clone, Copy)]
+pub struct Caps {
+    pub servers: i64,
+    pub month_cents: i64,
+}
+
+/// D-152: both caps, which a Hetzner account must state. Zero is a cap too: it sells nothing.
+pub fn caps(config: &Value) -> Result<Option<Caps>> {
+    if config["kind"] != HETZNER {
+        return Ok(None);
+    }
+    let cap = |name: &str| {
+        config[name]
+            .as_i64()
+            .filter(|cap| (0..=100_000_000).contains(cap))
+            .with_context(|| format!("a Hetzner account must state {name}"))
+    };
+    Ok(Some(Caps {
+        servers: cap("max_servers")?,
+        month_cents: cap("max_month_cents")?,
+    }))
+}
+
+/// D-153: the part of the provider's allowance that is never sold, in percent.
+pub fn traffic_headroom_percent(config: &Value) -> Result<u64> {
+    config
+        .get("traffic_headroom_percent")
+        .map_or(Some(50), Value::as_u64)
+        .filter(|percent| (1..=99).contains(percent))
+        .context("invalid Hetzner traffic_headroom_percent")
+}
+
+/// D-151: validate the deployment's settings, and give what the driver declares.
+fn hetzner_declaration(account: &str, config: &Value) -> Result<Map<String, Value>> {
+    caps(config)?;
+    traffic_headroom_percent(config)?;
+    ensure!(
+        !hetzner_offers(config)?.is_empty(),
+        "a Hetzner account must state its offers"
+    );
+    Address::parse(config["base_url"].as_str().context("Hetzner base URL")?)
+        .map_err(|_| invalid("expected HTTPS or localhost HTTP with an explicit port"))?;
+    ensure!(
+        config["currency"] == "EUR"
+            && matches!(config["price_basis"].as_str(), Some("net" | "gross"))
+            && config["traffic_unread_seconds"]
+                .as_u64()
+                .is_some_and(|n| n > 0 && n <= i32::MAX as u64),
+        "a Hetzner account must state currency EUR, price_basis and traffic_unread_seconds"
+    );
+    let allow_orders = config["allow_orders"]
+        .as_bool()
+        .context("Hetzner allow_orders")?;
+    let capabilities: &[&str] = if allow_orders {
+        &["list_offers", "provision_virtual", "delete_machine"]
+    } else {
+        &["list_offers", "delete_machine"]
+    };
+    Ok(serde_json::from_value(json!({
+        "account": account,
+        "capabilities": capabilities,
+        "channel": "api",
+        "channels": ["api"],
+        "provider_payment": "invoiced_later",
+        "correlator": "operation_id",
+        "offer_is_resource": false,
+        "order_budget": {"limit": 20, "per_seconds": 3600},
+        "temporary_keys": true,
+        "stop_cost": true,
+        "delete_shape": "immediate_destroy",
+        "surviving_attachments": [],
+        // PRV-31: an hourly server has no minimum term, so any day will do.
+        "cancellation_bound": "2000-01-01",
+        "traffic_stop": true,
+        "max_user_data_bytes": HETZNER_USER_DATA,
+    }))?)
+}
+
+/// PRV-47: a first-boot script that the provider would refuse, with its limit.
+pub fn check_user_data(request: &Value, descriptor: &Value) -> Result<(), wire::Error> {
+    let size = request["user_data"].as_str().map_or(0, str::len);
+    match descriptor["max_user_data_bytes"].as_u64() {
+        Some(limit) if size as u64 > limit => Err(wire::Error::new(
+            "invalid_request",
+            &format!("user_data is limited to {limit} bytes by this provider"),
+            false,
+            json!({"field":"/user_data","max_bytes":limit}),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn invalid(message: &str) -> wire::Error {
@@ -652,7 +787,7 @@ mod tests {
         offer["traffic_bound"] = json!({"allowance_bytes":10,"headroom_bytes":1});
         assert_eq!(
             declared_traffic(&offer, &descriptor),
-            Some(Traffic::Allowance)
+            Some(Traffic::Allowance(9))
         );
         assert!(!sellable(&offer, &descriptor));
 

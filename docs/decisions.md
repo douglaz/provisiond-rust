@@ -9217,3 +9217,79 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
   An account that has neither of the two known kinds is refused when its configuration is read, and so is a simulator that declares pay-first payment.
 - **`tools/boundary.py` asserts it on the source.** A provider's name anywhere in `core`, a read of an account's `kind`, and a number or named
   constant that is not on the list each fail the gate. A number is added to the list with the word that says what it is.
+
+### D-151. A driver for Hetzner Cloud
+
+- **The kind is `hetzner_cloud`, and it uses the order flow that is billed later (PRV-44, OPS-21).** A server is ordered by the hour, and the
+  provider invoices the month. Nothing is paid before delivery, so the flow of the simulator fits and that of LNVPS does not. The settings are in
+  [hetzner.md](hetzner.md). An account that lacks one of them does not start.
+- **The correlator is a label with the operation's UUID (PRV-26).** After a lost reply or a crash the engine searches by that label, through all pages, and
+  takes the server that it finds. A list whose last page is not stated proves nothing. A server without the label is reported as
+  `unrecorded_provider_resource` and never touched. So is an address that no server uses, because it is billed too.
+- **Each create registers its own key (PRV-9).** The key has the operation's UUID as its name and is removed once the machine runs. The provider
+  refuses a second registration of the same public key. The driver then says so and stops: it does not look for the other registration, use it or delete it.
+  A customer who orders twice with one key within about a minute meets this refusal, and can try again. An order carries exactly one key.
+- **The root password is never asked for.** The provider sends one only for an order without a key. The driver reads one field of the reply, the server.
+- **A deletion is proven.** The driver reads the server, refuses one without our label, asks for the deletion, and reads until the server and both addresses are
+  gone. A locked server (`423`), a conflict (`409`) and a throttle (`429`) are certain refusals, so it asks again each second within
+  `call_seconds`. An address that stays behind unassigned is deleted. What is not proven in that time is left to reconciliation (OPS-33).
+- **A price keeps all its digits.** An hour costs less than a cent, so a price is an exact fraction until an obligation is computed from it, and the
+  obligation is rounded up (LDG-4). The provider writes up to ten digits and more: the driver rounds up at the tenth.
+- **The customer's price is the hour's, without the provider's monthly cap.** The provider stops charging for the server at its monthly price. The
+  customer pays each hour, so the operator keeps the difference for a machine that runs the whole month. The IPv4 address is part of the price.
+  The provider bills a begun hour as a whole, and the customer pays the first hour whole and each second after it. So the operator bears up to one hour's
+  price for a machine that ends inside a later hour.
+- **The request limit is kept for reads and deletions.** The project has 3600 requests an hour. Under 300 left, a create is refused
+  before its first request.
+- **`user_data` goes to the provider unchanged and nowhere else.** The request leaves the store with the settlement (D-146). More than 32 KiB is refused with the limit.
+- **A 404 in chunks proves absence when its last chunk arrived (PRV-12).** It is as complete as one with a length.
+
+The facts were read on 2026-12-29 in the published API description and documentation. Where they differ from the specification's `08-provider-notes.md`:
+`/datacenters` was removed on 2026-10-01, and stock and deprecation are in `server_types[].locations[]`. An assigned address can no longer be
+deleted since 2026-05-01. The `datacenter` property of a server was removed on 2026-07-01 and its `location` is read. An IPv4 address costs
+€0.0008 an hour without tax, and an IPv6 network nothing.
+
+### D-152. Two hard caps for one provider account
+
+- **`max_servers` and `max_month_cents` are checked under the row lock of the account's status (OVR-21).** The API checks before it opens a commitment.
+  The engine checks again in the transaction that licenses the order (OPS-43), so two creates never take the same last place. Both
+  read stored rows only, so a restart or a promotion changes nothing. D-112's ceilings count decoded invoices, which this provider does not
+  send, so their code does not fit. Their rule does: count in the transaction that lets the money go.
+- **What counts as a server:** each machine whose deletion is not confirmed, each create that waits, runs or has an unknown outcome, and the new one.
+- **What counts as cost, in a UTC month:** for each of those, every begun clock hour from its order to the end of the month, at the accepted price, and at most the
+  provider's monthly price with 744 hours of the address. A server that ended in this month counts from its order to its confirmed deletion, with
+  the hour that had begun. So a quick series of creates and deletions counts at least what the provider bills. The caps count what the provider charges, without tax or with it
+  as `price_basis` says.
+- **The refusal is `invalid_request` with `offer_not_sellable`, `"sold_out": true` and the message "sold out".** It is the same for a cap and for an empty stock, and
+  it says `retryable`. The customer does not learn the operator's caps.
+- **The caps are read from the database at each check.** Lowering one needs no restart and touches no machine. Zero stops all new
+  creates, also those that wait in the queue.
+
+### D-153. A machine with a traffic allowance is sold, and deleted at half of it
+
+- **This departs from the specification, by the operator's direction, for a capped pilot.** PRV-13b says: "an offer declaring allowance and headroom MUST NOT
+  be sold until a live test establishes counter freshness and bounds traffic after the last reading through deletion". ADR-0039 and CNF-341 say
+  the same. No live test exists. What ADR-0039 item 2 describes is built, and the offer is sold before the test.
+- **What is done.** The offer declares the provider's allowance less a headroom, by default half of it (`traffic_headroom_percent`). The engine reads the
+  counter of every machine in each account pass (`account_sweep_seconds`). At the bound it opens a cancellation of its own,
+  `traffic_allowance`, which waits for no runway and no rate. The listing says before purchase that the machine is deleted at the limit.
+- **How much can pass between two reads.** The provider publishes no port speed. At an assumed 10 Gbit/s, 60 seconds are 75 GB. That costs nothing
+  while the other half is unused, and about €0.08 after it, at about €1 a TB. In the EU the other half is 10 TB, which lasts 2.2 hours at that speed. A counter that
+  is later than that, or an engine that does not run for longer, then costs about €4.50 an hour for each machine. With five machines at the limit that is €22.50 an hour.
+  A location with an allowance of 1 TB leaves 0.5 TB, which lasts 7 minutes: do not sell there before the test.
+- **What it does not see.** The offer takes the allowance from the server type. Whether a server made during the month gets all of it is not published. A counter that answers with an old value looks like a machine that sends nothing. A counter that is missing, or an account that
+  cannot be read, raises `traffic_counter_unread` after `traffic_unread_seconds`. The cost of traffic is not part of `max_month_cents`.
+- **What ends the departure:** the first live test measures how old the counter is and records it. If the traffic that passes in that time and until deletion fits in the
+  headroom, the offer meets PRV-13b and this paragraph becomes history. If it does not, the headroom grows or `allow_orders` goes to `false`.
+
+### D-154. Three additions to the customer's contract
+
+No field is changed. The offer's bound has the shape that WIR-30 gives for this case; the two others are new.
+
+- **In an offer,** `"traffic_bound": {"limit_bytes": 10000000000000}` where the machine has an allowance, and the sentence about deletion in
+  `traffic_disclosure`. Other offers keep `"unlimited"` or the throttle.
+- **In the machine view, `traffic`:** `{"limit_bytes": 10000000000000, "used_bytes": 1234, "observed_at": "2026-12-29T17:00:00Z"}`. It is outgoing
+  traffic in the provider's current billing month. `used_bytes` and `observed_at` are `null` until the first reading. `traffic` is `null` for a machine without a limit.
+- **In the machine view, `end_reason`:** `null` while the machine lives, and for one that ended before schema 27; else `customer`, `runway_over`, `rate_outage`, `traffic_limit` or `other`. It is
+  set with the licence of the deletion, so it does not change when the reasons of the cancellation do. `other` covers a suspended tenant, an operator's act and a
+  machine that vanished at the provider.

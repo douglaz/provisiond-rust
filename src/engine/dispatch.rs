@@ -364,6 +364,9 @@ impl Engine {
         if !current.is_some_and(|o| {
             Some(o["kind"].as_str().unwrap_or("")) == kind && crate::terms::sellable(o, descriptor)
         }) {
+            if current.is_some_and(|offer| offer["sold_out"] == true) {
+                return Err(Error::sold_out().into());
+            }
             return Err(Error::new(
                 "invalid_request",
                 "offer not sellable",
@@ -457,7 +460,7 @@ impl Engine {
         .into_iter()
         .filter_map(|key| r.get(key).map(|value| (key.to_owned(), value.clone())))
         .collect();
-        let command = json!({"account":account,"operation":c.id,"correlator":c.id,"channel":channel,"request":forwarded});
+        let mut command = json!({"account":account,"operation":c.id,"correlator":c.id,"channel":channel,"request":forwarded});
         // PRV-9 temporary-key mode is a real branch; it is separately exercised.
         let owned_key = if descriptor["temporary_keys"] == true {
             let key = self
@@ -492,6 +495,8 @@ impl Engine {
                     return Err(Error::conflict(Reason::State).into());
                 }
             }
+            // The order names the registration that is now bound to this operation.
+            command["key_id"] = json!(registration);
             owned.then(|| {
                 let mut delete = command.clone();
                 delete["key_id"] =

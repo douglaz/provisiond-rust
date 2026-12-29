@@ -87,6 +87,26 @@ fn minor(s: &str, scale: u32) -> Result<i64> {
         })
         .context("native overflow")
 }
+/// D-151: the same string as an exact amount of minor units, where a price for an hour is finer than one
+/// of them. Nothing is rounded here: the obligation that is computed from it is.
+fn exact(s: &str, scale: u32) -> Result<Q> {
+    let digits = s.split_once('.').map_or(0, |(_, b)| b.len());
+    let finer = u32::try_from(digits)?.saturating_sub(scale);
+    let unit = 10_i128.checked_pow(finer).context("price precision")?;
+    Q::new(minor(s, scale + finer)?.into(), unit)
+}
+/// D-152: what a provider charges for `periods` begun periods of `price`, at most `limit`, in whole minor
+/// units and rounded up. It is a cost, never a customer's price.
+pub(crate) fn begun_cost(
+    price: &str,
+    limit: Option<&str>,
+    periods: i64,
+    scale: u32,
+) -> Result<i64> {
+    let cost = exact(price, scale)?.mul(periods.into(), 1)?.ceil()?;
+    let limit = limit.map(|limit| exact(limit, scale)?.ceil()).transpose()?;
+    Ok(limit.map_or(cost, |limit| cost.min(limit)))
+}
 #[derive(Clone)]
 pub struct Price {
     pub reserve: i64,
@@ -191,7 +211,8 @@ pub fn pay_first(descriptor: &Value) -> bool {
 pub(crate) enum Traffic {
     Unlimited,
     Throttled(u64),
-    Allowance,
+    /// The allowance less its headroom, in bytes.
+    Allowance(u64),
 }
 
 fn traffic(value: &Value) -> Option<Traffic> {
@@ -207,7 +228,8 @@ fn traffic(value: &Value) -> Option<Traffic> {
     }
     let bytes = |key| fields.get(key).and_then(Value::as_u64);
     let (allowance, headroom) = (bytes("allowance_bytes")?, bytes("headroom_bytes")?);
-    (fields.len() == 2 && 0 < headroom && headroom <= allowance).then_some(Traffic::Allowance)
+    (fields.len() == 2 && 0 < headroom && headroom <= allowance)
+        .then(|| Traffic::Allowance(allowance - headroom))
 }
 
 /// PRV-13b/44: a non-null descriptor entry declares the bound. An explicit null
@@ -257,7 +279,8 @@ pub(crate) fn traffic_evidence(descriptor: &Value) -> Result<Vec<TrafficEvidence
 }
 
 /// PRV-13b, ADR-0039/0053: unlimited sells; a throttle sells only with matching
-/// evidence; allowance and headroom wait for the live counter gate (CNF-341).
+/// evidence; allowance and headroom wait for the live counter gate (CNF-341), except on an account
+/// whose driver declares that the engine stops a machine at the bound (D-153).
 pub(crate) fn traffic_sellable(offer: &Value, descriptor: &Value) -> bool {
     match declared_traffic(offer, descriptor) {
         Some(Traffic::Unlimited) => true,
@@ -275,7 +298,8 @@ pub(crate) fn traffic_sellable(offer: &Value, descriptor: &Value) -> bool {
                 })
             })
         }
-        _ => false,
+        Some(Traffic::Allowance(_)) => descriptor["traffic_stop"] == true,
+        None => false,
     }
 }
 
@@ -286,6 +310,13 @@ pub fn traffic_disclosure(offer: &Value, descriptor: &Value) -> (Value, Value) {
             json!({"throttled_no_overage_gb": gb}),
             json!(format!(
                 "Traffic above {gb} GB is throttled. Exceeding it adds no traffic overage charge."
+            )),
+        ),
+        Some(Traffic::Allowance(limit)) => (
+            json!({"limit_bytes": limit}),
+            json!(format!(
+                "Outgoing traffic is limited to {limit} bytes in a calendar month. A machine that \
+                 reaches the limit is deleted with everything on it."
             )),
         ),
         _ => (json!("unlimited"), Value::Null),
@@ -457,7 +488,7 @@ pub(crate) fn native_usage(
     from: chrono::DateTime<chrono::Utc>,
     until: chrono::DateTime<chrono::Utc>,
 ) -> Result<(i128, i128)> {
-    let native = minor(
+    let native = exact(
         terms["offer"]["recurring_price"]
             .as_str()
             .context("native price")?,
@@ -475,7 +506,16 @@ pub(crate) fn native_usage(
             .filter(|&seconds| seconds > 0)
             .context("native period")?,
     ) * 1_000_000;
-    Ok((i128::from(native) * i128::from(micros), denominator))
+    Ok((
+        native
+            .n
+            .checked_mul(micros.into())
+            .context("native cost range")?,
+        native
+            .d
+            .checked_mul(denominator)
+            .context("native cost range")?,
+    ))
 }
 
 /// LDG-4: BTC amounts are recorded in millisatoshis, 100,000,000,000 to the BTC.
@@ -564,23 +604,25 @@ pub(crate) fn native_charges(offer: &Value, rate: &Value) -> Result<(i64, i64)> 
     let period = offer["period_seconds"].as_i64().filter(|n| *n > 0);
     let period = i128::from(period.context("native period")?);
     let seconds = unit["seconds"].as_i64().filter(|n| *n >= 0);
-    let elapsed = i128::from(price(&offer["recurring_price"])?)
-        * i128::from(seconds.context("billing duration")?);
+    let recurring = offer["recurring_price"].as_str().context("native price")?;
+    let elapsed = exact(recurring, scale)?
+        .mul(seconds.context("billing duration")?.into(), period)?
+        .whole_ceil();
     let floor = match &unit["native_floor"] {
         Value::Null => 0,
         floor => price(floor)?,
     };
-    let unit = i64::try_from(((elapsed + period - 1) / period).max(floor.into()))?;
+    let unit = i64::try_from(elapsed.max(floor.into()))?;
     Ok((price(&offer["setup_fee"])?, unit))
 }
 
 /// What the provider charges the operator for the wind-down, in minor units, before any margin.
 pub(crate) fn wind_down_native(o: &Value, d: &Value, basis: &Value) -> Result<i64> {
     let scale = basis["minor_scale"].as_u64().context("precision")? as u32;
-    let native = minor(o["recurring_price"].as_str().context("price")?, scale)?;
-    let period = i128::from(o["period_seconds"].as_i64().context("period")?);
-    let cost = i128::from(native) * i128::from(wind_seconds(d)?) + period - 1;
-    Ok(i64::try_from(cost / period)?)
+    let native = exact(o["recurring_price"].as_str().context("price")?, scale)?;
+    let period = o["period_seconds"].as_i64().context("period")?;
+    let cost = native.mul(wind_seconds(d)?.into(), period.into())?;
+    Ok(i64::try_from(cost.whole_ceil())?)
 }
 
 /// OPS-36: price only the wind-down floor against available balance.
@@ -645,7 +687,7 @@ fn rates(o: &Value, d: &Value, r: &Value) -> Result<Rates> {
     let scale = r["minor_scale"]
         .as_u64()
         .context("missing currency scale")? as u32;
-    let recurring = minor(
+    let recurring = exact(
         o["recurring_price"]
             .as_str()
             .context("missing native price")?,
@@ -673,7 +715,7 @@ fn rates(o: &Value, d: &Value, r: &Value) -> Result<Rates> {
         .as_i64()
         .filter(|v| *v > 0)
         .context("invalid rate")?;
-    let native = Q::new(recurring.into(), period.into())?;
+    let native = recurring.mul(1, period.into())?;
     Ok(Rates {
         scale,
         native,

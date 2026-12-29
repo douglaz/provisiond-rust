@@ -341,14 +341,14 @@ Before this procedure, or any start of a component, uses a database that a build
    This keeps migration progress on the terminal and sends stderr, including LDG-72 meter
    quarantine alarms, to the journal. Read it with
    `journalctl --user --identifier=provisiond-migrate`.
-   The runner accepts exact historical prefixes 0 through 25 and the declared schema 26 history.
+   The runner accepts exact historical prefixes 0 through 26 and the declared schema 27 history.
    Migration 0015 refuses to complete if a retained incident already contains
    `legacy_termination_evidence`. Inspect the incident named in the diagnostic while components
    remain stopped. The migration preserves the existing evidence and history on refusal.
    One transaction per version includes DDL and completion under MIGRATION_LOCK, distinct from
    STARTUP_LOCK. DDL lock_timeout is 500 ms with two retries (three attempts). A failed initial
    acquisition or reconnect exits immediately without connection retry. Diagnostics identify
-   migrate, schema 26 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
+   migrate, schema 27 and semantics 5, acquisition stage and the database reason plus SQLSTATE.
    Failed acquisition records nothing and retains prior completions. Unacknowledged completion
    is uncertain; inspect history and invoke migrate later, with components still stopped.
    Two migrators can serialize; neither starts components. Do not start components because a
@@ -453,6 +453,8 @@ Before this procedure, or any start of a component, uses a database that a build
    Schema 25 records on each `rate_outage` row when its outage ended (D-140), and fills that in for older rows where
    the stored price history shows the return. It adds a nullable column, an index and a function body and takes nothing
    away, so it is no contract step. Earlier binaries still refuse it, because each accepts one exact schema.
+   Schema 27 keeps each machine's traffic reading and why it ended (D-153, D-154). It adds nullable columns, two views and two
+   fields of the machine view, so it is no contract step. A machine that ended before the upgrade has `end_reason` `null`.
    Schema 26 makes the store refuse what the model of the books calls ill-formed (D-141). It is a contract step.
    Existing rows are checked, and one that breaks a constraint refuses the migration, which then changes nothing. The
    diagnostic names the constraint; the row is found by the condition that migration 0026 gives for it. **Before the

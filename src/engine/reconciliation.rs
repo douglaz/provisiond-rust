@@ -712,6 +712,14 @@ impl Engine {
                     if gone {tx.record_gone(&id,&at).await?;} else if !pay_first && resource["present"]==true {
                         tx.rows("UPDATE provisiond.machines SET state=$2,state_observed_at=$3::text::timestamptz WHERE id=$1::text::uuid AND meter_stopped_at IS NULL AND (state_observed_at IS NULL OR state_observed_at<=$3::text::timestamptz) RETURNING id",&[&id,&resource["state"].as_str().unwrap_or("unknown"),&at.to_rfc3339()]).await?;
                     }
+                    // D-153: the provider gives no time for its counter, so this is the time of the read.
+                    if !gone && let Some(bytes)=resource["traffic_bytes"].as_i64() {
+                        tx.rows("UPDATE provisiond.machines
+                            SET traffic_bytes=$2,traffic_observed_at=$3::text::timestamptz
+                            WHERE id=$1::text::uuid AND meter_stopped_at IS NULL
+                            AND (traffic_observed_at IS NULL OR traffic_observed_at<=$3::text::timestamptz)",
+                            &[&id,&bytes,&at.to_rfc3339()]).await?;
+                    }
                     // PRV-35: a successful mapped observation has its own provenance and time.
                     // An action lock or an absent mapping leaves the last network reading alone.
                     if !gone && resource["present"]==true
