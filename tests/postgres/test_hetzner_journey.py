@@ -5,7 +5,7 @@ project and spoil a request at an exact point. The components are the build with
 one asks the real provider and the real exchanges, whatever its settings say."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
@@ -121,10 +121,12 @@ def hetzner_workflow(**changes):
             # The rate has held for a day, so a test may move a meter's mark back.
             h.sql("UPDATE provisiond.fixture_rate_history SET accepted_at=accepted_at-interval '1 day'")
             now = datetime.now(timezone.utc)
-            if (now.day, now.hour//7) == (1, 0):
-                # In the first six hours of a month no counter cancels anything, so these cases start it earlier.
-                h.sql("""CREATE OR REPLACE FUNCTION provisiond.traffic_month() RETURNS timestamptz LANGUAGE sql STABLE
-                    AS $$ SELECT transaction_timestamp()-interval '7 hours' $$""")
+            soon = now+timedelta(hours=2)
+            if soon.day == 1 and soon.hour < 9:
+                # In the first six hours of a month no counter cancels anything, and a case that starts just before
+                # them can reach them. So the month of these cases began seven hours ago, at one instant.
+                h.sql(f"""CREATE OR REPLACE FUNCTION provisiond.traffic_month() RETURNS timestamptz LANGUAGE sql STABLE
+                    AS $$ SELECT timestamptz '{(now-timedelta(hours=7)).isoformat()}' $$""")
             w.start_engine()
             eventually(lambda: h.sql('SELECT count(*) FROM provisiond.offer_listings') == '1')
             yield w
@@ -308,6 +310,20 @@ class HetznerJourneyTests(unittest.TestCase):
             w.cloud.remove(ours)
             w.cloud.faults.clear()
             w.wait_status(op, 'failed')
+            eventually(lambda: not w.cloud.keys)
+
+            # Two servers with the label of one order whose reply was lost: one of them has no owner.
+            w.fault('POST', '/v1/servers', 'lose')
+            w.fault('GET', '/v1/servers', 'status', status=503, times=1000)
+            op = w.order(tenant, 'two')
+            w.wait_status(op, 'needs_reconciliation')
+            other = w.cloud.create_server(dict(name='second', server_type='cax11', image='debian-13', labels=dict(provisiond_operation=op)))[1]['server']['id']
+            w.cloud.faults.clear()
+            self.assertIsNone(w.sold_out(tenant, 'beside-two'))
+            self.assertEqual(w.status(op), 'needs_reconciliation')
+            w.cloud.remove(other)
+            w.wait_status(op, 'succeeded')
+            eventually(lambda: not w.cloud.keys)
             self.assertIsNotNone(w.sold_out(tenant, 'alone-again'))
 
     def test_the_caps_hold_for_the_last_place(self):
@@ -401,15 +417,17 @@ class HetznerJourneyTests(unittest.TestCase):
             eventually(lambda: alarms(w, 'provider_credential_refused'))
             calls = len(w.cloud.requests)
             self.assertEqual(w.order(tenant, 'refused', status=409, offer='small-arm', region='hel1')['message'], 'provider account unavailable')
-            passes = len(w.events('engine', 'reconciliation_pass_complete'))
-            eventually(lambda: len(w.events('engine', 'reconciliation_pass_complete')) >= passes)
+            skipped = lambda: len(w.events('engine', 'offer_listing_read_skipped'))
+            before = skipped()
+            eventually(lambda: skipped() >= before+2)
             self.assertEqual(len(w.cloud.requests), calls, 'a request was sent after the refusal')
             self.assertEqual(w.view(tenant, machine)['end_reason'], None)
             self.assertEqual(found(w, TOKEN), [str(w.credentials/'hetzner-lab')])
             w.stop_engine()
             w.h.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) SELECT 'twin',false,descriptor FROM provisiond.provider_accounts")
             # The engine reads its accounts after the pass that start_engine() waits for.
-            engine = w.start('engine', dict(PROVISIOND_TEST_CONTROL=str(w.control)))
+            engine = w.start('engine', dict(PROVISIOND_TEST_CONTROL=str(w.control), PROVISIOND_PROVIDER_SIMULATOR='',
+                                            CREDENTIALS_DIRECTORY=str(w.credentials)))
             eventually(lambda: engine.poll() is not None)
             self.assertNotEqual(engine.returncode, 0)
             self.assertIn('the same project', engine.error.read_text())
@@ -443,6 +461,11 @@ class HetznerJourneyTests(unittest.TestCase):
             self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.episodes WHERE close_reason='funded'"), '2')
             w.empty()
 
+            # A cancellation for both reasons, with a counter below the bound, says the one that ended the machine.
+            w.h.sql("""CREATE FUNCTION provisiond.both_reasons() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                    NEW.reasons:='["exhausted","traffic_allowance"]'; RETURN NEW; END $$;
+                CREATE TRIGGER both_reasons BEFORE INSERT ON provisiond.episodes
+                FOR EACH ROW EXECUTE FUNCTION provisiond.both_reasons()""")
             tenant, op, machine = w.buy('runway')
             rewind(w, op, 3600)
             w.ended(tenant, machine, 'runway_over')

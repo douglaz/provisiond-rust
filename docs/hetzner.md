@@ -87,11 +87,13 @@ set `log_parameter_max_length = 0` and `log_parameter_max_length_on_error = 0`. 
 
 ## Stop selling
 
-This stops new creates at once, also those that wait in the queue, and touches no machine:
+This stops at once every order that has no licence yet, also those that wait in the queue, and touches no machine:
 
 ```sql
 UPDATE provisiond.provider_accounts SET descriptor = descriptor || '{"max_servers": 0}' WHERE account = 'hetzner';
 ```
+
+An order that was licensed seconds before can still be sent, so read the project once afterwards.
 
 `"allow_orders": false` with a restart of the API and the engine also refuses any order in the driver itself. Reading, metering and deletion go on in both cases.
 
@@ -100,6 +102,11 @@ there first.
 
 A deletion that ends without proof raises `cancellation_unfinished` when the system asked for it, and nothing repeats it: see
 [the runbook](runbook.md#alarms).
+
+## Raise the headroom
+
+The engine reads `traffic_headroom_percent` at its start. Set `max_servers` to 0, change it, restart the engine, and read the offer: `limit_bytes` must be the new one. Then
+set `max_servers` back and sell again. A machine that runs keeps the limit that its customer accepted.
 
 ## Check that the project is empty
 
@@ -118,12 +125,12 @@ Both must be empty.
 
 ## What the first live test must read
 
-Do it with `max_servers` 1 and a small `max_month_cents`, and record each answer with its date.
+A real account, order or payment needs an explicit approval first: see [what is claimed](scope.md). Do it with `max_servers` 1 and a small `max_month_cents`, and record each answer with its date.
 
 1. **Counter freshness.** Send a known amount, for example 20 GB, and note when `outgoing_traffic` shows it. Do it once with one long connection
    and once with many. The age decides whether [D-153](decisions.md#d-153-a-machine-with-a-traffic-allowance-is-sold-and-deleted-at-half-of-it) can end.
    Note the speed too: the provider publishes none. Read `included_traffic` of the server itself: if a server that is made during the month has
-   less than its type states, raise the headroom before anything is sold. At the end of a month, note when the counter goes back to zero: the engine expects
+   less than its type states, [raise the headroom](#raise-the-headroom) before anything is sold. At the end of a month, note when the counter goes back to zero: the engine expects
    it within six hours after midnight UTC.
 2. **Price.** Compare the offer's cost with the console's price for the server and the address, and see whether the invoice adds tax.
 3. **The billed hour.** Delete a machine after some minutes and read what the console charges. The caps assume a whole begun hour for the server and for the address.
