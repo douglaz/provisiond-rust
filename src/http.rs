@@ -187,12 +187,25 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 pub async fn read(stream: &mut TcpStream) -> Result<Request> {
+    let mut reader = BufReader::new(stream);
+    let (mut request, len) = read_head(&mut reader).await?;
+    read_body(&mut reader, &mut request, len, LARGE_BODY).await?;
+    Ok(request)
+}
+
+pub const LARGE_BODY: usize = 2_097_152;
+
+pub async fn read_head(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<(Request, usize)> {
     let mut head = Vec::new();
-    let mut b = [0];
-    while !head.ends_with(b"\r\n\r\n") {
-        ensure!(head.len() < 16384, "HTTP headers too large");
-        ensure!(stream.read(&mut b).await? == 1, "incomplete HTTP headers");
-        head.push(b[0]);
+    let mut bounded = reader.take(16_384);
+    loop {
+        ensure!(
+            bounded.read_until(b'\n', &mut head).await? > 0,
+            "incomplete or oversized HTTP headers"
+        );
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
     }
     let text = std::str::from_utf8(&head)?;
     let mut lines = text.split("\r\n");
@@ -209,6 +222,12 @@ pub async fn read(stream: &mut TcpStream) -> Result<Request> {
     let mut headers = BTreeMap::new();
     for line in lines.filter(|s| !s.is_empty()) {
         let (k, v) = line.split_once(':').context("header")?;
+        ensure!(
+            !k.is_empty()
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)),
+            "invalid HTTP header name"
+        );
         let k = k.to_ascii_lowercase();
         ensure!(
             headers.insert(k, v.trim().to_owned()).is_none(),
@@ -224,15 +243,32 @@ pub async fn read(stream: &mut TcpStream) -> Result<Request> {
         .map(|v| v.parse::<usize>())
         .transpose()?
         .unwrap_or(0);
-    ensure!(len <= 2_097_152, "HTTP body too large");
-    let mut body = vec![0; len];
-    stream.read_exact(&mut body).await?;
-    Ok(Request {
-        method,
-        target,
-        headers,
-        body,
-    })
+    Ok((
+        Request {
+            method,
+            target,
+            headers,
+            body: Vec::new(),
+        },
+        len,
+    ))
+}
+
+pub async fn read_body(
+    reader: &mut (impl AsyncRead + Unpin),
+    request: &mut Request,
+    len: usize,
+    limit: usize,
+) -> Result<()> {
+    ensure!(len <= limit, "HTTP body too large");
+    let mut chunk = [0; 8192];
+    while request.body.len() < len {
+        let remaining = (len - request.body.len()).min(chunk.len());
+        let received = reader.read(&mut chunk[..remaining]).await?;
+        ensure!(received != 0, "incomplete HTTP body");
+        request.body.extend_from_slice(&chunk[..received]);
+    }
+    Ok(())
 }
 pub async fn respond(
     stream: &mut TcpStream,

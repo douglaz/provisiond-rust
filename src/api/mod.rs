@@ -5,6 +5,7 @@ mod auth;
 mod billing;
 mod catalogue;
 mod correlation;
+mod entrance;
 mod extension;
 mod funding;
 mod operator;
@@ -49,7 +50,21 @@ fn operation_history(operations: &str, receipts: &str, retention_seconds: i64) -
 // including other scopes, rather than scanning live receipts per operation.
 // Receipt presence is distinct from expiry; receiptless rows keep the strict age
 // fallback. Both statements evaluate this relation afresh at statement time.
-const SETTLED_RETENTION: &str = "(WITH candidates AS MATERIALIZED (SELECT id,updated_at FROM provisiond.operations WHERE status IN ('succeeded','failed')) SELECT c.id,COALESCE(r.expires_at,c.updated_at+$1::bigint*interval '1 second') AS retained_until FROM candidates c LEFT JOIN (SELECT r.resource_id,max(r.expires_at) AS expires_at FROM provisiond.idempotency_records r JOIN candidates c ON c.id=r.resource_id WHERE r.resource_kind='operation' GROUP BY r.resource_id) r ON r.resource_id=c.id WHERE (r.resource_id IS NOT NULL AND r.expires_at<=statement_timestamp()) OR (r.resource_id IS NULL AND c.updated_at<statement_timestamp()-$1::bigint*interval '1 second'))";
+const SETTLED_RETENTION: &str = "(WITH candidates AS MATERIALIZED (
+    SELECT o.id,o.updated_at FROM provisiond.operations o
+    WHERE o.status IN ('succeeded','failed')
+      AND NOT (o.kind='create'
+        AND COALESCE(o.request_summary->'temporary_key_ids','[]'::jsonb)<>'[]'::jsonb
+        AND EXISTS (SELECT 1 FROM provisiond.machines m WHERE m.provider_account=o.provider_account
+          AND (m.id=o.machine_id OR (m.correlator_kind='operation_uuid' AND m.correlator_value=o.id::text))
+          AND (m.state<>'deleted' OR COALESCE(m.meter_stopped_at,m.updated_at)
+              >=statement_timestamp()-$1::bigint*interval '1 second'))))
+    SELECT c.id,COALESCE(r.expires_at,c.updated_at+$1::bigint*interval '1 second') AS retained_until
+    FROM candidates c LEFT JOIN (SELECT r.resource_id,max(r.expires_at) AS expires_at
+        FROM provisiond.idempotency_records r JOIN candidates c ON c.id=r.resource_id
+        WHERE r.resource_kind='operation' GROUP BY r.resource_id) r ON r.resource_id=c.id
+    WHERE (r.resource_id IS NOT NULL AND r.expires_at<=statement_timestamp())
+       OR (r.resource_id IS NULL AND c.updated_at<statement_timestamp()-$1::bigint*interval '1 second'))";
 // WIR-16: earliest_runway_until is the minimum non-null runway_until over the
 // non-deleted billable machines: running, stopped and cancellation_scheduled
 // (LDG-37) and failed, which does not stop the meter (LDG-74; D-82).
@@ -81,6 +96,9 @@ struct State {
     queue: Box<dyn Enqueue>,
     sources: Mutex<BTreeMap<IpAddr, Arc<Semaphore>>>,
     rates: Mutex<BTreeMap<String, (Instant, i64)>>,
+    source_rates: Mutex<BTreeMap<(IpAddr, bool), (Instant, i64)>>,
+    operator_sources: Mutex<BTreeMap<(IpAddr, bool), (Instant, i64)>>,
+    proxies: entrance::Proxies,
     trace: Trace,
     operators: Option<operator::Authority>,
     rail: Arc<funding::Rail>,
@@ -88,7 +106,11 @@ struct State {
 impl State {
     /// A panic inside one of these locks fails every later request that takes it.
     fn poisoned(&self) -> bool {
-        self.sources.is_poisoned() || self.rates.is_poisoned() || self.admission.poisoned()
+        self.sources.is_poisoned()
+            || self.rates.is_poisoned()
+            || self.source_rates.is_poisoned()
+            || self.operator_sources.is_poisoned()
+            || self.admission.poisoned()
     }
 }
 /// WIR-10a: the closed values of an operation view that a list may be filtered by.
@@ -147,10 +169,25 @@ fn as_error(e: anyhow::Error) -> Error {
 }
 impl State {
     fn rate(&self, principal: &str, write: bool) -> Result<()> {
-        let mut rates = self.rates.lock().expect("rates");
+        self.rate_in(&self.rates, format!("{principal}:{write}"), write)
+    }
+    fn source_rate(&self, ip: IpAddr, write: bool, operator: bool) -> Result<()> {
+        let table = if operator {
+            &self.operator_sources
+        } else {
+            &self.source_rates
+        };
+        self.rate_in(table, (ip, write), write)
+    }
+    fn rate_in<K: Ord>(
+        &self,
+        table: &Mutex<BTreeMap<K, (Instant, i64)>>,
+        key: K,
+        write: bool,
+    ) -> Result<()> {
+        let mut rates = table.lock().expect("rates");
         let interval = Duration::from_millis(self.p.n("rate_interval_ms") as u64);
         rates.retain(|_, (start, _)| start.elapsed() < interval);
-        let key = format!("{principal}:{write}");
         if !rates.contains_key(&key) && rates.len() >= 4096 {
             return Err(Error::new(
                 "rate_limited",
@@ -169,62 +206,31 @@ impl State {
         Ok(())
     }
     async fn authenticate(&self, r: &Request) -> Result<Value> {
-        let token = r
-            .headers
-            .get("authorization")
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .unwrap_or("");
+        let token = auth::bearer(r, "pvd_s_").ok_or_else(auth::spending_required)?;
         let digest = wire::digest(token.as_bytes());
         let tenant=self.store.value("SELECT COALESCE((SELECT jsonb_build_object('id',id,'status',status,'digest',credential_digest,'generation',credential_generation) FROM provisiond.tenants WHERE credential_digest=$1 AND issued_credential_generation=credential_generation),'null'::jsonb)::text",&[&digest]).await?;
         let stored = tenant["digest"]
             .as_str()
             .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000");
-        if token.is_empty()
-            || !bool::from(digest.as_bytes().ct_eq(stored.as_bytes()))
-            || tenant.is_null()
-        {
-            return Err(Error::new(
-                "authentication",
-                "authentication required",
-                false,
-                json!({"reason":"token"}),
-            )
-            .into());
+        if !bool::from(digest.as_bytes().ct_eq(stored.as_bytes())) || tenant.is_null() {
+            return Err(auth::spending_required().into());
         }
         Ok(tenant)
     }
     /// API-56/WIR-38/API-7: recovery-only maintenance, serialized per tenant.
     /// No response containing a live bearer is retained for replay.
-    async fn revoke(
-        &self,
-        r: &Request,
-        source: IpAddr,
-        correlation: &str,
-        audit: &Audit,
-    ) -> Result<(u16, Value)> {
-        let token = r
-            .headers
-            .get("authorization")
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .unwrap_or("");
+    async fn revoke(&self, r: &Request, correlation: &str, audit: &Audit) -> Result<(u16, Value)> {
+        let token = auth::bearer(r, "pvd_r_").ok_or_else(auth::recovery_required)?;
         let digest = wire::digest(token.as_bytes());
         let tenant = self.store.value("SELECT COALESCE((SELECT jsonb_build_object('id',id,'digest',recovery_digest) FROM provisiond.tenants WHERE recovery_digest=$1),'null'::jsonb)::text", &[&digest]).await?;
-        if token.is_empty()
-            || tenant.is_null()
+        if tenant.is_null()
             || !bool::from(
                 digest
                     .as_bytes()
                     .ct_eq(tenant["digest"].as_str().unwrap_or("").as_bytes()),
             )
         {
-            self.rate(&format!("source:{source}"), true)?;
-            return Err(Error::new(
-                "authentication",
-                "recovery credential required",
-                false,
-                json!({"reason":"token"}),
-            )
-            .into());
+            return Err(auth::recovery_required().into());
         }
         let id = tenant["id"].as_str().context("recovery tenant")?;
         // SEC-32: the recovery credential identified the caller; every outcome from here is recorded.
@@ -365,6 +371,7 @@ impl State {
         source: IpAddr,
         correlation: &str,
         audit: &Audit,
+        preauthenticated: Option<Value>,
     ) -> Result<(u16, Value)> {
         let path = r.target.split('?').next().unwrap_or(&r.target);
         let write = r.method != "GET";
@@ -409,7 +416,6 @@ impl State {
             ));
         }
         if act == Some(Act::Enrol) {
-            self.rate(&source.to_string(), true)?;
             // API-33/40, WIR-12, CNF-8: reserve atomically before other body validation. A body that
             // does not parse holds no token, and is refused as any other without one.
             let v = wire::parse(&r.body).unwrap_or_default();
@@ -487,7 +493,6 @@ impl State {
             ));
         }
         if act == Some(Act::Enrolment) {
-            self.rate(&source.to_string(), false)?;
             let v=self.store.value("SELECT COALESCE((SELECT jsonb_build_object('status',t.status) FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE e.handle::text=$1),'null'::jsonb)::text",&[&named]).await?;
             if v.is_null() {
                 return Err(Error::missing().into());
@@ -499,26 +504,11 @@ impl State {
             return Err(Error::missing().into());
         }
         if act == Some(Act::Revoke) {
-            return self.revoke(r, source, correlation, audit).await;
+            return self.revoke(r, correlation, audit).await;
         }
-        // API-3/29/50: identify valid callers through the ordinary checked read
-        // before consulting the failed-auth source allowance. That allowance
-        // must not block unrelated principals sharing an address. Credential
-        // verification still uses the bounded pool; this is no pre-database cap.
-        let source_key = format!("source:{source}");
-        let tenant = match self.authenticate(r).await {
-            Ok(tenant) => tenant,
-            Err(error) => {
-                // Only a credential refusal spends the abuse allowance. Successful
-                // callers sharing an address retain their own API-50 budgets.
-                if error
-                    .downcast_ref::<Error>()
-                    .is_some_and(|e| e.0["kind"] == "authentication")
-                {
-                    self.rate(&source_key, write)?;
-                }
-                return Err(error);
-            }
+        let tenant = match preauthenticated {
+            Some(tenant) => tenant,
+            None => self.authenticate(r).await?,
         };
         let id = tenant["id"].as_str().context("tenant")?;
         // SEC-32: the spending token identified the caller; a changing request is recorded
@@ -1381,12 +1371,18 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     let p = Parameters::load()?;
     // OVR-10b, STO-13: validate the whole local service configuration before
     // binding or reporting readiness. --check-schema never enters this path.
-    let address = crate::address::loopback(
-        &crate::environment::var("PROVISIOND_API_LISTEN")
-            .context("missing PROVISIOND_API_LISTEN")?,
-    )
-    .context("PROVISIOND_API_LISTEN must be a loopback socket address with a positive port")?;
     let rail = Arc::new(funding::Rail::load()?);
+    let (address, proxies) = entrance::Proxies::load(false)?;
+    let customer_connections = Arc::new(Semaphore::new(crate::environment::positive(
+        "PROVISIOND_API_CONNECTIONS",
+        128,
+        4096,
+    )?));
+    let operator_connections = Arc::new(Semaphore::new(crate::environment::positive(
+        "PROVISIOND_OPERATOR_CONNECTIONS",
+        16,
+        4096,
+    )?));
     let operators = operator::Authority::load()?;
     if let Some(authority) = &operators {
         authority.exclude_customer_credentials(&store).await?;
@@ -1444,6 +1440,9 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         queue: Box::new(Queue),
         sources: Mutex::new(BTreeMap::new()),
         rates: Mutex::new(BTreeMap::new()),
+        source_rates: Mutex::default(),
+        operator_sources: Mutex::default(),
+        proxies,
         trace: trace.clone(),
         operators,
         rail: rail.clone(),
@@ -1500,16 +1499,15 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
                         ensure!(!state.poisoned(), "API request task panicked in shared state");
                     }
                 }
-                (socket, peer) = accepted(&listener, &trace) => {
+                (socket, peer) = accepted(&listener, &trace), if customer_connections.available_permits() != 0 => {
+                    let permit = customer_connections.clone().try_acquire_owned().expect("admitted connection");
                     let state = state.clone();
-                    requests.spawn(async move {
-                        // Caller disconnects carry no secret diagnostic.
-                        let _ = connection(socket, peer, state, false).await;
-                    });
+                    requests.spawn(connection_with_slot(socket, peer, state, false, permit));
                 }
-                (socket, peer) = async {match &operator_listener {Some(listener)=>accepted(listener, &trace).await,None=>std::future::pending().await}} => {
-                    let state=state.clone();
-                    requests.spawn(async move {let _=connection(socket,peer,state,true).await;});
+                (socket, peer) = async {match &operator_listener {Some(listener)=>accepted(listener, &trace).await,None=>std::future::pending().await}}, if operator_connections.available_permits() != 0 => {
+                    let permit = operator_connections.clone().try_acquire_owned().expect("admitted connection");
+                    let state = state.clone();
+                    requests.spawn(connection_with_slot(socket, peer, state, true, permit));
                 }
             }
         }
@@ -1595,13 +1593,69 @@ async fn answered<T>(r: &Request, work: impl Future<Output = T>) -> T {
         work.await
     }
 }
+async fn connection_with_slot(
+    socket: TcpStream,
+    peer: SocketAddr,
+    state: Arc<State>,
+    operator: bool,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let _ = connection(socket, peer, state, operator).await;
+}
 async fn connection(
     mut socket: TcpStream,
     peer: SocketAddr,
     state: Arc<State>,
     operator: bool,
 ) -> Result<()> {
-    let r = tokio::time::timeout(Duration::from_secs(5), http::read(&mut socket)).await??;
+    const READ: Duration = Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + READ;
+    let mut reader = tokio::io::BufReader::new(&mut socket);
+    let (mut r, len) = tokio::time::timeout_at(deadline, http::read_head(&mut reader)).await??;
+    let path = r.target.split('?').next().unwrap_or(&r.target);
+    let act = routes::act(&r.method, path, Listener::Customer).map(|(act, _, _)| act);
+    let source = if operator {
+        Ok(entrance::group(peer.ip()))
+    } else {
+        state.proxies.source(peer.ip(), &r)
+    };
+    let prepared = async {
+        let ip = *source.as_ref().map_err(|_| Error::field("/source"))?;
+        if operator
+            || (!routes::hidden(&r.method, path)
+                && act != Some(Act::Token)
+                && r.method != "OPTIONS")
+        {
+            state.source_rate(ip, r.method != "GET", operator)?;
+        }
+        if len <= entrance::SMALL_BODY {
+            return Ok((None, entrance::SMALL_BODY));
+        }
+        if operator || act != Some(Act::Create) || len > http::LARGE_BODY {
+            return Err(Error::field("/body").into());
+        }
+        let tenant = answered(&r, state.authenticate(&r)).await?;
+        if tenant["status"] == "pending" {
+            return Err(Error::new(
+                "not_activated",
+                "funding required",
+                false,
+                json!({"activation_minimum_sats":state.p.n("activation_sats")}),
+            )
+            .into());
+        }
+        Ok((Some(tenant), http::LARGE_BODY))
+    }
+    .await;
+    let prepared = match prepared {
+        Ok((tenant, limit)) => {
+            tokio::time::timeout_at(deadline, http::read_body(&mut reader, &mut r, len, limit))
+                .await??;
+            Ok(tenant)
+        }
+        Err(error) => Err(error),
+    };
+    let _ = reader.into_inner();
     #[cfg(feature = "store-test-hooks")]
     if std::env::var("PROVISIOND_TEST_CONTROL").is_ok_and(|root| {
         std::fs::remove_file(std::path::Path::new(&root).join("panic-request")).is_ok()
@@ -1634,7 +1688,8 @@ async fn connection(
     if operator || hidden {
         headers.retain(|(k, _)| k == "X-Correlation-Id");
     }
-    let (status, body) = if !operator
+    let (status, body) = if prepared.is_ok()
+        && !operator
         && !hidden
         && r.method == "OPTIONS"
         && r.target.starts_with("/v1")
@@ -1653,16 +1708,18 @@ async fn connection(
         (200, json!({}))
     } else {
         // WIR-49: dropping the held caller cancels issuance and frees its source slot.
-        let result = if operator {
+        let result = if let Err(error) = prepared {
+            Err(error)
+        } else if operator {
             answered(&r, state.operator_handle(&r, &correlation)).await
         } else if r.target.split('?').next() == Some("/v1/enrol/token") && r.method == "POST" {
             let mut peek = [0];
-            tokio::select! {result=state.handle(&r,peer.ip(),&correlation,&audit)=>result,_=socket.peek(&mut peek)=>{(state.trace)(json!({"event":"token_request_abandoned","correlation_id":correlation}));return Ok(());}}
+            tokio::select! {result=state.handle(&r,source?,&correlation,&audit,None)=>result,_=socket.peek(&mut peek)=>{(state.trace)(json!({"event":"token_request_abandoned","correlation_id":correlation}));return Ok(());}}
         } else {
             // STO-7/CNF-296: cancel a real HTTP handler in a fixture while its
             // sent COMMIT remains owned by Process. Ordinary builds ignore it.
             tokio::select! {
-                result = answered(&r, state.handle(&r, peer.ip(), &correlation, &audit)) => result,
+                result = answered(&r, state.handle(&r, source?, &correlation, &audit, prepared?)) => result,
                 _ = async {
                     #[cfg(feature = "store-test-hooks")]
                     if std::env::var("PROVISIOND_TEST_CONTROL").is_ok_and(|root|std::path::Path::new(&root).join("cancel-disconnected").exists()) {
@@ -1777,7 +1834,11 @@ async fn reply(
             }
         }
     }
-    http::respond(socket, status, &body, headers).await
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        http::respond(socket, status, &body, headers),
+    )
+    .await?
 }
 
 /// STO-55 (D-93): a statement of housekeeping's transaction refused on a lock wait or deadlock.
@@ -1952,6 +2013,9 @@ mod reply_tests {
             queue: Box::new(Queue),
             sources: Mutex::default(),
             rates: Mutex::default(),
+            source_rates: Mutex::default(),
+            operator_sources: Mutex::default(),
+            proxies: entrance::Proxies::default(),
             trace: process.trace(),
             operators: None,
             rail: Arc::new(funding::Rail::Simulator(([127, 0, 0, 1], 9).into())),
