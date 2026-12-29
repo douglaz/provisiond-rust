@@ -611,6 +611,7 @@ impl Engine {
             })
             .await?;
         let mut known: std::collections::BTreeSet<_> = ordered.into_iter().collect();
+        let capped = crate::terms::caps(descriptor)?.is_some();
         let pay_first = crate::pricing::pay_first(descriptor);
         let mut observations = Vec::new();
         let mut exit_reads = Vec::new();
@@ -620,11 +621,11 @@ impl Engine {
                 .context("managed identity")?;
             known.insert(external.to_owned());
             if let Some(stopped) = machine["meter_stopped_at"].as_str() {
-                // OPS-32: one that was recorded gone and is listed again after the provider's lag costs
-                // money that nothing counts, so it is reported like any other without an owner.
+                // D-152: one that was recorded gone and is listed again after the provider's lag costs
+                // money that no cap counts, so it is reported like any other without an owner.
                 let seconds = descriptor["visibility_seconds"].as_i64().unwrap_or(1);
                 let lag = chrono::TimeDelta::seconds(seconds);
-                if parse_pg_time(stopped)? + lag < parse_pg_time(&started)? {
+                if capped && parse_pg_time(stopped)? + lag < parse_pg_time(&started)? {
                     known.remove(external);
                 }
                 let id = &machine["id"];
@@ -842,9 +843,8 @@ impl Engine {
     /// no machine it produced reads `provisioning` and the provider does not report the key in
     /// use. A bound key kept only because it is live is kept silently. Every other key, whatever
     /// its name or tag, has no stored owner and is kept and reported, as is a billable resource
-    /// no `machines` row records, or only a row whose meter stopped before. A key named only by its
-    /// fingerprint has no registration identifier, so on such a provider (Robot) every key is reported and
-    /// none deleted.
+    /// no `machines` row records. A key named only by its fingerprint has no registration
+    /// identifier, so on such a provider (Robot) every key is reported and none deleted.
     async fn cleanup_verdicts(
         &self,
         component: &Component,
@@ -938,12 +938,17 @@ impl Engine {
         if age < visibility {
             return Ok(());
         }
+        let capped = crate::terms::caps(descriptor)?.is_some();
         let mut resources = BTreeSet::new();
         let mut complete_matches = BTreeSet::new();
         let details = &row["error"]["details"];
         let previous = &details["reconciliation"];
+        // D-151 departs from OPS-27 where an account has caps: the machine that the order's reply named is
+        // read directly before an empty search ends the order, and another one is never attached for it.
         let ordered = details["provider_identifiers"]["order_reply"][0].as_str();
-        let ordered = ordered.or_else(|| super::dispatch::external_id(&details["order"]));
+        let ordered = ordered
+            .or_else(|| super::dispatch::external_id(&details["order"]))
+            .filter(|_| capped);
         let mut charges = previous["charges_by_resource"]
             .as_object()
             .cloned()
@@ -1039,7 +1044,7 @@ impl Engine {
                     // PRV-41: a search the engine did not send is no evidence and covers no channel.
                     // What the channels before it answered is kept, as an incomplete search.
                     Err(error) if was_not_sent(&error) => {
-                        if searched_channels.is_empty() && ordered.is_none() {
+                        if searched_channels.is_empty() {
                             return Ok(());
                         }
                         authoritative = false;
@@ -1052,8 +1057,8 @@ impl Engine {
                 }
             }
         }
-        // OPS-13/33: an order whose reply named its machine is decided on that machine alone. Where no list
-        // shows it, it is read by that name. Unless that read proves it absent, it protects the commitment.
+        // Where no list shows the named machine, it is read by that name. Found, it is a match like any
+        // other. Without an answer the order is not resolved absent, so it keeps its place under the caps.
         let mut named = None;
         if resources.is_empty()
             && let Some(ordered) = ordered
@@ -1117,8 +1122,6 @@ impl Engine {
         // can still report a competing identity, so count all exact resources here.
         let single_match = if confirmed_duplicate {
             false
-        } else if named == Some("unproven") {
-            true
         } else if can_resolve || complete_matches.len() == 1 && resources.len() == 1 {
             resources.len() == 1
         } else {
@@ -1158,8 +1161,7 @@ impl Engine {
                 if machine["present"]==true && machine["external_id"]==*external && machine["account"]==account && (machine["correlator"]==row["correlator_value"] || crate::store::test_defect("w6_non_exact")) {
                     let date=self.reconciliation_call(component, d, descriptor,"/constraints",&json!({"account":account,"operation":id,"external_id":external,"resolution":true})).await?.ok().and_then(|v|v["earliest_cancellation_date"].as_str().map(str::to_owned));
                     resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"observed".into(),resolver:"engine".into(),automatic:true,evidence:evidence.clone(),machine,earliest_date:date,observed_at});
-                } else if (machine.is_null() || machine["present"]==false && machine["external_id"]==*external && machine["account"]==account)
-                    && (ordered.is_none() || age >= negative) {
+                } else if machine.is_null() || machine["present"]==false && machine["external_id"]==*external && machine["account"]==account {
                     resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"absent".into(),resolver:"engine".into(),automatic:true,evidence:json!({"search":evidence,"direct_absence":true,"setup_fee_charged":evidence["setup_fee_charged"],"first_unit_charged":evidence["first_unit_charged"]}),machine:Value::Null,earliest_date:None,observed_at});
                 }
             }

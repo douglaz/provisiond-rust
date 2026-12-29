@@ -129,7 +129,7 @@ Do it with `max_servers` 1 and a small `max_month_cents`, and record each answer
 3. **The billed hour.** Delete a machine after some minutes and read what the console charges. The caps assume a whole begun hour for the server and for the address.
 4. **Deletion.** After `succeeded`, look in the console for the server, both addresses and the key. Note how long it took,
    and how long an address stays in the list after its server.
-5. **The replies' form.** The first complete account pass shows that the lists are read. A `404` must be accepted as absence: the deletion above shows it.
+5. **The replies' form.** See how long a new server takes to appear in the list and in a direct read. The first complete account pass shows that the lists are read. A `404` must be accepted as absence: the deletion above shows it.
 6. **The login.** Log in with the customer's key over IPv4 and IPv6, and see that `user_data` ran. Note the time from the accepted create until port 22 answers.
 7. **Who can still read `user_data`.** See whether any reply of the provider's API gives it back, and whether the metadata service on the
    machine still gives it a day later and after a restart. A one-time key in it must be of no use by then.

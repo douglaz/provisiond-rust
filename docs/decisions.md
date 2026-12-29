@@ -9226,9 +9226,13 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
 - **The correlator is a label with the operation's UUID (PRV-26).** After a lost reply or a crash the engine searches by that label, through all pages, and
   takes the server that it finds. A list whose last page is not stated proves nothing. A server without the label is reported as
   `unrecorded_provider_resource` and never touched. So is an address that no server uses, because it is billed too.
-  When the reply to an order named its server, that identifier decides. If no list shows the server, a direct read that finds it with the order's label attaches it. Only
-  a direct 404 after `negative_seconds` proves the order absent. While the direct read fails, the customer's reservation is not released either (OPS-33), and
-  `ordered_resource` in the evidence says why the order waits. Another server with the same label is reported and not attached.
+- **The server that the order's reply named is read directly, which departs from OPS-27 for this kind alone.** OPS-27 resolves an order absent when "the provider's search is
+  authoritative and returns nothing on any channel, and the negative window has elapsed". Here the engine first reads the named server by its identifier. If it is there with the
+  order's label, it is attached like a single match, and the customer keeps the reservation. If the read gets no answer, the order is not resolved absent and keeps its place
+  under the caps, and `ordered_resource` in the evidence says so. Another server with the same label is reported and not attached. Without this, a server that runs and that a
+  list leaves out would cost money that no cap counts. The rest is as OPS-27 and OPS-33 say: a direct 404 past the visibility window ends the order without a longer wait, and
+  the reservation is released after the negative window when nothing proves the server present. A longer wait in those two cases was considered and not taken, because it contradicts
+  them. The departure ends if the first live test shows that lists and direct reads agree within `visibility_seconds`, or if the specification adopts it.
 - **The token goes to `https://api.hetzner.cloud` alone, and only its own project is believed.** The host is a constant. Only a build with the test hooks asks a stand-in,
   and only on the loopback interface. In another project of the same operator every machine of ours would be a 404 and be recorded as gone while it runs. So the
   operator makes one SSH key in the project and states its name as `project_marker`. The driver looks for it before its first call and in each account pass.

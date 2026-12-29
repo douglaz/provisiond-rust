@@ -275,36 +275,39 @@ class HetznerJourneyTests(unittest.TestCase):
     def test_an_acknowledged_server_is_the_only_one_that_settles_its_order(self):
         with hetzner_workflow(negative_seconds=8) as w:
             tenant = funded(w, 'named', 5000)
-            status = lambda op: operation_state(w, op)['operation']['status']
-            read = lambda n: eventually(lambda: len(w.events('engine', 'resolution_search')) >= n + len(before))
-            # The order is acknowledged with an identifier. The list shows the server, and a direct read does not.
-            w.fault('GET', '/v1/servers/', 'status', status=404, times=1000)
-            op = w.order(tenant, 'named')
-            w.wait_status(op, 'needs_reconciliation')
-            (ours,) = w.cloud.servers
-            before = w.events('engine', 'resolution_search')
-            read(2)
-            self.assertEqual(status(op), 'needs_reconciliation', 'an early 404 freed the place')
+            def unlisted(key):
+                """An order that is acknowledged with an identifier, whose server is then in no list and cannot be read."""
+                w.fault('GET', '/v1/servers/', 'status', status=503, times=1000)
+                known = set(w.cloud.servers)
+                op = w.order(tenant, key)
+                w.wait_status(op, 'needs_reconciliation')
+                (server,) = set(w.cloud.servers)-known
+                w.cloud.control(dict(hidden={str(server): True}))
+                return op, server
+            # The direct read alone finds the server, and the customer gets it.
+            op, ours = unlisted('named')
+            w.cloud.faults.clear()
+            w.wait_status(op, 'succeeded')
+            state = operation_state(w, op)
+            self.assertEqual((state['machine']['external_id'], state['deficiencies']), (str(ours), []))
+            self.assertTrue(w.cloud.servers[ours]['hidden'])
+            w.cloud.control(dict(hidden={str(ours): False}))
+            eventually(lambda: not w.cloud.keys)
+
             # Another server with the order's label is reported, and is not the order's.
-            w.cloud.control(dict(hidden={str(ours): True}))
+            op, ours = unlisted('unread')
             other = w.cloud.create_server(dict(name='copy', server_type='cax11', image='debian-13', labels=dict(provisiond_operation=op)))[1]['server']['id']
             eventually(lambda: w.events('engine', 'resolution_found_another_resource'))
             self.assertIsNone(w.sold_out(tenant, 'beside-a-copy'))
-            # Nothing lists the server now, and it cannot be read. That frees nothing, however long it lasts.
-            w.cloud.faults.clear()
-            w.fault('GET', '/v1/servers/', 'status', status=503, times=1000)
-            del w.cloud.servers[other]
-            w.cloud.addresses = {i: a for i, a in w.cloud.addresses.items() if a['assignee_id'] == ours}
+            w.cloud.remove(other)
+            # An empty list alone does not free the place, however long it lasts. A direct 404 does.
             time.sleep(8)
-            before = w.events('engine', 'resolution_search')
-            read(2)
-            self.assertEqual((status(op), snapshot(w, op)['commitment']['state']), ('needs_reconciliation', 'open'))
-            # The direct read alone finds it, and the customer gets it.
+            before = len(w.events('engine', 'resolution_search'))
+            eventually(lambda: len(w.events('engine', 'resolution_search')) >= before+2)
+            self.assertEqual(w.status(op), 'needs_reconciliation')
+            w.cloud.remove(ours)
             w.cloud.faults.clear()
-            w.wait_status(op, 'succeeded')
-            self.assertEqual(operation_state(w, op)['machine']['external_id'], str(ours))
-            self.assertTrue(w.cloud.servers[ours]['hidden'])
-            w.cloud.control(dict(hidden={str(ours): False}))
+            w.wait_status(op, 'failed')
             self.assertIsNotNone(w.sold_out(tenant, 'alone-again'))
 
     def test_the_caps_hold_for_the_last_place(self):
@@ -320,7 +323,7 @@ class HetznerJourneyTests(unittest.TestCase):
                     replies = list(pool.map(ask, range(2), ('race-one', 'race-two')))
                 (winner, (_, taken)), = [r for r in replies if r[1][0] == 202]
                 (loser, (status, refused)), = [r for r in replies if r[1][0] != 202]
-                self.assertEqual((status, refused['error']['message'], refused['error']['details']['sold_out']), (400, 'sold out', True))
+                self.assertEqual((status, refused['error']['message'], refused['error']['details'].get('sold_out')), (400, 'sold out', True))
                 self.assertEqual(w.h.sql('SELECT count(*) FROM provisiond.commitments'), '1')
                 w.wait_status(taken['id'], 'succeeded')
                 self.assertEqual(len(w.cloud.servers), 1)
