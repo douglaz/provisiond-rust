@@ -619,7 +619,14 @@ impl Engine {
                 .as_str()
                 .context("managed identity")?;
             known.insert(external.to_owned());
-            if !machine["meter_stopped_at"].is_null() {
+            if let Some(stopped) = machine["meter_stopped_at"].as_str() {
+                // OPS-32: one that was recorded gone and is listed again after the provider's lag costs
+                // money that nothing counts, so it is reported like any other without an owner.
+                let seconds = descriptor["visibility_seconds"].as_i64().unwrap_or(1);
+                let lag = chrono::TimeDelta::seconds(seconds);
+                if parse_pg_time(stopped)? + lag < parse_pg_time(&started)? {
+                    known.remove(external);
+                }
                 let id = &machine["id"];
                 self.subjects_left(component, "observation", |open| *id != open)
                     .await?;
@@ -713,12 +720,16 @@ impl Engine {
                         tx.rows("UPDATE provisiond.machines SET state=$2,state_observed_at=$3::text::timestamptz WHERE id=$1::text::uuid AND meter_stopped_at IS NULL AND (state_observed_at IS NULL OR state_observed_at<=$3::text::timestamptz) RETURNING id",&[&id,&resource["state"].as_str().unwrap_or("unknown"),&at.to_rfc3339()]).await?;
                     }
                     // D-153: the provider gives no time for its counter, so this is the time of the read.
+                    if !gone && let Some(allowance)=resource["traffic_allowance_bytes"].as_i64() {
+                        tx.rows("UPDATE provisiond.machines SET traffic_allowance_bytes=$2
+                            WHERE id=$1::text::uuid AND meter_stopped_at IS NULL",&[&id,&allowance]).await?;
+                    }
                     if !gone && let Some(bytes)=resource["traffic_bytes"].as_i64() {
                         tx.rows("UPDATE provisiond.machines
-                            SET traffic_bytes=$2,traffic_observed_at=$3::text::timestamptz,traffic_allowance_bytes=$4
+                            SET traffic_bytes=$2,traffic_observed_at=$3::text::timestamptz
                             WHERE id=$1::text::uuid AND meter_stopped_at IS NULL
                             AND (traffic_observed_at IS NULL OR traffic_observed_at<=$3::text::timestamptz)",
-                            &[&id,&bytes,&at.to_rfc3339(),&resource["traffic_allowance_bytes"].as_i64()]).await?;
+                            &[&id,&bytes,&at.to_rfc3339()]).await?;
                     }
                     // PRV-35: a successful mapped observation has its own provenance and time.
                     // An action lock or an absent mapping leaves the last network reading alone.
@@ -831,8 +842,9 @@ impl Engine {
     /// no machine it produced reads `provisioning` and the provider does not report the key in
     /// use. A bound key kept only because it is live is kept silently. Every other key, whatever
     /// its name or tag, has no stored owner and is kept and reported, as is a billable resource
-    /// no `machines` row records. A key named only by its fingerprint has no registration
-    /// identifier, so on such a provider (Robot) every key is reported and none deleted.
+    /// no `machines` row records, or only a row whose meter stopped before. A key named only by its
+    /// fingerprint has no registration identifier, so on such a provider (Robot) every key is reported and
+    /// none deleted.
     async fn cleanup_verdicts(
         &self,
         component: &Component,
@@ -903,30 +915,7 @@ impl Engine {
         }
         Ok((reports, deletions, unowned))
     }
-    /// Whether a direct read says that the machine an order's reply named does not exist. Without a named
-    /// one the empty search has to do.
-    async fn ordered_is_gone(
-        &self,
-        component: &Component,
-        d: &Dispatcher,
-        descriptor: &Value,
-        account: &str,
-        operation: &str,
-        ordered: Option<&str>,
-    ) -> Result<bool> {
-        let Some(external) = ordered else {
-            return Ok(true);
-        };
-        let get = json!({"account":account,"operation":operation,"external_id":external,"resolution":true});
-        let read = self
-            .reconciliation_call(component, d, descriptor, "/get", &get)
-            .await?;
-        Ok(
-            read.is_ok_and(|v| {
-                v.is_null() || v["present"] == false && v["external_id"] == external
-            }),
-        )
-    }
+
     async fn reconcile_create(
         &self,
         component: &Component,
@@ -951,7 +940,10 @@ impl Engine {
         }
         let mut resources = BTreeSet::new();
         let mut complete_matches = BTreeSet::new();
-        let previous = &row["error"]["details"]["reconciliation"];
+        let details = &row["error"]["details"];
+        let previous = &details["reconciliation"];
+        let ordered = details["provider_identifiers"]["order_reply"][0].as_str();
+        let ordered = ordered.or_else(|| super::dispatch::external_id(&details["order"]));
         let mut charges = previous["charges_by_resource"]
             .as_object()
             .cloned()
@@ -976,8 +968,8 @@ impl Engine {
         // pass's authority/cardinality verdict. Partial rereads cannot erase them.
         let mut identifiers = BTreeSet::new();
         for prior in [
-            &row["error"]["details"]["provider_identifiers"]["reconciliation"],
-            &row["error"]["details"]["reconciliation"]["provider_identifiers"],
+            &details["provider_identifiers"]["reconciliation"],
+            &previous["provider_identifiers"],
         ] {
             if let Some(prior) = prior.as_array() {
                 identifiers.extend(
@@ -1047,7 +1039,7 @@ impl Engine {
                     // PRV-41: a search the engine did not send is no evidence and covers no channel.
                     // What the channels before it answered is kept, as an incomplete search.
                     Err(error) if was_not_sent(&error) => {
-                        if searched_channels.is_empty() {
+                        if searched_channels.is_empty() && ordered.is_none() {
                             return Ok(());
                         }
                         authoritative = false;
@@ -1059,6 +1051,33 @@ impl Engine {
                     }
                 }
             }
+        }
+        // OPS-13/33: an order whose reply named its machine is decided on that machine alone. Where no list
+        // shows it, it is read by that name. Unless that read proves it absent, it protects the commitment.
+        let mut named = None;
+        if resources.is_empty()
+            && let Some(ordered) = ordered
+        {
+            let get =
+                json!({"account":account,"operation":id,"external_id":ordered,"resolution":true});
+            let read = self
+                .reconciliation_call(component, d, descriptor, "/get", &get)
+                .await?;
+            let ours = |v: &Value| v["external_id"] == ordered && v["account"] == account;
+            named = Some(match read {
+                Ok(v) if v.is_null() || v["present"] == false && ours(&v) => "absent",
+                Ok(v)
+                    if v["present"] == true
+                        && ours(&v)
+                        && v["correlator"] == row["correlator_value"] =>
+                {
+                    identifiers.insert(ordered.to_owned());
+                    complete_matches.insert(ordered.to_owned());
+                    resources.insert(ordered.to_owned());
+                    "present"
+                }
+                _ => "unproven",
+            });
         }
         // CNF-281/PRV-38: a complete current listing may still omit the licensed channel.
         // OPS-27/33: coverage gates settlement without discarding positive evidence.
@@ -1098,6 +1117,8 @@ impl Engine {
         // can still report a competing identity, so count all exact resources here.
         let single_match = if confirmed_duplicate {
             false
+        } else if named == Some("unproven") {
+            true
         } else if can_resolve || complete_matches.len() == 1 && resources.len() == 1 {
             resources.len() == 1
         } else {
@@ -1117,15 +1138,14 @@ impl Engine {
         };
         let mut evidence = json!({"source":"all_channel_search","authoritative":can_resolve,"matches":resources.len(),"provider_identifiers":identifiers,"in_progress":in_progress,"in_progress_channels":progress_evidence,"single_match":single_match,
             "setup_fee_charged":charged("setup_fee_charged"),"first_unit_charged":charged("first_unit_charged")});
+        if let Some(read) = named {
+            evidence["ordered_resource"] = json!({"external_id":ordered,"direct_read":read});
+        }
         if !charges.is_empty() {
             evidence["charges_by_resource"] = Value::Object(charges);
         }
         component.trace(json!({"event":"resolution_search","operation":id,"evidence":evidence}));
         let mut resolution = None;
-        // OPS-13/33: an order whose reply named its machine is decided on that machine alone.
-        let details = &row["error"]["details"];
-        let ordered = details["provider_identifiers"]["order_reply"][0].as_str();
-        let ordered = ordered.or_else(|| super::dispatch::external_id(&details["order"]));
         let another = resources
             .first()
             .is_some_and(|found| ordered.is_some_and(|ordered| ordered != found));
@@ -1138,7 +1158,8 @@ impl Engine {
                 if machine["present"]==true && machine["external_id"]==*external && machine["account"]==account && (machine["correlator"]==row["correlator_value"] || crate::store::test_defect("w6_non_exact")) {
                     let date=self.reconciliation_call(component, d, descriptor,"/constraints",&json!({"account":account,"operation":id,"external_id":external,"resolution":true})).await?.ok().and_then(|v|v["earliest_cancellation_date"].as_str().map(str::to_owned));
                     resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"observed".into(),resolver:"engine".into(),automatic:true,evidence:evidence.clone(),machine,earliest_date:date,observed_at});
-                } else if machine.is_null() || machine["present"]==false && machine["external_id"]==*external && machine["account"]==account {
+                } else if (machine.is_null() || machine["present"]==false && machine["external_id"]==*external && machine["account"]==account)
+                    && (ordered.is_none() || age >= negative) {
                     resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"absent".into(),resolver:"engine".into(),automatic:true,evidence:json!({"search":evidence,"direct_absence":true,"setup_fee_charged":evidence["setup_fee_charged"],"first_unit_charged":evidence["first_unit_charged"]}),machine:Value::Null,earliest_date:None,observed_at});
                 }
             }
@@ -1146,9 +1167,7 @@ impl Engine {
             && resources.is_empty()
             && !in_progress
             && age >= negative
-            && self
-                .ordered_is_gone(component, d, descriptor, account, id, ordered)
-                .await?
+            && named.is_none_or(|read| read == "absent")
         {
             resolution = Some(Resolution {
                 id: id.into(),

@@ -87,7 +87,6 @@ struct PublicNet {
 }
 #[derive(Deserialize)]
 struct Address {
-    id: Option<u64>,
     ip: String,
     #[serde(default)]
     blocked: bool,
@@ -101,7 +100,6 @@ struct PrimaryIp {
     id: u64,
     ip: String,
     assignee_id: Option<u64>,
-    auto_delete: bool,
     location: Named,
 }
 #[derive(Deserialize)]
@@ -689,16 +687,8 @@ impl Client {
                 return Ok(json!({"accepted":true}));
             }
         }
-        // Its addresses go with it. One that stays is never deleted here, because it may be the operator's:
-        // the next account pass reports it, and nothing more is bought until it is gone (D-152).
-        for address in server.addresses().filter_map(|address| address.id) {
-            let left = || self.one::<PrimaryIp>("primary_ips", address, deadline);
-            while left()
-                .await
-                .is_ok_and(|ip| ip.is_some_and(|ip| ip.auto_delete))
-                && self.pause(deadline).await
-            {}
-        }
+        // The customer pays until now. Its addresses go with it. One that stays is never deleted here, because
+        // it may be the operator's: an account pass reports it, and nothing more is bought until it is gone.
         Ok(json!({"gone":true}))
     }
 

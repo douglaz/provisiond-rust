@@ -37,12 +37,15 @@ const HELD: &str = "WITH month AS (
      FROM held h,month WHERE h.until IS NULL OR h.until>month.starts";
 
 /// The machines and addresses that the last complete account pass found in the project of account $1 and
-/// that nothing here owns. An order still at work owns the machine with its label, unless the provider
-/// named another one for it.
+/// that nothing here owns, also one that was recorded gone and is there again. An order still at work
+/// owns the machine with its label, unless the provider named another one for it.
 const UNKNOWN: &str = "SELECT 1 FROM provisiond.cleanup_reports r
      WHERE r.provider_account=$1 AND r.resource_kind='machine'
        AND NOT EXISTS (SELECT 1 FROM provisiond.machines m
-           WHERE m.provider_account=$1 AND m.external_id=r.resource_id)
+           JOIN provisiond.provider_accounts p ON p.account=m.provider_account
+           WHERE m.provider_account=$1 AND m.external_id=r.resource_id
+             AND (m.meter_stopped_at IS NULL OR r.observed_at<=m.meter_stopped_at
+                 +(p.descriptor->>'visibility_seconds')::bigint*interval '1 second'))
        AND NOT EXISTS (SELECT 1 FROM provisiond.operations o
            WHERE o.provider_account=$1 AND o.kind='create' AND o.id::text=r.details->>'correlator'
              AND o.status IN ('queued','running','needs_reconciliation')
@@ -52,8 +55,9 @@ const UNKNOWN: &str = "SELECT 1 FROM provisiond.cleanup_reports r
 
 impl Transaction {
     /// Refuse one more machine of `offer` where it would pass a cap, in this month or in the next, or
-    /// while the project holds something unknown: that costs money which no cap counts. The caller holds the row lock of the
-    /// account's status until its own row is committed, so two creates never take the same last place.
+    /// while the project holds something unknown: that costs money which no cap counts. The caller holds
+    /// the row lock of the account's status until its own row is committed, so two creates never take the
+    /// same last place.
     /// The caps are read here, so lowering one works at once and touches no machine.
     pub async fn room_for(
         &mut self,

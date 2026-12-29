@@ -75,7 +75,7 @@ class Cloud:
         self.stock = {(kind, place): True for kind in TYPES for place in LOCATIONS}
         self.budget, self.refilled = 3600.0, time.monotonic()
         self.prices = {name: kind[5:] for name, kind in TYPES.items()}
-        self.refuse_token = self.keep_addresses = self.hide_new = self.elsewhere = False
+        self.refuse_token = self.keep_addresses = self.elsewhere = False
         # The operator's own key that marks the project. It is apart, because no order makes it.
         self.marker = dict(id=self.id(), name='lab-project', fingerprint='00', public_key='', labels={}, created=now())
         self.delete_seconds = 0.2
@@ -85,8 +85,7 @@ class Cloud:
         `stock`: {type: available}; `traffic`: {server: bytes sent this month}; `status`: {server: status};
         `locked`: {server: how many deletions are refused}; `blocked`, `hidden` (in no list): {server: bool};
         `included_traffic`: {server: bytes}; `prices`: {type: [net of an hour, net of a month]};
-        `keep_addresses`: a server's addresses outlive it; `hide_new`: new servers are `hidden`;
-        `elsewhere`: the token is one of another project, which is empty;
+        `keep_addresses`: a server's addresses outlive it; `elsewhere`: the token is one of another project, which is empty;
         `refuse_token`, `delete_seconds`, `boot_seconds`, `budget`;
         `faults`: requests to spoil, each {method, path (its start), kind, times}, where kind is `lose` (do it, then
         close without a reply), `hold` (do it, then wait for `release` before the reply), `slow` (wait `seconds`
@@ -102,10 +101,8 @@ class Cloud:
         if change.pop('release', False):
             self.released.set()
         for name, value in change.items():
-            assert name in ('refuse_token', 'keep_addresses', 'hide_new', 'elsewhere', 'delete_seconds', 'boot_seconds', 'budget'), name
+            assert name in ('refuse_token', 'keep_addresses', 'elsewhere', 'delete_seconds', 'boot_seconds', 'budget'), name
             setattr(self, name, value)
-        for address in self.addresses.values():
-            address['auto_delete'] = not self.keep_addresses
 
     def inspect(self):
         self.settle()
@@ -194,7 +191,7 @@ class Cloud:
         self.servers[number] = dict(
             id=number, name=body['name'], server_type=kind, location=place, image=image, labels=labels, created=now(),
             since=time.monotonic(), status='initializing', deleting=None, locked=0, traffic=0, blocked=False,
-            hidden=self.hide_new, included_traffic=20*TB,
+            hidden=False, included_traffic=20*TB,
             user_data=body.get('user_data'), ssh_keys=[self.keys[key]['public_key'] for key in body.get('ssh_keys', [])])
         for family in ('ipv4', 'ipv6'):
             if body.get('public_net', {}).get('enable_'+family, True):
@@ -203,7 +200,7 @@ class Cloud:
                 address = self.id()
                 self.addresses[address] = dict(id=address, name=f'primary_ip-{address}', labels={}, created=now(), blocked=False,
                                                location=self.location(place), ip=ip, dns_ptr=[], protection=dict(delete=False),
-                                               type=family, auto_delete=not self.keep_addresses, assignee_type='server', assignee_id=number)
+                                               type=family, auto_delete=True, assignee_type='server', assignee_id=number)
         return 201, dict(server=self.server(self.servers[number]), action=self.action('create_server', number),
                          next_actions=[self.action('start_server', number)],
                          root_password=None if body.get('ssh_keys') else secrets.token_hex(10))

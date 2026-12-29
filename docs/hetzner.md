@@ -61,7 +61,8 @@ The month's cap often comes before the count: a `cpx22` with its address is €6
 console and delete what is too much.
 
 **A server or an address that the engine does not know stops all sales** of the account, because it costs money that no cap counts. The alarm
-`unrecorded_provider_resource` names it. Remove it at the provider: the next account pass sells again.
+`unrecorded_provider_resource` names it. Remove it at the provider: the next account pass sells again. After a deletion the provider can take a moment to remove
+the address, and a pass in that moment stops sales until the next one.
 
 The two caps have no default, and an account without both does not start. `account_sweep_seconds` in the parameters is the interval of the
 traffic readings: use 60. The rate feed needs EUR.
@@ -122,10 +123,12 @@ Do it with `max_servers` 1 and a small `max_month_cents`, and record each answer
 1. **Counter freshness.** Send a known amount, for example 20 GB, and note when `outgoing_traffic` shows it. Do it once with one long connection
    and once with many. The age decides whether [D-153](decisions.md#d-153-a-machine-with-a-traffic-allowance-is-sold-and-deleted-at-half-of-it) can end.
    Note the speed too: the provider publishes none. Read `included_traffic` of the server itself: if a server that is made during the month has
-   less than its type states, raise the headroom before anything is sold.
+   less than its type states, raise the headroom before anything is sold. At the end of a month, note when the counter goes back to zero: the engine expects
+   it within six hours after midnight UTC.
 2. **Price.** Compare the offer's cost with the console's price for the server and the address, and see whether the invoice adds tax.
 3. **The billed hour.** Delete a machine after some minutes and read what the console charges. The caps assume a whole begun hour for the server and for the address.
-4. **Deletion.** After `succeeded`, look in the console for the server, both addresses and the key. Note how long it took.
+4. **Deletion.** After `succeeded`, look in the console for the server, both addresses and the key. Note how long it took,
+   and how long an address stays in the list after its server.
 5. **The replies' form.** The first complete account pass shows that the lists are read. A `404` must be accepted as absence: the deletion above shows it.
 6. **The login.** Log in with the customer's key over IPv4 and IPv6, and see that `user_data` ran. Note the time from the accepted create until port 22 answers.
 7. **Who can still read `user_data`.** See whether any reply of the provider's API gives it back, and whether the metadata service on the

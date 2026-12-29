@@ -9226,8 +9226,9 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
 - **The correlator is a label with the operation's UUID (PRV-26).** After a lost reply or a crash the engine searches by that label, through all pages, and
   takes the server that it finds. A list whose last page is not stated proves nothing. A server without the label is reported as
   `unrecorded_provider_resource` and never touched. So is an address that no server uses, because it is billed too.
-  When the reply to an order named its server, that identifier decides: only a direct 404 for it, with an empty search, proves the order absent, and another
-  server with the same label is reported and not attached.
+  When the reply to an order named its server, that identifier decides. If no list shows the server, a direct read that finds it with the order's label attaches it. Only
+  a direct 404 after `negative_seconds` proves the order absent. While the direct read fails, the customer's reservation is not released either (OPS-33), and
+  `ordered_resource` in the evidence says why the order waits. Another server with the same label is reported and not attached.
 - **The token goes to `https://api.hetzner.cloud` alone, and only its own project is believed.** The host is a constant. Only a build with the test hooks asks a stand-in,
   and only on the loopback interface. In another project of the same operator every machine of ours would be a 404 and be recorded as gone while it runs. So the
   operator makes one SSH key in the project and states its name as `project_marker`. The driver looks for it before its first call and in each account pass.
@@ -9238,8 +9239,8 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
 - **The root password is never asked for.** The provider sends one only for an order without a key. The driver reads one field of the reply, the server.
 - **A deletion is proven.** The driver reads the server, refuses one whose label is not the UUID of this machine's order, asks for the deletion, and reads until the server is
   gone. A locked server (`423`), a conflict (`409`) and a throttle (`429`) are certain refusals, so it asks again each second within
-  `call_seconds`. An address that was made with the server goes with it (`auto_delete`), and the driver waits for that. It never deletes
-  an address: one that stays is reported, and stops sales (D-152). What is not proven in that time is left to reconciliation (OPS-33).
+  `call_seconds`. The customer pays until that moment. An address that was made with the server goes with it (`auto_delete`), and
+  nobody waits for that. The driver never deletes an address: one that stays is reported, and stops sales (D-152). What is not proven in that time is left to reconciliation (OPS-33).
 - **A price keeps all its digits.** An hour costs less than a cent, so a price is an exact fraction until an obligation is computed from it, and the
   obligation is rounded up (LDG-4). The provider writes ten digits and more: the driver rounds up at the eighth, and does not
   sell an hour over €100. With both, a runway fits the arithmetic at every rate that a venue can give and at every margin and haircut (LDG-33).
@@ -9266,12 +9267,15 @@ deleted since 2026-05-01. The `datacenter` property of a server was removed on 2
 - **What counts as a server:** each machine whose deletion is not confirmed, each create that waits, runs or has an unknown outcome, and the new one.
 - **What counts as cost, in a UTC month:** for each of those, every begun clock hour from its order to the end of the month, at the accepted price, and at most the
   provider's monthly price with 744 hours of the address. A server that ended in this month counts from its order to its confirmed deletion, with
-  the hour that had begun. The next month counts too: a whole month of every server that still exists, with the new one. Both sums must fit. So a quick series of creates and deletions counts at least what the provider bills. The caps count what the provider charges, without tax or with it
-  as `price_basis` says.
+  the hour that had begun. The next month counts too: a whole month of every server that still exists, with the new one. Both sums must fit. So a quick
+  series of creates and deletions counts at least what the provider bills. The caps count what the provider charges, without tax or with it as `price_basis` says.
 - **Something unknown in the project stops purchases.** While the last complete account pass found a server or an address that no record here owns, nothing is
-  ordered: it costs money that no cap counts. It can be a late server of an order whose outcome was unknown.
+  ordered: it costs money that no cap counts. It can be a late server of an order whose outcome was unknown, or one that was recorded gone and is listed
+  again `visibility_seconds` after that. Such a server is not attached again, and nobody is charged for it. The check is made with the licence of an order. Some seconds pass until the order is
+  sent, and what a pass finds in them does not stop it. Licences of one account follow each other under the row lock, so only what is already on its way gets through. A
+  server that appears after its order was resolved absent is found by the next pass.
 - **Nothing is ordered at a higher price than the accepted one.** The caps count the accepted price. If the provider's is higher at the claim, the create fails with
-  `price_moved` before any purchase.
+  `price_moved` before any purchase. If it is lower, the accepted one still counts. Both can refuse a purchase that would fit, and never allow one that does not.
 - **The refusal is `invalid_request` with `offer_not_sellable`, `"sold_out": true` and the message "sold out".** It is the same for a cap, for something unknown and for an empty stock, and
   it says `retryable`. The customer does not learn the operator's caps.
 - **The caps are read from the database at each check.** Lowering one needs no restart and touches no machine. Zero stops all new
@@ -9293,6 +9297,7 @@ deleted since 2026-05-01. The `datacenter` property of a server was removed on 2
 - **A reading of last month deletes nothing.** The provider does not say at which hour its month turns. So only a reading of the present UTC month counts, and not
   in the month's first six hours, because a disk is lost for good and traffic only costs money. A machine that sends for those six hours at 10 Gbit/s sends 27 TB, which is 7 TB over an
   allowance of 20 TB: about €7 for each machine. The bound works again after that.
+  A machine that was read past its bound in the last seconds of a month can be deleted just after midnight: it reached what its customer accepted.
 - **What it does not see.** The offer takes the allowance from the server type. Whether a server made during the month gets all of it is not published. If the server's own
   allowance is smaller, `traffic_allowance_smaller` is raised. The machine is still stopped at the bound that its customer accepted. A counter that answers with an old value looks like a machine that sends nothing. A counter that is missing, or an account that
   cannot be read, raises `traffic_counter_unread` after `traffic_unread_seconds`. The cost of traffic is not part of `max_month_cents`.

@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sys
 from threading import Thread
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).parents[2]/'tools/regtest'))
@@ -231,7 +232,7 @@ class HetznerJourneyTests(unittest.TestCase):
     def test_a_lost_reply_and_a_killed_engine_never_buy_twice(self):
         with hetzner_workflow() as w:
             w.fault('POST', '/v1/servers', 'lose')
-            tenant, _, first = w.buy('lost')
+            tenant, lost, first = w.buy('lost')
             self.assertEqual(len(w.sent('POST', '/v1/servers')), 1)
             eventually(lambda: not w.cloud.keys)
 
@@ -248,39 +249,62 @@ class HetznerJourneyTests(unittest.TestCase):
             second = w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{op}'")
             self.assertEqual((len(w.cloud.servers), len(w.sent('POST', '/v1/servers'))), (2, 2))
 
+            (kept,) = [dict(s) for s in w.cloud.servers.values() if s['labels'].get('provisiond_operation') == lost]
             w.wait_status(w.kill_during('DELETE', '/v1/servers', lambda: deletion(w, tenant, first, 'delete-killed')), 'succeeded', 40)
             w.ended(tenant, first, 'customer')
+            # A server that was recorded gone and is there again has no owner any more, and stops sales.
+            stopped = operation_state(w, lost)['machine']['meter_stopped_at']
+            time.sleep(1)
+            w.cloud.servers[kept['id']] = kept
+            self.assertIsNone(w.sold_out(tenant, 'beside-a-ghost'))
+            self.assertEqual(cleanup_reports(w.h, 'machine'), {str(kept['id'])})
+            self.assertEqual(operation_state(w, lost)['machine']['meter_stopped_at'], stopped)
+            del w.cloud.servers[kept['id']]
             # An address that outlives its server costs money. It may be the operator's, so it is reported and kept.
             w.cloud.control(dict(keep_addresses=True))
-            w.wait_status(deletion(w, tenant, second, 'delete-kept'), 'succeeded')
+            asked = datetime.now(timezone.utc)
+            w.wait_status(deletion(w, tenant, second, 'delete-kept'), 'succeeded', 40)
             w.ended(tenant, second, 'customer')
+            # The customer pays until the server is gone, not until its address is.
+            self.assertLess((at(operation_state(w, op)['machine']['meter_stopped_at'])-asked).total_seconds(), 8)
             self.assertIsNone(w.sold_out(tenant, 'beside-an-address'))
             self.assertEqual((len(w.cloud.addresses), w.sent('DELETE', '/v1/primary_ips')), (2, []))
             w.cloud.addresses.clear()
             w.empty()
 
     def test_an_acknowledged_server_is_the_only_one_that_settles_its_order(self):
-        with hetzner_workflow() as w:
+        with hetzner_workflow(negative_seconds=8) as w:
             tenant = funded(w, 'named', 5000)
-            # The order is acknowledged with an identifier, and no list shows the server.
-            w.cloud.control(dict(hide_new=True))
+            status = lambda op: operation_state(w, op)['operation']['status']
+            read = lambda n: eventually(lambda: len(w.events('engine', 'resolution_search')) >= n + len(before))
+            # The order is acknowledged with an identifier. The list shows the server, and a direct read does not.
+            w.fault('GET', '/v1/servers/', 'status', status=404, times=1000)
             op = w.order(tenant, 'named')
             w.wait_status(op, 'needs_reconciliation')
             (ours,) = w.cloud.servers
-            gone = lambda: [e for e in w.events('engine', 'hetzner_request') if e['request']['path'] == f'/v1/servers/{ours}']
-            eventually(lambda: len(gone()) >= 2)
-            self.assertEqual(operation_state(w, op)['operation']['status'], 'needs_reconciliation', 'an empty list freed the place')
+            before = w.events('engine', 'resolution_search')
+            read(2)
+            self.assertEqual(status(op), 'needs_reconciliation', 'an early 404 freed the place')
             # Another server with the order's label is reported, and is not the order's.
+            w.cloud.control(dict(hidden={str(ours): True}))
             other = w.cloud.create_server(dict(name='copy', server_type='cax11', image='debian-13', labels=dict(provisiond_operation=op)))[1]['server']['id']
-            w.cloud.servers[other]['hidden'] = False
             eventually(lambda: w.events('engine', 'resolution_found_another_resource'))
             self.assertIsNone(w.sold_out(tenant, 'beside-a-copy'))
-            self.assertEqual(operation_state(w, op)['operation']['status'], 'needs_reconciliation')
-            w.cloud.control(dict(hide_new=False, hidden={str(ours): False}))
+            # Nothing lists the server now, and it cannot be read. That frees nothing, however long it lasts.
+            w.cloud.faults.clear()
+            w.fault('GET', '/v1/servers/', 'status', status=503, times=1000)
             del w.cloud.servers[other]
             w.cloud.addresses = {i: a for i, a in w.cloud.addresses.items() if a['assignee_id'] == ours}
-            w.wait_status(op, 'succeeded', 40)
+            time.sleep(8)
+            before = w.events('engine', 'resolution_search')
+            read(2)
+            self.assertEqual((status(op), snapshot(w, op)['commitment']['state']), ('needs_reconciliation', 'open'))
+            # The direct read alone finds it, and the customer gets it.
+            w.cloud.faults.clear()
+            w.wait_status(op, 'succeeded')
             self.assertEqual(operation_state(w, op)['machine']['external_id'], str(ours))
+            self.assertTrue(w.cloud.servers[ours]['hidden'])
+            w.cloud.control(dict(hidden={str(ours): False}))
             self.assertIsNotNone(w.sold_out(tenant, 'alone-again'))
 
     def test_the_caps_hold_for_the_last_place(self):
@@ -389,10 +413,10 @@ class HetznerJourneyTests(unittest.TestCase):
             tenant, _, machine = w.buy('traffic')
             (server,) = w.cloud.servers
             eventually(lambda: w.view(tenant, machine)['traffic']['observed_at'])
-            w.cloud.control(dict(traffic={str(server): None}))
+            w.cloud.control(dict(traffic={str(server): None}, included_traffic={str(server): 10*hetzner.TB}))
             eventually(lambda: alarms(w, 'traffic_counter_unread'), 30)
-            w.cloud.control(dict(traffic={str(server): 0}, included_traffic={str(server): 10*hetzner.TB}))
             eventually(lambda: alarms(w, 'traffic_allowance_smaller'))
+            w.cloud.control(dict(traffic={str(server): 0}))
             self.assertEqual(w.view(tenant, machine)['end_reason'], None)
 
             # The last reading of a month says nothing about the next one.
