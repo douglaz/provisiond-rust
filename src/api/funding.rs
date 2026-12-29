@@ -216,11 +216,8 @@ pub(super) async fn credit(
     let tenant:String=tx.rows("SELECT COALESCE(attributed_tenant_id,tenant_id) FROM provisiond.deposits WHERE id=$1::text::uuid",&[&payment.deposit]).await?[0].get(0);
     // API-35/57: serialize the same tenant, credit, activate and distribute atomically.
     let activated=tx.rows("UPDATE provisiond.tenants SET status='active',activated_at=transaction_timestamp() WHERE id=$1 AND status='pending' AND (SELECT COALESCE(sum(amount_sats),0) FROM provisiond.ledger_entries WHERE tenant_id=$1 AND kind IN ('topup','correction')) >= $2::bigint RETURNING id",&[&tenant,&p.n("activation_sats")]).await?;
-    if !activated.is_empty() {
-        if tx.assign_account(&tenant).await?.is_none() {
-            component
-                .trace(json!({"event":"activation_without_healthy_assignment","tenant":tenant}));
-        }
+    if !activated.is_empty() && tx.assign_account(&tenant).await?.is_none() {
+        component.trace(json!({"event":"activation_without_healthy_assignment","tenant":tenant}));
     }
     ensure!(
         component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
