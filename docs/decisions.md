@@ -9191,7 +9191,8 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
 ### D-148. A tenant without a healthy account gets one in the next pass
 
 - **The engine assigns, from the stored state (API-57, CNF-191).** Each resolution pass looks for active tenants that hold no healthy provider account
-  and gives each the healthy assignable account with the fewest tenants. The activation transaction uses the same statement. The pass
+  and gives each the healthy assignable account with the fewest tenants. The activation transaction uses the same statement. The pass does it in the
+  transaction that it already opens to read the waiting operations, so it takes no further connection of the write pool. It
   runs every second, which is more often than the account sweep that API-57 names, so a recorded `healthy` or a new account needs no wake-up of its own.
 - **A tenant whose only account stopped being healthy gets a second one.** The first assignment stays, because its machines are still there. The operator's
   re-assignment of API-62 is not built.

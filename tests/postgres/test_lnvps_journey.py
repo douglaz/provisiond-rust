@@ -1331,6 +1331,9 @@ class LnvpsJourneyTests(unittest.TestCase):
                     error = operation_state(w, op)['operation']['error']
                     self.assertEqual((error['kind'], error['details']), ('authentication', dict(
                         reason='token', accepted=True, attempted='create_machine')))
+                    # SEC-46, CNF-188: the operator carries the open commitment, once however often the key is refused.
+                    before['deficiencies'] = state()['deficiencies']
+                    self.assertEqual([d['cause'] for d in before['deficiencies']], ['account_loss'])
                 sweeps = len(events(w.engine, 'resolution_sweep_complete'))
                 eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) >= sweeps + 2)
                 self.assertEqual((requested(), state()), (asked, before))

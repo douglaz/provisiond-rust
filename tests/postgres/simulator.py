@@ -586,7 +586,7 @@ def main():
                     if self.reply({'accepted':True}):record('delete_response_returned',gone=False,**identity)
                     return
                 if mode=='delete_gone_stale':state.setdefault('stale_deleted',{})[body['external_id']]=state['resources'].get(body['external_id'])
-                state['resources'].pop(body['external_id'],None);record('resource_deleted',resource=body['external_id'],**identity)
+                if state['resources'].pop(body['external_id'],None) is not None:record('resource_deleted',resource=body['external_id'],**identity)
                 if decision=='drop_reply':
                     record('delete_reply_dropped',accepted=True,**identity);self.close_connection=True;self.connection.shutdown(2);self.connection.close();return
                 reply={'accepted':True} if decision=='acceptance_applied' else {'gone':True}

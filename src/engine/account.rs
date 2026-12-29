@@ -1,8 +1,7 @@
 //! API-63, SEC-46, STO-47: one account's recorded status, and what a termination releases.
-use super::Engine;
 use crate::{
     ledger,
-    store::{Component, Transaction, parse_pg_time},
+    store::{Transaction, parse_pg_time},
     wire::{Error, Reason},
 };
 use anyhow::{Context, Result};
@@ -123,34 +122,23 @@ impl Transaction {
         let after: i64 = self.rows(open, &[&affected]).await?[0].get(0);
         Ok((affected, before - after))
     }
-}
-impl Engine {
+
     /// API-57: a tenant that is active without a healthy account gets one as soon as there is one. Every
     /// resolution pass looks at the stored state, so neither a crash nor a missed event leaves a tenant without.
-    pub(in crate::engine) async fn assign_tenants(&self, component: &Component) -> Result<()> {
-        let assigned = self
-            .transaction(component, |tx| {
-                Box::pin(async move {
-                    let waiting = tx.tenants("SELECT t.id FROM provisiond.tenants t WHERE t.status='active'
-                        AND EXISTS(SELECT 1 FROM provisiond.provider_accounts a JOIN provisiond.provider_account_status s ON s.provider_account=a.account
-                            WHERE a.assignable AND s.status=$1)
-                        AND NOT EXISTS(SELECT 1 FROM provisiond.tenant_provider_accounts p JOIN provisiond.provider_account_status s USING(provider_account)
-                            WHERE p.tenant_id=t.id AND s.status=$1)
-                        ORDER BY t.activated_at,t.id LIMIT 32", "healthy").await?;
-                    let mut assigned = Vec::new();
-                    for tenant in waiting {
-                        let account = tx.assign_account(&tenant).await?;
-                        assigned.push((tenant, account));
-                    }
-                    Ok(assigned)
-                })
-            })
-            .await?;
-        for (tenant, account) in assigned {
-            component.trace(
-                json!({"event":"tenant_assigned","tenant":tenant,"provider_account":account}),
-            );
+    pub(in crate::engine) async fn assign_tenants(
+        &mut self,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        let waiting = self.tenants("SELECT t.id FROM provisiond.tenants t WHERE t.status='active'
+            AND EXISTS(SELECT 1 FROM provisiond.provider_accounts a JOIN provisiond.provider_account_status s ON s.provider_account=a.account
+                WHERE a.assignable AND s.status=$1)
+            AND NOT EXISTS(SELECT 1 FROM provisiond.tenant_provider_accounts p JOIN provisiond.provider_account_status s USING(provider_account)
+                WHERE p.tenant_id=t.id AND s.status=$1)
+            ORDER BY t.activated_at,t.id LIMIT 32", "healthy").await?;
+        let mut assigned = Vec::new();
+        for tenant in waiting {
+            let account = self.assign_account(&tenant).await?;
+            assigned.push((tenant, account));
         }
-        Ok(())
+        Ok(assigned)
     }
 }
