@@ -236,6 +236,9 @@ impl State {
         .await?;
         self.commit_request(&component, tx, audit, correlation)
             .await?;
-        Ok((200, body))
+        // STO-7: expose the new destination only after a checked receipt read.
+        self.receipt(tenant, key, fingerprint, None)
+            .await?
+            .context("missing deposit receipt")
     }
 }

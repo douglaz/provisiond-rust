@@ -420,12 +420,14 @@ impl State {
         &self,
         r: &Request,
         correlation: &str,
+        admission: Result<()>,
     ) -> Result<(u16, Value)> {
         let authority = self
             .operators
             .as_ref()
             .context("operator listener authority")?;
         let Some((principal, admin)) = authority.authenticate(r) else {
+            admission?;
             if self.authenticate(r).await.is_ok() {
                 return Err(Error::missing().into());
             }
@@ -461,16 +463,22 @@ impl State {
                 "machine_id":null,"prior_operation_id":null,"resolution":null})
         });
         let mut decision_started = false;
-        let result = self
-            .operator_authenticated(
-                r,
-                correlation,
-                principal,
-                admin,
-                &mut decision_started,
-                &mut early_audit,
-            )
-            .await;
+        // SEC-32/39: a source-limited operator still has a local identity for the
+        // audit. Return the refusal before any customer or decision database read.
+        let result = match admission {
+            Ok(()) => {
+                self.operator_authenticated(
+                    r,
+                    correlation,
+                    principal,
+                    admin,
+                    &mut decision_started,
+                    &mut early_audit,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         if !decision_started && let (Some(mut audit), Err(error)) = (early_audit, &result) {
             let reason = match error
                 .downcast_ref::<Error>()

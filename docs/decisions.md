@@ -9470,7 +9470,11 @@ checkouts. Source pacing runs before credential lookup, including on the operato
 listener. Customer proxy sets are explicit and the rightmost untrusted forwarded
 address is the source. The API groups IPv6 sources by /64. Tenant counters and source
 counters have separate capacity. A full source table replaces its oldest counter
-for a new caller. Deposit mints reserve the tenant's key and unpaid
+for a new caller. SEC-32/39 refusal records can identify an operator from the
+in-memory authority after source admission fails, with no database reads. WIR-4
+and SEC-3 use a generated correlation ID when the API skips a body. An enrolment
+within the 8 KiB limit still screens the ID for carried secrets on a source refusal,
+without parsing the body (D-88). Deposit mints reserve the tenant's key and unpaid
 slot under its lock, commit, then call the rail without a checkout. A 15-second lease
 fences lost replies and stalled callers. A replacement attempt can publish only the
 invoice it owns.

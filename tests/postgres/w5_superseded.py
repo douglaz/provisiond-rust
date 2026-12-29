@@ -54,7 +54,17 @@ def superseded(w):
         w.wait_status(op, 'needs_reconciliation')
         w.stop_engine()
         w.provider_control(mode='normal')
-        h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
+        order = [e['stage'] for e in w.external()['events']
+                 if e.get('command') == op and e.get('path') == '/order']
+        assert {'resource_created', 'reply_dropped'} <= set(order), order
+        # PRV-36: the accumulated visibility window can be longer than the descriptor.
+        h.sql(f"""UPDATE provisiond.operations o SET mutation_wait_ended_at=clock_timestamp()-
+            (GREATEST((a.descriptor->>'negative_seconds')::numeric,
+                      (a.descriptor->>'visibility_seconds')::numeric,
+                      COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at))
+                                FROM provisiond.provider_observations p
+                                WHERE p.provider_account=o.provider_account),0))+1)*interval '1 second'
+            FROM provisiond.provider_accounts a WHERE a.account=o.provider_account AND o.id='{op}'""")
         h.sql(f"DELETE FROM provisiond.tenant_provider_accounts WHERE tenant_id='{tenant['tenant_id']}'")
 
     def interrupted():

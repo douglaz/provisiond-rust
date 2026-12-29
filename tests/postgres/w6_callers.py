@@ -234,11 +234,16 @@ def no_address(w):
     code, tenant = call('POST', '/v1/enrol', json.dumps(dict(admission_token=admission['admission_token'])).encode())
     assert code == 200, tenant
     w.private.extend([admission['admission_token'], tenant['spending_token'], tenant['recovery_credential']])
-    # Each limiter that is keyed by an address: enrolment, its handle, and a credential that is refused.
-    for request, usual in ((('POST', '/v1/enrol'), 400), (('GET', '/v1/enrol/' + tenant['handle']), 200),
-                           (('POST', '/v1/deposits', b'{}', 'pvd_s_unknown'), 401), (('GET', '/v1/balance', b'', 'pvd_s_unknown'), 401)):
+    # API-36: first see each unauthenticated route refuse a credential within the source budget.
+    unknown_write = ('POST', '/v1/deposits', b'{}', 'pvd_s_unknown')
+    unknown_read = ('GET', '/v1/balance', b'', 'pvd_s_unknown')
+    assert call(*unknown_write)[0] == call(*unknown_read)[0] == 401
+    for request, usual in ((('POST', '/v1/enrol'), 400),
+                           (('GET', '/v1/enrol/' + tenant['handle']), 200)):
         codes = [call(*request)[0] for _ in range(limits[request[0]] + 1)]
         assert usual in codes and codes[-1] == 429, ('API-36', request[:2], codes)
+    # The same address has now exhausted both budgets, including on its credential routes.
+    assert call(*unknown_write)[0] == call(*unknown_read)[0] == 429
     # Another address still has all of its own allowance.
     assert w.request('GET', '/v1/enrol/' + tenant['handle']) == {'status': 'pending'}
     connected = f"SELECT count(*) FROM provisiond.tenants WHERE id='{tenant['tenant_id']}'"

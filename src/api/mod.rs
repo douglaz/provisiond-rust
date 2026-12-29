@@ -694,12 +694,6 @@ impl State {
         }
         self.commit_request(&component, tx, audit, correlation)
             .await?;
-        if act == Some(Act::Deposit) {
-            return self
-                .receipt(id, key, &fingerprint, None)
-                .await?
-                .context("missing deposit receipt");
-        }
         Ok(response)
     }
     async fn authorize_account(&self, tenant: &str, account: &str) -> Result<()> {
@@ -1658,14 +1652,25 @@ async fn connection(
         Ok(http::LARGE_BODY)
     }
     .await;
-    let prepared = match prepared {
-        Ok(limit) => {
-            tokio::time::timeout_at(deadline, http::read_body(&mut reader, &mut r, len, limit))
-                .await??;
-            Ok(())
+    let read_limit = match &prepared {
+        Ok(limit) => Some(*limit),
+        // SEC-3 (D-88): screen a source-limited signup's correlation ID without
+        // parsing its body. The same size and read deadline still apply.
+        Err(_)
+            if !operator
+                && act == Some(Act::Enrol)
+                && source.is_ok()
+                && len <= entrance::SMALL_BODY =>
+        {
+            Some(entrance::SMALL_BODY)
         }
-        Err(error) => Err(error),
+        Err(_) => None,
     };
+    if let Some(limit) = read_limit {
+        tokio::time::timeout_at(deadline, http::read_body(&mut reader, &mut r, len, limit))
+            .await??;
+    }
+    let prepared = prepared.map(|_| ());
     let _ = reader.into_inner();
     #[cfg(feature = "store-test-hooks")]
     if std::env::var("PROVISIOND_TEST_CONTROL").is_ok_and(|root| {
@@ -1676,11 +1681,11 @@ async fn connection(
     // D-88: test-hook builds count the strict parses this request causes, the decision's included.
     #[cfg(feature = "store-test-hooks")]
     let parses = wire::PARSES.load(std::sync::atomic::Ordering::SeqCst);
-    // WIR-4/API-28, SEC-3 (D-87, D-88): the one decision on the caller's id, after the whole
-    // request is read and before anything about it is printed or stored, on both listeners. A
-    // value that could be a secret is not adopted and the request gets a generated id, as with no
-    // header. It parses no body: the signup handler parses its body once, after its allowance.
-    let correlation = correlation::adopted(&r, operator)
+    // WIR-4/API-28, SEC-3 (D-87, D-88): a request with an unread body or a possible
+    // secret in its correlation ID gets a generated ID. The decision never parses the
+    // body. The signup handler parses it once, after its allowance.
+    let correlation = read_limit
+        .and_then(|_| correlation::adopted(&r, operator))
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut headers = vec![
@@ -1720,10 +1725,10 @@ async fn connection(
         (200, json!({}))
     } else {
         // WIR-49: dropping the held caller cancels issuance and frees its source slot.
-        let result = if let Err(error) = prepared {
+        let result = if operator {
+            answered(&r, state.operator_handle(&r, &correlation, prepared)).await
+        } else if let Err(error) = prepared {
             Err(error)
-        } else if operator {
-            answered(&r, state.operator_handle(&r, &correlation)).await
         } else if r.target.split('?').next() == Some("/v1/enrol/token") && r.method == "POST" {
             let mut peek = [0];
             tokio::select! {result=state.handle(&r,source?,&correlation,&audit)=>result,_=socket.peek(&mut peek)=>{(state.trace)(json!({"event":"token_request_abandoned","correlation_id":correlation}));return Ok(());}}
