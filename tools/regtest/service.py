@@ -31,7 +31,8 @@ PARAMETERS = dict(
     channel_balance_treatment='exclude_encumbered', solvency_check_age_seconds=60,
     lightning_floor_sats=1, onchain_floor_sats=330, confirmation_depth=2,
     rates=dict(sources=[], staleness_seconds=3600, deviation_band_bps=500, cadence_seconds=300, currencies=dict(
-        USD=dict(window_seconds=86400, quorum=3, minor_scale=2, haircut_bps=0))))
+        USD=dict(window_seconds=86400, quorum=3, minor_scale=2, haircut_bps=0),
+        EUR=dict(window_seconds=86400, quorum=3, minor_scale=2, haircut_bps=0))))
 # `fsync = off`: this database is thrown away, and shows nothing about surviving a crash.
 SERVER = """listen_addresses = '{host}'
 port = {port}
@@ -148,15 +149,26 @@ class Service:
 
     def provider_account(self, credentials):
         """One account at the provider with a new key, the payer's role, and the operator's own login."""
-        private(credentials/'lnvps', secrets.token_hex(32))
+        account = self.provider.account()
+        private(credentials/account['credential_name'], self.provider.credential())
         self.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) "
-                 f"VALUES('lnvps',true,'{json.dumps(self.provider.account())}')")
-        self.sql(payer.ROLE.format(password=self.passwords['payer']))
+                 f"VALUES('{self.provider.name}',true,'{json.dumps(account)}')")
+        if account['kind'] == 'lnvps':
+            self.sql(payer.ROLE.format(password=self.passwords['payer']))
+        else:
+            self.euro_rate()
         private(self.folder/'operator-token', secrets.token_hex(32))
         authority = self.folder/'operator-authority.json'
         authority.write_text(json.dumps([dict(principal='operator', token_env='OPERATOR_TOKEN', admin=True)]))
         return dict(PROVISIOND_OPERATOR_LISTEN=f'{HOST}:{self.operator}', PROVISIOND_OPERATOR_AUTHORITY=str(authority),
                     OPERATOR_TOKEN=(self.folder/'operator-token').read_text())
+
+    def euro_rate(self):
+        """A made-up price, 25 satoshis for a cent, for an hour. This network reaches no source of a real one."""
+        self.sql("""INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,
+            staleness_bound_seconds,rate_num,rate_den,source,haircut_bps,minor_scale,rounding_version,window_rate_num,window_rate_den)
+            SELECT 'EUR',COALESCE(max(acceptance_order),0)+1,clock_timestamp(),clock_timestamp(),3600,25,1,'regtest',0,2,'ceil-v1',25,1
+            FROM provisiond.rate_observations WHERE currency='EUR'""")
 
     def stop(self):
         for process in reversed(self.children):

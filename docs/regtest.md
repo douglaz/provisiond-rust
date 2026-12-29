@@ -2,7 +2,8 @@
 
 This page has two walks. The first takes one deposit by hand, from an empty ledger to a balance, through real
 Lightning and Bitcoin nodes. The second goes on [to a whole purchase](#a-whole-purchase): a machine bought from the
-real LNVPS software, used over SSH and deleted. The network is regtest: it is private to your machine and its coins
+real LNVPS software, used over SSH and deleted. For work on a client there is also
+[a lab with machines that do not exist](#hetzner-cloud-machines-that-do-not-exist). The network is regtest: it is private to your machine and its coins
 have no value. The service accepts no other network
 ([D-135](decisions.md#d-135-deposits-through-real-nodes-in-regtest)).
 
@@ -247,3 +248,47 @@ from `run/provider-vm`; remove that link and run `nix-collect-garbage` to free i
 `tools/regtest/lnvps/`, build it again with `python3 tools/regtest/provider.py build`.
 
 The automatic cases for the same purchase are in [local tests](testing.md#a-purchase-from-the-real-provider-software).
+
+# Hetzner Cloud machines that do not exist
+
+For work on a client: the same customer API and the same regtest Lightning, with a stand-in for the Hetzner Cloud API in place of a provider
+([D-151](decisions.md#d-151-a-driver-for-hetzner-cloud)). It needs no KVM and downloads nothing:
+
+```sh
+python3 tools/regtest/lab.py --dir run/lab --provider hetzner
+```
+
+It prints `ready` and the addresses within a minute. The customer API is `http://127.0.0.1:25490`, and it runs until Ctrl-C. Then
+[enrol and deposit](#2-enrol-and-deposit) as above, and order:
+
+```sh
+get /v1/providers/hetzner/offers
+ssh-keygen -q -t ed25519 -N '' -C customer -f run/lab/key
+order=$(post /v1/machines "{\"provider_account\": \"hetzner\", \"offer\": \"small\", \"region\": \"fsn1\",
+  \"hostname\": \"first\", \"image\": null, \"user_data\": \"#cloud-config\", \"labels\": {}, \"provider_options\": {},
+  \"ssh_public_keys\": [\"$(cat run/lab/key.pub)\"], \"runway_seconds\": 86400, \"max_commitment_sats\": 5000,
+  \"acknowledge_purchase\": true}" -H "Authorization: Bearer $token" -H 'Idempotency-Key: first-machine' | field id)
+sleep 8
+get /v1/operations/$order
+get /v1/machines
+```
+
+The machine is `running` about five seconds after the order, with addresses from the ranges for documentation. Nothing listens there. The price of a euro
+is made up: 2,500 satoshis. Usage is charged each second, and no invoice of the provider has to be paid.
+
+The stand-in shows what it holds, and does what a real project does by chance. `traffic` moves a server's counter: at 10 TB the service deletes the machine.
+`stock` empties a server type, `refuse_token` refuses the service's token, and `faults` loses or delays one reply:
+
+```sh
+curl -sS http://127.0.0.1:25489/inspect | python3 -m json.tool
+control() { curl -sS -o /dev/null http://127.0.0.1:25489/control -d "$1"; }
+control '{"stock": {"cpx22": false}}'
+control '{"faults": [{"method": "POST", "path": "/v1/servers", "kind": "lose"}]}'
+server=$(curl -sS http://127.0.0.1:25489/inspect | python3 -c 'import json, sys; print(json.load(sys.stdin)["servers"][0]["id"])')
+control "{\"traffic\": {\"$server\": 10000000000000}}"
+sleep 15
+get /v1/machines
+```
+
+The last read shows the machine `deleted`, with `end_reason` `traffic_limit`. All controls are described at `Cloud.control` in
+[`hetzner.py`](../tools/regtest/hetzner.py). After `refuse_token` only a new start sells again.
