@@ -11,14 +11,14 @@ from w6_extension import FENCED, cancellations, priced
 PRICE = '40.00'  # an hour: a tenant's first deposit pays for seconds
 
 
-def spend(w, name):
+def spend(w, name, runway=8):
     """A machine bought with a tenant's whole balance. The engine is running; its cancellation is held
     before the provider call."""
     asker = funded(w, 'price-' + name)
-    body = dict(w.create_body(asker), runway_seconds=8, max_commitment_sats=1)
+    body = dict(w.create_body(asker), runway_seconds=runway, max_commitment_sats=1)
     error = w.request('POST', '/v1/machines', body, asker, 'price-' + name, status=400)['error']
     tenant = funded(w, name, error['details']['required_sats'])
-    body = dict(w.create_body(tenant), runway_seconds=8, max_commitment_sats=1000)
+    body = dict(w.create_body(tenant), runway_seconds=runway, max_commitment_sats=1000)
     op = w.request('POST', '/v1/machines', body, tenant, 'spend-' + name, status=202)['id']
     w.wait_status(op, 'succeeded')
     machine = w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{op}'")
@@ -101,6 +101,37 @@ def exhausted(w):
         h.event('w6_causal_trace', scenario=w.case, operation=op, boundary='exhausted, two sweeps, lost reply', snapshot=state, history=[seen, lost, listed])
 
 
+def waited(w):
+    """CNF-220, PRV-13b, OPS-8: the machine is held for the longest hold that the deployment states, and what was
+    reserved when its cancellation was enqueued pays for the wait and for the cancellation."""
+    from w6 import operation_state
+    h, hold = w.h, 8
+    usual = "UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{\"hold_seconds\":%d}'"
+    h.sql(usual % hold)
+    with priced(w, price=PRICE):
+        w.start_engine()
+        tenant, machine = spend(w, 'waited', 7 + hold)
+        # No kind that this build runs holds a machine for so long. This row stands for one of another build.
+        holder = h.sql(f"""INSERT INTO provisiond.operations(tenant_id,idempotency_key,kind,status,machine_id,provider_account,
+            request_summary,correlation_id) VALUES('{tenant['tenant_id']}','holds-the-machine','refresh','running','{machine}',
+            '{tenant['account']}','{{}}','holds-the-machine') RETURNING id""").splitlines()[0]
+        op = eventually(lambda: cancellations(w, machine), 40)[0]
+        reserve = f"SELECT reserved_sats FROM provisiond.commitments WHERE machine_id='{machine}' AND state='open'"
+        spent = f"SELECT COALESCE(-sum(amount_sats),0) FROM provisiond.ledger_entries WHERE machine_id='{machine}'"
+        reserved, before = int(h.sql(reserve)), int(h.sql(spent))
+        eventually(lambda: h.sql(f"SELECT clock_timestamp()>=created_at+interval '{hold} seconds' FROM provisiond.operations WHERE id='{op}'") == 't')
+        assert h.sql(f"SELECT status||claim_number FROM provisiond.operations WHERE id='{op}'") == 'queued0', 'OPS-8: the machine was held'
+        h.sql(f"UPDATE provisiond.operations SET status='failed' WHERE id='{holder}'")
+        eventually(lambda: h.sql(f"SELECT state FROM provisiond.machines WHERE id='{machine}'") == 'deleted', 40)
+        w.stop_engine()
+        paid = int(h.sql(spent)) - before
+        lost = h.sql(f"SELECT count(*) FROM provisiond.operator_deficiencies WHERE machine_id='{machine}'")
+        h.event('w6_causal_trace', scenario=w.case, operation=op, boundary='another operation holds the machine', reserved=reserved,
+                paid=paid, hold_seconds=hold, snapshot=operation_state(w, op))
+        assert 0 < paid <= reserved and lost == '0', ('the reserve did not cover the wait', paid, reserved, lost)
+    h.sql(usual % 1)
+
+
 def retained(w):
     """CNF-291."""
     from w6 import operation_state, operator, proof
@@ -147,4 +178,4 @@ def retained(w):
         h.event('w6_causal_trace', scenario=w.case, operation=fresh, boundary='retention between two attempts', snapshot=state, removed=op)
 
 
-ENDINGS = dict(w6_exhausted_history=exhausted, w6_retained_episode=retained)
+ENDINGS = dict(w6_exhausted_history=exhausted, w6_retained_episode=retained, w6_waiting_cancellation=waited)

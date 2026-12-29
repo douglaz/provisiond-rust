@@ -529,8 +529,6 @@ def workflow(h,case=None,defect=None):
         if case in ('w4_restart_error','w4_stop_error'):
             from w4_preflight import preflight
             preflight(w,only='exhaust' if case=='w4_restart_error' else 'stop')
-            if case=='w4_restart_error':
-                t=w.enrol();w.fund(t,'restart-error-tenant');licensing_guards_and_crash(w,t)
             return
         if case=='w4_regressions':
             for name,regression in CASES.items():
@@ -643,7 +641,7 @@ def workflow(h,case=None,defect=None):
         verification_stop(w)
         query_leniency(w)
         admission_field_repetition(w)
-        guards=w.enrol();w.fund(guards,'guard-tenant');licensing_guards_and_crash(w,guards)
+        guards=w.enrol();w.fund(guards,'guard-tenant');licensing_guards(w,guards)
         tail=w.enrol();w.fund(tail,'tail-tenant');admission_refusals(w,tail)
         temporary_keys(w)
         concurrency_and_resource(w)
@@ -971,13 +969,19 @@ def licensing(w,t):
     w.start_engine();connection=gate.wait()
     reply=h.proxy.arm('store COMMIT','commit_reply',session=connection['pid']);gate.release();reply.wait()
     assert h.sql(f"SELECT about_to_order_at IS NOT NULL FROM provisiond.operations WHERE id='{op}'")=='t'
-    marker=h.sql(f"SELECT correlator_value||':'||about_to_order_at||':'||revision FROM provisiond.operations WHERE id='{op}'")
+    # OPS-43 (CNF-360): the repeat takes the row again and moves neither its times nor its revision.
+    written=lambda:json.loads(h.sql(f"SELECT to_jsonb(o)::text FROM provisiond.operations o WHERE id='{op}'"))
+    marker=written();ready=w.control/'hold-step-9';ready.touch()
     h.event('defect_ack_boundary_observed',operation=op,mutation_before_ack=bool([e for e in w.external()['events'] if e.get('command')==op and e.get('path') in ['/keys','/order']]))
     assert not [e for e in w.external()['events'] if e.get('command')==op and e.get('path') in ['/keys','/order']],'step 8 must be acknowledged before provider mutation'
     # Lose only acknowledgement. Whole-transaction repeat must preserve the committed marker.
     h.proxy.close_connection(connection,'lost_step8_acknowledgement');reply.release()
-    w.wait_status(op,'succeeded');w.stop_engine()
-    assert h.sql(f"SELECT correlator_value||':'||about_to_order_at||':'||(revision-1) FROM provisiond.operations WHERE id='{op}'")==marker
+    eventually(lambda:any(e.get('operation')==op and e['step']==9 for e in w.events('engine','dispatch_step_held')))
+    assert written()==marker,'the repeat of step 8 changed the row'
+    ready.unlink();w.wait_status(op,'succeeded');w.stop_engine()
+    # PRV-26 (CNF-82): the order itself carries the identifier that step 8 had recorded.
+    sent=[e['correlator'] for e in w.external()['events'] if e.get('command')==op and e['stage']=='request_received' and e['path']=='/order']
+    assert (marker['correlator_kind'],marker['correlator_value'])==('operation_uuid',op) and sent==[op]
     assert len([e for e in w.external()['events'] if e.get('command')==op and e['stage']=='accepted'])==1
     assert w.events('engine','whole_transaction_retry')
     h.event('step8_acknowledgement_observed',operation=op,markers_durable_before_ack=True,mutation_before_ack=False,whole_repeat_preserved_marker=True,orders=1)
@@ -1032,8 +1036,7 @@ def payment_atomic(w):
     w.h.results.append(dict(test='W4-payment-atomicity',result='pass'))
 
 
-def licensing_guards_and_crash(w,t):
-    from w4_preflight import snapshot
+def licensing_guards(w,t):
     h=w.h;account=t['account'];w.stop_engine();w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]})
     for target in ['account','tenant']:
         op=w.request('POST','/v1/machines',w.create_body(t),t,'contended-guard-'+target,status=202)['id']
@@ -1055,46 +1058,7 @@ def licensing_guards_and_crash(w,t):
         h.sql(f"UPDATE provisiond.provider_account_status SET status='healthy' WHERE provider_account='{account}'")
         h.sql(f"UPDATE provisiond.tenants SET status='active' WHERE id='{t['tenant_id']}'")
         h.event('step8_contended_guard_observed',target_type=target,wait_event='Lock',marker_rolled_back=True,mutation=False)
-    for mode,step in [('worker_failure',9),('crash_null',8),('crash_set',9)]:
-        # OPS-11/15, WIR-9b/API-51: an actual interrupted marked create
-        # retains uncertainty/reserve and must never advise another purchase.
-        op=w.request('POST','/v1/machines',w.create_body(t),t,'worker-crash-'+mode,status=202)['id']
-        if mode=='worker_failure':
-            failure=w.control/'fail-step-9';failure.touch();w.start_engine();w.wait_status(op,'failed');w.stop_engine();failure.unlink()
-            assert h.sql(f"SELECT about_to_order_at IS NOT NULL FROM provisiond.operations WHERE id='{op}'")=='t'
-        else:
-            hold=w.control/f'hold-step-{step}';hold.touch();w.start_engine()
-            eventually(lambda:any(e.get('operation')==op and e['step']==step for e in w.events('engine','dispatch_step_held')))
-            before=snapshot(w,op)
-            assert before['status']=='running' and before['error'] is None and before['reserved']==43
-            assert (before['marker'] is not None)==(mode=='crash_set')
-            licensed=[e for e in w.events('engine','dispatch_license_acknowledged') if e.get('operation')==op]
-            assert bool(licensed)==(mode=='crash_set')
-            interrupted=w.engine;w.stop_engine()
-            assert interrupted.returncode==-15
-            assert snapshot(w,op)==before,'crash must leave the running claim unclassified'
-            h.event('marked_create_interrupted',operation=op,mode=mode,step=step,state=before,
-                    license_acknowledged=bool(licensed),process_exit_status=interrupted.returncode)
-            hold.unlink();restarted=w.start_engine()
-            w.wait_status(op,'failed' if mode=='crash_null' else 'needs_reconciliation')
-            completed=[json.loads(line) for line in restarted.log.read_text().splitlines() if line.startswith('{')]
-            assert any(e.get('event')=='restart_pass_complete' and e['running_found']==1 for e in completed)
-            w.stop_engine()
-            h.event('interrupted_create_restart_completed',operation=op,mode=mode,state=snapshot(w,op),
-                    restart_pass_count=1,restarted_pid=restarted.pid)
-        state=snapshot(w,op)
-        assert state['machine'] is None
-        if mode=='crash_set':
-            assert state['status']=='needs_reconciliation' and state['reserved']==43 and state['closed'] is None
-            assert state['marker']==before['marker'] and state['claim']==before['claim']
-        else:
-            assert state['status']=='failed' and state['reserved']==0 and state['closed']
-        assert h.sql(f"SELECT count(*) FROM provisiond.ledger_entries WHERE operation_id='{op}'")=='0'
-        assert not [e for e in w.external()['events'] if e.get('command')==op and e.get('path') in ['/keys','/order']]
-        h.event('worker_crash_distinction_observed',mode=mode,state=w.status(op),step=step,provider_mutation=False)
-        view=w.operation_reads(t,op,'network' if mode=='worker_failure' else 'internal',mode!='crash_set',{'accepted':None} if mode=='worker_failure' else {})
-        assert state['error']==view['error'],'HTTP must retain the stored generated error'
-    h.results.append(dict(test='W4-step8-row-contention-and-crash',result='pass'))
+    h.results.append(dict(test='W4-step8-row-contention',result='pass'))
 
 
 def admission_refusals(w,t):

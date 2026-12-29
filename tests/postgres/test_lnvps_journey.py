@@ -1982,8 +1982,14 @@ COMMIT /* store COMMIT */;
             funded = SimulatedPayer(10_001, read_payable)
             assert funded.pay(op, approval, upstream.invoice) == 'unrecorded'
             assert not funded.payments
+            # PRV-26 (CNF-82): no field of this provider is free. The order names the key that was made for
+            # this create, and the row held that key when the order arrived.
+            bound = []
+            upstream.after_order = lambda: bound.append((str(upstream.attached_key), h.sql(
+                f"SELECT request_summary->>'temporary_key_ids' FROM provisiond.operations WHERE id='{op}'")))
             w.start_engine()
             eventually(lambda: read_payable(op))
+            assert bound == [('1', '["1"]')], bound
             short = SimulatedPayer(9_999, read_payable)
             assert short.pay(op, approval, upstream.invoice) == 'over_cap'
             assert not short.payments

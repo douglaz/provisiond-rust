@@ -107,6 +107,22 @@ async fn main() -> Result<()> {
                 "derive_runway"=>Ok(json!({"funded":engine.as_ref().context("no engine")?.test_derive_runway(arg).await?})),
                 "dispatcher"=> {let e=engine.as_ref().context("no engine")?;dispatcher=Some(Arc::new(provisiond::engine::Dispatcher::load(e).await?));Ok(json!({}))}
                 "reconcile"=> {let e=engine.as_ref().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;reconcile(e,&d).await?;Ok(json!({}))}
+                // OPS-50, CNF-367: one pass of one of the engine's loops.
+                "pass"=> {
+                    let e=engine.as_ref().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;
+                    let settings=provisiond::engine::local_engine_settings()?;
+                    match arg.split_once(' ').unwrap_or((arg,"")) {
+                        ("meter",_)=> {e.meter_machines().await?;}
+                        ("runways",_)=>e.rederive_runways(Duration::ZERO).await?,
+                        ("cancellations",_)=>e.route_cancellations().await?,
+                        ("operations",_)=>e.reconcile_operations(&d).await?,
+                        ("account",account)=>e.sweep_account(&d,account).await?,
+                        ("alarms",_)=>e.reconciliation_alarms(settings.check_holdings,settings.check_age_seconds).await?,
+                        ("rates",_)=>e.read_rates(&settings.rates).await?,
+                        _=>anyhow::bail!("unknown pass"),
+                    }
+                    Ok(json!({}))
+                }
                 "reconcile_start"=> {let e=engine.clone().context("no engine")?;let d=dispatcher.clone().context("no dispatcher")?;pending_reconcile=Some(tokio::spawn(async move {reconcile(&e,&d).await}));Ok(json!({}))}
                 "reconcile_join"=> {pending_reconcile.take().context("no reconciliation")?.await??;Ok(json!({}))}
                 // OPS-51/STO-55 (D-94): one tick of the real offer-listing refresh pass, with a fresh

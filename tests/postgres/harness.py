@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import select
@@ -637,8 +638,23 @@ tcp_keepalives_count = 2
         paths.update(getattr(self,'owned_extra_paths',[]))
         return paths | {self.target, self.archive}
 
+    def tenant_lock_traffic(self):
+        """CNF-217, LDG-69: no transaction that holds a tenant's lock (LDG-35) claims an operation, and with it a
+        machine (OPS-8). A provider call inside any transaction is refused by the component's one permit (CNF-298)."""
+        held,locks,claims,inside=set(),0,0,0
+        for event in self.events:
+            if event['event']!='send_requested':continue
+            query,session=event['query'],event['session']
+            if re.match(r'BEGIN|COMMIT|ROLLBACK(?! TO)',query):held.discard(session)
+            elif '/* LDG-35 */' in query:held.add(session);locks+=1
+            elif query.startswith("UPDATE provisiond.operations SET status='running',claim_number="):
+                claims+=1
+                inside+=session in held
+        self.event('tenant_lock_traffic_observed',tenant_locks=locks,claims=claims,claims_inside=inside)
+        return ['CNF-217: a claim inside a transaction that holds a tenant lock'] if inside else []
+
     def cleanup(self):
-        errors=[]
+        errors=self.tenant_lock_traffic()
         # No fixture statement may outlive its wait into teardown. A worker still launching psql
         # does not hold up server shutdown; it is recorded, and kills its child itself.
         stuck = reap(getattr(self, 'workers', []))

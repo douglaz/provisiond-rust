@@ -28,6 +28,7 @@ CASES.append('w7_lossy_late_poll')
 CASES.extend(['w7_meter_audit_alarms','w7_meter_audit_startup'])
 CASES.append('w7_close_terminated')
 CASES.append('w7_close_outage')
+CASES.append('w7_step8_restore')
 
 def record(w):
     return json.loads(w.h.sql("SELECT COALESCE((SELECT to_jsonb(r) FROM provisiond.recovery_incidents r WHERE closed_at IS NULL),'null'::jsonb)::text"))
@@ -340,6 +341,57 @@ def supersession(w):
     assert all(current_generations[k]==v+1 for k,v in json.loads(generations).items())
     h.event('w7_causal_trace',scenario=w.case,incident=id,predecessor=before,after=record(w),credential_bump_repeated_for_new_event=True)
 
+def restore(w,name):
+    """The history of the backup NAME-backup replaces the current one."""
+    h=w.h
+    h.fence_authority('primary',w);h.stop('standby')
+    retired=h.nodes.pop('primary');h.nodes[name+'-retired-primary']=retired
+    h.retired_authorities.remove('primary');h.retired_authorities.add(name+'-retired-primary')
+    h.nodes[name+'-retired-standby']=h.nodes.pop('standby');h.retired_authorities.add(name+'-retired-standby')
+    restored=h.root/(name+'-restored')
+    shutil.copytree(h.root/(name+'-backup'),restored)
+    h.owned_extra_paths.append(restored)
+    h.configure(restored,h.ports[0])
+    (restored/'postgresql.auto.conf').write_text('')
+    h.nodes['primary']=dict(data=restored,port=h.ports[0]);h.start('primary')
+
+def step8_restore(w):
+    """CNF-358, OPS-15, STO-54/56: in a restored history a create without step 8's column may have been ordered."""
+    h=w.h
+    (h.root/'provider/hold-reconciliation').touch()
+    tenant,_,op=admit(w,'restored-before-step8')
+    hold=w.control/'hold-step-8';hold.touch();w.start_engine()
+    eventually(lambda:any(e.get('event')=='dispatch_step_held' and e.get('operation')==op for e in trace_events(w.engine.log)))
+    h.backup('step8-backup')
+    hold.unlink();w.wait_status(op,'succeeded');w.stop_engine()
+    orders=lambda:[e['path'] for e in w.external()['events'] if e['stage']=='accepted' and e.get('command')==op]
+    ordered=orders();assert len(ordered)==1
+    row=lambda:json.loads(h.sql(f"SELECT jsonb_build_object('status',o.status,'licence',o.about_to_order_at,'error',o.error,'commitment',c.state,'machines',(SELECT count(*) FROM provisiond.machines))::text FROM provisiond.operations o JOIN provisiond.commitments c ON c.id=o.commitment_id WHERE o.id='{op}'"))
+    restore(w,'step8');retained(h,lost=True);bootstrap(w)
+    assert (row()['status'],row()['licence'])==('running',None)
+    id,_=establish(w)
+    incident=record(w)
+    assert incident['lost_window_starts_at'] is incident['loss_end_at'] is None and id in incident['history_evidence_ref'],incident
+    assert {'lower_unknown_reason','upper_unknown_reason'}<=set(incident['history_evidence']),incident
+    def held():
+        assert row()==dict(status='needs_reconciliation',licence=None,error=row()['error'],commitment='open',machines=0) and orders()==ordered,row()
+        assert row()['error']['message']=='interrupted by ordinary restart' and row()['error']['retryable'] is False,row()
+    # The first start on the restored history dies before its startup pass has read the row.
+    operator(w,'prepare');w.quiesced=False
+    gate=h.proxy.arm("FROM provisiond.operations WHERE status='running' ORDER BY id LIMIT 32",'send')
+    w.engine=w.start('engine');connection=gate.wait()
+    w.engine.kill();w.engine.wait(timeout=5);w.stop_engine()
+    h.proxy.close_connection(connection,'startup-pass');gate.release()
+    assert row()['status']=='running'
+    w.start_engine();eventually(lambda:record(w)['steps_completed']==2);held()
+    w.launch_api();eventually(lambda:record(w)['steps_completed']==3)
+    # The freeze has lifted and the record is still open.
+    eventually(lambda:h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents WHERE id='{id}' AND closed_at IS NULL")=='t')
+    w.stop_engine()
+    h.sql(f"UPDATE provisiond.operations SET status='running',request='{{}}',error=NULL,mutation_wait_ended_at=NULL WHERE id='{op}'")
+    w.start_engine();held();w.stop_engine()
+    h.event('w7_causal_trace',scenario=w.case,incident=id,operation=op,after=record(w),row=row())
+
 def lossy(w,widen=False,late=False):
     h=w.h
     # The backup deliberately inherits a completed but still-open predecessor.
@@ -397,16 +449,7 @@ def lossy(w,widen=False,late=False):
     assert h.sql(f"SELECT count(*) FROM provisiond.payments WHERE deposit_id='{destination['id']}'")=='2'
     acknowledged=json.loads(h.sql(f"SELECT jsonb_build_object('operation',(SELECT to_jsonb(o) FROM provisiond.operations o WHERE id='{op}'),'balance',(SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id='{tenant['tenant_id']}' ORDER BY seq DESC LIMIT 1))::text"))
     provider=w.external()['events']
-    h.fence_authority('primary',w);h.stop('standby')
-    retired=h.nodes.pop('primary');h.nodes['lossy-retired-primary']=retired
-    h.retired_authorities.remove('primary');h.retired_authorities.add('lossy-retired-primary')
-    h.nodes['lossy-retired-standby']=h.nodes.pop('standby');h.retired_authorities.add('lossy-retired-standby')
-    restored=h.root/'lossy-restored'
-    shutil.copytree(h.root/'lossy-backup',restored)
-    h.owned_extra_paths.append(restored)
-    h.configure(restored,h.ports[0])
-    (restored/'postgresql.auto.conf').write_text('')
-    h.nodes['primary']=dict(data=restored,port=h.ports[0]);h.start('primary')
+    restore(w,'lossy')
     assert w.status(op)=='queued'
     assert h.sql(f"SELECT state FROM provisiond.machines WHERE id='{residual_machine}'")!='deleted'
     assert h.sql(f"SELECT count(*) FROM provisiond.machines WHERE id='{lost_machine}'")=='0'
@@ -1929,7 +1972,8 @@ def w7(h,case=None,defect=None):
              'w7_markers':markers,'w7_grace':grace,'w7_paused':paused,'w7_close':close_case,'w7_reporting':reporting,'w7_default_hooks':default_hooks,'w7_interruptions':interruptions,'w7_credentials':credentials,'w7_legacy_upgrade':legacy_upgrade,'w7_parent_retirement':parent_retirement,'w7_caller_grace':caller_grace,'w7_coherent_rates':coherent_rates,'w7_attachment_order':attachment_order,'w7_expired_replay':expired_replay,'w7_reporting_progress':reporting_progress,
              'w7_lossy_widened':lambda w:lossy(w,widen=True),'w7_lossy_late_poll':lambda w:lossy(w,late=True),
              'w7_meter_audit_alarms':meter_audit_alarms,'w7_meter_audit_startup':meter_audit_startup,
-             'w7_close_terminated':close_terminated,'w7_close_outage':close_outage}[name](w)
+             'w7_close_terminated':close_terminated,'w7_close_outage':close_outage,
+             'w7_step8_restore':step8_restore}[name](w)
             h.results.append(dict(test=name,result='pass'))
         expected=[case] if case else CASES
         h.event('w7_inventory_complete',required=expected,observed=[r['test'] for r in h.results if r['test'] in CASES])

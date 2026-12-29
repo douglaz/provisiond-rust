@@ -1102,3 +1102,6 @@ def generation_after_lost_record(w):
 from w5_accounting import CASES as ACCOUNTING_CASES
 CASES.extend(ACCOUNTING_CASES)
 SCENARIOS.update(ACCOUNTING_CASES)
+from w5_superseded import CASES as SUPERSEDED_CASES
+CASES.extend(SUPERSEDED_CASES)
+SCENARIOS.update(SUPERSEDED_CASES)

@@ -45,8 +45,8 @@ def engine_profile(h):
     return dict(PROVISIOND_LOCAL_PARAMETERS=str(path))
 
 
-def core_probe(h,defect=None,boundary=None):
-    env=environment(h)
+def core_probe(h,defect=None,boundary=None,**extra):
+    env=dict(environment(h),**extra)
     if boundary: env["STORE_TEST_BOUNDARY"]=boundary
     return Probe(h,defect=defect,program='core-probe',extra_env=env)
 
@@ -592,7 +592,8 @@ def generation(h,defect=None):
     empty_queue(h)
     # Each exposed engine entry invokes the shared generation-first path. Suppress
     # only old lock-session death delivery so its generation check must refuse it.
-    paths=['begin'] if defect else ['begin','admit','payment','claim','defer','settle','verified','license','record_stop']
+    # `w5_superseded` drives the paths that an engine's own loops take (CNF-367).
+    paths=['begin'] if defect else ['begin','defer','record_stop']
     for index,path in enumerate(paths):
         active=enqueue(h,'stale-record','stale-record') if path=='record_stop' else None
         p=core_probe(h,defect);old=p.command('engine_start')['value']
@@ -602,16 +603,11 @@ def generation(h,defect=None):
         marker=len(h.events)
         c=dict(id='00000000-0000-0000-0000-000000000001',tenant='stale',kind='create',number=1)
         if path=='begin': r=p.command('begin',ok=None)
-        elif path=='admit':r=command(p,'admit',request('stale','stale'),ok=None)
-        elif path=='payment':r=command(p,'payment',dict(deposit=c['id'],rail='lightning',reference='stale-payment',amount=1),ok=None)
-        elif path=='claim':r=p.command('claim',ok=None)
         elif path=='defer':
             # OPS-50: defer's process owner exits even with a live unpolled
             # receipt. Observe that exit rather than requiring API delivery.
             p.send('defer_unpolled '+json.dumps(c,separators=(',',':')))
             refused=p.p.wait(timeout=3)==71
-        elif path in ('settle','verified','license'):
-            c['external_id']='stale-external';r=command(p,path,c,ok=None)
         else:
             p.command('record_stop '+active)
             r=p.command('wait_records',ok=None)
