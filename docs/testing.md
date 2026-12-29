@@ -26,6 +26,9 @@ suite:
   without it the journey fails before it starts anything.
 - `/` must have at least 60 GiB free, wherever the harness root lives. With less, the journey refuses
   to start.
+- The selected port allocation must be free. Journeys normally wait for a one-minute load at or
+  below 24. On a capped host designated for busy runs, set `PROVISIOND_HARNESS_ALLOW_BUSY_HOST=1`
+  to start regardless of CPU load. The port, storage and journey deadline checks still apply.
 
 ### Where the harness root lives
 

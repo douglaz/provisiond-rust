@@ -179,7 +179,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--network', type=Path, required=True, help='the folder that `network.py start` was given')
     parser.add_argument('--dir', type=Path, required=True, help='the service\'s own folder; this command makes it')
-    parser.add_argument('--port', type=int, default=25490, help='the first of 3 free ports (default: 25490)')
+    parser.add_argument('--port', type=int, default=25490, help='the first of 3 free ports, or 4 with --lightning-only (default: 25490)')
     parser.add_argument('--lightning-only', action='store_true', help='use the shared gRPC rail and require invitations')
     args = parser.parse_args()
     if not (args.network/'network.json').exists():
