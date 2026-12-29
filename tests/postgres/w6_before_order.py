@@ -8,7 +8,7 @@ import json
 from harness import eventually
 from w5 import events, external, publish_control, reaped, snapshot
 from w6_requests import Sale
-from workflow import ORDER_LICENCE_WRITE
+from workflow import ORDER_LICENCE_WRITE, SSH_KEY
 
 CHANNELS = {'sim-a': dict(offer_is_resource=True, correlator='operation_id'), 'sim-b': dict(offer_is_resource=False, correlator='none')}
 RESTARTED = 'interrupted by ordinary restart'
@@ -35,8 +35,10 @@ class Shop:
         self.controls = []
 
     def buy(self, sale):
-        op = sale.create(f'lot-{next(self.lots)}')['id']
+        op = sale.create(f'lot-{next(self.lots)}', ssh_public_keys=[SSH_KEY + ' person@example.org'])['id']
         held = snapshot(self.w, op)
+        stored = self.w.h.sql(f"SELECT request->>'ssh_public_keys' FROM provisiond.operations WHERE id='{op}'")
+        assert json.loads(stored) == [SSH_KEY], 'CNF-80 (STO-21): a key is stored without its comment'
         assert held['commitment']['state'] == 'open' and len(held['exclusions']) == CHANNELS[sale.account]['offer_is_resource']
         return op
 

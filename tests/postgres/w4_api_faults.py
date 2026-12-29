@@ -83,7 +83,7 @@ def unstorable(w, p):
     from w4_regressions import funded
     tenant = funded(w, 'unstorable')
     bodies = [dict(w.create_body(tenant), hostname='worker\0test'), dict(w.create_body(tenant), labels={'a\0b': 'c'}),
-              dict(w.create_body(tenant), ssh_public_keys=[SSH_KEY+' me\0'])]
+              dict(w.create_body(tenant), ssh_public_keys=[SSH_KEY+'\0'])]
     for i, body in enumerate(bodies):
         error = w.request('POST', '/v1/machines', body, tenant, f'unstorable-{i}', status=400)['error']
         assert (error['kind'], error['retryable']) == ('invalid_request', False), error

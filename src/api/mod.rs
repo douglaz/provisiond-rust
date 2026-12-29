@@ -1029,6 +1029,20 @@ impl State {
         // WIR-3 fingerprints the original body before this field is filled.
         let mut request = v.clone();
         request["provider_account"] = json!(account);
+        // STO-21, CNF-80: a key's comment often names a person or an address, and no order needs it.
+        for key in request["ssh_public_keys"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            let text = key.as_str().unwrap_or_default();
+            *key = json!(
+                text.split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
         tx.rows("UPDATE provisiond.operations SET request=$2::text::jsonb,correlation_id=$3,admitted_sats=$4 WHERE id=$1::text::uuid RETURNING id",&[&id,&request.to_string(),&correlation,&price.reserve]).await?;
         self.ceiling(
             tx,

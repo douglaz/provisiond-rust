@@ -39,7 +39,7 @@ class Sale:
 
     def create(self, offer, status=202, **changes):
         self.number += 1
-        body = dict(self.w.create_body(self.tenant), offer=offer, max_commitment_sats=1000, **changes)
+        body = {**self.w.create_body(self.tenant), 'offer': offer, 'max_commitment_sats': 1000, **changes}
         return self.w.request('POST', '/v1/machines', body, self.tenant, f'sale-{self.account}-{self.number}', status=status)
 
     def refused(self, offer, status, kind, *refusals, **details):

@@ -9166,3 +9166,23 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
 - **An unresolved delete whose machine was read gone ends as applied (PRV-36, CNF-237).** Before, a resolution read that showed the
   machine once more ended it as not applied, although the machine was recorded as gone and its money was released. The
   resolution now takes the recorded absence and its instant. The machine's own record never changed back.
+
+### D-146. What the store may hold about a person
+
+- **Every column is on a reviewed list (STO-21, CNF-80).** `tests/postgres/columns.txt` names each column of the schema, and the migration
+  test fails when one is added. The question to answer for a new column is at the head of that file.
+- **A create's SSH key is stored and sent without its comment.** The comment often is an address such as `name@host`, and no order needs it.
+  The fingerprint of the idempotency key (WIR-3) still covers the body as it was sent.
+- **Text that the caller chooses is not read for its meaning:** the hostname, the labels, the user data and the idempotency key. The
+  specification requires these fields, and the service asks for no personal data in them. The request, with labels and user data, is
+  removed when the operation settles.
+
+### D-147. The engine alarms a standby that confirms nothing
+
+- **One alarm for each stall (OVR-18, STO-7, CNF-296).** When a COMMIT of the engine has waited two seconds for the synchronous standby,
+  the engine writes one alarm line. The next COMMIT that ends closes the stall, so a second stall alarms again. The engine goes on waiting: the
+  commit policy does not change, and nothing is reported as done that the standby has not confirmed.
+- **The threshold is measured where the wait is seen.** The observer of OPS-49 already reads which COMMIT waits in `SyncRep`. Two seconds is far
+  above the time of a normal confirmation and below the time in which a caller gives up. It is no parameter of the specification.
+- **The alarm is no episode in the store,** because a stalled store can confirm no row. The API does not alarm: it shares the store with the engine, and the
+  engine commits at least once in every resolution pass.

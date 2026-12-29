@@ -548,6 +548,11 @@ the next pass, is a new episode with a new `episode_id`.
 | `provider_credential_refused` | The provider refused the credential this account uses (`details.provider_account`). One line for each account configured with it. The engine sends nothing more on them. It is not an episode: each refusal writes its own line, with its own `episode_id`. | [Replace the credential](#replace-a-refused-provider-credential). |
 | `unrecorded_provider_resource` | A complete account pass listed a billable machine that no `machines` row records (`details.provider_account`, `details.external_id`). It is never auto-attached. | Identify the machine at the provider. Attach it to a tenant only as an operator action, or delete it at the provider; the episode clears when a complete pass no longer lists it unrecorded. |
 
+The engine also writes one line with no episode when the store itself waits: "The designated synchronous standby has confirmed no COMMIT for
+2000 ms, and every write waits for it: restore the standby". Requests then hang or time out, and nothing is lost: a caller that repeats its
+request with the same idempotency key gets the first answer. Restore the standby as in [recovery.md](recovery.md). Do not remove it
+from `synchronous_standby_names` to make the writes go on.
+
 ## Metering cadence
 
 The engine charges each machine once every `meter_seconds` of its provider account's descriptor
