@@ -2332,7 +2332,7 @@
           "map_arm": "the order request itself carries the operation id that the row already held",
           "scenario": "step8_acknowledgement",
           "witnesses": [
-            "w4_ack"
+            "W4-step8-acknowledgement"
           ]
         },
         {
@@ -2421,7 +2421,7 @@
           "map_arm": "the repeat after a lost reply changes nothing of the row, and nothing is ordered before it is acknowledged",
           "scenario": "step8_acknowledgement",
           "witnesses": [
-            "w4_ack"
+            "W4-step8-acknowledgement"
           ]
         }
       ]
@@ -2568,7 +2568,7 @@
           "map_arm": "the repeat of the marker write leaves the whole row as it was",
           "scenario": "step8_acknowledgement",
           "witnesses": [
-            "w4_ack"
+            "W4-step8-acknowledgement"
           ]
         },
         {
@@ -2630,7 +2630,9 @@
           "witnesses": [
             "DB-01",
             "DB-01-independent-client-pools",
-            "DB-02"
+            "DB-02-timeout_request",
+            "DB-02-drop_request",
+            "DB-02-cancel_worker"
           ]
         }
       ]
@@ -3499,8 +3501,7 @@
         "DB-03",
         "DB-02-timeout_request",
         "DB-02-drop_request",
-        "DB-02-cancel_worker",
-        "DB-02"
+        "DB-02-cancel_worker"
       ],
       "partial_claims": [
         {
@@ -3509,7 +3510,9 @@
           "witnesses": [
             "DB-01",
             "DB-01-independent-client-pools",
-            "DB-02"
+            "DB-02-timeout_request",
+            "DB-02-drop_request",
+            "DB-02-cancel_worker"
           ]
         },
         {
@@ -9068,28 +9071,28 @@
       "claim_scope": "partial",
       "default_evidence": null,
       "witnesses": [
-        "w4_ack"
+        "W4-step8-acknowledgement"
       ],
       "partial_claims": [
         {
           "id": "CNF-82",
           "map_arm": "the order request itself carries the operation id that the row already held",
           "witnesses": [
-            "w4_ack"
+            "W4-step8-acknowledgement"
           ]
         },
         {
           "id": "CNF-360",
           "map_arm": "the repeat after a lost reply changes nothing of the row, and nothing is ordered before it is acknowledged",
           "witnesses": [
-            "w4_ack"
+            "W4-step8-acknowledgement"
           ]
         },
         {
           "id": "CNF-294",
           "map_arm": "the repeat of the marker write leaves the whole row as it was",
           "witnesses": [
-            "w4_ack"
+            "W4-step8-acknowledgement"
           ]
         }
       ],
@@ -9210,7 +9213,6 @@
           "field": "state",
           "value": "failed",
           "siblings": {
-            "event": "killed_create_observed",
             "account": "sim-a",
             "point": "list"
           }
@@ -9244,7 +9246,6 @@
           "field": "state",
           "value": "failed",
           "siblings": {
-            "event": "killed_create_observed",
             "account": "sim-a",
             "point": "validated"
           }
@@ -9254,7 +9255,6 @@
           "field": "state",
           "value": "failed",
           "siblings": {
-            "event": "killed_create_observed",
             "account": "sim-a",
             "point": "write"
           }
@@ -9264,7 +9264,6 @@
           "field": "state",
           "value": "failed",
           "siblings": {
-            "event": "killed_create_observed",
             "account": "sim-b",
             "point": "list"
           }
@@ -9274,7 +9273,6 @@
           "field": "state",
           "value": "failed",
           "siblings": {
-            "event": "killed_create_observed",
             "account": "sim-b",
             "point": "validated"
           }
@@ -9284,7 +9282,6 @@
           "field": "state",
           "value": "failed",
           "siblings": {
-            "event": "killed_create_observed",
             "account": "sim-b",
             "point": "write"
           }
@@ -9809,7 +9806,6 @@
           "field": "state",
           "value": "failed",
           "siblings": {
-            "event": "accepted_record_validation_observed",
             "category": "offer",
             "corruption": "strategies",
             "reason": "incomplete_record"
@@ -9820,7 +9816,6 @@
           "field": "state",
           "value": "failed",
           "siblings": {
-            "event": "accepted_record_validation_observed",
             "category": "offer",
             "corruption": "missing_bound",
             "reason": "incomplete_record"
@@ -9831,7 +9826,6 @@
           "field": "state",
           "value": "failed",
           "siblings": {
-            "event": "accepted_record_validation_observed",
             "category": "offer",
             "corruption": "null_bound",
             "reason": "incomplete_record"
@@ -9842,7 +9836,6 @@
           "field": "state",
           "value": "failed",
           "siblings": {
-            "event": "accepted_record_validation_observed",
             "category": "offer",
             "corruption": "wrong_bound",
             "reason": "incomplete_record"
@@ -9853,7 +9846,6 @@
           "field": "state",
           "value": "failed",
           "siblings": {
-            "event": "accepted_record_validation_observed",
             "category": "offer",
             "corruption": "period",
             "reason": "incomplete_record"

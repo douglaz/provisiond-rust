@@ -62,9 +62,12 @@ FIFTH_BATCH = {f"CNF-{n}" for n in (
     1, 2, 8, 10, 11, 14, 15, 19, 23, 27, 78, 79, 85, 86, 90, 91, 97, 125, 130, 155, 166, 169, 174, 176, 179, 189, 197,
     237, 242, 247, 274, 286, 292, 324, 325, 343,
 )}
+SIXTH_BATCH = {f"CNF-{n}" for n in (
+    18, 55, 56, 70, 80, 82, 144, 149, 188, 191, 217, 220, 284, 290, 294, 296, 298, 358, 360, 361, 367, 371, 373,
+)}
 ADDED_WHOLE = {"CNF-377", "CNF-390"}  # added since the sort
 PRICE_AND_CHECK_AGES = {"CNF-139"} | ADDED_WHOLE
-SCENARIO_COUNT = 116
+SCENARIO_COUNT = 131
 REPORT_FILES = {CANARY: "canary-drill-report.json", RESTART: "restart-journey-report.json"}
 
 
@@ -611,12 +614,12 @@ class RealRepository(unittest.TestCase):
         compiled = ec.compile_evidence(repo_root=ROOT)
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
-            "owner_gated_overlap_with_required_first": 0, "demonstrated": 125, "partial": 73, "partial_named": 38,
-            "partial_cited": 35, "unrecorded": 6, "added_since_sort_total": 13, "added_since_sort_demonstrated": 2,
+            "owner_gated_overlap_with_required_first": 0, "demonstrated": 148, "partial": 53, "partial_named": 38,
+            "partial_cited": 15, "unrecorded": 3, "added_since_sort_total": 13, "added_since_sort_demonstrated": 2,
             "added_since_sort_partial": 9, "added_since_sort_unrecorded": 2,
         })
         self.assertEqual(compiled["counts"], {
-            **compiled["documented_counts"], "demonstrated": 0, "partial": 198, "partial_named": 163,
+            **compiled["documented_counts"], "demonstrated": 0, "partial": 201, "partial_named": 186,
             "added_since_sort_demonstrated": 0, "added_since_sort_partial": 11,
         })
         self.assertEqual(compiled["excluded_multi_account_items"], ["CNF-383", "CNF-384"])
@@ -629,7 +632,7 @@ class RealRepository(unittest.TestCase):
         for cid, arm in (("CNF-299", "w5_retained_checkouts"), ("CNF-365", "w5_connection_check"),
                          ("CNF-367", "w5_generation_record")):
             row = ec.map_row(cid, arm, universe, "test")
-            self.assertEqual((row.status, row.linked, "../evidence/" in row.text), ("demonstrated", True, False))
+            self.assertEqual((row.status, row.linked, "../evidence/" in row.text), ("demonstrated", True, cid == "CNF-367"))
 
     def test_cnf_389_is_known_and_claimed_on_its_seven_arms(self) -> None:
         compiled = ec.compile_evidence(repo_root=ROOT)
@@ -681,7 +684,9 @@ class RealRepository(unittest.TestCase):
         rows = {name: ec.map_row("CNF-298", arm, universe, "test") for name, (_, arm) in RepoCase.WHOLE_ARMS.items()}
         witnesses = {ISOLATION: "ENG-08", OVERLOAD: "W4-overload-new-and-lost-reply-old-key", EPISODES: "w6_episodes"}
         for name, row in rows.items():
-            self.assertEqual({w for w, test in witnesses.items() if ec.row_names(row, test, ROOT)}, {name})
+            self.assertEqual({w for w, test in witnesses.items() if ec.row_names(row, test, ROOT)},
+                             # The row of W6 links the core run too, so a witness of another row must stay refused there.
+                             {ISOLATION, name} if name == EPISODES else {name})
 
     def test_a_witness_of_another_command_is_not_found(self) -> None:
         def names(command: str) -> set:
@@ -709,7 +714,7 @@ class RealRepository(unittest.TestCase):
         self.assertEqual(set(scenarios.whole_items),
                          FIRST_BATCH | SECOND_BATCH | THIRD_BATCH | FORWARD_STRESS | PERIODIC_METERING | FOURTH_BATCH |
                          RATE_WINDOW | CREDENTIAL_BOUNDARY | COVER_AND_OFFERS | REGTEST_DEPOSITS |
-                         PRICE_AND_CHECK_AGES | FIFTH_BATCH)
+                         PRICE_AND_CHECK_AGES | FIFTH_BATCH | SIXTH_BATCH)
         self.assertEqual({s.lifecycle_class for s in scenarios.values()}, set(ec.APPROVED_LIFECYCLE_CLASSES))
 
 
@@ -784,7 +789,7 @@ class ClaimBinding(RepoCase):
         self.edit_catalog(whole_items=[{"id": "CNF-298", "arms": arms}])
         self.head = commit(self.root)
         manifest = self.manifest({"scenario_id": ISOLATION, "evidence_path": self.write("x.json", {})})
-        self.assertIn("claims it on line 56", self.refused("invalid_claim", self.compile, manifest))
+        self.assertIn("claims it on line 55", self.refused("invalid_claim", self.compile, manifest))
         for mode in ("check", "compile", "regenerate"):
             status, out, err = self.cli(mode, "--manifest", manifest)
             self.assertEqual((status, out, "error[invalid_claim]" in err), (1, "", True), err)
@@ -797,7 +802,7 @@ class ClaimBinding(RepoCase):
             {**c, "witnesses": ["ENG-08"]} if c["id"] == "CNF-298" else c for c in overload["partial_claims"]])
         self.edit_catalog(whole_items=[
             {"id": "CNF-298", "arms": [whole[0], {**whole[1], "witnesses": ["ENG-08"]}, whole[2]]}])
-        self.assertIn("'ENG-08' serves lines 56 and 221", self.refused("duplicate_claim", self.compile))
+        self.assertIn("'ENG-08' serves lines 55 and 220", self.refused("duplicate_claim", self.compile))
         # A witness that neither the row nor its evidence names does not match the row, even used once.
         self.edit_catalog(whole_items=[{"id": "CNF-298", "arms": [{**whole[1], "witnesses": ["ENG-08"]}]}])
         self.assertIn("names 'ENG-08'", self.refused("map_mismatch", self.compile))
@@ -835,7 +840,7 @@ class ClaimBinding(RepoCase):
         text = path.read_text()
         row = next(line for line in text.split("\n") if line.startswith("| CNF-298 "))
         for changed in (row.removesuffix("demonstrated |") + "partial |",
-                        re.sub(r"\[W3 core\]\([^)]*\)", "W3 core", row)):
+                        re.sub(r"\]\(\.\./evidence/[^)]*\)", "]", row)):
             self.assertNotEqual(changed, row)
             path.write_text(text.replace(row, changed))
             self.assertIn("not demonstrated with linked evidence", self.refused("map_mismatch", self.compile))
@@ -1003,7 +1008,7 @@ class RunValidation(RepoCase):
         data = self.artifact()
         for change in ({"kind": "unittest log"}, {"sha256": "0" * 63}, {"result": "fail"}, {"exit_status": None},
                        {"clean_tree": False}, {"implementation_commit": OTHER}, {"specification_commit": OTHER},
-                       {"records": 2}, {"path": f"evidence/runs/{ISOLATION}.json"}):
+                       {"records": 3}, {"path": f"evidence/runs/{ISOLATION}.json"}):
             with self.subTest(change):
                 self.refused_artifact("invalid_raw_record", raw_record=self.raw_record(ISOLATION, data, **change))
         self.refused_artifact("invalid_schema", raw_record={"kind": "harness manifest"})
@@ -1703,7 +1708,7 @@ class Accounting(RepoCase):
                  f"a recorded run shows some of it | {named - 1} |"),
                 (ec.OPEN_ITEMS, "the map says that of\nnone.", "the map says that of\n2."),
                 (ec.OPEN_ITEMS, "## The 204 required first", "## The 205 required first"),
-                (ec.OPEN_ITEMS, "CNF-16, CNF-20, CNF-54,", "CNF-16, CNF-20,")):
+                (ec.OPEN_ITEMS, "CNF-152, CNF-171, CNF-344.", "CNF-152, CNF-171.")):
             with self.subTest(new):
                 text = (self.root / name).read_text()
                 edit(self.root / name, old, new)
@@ -1725,8 +1730,8 @@ class Accounting(RepoCase):
                 ("That leaves 204 to be", "That leaves 213 to be", "count_mismatch"),
                 ("\n49 that may wait", "\n40 that may wait", "count_mismatch"),
                 # A waiting item cannot also be required, and a split one must be.
-                ("CNF-16, CNF-20, CNF-54,", "CNF-16, CNF-65, CNF-54,", "duplicate_cnf"),
-                ("CNF-16, CNF-20, CNF-54,", "CNF-9999, CNF-20, CNF-54,", "status_drift"),
+                ("CNF-152, CNF-171, CNF-344.", "CNF-152, CNF-65, CNF-344.", "duplicate_cnf"),
+                ("CNF-16, CNF-18,", "CNF-9999, CNF-18,", "status_drift"),
                 (row["CNF-16"], row["CNF-16"].replace("CNF-16]", "CNF-65]"), "duplicate_cnf"),
                 (row["CNF-16"], row["CNF-16"].replace("The rescue password", ""), "parse_error")):
             with self.subTest(new=new, code=code):
@@ -1739,10 +1744,10 @@ class Accounting(RepoCase):
         text = open_items.read_text()
         # CNF-29 is promoted to named and CNF-55 is demoted to cited-only in this fixture.
         edit(open_items, "CNF-55, CNF-56,", "CNF-29, CNF-56,")
-        edit(open_items, "\nCNF-29, CNF-34,", "\nCNF-55, CNF-34,")
+        edit(open_items, "\nCNF-29, CNF-63,", "\nCNF-55, CNF-63,")
         self.assertIn("CNF-29:", self.refused("status_drift", self.compile))
         open_items.write_text(text)
-        edit(open_items, "\nCNF-29, CNF-34,", "\nCNF-56, CNF-34,")
+        edit(open_items, "\nCNF-29, CNF-63,", "\nCNF-56, CNF-63,")
         self.refused("duplicate_cnf", self.compile)
         open_items.write_text(text)
         # The state in the map is the map's: a run cannot change it.
@@ -1778,29 +1783,29 @@ class Accounting(RepoCase):
 
     def test_check_refuses_a_demonstrated_row_without_evidence(self) -> None:
         status, out, err = self.cli("check")
-        self.assertEqual((status, out, err.count("error[unlinked_demonstrated]")), (1, "", 2), err)
-        self.assertIn("'CNF-55 (stop lever arms)'", err)
+        self.assertEqual((status, out, err.count("error[unlinked_demonstrated]")), (1, "", 1), err)
+        self.assertIn("'STO-56; selected CNF-295'", err)
         status, out, _ = self.check()
-        self.assertEqual((status, out.count("tolerated: "), "check: pass" in out), (0, 2, True))
+        self.assertEqual((status, out.count("tolerated: "), "check: pass" in out), (0, 1, True))
         # The option tolerates the known rows only.
         path = self.root / ec.CONFORMANCE_MAP
         text = path.read_text()
         row = next(line for line in text.split("\n") if line.startswith("| CNF-298 "))
-        path.write_text(text.replace(row, re.sub(r"\[W3 core\]\([^)]*\)", "W3 core", row)))
+        path.write_text(text.replace(row, re.sub(r"\]\(\.\./evidence/[^)]*\)", "]", row)))
         status, _, err = self.check()
         self.assertEqual((status, err.count("error[")), (1, 1), err)
         self.assertIn("'CNF-298' is demonstrated, but links no evidence file", err)
         # A second row with the first cell of a tolerated one is a new finding: a copy, or one that says something else.
-        known = next(line for line in text.split("\n") if line.startswith("| CNF-55 (stop lever arms) |"))
+        known = next(line for line in text.split("\n") if line.startswith("| STO-56; selected CNF-295 |"))
         cells = known.strip("| ").split(" | ")
         other = "| " + " | ".join([cells[0], *cells[1:3], "another arm, never recorded", *cells[4:]]) + " |"
         third = other.replace("another arm", "a third arm")
         for added, count in ((other, 1), (f"{other}\n{third}", 2)):
             path.write_text(text.replace(known, f"{known}\n{added}"))
-            self.assertEqual(self.cli("check")[2].count("error[unlinked_demonstrated]"), 2 + count)
+            self.assertEqual(self.cli("check")[2].count("error[unlinked_demonstrated]"), 1 + count)
             status, out, err = self.check()
             self.assertEqual((status, out, err.count("error[unlinked_demonstrated]")), (1, "", count), err)
-            self.assertIn("'CNF-55 (stop lever arms)' is demonstrated, but links no evidence file", err)
+            self.assertIn("'STO-56; selected CNF-295' is demonstrated, but links no evidence file", err)
         # A copy also makes the catalog's claim on that row ambiguous.
         path.write_text(text.replace(known, f"{known}\n{known}"))
         self.assertEqual(self.check()[2].count("error[map_mismatch]"), 1)
@@ -1810,14 +1815,14 @@ class Accounting(RepoCase):
         path.write_text(text.replace(known, other))
         self.assertEqual(self.check()[2].count("error["), 1)
         sample = next(line for line in text.splitlines() if line.startswith("| CNF-22 |"))
-        ranged = sample.replace("| CNF-22 |", "| CNF-63–64/69 |", 1)
+        ranged = sample.replace("| CNF-22 |", "| CNF-63–64/175 |", 1)
         path.write_text(f"{text.rstrip()}\n{ranged}\n{ranged}\n")
         self.assertEqual(self.check()[2].count("error[status_drift]"), 3)
         path.write_text(text)
         # So does a table whose closing sentence no longer links the evidence.
         path.write_text(text)
         edit(path, "Each demonstrated row above references [final W5](../evidence/w5/final-w5.json).", "Final W5.")
-        self.assertEqual(self.check()[2].count("error[unlinked_demonstrated]"), 3)
+        self.assertEqual(self.check()[2].count("error[unlinked_demonstrated]"), 2)
         path.write_text(text)
         (self.root / "evidence/w5/final-w5.json").unlink()
         self.refused("missing_file", self.compile)
@@ -1836,13 +1841,13 @@ class Accounting(RepoCase):
         path = self.root / ec.CONFORMANCE_MAP
         original = path.read_text()
         sample = next(line for line in original.splitlines() if line.startswith("| CNF-22 |"))
-        ranged = sample.replace("| CNF-22 |", "| CNF-63–64/69 |", 1)
+        ranged = sample.replace("| CNF-22 |", "| CNF-63–64/175 |", 1)
         path.write_text(f"{original.rstrip()}\n{ranged}\n")
         universe = ec.load_universe(self.root)
-        for cid in ("CNF-63", "CNF-64", "CNF-69"):
-            self.assertEqual(universe.rows_for(cid)[-1].requirement, "CNF-63–64/69")
+        for cid in ("CNF-63", "CNF-64", "CNF-175"):
+            self.assertEqual(universe.rows_for(cid)[-1].requirement, "CNF-63–64/175")
         self.assertEqual({finding.subject for finding in universe.map_drift},
-                         ec.EXISTING_MAP_DRIFT.keys() | {"CNF-63", "CNF-64", "CNF-69"})
+                         ec.EXISTING_MAP_DRIFT.keys() | {"CNF-63", "CNF-64", "CNF-175"})
 
     def test_malformed_map_status_and_broken_evidence_link_are_refused(self) -> None:
         path = self.root / ec.CONFORMANCE_MAP
@@ -2457,17 +2462,17 @@ class RecordedRuns(RepoCase):
             with self.subTest("whole validator, alone", state=state):
                 self.refused_raw("failed_verdict", ISOLATION, raw({"observed": {**check, "operation_status": state}}))
         # A record of the run's own scenarios follows the same rule, beside its verdict and in no other field.
-        witness = run["scenarios"][0]
+        witness, *others = run["scenarios"]
         self.assertEqual(witness["result"], "pass")
         for state in ("succeeded", "failed"):
             with self.subTest("scenarios", state=state):
-                self.compile_raw(ISOLATION, raw({"scenarios": [{**witness, "operation_status": state}]}))
+                self.compile_raw(ISOLATION, raw({"scenarios": [{**witness, "operation_status": state}, *others]}))
         for field in (*({"operation_status": state} for state in (
                 "pass", "ok", "pending", "queued", None, " SUCCEEDED ", "SUCCEEDED", "Failed", "failed ", "", False,
                 True, 0, ["failed"], {}, {"result": "pass"})), {"Operation-Status": "pass"},
                 {"operation_status": "failed", "cleanup_status": "failed"}):
             with self.subTest("scenarios", field=field):
-                self.refused_raw("failed_verdict", ISOLATION, raw({"scenarios": [{**witness, **field}]}))
+                self.refused_raw("failed_verdict", ISOLATION, raw({"scenarios": [{**witness, **field}, *others]}))
         # So does the manifest itself, except that its own operation may not have failed.
         self.records_of(ISOLATION, raw({"operation_status": "succeeded"}))
         for state in ("pass", "pending", None, "SUCCEEDED"):
@@ -2882,7 +2887,7 @@ class RecordedRuns(RepoCase):
         declared = {name: replies for name, replies in declared.items() if replies}
         self.assertEqual({name: len(replies) for name, replies in declared.items()}, {
             COMMITS: 2, CHECKS: 8, MESSAGE: 2, "startup_generation_fence": 11, "startup_lock_loss": 5, ISOLATION: 2,
-            "single_row_claim_race": 4, "meter_edges": 1, "create_interruptions": 2})
+            "single_row_claim_race": 4, "meter_edges": 1, "create_interruptions": 6})
         # Each fragment comes from the product, its dependencies or PostgreSQL.
         source = "".join(path.read_text() for folder in ("src/store", "src/engine", "src/ledger", "src/engine.rs") for path in (
             sorted((ROOT / folder).glob("*.rs")) or [ROOT / folder]))
@@ -3454,10 +3459,10 @@ class Regeneration(RepoCase):
         gate = self.docs()[ec.LAUNCH_GATE]
         # One open item gets a claim too: the map names it as implemented, and a run shows an arm.
         path = self.root / ec.CONFORMANCE_MAP
-        edit(path, "| CNF-310 (subset) |", "| CNF-20, CNF-310 (subset) |")
+        edit(path, "| CNF-310 (subset) |", "| CNF-344, CNF-310 (subset) |")
         scenario = self.scenario(BILLING)
         claim = next(c for c in scenario["partial_claims"] if c["id"] == "CNF-310")
-        self.edit_scenario(BILLING, partial_claims=[*scenario["partial_claims"], {**claim, "id": "CNF-20"}])
+        self.edit_scenario(BILLING, partial_claims=[*scenario["partial_claims"], {**claim, "id": "CNF-344"}])
         self.head = commit(self.root)
         manifest = self.manifest(self.entry(BILLING))
         status, _, err = self.cli("regenerate", "--manifest", manifest, "--check")
@@ -3478,8 +3483,8 @@ class Regeneration(RepoCase):
         self.assertEqual(after[ec.LAUNCH_GATE], gate)
         for options in ({"manifest": manifest}, {}):
             compiled = self.compile(**options)
-            self.assertTrue({"CNF-20", "CNF-310"} <= set(compiled["required_first"]["partial_named"]))
-            self.assertFalse({"CNF-20", "CNF-310"} & {
+            self.assertTrue({"CNF-344", "CNF-310"} <= set(compiled["required_first"]["partial_named"]))
+            self.assertFalse({"CNF-344", "CNF-310"} & {
                 *compiled["required_first"]["partial_cited"], *compiled["required_first"]["unrecorded"]})
             self.assertIn("CNF-385", compiled["added_since_sort"]["partial"])
             self.assertEqual(compiled["counts"], compiled["documented_counts"])

@@ -1071,7 +1071,6 @@ GATE_CONDITION_RE = re.compile(
 # repaired entry must be deleted here.
 EXISTING_MAP_DRIFT = {
     "STO-56; selected CNF-295": "4fd984061fe1be32e7455ac6ee9c5dd3e231ef790ef7cec000e02a2418b6e203",
-    "CNF-55 (stop lever arms)": "c093159c63ebdf554be225d928956c1ee05b934f5dabb41e0fa52158970daff8",
 }
 RANK = {"unrecorded": 0, "partial_cited": 1, "partial": 2, "partial_named": 2, "demonstrated": 3}
 

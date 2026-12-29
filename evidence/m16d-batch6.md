@@ -26,7 +26,7 @@ Stage served is M16d of P1. The clause tables refer to the
 
 | Clause | Witness |
 |---|---|
-| The operation id where a free field exists | `w4_ack` compares the correlator of the received `/order` request with the row as it was before the order |
+| The operation id where a free field exists | `W4-step8-acknowledgement` compares the correlator of the received `/order` request with the row as it was before the order |
 | Otherwise the artifact of the operation | The hosted provider has no free field. `test_internal_pilot_payer_stop_and_cleanup` reads the row while the provider handles the order: it holds the registration of the key that the order names. |
 | In the request that changes something, not in a later one | Both compare the received request, not a listing |
 
@@ -71,7 +71,7 @@ Stage served is M16d of P1. The clause tables refer to the
 
 | Clause | Witness |
 |---|---|
-| The reply of the commit is lost | `w4_ack`: no key and no order before the repeat, and the whole row is the same after it |
+| The reply of the commit is lost | `W4-step8-acknowledgement`: no key and no order before the repeat, and the whole row is the same after it |
 | Another status, and another claim number | `w6_step8_guards`: no marker, no step 9, and the worker ends with the row as it was |
 | The account changes after step 1: `credentials_rejected`, `account_unreachable`, `terminated`, on each channel | The same case: `failed`, `conflict` with `state` and retryable, or `account_terminated` and not retryable, on both views. The commitment is released, no marker is stored, and there is no key and no order. |
 | Killed between the two halves of a restart's settlement | Neither is there. The next start commits both. |
@@ -139,7 +139,7 @@ Stage served is M16d of P1. The clause tables refer to the
 | Clause | Witness |
 |---|---|
 | The reply of a settled-state write is lost | `ENG-06`: the repeat reports its one row, `revision` and `updated_at` stay, the money is posted once, and the worker goes on. `ENG-04` repeats the settlement and compares the same columns. |
-| The reply of a marker write is lost | `w4_ack`: the whole row is the same after the repeat, and the create goes on to one order |
+| The reply of a marker write is lost | `W4-step8-acknowledgement`: the whole row is the same after the repeat, and the create goes on to one order |
 | The reply of a defer is lost | `defer-reply-and-settlement-timeout`: the repeat affects no row, and the same worker claims the next work |
 | A server-side `statement_timeout` | The same case: the first try is cancelled by the server, and the one repeat finds the row `running` and settles it |
 | The store refuses past the bound | `store-retry-lock-timeout-exhaustion` and `w5_accounting_failure_run`: one alarmed exit that is not zero, and no second provider call. The restart classifies the row. |
@@ -158,7 +158,7 @@ Stage served is M16d of P1. The clause tables refer to the
 | An engine write and an API write both wait in `SyncRep` | `w5_retained_checkouts`: both backends are in that wait at once |
 | The alarm | The engine writes one line for each stall and goes on waiting. There was none until this batch ([D-147](../docs/decisions.md)). |
 | A contending engine write | The charge of the meter waits for a tenant whose create waits for the standby. It is repeated whole, and the engine exits with an alarm at the bound. |
-| Every write checkout waits, and the callers disconnect | `w5_retained_checkouts` with a write budget of one: the backend and the checkout stay, a further write is `overloaded`, and a read succeeds. `DB-02` shows the same of the store library. |
+| Every write checkout waits, and the callers disconnect | `w5_retained_checkouts` with a write budget of one: the backend and the checkout stay, a further write is `overloaded`, and a read succeeds. The three `DB-02` records of `commit_lifecycle` show the same of the store library. |
 | The funding request is sent again after the recovery | The same deposit and the same payment hash |
 | The rail replays its settlement | Seen again after a restart of the API, and credited once |
 | `synchronous_commit` on a fresh connection | [CNF-56](#cnf-56) |
