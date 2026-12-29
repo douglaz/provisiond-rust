@@ -554,6 +554,9 @@ def workflow(h,case=None,defect=None):
         if case=='w4_redaction':
             error_redaction(w)
             return
+        if case=='w4_ceilings':
+            ceiling_restart(w)
+            return
         if case=='w4_record':
             admission_field_repetition(w)
             return
@@ -1226,19 +1229,39 @@ def lost_ack_refusals(w):
 
 
 def ceiling_restart(w):
-    h=w.h;t=w.enrol();w.fund(t,'ceiling-restart');w.stop_engine()
-    parameters=dict(PARAMETERS,created_limit=1,ceiling_seconds=86400)
+    """CNF-69, SEC-39, API-7 step 5c: a caller that acknowledges everything stops at its creation and destruction ceilings."""
+    from w4_regressions import funded
+    from w6 import deletion,external
+    h=w.h;t=funded(w,'ceiling-restart',120);w.stop_engine()
+    parameters=dict(PARAMETERS,created_limit=2,destroyed_limit=1,ceiling_seconds=86400)
     w.restart_api(parameters)
+    used=lambda ceiling:h.sql(f"SELECT used FROM provisiond.ceiling_counters WHERE principal='{t['tenant_id']}' AND ceiling='{ceiling}'")
+    written=lambda:h.sql(f"SELECT (SELECT count(*) FROM provisiond.operations)||':'||(SELECT sum(reserved_sats) FROM provisiond.commitments)||':'||(SELECT count(*) FROM provisiond.idempotency_records WHERE scope_id='{t['tenant_id']}')")
+    def refused(path,body,key,ceiling,limit):
+        before=written();error=w.request('POST',path,body,t,key,status=429)['error']
+        assert error['kind']=='ceiling_exceeded' and error['details'].pop('retry_after_ms')>0,error
+        assert error['details']==dict(ceiling=ceiling,limit=limit,interval_seconds=86400) and written()==before,error
     body=w.create_body(t);op=w.request('POST','/v1/machines',body,t,'ceiling-first-key',status=202)['id']
     assert w.request('POST','/v1/machines',body,t,'ceiling-first-key',status=202)['id']==op
-    error=w.request('POST','/v1/machines',body,t,'ceiling-second-key',status=429)['error']
-    assert error['kind']=='ceiling_exceeded' and error['details']['ceiling']=='machines_created'
+    w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]});w.start_engine();w.wait_status(op,'succeeded')
+    # The second create is at the provider while the first machine goes, which spends the only destruction.
+    hold=h.root/'provider/hold-after-create';hold.touch()
+    late=w.request('POST','/v1/machines',body,t,'ceiling-late-key',status=202)['id']
+    eventually(lambda:any(e['stage']=='resource_created' for e in external(w,late)))
+    for n in range(3):refused('/v1/machines',body,f'ceiling-over-{n}','machines_created',2)
+    machine=h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{op}'")
+    gone=deletion(w,t,machine,'ceiling-delete')
     w.restart_api(parameters)
-    assert w.request('POST','/v1/machines',body,t,'ceiling-second-key',status=429)['error']['kind']=='ceiling_exceeded'
-    assert h.sql(f"SELECT used FROM provisiond.ceiling_counters WHERE principal='{t['tenant_id']}' AND ceiling='machines_created'")=='1'
-    assert h.sql(f"SELECT count(*) FROM provisiond.idempotency_records WHERE scope_id='{t['tenant_id']}' AND key='ceiling-second-key'")=='0'
-    w.provider_control(offers={'sim-a':[w.offer],'sim-b':[w.offer]});w.start_engine();w.wait_status(op,'succeeded');w.stop_engine();w.restart_api()
-    h.event('durable_ceiling_observed',used=1,limit=1,interval_seconds=86400,replays_spend_slot=False,retained_across_restart=True)
+    assert deletion(w,t,machine,'ceiling-delete')==gone,'a replay returns its stored result'
+    refused('/v1/machines',body,'ceiling-over-0','machines_created',2)
+    for n in range(3):refused(f'/v1/machines/{machine}/actions/delete',dict(acknowledge_destruction=True),f'ceiling-delete-over-{n}','machines_destroyed',1)
+    # OPS-39: the system's own cancellation of what the tenant left is not its destruction.
+    h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{t['tenant_id']}'")
+    hold.unlink();w.wait_status(late,'succeeded')
+    cancelled=eventually(lambda:h.sql(f"SELECT id FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}' AND kind='delete' AND requested_by='system'"))
+    w.wait_status(cancelled,'succeeded');w.stop_engine();w.restart_api()
+    assert (used('machines_created'),used('machines_destroyed'))==('2','1')
+    h.event('durable_ceiling_observed',created=2,destroyed=1,interval_seconds=86400,replays_spend_slot=False,retained_across_restart=True)
     h.results.append(dict(test='W4-durable-ceiling-restart',result='pass'))
 
 

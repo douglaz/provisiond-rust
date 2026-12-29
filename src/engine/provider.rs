@@ -177,7 +177,7 @@ pub(in crate::engine) async fn record_stop(
         &[&accounts, &refused_at.to_rfc3339()],
     )
     .await?;
-    Ok(())
+    tx.carry_exposure(accounts).await
 }
 
 pub(in crate::engine) fn refusal_alarm(component: &str, account: &str) {

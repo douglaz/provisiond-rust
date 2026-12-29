@@ -9195,3 +9195,13 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
 - **A tenant whose only account stopped being healthy gets a second one.** The first assignment stays, because its machines are still there. The operator's
   re-assignment of API-62 is not built.
 - One pass assigns at most 32 tenants, and the next one goes on.
+
+### D-149. What the operator carries on a lost account is a record of its own
+
+- **One record for each open commitment (SEC-46, LDG-66, STO-37, CNF-188).** When an account is recorded `account_unreachable` or
+  `credentials_rejected`, by the operator, by a refusal that the driver saw or by recovery, the same transaction writes an
+  `operator_deficiencies` row with the cause `account_loss` for each commitment that is open on the account. The commitment stays open.
+- **The amount is the reservation in the provider's currency,** at the rate in force, or at the accepted rate where there is none. The row
+  then has no rate, as LDG-66 asks. The specification names no amount. A reservation covers the operator's margin too, so the amount is an upper bound.
+- **The record is history and enters no sum.** No tenant's balance changes, and LDG-75 excludes the cause from the accrual. A second loss of the
+  account adds no row for the same commitment, and `healthy` or `terminated` removes none.

@@ -26,7 +26,7 @@ class Sale:
         self.account, self.number = self.tenant['account'], 0
 
     def declare(self, *capabilities, **changes):
-        change = json.dumps(dict(changes, capabilities=[*capabilities, *COMMON]))
+        change = json.dumps(dict(dict(capabilities=[*capabilities, *COMMON]), **changes))
         self.w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{change}' WHERE account='{self.account}'")
         self.w.restart_api()
 
@@ -110,6 +110,11 @@ def offer_kinds(w):
     # The present declaration has bare_metal alone. The other create meets it at its claim, by the kind it kept.
     assert sale.claimed(admitted['virtual'], 'failed', 'unsupported', beside=[admitted['bare_metal']], **missing('virtual')) == []
     assert [e['stage'] for e in external(w, admitted['bare_metal'])].count('accepted') == 1
+    # CNF-20, PRV-2: a deletion that the account does not declare is no operation either. The machine is still read.
+    machine = snapshot(w, admitted['bare_metal'])['machines'][0]['id']
+    sale.declare(capabilities=['list_offers'])
+    error = w.request('POST', f'/v1/machines/{machine}/actions/delete', dict(acknowledge_destruction=True), sale.tenant, 'offer-kinds-delete', status=501)['error']
+    assert error['kind'] == 'unsupported' and w.request('GET', f'/v1/machines/{machine}', tenant=sale.tenant)['id'] == machine, error
 
     # An offer that no listing has: no capability is guessed, not even with neither declared.
     for declared in ((), ('provision_virtual', 'provision_bare_metal')):

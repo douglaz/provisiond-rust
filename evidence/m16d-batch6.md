@@ -223,3 +223,115 @@ Stage served is M16d of P1. The clause tables refer to the
 | Killed after `healthy` was recorded and before the assignment | The engine is held at the start of its pass, both accounts are recorded, and it is killed. Nothing is assigned. The next start assigns each waiting tenant, and nothing tells it to. |
 | Successive tenants are spread | After each assignment the two accounts differ by one tenant at most, and so after the late ones |
 | An account that is no longer healthy | Its tenants get the other one |
+
+## CNF-188
+
+| Clause | Witness |
+|---|---|
+| `account_unreachable` leaves the commitments open | `test_only_the_accounts_own_creates_wait`: the commitment of a delivered machine stays open |
+| `credentials_rejected` leaves them open | `test_kill_after_the_payment_evidence`: the hosted provider refuses the credential while a paid order waits, and the order keeps its commitment |
+| The carried exposure is an operator deficiency | Both tests read one `account_loss` record for each open commitment, with its subject, amount, currency and rate. A second loss adds none. The ledger is the same before and after. |
+| Only a confirmed termination closes them | `test_only_the_accounts_own_creates_wait`: `terminated` closes each open commitment and reports their number |
+| A create that is claimed meanwhile | It was admitted on a healthy account, and the first pass had completed. After the status it is claimed once, fails without a request and releases its own commitment. |
+| The separate run with the pass held | A listing that fails holds the pass. The create is the oldest available operation, and a delete behind it is claimed. The create is still `queued` with claim number zero, and its commitment is open. |
+| Against `SEC-46` itself | Each row of its table is one step here: `healthy` before the loss and after it, the two states that retain, and `terminated` |
+
+## CNF-16
+
+| Clause | Witness |
+|---|---|
+| No private key in a log line, a result or an error | `w6_enrolment_secrets` sends one in place of a public key. The refusal names the field alone. The logs of the services and of PostgreSQL and the whole store do not contain it. |
+| A secret in a reply of the provider | [CNF-10 and CNF-14](../docs/conformance-map.md): `test_cnf10_cnf11_cnf14_stored_ids_and_catalogue_secrets` searches the same places |
+
+The pilot part is shown. Not shown: a rescue password. This build has no rescue session.
+
+## CNF-20
+
+| Clause | Witness |
+|---|---|
+| A create of a kind that is not declared | `w6_offer_kinds`, at the request and at the claim, each with the account and the capability |
+| A deletion that is not declared | The same case: `unsupported`, and no operation |
+| A listing that is not declared | `journey_multi_provider`, and `CNF-364-claim-list-offers-capability` at the claim |
+| The verbs that no driver has | `W4-complete-operator-hiding`: a power action and the abuse cases |
+| Capabilities and the machine read work | `w6_offer_kinds` reads the machine on the account that declares only its listing. [CNF-18](#cnf-18) reads the capabilities. |
+
+The pilot part is shown. Not shown: the refresh of a rescue session. This build has none.
+
+## CNF-34
+
+| Clause | Witness |
+|---|---|
+| The field of the caller | `w6_ordering_off` removes `acknowledge_purchase` from the stored request: `invalid_request` with `/acknowledge_purchase`, not retryable, the same on both reads |
+| A field that the admission wrote | `W4-accepted-offer-record-validation`, five fields: `conflict` with `incomplete_record`, retryable, the same on the view |
+| What a failed one leaves | Both: `failed`, no provider call, the commitment closed at 0 and no debit |
+| A complete create | Both cases sell one under the same terms, and it is delivered |
+
+The pilot part is shown. Not shown: the cases of an install.
+
+## CNF-54
+
+| Clause | Witness |
+|---|---|
+| A delete without the acknowledgement | `w6_delete`: `invalid_request`, and no operation |
+
+The pilot part is shown. Not shown: an install.
+
+## CNF-69
+
+| Clause | Witness |
+|---|---|
+| A loop that acknowledges everything stops | `W4-durable-ceiling-restart`: three creates and three deletes past the limit, each refused |
+| Kind and details | Both cases: `ceiling_exceeded` with the ceiling, the limit, the interval and the time to wait |
+| After the fingerprint | A replay of the last accepted create and delete returns its stored result |
+| Before any write | No operation, commitment or receipt is added |
+| The spend ceiling | `W4-exhausted-spend-precedence` |
+| A cancellation by the system | The tenant has spent its only destruction. The system still cancels the machine that the suspended tenant leaves, and the counter stays. |
+
+The pilot part is shown. Not shown: the ceiling on imaging. No machine is imaged.
+
+## CNF-257
+
+| Clause | Witness |
+|---|---|
+| The recorded list, whatever the offer says now | `w6_operator`: the offer has another list when the operator attaches the machine. The machine has the one of the create. |
+| The view always has the list | The same machine shows `[]`. The column cannot be null. |
+
+The pilot part is shown. Not shown: the refusal of an install that names an absent strategy.
+
+## CNF-279
+
+| Clause | Witness |
+|---|---|
+| `applied` and `not_applied` for a delete whose reply was lost | `w6_operator`: both are accepted while the marker is set. `applied` closes the commitment, and `not_applied` changes no money. |
+| Both refused on a create | The same case, `invalid_request` |
+| A retry's marker starts unset, and that of the old attempt stays | `w6_episodes` reads the new row before its claim and compares the whole old row |
+| The marker outlives the payload | `w6_operator`: the request is gone and the marker is the same |
+
+The pilot part is shown. Not shown: an install, a rescue exit, a power action, reverse DNS and the release of an attachment.
+
+## CNF-288
+
+| Clause | Witness |
+|---|---|
+| No route back to `queued` | `w6_episodes` reads the source: two statements write that state, and each of them asks for `running`. The routes that a customer and an operator have are in [CNF-179](../docs/conformance-map.md) and [CNF-151](../docs/conformance-map.md). |
+| What a restore does to a delete | `w7_step8_restore`: the delete had settled after the backup, so the restored row is queued. It runs again and succeeds, and the provider deleted one machine once. |
+| `retry` on a stalled episode | `w6_episodes`: a new attempt in the same episode, and the failed row does not change |
+| `retry` on another one | The same case, `conflict` with `state` |
+
+The pilot part is shown. Not shown: an install, a rescue inventory, a power action, reverse DNS and a suspension.
+
+## CNF-289
+
+| Clause | Witness |
+|---|---|
+| The summary of a create after the purge | `w6_enrolment_secrets` buys a machine with its own hostname, key, user data and labels. The stored request is gone, and the summary has none of them. Its fields are exactly the listed ones. |
+
+The pilot part is shown. Not shown: the summary of an install.
+
+## CNF-354
+
+| Clause | Witness |
+|---|---|
+| No path that the pilot sells leaves a billable attachment | `test_declared_offer_terms` and the hosted provider in [CNF-18](#cnf-18): both drivers declare an empty list of surviving attachments, and the test compares it with the table. A virtual machine is ordered with its address and is one subscription. |
+
+The pilot part is shown. Not shown: the paths of other providers.

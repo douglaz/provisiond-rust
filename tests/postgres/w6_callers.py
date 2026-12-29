@@ -6,11 +6,12 @@ from http.client import HTTPConnection
 import json
 from pathlib import Path
 import re
+from secrets import token_hex
 from uuid import uuid4
 
 from harness import eventually
 from w4_regressions import funded
-from workflow import PINNED, http
+from workflow import PINNED, SSH_KEY, http
 
 # None of these is a body that any write accepts, and the last does not parse.
 BODIES = (b'{"unknown_field":true}', b'{"acknowledge_purchase":"yes","amount_sats":-1}', b'{"unfinished')
@@ -186,14 +187,25 @@ def secrets(w):
     # A used token in operation records and logs as well: this one buys a machine.
     active = funded(w, 'secrets-active')
     raw += [active['spending_token'], active['recovery_credential']]
+    # CNF-16, SEC-3: a private key that is sent for a public one is refused and is not repeated.
+    private = token_hex(40)
+    sent = dict(w.create_body(active), ssh_public_keys=['-----BEGIN OPENSSH PRIVATE KEY-----\n' + private])
+    code, reply, _ = http(w.h.ports[4], 'POST', '/v1/machines', sent, active['spending_token'], 'secrets-private-key')
+    assert (code, reply['error']['details']) == (400, dict(field='/ssh_public_keys/0')) and private not in json.dumps(reply), reply
     w.start_engine()
-    op = w.request('POST', '/v1/machines', w.create_body(active), active, 'secrets-create', status=202)['id']
+    # CNF-289, STO-50: none of the caller's own values outlives the purge of the request.
+    own = dict(hostname='payload-host', user_data='payload-user-data', labels=dict(payload='payload-label'),
+               ssh_public_keys=[SSH_KEY + ' payload@comment'])
+    op = w.request('POST', '/v1/machines', dict(w.create_body(active), **own), active, 'secrets-create', status=202)['id']
     w.wait_status(op, 'succeeded')
     w.stop_engine()
+    purged, summary = json.loads(w.h.sql(f"SELECT jsonb_build_array(request IS NULL,request_summary) FROM provisiond.operations WHERE id='{op}'"))
+    assert purged and not [v for v in ('payload', SSH_KEY.split()[1]) if v in json.dumps(summary)], summary
+    assert set(summary) == {'kind', 'offer', 'setup_fee', 'first_unit', 'provider_account', 'correlator'}, sorted(summary)
     text = stored_and_logged(w)
     assert op in text['the store'] and {'primary.log', 'api-0.stdout', 'engine-0.stdout'} <= set(text), sorted(text)
-    kept = [name for name, content in text.items() for value in raw if value in content]
-    assert not kept, ('API-39: a raw credential was kept', kept)
+    kept = [name for name, content in text.items() for value in [*raw, private] if value in content]
+    assert not kept, ('API-39, SEC-3: a raw credential was kept', kept)
     hashed = [sha256(value.encode()).hexdigest() for value in raw[1:]]
     assert all(value in text['the store'] for value in hashed), 'STO-34: the hashes of the credentials in force'
     # The comparison is of the hash, and by the one function that takes the same time wherever they differ.

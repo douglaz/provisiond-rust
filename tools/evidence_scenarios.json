@@ -2773,6 +2773,20 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-188",
+      "arms": [
+        {
+          "requirement": "CNF-188",
+          "map_arm": "`test_only_the_accounts_own_creates_wait`",
+          "scenario": "startup_wait_and_restart_journeys",
+          "witnesses": [
+            "test_only_the_accounts_own_creates_wait",
+            "test_kill_after_the_payment_evidence"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -4108,7 +4122,8 @@
           "id": "CNF-188",
           "map_arm": "`test_only_the_accounts_own_creates_wait`",
           "witnesses": [
-            "test_only_the_accounts_own_creates_wait"
+            "test_only_the_accounts_own_creates_wait",
+            "test_kill_after_the_payment_evidence"
           ]
         },
         {
@@ -4308,6 +4323,13 @@
         {
           "id": "CNF-358",
           "map_arm": "in a restored history a create without the marker of step 8 is not taken for one that never ordered",
+          "witnesses": [
+            "w7_step8_restore"
+          ]
+        },
+        {
+          "id": "CNF-288",
+          "map_arm": "a settled delete that a restore queues again finds its machine gone",
           "witnesses": [
             "w7_step8_restore"
           ]
@@ -4784,6 +4806,13 @@
           "witnesses": [
             "w6_delete"
           ]
+        },
+        {
+          "id": "CNF-54",
+          "map_arm": "a deletion without its acknowledgement is refused",
+          "witnesses": [
+            "w6_delete"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -4848,6 +4877,20 @@
         {
           "id": "CNF-151",
           "map_arm": "`w6_episodes`: a retry answers `200` with the episode view, and its attempt is read through `current_operation_id`",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        },
+        {
+          "id": "CNF-279",
+          "map_arm": "the marker of a retried attempt starts unset",
+          "witnesses": [
+            "w6_episodes"
+          ]
+        },
+        {
+          "id": "CNF-288",
+          "map_arm": "no settled operation returns to `queued`, and a retry is a new attempt of a stalled episode",
           "witnesses": [
             "w6_episodes"
           ]
@@ -5381,6 +5424,20 @@
           "witnesses": [
             "w6_operator"
           ]
+        },
+        {
+          "id": "CNF-257",
+          "map_arm": "a machine attached by a resolution keeps the strategies that its create recorded",
+          "witnesses": [
+            "w6_operator"
+          ]
+        },
+        {
+          "id": "CNF-279",
+          "map_arm": "`applied` and `not_applied` for a delete that was sent, and its marker outlives the payload",
+          "witnesses": [
+            "w6_operator"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -5532,6 +5589,13 @@
         {
           "id": "CNF-157",
           "map_arm": "a read that asks for a write transaction is refused and traced, and no case of the suite may trace one",
+          "witnesses": [
+            "W4-complete-operator-hiding"
+          ]
+        },
+        {
+          "id": "CNF-20",
+          "map_arm": "the verbs that no driver has are `unsupported` for a customer",
           "witnesses": [
             "W4-complete-operator-hiding"
           ]
@@ -8024,6 +8088,20 @@
           "witnesses": [
             "w6_enrolment_secrets"
           ]
+        },
+        {
+          "id": "CNF-16",
+          "map_arm": "a private key sent for a public one is in no reply, log or row",
+          "witnesses": [
+            "w6_enrolment_secrets"
+          ]
+        },
+        {
+          "id": "CNF-289",
+          "map_arm": "the summary of a create holds its six fields and nothing that the caller wrote",
+          "witnesses": [
+            "w6_enrolment_secrets"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -8209,6 +8287,13 @@
         {
           "id": "CNF-18",
           "map_arm": "the capability of a bare-metal create on the simulator, declared and left out",
+          "witnesses": [
+            "w6_offer_kinds"
+          ]
+        },
+        {
+          "id": "CNF-20",
+          "map_arm": "a deletion that the account does not declare is `unsupported`, and its machine is still read",
           "witnesses": [
             "w6_offer_kinds"
           ]
@@ -8874,6 +8959,13 @@
         {
           "id": "CNF-55",
           "map_arm": "neither the opt-in of the account nor the acknowledgement of the caller buys alone, for an offer that is one machine and for an hourly product of a catalogue",
+          "witnesses": [
+            "w6_ordering_off"
+          ]
+        },
+        {
+          "id": "CNF-34",
+          "map_arm": "a stored create without the acknowledgement fails at its claim",
           "witnesses": [
             "w6_ordering_off"
           ]
@@ -9602,6 +9694,13 @@
           "witnesses": [
             "test_declared_offer_terms"
           ]
+        },
+        {
+          "id": "CNF-354",
+          "map_arm": "no driver that is sold declares an attachment that outlives its machine",
+          "witnesses": [
+            "test_declared_offer_terms"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -9633,6 +9732,158 @@
           "map_arm": "an account at activation, or in the first pass after one is healthy, and across a kill between the two",
           "witnesses": [
             "w6_late_assignment"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "accepted_offer_record",
+      "lifecycle_class": "provisioning",
+      "title": "A stored create without a field that its admission wrote",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_offer_record --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-accepted-offer-record-validation"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-34",
+          "map_arm": "a stored create without a field that its admission wrote fails at its claim",
+          "witnesses": [
+            "W4-accepted-offer-record-validation"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "accepted_record_validation_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "event": "accepted_record_validation_observed",
+            "category": "offer",
+            "corruption": "strategies",
+            "reason": "incomplete_record"
+          }
+        },
+        {
+          "event": "accepted_record_validation_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "event": "accepted_record_validation_observed",
+            "category": "offer",
+            "corruption": "missing_bound",
+            "reason": "incomplete_record"
+          }
+        },
+        {
+          "event": "accepted_record_validation_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "event": "accepted_record_validation_observed",
+            "category": "offer",
+            "corruption": "null_bound",
+            "reason": "incomplete_record"
+          }
+        },
+        {
+          "event": "accepted_record_validation_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "event": "accepted_record_validation_observed",
+            "category": "offer",
+            "corruption": "wrong_bound",
+            "reason": "incomplete_record"
+          }
+        },
+        {
+          "event": "accepted_record_validation_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "event": "accepted_record_validation_observed",
+            "category": "offer",
+            "corruption": "period",
+            "reason": "incomplete_record"
+          }
+        }
+      ]
+    },
+    {
+      "id": "creation_and_destruction_ceilings",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "The creation and destruction ceilings of a tenant, and the cancellation they leave alone",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_ceilings --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-durable-ceiling-restart"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-69",
+          "map_arm": "a caller that acknowledges everything stops at its creation and destruction ceilings, and the cancellation by the system does not",
+          "witnesses": [
+            "W4-durable-ceiling-restart"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "spend_ceiling",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "An exhausted spend ceiling and its place among the refusals",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_spend --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "W4-exhausted-spend-precedence"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-69",
+          "map_arm": "the spend ceiling is checked before the capability and spends nothing on a refusal",
+          "witnesses": [
+            "W4-exhausted-spend-precedence"
           ]
         }
       ],

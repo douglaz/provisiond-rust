@@ -356,19 +356,30 @@ def restore(w,name):
     h.nodes['primary']=dict(data=restored,port=h.ports[0]);h.start('primary')
 
 def step8_restore(w):
-    """CNF-358, OPS-15, STO-54/56: in a restored history a create without step 8's column may have been ordered."""
+    """CNF-358, OPS-15, STO-54/56: in a restored history a create without step 8's column may have been ordered. CNF-288: a
+    delete that had settled is queued again, and finds its machine gone."""
+    from w5 import external
+    from w6 import create,deletion
     h=w.h
+    owner,_,machine=create(w,'restored-deleted-machine')
+    delete=deletion(w,owner,machine,'restored-delete')
+    due=lambda delay:h.sql(f"UPDATE provisiond.operations SET available_at=clock_timestamp()+interval '{delay}' WHERE id='{delete}'")
+    due('1 hour')
     (h.root/'provider/hold-reconciliation').touch()
     tenant,_,op=admit(w,'restored-before-step8')
     hold=w.control/'hold-step-8';hold.touch();w.start_engine()
     eventually(lambda:any(e.get('event')=='dispatch_step_held' and e.get('operation')==op for e in trace_events(w.engine.log)))
     h.backup('step8-backup')
-    hold.unlink();w.wait_status(op,'succeeded');w.stop_engine()
+    hold.unlink();w.wait_status(op,'succeeded')
+    due('0');w.wait_status(delete,'succeeded');w.stop_engine()
+    deleted=lambda:[e['stage'] for e in external(w,delete)].count('resource_deleted')
+    assert deleted()==1,external(w,delete)
     orders=lambda:[e['path'] for e in w.external()['events'] if e['stage']=='accepted' and e.get('command')==op]
     ordered=orders();assert len(ordered)==1
-    row=lambda:json.loads(h.sql(f"SELECT jsonb_build_object('status',o.status,'licence',o.about_to_order_at,'error',o.error,'commitment',c.state,'machines',(SELECT count(*) FROM provisiond.machines))::text FROM provisiond.operations o JOIN provisiond.commitments c ON c.id=o.commitment_id WHERE o.id='{op}'"))
+    row=lambda:json.loads(h.sql(f"SELECT jsonb_build_object('status',o.status,'licence',o.about_to_order_at,'error',o.error,'commitment',c.state,'machines',(SELECT count(*) FROM provisiond.machines WHERE id<>'{machine}'))::text FROM provisiond.operations o JOIN provisiond.commitments c ON c.id=o.commitment_id WHERE o.id='{op}'"))
     restore(w,'step8');retained(h,lost=True);bootstrap(w)
     assert (row()['status'],row()['licence'])==('running',None)
+    assert w.status(delete)=='queued','the restored store has it before its claim'
     id,_=establish(w)
     incident=record(w)
     assert incident['lost_window_starts_at'] is incident['loss_end_at'] is None and id in incident['history_evidence_ref'],incident
@@ -389,7 +400,10 @@ def step8_restore(w):
     eventually(lambda:h.sql(f"SELECT grace_ends_at<=clock_timestamp() FROM provisiond.recovery_incidents WHERE id='{id}' AND closed_at IS NULL")=='t')
     w.stop_engine()
     h.sql(f"UPDATE provisiond.operations SET status='running',request='{{}}',error=NULL,mutation_wait_ended_at=NULL WHERE id='{op}'")
-    w.start_engine();held();w.stop_engine()
+    w.start_engine();held()
+    (h.root/'provider/hold-reconciliation').unlink();due('0');w.wait_status(delete,'succeeded');w.stop_engine()
+    gone=json.loads(h.sql(f"SELECT jsonb_build_array(o.claim_number>0,m.state) FROM provisiond.operations o JOIN provisiond.machines m ON m.id=o.machine_id WHERE o.id='{delete}'"))
+    assert gone==[True,'deleted'] and deleted()==1,(gone,external(w,delete))
     h.event('w7_causal_trace',scenario=w.case,incident=id,operation=op,after=record(w),row=row())
 
 def lossy(w,widen=False,late=False):
