@@ -2473,6 +2473,235 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-56",
+      "arms": [
+        {
+          "requirement": "CNF-56",
+          "map_arm": "DB-05: Fresh settings/designated-name negatives",
+          "scenario": "connection_checks",
+          "witnesses": [
+            "fresh-pooled-settings-and-idle-check",
+            "DB-05-zero",
+            "DB-05-duplicate",
+            "DB-05-non-designated"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-80",
+      "arms": [
+        {
+          "requirement": "CNF-80",
+          "map_arm": "every column of the migrated schema is on the reviewed list, and a new one fails the test",
+          "scenario": "offline_release_and_migrations",
+          "witnesses": [
+            "reviewed-columns"
+          ]
+        },
+        {
+          "requirement": "CNF-80",
+          "map_arm": "an SSH key is stored without its comment",
+          "scenario": "create_killed_around_step8",
+          "witnesses": [
+            "w6_kill_before_order"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-290",
+      "arms": [
+        {
+          "requirement": "CNF-290",
+          "map_arm": "the operation that a killed engine leaves, and the late write of an engine that was replaced",
+          "scenario": "create_interruptions",
+          "witnesses": [
+            "w5_accepted_lost",
+            "w5_superseded"
+          ]
+        },
+        {
+          "requirement": "CNF-290",
+          "map_arm": "a second engine at the held lock, its start when the lock is free, and the starts while the store cannot be reached",
+          "scenario": "startup_generation_fence",
+          "witnesses": [
+            "second-engine-at-the-startup-lock",
+            "engine-restarts-follow-the-deployed-policy"
+          ]
+        },
+        {
+          "requirement": "CNF-290",
+          "map_arm": "the store refuses a second claim against one machine",
+          "scenario": "single_row_claim_race",
+          "witnesses": [
+            "atomic-claim-machine-index"
+          ]
+        },
+        {
+          "requirement": "API-56; WIR-38; selected CNF-290",
+          "map_arm": "Recovery-only maintenance, auth before body",
+          "scenario": "recovery_promotion_and_close",
+          "witnesses": [
+            "w7_credentials"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-294",
+      "arms": [
+        {
+          "requirement": "CNF-294",
+          "map_arm": "the lost replies of a settled state, a defer and a claim, and a settlement that the server refused first",
+          "scenario": "single_row_claim_race",
+          "witnesses": [
+            "ENG-06",
+            "ENG-03",
+            "defer-reply-and-settlement-timeout"
+          ]
+        },
+        {
+          "requirement": "CNF-294",
+          "map_arm": "the repeat of the marker write leaves the whole row as it was",
+          "scenario": "step8_acknowledgement",
+          "witnesses": [
+            "w4_ack"
+          ]
+        },
+        {
+          "requirement": "CNF-294",
+          "map_arm": "a store that refuses past the bound ends the engine, with no second provider call",
+          "scenario": "startup_lock_loss",
+          "witnesses": [
+            "store-retry-lock-timeout-exhaustion"
+          ]
+        },
+        {
+          "requirement": "CNF-294",
+          "map_arm": "a connection that was left in a transaction is closed and never used again",
+          "scenario": "connection_checks",
+          "witnesses": [
+            "precommit-abandon-failure-cancellation"
+          ]
+        },
+        {
+          "requirement": "CNF-294",
+          "map_arm": "the write of the meter behind the lock of a tenant repeats whole and ends at the same bound",
+          "scenario": "periodic_metering",
+          "witnesses": [
+            "test_ticks_restart_and_exit_charge_each_second_once"
+          ]
+        },
+        {
+          "requirement": "OPS-49, STO-7, CNF-294 (observer gap)",
+          "map_arm": "`w5_accounting_reply`, `w5_accounting_syncrep`",
+          "scenario": "create_interruptions",
+          "witnesses": [
+            "w5_accounting_reply",
+            "w5_accounting_syncrep",
+            "w5_accounting_mixed",
+            "w5_accounting_unavailable",
+            "w5_accounting_mismatch",
+            "w5_accounting_reconnect",
+            "w5_accounting_stop",
+            "w5_accounting_failure_run"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-296",
+      "arms": [
+        {
+          "requirement": "CNF-296",
+          "map_arm": "the real API and engine while the standby confirms nothing, and the funding request that ended there",
+          "scenario": "create_interruptions",
+          "witnesses": [
+            "w5_retained_checkouts"
+          ]
+        },
+        {
+          "requirement": "CNF-296",
+          "map_arm": "DB-01: Designated standby unavailable",
+          "scenario": "commit_lifecycle",
+          "witnesses": [
+            "DB-01",
+            "DB-01-independent-client-pools",
+            "DB-02"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-298",
+      "arms": [
+        {
+          "requirement": "CNF-298",
+          "map_arm": "ENG-08: External call while a store transaction is open",
+          "scenario": "external_call_isolation",
+          "witnesses": [
+            "ENG-08",
+            "idle-transaction-ended-by-the-server"
+          ]
+        },
+        {
+          "requirement": "CNF-298",
+          "map_arm": "actual local provider/rail entries under component transaction ownership",
+          "scenario": "whole_fleet_pools",
+          "witnesses": [
+            "CNF-298-fleet-and-full-worker-set"
+          ]
+        },
+        {
+          "requirement": "STO-3/23; OPS-49/50; CNF-298",
+          "map_arm": "ENG-04/06/08 core guards",
+          "scenario": "single_row_claim_race",
+          "witnesses": [
+            "ENG-04",
+            "ENG-06"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-373",
+      "arms": [
+        {
+          "requirement": "CNF-373",
+          "map_arm": "DB-03: Client process exits during `SyncRep`",
+          "scenario": "commit_lifecycle",
+          "witnesses": [
+            "DB-03"
+          ]
+        },
+        {
+          "requirement": "CNF-373",
+          "map_arm": "DB-10: Full connection capacity, including observer access",
+          "scenario": "connection_capacity_used_up",
+          "witnesses": [
+            "w5_accounting_saturation"
+          ]
+        },
+        {
+          "requirement": "STO-55, CNF-373",
+          "map_arm": "`w5_process_death`",
+          "scenario": "create_interruptions",
+          "witnesses": [
+            "w5_process_death"
+          ]
+        },
+        {
+          "requirement": "STO-55; CNF-373",
+          "map_arm": "Bounded restart/backoff, independent 2000 ms",
+          "scenario": "startup_generation_fence",
+          "witnesses": [
+            "engine-restarts-follow-the-deployed-policy"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -2853,7 +3082,8 @@
         "w5_connection_check",
         "w5_generation_record",
         "w5_process_death",
-        "w5_superseded"
+        "w5_superseded",
+        "w5_accepted_lost"
       ],
       "partial_claims": [
         {
@@ -2898,6 +3128,21 @@
           "witnesses": [
             "w5_process_death"
           ]
+        },
+        {
+          "id": "CNF-290",
+          "map_arm": "the operation that a killed engine leaves, and the late write of an engine that was replaced",
+          "witnesses": [
+            "w5_accepted_lost",
+            "w5_superseded"
+          ]
+        },
+        {
+          "id": "CNF-296",
+          "map_arm": "the real API and engine while the standby confirms nothing, and the funding request that ended there",
+          "witnesses": [
+            "w5_retained_checkouts"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -2927,7 +3172,8 @@
           {"event": "w5_process_exit", "field": "exit_status", "exit_status": 71},
           {"event": "w5_remote_pending_after_exit", "field": "engine_exit", "exit_status": 1},
           {"event": "w8_fresh_observer_refused", "field": "exit_status", "exit_status": 2},
-          {"event": "w8_saturation_quiesced", "field": "api_exit", "exit_status": -15}
+          {"event": "w8_saturation_quiesced", "field": "api_exit", "exit_status": -15},
+          {"event": "w5_stalled_engine_exit", "field": "exit_status", "exit_status": 1}
         ],
         "timeouts": [],
         "records": {}
@@ -3139,7 +3385,8 @@
         "DB-03",
         "DB-02-timeout_request",
         "DB-02-drop_request",
-        "DB-02-cancel_worker"
+        "DB-02-cancel_worker",
+        "DB-02"
       ],
       "partial_claims": [
         {
@@ -3147,7 +3394,8 @@
           "map_arm": "DB-01: Designated standby unavailable",
           "witnesses": [
             "DB-01",
-            "DB-01-independent-client-pools"
+            "DB-01-independent-client-pools",
+            "DB-02"
           ]
         },
         {
@@ -3223,7 +3471,8 @@
         "DB-05-wrong-identity",
         "DB-06",
         "DB-07",
-        "DB-09"
+        "DB-09",
+        "precommit-abandon-failure-cancellation"
       ],
       "partial_claims": [
         {
@@ -3244,6 +3493,13 @@
             "DB-06",
             "DB-07",
             "DB-09"
+          ]
+        },
+        {
+          "id": "CNF-294",
+          "map_arm": "a connection that was left in a transaction is closed and never used again",
+          "witnesses": [
+            "precommit-abandon-failure-cancellation"
           ]
         }
       ],
@@ -3342,7 +3598,9 @@
       "claim_scope": "partial",
       "default_evidence": null,
       "witnesses": [
-        "ENG-01"
+        "ENG-01",
+        "second-engine-at-the-startup-lock",
+        "engine-restarts-follow-the-deployed-policy"
       ],
       "partial_claims": [
         {
@@ -3372,6 +3630,21 @@
           "witnesses": [
             "ENG-01"
           ]
+        },
+        {
+          "id": "CNF-290",
+          "map_arm": "a second engine at the held lock, its start when the lock is free, and the starts while the store cannot be reached",
+          "witnesses": [
+            "second-engine-at-the-startup-lock",
+            "engine-restarts-follow-the-deployed-policy"
+          ]
+        },
+        {
+          "id": "CNF-373",
+          "map_arm": "Bounded restart/backoff, independent 2000 ms",
+          "witnesses": [
+            "engine-restarts-follow-the-deployed-policy"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -3396,7 +3669,13 @@
             "exit_status": 3
           }
         ],
-        "events": [],
+        "events": [
+          {
+            "event": "second_engine_refused",
+            "field": "exit_status",
+            "exit_status": 1
+          }
+        ],
         "timeouts": [],
         "records": {}
       },
@@ -3514,7 +3793,8 @@
       "default_evidence": null,
       "witnesses": [
         "ENG-02",
-        "stop-record-exits"
+        "stop-record-exits",
+        "store-retry-lock-timeout-exhaustion"
       ],
       "partial_claims": [
         {
@@ -3522,6 +3802,13 @@
           "map_arm": "ENG-02: Startup-lock session lost",
           "witnesses": [
             "ENG-02"
+          ]
+        },
+        {
+          "id": "CNF-294",
+          "map_arm": "a store that refuses past the bound ends the engine, with no second provider call",
+          "witnesses": [
+            "store-retry-lock-timeout-exhaustion"
           ]
         }
       ],
@@ -3563,14 +3850,16 @@
       "claim_scope": "partial",
       "default_evidence": null,
       "witnesses": [
-        "ENG-08"
+        "ENG-08",
+        "idle-transaction-ended-by-the-server"
       ],
       "partial_claims": [
         {
           "id": "CNF-298",
           "map_arm": "ENG-08: External call while a store transaction is open",
           "witnesses": [
-            "ENG-08"
+            "ENG-08",
+            "idle-transaction-ended-by-the-server"
           ]
         }
       ],
@@ -3603,7 +3892,8 @@
         "REL-02",
         "schema-retention-constraints",
         "ledger-append-only",
-        "provider-machine-identity-unique"
+        "provider-machine-identity-unique",
+        "reviewed-columns"
       ],
       "partial_claims": [
         {
@@ -3625,6 +3915,13 @@
           "map_arm": "Schema owner cannot duplicate retained provider identity for either tenant",
           "witnesses": [
             "provider-machine-identity-unique"
+          ]
+        },
+        {
+          "id": "CNF-80",
+          "map_arm": "every column of the migrated schema is on the reviewed list, and a new one fails the test",
+          "witnesses": [
+            "reviewed-columns"
           ]
         }
       ],
@@ -5176,7 +5473,10 @@
       "witnesses": [
         "single-queued-claim-race",
         "ENG-04",
-        "atomic-claim-machine-index"
+        "atomic-claim-machine-index",
+        "ENG-06",
+        "ENG-03",
+        "defer-reply-and-settlement-timeout"
       ],
       "partial_claims": [
         {
@@ -5199,6 +5499,30 @@
           "map_arm": "a write with an old claim number changes no row, and the worker's exact repeat finds its own row and changes nothing",
           "witnesses": [
             "ENG-04"
+          ]
+        },
+        {
+          "id": "CNF-290",
+          "map_arm": "the store refuses a second claim against one machine",
+          "witnesses": [
+            "atomic-claim-machine-index"
+          ]
+        },
+        {
+          "id": "CNF-294",
+          "map_arm": "the lost replies of a settled state, a defer and a claim, and a settlement that the server refused first",
+          "witnesses": [
+            "ENG-06",
+            "ENG-03",
+            "defer-reply-and-settlement-timeout"
+          ]
+        },
+        {
+          "id": "CNF-298",
+          "map_arm": "ENG-04/06/08 core guards",
+          "witnesses": [
+            "ENG-04",
+            "ENG-06"
           ]
         }
       ],
@@ -6157,6 +6481,13 @@
           "map_arm": "a tick and an exit post for one machine without a rate and share one row",
           "witnesses": [
             "test_two_postings_of_one_subject_open_one_outage"
+          ]
+        },
+        {
+          "id": "CNF-294",
+          "map_arm": "the write of the meter behind the lock of a tenant repeats whole and ends at the same bound",
+          "witnesses": [
+            "test_ticks_restart_and_exit_charge_each_second_once"
           ]
         }
       ],
@@ -8540,6 +8871,13 @@
           "witnesses": [
             "w4_ack"
           ]
+        },
+        {
+          "id": "CNF-294",
+          "map_arm": "the repeat of the marker write leaves the whole row as it was",
+          "witnesses": [
+            "w4_ack"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -8608,6 +8946,13 @@
         {
           "id": "CNF-358",
           "map_arm": "killed before step 8 has committed the create gives everything back, and after it everything stays reserved",
+          "witnesses": [
+            "w6_kill_before_order"
+          ]
+        },
+        {
+          "id": "CNF-80",
+          "map_arm": "an SSH key is stored without its comment",
           "witnesses": [
             "w6_kill_before_order"
           ]
@@ -9047,6 +9392,97 @@
       "expected_nonzero_exits": {
         "commands": [],
         "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "whole_fleet_pools",
+      "lifecycle_class": "billing_quarantine_and_solvency",
+      "title": "Every periodic component beside a full worker set and a fleet of machines",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_pools_fleet --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "CNF-298-fleet-and-full-worker-set"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-298",
+          "map_arm": "actual local provider/rail entries under component transaction ownership",
+          "witnesses": [
+            "CNF-298-fleet-and-full-worker-set"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "connection_capacity_used_up",
+      "lifecycle_class": "crash_and_failover",
+      "title": "A stalled standby with every connection taken, and its recovery",
+      "command": "python3 tests/postgres/harness.py --phase w5 --case w5_accounting_saturation --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w5_accounting_saturation"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-373",
+          "map_arm": "DB-10: Full connection capacity, including observer access",
+          "witnesses": [
+            "w5_accounting_saturation"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [
+          {
+            "command": "psql",
+            "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U observer -d postgres",
+            "exit_status": 2
+          }
+        ],
+        "events": [
+          {
+            "event": "w5_accounting_activated",
+            "field": "engine_exit",
+            "exit_status": 1
+          },
+          {
+            "event": "w5_process_exit",
+            "field": "exit_status",
+            "exit_status": 1
+          },
+          {
+            "event": "w8_fresh_observer_refused",
+            "field": "exit_status",
+            "exit_status": 2
+          },
+          {
+            "event": "w8_saturation_quiesced",
+            "field": "api_exit",
+            "exit_status": -15
+          }
+        ],
         "timeouts": [],
         "records": {}
       },

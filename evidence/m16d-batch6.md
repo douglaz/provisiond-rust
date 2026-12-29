@@ -105,3 +105,84 @@ Stage served is M16d of P1. The clause tables refer to the
 | It commits nothing | A digest of every table is the same afterwards |
 | It logs "superseded" and exits non-zero | The alarm on standard error, and status 71 |
 | No transaction repeats | No retry and no other transaction follows, and no provider request |
+
+## CNF-56
+
+| Clause | Witness |
+|---|---|
+| The settings on a freshly checked-out pooled connection | `fresh-pooled-settings-and-idle-check` reads ten settings, `synchronous_commit` and `synchronous_standby_names` among them, on a connection that the pool has just made. The migrations ran as another role, on another connection. |
+| No walsender with the designated name, and two of them | `DB-05-zero` and `DB-05-duplicate`: the check of a new connection fails |
+| A caught-up `pg_basebackup` walsender while the standby is stalled | `DB-05-non-designated`: its flush position is later than the one that the check needs. The connection is closed unused, and nothing falls back to it. |
+
+## CNF-80
+
+| Clause | Witness |
+|---|---|
+| No column identifies, locates or contacts a person | [The list](../tests/postgres/columns.txt) has every column of every table, and its head states the question that each one answered. `reviewed-columns` compares it with the migrated schema in both directions. |
+| No column derives from the network path of the caller | The same list. `w6_no_caller_address` looks for the address and the forwarding headers of a caller in every table and every output ([CNF-81](../docs/conformance-map.md)). |
+| A name or an address in a value that the specification asks for | The comment of an SSH key was the one that the service could remove, and it kept it until this batch. `w6_kill_before_order` sends a key with one and reads the stored request. |
+| The carve-out for abuse statements | This schema has no such table, so nothing uses it |
+
+## CNF-290
+
+| Clause | Witness |
+|---|---|
+| Killed between a dispatch and its reply | `w5_accepted_lost`: `needs_reconciliation` after the restart |
+| The late settled write of the old process | `w5_superseded` moves the generation while that write is on its way. It commits nothing, and the engine logs that it was superseded and exits with status 71. |
+| A second engine while the first holds the lock | `second-engine-at-the-startup-lock`: no claim, no step and no new generation. It exits non-zero after the bound that it was given and not before. |
+| The first one releases the lock | The second one was waiting, and starts |
+| Ordinary loss of the connections | `engine-restarts-follow-the-deployed-policy`: each start fails with one connection and an alarm. The test is the supervisor here and takes the delay, the backoff and the limit from the deployed unit. The engine starts once the store answers. [The recorded deployment](w8/report.md) shows the unit itself. |
+| A second claim against one machine | `atomic-claim-machine-index`: the index refuses it, and the `claim_number` of the refused operation is still zero |
+
+## CNF-294
+
+| Clause | Witness |
+|---|---|
+| The reply of a settled-state write is lost | `ENG-06`: the repeat reports its one row, `revision` and `updated_at` stay, the money is posted once, and the worker goes on. `ENG-04` repeats the settlement and compares the same columns. |
+| The reply of a marker write is lost | `w4_ack`: the whole row is the same after the repeat, and the create goes on to one order |
+| The reply of a defer is lost | `defer-reply-and-settlement-timeout`: the repeat affects no row, and the same worker claims the next work |
+| A server-side `statement_timeout` | The same case: the first try is cancelled by the server, and the one repeat finds the row `running` and settles it |
+| The store refuses past the bound | `store-retry-lock-timeout-exhaustion` and `w5_accounting_failure_run`: one alarmed exit that is not zero, and no second provider call. The restart classifies the row. |
+| A sent COMMIT waits for the standby longer than the bound, and its reply is lost | `w5_accounting_syncrep` and `w5_accounting_reply`: that wait is not charged, the checkout is kept until the reply is lost, and the retry goes on |
+| A gap in the observation | `w5_accounting_mixed` and `w5_accounting_unavailable`: a gap is charged |
+| Chargeable time past the bound | `w5_accounting_failure_run`: one alarmed exit on that attempt, one purchase and one settlement through the restart |
+| The meter behind the lock of a tenant | `test_ticks_restart_and_exit_charge_each_second_once`: the pass repeats as a whole transaction, the engine leaves at the bound, and nothing was charged until the next start |
+| The reply of a claim is lost | `ENG-03`: the engine exits and claims nothing more |
+| The client deadline, and an abandoned connection | The store refuses to open with a client deadline under one of the server timeouts, so every run holds this. `precommit-abandon-failure-cancellation`: the next user gets another session. |
+
+## CNF-296
+
+| Clause | Witness |
+|---|---|
+| A read session that was checked before the stall goes on | `DB-01-independent-client-pools`, and in the real API `w5_retained_checkouts` |
+| An engine write and an API write both wait in `SyncRep` | `w5_retained_checkouts`: both backends are in that wait at once |
+| The alarm | The engine writes one line for each stall and goes on waiting. There was none until this batch ([D-147](../docs/decisions.md)). |
+| A contending engine write | The charge of the meter waits for a tenant whose create waits for the standby. It is repeated whole, and the engine exits with an alarm at the bound. |
+| Every write checkout waits, and the callers disconnect | `w5_retained_checkouts` with a write budget of one: the backend and the checkout stay, a further write is `overloaded`, and a read succeeds. `DB-02` shows the same of the store library. |
+| The funding request is sent again after the recovery | The same deposit and the same payment hash |
+| The rail replays its settlement | Seen again after a restart of the API, and credited once |
+| `synchronous_commit` on a fresh connection | [CNF-56](#cnf-56) |
+
+## CNF-298
+
+| Clause | Witness |
+|---|---|
+| Every periodic component and a full worker set | `CNF-298-fleet-and-full-worker-set`: 36 machines, where a batch has 32, and three workers that all wait for the provider. The meter, the rates, the solvency check, the runways, both cancellation sweeps, the offer listings, the account pass and the resolution pass all run meanwhile. The pool has its stated size. |
+| No component waits for a second connection | No checkout waited, and no component asked for a transaction beside its own |
+| No provider, rail or rescue-host call within a transaction | `Component::external` is the only way to such a call and refuses it while its component has one. `ENG-08` provokes the refusal for each of the three. |
+| A transaction that is left open | `idle-transaction-ended-by-the-server`: the server ends it at `idle_in_transaction_session_timeout`, and its commit fails |
+| An API replica runs no component of the ledger | The proxy sees the statements of the meter, the rates and the solvency verdict from sessions of the engine only |
+
+## CNF-373
+
+| Clause | Witness |
+|---|---|
+| The write checkouts are full, and no commit is reported | `w5_retained_checkouts` ([CNF-296](#cnf-296)): the caller gets no answer, and the commit counts only after the standby is back |
+| A new request at the bound | The same case: `overloaded` before its transaction, with no receipt and no provider request |
+| The client process exits and its backend stays | `DB-03`, and `w5_process_death` with the real API: the old backend still waits and belongs to no live pool |
+| Replacements with their check held or refused | `w5_process_death`: two bounded attempts, each with its backoff, fail closed |
+| The restart policy | `engine-restarts-follow-the-deployed-policy`: one connection for each start, a growing delay, an alarm each time, and no start after the limit |
+| All connections are taken, those of an observer too | `w5_accounting_saturation`: no progress and no new observer, which counts as an outage. The 2000 ms checkout alarm is written. |
+| No single `SyncRep` backend is cancelled | The recovery uses the control of the standby only. The proxy saw no cancel request, and the old backend finishes by itself. |
+| A purchase that the provider accepted, whose reply was lost with the process | `w5_process_death`: it waits for a resolution with its commitment open, and the provider has one order |
+| A recovery that replaces the history | None does here. [CNF-365](../docs/conformance-map.md) is the case that does. |
