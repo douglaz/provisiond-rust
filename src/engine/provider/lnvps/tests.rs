@@ -832,6 +832,10 @@ fn dom16_disabled_account_keeps_read_and_delete_capabilities() {
     config["capabilities"][1] = json!("unknown");
     assert!(engine_descriptor("lab", &config).is_err());
     config["capabilities"][1] = json!("provision_virtual");
+    // CNF-18: a channel without a valid order budget is refused.
+    config["order_budget"]["limit"] = json!(0);
+    assert!(engine_descriptor("lab", &config).is_err());
+    config["order_budget"]["limit"] = json!(1);
     // OVR-19 (LDG-76): the bitcoin_direct declaration is a boolean, and may be omitted.
     for (declared, accepted) in [
         (json!(true), true),

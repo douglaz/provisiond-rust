@@ -2702,6 +2702,64 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-18",
+      "arms": [
+        {
+          "requirement": "CNF-18",
+          "map_arm": "each capability and descriptor field of the hosted provider, with the request or the stored value that came of it",
+          "scenario": "pay_first_and_spend_ceilings",
+          "witnesses": [
+            "test_msat_btc_order_keeps_its_own_cost_and_key_through_retention"
+          ]
+        },
+        {
+          "requirement": "CNF-18",
+          "map_arm": "the capability of a bare-metal create on the simulator, declared and left out",
+          "scenario": "offer_kinds",
+          "witnesses": [
+            "w6_offer_kinds"
+          ]
+        },
+        {
+          "requirement": "CNF-18",
+          "map_arm": "`test_declared_offer_terms`: the simulator",
+          "scenario": "declared_offer_terms",
+          "witnesses": [
+            "test_declared_offer_terms"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-284",
+      "arms": [
+        {
+          "requirement": "CNF-284",
+          "map_arm": "an accepted order whose next read the stop prevents, and the same record for another refused key",
+          "scenario": "pay_first_and_spend_ceilings",
+          "witnesses": [
+            "test_refusal_under_two_credentials"
+          ]
+        },
+        {
+          "requirement": "PRV-41/5/7/9; OPS-11/12/21/43/45; CNF-284",
+          "map_arm": "E2: independently attributed offers/key/order/key-cleanup/delete authentication faults",
+          "scenario": "credential_faults_by_call",
+          "witnesses": [
+            "w6_e2_order"
+          ]
+        },
+        {
+          "requirement": "CNF-284",
+          "map_arm": "`w6_credential_stop`, `w6_prevented_search`",
+          "scenario": "credential_stop",
+          "witnesses": [
+            "w6_credential_stop"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -2867,7 +2925,9 @@
         "test_listed_order_is_unrecorded_only_once_its_reserve_is_released",
         "test_cnf10_cnf11_cnf14_stored_ids_and_catalogue_secrets",
         "test_cnf15_a_success_that_cannot_be_read",
-        "test_internal_pilot_payer_stop_and_cleanup"
+        "test_internal_pilot_payer_stop_and_cleanup",
+        "test_msat_btc_order_keeps_its_own_cost_and_key_through_retention",
+        "test_refusal_under_two_credentials"
       ],
       "partial_claims": [
         {
@@ -2982,6 +3042,20 @@
           "map_arm": "the order names the key that was made for this create, and the row held that key when the order arrived",
           "witnesses": [
             "test_internal_pilot_payer_stop_and_cleanup"
+          ]
+        },
+        {
+          "id": "CNF-18",
+          "map_arm": "each capability and descriptor field of the hosted provider, with the request or the stored value that came of it",
+          "witnesses": [
+            "test_msat_btc_order_keeps_its_own_cost_and_key_through_retention"
+          ]
+        },
+        {
+          "id": "CNF-284",
+          "map_arm": "an accepted order whose next read the stop prevents, and the same record for another refused key",
+          "witnesses": [
+            "test_refusal_under_two_credentials"
           ]
         }
       ],
@@ -8118,6 +8192,13 @@
           "witnesses": [
             "w6_offer_kinds"
           ]
+        },
+        {
+          "id": "CNF-18",
+          "map_arm": "the capability of a bare-metal create on the simulator, declared and left out",
+          "witnesses": [
+            "w6_offer_kinds"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -9483,6 +9564,38 @@
             "exit_status": -15
           }
         ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "declared_offer_terms",
+      "lifecycle_class": "provisioning",
+      "title": "What a driver declares, and the path behind each declaration",
+      "command": "python3 -m unittest discover -s tests/postgres -p test_offer_journey.py",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "test_declared_offer_terms"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-18",
+          "map_arm": "`test_declared_offer_terms`: the simulator",
+          "witnesses": [
+            "test_declared_offer_terms"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
         "timeouts": [],
         "records": {}
       },

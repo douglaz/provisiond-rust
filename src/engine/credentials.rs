@@ -132,7 +132,10 @@ impl Engine {
             .await?
         {
             Ok(turn) => turn,
-            Err(prevented) => return Ok((Err(prevented), None)),
+            Err(prevented) => {
+                trace_prevented(component, account, path, &prevented);
+                return Ok((Err(prevented), None));
+            }
         };
         let read = read_before(timing.deadline, async {
             // Boxed: every wrapper up to the dispatch task would otherwise hold its own copy of the
@@ -153,6 +156,9 @@ impl Engine {
         if sent.refusal {
             self.record_refusal(component, credential, account, path)
                 .await?;
+        }
+        if let Err(error) = &sent.result {
+            trace_prevented(component, account, path, error);
         }
         Ok((sent.result, Some(sent.dispatched)))
     }
@@ -387,6 +393,16 @@ impl Engine {
         }
         let _ = (name, subject);
         Ok(())
+    }
+}
+
+/// PRV-41: a read that the stop held back, here or in the driver, and what its caller was told.
+fn trace_prevented(component: &Component, account: &str, path: &str, error: &Error) {
+    if error.0["kind"] == "authentication" && provider::was_not_sent(error) {
+        component.trace(
+            json!({"event":"provider_read_prevented","provider_account":account,
+            "path":path,"error":error.0}),
+        );
     }
 }
 

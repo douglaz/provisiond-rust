@@ -337,7 +337,6 @@ impl Engine {
         self.database.ensure_new_work()?;
         self.test_hold("hold-resolution-sweep", "operations")
             .await?;
-        self.test_hold("hold-provider-read", "operations").await?;
         // OPS-32/LDG-69: no worker permit or machine hold is acquired, and no
         // pool checkout is retained across the provider reads below. STO-55: this
         // periodic component checks out from the write checkout set aside for it.
@@ -364,6 +363,7 @@ impl Engine {
              )",&[]).await?;
             Ok(serde_json::from_str::<Value>(&rows[0].get::<_,String>(0))?)
         })).await?;
+        self.test_hold("hold-provider-read", "operations").await?;
         let pending = pending.as_array().context("pending operations")?;
         for row in pending {
             self.database.ensure_new_work()?;

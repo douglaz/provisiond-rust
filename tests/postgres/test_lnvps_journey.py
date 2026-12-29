@@ -23,7 +23,7 @@ from gated_server import GatedServer
 from harness import Harness, eventually
 from journey import LNVPS_INVOICE_QUERY, Journey, LnvpsJourney, LnvpsWorkflow, appended_ledger
 from runner import WARM_BUILD, checkout_identity, invocation, journey_target, worker_slot
-from w5 import snapshot
+from w5 import events, snapshot
 from w6 import deletion, eligible, operation_state, operator
 from w7 import bootstrap, establish, promote, seed_cleanup
 from workflow import PARAMETERS, Workflow
@@ -288,7 +288,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
                                before_invoice_read=lambda: None, before_payment_read=lambda: None,
                                after_key_upload=lambda: None, after_order=lambda: None, before_renewal_off=lambda: None,
                                after_vm_delete=lambda: None, before_key_list_reply=lambda: None,
-                               invoice_issued=True, credential_refused=False, key_data={}, next_key_id=1,
+                               invoice_issued=True, credential_refused=False, refuse_from=None, key_data={}, next_key_id=1,
                                attached_key=1 if paid else None, enumeration_blocked=False,
                                redirect_path=None, malformed_key_reply=False, delete_status=None,
                                drop_reply=None, payments_status=None, unreadable={})
@@ -364,6 +364,7 @@ def lnvps_database(*, paid=False, custom=False, saved_methods=(), rate_available
             parsed = super().parse_request()
             if parsed:
                 upstream.received[self.command, self.path] += 1
+                upstream.credential_refused |= (self.command, self.path) == upstream.refuse_from
                 if upstream.drop_reply == (self.command, self.path, 'before'):
                     return self.drop()
             return parsed
@@ -644,6 +645,20 @@ def retire(w, op):
                WHERE resource_kind='operation' AND resource_id='{op}'""")
     eventually(lambda: w.h.sql(f"""SELECT (SELECT count(*) FROM provisiond.operations WHERE id='{op}')
         ||':'||(SELECT count(*) FROM provisiond.retired_operations WHERE id='{op}')""") == '0:1')
+
+
+def check_declarations(test, created, capabilities, fields, paths):
+    """CNF-18 (DOM-10, DOM-15, PRV-44): the engine's descriptor against the table of one driver. Each capability and
+    each field with a value has a request or a stored value that came of it, and a field without one says so."""
+    sold = created['operation']['request_summary']['offer']
+    declared = sold['accepted_terms']['pricing_descriptor']
+    paths = dict(paths, cancellation_bound=sold['declared_cancellation_bound'][:10] == declared['cancellation_bound'][sold['offer_id']])
+    test.assertEqual(set(declared['capabilities']), set(capabilities))
+    names = ('account', 'kind', 'ordering_channels', 'evidence_sources', 'visibility_window', 'cancellation_bound', 'traffic_bound',
+             'billing_unit', 'rescue_address_family', 'surviving_attachments')
+    test.assertEqual({name: declared[name] for name in names}, fields)
+    test.assertEqual([name for name, seen in (capabilities | paths).items() if not seen], [])
+    test.assertEqual(set(paths), {'ordering_channels', *(name for name in ('evidence_sources', *names[5:8]) if fields[name])})
 
 
 def order_coverage(h):
@@ -1279,6 +1294,45 @@ class LnvpsJourneyTests(unittest.TestCase):
                     w.start_engine()
                     w.wait_status(again, 'succeeded')
                     self.assertEqual((w.status(op), upstream.received[method, path]), ('failed', 2))
+
+    @iteration_only
+    def test_refusal_under_two_credentials(self):
+        # CNF-284 (PRV-41, OPS-11, OPS-33): the account pass is refused while an accepted order waits for its next
+        # read, and refused again with another key.
+        with lnvps_database() as (journey, upstream):
+            w = journey.workflow
+            op = payable_order(journey, 'prevented-order')
+            state = lambda: {k: v for k, v in operation_state(w, op).items() if k != 'operation'}
+            requested = lambda: sum(n for (_, path), n in upstream.received.items() if path != '/api/v1/exchange-rate')
+            before, stops = state(), []
+            for key in ('first', 'second'):
+                if key == 'second':
+                    w.stop_engine()
+                    upstream.credential_refused = False
+                    (w.credentials/w.account['credential_name']).write_text(secrets.token_hex(32))
+                    operator(w, '/v1/provider-accounts/lab/actions/record-status', dict(
+                        status='healthy', observed_at=f'{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}', operator_ref='replaced'), 'replaced')
+                    w.start_engine()
+                upstream.refuse_from = ('GET', '/api/v1/vm')
+                eventually(lambda: events(w.engine, 'provider_credentials_stop_recorded'))
+                asked = requested()
+                if key == 'first':
+                    w.wait_status(op, 'needs_reconciliation')
+                    (prevented,) = events(w.engine, 'provider_read_prevented')
+                    self.assertEqual((prevented['path'], prevented['error']['kind']), ('/payments', 'authentication'))
+                    self.assertNotIn('status', prevented['error']['details'])
+                    error = operation_state(w, op)['operation']['error']
+                    self.assertEqual((error['kind'], error['details']), ('authentication', dict(
+                        reason='token', accepted=True, attempted='create_machine')))
+                sweeps = len(events(w.engine, 'resolution_sweep_complete'))
+                eventually(lambda: len(events(w.engine, 'resolution_sweep_complete')) >= sweeps + 2)
+                self.assertEqual((requested(), state()), (asked, before))
+                row = json.loads(w.h.sql("SELECT to_jsonb(s) FROM provisiond.provider_account_status s WHERE provider_account='lab'"))
+                logged = events(w.engine, 'provider_credentials_rejected') + events(w.engine, 'provider_credentials_stop_recorded') + [
+                    json.loads(line) for line in w.engine.error.read_text().splitlines() if 'provider_credential_refused' in line]
+                stops.append([{k: v for k, v in e.items() if k not in ('updated_at', 'observed_at', 'episode_id')} for e in (row, *logged)])
+            self.assertEqual(len(stops[0]), 4)
+            self.assertEqual(*stops)
 
     @iteration_only
     def test_stop_preserves_accepted_unrecorded_mutation(self):
@@ -2076,7 +2130,8 @@ COMMIT /* store COMMIT */;
             upstream.keys.update({2: op, 3: 'operator-fixture'})
             upstream.stage, upstream.paid = 'delivered', True
             w.wait_status(op, 'succeeded')
-            (machine,) = snapshot(w, op)['machines']
+            created = snapshot(w, op)
+            (machine,) = created['machines']
             (debit,) = appended_ledger(before, journey.money_rows())
             self.assertEqual(
                 [debit[key] for key in ('kind', 'amount_sats', 'native_minor', 'native_currency',
@@ -2126,6 +2181,16 @@ COMMIT /* store COMMIT */;
             self.assertEqual(h.sql("SELECT string_agg(cause,',') FROM provisiond.operator_deficiencies"),
                              'unrecoverable_first_unit')
             self.assertEqual(order_coverage(h), coverage)
+            done = upstream.requests
+            check_declarations(
+                self, created, dict(list_offers=done['GET', '/api/v1/vm/templates', 200], provision_virtual=done['POST', '/api/v1/vm', 200],
+                                  delete_machine=done['DELETE', '/api/v1/vm/1', 200]),
+                dict(account='lab', kind='lnvps', ordering_channels=[dict(
+                    name='pay_first', provider_payment='pay_first', correlator='none', offer_is_resource=False,
+                    order_budget=dict(limit=20, per=3600))], evidence_sources=dict(delete=['write_goal_state', 'resource_read']),
+                    visibility_window=dict(declared_seconds=5, sample_size=0, unmeasured=True), cancellation_bound=w.account['cancellation_bound'],
+                    traffic_bound=None, billing_unit=None, rescue_address_family=None, surviving_attachments=[]),
+                dict(ordering_channels=done['GET', '/api/v1/vm', 200], evidence_sources=done['GET', '/api/v1/vm/1', 404]))
 
     @iteration_only
     def test_btc_create_admitted_in_micro_btc_settles_at_its_identity(self):

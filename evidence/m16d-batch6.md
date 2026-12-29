@@ -186,3 +186,30 @@ Stage served is M16d of P1. The clause tables refer to the
 | No single `SyncRep` backend is cancelled | The recovery uses the control of the standby only. The proxy saw no cancel request, and the old backend finishes by itself. |
 | A purchase that the provider accepted, whose reply was lost with the process | `w5_process_death`: it waits for a resolution with its commitment open, and the provider has one order |
 | A recovery that replaces the history | None does here. [CNF-365](../docs/conformance-map.md) is the case that does. |
+
+## CNF-18
+
+| Clause | Witness |
+|---|---|
+| Each declared capability has a path, for each driver | One table for each of the two drivers. `test_msat_btc_order_keeps_its_own_cost_and_key_through_retention`: `list_offers`, `provision_virtual` and `delete_machine` of the hosted provider, by its own requests. `test_declared_offer_terms`: the same three of the simulator. `w6_offer_kinds`: `provision_bare_metal`, which only the simulator has. |
+| Each implemented operation has its capability declared | The table has every operation of `DOM-10` that this build runs, and both tests compare it with the declaration in both directions |
+| A declared ordering channel is searched | The simulator declares two, and both are listed. The one of the hosted provider is listed too. |
+| Each channel has its own validated order budget | The table compares the budget of each channel. `dom16_disabled_account_keeps_read_and_delete_capabilities` refuses one without a positive limit. |
+| A declared evidence source is read | The read of the machine after its delete |
+| A declared surviving attachment kind is listed | Neither driver declares one, and both say so with an empty list |
+| The other fields of `PRV-44` | The declared cancellation date is the one that was sold. The traffic bound and the billing unit reach the quote and the charge. The visibility window has its declared length and says that it is unmeasured. |
+| A field with nothing to declare says so | The table compares each value and fails when a field is absent |
+
+## CNF-284
+
+| Clause | Witness |
+|---|---|
+| One attempt and an escalation | `w6_e2_order` counts the requests for a refusal in each kind of call |
+| Concurrent reads | `w6_credential_stop`: two accounts share the credential. The resolution search, the account pass and the offer refresh all wait for the first reply. The provider received one request. Both rows read `credentials_rejected`, each account has its alarm, the third account goes on, and a delete fails without a request. |
+| Prevented read of a create | `test_refusal_under_two_credentials` on the hosted provider: the account pass is refused while the accepted order waits for its next read. That read ends in the local error without a provider status. The create waits for a resolution with `accepted: true` and its commitment open. |
+| Prevented read of a delete whose reply was lost | `w6_credential_stop`: the resolution pass had already taken the delete when the refusal came. The provider received no read for it, and its error, its evidence and its money did not change. |
+| The stop is written once | The status rows are the same after two more passes |
+| Restarts | Five restarts and a replaced credential send nothing. After `healthy` the passes complete. A second refused credential gives one more refusal. A kill between the refusal and its record gives one request at the next start. |
+| The record over a stop | `account_unreachable` is refused, and `terminated` is accepted and stands |
+| The four interleavings of the write | `terminated` during the write, a rollback with an operator record before the repeat, a lost acknowledgement with a later `healthy`, and a repeat of an engine that was superseded |
+| Two different refused credentials | The second start of `test_refusal_under_two_credentials` presents another key. The stored row, both log events and the alarm differ only in times and identifiers. |
