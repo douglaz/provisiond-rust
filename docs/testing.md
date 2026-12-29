@@ -404,8 +404,8 @@ records the unchanged-baseline failure, fixed outcomes and tested limits.
 `--phase workflow --case w4_preflight`; its
 `w4_restart_error` and `w4_stop_error` selectors isolate the existing restart and survived-stop arms.
 These cases check complete operation errors through authenticated detail and list HTTP reads.
-The restart selector also interrupts a create after acknowledged licensing and checks that
-its reconciliation-pending error and operation view both return `retryable: false`.
+`--phase w6 --case w6_kill_before_order` interrupts a create on both sides of its licence, and
+`w6_failure_before_order` records a failure or a stop there. Both read the error and the operation view.
 The `--phase workflow --case w4_simulator` selector forces two separate-process HTTP orders through
 overlapping acceptance/allocation, checks their four effect stages, and retains both resources through
 simulator restart and durable replay. It also holds an active search iterator while another order

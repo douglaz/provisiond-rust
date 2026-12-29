@@ -2289,6 +2289,190 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-55",
+      "arms": [
+        {
+          "requirement": "CNF-55",
+          "map_arm": "neither the opt-in of the account nor the acknowledgement of the caller buys alone, for an offer that is one machine and for an hourly product of a catalogue",
+          "scenario": "ordering_switched_off",
+          "witnesses": [
+            "w6_ordering_off"
+          ]
+        },
+        {
+          "requirement": "CNF-55 (stop lever arms)",
+          "map_arm": "`test_stop_lever_refuses_queued_simulator_order`",
+          "scenario": "pay_first_and_spend_ceilings",
+          "witnesses": [
+            "test_stop_lever_refuses_queued_simulator_order"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-70",
+      "arms": [
+        {
+          "requirement": "CNF-70",
+          "map_arm": "the runbook names each ceiling, what it counts and that this control plane enforces it, and no ceiling has a default",
+          "scenario": "credential_boundary",
+          "witnesses": [
+            "test_the_runbook_records_each_ceiling"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-82",
+      "arms": [
+        {
+          "requirement": "CNF-82",
+          "map_arm": "the order request itself carries the operation id that the row already held",
+          "scenario": "step8_acknowledgement",
+          "witnesses": [
+            "w4_ack"
+          ]
+        },
+        {
+          "requirement": "CNF-82",
+          "map_arm": "the order names the key that was made for this create, and the row held that key when the order arrived",
+          "scenario": "pay_first_and_spend_ceilings",
+          "witnesses": [
+            "test_internal_pilot_payer_stop_and_cleanup"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-149",
+      "arms": [
+        {
+          "requirement": "CNF-149",
+          "map_arm": "the routing table and the closed sets against the pinned tables, in both directions",
+          "scenario": "credential_boundary",
+          "witnesses": [
+            "test_the_routing_table_is_the_pinned_surface"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-217",
+      "arms": [
+        {
+          "requirement": "CNF-217",
+          "map_arm": "no transaction that holds the lock of a tenant claims an operation",
+          "scenario": "longest_machine_hold",
+          "witnesses": [
+            "w6_waiting_cancellation"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-220",
+      "arms": [
+        {
+          "requirement": "CNF-220",
+          "map_arm": "what a cancellation reserved when it was enqueued pays for the whole stated hold and for the cancellation",
+          "scenario": "longest_machine_hold",
+          "witnesses": [
+            "w6_waiting_cancellation"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-358",
+      "arms": [
+        {
+          "requirement": "CNF-358",
+          "map_arm": "killed before step 8 has committed the create gives everything back, and after it everything stays reserved",
+          "scenario": "create_killed_around_step8",
+          "witnesses": [
+            "w6_kill_before_order"
+          ]
+        },
+        {
+          "requirement": "CNF-358",
+          "map_arm": "in a restored history a create without the marker of step 8 is not taken for one that never ordered",
+          "scenario": "recovery_promotion_and_close",
+          "witnesses": [
+            "w7_step8_restore"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-360",
+      "arms": [
+        {
+          "requirement": "CNF-360",
+          "map_arm": "step 8 refuses a row that is no longer its own and an account that is no longer healthy, and a restart settles and releases in one transaction",
+          "scenario": "step8_guards",
+          "witnesses": [
+            "w6_step8_guards"
+          ]
+        },
+        {
+          "requirement": "CNF-360",
+          "map_arm": "the repeat after a lost reply changes nothing of the row, and nothing is ordered before it is acknowledged",
+          "scenario": "step8_acknowledgement",
+          "witnesses": [
+            "w4_ack"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-361",
+      "arms": [
+        {
+          "requirement": "CNF-361",
+          "map_arm": "a failure or a stop that is recorded before step 9 gives the purchase back, and the same failure after it decides nothing",
+          "scenario": "failure_before_order",
+          "witnesses": [
+            "w6_failure_before_order"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-371",
+      "arms": [
+        {
+          "requirement": "CNF-371",
+          "map_arm": "one listed order with the key of the create is never attached by the engine, before or after the reserve has gone back",
+          "scenario": "unmatched_standard_order",
+          "witnesses": [
+            "w6_standard_channel"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CNF-367",
+      "arms": [
+        {
+          "requirement": "CNF-367",
+          "map_arm": "every write path of the engine, refused at the first statement of each kind of its transactions",
+          "scenario": "create_interruptions",
+          "witnesses": [
+            "w5_generation_record",
+            "w5_superseded"
+          ]
+        },
+        {
+          "requirement": "CNF-367",
+          "map_arm": "ENG-01: Old engine attempts a write after generation advance",
+          "scenario": "startup_generation_fence",
+          "witnesses": [
+            "ENG-01"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -2453,7 +2637,8 @@
         "test_cnf382_disabling_after_claim_records_refused",
         "test_listed_order_is_unrecorded_only_once_its_reserve_is_released",
         "test_cnf10_cnf11_cnf14_stored_ids_and_catalogue_secrets",
-        "test_cnf15_a_success_that_cannot_be_read"
+        "test_cnf15_a_success_that_cannot_be_read",
+        "test_internal_pilot_payer_stop_and_cleanup"
       ],
       "partial_claims": [
         {
@@ -2562,6 +2747,13 @@
           "witnesses": [
             "test_cnf15_a_success_that_cannot_be_read"
           ]
+        },
+        {
+          "id": "CNF-82",
+          "map_arm": "the order names the key that was made for this create, and the row held that key when the order arrived",
+          "witnesses": [
+            "test_internal_pilot_payer_stop_and_cleanup"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -2660,7 +2852,8 @@
         "w5_retained_checkouts",
         "w5_connection_check",
         "w5_generation_record",
-        "w5_process_death"
+        "w5_process_death",
+        "w5_superseded"
       ],
       "partial_claims": [
         {
@@ -2693,9 +2886,10 @@
         },
         {
           "id": "CNF-367",
-          "map_arm": "`w5_generation_record`",
+          "map_arm": "every write path of the engine, refused at the first statement of each kind of its transactions",
           "witnesses": [
-            "w5_generation_record"
+            "w5_generation_record",
+            "w5_superseded"
           ]
         },
         {
@@ -2710,7 +2904,7 @@
       "allowed_non_target_not_run": [],
       "expected_nonzero_exits": {
         "commands": [
-          {"command": "core-probe", "arguments": "", "exit_status": 71, "max_count": 8},
+          {"command": "core-probe", "arguments": "", "exit_status": 71, "max_count": 29},
           {"command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U observer -d postgres", "exit_status": 2}
         ],
         "events": [
@@ -2784,7 +2978,43 @@
         {"event": "w5_successor", "field": "status", "value": "failed", "siblings": {
           "snapshot": {"operation": {"kind": "create", "status": "failed", "error": {"kind": "network", "message": "controlled worker failure"}}}}},
         {"event": "w5_successor", "field": "status", "value": "failed", "siblings": {
-          "snapshot": {"operation": {"kind": "create", "status": "failed", "error": {"kind": "internal", "message": "interrupted by ordinary restart"}}}}}
+          "snapshot": {"operation": {"kind": "create", "status": "failed", "error": {"kind": "internal", "message": "interrupted by ordinary restart"}}}}},
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "engine_start",
+            "error": "engine superseded; no further transaction permitted"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "dispatch_provider",
+            "error": "engine superseded; no further transaction permitted"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "pass",
+            "error": "engine superseded; no further transaction permitted"
+          }
+        },
+        {
+          "event": "client_observation",
+          "field": "message.ok",
+          "value": "false",
+          "siblings": {
+            "command": "listing_refresh",
+            "error": "engine superseded; no further transaction permitted"
+          }
+        }
       ]
     },
     {
@@ -3598,7 +3828,8 @@
         "w7_interruptions",
         "w7_expired_replay",
         "w7_reporting_progress",
-        "w7_ordinary"
+        "w7_ordinary",
+        "w7_step8_restore"
       ],
       "partial_claims": [
         {
@@ -3689,6 +3920,13 @@
           "witnesses": [
             "w7_ordinary"
           ]
+        },
+        {
+          "id": "CNF-358",
+          "map_arm": "in a restored history a create without the marker of step 8 is not taken for one that never ordered",
+          "witnesses": [
+            "w7_step8_restore"
+          ]
         }
       ],
       "expected_negative_controls": [],
@@ -3729,7 +3967,8 @@
           {"child": "w7_close_terminated", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2, "max_count": 3},
           {"child": "w7_close_terminated", "command": "recovery", "arguments": "close *", "exit_status": 1, "max_count": 7},
           {"child": "w7_close_terminated", "command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U app -d postgres", "exit_status": 3},
-          {"child": "w7_close_terminated", "command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U migrator -d postgres", "exit_status": 3, "max_count": 6}
+          {"child": "w7_close_terminated", "command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U migrator -d postgres", "exit_status": 3, "max_count": 6},
+          {"child": "w7_step8_restore", "command": "psql", "arguments": "-XAt -h 127.0.0.1 -p * -U app -d postgres -c 'SELECT 1'", "exit_status": 2}
         ],
         "events": [
           {"child": "w7_lossless", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
@@ -3810,7 +4049,10 @@
           {"child": "w7_close_terminated", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
           {"child": "w7_close_terminated", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15},
           {"child": "w7_close_terminated", "event": "recovery_cli_completed", "field": "exit_status", "exit_status": 1},
-          {"child": "w7_close_terminated", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -9}
+          {"child": "w7_close_terminated", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -9},
+          {"child": "w7_step8_restore", "event": "authority_fenced", "field": "existing_connection_exit", "exit_status": 2},
+          {"child": "w7_step8_restore", "event": "authority_fenced", "field": "new_connection_exit", "exit_status": 2},
+          {"child": "w7_step8_restore", "event": "components_quiesced", "field": "inventory[].exit_status", "exit_status": -15}
         ],
         "timeouts": [
           {"child": "w7_lossy_late_poll", "command": "psql", "arguments": "-XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p * -U administrator -d 'dbname=postgres sslmode=disable gssencmode=disable'"}
@@ -3844,7 +4086,8 @@
         "w7_meter_audit_alarms",
         "w7_meter_audit_startup",
         "w7_close_terminated",
-        "w7_close_outage"
+        "w7_close_outage",
+        "w7_step8_restore"
       ],
       "expected_failures": []
     },
@@ -6801,7 +7044,8 @@
         "test_the_source_check_refuses_each_planted_change",
         "test_the_routing_table_is_the_pinned_surface",
         "test_the_pace_follows_the_kind_the_state_and_the_account",
-        "test_the_examples_of_the_contract_are_valid_input"
+        "test_the_examples_of_the_contract_are_valid_input",
+        "test_the_runbook_records_each_ceiling"
       ],
       "partial_claims": [
         {
@@ -6875,6 +7119,13 @@
           "map_arm": "all 59 examples pass the parser, and each body of a write its validator",
           "witnesses": [
             "test_the_examples_of_the_contract_are_valid_input"
+          ]
+        },
+        {
+          "id": "CNF-70",
+          "map_arm": "the runbook names each ceiling, what it counts and that this control plane enforces it, and no ceiling has a default",
+          "witnesses": [
+            "test_the_runbook_records_each_ceiling"
           ]
         }
       ],
@@ -8168,6 +8419,626 @@
           "map_arm": "an expired deposit is asked about no more but for the one read that closes the watch of its invoice, and minting at the limit leaves the watch bounded",
           "witnesses": [
             "LDG-57/STO-32-active-set-through-restart"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "ordering_switched_off",
+      "lifecycle_class": "provisioning",
+      "title": "A create that the account or the caller does not allow buys nothing",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_ordering_off --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_ordering_off"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-55",
+          "map_arm": "neither the opt-in of the account nor the acknowledgement of the caller buys alone, for an offer that is one machine and for an hourly product of a catalogue",
+          "witnesses": [
+            "w6_ordering_off"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "unsupported",
+              "message": "ordering capability unavailable"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "unsupported",
+              "message": "ordering capability unavailable"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "invalid_request",
+              "message": "invalid request field"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "invalid_request",
+              "message": "invalid request field"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "step8_acknowledgement",
+      "lifecycle_class": "provisioning",
+      "title": "Step 8 repeats after a lost reply before anything is ordered",
+      "command": "python3 tests/postgres/harness.py --phase workflow --case w4_ack --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w4_ack"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-82",
+          "map_arm": "the order request itself carries the operation id that the row already held",
+          "witnesses": [
+            "w4_ack"
+          ]
+        },
+        {
+          "id": "CNF-360",
+          "map_arm": "the repeat after a lost reply changes nothing of the row, and nothing is ordered before it is acknowledged",
+          "witnesses": [
+            "w4_ack"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "longest_machine_hold",
+      "lifecycle_class": "termination",
+      "title": "A cancellation waits for the longest hold that the deployment states",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_waiting_cancellation --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_waiting_cancellation"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-217",
+          "map_arm": "no transaction that holds the lock of a tenant claims an operation",
+          "witnesses": [
+            "w6_waiting_cancellation"
+          ]
+        },
+        {
+          "id": "CNF-220",
+          "map_arm": "what a cancellation reserved when it was enqueued pays for the whole stated hold and for the cancellation",
+          "witnesses": [
+            "w6_waiting_cancellation"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "create_killed_around_step8",
+      "lifecycle_class": "crash_and_failover",
+      "title": "A create whose engine is killed around step 8",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_kill_before_order --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_kill_before_order"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-358",
+          "map_arm": "killed before step 8 has committed the create gives everything back, and after it everything stays reserved",
+          "witnesses": [
+            "w6_kill_before_order"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "internal",
+              "message": "interrupted by ordinary restart"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "internal",
+              "message": "interrupted by ordinary restart"
+            }
+          }
+        },
+        {
+          "event": "killed_create_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "event": "killed_create_observed",
+            "account": "sim-a",
+            "point": "list"
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "internal",
+              "message": "recorded before the kill"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "internal",
+              "message": "recorded before the kill"
+            }
+          }
+        },
+        {
+          "event": "killed_create_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "event": "killed_create_observed",
+            "account": "sim-a",
+            "point": "validated"
+          }
+        },
+        {
+          "event": "killed_create_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "event": "killed_create_observed",
+            "account": "sim-a",
+            "point": "write"
+          }
+        },
+        {
+          "event": "killed_create_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "event": "killed_create_observed",
+            "account": "sim-b",
+            "point": "list"
+          }
+        },
+        {
+          "event": "killed_create_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "event": "killed_create_observed",
+            "account": "sim-b",
+            "point": "validated"
+          }
+        },
+        {
+          "event": "killed_create_observed",
+          "field": "state",
+          "value": "failed",
+          "siblings": {
+            "event": "killed_create_observed",
+            "account": "sim-b",
+            "point": "write"
+          }
+        }
+      ]
+    },
+    {
+      "id": "step8_guards",
+      "lifecycle_class": "provisioning",
+      "title": "What step 8 refuses, and the one transaction of a restart",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_step8_guards --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_step8_guards"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-360",
+          "map_arm": "step 8 refuses a row that is no longer its own and an account that is no longer healthy, and a restart settles and releases in one transaction",
+          "witnesses": [
+            "w6_step8_guards"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "conflict",
+              "message": "provider account unavailable"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "conflict",
+              "message": "provider account unavailable"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "internal",
+              "message": "interrupted by ordinary restart"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "internal",
+              "message": "interrupted by ordinary restart"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "failure_before_order",
+      "lifecycle_class": "provisioning",
+      "title": "A failure or a stop before step 9 gives the purchase back",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_failure_before_order --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_failure_before_order"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-361",
+          "map_arm": "a failure or a stop that is recorded before step 9 gives the purchase back, and the same failure after it decides nothing",
+          "witnesses": [
+            "w6_failure_before_order"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [
+          {
+            "event": "w5_process_exit",
+            "field": "exit_status",
+            "exit_status": 1
+          }
+        ],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": [
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "network",
+              "message": "simulator request refused"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "network",
+              "message": "simulator request refused"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "timeout",
+              "message": "simulator request refused"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "timeout",
+              "message": "simulator request refused"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "internal",
+              "message": "simulator request refused"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "internal",
+              "message": "simulator request refused"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "provider",
+              "message": "simulator request refused"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "provider",
+              "message": "simulator request refused"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "network",
+              "message": "controlled worker failure"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "network",
+              "message": "controlled worker failure"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "conflict",
+              "message": "operation execution was cut off by a stop"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "conflict",
+              "message": "operation execution was cut off by a stop"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.detail.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "conflict",
+              "message": "provider account unavailable"
+            }
+          }
+        },
+        {
+          "event": "operation_http_error_observed",
+          "field": "views.list.status",
+          "value": "failed",
+          "siblings": {
+            "kind": "create_machine",
+            "error": {
+              "kind": "conflict",
+              "message": "provider account unavailable"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "unmatched_standard_order",
+      "lifecycle_class": "provisioning",
+      "title": "A lost reply on a channel without a correlator is for the operator",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_standard_channel --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_standard_channel"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-371",
+          "map_arm": "one listed order with the key of the create is never attached by the engine, before or after the reserve has gone back",
+          "witnesses": [
+            "w6_standard_channel"
           ]
         }
       ],
