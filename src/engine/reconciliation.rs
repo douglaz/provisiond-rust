@@ -715,10 +715,10 @@ impl Engine {
                     // D-153: the provider gives no time for its counter, so this is the time of the read.
                     if !gone && let Some(bytes)=resource["traffic_bytes"].as_i64() {
                         tx.rows("UPDATE provisiond.machines
-                            SET traffic_bytes=$2,traffic_observed_at=$3::text::timestamptz
+                            SET traffic_bytes=$2,traffic_observed_at=$3::text::timestamptz,traffic_allowance_bytes=$4
                             WHERE id=$1::text::uuid AND meter_stopped_at IS NULL
                             AND (traffic_observed_at IS NULL OR traffic_observed_at<=$3::text::timestamptz)",
-                            &[&id,&bytes,&at.to_rfc3339()]).await?;
+                            &[&id,&bytes,&at.to_rfc3339(),&resource["traffic_allowance_bytes"].as_i64()]).await?;
                     }
                     // PRV-35: a successful mapped observation has its own provenance and time.
                     // An action lock or an absent mapping leaves the last network reading alone.
@@ -847,7 +847,8 @@ impl Engine {
             .filter(|(id, _)| !known.contains(*id))
             .map(|(id, resource)| {
                 json!({"kind":"machine","resource":id,"details":{"provider_account":account,
-                    "resource_kind":"machine","external_id":id,"channel":resource["channel"]}})
+                    "resource_kind":"machine","external_id":id,"channel":resource["channel"],
+                    "correlator":resource["correlator"]}})
             })
             .collect();
         let (mut deletions, mut unowned) = (Vec::new(), Vec::new());
@@ -901,6 +902,30 @@ impl Engine {
             }
         }
         Ok((reports, deletions, unowned))
+    }
+    /// Whether a direct read says that the machine an order's reply named does not exist. Without a named
+    /// one the empty search has to do.
+    async fn ordered_is_gone(
+        &self,
+        component: &Component,
+        d: &Dispatcher,
+        descriptor: &Value,
+        account: &str,
+        operation: &str,
+        ordered: Option<&str>,
+    ) -> Result<bool> {
+        let Some(external) = ordered else {
+            return Ok(true);
+        };
+        let get = json!({"account":account,"operation":operation,"external_id":external,"resolution":true});
+        let read = self
+            .reconciliation_call(component, d, descriptor, "/get", &get)
+            .await?;
+        Ok(
+            read.is_ok_and(|v| {
+                v.is_null() || v["present"] == false && v["external_id"] == external
+            }),
+        )
     }
     async fn reconcile_create(
         &self,
@@ -1097,7 +1122,16 @@ impl Engine {
         }
         component.trace(json!({"event":"resolution_search","operation":id,"evidence":evidence}));
         let mut resolution = None;
-        if can_resolve && resources.len() == 1 && !in_progress {
+        // OPS-13/33: an order whose reply named its machine is decided on that machine alone.
+        let details = &row["error"]["details"];
+        let ordered = details["provider_identifiers"]["order_reply"][0].as_str();
+        let ordered = ordered.or_else(|| super::dispatch::external_id(&details["order"]));
+        let another = resources
+            .first()
+            .is_some_and(|found| ordered.is_some_and(|ordered| ordered != found));
+        if another {
+            component.trace(json!({"event":"resolution_found_another_resource","operation":id}));
+        } else if can_resolve && resources.len() == 1 && !in_progress {
             let external = resources.first().context("matched resource")?;
             if let Ok(machine)=self.reconciliation_call(component, d, descriptor,"/get",&json!({"account":account,"operation":id,"external_id":external,"resolution":true})).await? {
                 let observed_at=chrono::Utc::now();
@@ -1108,7 +1142,14 @@ impl Engine {
                     resolution=Some(Resolution{id:id.into(),tenant:tenant.into(),verb:"absent".into(),resolver:"engine".into(),automatic:true,evidence:json!({"search":evidence,"direct_absence":true,"setup_fee_charged":evidence["setup_fee_charged"],"first_unit_charged":evidence["first_unit_charged"]}),machine:Value::Null,earliest_date:None,observed_at});
                 }
             }
-        } else if can_resolve && resources.is_empty() && !in_progress && age >= negative {
+        } else if can_resolve
+            && resources.is_empty()
+            && !in_progress
+            && age >= negative
+            && self
+                .ordered_is_gone(component, d, descriptor, account, id, ordered)
+                .await?
+        {
             resolution = Some(Resolution {
                 id: id.into(),
                 tenant: tenant.into(),

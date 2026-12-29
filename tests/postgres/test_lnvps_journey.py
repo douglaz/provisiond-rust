@@ -131,14 +131,14 @@ iteration_only = unittest.skipIf(os.environ.get('PROVISIOND_BLOCKING_UNITS') == 
 
 
 @contextmanager
-def journey_database():
+def journey_database(variant='default'):
     cache = journey_target(os.environ.get('CARGO_TARGET_DIR', 'target'))
     ready = cache / WARM_BUILD / 'ready.json'
-    prepared = ready.exists() and json.loads(ready.read_text())['source'] == checkout_identity()
+    prepared = variant == 'default' and ready.exists() and json.loads(ready.read_text())['source'] == checkout_identity()
     root = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
     unit = os.environ['PROVISIOND_HARNESS_UNIT']
     with patch.multiple(harness, ROOT=root, UNIT=unit), \
-            invocation(root, 1, journey_variant='default', prepared=prepared), worker_slot():
+            invocation(root, 1, journey_variant=variant, prepared=prepared), worker_slot():
         h = Harness('journey', 20261124)
         try:
             yield h

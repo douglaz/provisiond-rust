@@ -193,6 +193,18 @@ pub(in crate::engine) fn refusal_alarm(component: &str, account: &str) {
     );
 }
 
+/// D-151: the provider accepts the credential, and it is one of another project.
+fn project_alarm(account: &str) {
+    crate::alarm::named_alarm(
+        "engine",
+        "provider_project_unproven",
+        &uuid::Uuid::new_v4().to_string(),
+        "the project of this account's token has no key with the name in project_marker; nothing that it \
+         answers is believed, and nothing is bought or deleted, until an account pass finds the key",
+        &json!({"provider_account":account}),
+    );
+}
+
 impl Driver {
     /// PRV-44/STO-54: ordinary dispatch and recovery use the same account configuration.
     pub(in crate::engine) fn configured(
@@ -215,7 +227,7 @@ impl Driver {
             )?))
         } else if descriptor["kind"] == crate::terms::HETZNER {
             let component = component.clone();
-            let account = account.to_owned();
+            let (account, owner) = (account.to_owned(), account.to_owned());
             Self::Hetzner(Box::new(hetzner::Client::configured(
                 &descriptor,
                 move |request| {
@@ -223,6 +235,7 @@ impl Driver {
                         json!({"event":"hetzner_request","account":account,"request":request}),
                     );
                 },
+                move || project_alarm(&owner),
             )?))
         } else {
             Self::Simulator(Client::configured()?)

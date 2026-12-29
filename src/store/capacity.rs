@@ -36,8 +36,23 @@ const HELD: &str = "WITH month AS (
                 -floor(extract(epoch FROM GREATEST(h.since,month.starts))/3600))::bigint
      FROM held h,month WHERE h.until IS NULL OR h.until>month.starts";
 
+/// The machines and addresses that the last complete account pass found in the project of account $1 and
+/// that nothing here owns. An order still at work owns the machine with its label, unless the provider
+/// named another one for it.
+const UNKNOWN: &str = "SELECT 1 FROM provisiond.cleanup_reports r
+     WHERE r.provider_account=$1 AND r.resource_kind='machine'
+       AND NOT EXISTS (SELECT 1 FROM provisiond.machines m
+           WHERE m.provider_account=$1 AND m.external_id=r.resource_id)
+       AND NOT EXISTS (SELECT 1 FROM provisiond.operations o
+           WHERE o.provider_account=$1 AND o.kind='create' AND o.id::text=r.details->>'correlator'
+             AND o.status IN ('queued','running','needs_reconciliation')
+             AND COALESCE(o.error#>>'{details,provider_identifiers,order_reply,0}',
+                 o.error#>>'{details,order,external_id}',r.resource_id)=r.resource_id)
+     LIMIT 1";
+
 impl Transaction {
-    /// Refuse one more machine of `offer` where it would pass a cap. The caller holds the row lock of the
+    /// Refuse one more machine of `offer` where it would pass a cap, in this month or in the next, or
+    /// while the project holds something unknown: that costs money which no cap counts. The caller holds the row lock of the
     /// account's status until its own row is committed, so two creates never take the same last place.
     /// The caps are read here, so lowering one works at once and touches no machine.
     pub async fn room_for(
@@ -59,15 +74,19 @@ impl Transaction {
         let rows = self
             .rows(HELD, &[&account, &operation, &offer.to_string()])
             .await?;
-        let (mut servers, mut cents) = (0_i64, 0_i64);
+        let (mut servers, mut cents, mut next_month) = (0_i64, 0_i64, 0_i64);
         for row in &rows {
-            servers += i64::from(row.get::<_, bool>(2));
             let price = row.get::<_, Option<&str>>(0).context("accepted price")?;
-            cents = pricing::begun_cost(price, row.get(1), row.get(3), 2)?
-                .checked_add(cents)
-                .context("month's cost")?;
+            let cost = |hours| pricing::begun_cost(price, row.get(1), hours, 2);
+            cents = cents.checked_add(cost(row.get(3))?).context("cost")?;
+            if row.get(2) {
+                servers += 1;
+                let whole = cost(terms::MONTH_HOURS.into())?;
+                next_month = next_month.checked_add(whole).context("cost")?;
+            }
         }
-        if servers > caps.servers || cents > caps.month_cents {
+        let unknown = !self.rows(UNKNOWN, &[&account]).await?.is_empty();
+        if unknown || servers > caps.servers || cents.max(next_month) > caps.month_cents {
             return Err(wire::Error::sold_out().into());
         }
         Ok(())

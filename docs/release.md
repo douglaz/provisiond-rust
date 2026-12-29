@@ -453,7 +453,7 @@ Before this procedure, or any start of a component, uses a database that a build
    Schema 25 records on each `rate_outage` row when its outage ended (D-140), and fills that in for older rows where
    the stored price history shows the return. It adds a nullable column, an index and a function body and takes nothing
    away, so it is no contract step. Earlier binaries still refuse it, because each accepts one exact schema.
-   Schema 27 keeps each machine's traffic reading and why it ended (D-153, D-154). It adds nullable columns, two views and two
+   Schema 27 keeps each machine's traffic reading and why it ended (D-153, D-154). It adds nullable columns, two views, two alarms and two
    fields of the machine view, so it is no contract step. A machine that ended before the upgrade has `end_reason` `null`.
    Schema 26 makes the store refuse what the model of the books calls ill-formed (D-141). It is a contract step.
    Existing rows are checked, and one that breaks a constraint refuses the migration, which then changes nothing. The

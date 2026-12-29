@@ -115,7 +115,7 @@ impl Engine {
         // OPS-2/23, WIR-22: repeat caller validation before decision/fence,
         // capability, marker or dispatch. System cleanup and operator retries
         // never had a customer acknowledgment to repeat.
-        let data=self.preflight_value(c,component,e,"delete_target","SELECT jsonb_build_object('account',o.provider_account,'external_id',m.external_id,'machine_id',m.id,'machine_account',m.provider_account,'request',o.request,'requested_by',o.requested_by,'summary',o.request_summary)::text FROM provisiond.operations o LEFT JOIN provisiond.machines m ON m.id=o.machine_id AND m.tenant_id=o.tenant_id WHERE o.id::text=$1",&[&c.id]).await?;
+        let data=self.preflight_value(c,component,e,"delete_target","SELECT jsonb_build_object('account',o.provider_account,'external_id',m.external_id,'machine_id',m.id,'machine_account',m.provider_account,'request',o.request,'requested_by',o.requested_by,'summary',o.request_summary,'correlator',m.correlator_value,'traffic',EXISTS(SELECT 1 FROM provisiond.episodes e WHERE e.id=o.episode_id AND e.reasons ? 'traffic_allowance'))::text FROM provisiond.operations o LEFT JOIN provisiond.machines m ON m.id=o.machine_id AND m.tenant_id=o.tenant_id WHERE o.id::text=$1",&[&c.id]).await?;
         if data["requested_by"] == "caller" {
             let mut bad = crate::wire::unknown(&data["request"], &["acknowledge_destruction"]);
             if data["request"]["acknowledge_destruction"] != true {
@@ -145,13 +145,28 @@ impl Engine {
             )
             .into());
         }
+        let account = data["account"].as_str().context("delete account")?;
+        let descriptor = d.catalog.get(account).context("delete descriptor")?;
+        // D-153: a disk is destroyed for its traffic only on a counter that was read just now.
+        let mut counter = None;
+        if data["traffic"] == true {
+            let get = json!({"account":account,"operation":c.id,"external_id":data["external_id"]});
+            let read = self
+                .credential_read(component, d, descriptor, "/get", &get, e.into())
+                .await?;
+            counter = read
+                .ok()
+                .filter(|machine| machine["correlator"] == data["correlator"])
+                .and_then(|machine| machine["traffic_bytes"].as_i64())
+                .map(|bytes| (bytes, chrono::Utc::now()));
+        }
         let claim = c.clone();
         let decision = self
             .transaction_stoppable(
                 component,
                 &mut move |tx| {
                     let c = claim.clone();
-                    Box::pin(async move { tx.delete_decision(&c).await })
+                    Box::pin(async move { tx.delete_decision(&c, counter).await })
                 },
                 Some(&e.stopped),
                 None,
@@ -161,8 +176,6 @@ impl Engine {
         if decision == "finished" || decision == "deferred" || decision == "no_rate" {
             return Ok(None);
         }
-        let account = data["account"].as_str().context("delete account")?;
-        let descriptor = d.catalog.get(account).context("delete descriptor")?;
         if !crate::pricing::has(descriptor, "delete_machine") {
             return Err(Error::new(
                 "unsupported",
@@ -207,7 +220,8 @@ impl Engine {
                 component,
                 d,
                 "/delete",
-                &json!({"account":account,"operation":c.id,"external_id":data["external_id"]}),
+                &json!({"account":account,"operation":c.id,"external_id":data["external_id"],
+                    "correlator":data["correlator"]}),
                 e,
             )
             .await?;

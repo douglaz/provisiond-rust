@@ -6,7 +6,7 @@ fn prices_are_exact_or_rounded_up() {
     for (text, expected) in [
         ("0.0100000000000000", "0.01"),
         ("6.2300", "6.23"),
-        ("0.00080000000000001", "0.0008000001"),
+        ("0.00080000000000001", "0.00080001"),
         ("12", "12"),
     ] {
         assert_eq!(amount(units(text).unwrap()), expected);
@@ -14,6 +14,18 @@ fn prices_are_exact_or_rounded_up() {
     for text in ["", ".5", "-1", "1e3", "1.2.3", "99999999999999999999"] {
         assert_eq!(units(text), None, "{text}");
     }
+}
+
+/// D-151: an ordinary build gives the token to the provider alone, whatever the account states.
+#[test]
+fn the_token_goes_to_one_host() {
+    let stated = |origin: Value| json!({"base_url":origin});
+    assert_eq!(origin(&stated(Value::Null), false).unwrap(), ORIGIN);
+    for other in ["https://other.example", "http://127.0.0.1:1", ORIGIN] {
+        assert!(origin(&stated(json!(other)), false).is_err(), "{other}");
+    }
+    assert!(origin(&stated(json!("http://127.0.0.1:1")), true).is_ok());
+    assert!(origin(&stated(json!(ORIGIN)), true).is_err());
 }
 
 #[test]
@@ -46,6 +58,8 @@ fn only_a_priced_type_in_stock_is_offered() {
     let client = Client {
         endpoint: http::Endpoint::parse("https://provider.example").unwrap(),
         token: Zeroizing::new("token".into()),
+        marker: "project".into(),
+        marked: Mutex::new(None),
         offers: serde_json::from_value(json!([{"id":"small","name":"Small","server_type":"cpx22",
             "location":"fsn1","image":"debian-13"}]))
         .unwrap(),
@@ -56,6 +70,7 @@ fn only_a_priced_type_in_stock_is_offered() {
         call_bound: Duration::from_secs(1),
         budget: Mutex::new(None),
         observer: Box::new(|_| ()),
+        foreign: Box::new(|| ()),
     };
     let terms = |kind: &Value, pricing: &Value| {
         let kind = serde_json::from_value(kind.clone()).unwrap();
@@ -79,6 +94,7 @@ fn only_a_priced_type_in_stock_is_offered() {
             json!({"announced":"2026-12-01T00:00:00Z"}),
         ),
         ("/prices/0/price_hourly/net", json!("0.0000")),
+        ("/prices/0/price_hourly/net", json!("100")),
         ("/prices/0/included_traffic", json!(0)),
     ] {
         let mut changed = kind.clone();

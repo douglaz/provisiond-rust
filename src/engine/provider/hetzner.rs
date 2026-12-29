@@ -5,7 +5,7 @@ mod credential;
 mod tests;
 use crate::{
     http,
-    terms::{HetznerOffer, decimal_id, hetzner_offers, traffic_headroom_percent},
+    terms::{HetznerOffer, MONTH_HOURS, decimal_id, hetzner_offers, traffic_headroom_percent},
     wire,
 };
 use k256::elliptic_curve::zeroize::Zeroizing;
@@ -27,10 +27,13 @@ type Observer = Box<dyn Fn(Value) + Send + Sync>;
 
 /// The label that names the create on the server and on its key (PRV-26's exact correlator).
 const LABEL: &str = "provisiond_operation";
-/// Provider prices have more digits than money needs. They are added in 10^-10 of the currency.
-const PRICE_SCALE: u32 = 10;
-/// The most hours in a month, for an address price that states no monthly cap.
-const MONTH_HOURS: u64 = 744;
+/// The one host that is given the token (D-151).
+const ORIGIN: &str = "https://api.hetzner.cloud";
+/// Provider prices have more digits than money needs. They are added in 10^-8 of a euro: with that, and an
+/// hour of at most `DEAREST_HOUR`, each price keeps its runway within 64 bits at every rate that a venue can
+/// give and at every margin and haircut (LDG-33).
+const PRICE_SCALE: u32 = 8;
+const DEAREST_HOUR: u64 = 100 * 10_u64.pow(PRICE_SCALE);
 const PAGE: usize = 50;
 const PAGES: u64 = 40;
 /// Below this many requests left in the hour no create begins, so that reads and deletes can go on.
@@ -39,6 +42,9 @@ const RESERVED_REQUESTS: u64 = 300;
 pub(in crate::engine) struct Client {
     endpoint: http::Endpoint,
     token: Zeroizing<String>,
+    /// The name of the key that marks the project, and whether the token's project has it. Unknown until asked.
+    marker: String,
+    marked: Mutex<Option<bool>>,
     offers: Vec<HetznerOffer>,
     gross: bool,
     headroom_percent: u64,
@@ -48,6 +54,8 @@ pub(in crate::engine) struct Client {
     /// The provider's last statement of the requests left, and when it was made.
     budget: Mutex<Option<(u64, Instant)>>,
     observer: Observer,
+    /// Called when the token turns out to belong to another project.
+    foreign: Box<dyn Fn() + Send + Sync>,
 }
 
 impl fmt::Debug for Client {
@@ -67,6 +75,8 @@ struct Server {
     location: Named,
     #[serde(default)]
     outgoing_traffic: Option<u64>,
+    #[serde(default)]
+    included_traffic: Option<u64>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
 }
@@ -91,6 +101,7 @@ struct PrimaryIp {
     id: u64,
     ip: String,
     assignee_id: Option<u64>,
+    auto_delete: bool,
     location: Named,
 }
 #[derive(Deserialize)]
@@ -168,7 +179,7 @@ impl Server {
             "correlator": self.labelled(), "present": true, "state": state, "name": self.name,
             "region": self.location.name, "public_ips": ips,
             "provider_restricted": self.addresses().any(|address| address.blocked),
-            "traffic_bytes": self.outgoing_traffic,
+            "traffic_bytes": self.outgoing_traffic, "traffic_allowance_bytes": self.included_traffic,
         })
     }
 }
@@ -188,7 +199,7 @@ fn public_ip(text: &str) -> Option<IpAddr> {
     Some(Ipv6Addr::from(host).into())
 }
 
-/// An amount in units of 10^-10, rounded up, so that a price is never understated.
+/// An amount in units of 10^-8, rounded up, so that a price is never understated.
 fn units(text: &str) -> Option<u64> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
@@ -244,10 +255,28 @@ fn after_acceptance(mut error: wire::Error) -> wire::Error {
     error
 }
 
+/// D-151: an ordinary build sends the token to the provider alone. A test build asks a stand-in on the
+/// loopback interface, and never the provider.
+fn origin(descriptor: &Value, test_build: bool) -> anyhow::Result<&str> {
+    use anyhow::Context as _;
+    let stated = &descriptor["base_url"];
+    if !test_build {
+        anyhow::ensure!(
+            stated.is_null(),
+            "a Hetzner account must not state base_url"
+        );
+        return Ok(ORIGIN);
+    }
+    let local = |origin: &&str| origin.starts_with("http://127.0.0.1:");
+    let stated = stated.as_str().filter(local);
+    stated.context("a test build asks only a stand-in on the loopback interface")
+}
+
 impl Client {
     pub(in crate::engine) fn configured(
         descriptor: &Value,
         observer: impl Fn(Value) + Send + Sync + 'static,
+        foreign: impl Fn() + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
         use anyhow::Context as _;
         let text = |name: &'static str| descriptor[name].as_str().context(name);
@@ -256,8 +285,13 @@ impl Client {
             anyhow::Ok(Duration::from_secs(n))
         };
         Ok(Self {
-            endpoint: http::Endpoint::parse(text("base_url")?)?,
+            endpoint: http::Endpoint::parse(origin(
+                descriptor,
+                cfg!(feature = "store-test-hooks"),
+            )?)?,
             token: credential::api_token(text("credential_name")?)?,
+            marker: text("project_marker")?.to_owned(),
+            marked: Mutex::new(None),
             offers: hetzner_offers(descriptor)?,
             gross: descriptor["price_basis"] == "gross",
             headroom_percent: traffic_headroom_percent(descriptor)?,
@@ -266,6 +300,7 @@ impl Client {
             call_bound: seconds("call_seconds")?,
             budget: Mutex::new(None),
             observer: Box::new(observer),
+            foreign: Box::new(foreign),
         })
     }
 
@@ -417,6 +452,32 @@ impl Client {
         Err(bad_reply(false))
     }
 
+    /// D-151: whether the token belongs to the project that the operator marked. In any other project each
+    /// of our servers would be a 404, and be recorded as gone while it runs. An account pass always asks;
+    /// another call asks only until there is an answer.
+    async fn prove_project(&self, path: &str, deadline: Instant) -> Result<()> {
+        let known = *self.marked.lock().expect("project marker");
+        let marked = match known {
+            Some(marked) if path != "/enumerate" => marked,
+            _ => {
+                let filter = format!("&name={}", self.marker);
+                let keys: Result<Vec<SshKey>> = self.all("ssh_keys", &filter, deadline).await;
+                let keys = keys.map_err(|error| {
+                    // Nothing of a change has been sent, so its outcome is certain.
+                    let read = super::READS.contains(&path) || error.0["kind"] == "authentication";
+                    if read { error } else { unproven() }
+                })?;
+                let marked = keys.iter().any(|key| key.name == self.marker);
+                let before = self.marked.lock().expect("project marker").replace(marked);
+                if !marked && before != Some(false) {
+                    (self.foreign)();
+                }
+                marked
+            }
+        };
+        if marked { Ok(()) } else { Err(unproven()) }
+    }
+
     /// PRV-13, D-151: the operator's products with today's price and stock.
     async fn listing(&self, deadline: Instant) -> Result<Value> {
         let types: Vec<ServerType> = self.all("server_types", "", deadline).await?;
@@ -478,9 +539,9 @@ impl Client {
         let addresses = address("ipv4")??.checked_add(address("ipv6").unwrap_or(Some(0))?)?;
         let hourly = units(&price.price_hourly)?
             .checked_add(addresses)
-            .filter(|_| units(&price.price_hourly) != Some(0))?;
+            .filter(|hour| units(&price.price_hourly) != Some(0) && *hour <= DEAREST_HOUR)?;
         let monthly =
-            units(&price.price_monthly)?.checked_add(addresses.checked_mul(MONTH_HOURS)?)?;
+            units(&price.price_monthly)?.checked_add(addresses.checked_mul(MONTH_HOURS.into())?)?;
         let allowance = price.included_traffic;
         let headroom = (u128::from(allowance) * u128::from(self.headroom_percent)).div_ceil(100);
         let headroom = u64::try_from(headroom).ok().filter(|n| *n > 0)?;
@@ -582,11 +643,12 @@ impl Client {
         Ok(json!({"accepted":true,"external_id":created.server.id.to_string()}))
     }
 
-    /// PRV-13/OPS-11: delete one of our servers, then prove that it and its addresses are gone. What is
+    /// PRV-13/OPS-11: delete the server that this `create` made, then prove that it is gone. What is
     /// accepted and not proven in time is left to reconciliation, which only reads.
     async fn delete(
         &self,
         id: u64,
+        create: Option<&str>,
         deadline: Instant,
         on_accepted: http::StatusObserver<'_>,
     ) -> Result<Value> {
@@ -600,10 +662,10 @@ impl Client {
         let Some(server) = server else {
             return Ok(json!({"gone":true}));
         };
-        if server.labelled().is_none() {
+        if create.is_none() || server.labelled().map(String::as_str) != create {
             return Err(refused(
                 "unsupported",
-                "the server does not carry this service's label",
+                "the server does not carry the label of this machine's order",
                 false,
             ));
         }
@@ -627,12 +689,15 @@ impl Client {
                 return Ok(json!({"accepted":true}));
             }
         }
+        // Its addresses go with it. One that stays is never deleted here, because it may be the operator's:
+        // the next account pass reports it, and nothing more is bought until it is gone (D-152).
         for address in server.addresses().filter_map(|address| address.id) {
-            while !self.release(address, id, deadline).await? {
-                if !self.pause(deadline).await {
-                    return Ok(json!({"accepted":true}));
-                }
-            }
+            let left = || self.one::<PrimaryIp>("primary_ips", address, deadline);
+            while left()
+                .await
+                .is_ok_and(|ip| ip.is_some_and(|ip| ip.auto_delete))
+                && self.pause(deadline).await
+            {}
         }
         Ok(json!({"gone":true}))
     }
@@ -661,36 +726,6 @@ impl Client {
         }
     }
 
-    /// An address of a deleted server goes with it. One that stayed costs money, so it is deleted, but
-    /// only while nothing else uses it.
-    async fn release(&self, id: u64, server: u64, deadline: Instant) -> Result<bool> {
-        let address = match self.one::<PrimaryIp>("primary_ips", id, deadline).await {
-            Ok(None) => return Ok(true),
-            Ok(Some(address)) => address,
-            Err(error) if is(&error, 401) => return Err(after_acceptance(error)),
-            Err(_) => return Ok(false),
-        };
-        match address.assignee_id {
-            Some(other) if other != server => return Ok(true),
-            Some(_) => return Ok(false),
-            None => {}
-        }
-        match self
-            .send(
-                "DELETE",
-                &format!("/primary_ips/{id}"),
-                None,
-                deadline,
-                None,
-            )
-            .await
-        {
-            Err(error) if is(&error, 401) => Err(after_acceptance(error)),
-            // The next read decides.
-            _ => Ok(false),
-        }
-    }
-
     fn offer(&self, request: &Value) -> Option<&HetznerOffer> {
         self.offers
             .iter()
@@ -712,6 +747,7 @@ impl Client {
             self.call_bound
         };
         let deadline = Instant::now() + bound;
+        self.prove_project(path, deadline).await?;
         let resources = |servers: Vec<Server>| -> Vec<Value> {
             servers.iter().map(|s| s.resource(account)).collect()
         };
@@ -756,6 +792,7 @@ impl Client {
                 // The provider copies a key into the server, so no registration is ever in use.
                 let keys: Vec<_> = keys
                     .iter()
+                    .filter(|key| key.name != self.marker)
                     .map(|key| json!({"id":key.id,"operation":key.name,"in_use":false}))
                     .collect();
                 Ok(json!({"keys":keys,"complete":true}))
@@ -769,7 +806,8 @@ impl Client {
             }
             "/delete" => {
                 let id = decimal_id(text("external_id")?)?;
-                self.delete(id, deadline, on_accepted).await
+                self.delete(id, body["correlator"].as_str(), deadline, on_accepted)
+                    .await
             }
             "/keys" | "/order" if self.allow_orders => {
                 let operation = text("operation")?;
@@ -842,6 +880,13 @@ impl Client {
             error
         })
     }
+}
+
+/// The request was held back here, because the token's project is not the one that the operator marked.
+fn unproven() -> wire::Error {
+    let mut held = super::not_sent("conflict", "state");
+    held.0["retryable"] = json!(true);
+    held
 }
 
 fn internal() -> wire::Error {

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 
+from hetzner import Hetzner
 from network import HOST, NodeError, die_with_parent, interrupted, private, until
 import payer
 
@@ -123,7 +124,8 @@ class Service:
         self.database()
         wait()
         parameters = self.folder/'parameters.json'
-        parameters.write_text(json.dumps(PARAMETERS))
+        venues = isinstance(self.provider, Hetzner)
+        parameters.write_text(json.dumps(dict(PARAMETERS, rates=self.provider.rates()) if venues else PARAMETERS))
         settings = dict(self.settings('app'), PROVISIOND_LOCAL_PARAMETERS=str(parameters))
         credentials = self.folder/'credentials'
         credentials.mkdir()
@@ -133,7 +135,7 @@ class Service:
             PROVISIOND_RAIL_NODES=str(self.network/'service/rail-nodes.json'),
             CREDENTIALS_DIRECTORY=str(self.network/'service/credentials')))
         self.component('engine', 'restart_pass_complete', dict(
-            settings, PROVISIOND_STARTUP_WAIT_MS='500', PROVISIOND_PROVIDER_SIMULATOR='',
+            settings, **(self.provider.engine() if venues else {}), PROVISIOND_STARTUP_WAIT_MS='500', PROVISIOND_PROVIDER_SIMULATOR='',
             CREDENTIALS_DIRECTORY=str(credentials)))
         until(lambda: self.sql('SELECT 1 FROM provisiond.funding_health WHERE solvency_checked_at IS NOT NULL'), 30,
               'the first check of the holdings is complete')
@@ -155,20 +157,11 @@ class Service:
                  f"VALUES('{self.provider.name}',true,'{json.dumps(account)}')")
         if account['kind'] == 'lnvps':
             self.sql(payer.ROLE.format(password=self.passwords['payer']))
-        else:
-            self.euro_rate()
         private(self.folder/'operator-token', secrets.token_hex(32))
         authority = self.folder/'operator-authority.json'
         authority.write_text(json.dumps([dict(principal='operator', token_env='OPERATOR_TOKEN', admin=True)]))
         return dict(PROVISIOND_OPERATOR_LISTEN=f'{HOST}:{self.operator}', PROVISIOND_OPERATOR_AUTHORITY=str(authority),
                     OPERATOR_TOKEN=(self.folder/'operator-token').read_text())
-
-    def euro_rate(self):
-        """A made-up price, 25 satoshis for a cent, for an hour. This network reaches no source of a real one."""
-        self.sql("""INSERT INTO provisiond.rate_observations(currency,acceptance_order,observed_at,accepted_at,
-            staleness_bound_seconds,rate_num,rate_den,source,haircut_bps,minor_scale,rounding_version,window_rate_num,window_rate_den)
-            SELECT 'EUR',COALESCE(max(acceptance_order),0)+1,clock_timestamp(),clock_timestamp(),3600,25,1,'regtest',0,2,'ceil-v1',25,1
-            FROM provisiond.rate_observations WHERE currency='EUR'""")
 
     def stop(self):
         for process in reversed(self.children):

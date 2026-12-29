@@ -34,6 +34,19 @@ impl Dispatcher {
             drivers.insert(account.clone(), driver);
             catalog.insert(account.clone(), descriptor);
         }
+        // D-151/152: a project has one account, because each account has caps of its own.
+        let mut markers = BTreeSet::new();
+        for accounts in shared.values() {
+            for marker in accounts
+                .iter()
+                .filter_map(|account| catalog[account]["project_marker"].as_str())
+            {
+                ensure!(
+                    accounts.len() == 1 && markers.insert(marker),
+                    "two provider accounts have the same project"
+                );
+            }
+        }
         let pay_first = catalog.iter().filter(|(_, d)| pricing::pay_first(d));
         engine.pay_first_accounts(pay_first.map(|(account, _)| account.clone()).collect())?;
         // LDG-59/64, OVR-19: the maximum tolerated outage is one duration for the deployment.
@@ -407,6 +420,16 @@ impl Engine {
         )? {
             return Err(error.into());
         }
+        // D-152: the caps count the accepted price, so nothing is ordered at a higher one.
+        if pricing::dearer(current, accepted)? {
+            return Err(Error::new(
+                "conflict",
+                "native price moved",
+                true,
+                json!({"reason":"price_moved","shortfall_native":0,"currency":current["currency"]}),
+            )
+            .into());
+        }
         self.order_step(c, component, e, 7).await?;
         let driver = d.driver(account)?;
         driver.validate(r, descriptor, current, &c.id)?;
@@ -587,6 +610,16 @@ impl Engine {
             .into());
         }
         let external = resources.keys().next().context("resource")?;
+        // PRV-26: the order's reply named its machine. Another one with the same label is not it.
+        if external_id(&reply).is_some_and(|ordered| ordered != external) {
+            return Err(Error::new(
+                "provider",
+                "verification found another resource than the order's",
+                false,
+                json!({"accepted":true}),
+            )
+            .into());
+        }
         identifiers.single_match = identifiers.by_source.get("search").is_some_and(|ids| ids.contains(external));
         let machine = self.credential_read(
             component, d, descriptor, "/get",

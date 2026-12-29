@@ -274,7 +274,8 @@ get /v1/machines
 ```
 
 The machine is `running` about five seconds after the order, with addresses from the ranges for documentation. Nothing listens there. The price of a euro
-is made up: 2,500 satoshis. Usage is charged each second, and no invoice of the provider has to be paid.
+comes from stand-ins for three exchanges, at about 45,000 euros a bitcoin. The lab builds the service with its test hooks, because an ordinary build asks only the real
+provider and the real exchanges. Usage is charged each second, and no invoice of the provider has to be paid.
 
 The stand-in shows what it holds, and does what a real project does by chance. `traffic` moves a server's counter: at 10 TB the service deletes the machine.
 `stock` empties a server type, `refuse_token` refuses the service's token, and `faults` loses or delays one reply:

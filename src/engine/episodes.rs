@@ -25,7 +25,12 @@ impl Transaction {
         Ok(())
     }
     /// OPS-41's order is decided on this transaction's reads before capability.
-    pub(in crate::engine) async fn delete_decision(&mut self, c: &Claim) -> Result<String> {
+    /// `counter` is the traffic that a cancellation for traffic read just before.
+    pub(in crate::engine) async fn delete_decision(
+        &mut self,
+        c: &Claim,
+        counter: Option<(i64, DateTime<Utc>)>,
+    ) -> Result<String> {
         ensure!(
             self.engine_fenced,
             "delete worker requires generation fence"
@@ -44,7 +49,7 @@ impl Transaction {
             return Ok("deferred".into());
         }
         ledger::serialize(self, &[&c.tenant]).await?;
-        let rows=self.rows("SELECT o.machine_id::text,o.episode_id::text,o.requested_by,m.state,m.destroy_committed::text,e.state,COALESCE(t.status,'active'),s.status IS NOT DISTINCT FROM 'terminated',m.meter_quarantined,COALESCE(e.reasons ? 'traffic_allowance',false) FROM provisiond.operations o JOIN provisiond.machines m ON m.id=o.machine_id LEFT JOIN provisiond.episodes e ON e.id=o.episode_id LEFT JOIN provisiond.tenants t ON t.id=o.tenant_id LEFT JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id=$1::text::uuid AND o.status='running' AND o.claim_number=$2 FOR UPDATE OF o,m",&[&c.id,&c.number]).await?;
+        let rows=self.rows("SELECT o.machine_id::text,o.episode_id::text,o.requested_by,m.state,m.destroy_committed::text,e.state,COALESCE(t.status,'active'),s.status IS NOT DISTINCT FROM 'terminated',m.meter_quarantined,COALESCE(e.reasons ? 'traffic_allowance',false),COALESCE(jsonb_array_length(e.reasons)=1,false) FROM provisiond.operations o JOIN provisiond.machines m ON m.id=o.machine_id LEFT JOIN provisiond.episodes e ON e.id=o.episode_id LEFT JOIN provisiond.tenants t ON t.id=o.tenant_id LEFT JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.id=$1::text::uuid AND o.status='running' AND o.claim_number=$2 FOR UPDATE OF o,m",&[&c.id,&c.number]).await?;
         let Some(row) = rows.first() else {
             return Ok("finished".into());
         };
@@ -71,11 +76,16 @@ impl Transaction {
             let retry = row.get::<_, String>(2) == "operator"
                 && row.get::<_, Option<String>>(4).as_deref() == Some(&episode);
             let suspended = row.get::<_, String>(6) == "suspended";
-            // D-153: money does not lift the traffic bound, so there is no funding to test.
-            let traffic: bool = row.get(9);
+            // D-153: money does not lift the traffic bound, so there is no funding to test. Below the
+            // bound, or with no reading, a cancellation for traffic alone ends here: a later reading
+            // opens another.
+            let bound: bool = row.get(9);
+            let traffic = bound && self.traffic_reached(&machine, counter).await?;
+            let lifted = bound && row.get(10);
             if !retry && !suspended && !traffic {
                 // OPS-41 steps 3 to 5. `None` is a machine the outage's bound cancels unfunded.
                 let funded = match self.derive_runway(&machine).await? {
+                    _ if lifted => Some(true),
                     Some(funded) => Some(funded),
                     None if self.outage_bound_reached(&machine).await? => {
                         // Step 5: contend with the accepting write that closes this machine's row.
@@ -129,6 +139,25 @@ impl Transaction {
             }
         }
         Ok("dispatch".into())
+    }
+    /// D-153: store the counter that was just read, and say whether it is past the machine's bound.
+    async fn traffic_reached(
+        &mut self,
+        machine: &str,
+        counter: Option<(i64, DateTime<Utc>)>,
+    ) -> Result<bool> {
+        let Some((bytes, at)) = counter else {
+            return Ok(false);
+        };
+        let rows = self
+            .rows(
+                "UPDATE provisiond.machines SET traffic_bytes=$2,traffic_observed_at=$3::text::timestamptz
+                 WHERE id=$1::text::uuid
+                 RETURNING provisiond.traffic_reached(traffic_bytes,traffic_observed_at,native_terms)",
+                &[&machine, &bytes, &at.to_rfc3339()],
+            )
+            .await?;
+        Ok(rows.first().is_some_and(|row| row.get(0)))
     }
     /// OPS-41 step 4, LDG-65/72: with no rate, or with a meter that cannot be trusted, the funding
     /// test has no answer. The attempt waits, writes no fence and calls no provider.

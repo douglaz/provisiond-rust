@@ -9,20 +9,25 @@ How to sell Hetzner Cloud servers from one project, with limits on what they can
 Make one project at Hetzner that is used for nothing else. The engine reports every server in it that it did not order, and the caps count only
 its own. Make one API token there with **Read & Write**. A token belongs to one project and reaches no other.
 
+Mark the project: add one SSH key to it in the console, with a name that no other project has, and state that name as `project_marker`. Make a new key pair for this
+and throw the private half away, because the provider takes each public key once in a project and nobody has to log in with it. The engine looks for this key at its start and in each account
+pass. If the token belongs to another project, the key is not there. The engine then believes no answer, buys and deletes nothing, and raises
+`provider_project_unproven`. Leave the key there while the account exists.
+
 Put the token alone in a file of the engine's credentials directory (`CREDENTIALS_DIRECTORY`), for example with systemd's `LoadCredential=`.
-`credential_name` is the file's name. The engine reads it once, at its start. The API process does not need it.
+`credential_name` is the file's name. The engine reads it once, at its start, and sends it to `api.hetzner.cloud` only. The API process does not need it.
 
 When the provider refuses the token, the engine stops all calls on the account and raises `provider_credential_refused`: see
 [the runbook](runbook.md#replace-a-refused-provider-credential). Machines that run go on running and costing money until then.
 
 ## The account
 
-One row in `provisiond.provider_accounts` for the project, and never two, because each row has caps of its own. Its descriptor:
+One row in `provisiond.provider_accounts` for the project. Two rows with the same token or the same marker do not start, because each row has caps of its own. Its descriptor:
 
 ```json
 {
   "kind": "hetzner_cloud",
-  "base_url": "https://api.hetzner.cloud",
+  "project_marker": "provisiond-pilot",
   "credential_name": "hetzner",
   "allow_orders": true,
   "currency": "EUR",
@@ -42,12 +47,21 @@ One row in `provisiond.provider_accounts` for the project, and never two, becaus
 
 | Setting | What it is |
 |---|---|
+| `project_marker` | The name of the SSH key that marks the project: letters, digits, `_` and `-`, at most 63 |
 | `price_basis` | `net` if the invoice has no tax that you must bear, else `gross`. It decides the cost that prices and caps start from |
 | `max_servers` | The most servers at once. It counts those that run, those being ordered, those with an unknown outcome and those whose deletion is not confirmed |
-| `max_month_cents` | The most that this UTC month can cost, in euro cents: what it cost so far and the worst case to its end. Traffic is not in it |
+| `max_month_cents` | The most that a UTC month can cost, in euro cents. This month: what it cost so far and the worst case to its end. The next one: every server for the whole month |
 | `traffic_headroom_percent` | The part of the provider's allowance that is not sold. A machine is deleted at the rest. 50 if it is not stated |
 | `traffic_unread_seconds` | After how long without a reading `traffic_counter_unread` is raised |
 | `offers` | What is sold. Price, stock and allowance come from the provider. A type that is missing, deprecated or not available there is sold out |
+
+The month's cap often comes before the count: a `cpx22` with its address is €6.83 for a whole month without tax, so €30 holds four of them, not five.
+
+**What the caps do not hold:** traffic over the allowance, and a price that the provider raises for servers that already run. When a price rises, read the new sum in the
+console and delete what is too much.
+
+**A server or an address that the engine does not know stops all sales** of the account, because it costs money that no cap counts. The alarm
+`unrecorded_provider_resource` names it. Remove it at the provider: the next account pass sells again.
 
 The two caps have no default, and an account without both does not start. `account_sweep_seconds` in the parameters is the interval of the
 traffic readings: use 60. The rate feed needs EUR.
@@ -61,13 +75,14 @@ The provider refuses an image that it no longer has, and the create then fails w
 - **The offer** has `"traffic_bound": {"limit_bytes": N}` and says in `traffic_disclosure` that a machine that reaches it is deleted.
 - **The machine view** has `"traffic": {"limit_bytes": N, "used_bytes": N, "observed_at": "…"}` for this month's outgoing traffic, and `end_reason`:
   `null`, `customer`, `runway_over`, `rate_outage`, `traffic_limit` or `other`.
-- **"Sold out"** is `invalid_request` with `details.sold_out` `true`. It means that a cap is reached or that the provider has none left.
+- **"Sold out"** is `invalid_request` with `details.sold_out` `true`. It means that a cap is reached, that the project holds something unknown, or that the provider has none left.
 - **The same key twice:** a second order with a key that is still registered fails with a conflict that says so. The key is free again about a minute after
   the first machine runs.
 
 `user_data` can hold a secret, for example a one-time key. The provider gets exactly the customer's text, and nothing is joined to it. It is in the
 stored request until the create settles, and then in no table. No log and no answer shows it. It is in the database's write-ahead log and in
-backups made in that time, and the server's own metadata service shows it to every program on the machine. A text with U+0000 is refused.
+backups made in that time, and the server's own metadata service shows it to every program on the machine. PostgreSQL must not log the parameters of statements, or the text can reach its log:
+set `log_parameter_max_length = 0` and `log_parameter_max_length_on_error = 0`. A text with U+0000 is refused.
 
 ## Stop selling
 
@@ -87,7 +102,8 @@ A deletion that ends without proof raises `cancellation_unfinished` when the sys
 
 ## Check that the project is empty
 
-After the last machine is deleted, the console must show **no server, no Primary IP and no SSH key**. An address without a server costs money.
+After the last machine is deleted, the console must show **no server, no Primary IP and no SSH key but the marker**. An address without a server costs money, and the engine never
+deletes one: remove it by hand.
 The engine compares the project with its records in each account pass and raises `unrecorded_provider_resource` for a server or an address
 (`primary_ip-…`), and `unowned_provider_key` for a key. A key is left over when the reply to its registration was lost. Remove it by hand: until then
 nobody can order with that public key.

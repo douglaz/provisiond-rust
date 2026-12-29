@@ -74,20 +74,27 @@ class Cloud:
         self.requests, self.faults, self.released = [], [], threading.Event()
         self.stock = {(kind, place): True for kind in TYPES for place in LOCATIONS}
         self.budget, self.refilled = 3600.0, time.monotonic()
-        self.refuse_token = self.keep_addresses = False
+        self.prices = {name: kind[5:] for name, kind in TYPES.items()}
+        self.refuse_token = self.keep_addresses = self.hide_new = self.elsewhere = False
+        # The operator's own key that marks the project. It is apart, because no order makes it.
+        self.marker = dict(id=self.id(), name='lab-project', fingerprint='00', public_key='', labels={}, created=now())
         self.delete_seconds = 0.2
 
     def control(self, change):
         """What a test or a developer can do to the project:
         `stock`: {type: available}; `traffic`: {server: bytes sent this month}; `status`: {server: status};
-        `locked`: {server: how many deletions are refused}; `blocked`: {server: bool};
-        `refuse_token`, `keep_addresses`, `delete_seconds`, `boot_seconds`, `budget`;
+        `locked`: {server: how many deletions are refused}; `blocked`, `hidden` (in no list): {server: bool};
+        `included_traffic`: {server: bytes}; `prices`: {type: [net of an hour, net of a month]};
+        `keep_addresses`: a server's addresses outlive it; `hide_new`: new servers are `hidden`;
+        `elsewhere`: the token is one of another project, which is empty;
+        `refuse_token`, `delete_seconds`, `boot_seconds`, `budget`;
         `faults`: requests to spoil, each {method, path (its start), kind, times}, where kind is `lose` (do it, then
         close without a reply), `hold` (do it, then wait for `release` before the reply), `slow` (wait `seconds`
         first) or `status` (do nothing and answer `status`)."""
         for kind, available in change.pop('stock', {}).items():
             self.stock.update({(kind, place): available for place in LOCATIONS})
-        for field in ('traffic', 'status', 'locked', 'blocked'):
+        self.prices.update(change.pop('prices', {}))
+        for field in ('traffic', 'status', 'locked', 'blocked', 'hidden', 'included_traffic'):
             for server, value in change.pop(field, {}).items():
                 self.servers[int(server)][field] = value
         for fault in change.pop('faults', []):
@@ -95,8 +102,10 @@ class Cloud:
         if change.pop('release', False):
             self.released.set()
         for name, value in change.items():
-            assert name in ('refuse_token', 'keep_addresses', 'delete_seconds', 'boot_seconds', 'budget'), name
+            assert name in ('refuse_token', 'keep_addresses', 'hide_new', 'elsewhere', 'delete_seconds', 'boot_seconds', 'budget'), name
             setattr(self, name, value)
+        for address in self.addresses.values():
+            address['auto_delete'] = not self.keep_addresses
 
     def inspect(self):
         self.settle()
@@ -128,7 +137,8 @@ class Cloud:
         return dict(LOCATIONS[name], name=name, latitude=50.47612, longitude=12.370071)
 
     def server_type(self, name):
-        number, cores, memory, disk, architecture, hour, month = TYPES[name]
+        number, cores, memory, disk, architecture, *_ = TYPES[name]
+        hour, month = self.prices[name]
         return dict(id=number, name=name, description=name.upper(), cores=cores, memory=memory, disk=disk, deprecated=False,
                     prices=[dict(location=place, price_hourly=price(hour), price_monthly=price(month), included_traffic=20*TB,
                                  price_per_tb_traffic=price('1.0000')) for place in LOCATIONS],
@@ -147,7 +157,7 @@ class Cloud:
                     server_type=self.server_type(s['server_type']), location=self.location(s['location']),
                     image=dict(id=1, type='system', status='available', name=s['image'], description=s['image']),
                     iso=None, rescue_enabled=False, locked=s['locked'] > 0, backup_window=None,
-                    outgoing_traffic=s['traffic'], ingoing_traffic=0, included_traffic=20*TB,
+                    outgoing_traffic=s['traffic'], ingoing_traffic=0, included_traffic=s['included_traffic'],
                     protection=dict(delete=False, rebuild=False), labels=s['labels'], volumes=[], load_balancers=[],
                     primary_disk_size=TYPES[s['server_type']][3], placement_group=None)
 
@@ -184,6 +194,7 @@ class Cloud:
         self.servers[number] = dict(
             id=number, name=body['name'], server_type=kind, location=place, image=image, labels=labels, created=now(),
             since=time.monotonic(), status='initializing', deleting=None, locked=0, traffic=0, blocked=False,
+            hidden=self.hide_new, included_traffic=20*TB,
             user_data=body.get('user_data'), ssh_keys=[self.keys[key]['public_key'] for key in body.get('ssh_keys', [])])
         for family in ('ipv4', 'ipv6'):
             if body.get('public_net', {}).get('enable_'+family, True):
@@ -192,7 +203,7 @@ class Cloud:
                 address = self.id()
                 self.addresses[address] = dict(id=address, name=f'primary_ip-{address}', labels={}, created=now(), blocked=False,
                                                location=self.location(place), ip=ip, dns_ptr=[], protection=dict(delete=False),
-                                               type=family, auto_delete=True, assignee_type='server', assignee_id=number)
+                                               type=family, auto_delete=not self.keep_addresses, assignee_type='server', assignee_id=number)
         return 201, dict(server=self.server(self.servers[number]), action=self.action('create_server', number),
                          next_actions=[self.action('start_server', number)],
                          root_password=None if body.get('ssh_keys') else secrets.token_hex(10))
@@ -217,6 +228,8 @@ class Cloud:
     def listing(self, name, items, query):
         if selector := query.get('label_selector'):
             items = [item for item in items if selected(item['labels'], selector)]
+        if name_filter := query.get('name'):
+            items = [item for item in items if item['name'] == name_filter]
         page, size = int(query.get('page', 1)), min(int(query.get('per_page', 25)), 50)
         last = max(1, -(-len(items)//size))
         return 200, {name: items[(page-1)*size:page*size], 'meta': dict(pagination=dict(
@@ -245,6 +258,8 @@ class Cloud:
     def serve(self, method, path, query, body):
         self.settle()
         found = dict(servers=self.servers, ssh_keys=self.keys, primary_ips=self.addresses)
+        if self.elsewhere:
+            found = dict.fromkeys(found, {})
         kind, _, number = path.removeprefix('/v1/').partition('/')
         match method, kind, number:
             case 'GET', 'server_types', '':
@@ -256,8 +271,12 @@ class Cloud:
             case 'POST', 'ssh_keys', '':
                 return self.create_key(body)
             case 'GET', 'servers' | 'ssh_keys' | 'primary_ips', '':
-                items = found[kind].values()
-                return self.listing(kind, [self.server(s) for s in items] if kind == 'servers' else list(items), query)
+                items = list(found[kind].values())
+                if kind == 'servers':
+                    items = [self.server(s) for s in items if not s['hidden']]
+                elif kind == 'ssh_keys' and not self.elsewhere:
+                    items.append(self.marker)
+                return self.listing(kind, items, query)
             case 'GET' | 'DELETE', 'servers' | 'ssh_keys' | 'primary_ips', _ if number.isdigit():
                 number = int(number)
                 if number not in found[kind]:
@@ -359,8 +378,8 @@ class Hetzner:
     """The stand-in as the lab's provider."""
     name = 'hetzner'
 
-    def __init__(self, folder, port):
-        self.folder, self.port, self.vm = Path(folder).absolute(), port, None
+    def __init__(self, folder, port, venues):
+        self.folder, self.port, self.venues, self.vm, self.exchange = Path(folder).absolute(), port, venues, None, None
         self.token = secrets.token_hex(32)
 
     def start(self):
@@ -371,6 +390,19 @@ class Hetzner:
             self.vm = subprocess.Popen(
                 [sys.executable, '-B', __file__, '--port', str(self.port), '--token-file', str(self.folder/'token'), '--boot-seconds', '5'],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, preexec_fn=die_with_parent)
+
+        from exchange import Exchange
+        self.exchange = Exchange(self.venues)
+        (self.folder/'control/rates').mkdir(parents=True)
+        (self.folder/'control/rates/venues').write_text(f'http://{HOST}:{self.venues}')
+
+    def engine(self):
+        """The service's build with the test hooks takes the addresses of both stand-ins, and an ordinary one takes none."""
+        return dict(PROVISIOND_TEST_CONTROL=str(self.folder/'control'))
+
+    def rates(self):
+        return dict(sources=['kraken', 'bitvavo', 'binance'], staleness_seconds=60, deviation_band_bps=200, cadence_seconds=5,
+                    currencies=dict(EUR=dict(window_seconds=900, quorum=3, minor_scale=2, haircut_bps=100)))
 
     def ready(self):
         from network import until
@@ -385,13 +417,15 @@ class Hetzner:
     def stop(self):
         from network import stop_process
         stop_process(self.vm)
+        if self.exchange:
+            self.exchange.stop()
 
 
 def account(base_url, credential_name, **changes):
     """The service's description of an account here. Every bound suits a person at a keyboard, or a test."""
     return dict(dict(
         kind='hetzner_cloud', allow_orders=True, base_url=base_url, credential_name=credential_name, currency='EUR',
-        price_basis='net', max_servers=5, max_month_cents=3000, traffic_unread_seconds=600, offers=[
+        project_marker='lab-project', price_basis='net', max_servers=5, max_month_cents=3000, traffic_unread_seconds=600, offers=[
             dict(id='small', name='2 cores, 4 GB, 80 GB', server_type='cpx22', location='fsn1', image='debian-13'),
             dict(id='small-arm', name='2 Arm cores, 4 GB, 40 GB', server_type='cax11', location='hel1', image='debian-13')],
         meter_seconds=1, call_seconds=10, read_seconds=5, visibility_seconds=5, resolution_seconds=5, hold_seconds=1,

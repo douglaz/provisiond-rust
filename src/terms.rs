@@ -273,6 +273,9 @@ pub fn hetzner_offers(config: &Value) -> Result<Vec<HetznerOffer>> {
     Ok(offers)
 }
 
+/// The most hours in a month.
+pub const MONTH_HOURS: u16 = 744;
+
 /// D-152: the most that one account may hold and may cost in a UTC month.
 #[derive(Clone, Copy)]
 pub struct Caps {
@@ -314,8 +317,15 @@ fn hetzner_declaration(account: &str, config: &Value) -> Result<Map<String, Valu
         !hetzner_offers(config)?.is_empty(),
         "a Hetzner account must state its offers"
     );
-    Address::parse(config["base_url"].as_str().context("Hetzner base URL")?)
-        .map_err(|_| invalid("expected HTTPS or localhost HTTP with an explicit port"))?;
+    // An order's key is named by its operation, so the marker is never such a name.
+    ensure!(
+        config["project_marker"]
+            .as_str()
+            .is_some_and(|name| valid_offer_name(name)
+                && name.len() <= 63
+                && uuid::Uuid::parse_str(name).is_err()),
+        "a Hetzner account must state project_marker, the name of an SSH key in its project"
+    );
     ensure!(
         config["currency"] == "EUR"
             && matches!(config["price_basis"].as_str(), Some("net" | "gross"))

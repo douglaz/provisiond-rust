@@ -95,6 +95,21 @@ fn exact(s: &str, scale: u32) -> Result<Q> {
     let unit = 10_i128.checked_pow(finer).context("price precision")?;
     Q::new(minor(s, scale + finer)?.into(), unit)
 }
+/// D-152: whether the provider now charges more than the `accepted` offer says that an account's caps count.
+pub(crate) fn dearer(current: &Value, accepted: &Value) -> Result<bool> {
+    if accepted["month_limit"].is_null() {
+        return Ok(false);
+    }
+    for price in ["recurring_price", "month_limit"] {
+        let of = |offer: &Value| exact(offer[price].as_str().context("offer price")?, 2);
+        let (now, then) = (of(current)?, of(accepted)?);
+        let left = now.n.checked_mul(then.d).context("price overflow")?;
+        if left > then.n.checked_mul(now.d).context("price overflow")? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 /// D-152: what a provider charges for `periods` begun periods of `price`, at most `limit`, in whole minor
 /// units and rounded up. It is a cost, never a customer's price.
 pub(crate) fn begun_cost(

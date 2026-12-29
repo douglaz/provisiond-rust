@@ -1,13 +1,12 @@
 """D-151 to D-154, PRV-9/13b/26/41, OPS-21/33, OVR-21: whole lives of Hetzner Cloud machines, on real PostgreSQL.
 
 The provider is the stand-in of tools/regtest/hetzner.py, in this process, so that a test can look into the
-project and spoil a request at an exact point."""
+project and spoil a request at an exact point. The components are the build with the test hooks: an ordinary
+one asks the real provider and the real exchanges, whatever its settings say."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
-from fractions import Fraction
+from datetime import datetime, timezone
 import json
-from math import ceil
 from pathlib import Path
 import sys
 from threading import Thread
@@ -19,12 +18,17 @@ from harness import eventually
 from journey import LnvpsWorkflow
 from test_cleanup_journey import alarms
 from test_lnvps_journey import cleanup_reports, iteration_only, journey_database
+from test_metering_journey import rewind, set_cadence
 from w4_regressions import funded
 from w5 import snapshot
 from w6 import deletion, operation_state, operator
+from w6_extension import at, mark, usage
+from w6_rates import configure, venue_stand_in
 from workflow import PARAMETERS, Workflow
 
 TOKEN = 'standintoken' * 5
+# What a machine of this offer can cost in a whole month: 6.23 euros and 744 hours of the address, in cents.
+WHOLE_MONTH = 683
 MARKER = 'first-boot-host-key-marker'
 # A first-boot script with everything that a careless copy changes: line ends, quotes, escapes, two forms of one letter.
 SCRIPT = f'''#!/bin/sh\r\nprintf '%s\\n' "it's {MARKER}" `id` $HOME \\\\ \\u0041\t\n{{"é": "e\u0301 鍵 🔑 \u2028"}}  \n\n'''
@@ -43,7 +47,7 @@ class HetznerWorkflow(LnvpsWorkflow):
         self.credentials.mkdir(mode=0o700)
         (self.credentials/'hetzner-lab').write_text(TOKEN)
         # The listing and the runway's date are worked out again each second, so a test can change what they come from.
-        Workflow.__init__(self, h, default_build=True, operator=True,
+        Workflow.__init__(self, h, operator=True,
                           parameters=dict(PARAMETERS, listing_refresh_seconds=1, rederivation_seconds=1))
 
     def launch_api(self):
@@ -75,6 +79,14 @@ class HetznerWorkflow(LnvpsWorkflow):
         assert view['end_reason'] == reason and view['committed_sats'] == 0, view
         return view
 
+    def sold_out(self, tenant, key):
+        """The next account pass found something, or found it gone: whether that stops an order."""
+        passes = len(self.events('engine', 'account_pass_complete'))
+        eventually(lambda: len(self.events('engine', 'account_pass_complete')) >= passes+2)
+        status, reply = hetzner_request(self, self.body(tenant), tenant, key)
+        assert status == 202 or reply['error']['details']['sold_out'], reply
+        return None if status == 400 else reply['id']
+
     def empty(self):
         """The project holds nothing that costs money, and nothing was reported as left over."""
         eventually(lambda: not self.cloud.keys)
@@ -102,11 +114,16 @@ class HetznerWorkflow(LnvpsWorkflow):
 
 @contextmanager
 def hetzner_workflow(**changes):
-    with journey_database() as h:
+    with journey_database('hooks') as h:
         w = HetznerWorkflow(h, **changes)
         try:
             # The rate has held for a day, so a test may move a meter's mark back.
             h.sql("UPDATE provisiond.fixture_rate_history SET accepted_at=accepted_at-interval '1 day'")
+            now = datetime.now(timezone.utc)
+            if (now.day, now.hour//7) == (1, 0):
+                # In the first six hours of a month no counter cancels anything, so these cases start it earlier.
+                h.sql("""CREATE OR REPLACE FUNCTION provisiond.traffic_month() RETURNS timestamptz LANGUAGE sql STABLE
+                    AS $$ SELECT transaction_timestamp()-interval '7 hours' $$""")
             w.start_engine()
             eventually(lambda: h.sql('SELECT count(*) FROM provisiond.offer_listings') == '1')
             yield w
@@ -144,7 +161,7 @@ def answers(w, tenant, op):
 class HetznerJourneyTests(unittest.TestCase):
     def test_a_whole_life_and_a_foreign_server(self):
         with hetzner_workflow() as w:
-            foreign = w.cloud.create_server(dict(name='foreign', server_type='cax11', image='debian-13'))[1]['server']['id']
+            stranger = lambda: w.cloud.create_server(dict(name='foreign', server_type='cax11', image='debian-13'))[1]['server']['id']
             w.fault('POST', '/v1/servers', 'status', status=422, code='invalid_input')
             tenant = funded(w, 'life', 5000)
             refused = w.order(tenant, 'refused', user_data=SCRIPT)
@@ -160,6 +177,13 @@ class HetznerJourneyTests(unittest.TestCase):
             self.assertEqual(offer['traffic_bound'], dict(limit_bytes=10*hetzner.TB))
             self.assertIn('deleted', offer['traffic_disclosure'])
             w.fault('POST', '/v1/servers', 'hold')
+            # Nothing is bought beside a server that no record owns, and its removal lifts that.
+            foreign = stranger()
+            self.assertIsNone(w.sold_out(tenant, 'beside'))
+            self.assertEqual(cleanup_reports(w.h, 'machine'), {str(foreign)})
+            w.cloud.servers.clear()
+            w.cloud.addresses.clear()
+            eventually(lambda: not cleanup_reports(w.h, 'machine'))
             op = w.order(tenant, 'life', user_data=SCRIPT)
             eventually(lambda: len(w.sent('POST', '/v1/servers')) == 2)
             # Until the create settles, the stored request alone has the script, and no answer shows it.
@@ -168,7 +192,8 @@ class HetznerJourneyTests(unittest.TestCase):
             w.cloud.control(dict(release=True))
             w.wait_status(op, 'succeeded')
             machine = w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{op}'")
-            (server,) = [s for s in w.cloud.inspect()['servers'] if s['id'] != foreign]
+            (server,) = w.cloud.inspect()['servers']
+            foreign = stranger()
             self.assertEqual((server['user_data'].encode(), server['labels']), (SCRIPT.encode(), dict(provisiond_operation=op)))
             self.assertEqual(found(w, MARKER), [], 'a create left the first-boot script behind')
             self.assertNotIn(MARKER, answers(w, tenant, op))
@@ -185,9 +210,13 @@ class HetznerJourneyTests(unittest.TestCase):
                              (10*hetzner.TB, 10*hetzner.TB-1, None))
             w.request('POST', f'/v1/machines/{machine}/actions/extend-runway',
                       dict(additional_seconds=3600, max_commitment_sats=100_000), tenant, 'longer-runway')
-            w.h.sql(f"""UPDATE provisiond.meter_totals SET billing_period=to_char(now() AT TIME ZONE 'UTC','YYYY-MM'),
-                high_water_mark=clock_timestamp()-interval '600 seconds' WHERE subject_id='{machine}'""")
-            eventually(lambda: [e for e in operation_state(w, op)['ledger'] if e['kind'] == 'usage_debit'])
+            rewind(w, op, 600)
+            eventually(lambda: usage(operation_state(w, op)))
+            # The label of another order is not this machine's, so nothing is deleted.
+            w.cloud.servers[server['id']]['labels'] = dict(provisiond_operation=refused)
+            w.wait_status(deletion(w, tenant, machine, 'delete-relabelled'), 'failed')
+            self.assertEqual(w.sent('DELETE', '/v1/servers'), [])
+            w.cloud.servers[server['id']]['labels'] = dict(provisiond_operation=op)
             # A locked server is asked for again, and a second request for the same deletion is the same one.
             w.cloud.control(dict(locked={str(server['id']): 2}))
             gone = deletion(w, tenant, machine, 'delete-once')
@@ -221,14 +250,41 @@ class HetznerJourneyTests(unittest.TestCase):
 
             w.wait_status(w.kill_during('DELETE', '/v1/servers', lambda: deletion(w, tenant, first, 'delete-killed')), 'succeeded', 40)
             w.ended(tenant, first, 'customer')
-            # An address that the provider kept costs money: it is deleted with its server.
+            # An address that outlives its server costs money. It may be the operator's, so it is reported and kept.
             w.cloud.control(dict(keep_addresses=True))
             w.wait_status(deletion(w, tenant, second, 'delete-kept'), 'succeeded')
             w.ended(tenant, second, 'customer')
+            self.assertIsNone(w.sold_out(tenant, 'beside-an-address'))
+            self.assertEqual((len(w.cloud.addresses), w.sent('DELETE', '/v1/primary_ips')), (2, []))
+            w.cloud.addresses.clear()
             w.empty()
 
+    def test_an_acknowledged_server_is_the_only_one_that_settles_its_order(self):
+        with hetzner_workflow() as w:
+            tenant = funded(w, 'named', 5000)
+            # The order is acknowledged with an identifier, and no list shows the server.
+            w.cloud.control(dict(hide_new=True))
+            op = w.order(tenant, 'named')
+            w.wait_status(op, 'needs_reconciliation')
+            (ours,) = w.cloud.servers
+            gone = lambda: [e for e in w.events('engine', 'hetzner_request') if e['request']['path'] == f'/v1/servers/{ours}']
+            eventually(lambda: len(gone()) >= 2)
+            self.assertEqual(operation_state(w, op)['operation']['status'], 'needs_reconciliation', 'an empty list freed the place')
+            # Another server with the order's label is reported, and is not the order's.
+            other = w.cloud.create_server(dict(name='copy', server_type='cax11', image='debian-13', labels=dict(provisiond_operation=op)))[1]['server']['id']
+            w.cloud.servers[other]['hidden'] = False
+            eventually(lambda: w.events('engine', 'resolution_found_another_resource'))
+            self.assertIsNone(w.sold_out(tenant, 'beside-a-copy'))
+            self.assertEqual(operation_state(w, op)['operation']['status'], 'needs_reconciliation')
+            w.cloud.control(dict(hide_new=False, hidden={str(ours): False}))
+            del w.cloud.servers[other]
+            w.cloud.addresses = {i: a for i, a in w.cloud.addresses.items() if a['assignee_id'] == ours}
+            w.wait_status(op, 'succeeded', 40)
+            self.assertEqual(operation_state(w, op)['machine']['external_id'], str(ours))
+            self.assertIsNotNone(w.sold_out(tenant, 'alone-again'))
+
     def test_the_caps_hold_for_the_last_place(self):
-        for caps in (dict(max_servers=1), dict(max_month_cents=one_machine_cents())):
+        for caps in (dict(max_servers=1), dict(max_month_cents=WHOLE_MONTH)):
             with self.subTest(**caps), hetzner_workflow(**caps) as w:
                 tenants = [funded(w, name, 5000) for name in ('one', 'two')]
                 keys = [w.create_body(t)['ssh_public_keys'][0][:-1]+c for t, c in zip(tenants, 'AE')]
@@ -258,17 +314,33 @@ class HetznerJourneyTests(unittest.TestCase):
                     w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{{\"{name}\":{value}}}'")
                 cap(0)
                 self.assertEqual(ask(loser, 'stopped')[1][0], 400)
-                cap(caps[name])
-                # The begun hour of the deleted machine still counts for the month, and not for the places.
-                status, again = ask(loser, 'again')[1]
-                self.assertEqual(status, 202 if name == 'max_servers' else 400)
-                if status == 202:
+                if name == 'max_month_cents':
+                    # In the next month a machine counts whole, however little is left of this one.
+                    cap(WHOLE_MONTH-1)
+                    self.assertEqual(ask(loser, 'next-month')[1][0], 400)
+                    # A deleted machine still counts for what it cost, here since the month began.
+                    cap(WHOLE_MONTH)
+                    w.h.sql("""SET session_replication_role=replica;
+                        UPDATE provisiond.machines SET created_at=date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'""")
+                    self.assertEqual(ask(loser, 'this-month')[1][0], 400)
+                else:
+                    cap(1)
+                    status, again = ask(loser, 'again')[1]
+                    self.assertEqual(status, 202, 'a deleted machine kept its place')
                     # The one that waits in the queue meets the lowered cap before anything is sent for it.
                     cap(0)
                     w.start_engine()
                     w.wait_status(again['id'], 'failed')
                     state = snapshot(w, again['id'])
                     self.assertEqual((state['commitment']['state'], state['operation']['error']['message']), ('closed', 'sold out'))
+                    # The caps count the accepted price, so nothing is bought after the provider raised it.
+                    w.stop_engine()
+                    cap(1)
+                    status, again = ask(loser, 'dearer')[1]
+                    w.cloud.control(dict(prices=dict(cpx22=['0.0100', '6.2400'])))
+                    w.start_engine()
+                    w.wait_status(again['id'], 'failed')
+                    self.assertEqual(snapshot(w, again['id'])['operation']['error']['details']['reason'], 'price_moved')
                     self.assertEqual(len(w.sent('POST', '/v1/ssh_keys')), 1)
 
     def test_out_of_stock_and_a_refused_token(self):
@@ -287,6 +359,17 @@ class HetznerJourneyTests(unittest.TestCase):
             eventually(lambda: offers() == ['small-arm'])
             self.assertIs(w.order(tenant, 'none', status=400)['details']['sold_out'], True)
 
+            # The token of another project: our machine is a 404 there, and is not recorded as gone.
+            eventually(lambda: w.view(tenant, machine)['state'] == 'running')
+            w.cloud.control(dict(elsewhere=True))
+            eventually(lambda: alarms(w, 'provider_project_unproven'))
+            passes = len(w.events('engine', 'account_pass_complete'))
+            eventually(lambda: len(w.events('engine', 'account_pass_complete')) >= passes+4)
+            w.wait_status(deletion(w, tenant, machine, 'elsewhere'), 'failed')
+            self.assertEqual((w.view(tenant, machine)['state'], w.sent('DELETE', '/v1/servers')), ('running', []))
+            w.cloud.control(dict(elsewhere=False))
+            eventually(lambda: w.events('engine', 'account_pass_complete')[-1]['complete'])
+
             w.cloud.control(dict(refuse_token=True))
             eventually(lambda: alarms(w, 'provider_credential_refused'))
             calls = len(w.cloud.requests)
@@ -296,6 +379,10 @@ class HetznerJourneyTests(unittest.TestCase):
             self.assertEqual(len(w.cloud.requests), calls, 'a request was sent after the refusal')
             self.assertEqual(w.view(tenant, machine)['end_reason'], None)
             self.assertEqual(found(w, TOKEN), [str(w.credentials/'hetzner-lab')])
+            w.stop_engine()
+            w.h.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) SELECT 'twin',false,descriptor FROM provisiond.provider_accounts")
+            with self.assertRaisesRegex(AssertionError, 'the same project'):
+                w.start_engine()
 
     def test_the_traffic_bound_and_the_runway_end_a_machine(self):
         with hetzner_workflow(traffic_unread_seconds=3) as w:
@@ -304,25 +391,66 @@ class HetznerJourneyTests(unittest.TestCase):
             eventually(lambda: w.view(tenant, machine)['traffic']['observed_at'])
             w.cloud.control(dict(traffic={str(server): None}))
             eventually(lambda: alarms(w, 'traffic_counter_unread'), 30)
+            w.cloud.control(dict(traffic={str(server): 0}, included_traffic={str(server): 10*hetzner.TB}))
+            eventually(lambda: alarms(w, 'traffic_allowance_smaller'))
             self.assertEqual(w.view(tenant, machine)['end_reason'], None)
-            w.cloud.control(dict(traffic={str(server): 10*hetzner.TB}))
+
+            # The last reading of a month says nothing about the next one.
+            w.stop_engine()
+            for read_at, bound in (("-interval '1 minute'", 0), ("+interval '5 hours'", 0), ("+interval '6 hours'", 1)):
+                w.h.sql(f"UPDATE provisiond.machines SET traffic_bytes={10*hetzner.TB},traffic_observed_at=provisiond.traffic_month(){read_at}")
+                self.assertEqual(w.h.sql('SELECT count(*) FROM provisiond.traffic_bound_machines'), str(bound), read_at)
+                self.assertEqual(w.view(tenant, machine)['traffic']['used_bytes'] is None, read_at[0] == '-')
+            w.h.sql('UPDATE provisiond.machines SET traffic_bytes=0')
+            w.start_engine()
+
+            # The counter is read again before the disk is destroyed. Twice it cannot be, and the machine lives on.
+            w.cloud.control(dict(traffic={str(server): 10*hetzner.TB}, faults=[
+                dict(method='GET', path=f'/v1/servers/{server}', kind='status', status=503, times=2)]))
             view = w.ended(tenant, machine, 'traffic_limit')
             self.assertEqual(view['traffic']['used_bytes'], 10*hetzner.TB)
+            self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.episodes WHERE close_reason='funded'"), '2')
             w.empty()
 
-            tenant, _, machine = w.buy('runway')
-            w.h.sql(f"""UPDATE provisiond.meter_totals SET billing_period=to_char(now() AT TIME ZONE 'UTC','YYYY-MM'),
-                high_water_mark=clock_timestamp()-interval '3600 seconds' WHERE subject_id='{machine}'""")
+            tenant, op, machine = w.buy('runway')
+            rewind(w, op, 3600)
             w.ended(tenant, machine, 'runway_over')
             w.empty()
 
+    def test_venues_price_a_sale_and_a_meter_far_behind_still_stops(self):
+        with hetzner_workflow() as w, venue_stand_in(w) as (trades, _):
+            w.stop_engine()
+            w.stop_api()
+            w.h.sql("SET session_replication_role=replica; DELETE FROM provisiond.rate_observations WHERE currency='EUR'")
+            configure(w, dict(sources=list(trades), staleness_seconds=60, deviation_band_bps=200, cadence_seconds=1, currencies=dict(
+                EUR=dict(window_seconds=3600, quorum=3, minor_scale=2, haircut_bps=100))), listing_refresh_seconds=1, rederivation_seconds=1)
+            w.launch_api()
+            w.start_engine()
+            eventually(lambda: any(e['window_rate'] for e in w.events('engine', 'rate_pass')))
+            tenant, op, machine = w.buy('venues', runway_seconds=36_000)
+            (first,) = [e for e in operation_state(w, op)['ledger'] if e['kind'] == 'first_unit_debit']
+            self.assertEqual((first['rate_num'], first['rate_den'], first['haircut_bps']), (10**6, 45000, 100))
 
-def one_machine_cents():
-    """What the provider can bill to the end of this UTC month for one machine ordered now: 1.08 cents for each begun
-    hour, and at most 6.23 euros and 744 hours of the address."""
-    now = datetime.now(timezone.utc)
-    ends = (now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)+timedelta(days=32)).replace(day=1)
-    return min(683, ceil((ends.timestamp()//3600-now.timestamp()//3600)*Fraction(108, 100)))
+            # No tick is due for an hour, so the stop meets a change of the rate in each of the last 300 seconds.
+            w.stop_engine()
+            set_cadence(w, 3600)
+            start = mark(rewind(w, op, 300))
+            w.h.sql("""UPDATE provisiond.fixture_rate_history SET accepted_at=accepted_at-interval '1 day' WHERE currency='EUR';
+                INSERT INTO provisiond.fixture_rate_history(currency,value,available,accepted_at)
+                SELECT 'EUR',r.value||jsonb_build_object('rate_num',20+g%7),true,transaction_timestamp()-(310-g)*interval '1 second'
+                FROM provisiond.rates r,generate_series(1,310) g WHERE r.currency='EUR' ORDER BY g""")
+            (server,) = w.cloud.servers
+            w.cloud.control(dict(traffic={str(server): 10*hetzner.TB}))
+            w.start_engine()
+            w.ended(tenant, machine, 'traffic_limit')
+            w.empty()
+            self.assertIsNone(w.engine.poll())
+            state = operation_state(w, op)
+            self.assertTrue([e for e in usage(state) if at(e['increment_end']) > start and e['rate_den'] == 1])
+            # The deletion and the account pass each read the machine gone, and the earlier reading may be written last.
+            self.assertEqual(mark(state), at(state['machine']['meter_stopped_at']))
+            self.assertEqual({d['cause'] for d in state['deficiencies']}-{'rate_outage'}, set())
+            self.assertTrue(w.events('engine', 'meter_catch_up'), 'the close met no long gap')
 
 
 def hetzner_request(w, body, tenant, key):

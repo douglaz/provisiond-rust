@@ -30,7 +30,9 @@ def main():
         parser.error(f'{args.dir} exists already; name a new folder')
     if real and not Path('/dev/kvm').exists():
         parser.error('this needs KVM: there is no /dev/kvm')
-    subprocess.run(['cargo', 'build', '--locked', '--bins'], cwd=REPOSITORY, check=True)
+    # An ordinary build asks the real Hetzner Cloud and the real exchanges.
+    hooks = [] if real else ['--features', 'store-test-hooks']
+    subprocess.run(['cargo', 'build', '--locked', '--bins', *hooks], cwd=REPOSITORY, check=True)
     if real and not BUILT.exists() and build():
         return 1
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -42,7 +44,7 @@ def main():
     try:
         with running(folder/'network', args.port, real) as network:
             provider = (Provider(folder/'provider', network, args.port+8) if real else
-                        Hetzner(folder/'provider', args.port+9))
+                        Hetzner(folder/'provider', args.port+9, args.port+8))
             service = Service(folder/'service', network.folder, args.port+10, provider)
             try:
                 provider.start()
@@ -55,12 +57,8 @@ def main():
                       f'provider   http://{HOST}:{provider.port}'+(
                           f', and `ssh -F {args.dir}/provider/ssh_config provider`\n'
                           f'payer      python3 tools/regtest/payer.py --dir {args.dir}/payer' if real else ''), flush=True)
-                priced = time.monotonic()
                 while provider.vm.poll() is None and all(child.poll() is None for child in service.children):
                     time.sleep(.5)
-                    if not real and time.monotonic() > priced+600:
-                        priced = time.monotonic()
-                        service.euro_rate()
                 print('a part stopped by itself; the end of its output is below', file=sys.stderr)
                 print((service.folder/'engine.err').read_text()[-2000:], (service.folder/'api.err').read_text()[-2000:],
                       (provider.folder/'machine.log').read_text()[-1000:], file=sys.stderr)
