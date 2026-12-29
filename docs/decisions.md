@@ -9186,3 +9186,12 @@ pay-first account converts at its own rate without a haircut ([D-109](#d-109-cap
   above the time of a normal confirmation and below the time in which a caller gives up. It is no parameter of the specification.
 - **The alarm is no episode in the store,** because a stalled store can confirm no row. The API does not alarm: it shares the store with the engine, and the
   engine commits at least once in every resolution pass.
+
+### D-148. A tenant without a healthy account gets one in the next pass
+
+- **The engine assigns, from the stored state (API-57, CNF-191).** Each resolution pass looks for active tenants that hold no healthy provider account
+  and gives each the healthy assignable account with the fewest tenants. The activation transaction uses the same statement. The pass
+  runs every second, which is more often than the account sweep that API-57 names, so a recorded `healthy` or a new account needs no wake-up of its own.
+- **A tenant whose only account stopped being healthy gets a second one.** The first assignment stays, because its machines are still there. The operator's
+  re-assignment of API-62 is not built.
+- One pass assigns at most 32 tenants, and the next one goes on.

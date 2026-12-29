@@ -47,7 +47,7 @@ def superseded(w):
     account = tenant['account']
 
     def lost():
-        """A create whose order went through and whose reply did not arrive."""
+        """A create whose order went through and whose reply did not arrive, and a tenant without an account."""
         w.provider_control(mode='drop_reply')
         op = admit(w, fresh())[2]
         w.start_engine()
@@ -55,6 +55,7 @@ def superseded(w):
         w.stop_engine()
         w.provider_control(mode='normal')
         h.sql(f"UPDATE provisiond.operations SET mutation_wait_ended_at=clock_timestamp()-interval '61 seconds' WHERE id='{op}'")
+        h.sql(f"DELETE FROM provisiond.tenant_provider_accounts WHERE tenant_id='{tenant['tenant_id']}'")
 
     def interrupted():
         admit(w, fresh())
@@ -143,7 +144,7 @@ def superseded(w):
         ('pass meter', due, {'INSERT INTO ledger_entries'}),
         ('pass runways', nothing, {'UPDATE machines'}),
         ('pass cancellations', exhausted, {'INSERT INTO operations'}),
-        ('pass operations', lost, {'UPDATE operations', 'INSERT INTO machines'}),
+        ('pass operations', lost, {'UPDATE operations', 'INSERT INTO machines', 'INSERT INTO tenant_provider_accounts'}),
         ('pass account ' + account, bought, {'UPDATE machines'}),
         ('pass alarms', lambda: h.sql(f"INSERT INTO provisiond.alarm_episodes(name,subject,details) VALUES('meter_late','{fresh()}','{{}}')"),
          {'INSERT INTO alarm_episodes', 'UPDATE alarm_episodes'}),

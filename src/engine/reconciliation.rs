@@ -341,6 +341,7 @@ impl Engine {
         // pool checkout is retained across the provider reads below. STO-55: this
         // periodic component checks out from the write checkout set aside for it.
         let component = self.database.reconciliation_component();
+        self.assign_tenants(&component).await?;
         let pending=self.transaction(&component,|tx|Box::pin(async move {
             // OPS-33: normalize older unresolved rows once, before any mutable
             // evidence write. New startup classifications already have an origin.

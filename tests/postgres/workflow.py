@@ -645,7 +645,6 @@ def workflow(h,case=None,defect=None):
         tail=w.enrol();w.fund(tail,'tail-tenant');admission_refusals(w,tail)
         temporary_keys(w)
         concurrency_and_resource(w)
-        unavailable_activation(w)
         lost_ack_refusals(w)
         ceiling_restart(w)
         token_limits_and_expiry(w)
@@ -1202,17 +1201,6 @@ def concurrency_and_resource(w):
     assert all(v['tenant']==a['tenant_id'] for v in owner['operations'])
     h.event('http_concurrent_admission_observed',same_balance_admitted=1,same_balance_refused=1,reserved_sats=80,resource_offer_admitted=1,resource_offer_conflict=1,assignments_automatic=True)
     h.results.append(dict(test='W4-HTTP-concurrent-admission',result='pass'))
-
-
-def unavailable_activation(w):
-    h=w.h;h.sql("UPDATE provisiond.provider_account_status SET status='account_unreachable'")
-    t=w.enrol();w.fund(t,'unavailable-activation',assignment=False)
-    assert w.request('GET','/v1/enrol/'+t['handle'])=={'status':'active'}
-    assert any(e.get('tenant')==t['tenant_id'] for e in w.events('api','activation_without_healthy_assignment'))
-    h.sql("UPDATE provisiond.provider_account_status SET status='healthy'")
-    assert h.sql(f"SELECT count(*) FROM provisiond.tenant_provider_accounts WHERE tenant_id='{t['tenant_id']}'")=='0'
-    h.event('no_healthy_activation_observed',activated=True,assigned=False,monitorable_event=True,later_assignment_sweep='not run')
-    h.results.append(dict(test='W4-no-healthy-activation',result='pass',limits='later assignment sweep not run'))
 
 
 def lost_ack_refusals(w):

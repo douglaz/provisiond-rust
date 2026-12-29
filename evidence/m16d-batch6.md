@@ -213,3 +213,13 @@ Stage served is M16d of P1. The clause tables refer to the
 | The record over a stop | `account_unreachable` is refused, and `terminated` is accepted and stands |
 | The four interleavings of the write | `terminated` during the write, a rollback with an operator record before the repeat, a lost acknowledgement with a later `healthy`, and a repeat of an engine that was superseded |
 | Two different refused credentials | The second start of `test_refusal_under_two_credentials` presents another key. The stored row, both log events and the alarm differ only in times and identifiers. |
+
+## CNF-191
+
+| Clause | Witness |
+|---|---|
+| A freshly activated tenant has an account, recorded durably | `w6_late_assignment`: the row is written in the transaction that activates the tenant |
+| Where no account is healthy | The tenant is active without one, and an event names it |
+| Killed after `healthy` was recorded and before the assignment | The engine is held at the start of its pass, both accounts are recorded, and it is killed. Nothing is assigned. The next start assigns each waiting tenant, and nothing tells it to. |
+| Successive tenants are spread | After each assignment the two accounts differ by one tenant at most, and so after the late ones |
+| An account that is no longer healthy | Its tenants get the other one |

@@ -2760,6 +2760,19 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CNF-191",
+      "arms": [
+        {
+          "requirement": "CNF-191",
+          "map_arm": "an account at activation, or in the first pass after one is healthy, and across a kill between the two",
+          "scenario": "late_assignment",
+          "witnesses": [
+            "w6_late_assignment"
+          ]
+        }
+      ]
     }
   ],
   "scenarios": [
@@ -9588,6 +9601,38 @@
           "map_arm": "`test_declared_offer_terms`: the simulator",
           "witnesses": [
             "test_declared_offer_terms"
+          ]
+        }
+      ],
+      "expected_negative_controls": [],
+      "allowed_non_target_not_run": [],
+      "expected_nonzero_exits": {
+        "commands": [],
+        "events": [],
+        "timeouts": [],
+        "records": {}
+      },
+      "child_scenarios": [],
+      "expected_failures": []
+    },
+    {
+      "id": "late_assignment",
+      "lifecycle_class": "provisioning",
+      "title": "Which provider account a tenant gets, at once or after a crash",
+      "command": "python3 tests/postgres/harness.py --phase w6 --case w6_late_assignment --jobs 1",
+      "requires_live_provider": false,
+      "expected_verdict": "pass",
+      "claim_scope": "partial",
+      "default_evidence": null,
+      "witnesses": [
+        "w6_late_assignment"
+      ],
+      "partial_claims": [
+        {
+          "id": "CNF-191",
+          "map_arm": "an account at activation, or in the first pass after one is healthy, and across a kill between the two",
+          "witnesses": [
+            "w6_late_assignment"
           ]
         }
       ],
