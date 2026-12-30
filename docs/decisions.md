@@ -9529,6 +9529,8 @@ in a grace at that moment keep the end that was written.
 - **It waits while an extension would be refused for a reason on the operator's side.** Every minute the engine reads what the extension reads: the solvency verdict and its age, the ledger's
   audit, and the rate. A Lightning node that does not answer makes the solvency check stale, and so does a stopped API. An engine that did not look for
   three minutes counts as down for that time, and so does a revival that failed. The deletion comes an hour after the last such moment, and at the latest 24 hours after its date.
+  The view `runway_grace_ends` states the rule. The sweep reads it, and the deletion's worker reads it again before the fence: a deletion that was queued before a stop of the engine and is
+  not due any more ends without effect, and the sweep opens another in time. Once the fence is written the time is not asked again.
 - **The customer is not told.** The view states `ends_at`. The later date is in [the runbook](runbook.md#machines-in-a-runway-grace).
 
 ### D-183. An extension in a runway grace revives the machine
@@ -9537,6 +9539,7 @@ in a grace at that moment keep the end that was written.
   exists already. It is also `null` from the moment when an extension is accepted, and once the deletion is fenced.
 - **`extend-runway` has the same checks and the price of a new commitment:** the added time at the present rate and the accepted terms, and the wind-down
   ([LDG-62](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L2090)). The engine then switches the same server on. The bought time and the charge both start at the first reading that shows it running.
+  What the extension reserved pays for no time before that. If the old time costs more than what is left of the old reservation, the operator bears the rest.
 - **The tenant's lock orders it against the deletion, as before.** Either the extension is accepted and a queued deletion finds the machine funded, or the fence is there
   and the answer is `cancellation_committed`.
 - **If the server cannot be switched on,** the reservation goes back once a reading later than the account's wind-down shows it off. `runway_revival_failed` is raised, `grace` is there again with

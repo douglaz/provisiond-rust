@@ -15,7 +15,7 @@ const LATER_SECONDS: i64 = 2 * 3600;
 const SOON: TimeDelta = TimeDelta::seconds(2);
 const LATER: TimeDelta = TimeDelta::seconds(60);
 /// How often a grace's cost is booked, and the silence after which the service counts as having been down. The view
-/// `runway_grace_over_machines` states the same silence.
+/// `runway_grace_ends` states the same silence.
 const WATCH: TimeDelta = TimeDelta::seconds(60);
 const SILENCE: TimeDelta = TimeDelta::seconds(180);
 
@@ -79,6 +79,17 @@ impl Transaction {
             now: parse_pg_time(row.get(11))?,
         }))
     }
+    /// D-182: whether the deletion that ends the open grace of a machine is due.
+    pub(super) async fn grace_over(&mut self, machine: &str) -> Result<bool> {
+        Ok(!self
+            .rows(
+                "SELECT machine_id FROM provisiond.runway_grace_ends
+                 WHERE machine_id=$1::text::uuid AND deletes_from<=transaction_timestamp()",
+                &[&machine],
+            )
+            .await?
+            .is_empty())
+    }
     /// D-181: begin the grace of a machine that the exhaustion sweep found, in place of its deletion. `None`: this
     /// machine gets none. `Some(false)`: it is funded after all, or a restore's paused grace still holds.
     /// The caller holds the tenant's lock.
@@ -89,7 +100,8 @@ impl Transaction {
                  LEFT JOIN provisiond.tenants t ON t.id=m.tenant_id
                  LEFT JOIN provisiond.provider_account_status s ON s.provider_account=m.provider_account
                  WHERE m.id=$1::text::uuid AND COALESCE(t.status,'active')<>'suspended'
-                   AND s.status IS DISTINCT FROM 'terminated'",
+                   AND s.status IS DISTINCT FROM 'terminated'
+                   AND provisiond.traffic_reached(m.traffic_bytes,m.traffic_observed_at,m.native_terms) IS NOT TRUE",
                 &[&machine],
             )
             .await?;

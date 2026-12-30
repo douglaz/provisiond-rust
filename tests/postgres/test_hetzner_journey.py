@@ -107,18 +107,20 @@ class HetznerWorkflow(LnvpsWorkflow):
         """The changes that the provider was asked for."""
         return [r['path'].rsplit('/', 1)[1] for r in self.sent('POST', '/v1/servers/')]
 
+    def reprice(self, times):
+        self.h.sql(f"UPDATE provisiond.rates SET value=jsonb_set(value,'{{rate_num}}','{times*self.rate['rate_num']}') WHERE currency='EUR'")
+
     def run_out(self, tenant, op, machine, wait=True, again=False):
         """The paid runway of a machine that is two hours old ends now. A second time a much higher price ends it,
         because its meter's mark must not go back over time that is already settled."""
-        price = "UPDATE provisiond.rates SET value=jsonb_set(value,'{{rate_num}}','{}') WHERE currency='EUR'"
         if again:
-            self.h.sql(price.format(300*self.rate['rate_num']))
+            self.reprice(300)
         else:
             self.h.sql(f"UPDATE provisiond.machines SET created_at=now()-interval '2 hours' WHERE id='{machine}'")
             rewind(self, op, 36_000)
         eventually(lambda: self.view(tenant, machine)['grace'], 40)
         if again:
-            self.h.sql(price.format(self.rate['rate_num']))
+            self.reprice(1)
         if wait:
             eventually(lambda: self.view(tenant, machine)['state'] == 'stopped' and self.grace(machine)['settled_at'], 40)
         return self.view(tenant, machine)
@@ -567,6 +569,8 @@ class HetznerJourneyTests(unittest.TestCase):
             eventually(lambda: w.view(tenant, machine)['state'] == 'stopped', 40)
             ends = w.grace(machine)['ends_at']
             # Past the end that the customer sees nothing happens yet, and an extension still revives.
+            w.age(machine, 9000)
+            self.assertEqual(w.h.sql('SELECT ends_at<now() AND now()<delete_at FROM provisiond.runway_graces'), 't')
             w.kill_during('POST', '/v1/servers/', lambda: w.extend(tenant, machine, 'late'))
             eventually(lambda: w.view(tenant, machine)['state'] == 'running', 40)
             self.assertIsNone(w.view(tenant, machine)['grace'])
@@ -585,7 +589,16 @@ class HetznerJourneyTests(unittest.TestCase):
             # The engine was down, and a deletion that waited for that is due an hour after it is back.
             w.h.sql("UPDATE provisiond.runway_graces SET refused_at=NULL,delete_at=now()-interval '1 minute',watched_at=now()-interval '4 minutes' WHERE closed_at IS NULL")
             self.assertEqual(w.h.sql(over), '0', 'nobody could extend while the engine was down')
+            # So is one that was queued before the engine stopped.
+            w.h.sql(f"""INSERT INTO provisiond.episodes(machine_id,key,reasons,state) VALUES('{machine}','delete','["exhausted"]','attempting');
+                INSERT INTO provisiond.operations(tenant_id,idempotency_key,kind,status,machine_id,provider_account,request,request_summary,correlation_id,requested_by,system_reason,episode_id)
+                SELECT m.tenant_id,'cleanup:'||e.id,'delete','queued',m.id,m.provider_account,'{{}}',jsonb_build_object('kind','delete','machine_id',m.id,
+                    'provider_account',m.provider_account,'external_id',m.external_id),e.id::text,'system','exhausted',e.id
+                FROM provisiond.machines m JOIN provisiond.episodes e ON e.machine_id=m.id AND e.state='attempting' WHERE m.id='{machine}';
+                UPDATE provisiond.episodes e SET current_operation_id=o.id FROM provisiond.operations o WHERE o.episode_id=e.id AND e.state='attempting'""")
             w.start_engine()
+            eventually(lambda: w.h.sql("SELECT count(*) FROM provisiond.operations WHERE kind='delete' AND status IN ('queued','running')") == '0', 40)
+            self.assertEqual(w.sent('DELETE', '/v1/servers'), [], 'a deletion that was queued before the stop')
             eventually(lambda: w.grace(machine)['refused_at'])
             self.assertEqual((w.h.sql(over), w.sent('DELETE', '/v1/servers')), ('0', []))
             w.fault('DELETE', '/v1/servers', 'hold')
@@ -619,6 +632,18 @@ class HetznerJourneyTests(unittest.TestCase):
             self.assertEqual(w.h.sql(f"SELECT count(*) FROM provisiond.runway_graces WHERE machine_id='{machine}'"), '0')
             w.empty()
 
+            # Nor does a machine that is past its traffic bound as well.
+            tenant, op, machine = w.buy('both', runway_seconds=36_000)
+            w.stop_engine()
+            w.cloud.control(dict(traffic={str(server): 10*hetzner.TB for server in w.cloud.servers}))
+            w.h.sql(f"UPDATE provisiond.machines SET traffic_bytes={10*hetzner.TB},traffic_observed_at=now(),runway_until=now() WHERE id='{machine}'")
+            rewind(w, op, 36_000)
+            w.start_engine()
+            graces = f"SELECT count(*) FROM provisiond.runway_graces WHERE machine_id='{machine}'"
+            eventually(lambda: w.h.sql(graces) != '0' or w.view(tenant, machine)['state'] == 'deleted', 40)
+            self.assertEqual(w.h.sql(graces), '0')
+            w.empty()
+
     def test_a_server_that_does_not_switch(self):
         with hetzner_workflow(grace_seconds=259_200, call_seconds=3, read_seconds=3) as w:
             tenant, op, machine = w.buy('deaf', runway_seconds=36_000)
@@ -637,6 +662,19 @@ class HetznerJourneyTests(unittest.TestCase):
             w.cloud.faults.clear()
             w.extend(tenant, machine, 'works')
             eventually(lambda: w.view(tenant, machine)['state'] == 'running')
+
+            # Extended while the old time is still charged, and that time costs more than was reserved for it.
+            w.fault('POST', f'/v1/servers/{server}/actions/', 'status', status=503, times=1000)
+            w.run_out(tenant, op, machine, wait=False, again=True)
+            eventually(lambda: w.grace(machine)['shutdown_at'])
+            w.extend(tenant, machine, 'early')
+            w.reprice(3000)
+            left = eventually(lambda: w.h.sql(f"SELECT c.reserved_sats-g.revive_sats FROM provisiond.runway_graces g JOIN provisiond.commitments c USING(machine_id) WHERE g.machine_id='{machine}' AND g.closed_at IS NULL AND g.settled_at IS NOT NULL AND c.state='open'"), 40)
+            w.reprice(1)
+            self.assertEqual(left, '0', 'the old time spent what the extension reserved')
+            w.cloud.faults.clear()
+            w.h.sql('UPDATE provisiond.runway_graces SET step_at=now() WHERE closed_at IS NULL')
+            eventually(lambda: w.h.sql('SELECT count(*) FROM provisiond.runway_graces WHERE closed_at IS NULL') == '0', 80)
 
             # It cannot be switched off: the charge ends all the same, and it is deleted when the grace is over.
             w.fault('POST', f'/v1/servers/{server}/actions/', 'status', status=503, times=1000)

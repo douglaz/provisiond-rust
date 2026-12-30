@@ -571,13 +571,15 @@ at most 24 hours after `delete_at` (D-182). The customer's view does not show th
 
 ```sql
 SELECT g.machine_id, m.tenant_id, g.ends_at, g.delete_at, g.refused_at, g.off_at, g.revive_at,
-       LEAST(g.delete_at + interval '24 hours', GREATEST(g.delete_at, g.refused_at + interval '1 hour')) AS deletes_from
+       e.deletes_from
   FROM provisiond.runway_graces g JOIN provisiond.machines m ON m.id = g.machine_id
- WHERE g.closed_at IS NULL ORDER BY deletes_from;
+  LEFT JOIN provisiond.runway_grace_ends e ON e.machine_id = g.machine_id
+ WHERE g.closed_at IS NULL ORDER BY e.deletes_from;
 ```
 
 `refused_at` is the last moment at which an extension would have been refused on our side. `off_at` is `null` while the server is not proven off. `revive_at` is set while
-a customer's extension switches the server on, and nothing is deleted in that time. What the graces cost us is in
+a customer's extension switches the server on, and nothing is deleted in that time: `deletes_from` is `null`. It is `infinity` when the
+engine has not looked for three minutes, until it looks again. What the graces cost us is in
 `provisiond.operator_deficiencies` with the cause `runway_grace`. Each machine in a grace holds its place under `max_servers` and `max_month_cents`.
 
 To end a grace sooner, delete the server in the provider's console: the engine finds it gone and closes the books. Its disk is lost. Taking `grace_seconds` out of the descriptor and restarting

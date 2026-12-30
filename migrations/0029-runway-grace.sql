@@ -128,13 +128,14 @@ WHERE provisiond.traffic_reached(m.traffic_bytes,m.traffic_observed_at,m.native_
 -- D-182: the machines whose grace is over. The deletion waits until an hour after the last moment at which the
 -- operator's side would have refused an extension, and never more than a day for that. After a stop of the engine
 -- (three minutes, as in the engine) it waits until the engine has noted it, whichever of its loops runs first.
+-- The worker tests it again before it fences a deletion.
+CREATE VIEW provisiond.runway_grace_ends AS
+SELECT g.machine_id,g.delete_at,LEAST(g.delete_at+interval '24 hours',GREATEST(g.delete_at,g.refused_at+interval '1 hour',
+    CASE WHEN g.watched_at<=transaction_timestamp()-interval '180 seconds' THEN 'infinity'::timestamptz END)) AS deletes_from
+FROM provisiond.runway_graces g WHERE g.closed_at IS NULL AND g.revive_at IS NULL;
 CREATE VIEW provisiond.runway_grace_over_machines AS
-SELECT g.machine_id,m.tenant_id,g.delete_at FROM provisiond.runway_graces g
-JOIN provisiond.routable_machines m ON m.id=g.machine_id
-WHERE g.closed_at IS NULL AND g.revive_at IS NULL
-  AND LEAST(g.delete_at+interval '24 hours',GREATEST(g.delete_at,g.refused_at+interval '1 hour',
-      CASE WHEN g.watched_at<=transaction_timestamp()-interval '180 seconds' THEN 'infinity'::timestamptz END))
-      <=transaction_timestamp();
+SELECT e.machine_id,m.tenant_id,e.delete_at FROM provisiond.runway_grace_ends e
+JOIN provisiond.routable_machines m ON m.id=e.machine_id WHERE e.deletes_from<=transaction_timestamp();
 -- What an operator has to know at once.
 CREATE VIEW provisiond.runway_grace_conditions AS
 SELECT c.name,g.id||COALESCE('/'||provisiond.wire_time(g.revive_at),'') AS subject,jsonb_build_object('machine',m.id,
@@ -149,7 +150,7 @@ CROSS JOIN LATERAL (
     SELECT 'runway_revival_failed',g.revive_at
     WHERE g.revive_at+w.patience<transaction_timestamp()) c
 WHERE g.closed_at IS NULL;
-GRANT SELECT ON provisiond.runway_grace_over_machines,provisiond.runway_grace_conditions TO app;
+GRANT SELECT ON provisiond.runway_grace_ends,provisiond.runway_grace_over_machines,provisiond.runway_grace_conditions TO app;
 
 -- D-183: `grace` is there until an extension revives the machine or the deletion is fenced, and at no other time. An
 -- account pass can see the server running before the revival is recorded with the new date: until then it is stopped.

@@ -104,7 +104,7 @@ With `grace_seconds`, the machine is switched off and not deleted. Its view then
 | Reply | What it means here |
 |---|---|
 | `409 conflict`, `reason: cancellation_committed` | The deletion has begun. The machine is lost |
-| `409 conflict`, `reason: state` | The machine is gone |
+| `409 conflict`, `reason: state` | The machine is gone, or it still exists and its usage cannot be counted reliably, which only the operator can repair. Read the view: only `deleted` means that it is gone |
 | `402 insufficient_balance` | `available_sats` and `required_sats` say how much to pay in first |
 | `400 invalid_request` with `required_sats` | `max_commitment_sats` is lower than the price |
 | `400 invalid_request` with `field` | The request itself is wrong, or the time is too long to price |

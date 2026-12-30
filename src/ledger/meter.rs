@@ -337,15 +337,18 @@ impl Transaction {
             meter_step_guard(micros, &rate_num, &rate_den, credit_num, credit_den).await?;
         let (native_cost, next_carry) =
             native_step(carry.parse()?, priced.native, !computed.is_zero())?;
-        // LDG-31: the reservation bounds the debit; the exact excess is the operator's.
+        // LDG-31: the reservation bounds the debit; the exact excess is the operator's. D-183: what a
+        // revival reserved pays for no time before it, and nothing else is charged while a grace is open.
         // Keep the native partition and both remainders exact even beyond bigint.
         let clamp = self
             .rows(
                 "WITH clamped AS (
                         SELECT c.id::text, c.version,
-                               least(coalesce(c.reserved_sats,0),$2::text::numeric)::bigint AS debit
+                               least(greatest(coalesce(c.reserved_sats,0)-coalesce(g.revive_sats,0),0),$2::text::numeric)::bigint AS debit
                         FROM (VALUES (1)) AS subject(n) LEFT JOIN provisiond.commitments c
                           ON c.machine_id=$1::text::uuid AND c.state='open'
+                        LEFT JOIN provisiond.runway_graces g
+                          ON g.machine_id=$1::text::uuid AND g.closed_at IS NULL
                      )
                      SELECT id,version,debit,
                             CASE WHEN debit=0 THEN '0' WHEN debit=$2::text::numeric THEN $3::text
@@ -439,7 +442,8 @@ impl Transaction {
         Ok(())
     }
     /// D-181, LDG-31/75: the operator bears a machine's time in a runway grace, from where the charge ended up
-    /// to `until`. One row for each grace grows with it, and the mark follows, so that nothing charges it later.
+    /// to `until`. One row for each grace grows with it, and the mark follows, so that nothing charges it later. The
+    /// last write states the true end, which can be a little before the last booking.
     pub(crate) async fn bear_grace(
         &mut self,
         machine: &str,
@@ -459,7 +463,7 @@ impl Transaction {
         };
         let native = pricing::outage_close_minor(&serde_json::from_str(row.get(0))?, from, until)?;
         self.rows(
-            "INSERT INTO provisiond.operator_deficiencies AS d(provider_account,machine_id,subject_kind,subject_id,
+            "INSERT INTO provisiond.operator_deficiencies(provider_account,machine_id,subject_kind,subject_id,
                 operation_id,cause,native_minor,currency,idempotency_key,absorbed_seconds,absorbed_from,absorbed_until)
              SELECT m.provider_account,m.id,'machine',m.id,COALESCE((SELECT id FROM provisiond.operations
                     WHERE machine_id=m.id ORDER BY created_at DESC LIMIT 1),m.id),
@@ -469,7 +473,7 @@ impl Transaction {
              FROM provisiond.machines m WHERE m.id=$1::text::uuid
              ON CONFLICT(idempotency_key) DO UPDATE SET native_minor=EXCLUDED.native_minor,
                 absorbed_seconds=EXCLUDED.absorbed_seconds,absorbed_until=EXCLUDED.absorbed_until
-             WHERE d.absorbed_until<EXCLUDED.absorbed_until RETURNING id",
+             RETURNING id",
             &[
                 &machine,
                 &grace,

@@ -84,10 +84,15 @@ impl Transaction {
             let lifted = bound && row.get(10);
             if !retry && !suspended && !traffic {
                 // D-182: a machine in a runway grace is funded only by the extension that revives it, and
-                // neither a rate nor the lack of one changes that.
+                // neither a rate nor the lack of one changes that. A deletion that is not due, because the
+                // service was down after it was queued, ends here too, and a later pass opens another. Once
+                // the fence is written the server can be gone, so the time is not asked again.
+                let fenced = row.get::<_, Option<String>>(4).as_deref() == Some(&episode);
                 let grace = self.open_grace(&machine).await?;
                 let derived = match &grace {
-                    Some(grace) => Some(grace.revive_at.is_some()),
+                    Some(grace) => Some(
+                        grace.revive_at.is_some() || !(fenced || self.grace_over(&machine).await?),
+                    ),
                     None => self.derive_runway(&machine).await?,
                 };
                 // OPS-41 steps 3 to 5. `None` is a machine the outage's bound cancels unfunded.
@@ -211,16 +216,15 @@ impl Transaction {
                 &[&machine],
             )
             .await?;
-        let routed = match rows.first() {
-            None => return Ok(None),
-            // D-181: it tests the funding itself.
-            Some(_) if let Some(begun) = self.begin_grace(machine).await? => {
-                return Ok(begun.then_some("runway_grace_begun"));
-            }
-            // LDG-33: attached while its currency had no rate.
-            Some(row) if row.get(0) => self.derive_runway(machine).await? == Some(false),
-            Some(_) => true,
+        let Some(row) = rows.first() else {
+            return Ok(None);
         };
+        // D-181: it tests the funding itself.
+        if let Some(begun) = self.begin_grace(machine).await? {
+            return Ok(begun.then_some("runway_grace_begun"));
+        }
+        // LDG-33: without a date it was attached while its currency had no rate.
+        let routed = !row.get::<_, bool>(0) || self.derive_runway(machine).await? == Some(false);
         if routed {
             self.enqueue_cleanup(machine, "exhausted").await?;
         }
