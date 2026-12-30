@@ -375,6 +375,7 @@ impl Engine {
     /// D-181 to D-183: one pass over the graces for which something is due. A restore's grace freezes them, as it
     /// freezes every cancellation (STO-54): a machine that was extended after the backup must not be switched off.
     pub async fn keep_graces(&self, d: &Dispatcher, check_age_seconds: i64) -> Result<()> {
+        self.test_hold("hold-resolution-sweep", "graces").await?;
         self.database.ensure_new_work()?;
         let component = self.database.reconciliation_component();
         let due = self
@@ -441,7 +442,6 @@ impl Engine {
         let Some(step) = step else {
             return Ok(());
         };
-        self.test_hold("hold-power", machine).await?;
         let body = json!({"account":account,"external_id":step.external_id,"correlator":step.correlator,
             "action":step.action});
         let reply = self
