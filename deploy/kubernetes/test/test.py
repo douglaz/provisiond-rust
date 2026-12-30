@@ -680,7 +680,8 @@ def journey():
         assert sorted(whose) == [["deposit", lost, after["id"], owner], ["operation", orphan["id"], number, owner], ["server", number, orphan["id"], owner]], whose
         node.succeed(f"{inside} pg_isready -h 127.0.0.1 -p 5432 < /dev/null")
         in_the_console("servers/" + found[0].split()[0])
-        assert servers() == []
+        # The provider lists a server for a moment after it took the deletion.
+        until(lambda: servers() == [], 30, "a list without the deleted server")
         for key in cloud()["ssh_keys"]:
             in_the_console(f"ssh_keys/{key['id']}")
         until(lambda: "unrecorded_provider_resource" not in kinds(), 60, "a project without unknown servers")
