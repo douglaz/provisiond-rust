@@ -226,6 +226,8 @@ impl Lightning {
     pub(super) async fn verify(&self) -> Result<()> {
         match self.check().await {
             Ok(()) => {
+                // `failed` changes the state and its alarm under the same lock.
+                let _order = self.next_refusal_retry.lock().expect("LND refusal retry");
                 if matches!(
                     self.state.swap(READY, Ordering::AcqRel),
                     UNREACHABLE | REFUSED
@@ -265,7 +267,6 @@ impl Lightning {
             if state == REFUSED {
                 *next = Instant::now() + REFUSAL_RETRY;
             }
-            drop(next);
             let name = if state == UNREACHABLE {
                 "lightning_rail_unreachable"
             } else {
@@ -595,21 +596,22 @@ async fn ended(
 
 /// D-194: for how long the node has said of each expired invoice that it does not know it.
 #[derive(Default)]
-struct Forgotten(BTreeMap<String, (Instant, Duration)>);
+struct Forgotten(BTreeMap<String, (Option<Instant>, Duration)>);
 
 impl Forgotten {
-    /// One more such answer. Only the time between two of them that are close together counts.
+    /// One more such answer. Only the time between two of them after the expiry counts, if they are close together.
     fn unknown(&mut self, deposit: &str, expired: bool, now: Instant) -> Duration {
-        let (last, held) = self
-            .0
-            .entry(deposit.to_owned())
-            .or_insert((now, Duration::ZERO));
-        let gap = now.saturating_duration_since(*last);
-        if expired && gap <= FORGOTTEN_GAP {
+        let (last, held) = self.0.entry(deposit.to_owned()).or_default();
+        let gap = last.map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        if gap <= FORGOTTEN_GAP {
             *held += gap;
         }
-        *last = now;
+        *last = expired.then_some(now);
         *held
+    }
+    /// The node did not answer: the time around it does not count.
+    fn silent(&mut self) {
+        self.0.values_mut().for_each(|(last, _)| *last = None);
     }
 }
 
@@ -705,12 +707,16 @@ pub(super) async fn watch(
             if batch.is_empty() {
                 return Ok(false);
             }
-            let replies = ask(&component, lnd, &batch)
-                .await
-                .inspect_err(|e| lnd.failed(e))?;
+            let replies = ask(&component, lnd, &batch).await.inspect_err(|e| {
+                forgotten.silent();
+                lnd.failed(e);
+            })?;
             let mut failed = false;
             for (target, reply) in batch.iter().zip(replies) {
                 let silent = reply.as_ref().is_err_and(unavailable);
+                if silent {
+                    forgotten.silent();
+                }
                 let unknown_here = reply.as_ref().is_err_and(not_found);
                 if !silent && !unknown_here && forgotten.0.remove(&target.id).is_some() {
                     provisiond::alarm::over("lightning_invoice_not_found", &target.id);
@@ -818,9 +824,15 @@ fn only_uninterrupted_answers_after_the_expiry_count_as_forgotten() {
         held.as_secs()
     };
     assert_eq!((ask(false, 0), ask(false, 30)), (0, 0));
-    assert_eq!((ask(true, 60), ask(true, 90)), (30, 60));
-    // The node was away for a day: that is no answer, and the day does not count.
-    assert_eq!((ask(true, 90 + 86_400), ask(true, 93 + 86_400)), (60, 63));
+    // The expiry is somewhere between these two answers, so the time between them does not count.
+    assert_eq!((ask(true, 60), ask(true, 90)), (0, 30));
+    // No question was asked for a day: the day does not count.
+    assert_eq!((ask(true, 90 + 86_400), ask(true, 93 + 86_400)), (30, 33));
+    // Nor does a moment in which the node was away.
+    forgotten.silent();
+    let mut ask = |seconds| forgotten.unknown("d", true, start + Duration::from_secs(seconds));
+    assert_eq!(ask(103 + 86_400).as_secs(), 33);
+    assert_eq!(ask(105 + 86_400).as_secs(), 35);
     // Any other answer removes the entry, and the time starts again.
     forgotten.0.remove("d");
     let later = start + Duration::from_secs(200_000);

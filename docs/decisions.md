@@ -9558,7 +9558,7 @@ This package has neither.
   Each server has a volume of its own. This protects from damage to the files of one server. It does not protect from the loss of the disks or of the node, which hold both.
   `synchronous_commit`, the check of the standby and the 250 ms checkout bound are unchanged.
 - **Dumps in the place of WAL archiving.** One checked dump each hour, and an encrypted copy of it in a volume of its own, for another machine to fetch. The cluster has the public half of the key alone. The recovery point is about an
-  hour, for the disks too if somebody fetches the copies each hour, and a day if nobody does. Neither the fetching nor the nightly copy of the volumes is part of the package.
+  hour, for the disks too if somebody fetches the copies each hour, and at best a day if nobody does and the node has a nightly copy that leaves it. Neither the fetching nor the nightly copy of the volumes is part of the package.
 - **Encryption at rest.** STO-15 says that the database volume "MUST be encrypted at rest". The package cannot see what is under a volume, so it does not check. The document makes it a condition of the first deployment, or the operator
   accepts the risk in writing. The same holds for the cluster's store of Secrets.
 - **One of each.** `Recreate` ends the old pod before an update starts the new one. When a person deletes a pod, Kubernetes starts its successor while the old one
@@ -9604,7 +9604,7 @@ of its own, if `PROVISIOND_STATUS_LISTEN` is set. The API's page has the engine'
 Before this, a deposit whose invoice LND did not know kept one of the 32 watch slots until a person freed it, so 32 of them ended all deposits. D-172 keeps a watch "until LND confirms
 settlement or cancellation". The API now also ends it when LND has said "not found", and nothing else, for 24 hours after the invoice's expiry.
 
-- Only time between two such answers that are at most a minute apart counts. While the node or the API is down, the count stands still. Any other answer starts it again. So does a restart of the API, because the count is in memory:
+- Only time between two such answers counts, both after the expiry, at most a minute apart and with no failed question between them. While the node or the API is down, the count stands still. Any other answer starts it again. So does a restart of the API, because the count is in memory:
   the release then comes later, never earlier, and needs no new column.
 - An outage of the node stops the count and does not start it again. So a node that comes back with older data can lose the watch of a paid invoice before its own data is back. The payment is not lost: the alarm stays, and it is credited when it is found.
 - `lightning_invoice_not_found` is raised at the first such answer, and `lightning_invoice_released` at the release. The second stays until a person has looked and removes it. A payment that is
@@ -9641,7 +9641,7 @@ the other half ([why both](kubernetes.md#who-reaches-what)).
 - **`reason` is a required field.** [WIR-39](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L529) has only `{"acknowledge_destruction": true}`. The audit line needs what the request answers, so `reason` is an opaque reference like the other
   operator references, and prose is refused. The departure ends if the specification adopts a field.
 - **One ceiling for both verbs,** `operator_suspension_limit` ([SEC-39](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/07-security-requirements.md#L207)). It has no default, as the others.
-- **`resume` ([WIR-41](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L584)) is built:** it is one status under the same lock, and it is refused while a suspension is at work.
+- **`resume` ([WIR-41](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L584)) is built:** it is one status under the same lock, and it is refused while a suspension is at work and for a signup that nobody paid for: only a payment activates one (API-34).
 
 ### D-202. The operator's view of a suspension names each machine
 

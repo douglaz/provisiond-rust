@@ -105,8 +105,9 @@ class Cloud:
         `currency`: what the account is billed in, USD or EUR; `token`: the one that is accepted from now on;
         `refuse_token`, `delete_seconds`, `boot_seconds`, `budget`;
         `faults`: requests to spoil, each {method, path (its start), kind, times}, where kind is `lose` (do it, then
-        close without a reply), `hold` (do it, wait for `release`, then close without a reply, or answer if
-        `answer` is set), `slow` (wait `seconds` first) or `status` (do nothing and answer `status`)."""
+        close without a reply), `drop` (close without doing it), `hold` (do it, wait for `release`, then close
+        without a reply, or answer if `answer` is set), `slow` (wait `seconds` first) or `status` (do nothing and
+        answer `status`)."""
         for kind, available in change.pop('stock', {}).items():
             self.stock.update({(kind, place): available for place in TYPES[kind][5]})
         for kind, amounts in change.pop('prices', {}).items():
@@ -391,14 +392,16 @@ class Handler(BaseHTTPRequestHandler):
                 if fault.get('kind') == 'status':
                     raise Refusal(fault['status'], fault.get('code', 'server_error'), 'fault')
                 query = {name: values[-1] for name, values in parse_qs(url.query).items()}
-                status, body = cloud.serve(self.command, url.path, query, json.loads(raw or b'{}'))
+                status = body = None
+                if fault.get('kind') != 'drop':
+                    status, body = cloud.serve(self.command, url.path, query, json.loads(raw or b'{}'))
             except Refusal as refusal:
                 status, body = refusal.status, refusal.body
             record['status'] = status
             cloud.requests.append(record)
         if fault.get('kind') == 'hold':
             cloud.released.wait(60)
-        if fault.get('kind') in ('lose', 'hold') and not fault.get('answer'):
+        if fault.get('kind') in ('lose', 'hold', 'drop') and not fault.get('answer'):
             self.close_connection = True
             return
         self.reply(status, body)
@@ -473,7 +476,7 @@ def account(base_url, credential_name, **changes):
         kind='hetzner_cloud', allow_orders=True, base_url=base_url, credential_name=credential_name, currency='USD',
         project_marker='lab-project', price_basis='net', max_servers=5, max_month_cents=12_000, traffic_unread_seconds=600, offers=[
             dict(id='small', name='2 cores, 4 GB, 80 GB', server_type='cpx22', location='hel1', image='ubuntu-26.04'),
-            dict(id='small-intel', name='2 Intel cores, 4 GB, 40 GB', server_type='cx23', location='hel1', image='ubuntu-26.04')],
+            dict(id='small-cx', name='2 shared cores, 4 GB, 40 GB', server_type='cx23', location='hel1', image='ubuntu-26.04')],
         meter_seconds=1, call_seconds=10, read_seconds=5, visibility_seconds=5, resolution_seconds=5, hold_seconds=1,
         margin_seconds=1, margin_bps=1000, max_rate_outage_seconds=600, negative_seconds=60), **changes)
 

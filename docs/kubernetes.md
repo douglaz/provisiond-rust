@@ -10,6 +10,8 @@ if it ends with an error, what it printed or wrote counts for nothing.
 
 **If Argo CD applies the package,** its application has no automatic sync and no finalizer, ever: [the rule, and the command that proves it](#if-argo-cd-applies-the-package).
 
+**Before every procedure:** [the shell that knows the cluster](#the-shell-of-every-procedure).
+
 - [What runs](#what-runs) · [Secrets](#secrets) · [Who reaches what](#who-reaches-what) · [The status page](#the-status-page)
 - [Build the images](#build-the-images) · [First deployment](#first-deployment) · [The first hour](#the-first-hour)
 - [If Argo CD applies the package](#if-argo-cd-applies-the-package)
@@ -17,6 +19,17 @@ if it ends with an error, what it printed or wrote counts for nothing.
 - [Update](#update) · [Back to the previous image](#back-to-the-previous-image) · [Replace a secret](#replace-a-secret)
 - [A full disk](#a-full-disk) · [Dumps](#dumps) · [The encrypted copies](#the-encrypted-copies) · [Prove that a copy opens](#prove-that-a-copy-opens)
 - [Restore a dump](#restore-a-dump) · [The last hour is missing](#the-last-hour-is-missing) · [The public entrance](#the-public-entrance)
+
+## The shell of every procedure
+
+An administrator's `kubectl` can speak to several clusters, and the one it speaks to by itself can be the wrong one. Make a file `~/.kube/provisiond` once, with this one cluster in it and with the name `provisiond` for its context
+(`kubectl config rename-context OLD provisiond`), readable for you alone. Then every procedure of this page, of [the provider's token](provider-token.md) and of [an abuse notice](#an-abuse-notice) begins with this block, in each terminal
+that it uses. After it, `kubectl` speaks to this cluster or fails. The second line must show the node that you mean:
+
+```sh
+kubectl() { command kubectl --kubeconfig ~/.kube/provisiond --context provisiond "$@"; }
+kubectl get node -o wide
+```
 
 ## What runs
 
@@ -63,11 +76,19 @@ readable in its own store unless it was started to encrypt them; k3s does that w
 
 With the entrance on, cert-manager makes one more, `api-tls`, for Traefik.
 
+A private registry needs one more in this namespace. The overlay names it, in two patches, for every pod. `FILE` is a Docker configuration with an account that can only pull:
+
+```text
+kubectl -n provisiond create secret generic NAME --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=FILE
+```
+
+The certificate of the Lightning node in the overlay has an end: `openssl x509 -noout -enddate -in tls.cert`. Write the date where you will see it. When the node gets a new one, the API does not reach the node until the overlay has it.
+
 ## Who reaches what
 
 | From | To |
 |---|---|
-| Traefik's pods | API, port 8080 |
+| Traefik's pods | API, port 8080. With the entrance on, also cert-manager's pod for the certificate, port 8089 |
 | The node itself | the status page, port 9090 |
 | API | database, engine's status port, the Lightning node |
 | Engine | database, port 443 of public addresses (the provider and the price venues) |
@@ -172,7 +193,7 @@ With Argo CD, [the command that proves the rule](#if-argo-cd-applies-the-package
    test -s engine-credentials/hetzner
    ```
 
-3. Make the namespace and the Secrets in the cluster.
+3. Make the namespace and the Secrets in the cluster, and the one of a [private registry](#secrets).
 
    ```sh
    kubectl apply -f "$OVERLAY/../base/namespace.yaml"
@@ -251,19 +272,22 @@ With Argo CD, [the command that proves the rule](#if-argo-cd-applies-the-package
    kubectl -n provisiond wait --for=condition=complete job/dump-now --timeout=300s
    ```
 
-9. See that the network policies are enforced: a pod of another namespace must reach neither the API nor the database. This prints `refused` twice.
+9. See that the network policies are enforced: a pod of another namespace must reach neither the API nor the database. It first reaches the cluster's own API, which shows that the pod can reach anything at all: one `OPEN`,
+   and then `refused` twice. The image is the one that k3s already has for its volumes.
 
    ```sh
-   IMAGE=$(kubectl -n provisiond get statefulset database -o jsonpath='{.spec.template.spec.containers[0].image}')
+   kubectl -n provisiond wait --for=condition=Ready pod -l 'app.kubernetes.io/component in (api,database)' --timeout=60s
+   IMAGE=$(kubectl -n kube-system get configmap local-path-config -o jsonpath='{.data.helperPod\.yaml}' | sed -n 's/^ *image: *//p' | tr -d '"')
+   CLUSTER=$(kubectl -n default get service kubernetes -o jsonpath='{.spec.clusterIP}')
    API=$(kubectl -n provisiond get service api -o jsonpath='{.spec.clusterIP}')
    DATABASE=$(kubectl -n provisiond get service database -o jsonpath='{.spec.clusterIP}')
    kubectl -n default delete pod policy-check --ignore-not-found
-   kubectl -n default run policy-check --image="$IMAGE" --restart=Never --command -- bash -c "
-     for to in $API/8080 $DATABASE/5432; do
-       if timeout 5 bash -c \"</dev/tcp/\$to\" 2>/dev/null; then echo OPEN; else echo refused; fi
+   kubectl -n default run policy-check --image="$IMAGE" --restart=Never --command -- sh -c "
+     for to in '$CLUSTER 443' '$API 8080' '$DATABASE 5432'; do
+       if nc -w 5 \$to </dev/null >/dev/null 2>&1; then echo OPEN; else echo refused; fi
      done"
    kubectl -n default wait --for=jsonpath='{.status.phase}'=Succeeded pod/policy-check --timeout=60s
-   test "$(kubectl -n default logs policy-check | grep -c refused)" = 2
+   test "$(kubectl -n default logs policy-check | xargs)" = 'OPEN refused refused'
    kubectl -n default delete pod policy-check
    ```
 
@@ -331,7 +355,11 @@ spec:
   kubectl -n argocd get application NAME -o jsonpath='{.spec.syncPolicy.automated}{.metadata.finalizers}'
   ```
 
-- **Nobody presses Sync until the procedure is over.** Git says one engine and one API at all times, so a sync starts both.
+- **Git goes down first and comes up last.** The overlay has the numbers of the API, the engine and the database under `replicas`. Before a procedure stops one of them, commit 0 for what it stops, and sync by hand. When the procedure is over and
+  the service is healthy, commit the numbers that run, and sync: that changes nothing. So a sync in the middle can stop something, and never start it. What stays stopped stays at 0 in Git until [Start again](#start-again) is over.
+- **A commit and a sync take the place of `kubectl apply`.** Where a procedure applies everything but the API and the engine, commit the new overlay with 0 for both. Where it applies everything, commit 1 for both. The first deployment begins with 0 for both,
+  and its sync also brings the Secrets of step 3, if they are sealed in Git.
+- **For the way back,** commit the folder that step 1 of the update kept, first with 0 for both. The commit before the present one is not it: that one has the new images already.
 - **Afterwards, make Git equal to what runs:** the same digests and the same overlay. With `OVERLAY` as the folder of a fresh checkout, this prints nothing:
 
   ```sh
@@ -376,7 +404,7 @@ psql() { kubectl -n provisiond exec -i database-0 -c primary -- psql "${@/#servi
 
 ## Stop everything
 
-With Argo CD, nobody presses Sync until this is over.
+With Argo CD, [Git goes down first](#if-argo-cd-applies-the-package).
 
 1. Stop the API and the engine, and see that they are gone.
 
@@ -415,7 +443,7 @@ A restart of the node needs none of this: everything comes back by itself. The A
 
 ## Update
 
-With Argo CD, nobody presses Sync until this is over.
+With Argo CD, [Git goes down first](#if-argo-cd-applies-the-package).
 An engine that is started between steps 4 and 5 all the same cannot log in, and `migrate` refuses while one is still connected.
 
 The service is down for one to two minutes. Machines run on, and the time is metered afterwards.
@@ -668,7 +696,7 @@ the hashes of their credentials. The macaroon, the provider's token and the pass
 **What can be lost:**
 
 - **The database alone:** everything after the last good dump, about an hour.
-- **The disks:** everything after the last encrypted copy that another machine has. That is about an hour if one fetches them each hour. **If nobody does, it is a day:** then only the nightly copy of the volumes is left.
+- **The disks:** everything after the last encrypted copy that another machine has. That is about an hour if one fetches them each hour. **If nobody does, it is a day at best:** then only a nightly copy of the volumes is left, if the node has one that leaves it. The package makes none and does not look for one.
 
 Both are accepted for the internal test only.
 
@@ -885,7 +913,7 @@ set -euo pipefail
 read -rsp 'The key from the vault: ' KEY
 COPY=$(ls copies/provisiond-*.dump.age | sort | tail -1)
 age --decrypt -i <(printf '%s\n' "$KEY") "$COPY" |
-  ssh "$NODE" kubectl -n provisiond exec -i database-0 -c primary -- provisiond-db restore -
+  ssh "$NODE" kubectl --kubeconfig .kube/provisiond --context provisiond -n provisiond exec -i database-0 -c primary -- provisiond-db restore -
 )
 ```
 
@@ -995,16 +1023,25 @@ Write to every customer first: each spending token is dead after a restore. The 
 
 ### Only the standby is damaged
 
-The primary still has everything, and nothing commits. Stop the API and the engine, move the standby's files aside inside its volume, and restart the pod. It copies the primary again, and no incident is needed.
+The primary still has everything, and nothing commits. Stop everything, move the standby's files aside inside its volume, and start the pair again. The standby copies the primary, and no incident is needed. The job works on the volume alone, so it does not matter whether the standby still starts.
 
 ```sh
+(
+set -euo pipefail
 kubectl -n provisiond scale deployment/api deployment/engine --replicas=0
-kubectl -n provisiond exec database-0 -c standby -- mv /data/standby/pgdata "/data/standby/aside-$(date -u +%Y%m%dT%H%M%SZ)"
-kubectl -n provisiond delete pod database-0
+kubectl -n provisiond scale statefulset/database --replicas=0
+kubectl -n provisiond wait --for=delete pod/database-0 --timeout=120s
+kubectl -n provisiond delete job set-aside-now --ignore-not-found
+kubectl -n provisiond create job set-aside-now --from=cronjob/set-aside --dry-run=client -o json |
+  kubectl patch --local -f - --type=json -o json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/command","value":["/bin/provisiond-db","set-aside","standby"]}]' |
+  kubectl create -f -
+kubectl -n provisiond wait --for=condition=complete job/set-aside-now --timeout=120s
+kubectl -n provisiond scale statefulset/database --replicas=1
 kubectl -n provisiond rollout status statefulset/database --timeout=600s
 kubectl -n provisiond scale deployment/api deployment/engine --replicas=1
 kubectl -n provisiond rollout status deployment/engine --timeout=180s
 kubectl -n provisiond rollout status deployment/api --timeout=180s
+)
 ```
 
 ## The public entrance
@@ -1017,7 +1054,8 @@ The go-live step, and not before it. **It makes the host name public for good:**
    kubectl -n kube-system get service traefik -o jsonpath='{.spec.externalTrafficPolicy}{"\n"}'
    ```
 
-2. In the overlay, set `host` and `issuer`, and take the comment sign from `- ../ingress`. Apply it.
+2. In the overlay, set `host`, `issuer` and `ingress-class`, and take the comment sign from `- ../ingress`. If the issuer proves the name over HTTP, its solver must name the same class:
+   `kubectl get clusterissuer NAME -o jsonpath='{.spec.acme.solvers}'`. Then apply it.
 
    ```sh
    kubectl apply -k "$OVERLAY"

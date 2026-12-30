@@ -291,11 +291,12 @@ async fn own_commit(
     drop(unpooled);
     drop(_permit);
     trace(json!({"event":"commit_owner_completed","owner":owner,"session":pid}));
+    let confirmed = outcome == CommitOutcome::Acknowledged;
     let deliver = |exempt| {
         let _ = sender.send((outcome, exempt));
     };
     if let Some(accounting) = &accounting {
-        accounting.finish(owner, deliver);
+        accounting.finish(owner, confirmed, deliver);
     } else {
         deliver(std::time::Duration::ZERO);
     }

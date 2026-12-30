@@ -381,7 +381,7 @@ The API writes one JSON line an event on its standard output:
 
 One request deletes every machine of a tenant and stops everything that the tenant can spend (API-58, WIR-39). [Abuse notices](abuse.md) has the commands.
 
-- **From the answer on** the tenant cannot buy, extend or deposit. Reading, deleting, revoking a stolen token and logging in to a machine that still runs go on. A new token can spend no more than the old one.
+- **From the answer on** the tenant cannot buy, extend or deposit. Reading, revoking a stolen token and logging in to a machine that still runs go on. A new token can spend no more than the old one.
 - **Every machine is deleted**, with its disk, also one in a runway grace. One that is being ordered is deleted when it is there, and an order that nobody began fails without a charge.
 - **The answer and `GET $OP/v1/operations/$ID`** show each machine. `gone` is the time of the provider's reading that proved it, else `null`. `succeeded` means that every deletion
   has ended, also one that failed.

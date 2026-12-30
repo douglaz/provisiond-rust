@@ -6,7 +6,7 @@ use super::{
 
 /// D-202: what the operator's views of a suspension say beside the operation: every machine that the tenant had when
 /// it was suspended or got after it, and the orders that can still become one. `gone` is what a provider's reading
-/// proved, so it is `null` until then.
+/// proved, so it is `null` until then. That reading can be from before the suspension and be written after it.
 const REPORT: &str = "SELECT jsonb_build_object('machines',(
         SELECT COALESCE(jsonb_agg(jsonb_build_object('machine_id',m.id,'provider_account',m.provider_account,
             'external_id',m.external_id,'public_ips',m.public_ips,'state',m.state,
@@ -17,7 +17,7 @@ const REPORT: &str = "SELECT jsonb_build_object('machines',(
         LEFT JOIN LATERAL (SELECT * FROM provisiond.episodes e WHERE e.machine_id=m.id AND e.key='delete'
             ORDER BY e.state='closed',e.opened_at DESC LIMIT 1) e ON true
         LEFT JOIN provisiond.operations o ON o.id=e.current_operation_id
-        WHERE m.tenant_id=p.tenant_id AND (m.meter_stopped_at IS NULL OR m.state_observed_at>=p.created_at)),
+        WHERE m.tenant_id=p.tenant_id AND (m.meter_stopped_at IS NULL OR m.updated_at>=p.created_at)),
      'unsettled_creates',(SELECT COALESCE(jsonb_agg(c.id ORDER BY c.created_at,c.id),'[]')
         FROM provisiond.operations c WHERE c.tenant_id=p.tenant_id AND c.kind='create' AND c.machine_id IS NULL
             AND c.status IN ('queued','running','needs_reconciliation')))::text
@@ -92,7 +92,11 @@ impl State {
             self.operator_ceiling(&mut tx, principal, verb, &mut event).await?;
             let (status, resource, id, response) = if verb == "suspend" {
                 // API-58 step 1: every write of the tenant takes the same lock and reads this status after it.
-                tx.rows("UPDATE provisiond.tenants SET status='suspended' WHERE id=$1 RETURNING id", &[&tenant]).await?;
+                let suspended = "UPDATE provisiond.tenants SET status='suspended' WHERE id=$1 RETURNING id";
+                if tx.rows(suspended, &[&tenant]).await?.is_empty() {
+                    // A signup that expired since it was read above.
+                    return Err(Error::missing().into());
+                }
                 let id = self.queue.suspend(&mut tx, tenant, correlation, &body).await?;
                 event["operation_id"] = json!(id);
                 event["operation_kind"] = json!("suspend_tenant");
@@ -112,7 +116,11 @@ impl State {
                 if !tx.rows(running, &[&tenant]).await?.is_empty() {
                     return Err(Error::conflict(Reason::SuspensionInFlight).into());
                 }
-                tx.rows("UPDATE provisiond.tenants SET status='active',activated_at=COALESCE(activated_at,transaction_timestamp()) WHERE id=$1 AND status='suspended' RETURNING id", &[&tenant]).await?;
+                let active = "UPDATE provisiond.tenants SET status='active',activated_at=COALESCE(activated_at,transaction_timestamp()) WHERE id=$1 AND status<>'pending' RETURNING id";
+                if tx.rows(active, &[&tenant]).await?.is_empty() {
+                    // API-34: only a payment activates a signup.
+                    return Err(Error::conflict(Reason::State).into());
+                }
                 let response = json!({"tenant_id":tenant,"status":"active"});
                 (200, "tenant", uuid::Uuid::new_v4().to_string(), response)
             };

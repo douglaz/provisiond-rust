@@ -19,6 +19,12 @@ images:
     newName: REPLACE.example/provisiond-database
     digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
 
+# One of each, never two. 0 is for a cluster that Argo CD applies, before a procedure stops one of them.
+replicas:
+  - {name: database, count: 1}
+  - {name: api, count: 1}
+  - {name: engine, count: 1}
+
 configMapGenerator:
   - name: common
     behavior: merge
@@ -32,6 +38,8 @@ configMapGenerator:
     literals:
       - host=REPLACE.example.org
       - issuer=REPLACE-cluster-issuer
+      # The class that the cluster serves (`kubectl get ingressclass`). With another one the entrance is ignored without an error.
+      - ingress-class=REPLACE-traefik
       # The node's own address in the pod range: the first one of it. Only it reads the status page.
       - node=REPLACE-10.42.0.1/32
       # The hours at which a dump is made, as cron writes them: */1 is each hour. One must be at 03:00 UTC, before the
@@ -84,6 +92,13 @@ configMapGenerator:
         }
 
 patches:
+  # The Secret that opens the registry, for every pod. Delete these two patches if the registry is public.
+  - target: {kind: Deployment|StatefulSet}
+    patch: |-
+      - {op: add, path: /spec/template/spec/imagePullSecrets, value: [{name: REPLACE-registry}]}
+  - target: {kind: CronJob}
+    patch: |-
+      - {op: add, path: /spec/jobTemplate/spec/template/spec/imagePullSecrets, value: [{name: REPLACE-registry}]}
   # Where the Lightning node is: its namespace, a label of its pod, and its gRPC port.
   - target: {kind: NetworkPolicy, name: api-to-lightning}
     patch: |-
@@ -117,6 +132,10 @@ replacements:
     targets:
       - select: {kind: Ingress, name: api}
         fieldPaths: [spec.rules.0.host, spec.tls.0.hosts.0]
+  - source: {kind: ConfigMap, name: cluster, fieldPath: data.ingress-class}
+    targets:
+      - select: {kind: Ingress, name: api}
+        fieldPaths: [spec.ingressClassName]
   - source: {kind: ConfigMap, name: cluster, fieldPath: data.issuer}
     targets:
       - select: {kind: Ingress, name: api}

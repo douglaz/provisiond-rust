@@ -94,11 +94,13 @@ the node or the API is down does not count, and a restart of the API starts the 
    ```
 
 2. **If the running node knows the invoice again,** watch it again. The API asks about it within seconds, and credits a settled one once. An unpaid one ends by itself.
+   `UPDATE 0` means that all 32 watch slots are in use, or that the deposit has its payment already. Look which, and repeat it when a slot is free. Go on with step 4 only when the deposit is final again.
 
    ```sql
    UPDATE provisiond.deposits SET lightning_final = false
    WHERE id = :'deposit_id'::uuid AND lightning_only AND lightning_final
-     AND NOT EXISTS (SELECT FROM provisiond.payments p WHERE p.deposit_id = :'deposit_id'::uuid);
+     AND NOT EXISTS (SELECT FROM provisiond.payments p WHERE p.deposit_id = :'deposit_id'::uuid)
+     AND (SELECT count(*) FROM provisiond.deposits WHERE lightning_only AND NOT lightning_final) < 32;
    ```
 
 3. **If only a backup shows a payment,** the running node cannot prove it, and the service credits nothing by itself. Keep the record with its preimage, and settle it with the customer

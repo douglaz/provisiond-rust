@@ -111,9 +111,10 @@ impl Accounting {
         drained.await;
         false
     }
-    pub(super) fn finish(&self, owner: u64, deliver: impl FnOnce(Duration)) {
+    pub(super) fn finish(&self, owner: u64, confirmed: bool, deliver: impl FnOnce(Duration)) {
         let mut state = self.state.lock().expect("accounting");
-        if std::mem::take(&mut state.stalled) {
+        // Only a commit that the standby confirmed ends the condition.
+        if confirmed && std::mem::take(&mut state.stalled) {
             crate::alarm::over("standby_not_confirming", "");
         }
         let mut attempt = state.attempts.remove(&owner).expect("registered COMMIT");

@@ -70,7 +70,8 @@ def blocks(heading):
 
 def procedure(heading, *steps, title="", before=None, prelude="", pick=None, on=None, swap=("", ""), key=False):
     """Runs the blocks on the node, or `on` the other machine as that user. `pick` is one block by its place."""
-    script = ["set -euo pipefail", "export OVERLAY=~/provisiond-cluster/overlay SECRETS=~/provisiond-secrets", prelude]
+    shell = "" if on else "{\n" + blocks("The shell of every procedure")[0][2] + "\n} >&2"
+    script = ["set -euo pipefail", shell, "export OVERLAY=~/provisiond-cluster/overlay SECRETS=~/provisiond-secrets", prelude]
     chosen = [b for b in blocks(heading) if (not steps or b[1] in steps) and (not b[0] or b[0].startswith(title))]
     chosen = blocks(heading)[pick:pick + 1] if pick is not None else chosen
     assert chosen, (heading, steps, title)
@@ -290,7 +291,7 @@ def prepare():
         f"newName: REPLACE.example/provisiond-database\n    digest: {zero}":
             f"newName: registry.test/provisiond-database\n    digest: {digest('database')}",
         "REPLACE-10.42.0.0/24": "10.42.0.0/24", "REPLACE-10.42.0.1/32": "10.42.0.1/32",
-        "host=REPLACE.example.org": "host=" + HOST, "REPLACE-cluster-issuer": "test",
+        "host=REPLACE.example.org": "host=" + HOST, "REPLACE-cluster-issuer": "test", "REPLACE-traefik": "traefik",
         "REPLACE-lnd.lightning.svc.cluster.local:10009": OUTSIDE + ":10001",
         "REPLACE-a-name-in-the-certificate": rail["tls_server_name"], "REPLACE-66-hex-digits": rail["node_key"],
         "REPLACE with the PEM text of the node's tls.cert": certificate,
@@ -304,8 +305,14 @@ def prepare():
     }.items():
         assert text.count(old) == 1, (old, text.count(old))
         text = text.replace(old, new)
+    # No such Secret is made: the images are on the node already.
+    text = text.replace("REPLACE-registry", "registry")
     node.succeed(f"cp -r {PACKAGE} /root/provisiond-cluster && chmod -R u+w /root/provisiond-cluster")
     write(node, "/root/provisiond-cluster/overlay/kustomization.yaml", text)
+    node.succeed("install -D -m 600 /etc/rancher/k3s/k3s.yaml /root/.kube/provisiond")
+    shell = blocks("The shell of every procedure")[0][2]
+    node.fail(shell)
+    node.succeed("kubectl --kubeconfig /root/.kube/provisiond config rename-context default provisiond", shell)
     write(node, "/root/provisiond-cluster/account.json",
           json.dumps(hetzner.account("http://127.0.0.1:4010", "hetzner", max_servers=1, grace_seconds=259200), indent=1))
     secrets = "/root/provisiond-secrets"
@@ -406,6 +413,7 @@ def journey():
         # No pod has a token for the cluster's API, and no service account of the namespace could read a Secret with one.
         pods = json.loads(node.succeed(f"{KUBECTL}get pod -o json"))["items"]
         for item in pods:
+            assert item["spec"]["imagePullSecrets"] == [dict(name="registry")], item
             assert item["spec"]["automountServiceAccountToken"] is False and "serviceAccountToken" not in json.dumps(item["spec"]["volumes"]), item
         node.fail(f"{KUBECTL}exec database-0 -c primary -- ls /var/run/secrets")
         for account in node.succeed(KUBECTL + "get serviceaccount -o jsonpath='{.items[*].metadata.name}'").split():
@@ -497,8 +505,19 @@ def journey():
           jq '.spec.template.spec|=(.containers[0].args=["--check-schema"]|{real})' | kubectl create -f -""",
                      f"{KUBECTL}wait --for=condition=complete job/real --timeout=60s", f"{KUBECTL}delete job real")
         profile = '(.containers[0].env)+=[{"name":"PROVISIOND_PROFILE","value":"internal-test"}]'
-        entry = {name: copy_of(name, "real-" + name, f"{real}|{profile}") for name in ("engine", "api")}
-        report["steps"][-1]["said"] = {name: said.strip().splitlines()[-1][:300] for name, said in entry.items()}
+        kind = "UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(descriptor,'{kind}','\"%s\"')"
+        refusal = lambda name: copy_of(name, "real-" + name, f"{real}|{profile}")
+        # The engine that runs would hold the lock, and the copy would end before it looks at the accounts.
+        node.succeed(f"{KUBECTL}scale deployment/engine --replicas=0",
+                     f"{KUBECTL}wait --for=delete pod -l app.kubernetes.io/component=engine --timeout=60s")
+        sql(kind % "simulator")
+        said = refusal("engine")
+        assert "internal-test refuses provider account" in said, said
+        sql(kind % "hetzner_cloud")
+        node.succeed(f"{KUBECTL}scale deployment/engine --replicas=1", f"{KUBECTL}rollout status deployment/engine --timeout=180s")
+        said = refusal("api")
+        assert "needs invitations and the Lightning rail on bitcoin" in said, said
+        healthy()
 
     with step("stop selling at once, and sell again"):
         procedure("Stop selling at once", 1)
@@ -548,6 +567,8 @@ def journey():
                      f"{KUBECTL}wait --for=condition=failed job/small --timeout=60s")
         assert "dump_failed" in kinds()
         assert '"event":"alarm"' in node.succeed(f"{KUBECTL}logs job/small")
+        procedure("First deployment", 8)
+        healthy()
 
         # A copy that cannot be encrypted is as loud, and the dump itself stays.
         kept_dumps = lambda: int(node.succeed(f"{KUBECTL}exec database-0 -c primary -- ls /dumps/files | wc -l"))
@@ -556,6 +577,7 @@ def journey():
           (.spec.template.spec.containers[0].env[]|select(.name=="DUMP_RECIPIENT").value)="age1nobody"' | kubectl create -f -""",
                      f"{KUBECTL}wait --for=condition=failed job/unsealed --timeout=60s")
         assert "dump_failed" in kinds() and kept_dumps() == before + 1
+        assert "it could not be encrypted" in node.succeed(f"{KUBECTL}logs job/unsealed")
         # Two at once wait for each other, and both are good.
         for name in ("both-a", "both-b"):
             node.succeed(f"{KUBECTL}create job {name} --from=cronjob/dump")
@@ -582,7 +604,8 @@ def journey():
         procedure("Prove that a copy opens", 5, on="keeper")
         healthy()
 
-    with step("a full disk: the dumps are thinned out and the database starts again"):
+    # Nothing fills the disk here: this shows that the commands work, and not that they are enough.
+    with step("the procedure for a full disk: the dumps are thinned out and the database starts again"):
         procedure("A full disk")
         procedure("First deployment", 8)
         healthy()
@@ -657,7 +680,8 @@ def journey():
         assert sorted(whose) == [["deposit", lost, after["id"], owner], ["operation", orphan["id"], number, owner], ["server", number, orphan["id"], owner]], whose
         node.succeed(f"{inside} pg_isready -h 127.0.0.1 -p 5432 < /dev/null")
         in_the_console("servers/" + found[0].split()[0])
-        assert servers() == []
+        # The provider lists a server for a moment after it took the deletion.
+        until(lambda: servers() == [], 30, "a list without the deleted server")
         for key in cloud()["ssh_keys"]:
             in_the_console(f"ssh_keys/{key['id']}")
         until(lambda: "unrecorded_provider_resource" not in kinds(), 60, "a project without unknown servers")
