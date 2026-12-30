@@ -49,7 +49,7 @@ spec:
             requests: {cpu: 100m, memory: 768Mi}
             limits: {cpu: "2", memory: 768Mi}
           readinessProbe:
-            exec: {command: [/bin/pg_isready, -q, -h, 127.0.0.1, -p, "5432"]}
+            exec: {command: [/bin/pg_isready, -q, -U, app, -d, postgres, -h, 127.0.0.1, -p, "5432"]}
             periodSeconds: 5
             timeoutSeconds: 5
           volumeMounts:
@@ -68,7 +68,7 @@ spec:
             requests: {cpu: 50m, memory: 768Mi}
             limits: {cpu: "2", memory: 768Mi}
           readinessProbe:
-            exec: {command: [/bin/pg_isready, -q, -h, 127.0.0.1, -p, "5433"]}
+            exec: {command: [/bin/pg_isready, -q, -U, app, -d, postgres, -h, 127.0.0.1, -p, "5433"]}
             periodSeconds: 5
             timeoutSeconds: 5
           volumeMounts:

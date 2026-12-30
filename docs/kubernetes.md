@@ -360,7 +360,8 @@ spec:
 - **A commit and a sync take the place of `kubectl apply`.** Where a procedure applies everything but the API and the engine, commit the new overlay with 0 for both. Where it applies everything, commit 1 for both. The first deployment begins with 0 for both,
   and its sync also brings the Secrets of step 3, if they are sealed in Git.
 - **For the way back,** commit the folder that step 1 of the update kept, first with 0 for both. The commit before the present one is not it: that one has the new images already.
-- **Afterwards, make Git equal to what runs:** the same digests and the same overlay. With `OVERLAY` as the folder of a fresh checkout, this prints nothing:
+- **Afterwards, make Git equal to what runs:** the same digests and the same overlay. With `OVERLAY` as the folder of a fresh checkout, this shows on each object only the annotation
+  `argocd.argoproj.io/tracking-id`, which Argo CD writes by itself, and the `generation` with it:
 
   ```sh
   kubectl diff -k "$OVERLAY"
@@ -708,7 +709,7 @@ Each dump that passed its checks is also written encrypted, to the public key th
 
 | | |
 |---|---|
-| Claim | `dumps-encrypted`, in the namespace `provisiond` |
+| Claim | `dumps-encrypted`, in the namespace `provisiond`. It is `Pending` until the first dump, and Argo CD says `Progressing` so long |
 | File | `provisiond-YYYYMMDDTHHMMSSZ.dump.age`, with the UTC time at which the dump started. A file with any other name is not complete |
 | Kept there | the last 48 |
 | Folder on the node | what the next command prints |
