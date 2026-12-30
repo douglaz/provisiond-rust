@@ -266,6 +266,10 @@ class Cloud:
     def price(self, net):
         return price(net, self.tax())
 
+    def images(self):
+        return [dict(id=number, type='system', status='available', name=name, description=name, architecture=architecture, deprecated=None)
+                for number, (name, architecture) in enumerate(((n, a) for n, kinds in IMAGES.items() for a in kinds.split()), 1)]
+
     def delete(self, kind, number):
         if kind == 'servers':
             server = self.servers[number]
@@ -299,6 +303,8 @@ class Cloud:
         match method, kind, number:
             case 'GET', 'server_types', '':
                 return self.listing(kind, [self.server_type(name) for name in TYPES], query)
+            case 'GET', 'images', '':
+                return self.listing(kind, self.images(), query)
             case 'GET', 'pricing', '':
                 return self.pricing()
             case 'POST', 'servers', '':

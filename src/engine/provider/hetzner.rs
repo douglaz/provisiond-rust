@@ -118,6 +118,8 @@ struct SshKey {
 #[derive(Deserialize)]
 struct ServerType {
     name: String,
+    #[serde(default)]
+    architecture: String,
     prices: Vec<LocationPrice>,
     locations: Vec<TypeLocation>,
 }
@@ -155,6 +157,17 @@ struct IpPrice {
 struct IpLocationPrice {
     location: String,
     price_hourly: Amount,
+}
+
+impl ServerType {
+    /// The processor as systems and images name it, which the provider does not.
+    fn processor(&self) -> Option<&'static str> {
+        match self.architecture.as_str() {
+            "x86" => Some("x86_64"),
+            "arm" => Some("aarch64"),
+            _ => None,
+        }
+    }
 }
 
 impl Server {
@@ -522,6 +535,7 @@ impl<const CHANGES: bool> Client<CHANGES> {
                     "billing_unit": {"seconds": 3600, "native_floor": null},
                     "install_strategies": [], "cancellation_bound": null, "attachments": [],
                     "sellable": false, "sold_out": true,
+                    "image": offer.image, "architecture": offer.kind(&types).and_then(ServerType::processor),
                 });
                 if let Some(terms) = self.terms(offer, &types, &pricing) {
                     for (key, value) in terms.as_object().into_iter().flatten() {

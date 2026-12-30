@@ -225,6 +225,7 @@ class HetznerJourneyTests(unittest.TestCase):
             (offer,) = [o for o in w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers'] if o['id'] == 'small']
             self.assertEqual(offer['traffic_bound'], dict(limit_bytes=10*hetzner.TB))
             self.assertIn('deleted', offer['traffic_disclosure'])
+            self.assertEqual((offer['image'], offer['architecture']), ('ubuntu-26.04', 'x86_64'))
             w.fault('POST', '/v1/servers', 'hold')
             # Nothing is bought beside a server that no record owns, and its removal lifts that.
             foreign = stranger()
@@ -442,6 +443,9 @@ class HetznerJourneyTests(unittest.TestCase):
             self.assertEqual((checked.returncode, project), (0, dict(currency='USD', project_marked=True, servers=1, ssh_keys=1, addresses=2)))
             self.assertEqual([(o['offer'], o['in_stock'], o['an_hour_with_address'], o['caps_hold']) for o in (small, intel)],
                              [('small', True, '0.0322', 1), ('small-intel', False, '0.0114', 4)])
+            self.assertEqual([(o['image_exists'], o['architecture']) for o in (small, intel)], [(True, 'x86_64')]*2)
+            other = check_provider(w, offers=[dict(w.account['offers'][0], image='debian-1')])
+            self.assertIs(json.loads(other.stdout.splitlines()[0])['image_exists'], False)
             self.assertEqual(check_provider(w, project_marker='another').returncode, 1)
             # D-206: an account in another currency than the stated one sells nothing.
             self.assertIn('billed in USD, and its descriptor states EUR', check_provider(w, currency='EUR').stderr)

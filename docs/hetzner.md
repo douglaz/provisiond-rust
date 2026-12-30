@@ -57,7 +57,7 @@ One row in `provisiond.provider_accounts` for the project. Two rows with the sam
 | `traffic_headroom_percent` | The part of the provider's allowance that is not sold. A machine is deleted at the rest. 50 if it is not stated |
 | `grace_seconds` | How long a machine is kept, switched off and at your cost, after its paid time: 1 second to 30 days, and never longer than was paid for it. Without it the machine is deleted at once |
 | `traffic_unread_seconds` | After how long without a reading `traffic_counter_unread` is raised |
-| `offers` | What is sold. Price, stock and allowance come from the provider. A type that is missing, deprecated or not available there is sold out |
+| `offers` | What is sold. Price, stock, allowance and processor come from the provider. A type that is missing, deprecated or not available there is sold out |
 
 The month's cap often comes before the count. **The provider's API and price list leave the IPv4 address out: it costs $0.0010 an hour and
 $0.60 a month more.** The driver adds it, and so does this table, for servers in Helsinki in an account billed in USD without tax, as the API gave them on 2026-12-30.
@@ -84,7 +84,8 @@ the address, and a pass in that moment stops sales until the next one.
 The two caps have no default, and an account without both does not start. `account_sweep_seconds` in the parameters is the interval of the
 traffic readings: use 60.
 
-The provider refuses an image that it no longer has, and the create then fails without a charge. The listing does not check images.
+An image has the same name for both processors, and the server gets the one of its type. The provider refuses an image that it no longer has, and the create then fails without a
+charge. The listing does not check images. The command below does.
 
 ## Read the project before you sell
 
@@ -93,15 +94,15 @@ CREDENTIALS_DIRECTORY=/path/to/credentials engine --check-provider hetzner < des
 ```
 
 It reads the provider's real API once, with the descriptor above and the token in the file `credential_name`. It needs no database, and it cannot change anything, whatever the token may do: its
-client has no way to send a request but `GET` (D-205). One line for each offer has the account's currency, the price with the IPv4 address, stock and allowance, and
-`caps_hold`: how many the two caps hold in an empty project. The last line counts the project's servers, keys and addresses. It ends with an error if the provider
+client has no way to send a request but `GET` (D-205). One line for each offer has the account's currency, the price with the IPv4 address, stock, allowance and `architecture`, `image_exists`: whether the provider has the image for
+that processor, and `caps_hold`: how many the two caps hold in an empty project. The last line counts the project's servers, keys and addresses. It ends with an error if the provider
 refuses the token, if no key has the name in `project_marker`, or if the account is billed in another currency than the descriptor states. The error names the right one.
 
 ## What a customer gets
 
 - **An order** has one Ed25519 key, an optional `user_data` of at most 32 KiB, and `image` `null` or the offer's own. Labels are kept in the service and
   not sent to the provider. The server's name is the first part of `hostname` with 8 characters of the operation's identifier.
-- **The offer** has `"traffic_bound": {"limit_bytes": N}` and says in `traffic_disclosure` that a machine that reaches it is deleted.
+- **The offer** has `image`, `architecture` (`x86_64` or `aarch64`, and `null` from a provider that does not say), `"traffic_bound": {"limit_bytes": N}` and says in `traffic_disclosure` that a machine that reaches it is deleted.
 - **The machine view** has `"traffic": {"limit_bytes": N, "used_bytes": N, "observed_at": "…"}` for this month's outgoing traffic, and `end_reason`:
   `null`, `customer`, `runway_over`, `rate_outage`, `traffic_limit` or `other`.
 - **"Sold out"** is `invalid_request` with `details.sold_out` `true`. It means that a cap is reached, that the project holds something unknown, or that the provider has none left.

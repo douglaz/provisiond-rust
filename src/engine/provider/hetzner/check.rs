@@ -9,6 +9,10 @@ pub(in crate::engine) async fn read(descriptor: &Value) -> anyhow::Result<Vec<Va
     let client = Client::<false>::configured(descriptor, |_| (), || ())?;
     let until = || Instant::now() + client.read_bound;
     let (types, pricing) = client.catalogue(until()).await.map_err(told)?;
+    let images: Vec<Image> = client
+        .all("images", "&type=system", until())
+        .await
+        .map_err(told)?;
     let mut lines = Vec::new();
     for offer in &client.offers {
         let kind = offer.kind(&types);
@@ -27,6 +31,11 @@ pub(in crate::engine) async fn read(descriptor: &Value) -> anyhow::Result<Vec<Va
             "in_stock": kind.is_some_and(|kind| offer.in_stock(kind)),
             "currency": client.currency,
             "an_hour_with_address": price["recurring_price"], "a_month_at_most_with_address": price["month_limit"],
+            "image": offer.image, "architecture": kind.and_then(ServerType::processor),
+            // The provider has one image of a name for each architecture, and takes the one of the server type.
+            "image_exists": kind.is_some_and(|kind| images.iter().any(|image| {
+                image.name.as_ref() == Some(&offer.image) && image.architecture == kind.architecture
+            })),
             "traffic": price["traffic_bound"], "caps_hold": holds,
         }));
     }
@@ -38,6 +47,12 @@ pub(in crate::engine) async fn read(descriptor: &Value) -> anyhow::Result<Vec<Va
         "servers": servers.len(), "ssh_keys": keys.len(), "addresses": addresses.len(),
     }));
     Ok(lines)
+}
+
+#[derive(Deserialize)]
+struct Image {
+    name: Option<String>,
+    architecture: String,
 }
 
 fn told(error: wire::Error) -> anyhow::Error {

@@ -9590,7 +9590,7 @@ token can do no more than the old one, because every write that buys, extends or
 ### D-205. A provider is read before anything is sold, by a client that cannot write
 
 `engine --check-provider ACCOUNT` takes the descriptor on its standard input, as it is before the account is in any database, and the token from the credentials directory. It uses the driver's own
-reading of types, prices, stock and allowance, so it shows what the listing would sell. **Its client is another type,** `Client<false>`: the one function that sends refuses every method but `GET` for it, and
+reading of types, prices, stock and allowance, so it shows what the listing would sell. It also asks whether each offer's image exists for the processor of its server type. **Its client is another type,** `Client<false>`: the one function that sends refuses every method but `GET` for it, and
 ordering, deleting and switching do not exist on that type. A flag would be one mistake away from an order. The token may be the one with write access.
 
 ### D-206. An account billed in USD, and a dollar price that three venues share
@@ -9610,3 +9610,8 @@ ordering, deleting and switching do not exist on that type. A flag would be one 
 - Refused: a median of EUR/USD over several venues, which needs terms accepted with more of them; and a fixed factor from the parameters file, which would be wrong by any move of the market.
 
 **The departure ends** when three independent venues with accepted terms trade BTC/USD often enough, or give EUR/USD.
+
+### D-207. An offer names its processor and its image
+
+The offer of WIR-30 has two more fields, which WIR-2 allows (“clients MUST ignore unknown response fields”): `architecture`, `x86_64` or `aarch64` as the provider states it for the server type, and `image`, the one image that
+the offer is sold with. Both are `null` where a driver does not state them. A customer who brings an installer needs to know both before the purchase.
