@@ -4,5 +4,7 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: provisiond
+  # For Argo CD alone: it never prunes or deletes the books and the dumps. The four volume claims say the same.
+  annotations: {argocd.argoproj.io/sync-options: "Prune=false,Delete=false"}
   labels:
     pod-security.kubernetes.io/enforce: restricted

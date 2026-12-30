@@ -65,6 +65,7 @@ let
   databaseScripts = pkgs.runCommand "provisiond-database-scripts" { nativeBuildInputs = [ pkgs.shellcheck pkgs.bash ]; } ''
     mkdir -p $out/bin $out/share/provisiond $out/etc
     install -m 555 ${./database/provisiond-db} $out/bin/provisiond-db
+    ln -s ${pkgs.util-linuxMinimal.bin}/bin/flock $out/bin/flock
     patchShebangs $out/bin
     shellcheck $out/bin/provisiond-db
     install -m 444 ${./database/postgresql.conf} $out/share/provisiond/postgresql.conf

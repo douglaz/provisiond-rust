@@ -59,6 +59,7 @@ configMapGenerator:
     literals:
       # Browsers call the API directly, and about ten customers can share one address (a mobile network). Each
       # reads every 3 to 5 seconds while a deposit or an order is open: hence 600 reads and 120 writes a minute.
+      # The rates are those of docs/rate-feed-proposal.md, which says why these three venues and why 300 seconds.
       - |-
         parameters.json={
           "rate_interval_ms": 60000, "read_limit": 600, "write_limit": 120,
@@ -74,9 +75,9 @@ configMapGenerator:
           "account_sweep_seconds": 60, "rederivation_seconds": 3600,
           "channel_balance_treatment": "exclude_encumbered", "solvency_check_age_seconds": 120,
           "rates": {
-            "sources": ["kraken", "bitvavo", "binance", "bitstamp", "okx"],
-            "staleness_seconds": 120, "deviation_band_bps": 100, "cadence_seconds": 20,
-            "currencies": {"EUR": {"window_seconds": 3600, "quorum": 3, "minor_scale": 2, "haircut_bps": 100}}
+            "sources": ["kraken", "bitvavo", "binance"],
+            "staleness_seconds": 300, "deviation_band_bps": 200, "cadence_seconds": 60,
+            "currencies": {"EUR": {"window_seconds": 900, "quorum": 3, "minor_scale": 2, "haircut_bps": 100}}
           }
         }
 

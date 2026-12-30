@@ -9562,6 +9562,8 @@ This package has neither.
   accepts the risk in writing. The same holds for the cluster's store of Secrets.
 - **One of each.** `Recreate` ends the old pod before an update starts the new one. When a person deletes a pod, Kubernetes starts its successor while the old one
   still stops, for at most five seconds. The lifetime lock (OPS-47) decides that case: the new engine waits up to 20 seconds for it.
+- **One program at a time on a volume.** Each database server holds a file lock on its volume, and `set-aside` moves nothing without both locks. The kernel ends a lock with its process, so none stays after a crash, as `postmaster.pid` does.
+- **Argo CD.** The namespace and the volume claims tell it never to prune or delete them. Its automatic sync works against every procedure that stops something, so [it is switched off for each](kubernetes.md#if-argo-cd-applies-the-package).
 - **Process 1.** The programs have no signal handler, and the kernel does not deliver a default signal to process 1. The pods share one process namespace, so
   the request to stop ends the program at once. That is the crash every component is built for.
 - **Images.** Nix builds them from the locked sources, so one commit has one digest. The service's image has no shell. The build that speaks to the stand-in provider has another name, and only the

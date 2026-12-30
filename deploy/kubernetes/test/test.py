@@ -286,10 +286,9 @@ def prepare():
         "REPLACE-a-name-in-the-certificate": rail["tls_server_name"], "REPLACE-66-hex-digits": rail["node_key"],
         "REPLACE with the PEM text of the node's tls.cert": certificate,
         "REPLACE-lightning": "lightning", "REPLACE-lnd": "lnd",
-        # What is the test's own: another chain, shorter times, the three venues of the stand-in.
+        # What is the test's own: another chain and shorter times.
         '"network": "bitcoin"': '"network": "regtest"',
-        '"kraken", "bitvavo", "binance", "bitstamp", "okx"': '"kraken", "bitvavo", "binance"',
-        '"cadence_seconds": 20': '"cadence_seconds": 2', '"listing_refresh_seconds": 1800': '"listing_refresh_seconds": 10',
+        '"cadence_seconds": 60': '"cadence_seconds": 2', '"listing_refresh_seconds": 1800': '"listing_refresh_seconds": 10',
         '"account_sweep_seconds": 60, "rederivation_seconds": 3600': '"account_sweep_seconds": 5, "rederivation_seconds": 5',
         "REPLACE-age1": recipient,
         "components:\n": "components:\n  - ../test\n",
@@ -330,6 +329,10 @@ def journey():
     with step("first deployment by the written procedure"):
         procedure("First deployment")
         healthy(120)
+        # Argo CD never prunes or deletes the books: the namespace, both dump volumes and the two of the database.
+        read = lambda what: json.loads(node.succeed(KUBECTL + f"get {what} -o json"))
+        kept = [read("namespace provisiond"), *read("pvc")["items"]]
+        assert len(kept) == 5 and all(k["metadata"]["annotations"]["argocd.argoproj.io/sync-options"] == "Prune=false,Delete=false" for k in kept), kept
         procedure("The first hour")
 
     with step("a customer enrols by invitation, pays over Lightning, buys, sees and deletes a machine"):
@@ -557,6 +560,10 @@ def journey():
         orphan = done(tenant, order(tenant, "orphan"))
         # Once from the volume `dumps`, and then, as if that volume were gone too, from the copy on the other machine.
         restored = lambda out: next(line for line in out.splitlines() if line.startswith("restored:"))
+        # While the database runs, nothing is moved.
+        node.succeed(f"{KUBECTL}create job set-aside-early --from=cronjob/set-aside && "
+                     f"{KUBECTL}wait --for=condition=failed job/set-aside-early --timeout=60s")
+        assert "a server still uses these files" in node.succeed(f"{KUBECTL}logs job/set-aside-early")
         entry["restored"] = restored(procedure("Restore a dump", 1, 2, 3, 4))
         procedure("Restore a dump", 1, 2, 3)
         out_of_the_vault()
