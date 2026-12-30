@@ -93,7 +93,7 @@ that uses it; once that record commits, a restart does not try it again until an
 credential and records the account `healthy`. A process that exits before the record commits lets the
 next start present the credential once more ([PRV-41](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/02-provider-contract.md#L1484),
 [API-63](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/04-api-contract.md#L1519)). The [restart journeys](../evidence/m15b/restart-journey-report.json) run this
-against simulators only. Power operations and tenant suspension do not exist here, and the pay-first
+against simulators only. Power operations do not exist here, and the pay-first
 channel has no correlator, so an interrupted pay-first create still needs an operator.
 [D-116](decisions.md#d-116-the-startup-wait-its-summary-and-the-recorded-credential-stop).
 
@@ -128,10 +128,9 @@ The record verb's wire-range refusal holds against the
 snapshot it reads; a later funding credit or engine cost can still push a value out of range,
 and the read then fails closed. The engine raises reconciliation alarms from current evidence.
 It emits each alarm once per episode. An episode the engine stopped before writing is written
-after restart under the same episode identifier, even if its condition has cleared. The operator verbs that attribute a deposit
-(`POST /v1/deposits/{id}/actions/attribute`) and suspend or resume a tenant
-(`POST /v1/tenants/{id}/actions/suspend` and `.../resume`) are hidden from customers and
-answer `unsupported` on the operator listener: they are not implemented. The [runbook](runbook.md) covers the loopback stack; the
+after restart under the same episode identifier, even if its condition has cleared. The operator verb that attributes a deposit
+(`POST /v1/deposits/{id}/actions/attribute`) is hidden from customers and
+answers `unsupported` on the operator listener: it is not implemented. The [runbook](runbook.md) covers the loopback stack; the
 [rate feed](rate-feed-proposal.md) reads public trades of named venues and has not run in service.
 [D-114](decisions.md#d-114-operator-billing-payables-and-reconciliation-alarms).
 
@@ -463,7 +462,8 @@ history holds none, an end and a bound that cancels every machine but a pay-firs
 ([D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate),
 [D-139](decisions.md#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage)). The sources are the public
 last trades of BTC/EUR at venues that the deployment names ([D-162](decisions.md#d-162-the-exchange-rate-comes-from-the-last-trades-of-named-venues)).
-With none named there is no rate, and nothing is sold in a billed currency. No other currency has a source. The tests use a simulator and a
+A price in USD is that one times one EUR/USD trade, which all venues then share ([D-206](decisions.md#d-206-an-account-billed-in-usd-and-a-dollar-price-that-three-venues-share)).
+With no venue named there is no rate, and nothing is sold in a billed currency. No other currency has a source. The tests use a simulator and a
 local stand-in, and never a venue.
 
 `tests/postgres/workflow.py` owns the disclosed local parameter fixture: activation 100 sats, a 3600 s
@@ -878,12 +878,13 @@ The [additional fixture validation](../evidence/fixtures/rebase-validation.json)
   alone: an edge from `ledger` or `store` up to a sibling, and a second database client.
 - **Processes.** The API and the engine are two programs. The API refuses to start when a provider
   account's credential was delivered to it.
-- **Operator ceilings.** Resolve, retry, keep, record-status and record-billing each have a stated limit
+- **Tenant suspension.** An operator's request deletes every machine of a tenant and stops its spending, and another lifts it
+  (D-201 to D-203). [Abuse notices](abuse.md) are mail: no case is stored.
+- **Operator ceilings.** Resolve, retry, keep, suspend, record-status and record-billing each have a stated limit
   for each principal and interval. The [runbook](runbook.md#operator-ceilings) says how to pass one.
 - **The routes.** Every route is one row of `src/api/routes.rs`, which a test compares with the
   specification's tables. The routes that are not built are named there and answer `unsupported`:
-  installation, rescue, power and reverse DNS, refresh, attachment release, tenant suspension and
-  resumption, deposit attribution, abuse cases, address resolution, recorded network restrictions and account
+  installation, rescue, power and reverse DNS, refresh, attachment release, deposit attribution, abuse cases, address resolution, recorded network restrictions and account
   re-assignment.
 
 ## Customer request audit records (pvr-jehj)

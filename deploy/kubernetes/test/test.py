@@ -197,7 +197,7 @@ def credited(tenant, made, sats=20_000):
 
 def order(tenant, key):
     outside.succeed(f"rm -f /tmp/{key} && ssh-keygen -q -t ed25519 -N '' -C '' -f /tmp/{key}")
-    body = dict(provider_account="hetzner", offer="small", hostname=key, region="fsn1", image=None,
+    body = dict(provider_account="hetzner", offer="small", hostname=key, region="hel1", image=None,
                 ssh_public_keys=[outside.succeed(f"cat /tmp/{key}.pub").strip()], user_data=None, labels={}, provider_options={},
                 runway_seconds=36_000, max_commitment_sats=100_000, acknowledge_purchase=True)
     return call("POST", "/v1/machines", body, tenant["spending_token"], "order-" + key)
@@ -336,7 +336,9 @@ def journey():
         prepare()
 
     with step("first deployment by the written procedure"):
-        procedure("First deployment")
+        said = [json.loads(line) for line in procedure("First deployment").splitlines() if line.startswith('{"')]
+        small = next(line for line in said if line.get("offer") == "small")
+        assert small["in_stock"] and small["image_exists"] and small["currency"] == "USD" and said[-1]["project_marked"], said
         healthy(120)
         # Argo CD never prunes or deletes the books: the namespace, both dump volumes and the two of the database.
         read = lambda what: json.loads(node.succeed(KUBECTL + f"get {what} -o json"))
@@ -354,7 +356,12 @@ def journey():
         bought = done(tenant, order(tenant, "first"))["machine_id"]
         (server,) = cloud()["servers"]
         seen = until(lambda: (m := machine(tenant, bought))["state"] == "running" and m, 60, "a running machine")
-        assert server["public_net"]["ipv4"]["ip"] in json.dumps(seen), (server, seen)
+        address = server["public_net"]["ipv4"]["ip"]
+        assert address in json.dumps(seen), (server, seen)
+        (names,) = [code for _, _, code in blocks("An abuse notice")]
+        moment = node.succeed("date -u +%FT%TZ").strip()
+        assert bought in procedure("1. Find the customer", prelude=names, swap=(
+            "-v ip='198.51.100.7' -v at='2026-12-30T06:00:00Z'", f"-v ip='{address}' -v at='{moment}'"))
         delete(tenant, bought)
         until(lambda: not cloud()["servers"] and not cloud()["primary_ips"], 60, "an empty project")
 

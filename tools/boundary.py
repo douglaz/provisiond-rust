@@ -47,7 +47,7 @@ EDGES = {
 TRAIT = {'CreateRequest', 'DeleteRequest', 'Enqueue', 'EpisodeAction', 'Queue', 'Resolution'}
 EXPORTS = {name: {'api', 'program'} for name in TRAIT} | {name: {'program'} for name in (
     'Claim', 'Dispatcher', 'Engine', 'EngineSettings', 'ListingRefresh', 'ListingSchedule', 'Outcome',
-    'RateFeed', 'local_engine_settings', 'recovery', 'test_claim', 'test_lnvps_journey',
+    'RateFeed', 'check_provider', 'local_engine_settings', 'recovery', 'test_claim', 'test_lnvps_journey',
     'test_simulator_stop_cost', 'test_step')}
 # The identifiers the trait's file may use in its public items. None is a credential, driver or client.
 SIGNATURE = TRAIT | {
@@ -89,7 +89,8 @@ CONTROL = re.compile(r'(?:^|;)\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK(?!
 COMPONENTS = {
     'meter_tick': 'ledger', 'accept_rate': 'ledger', 'prune_rates': 'ledger', 'due_runways': 'ledger',
     'rederive_runway': 'ledger', 'record_exclusions': 'ledger', 'leaves_wire_range': 'ledger', 'coverage': 'ledger',
-    'route_exhausted': 'engine', 'route_outage_bound': 'engine', 'route_traffic_bound': 'engine', 'step_grace': 'engine', 'reconcile_operations': 'engine',
+    'route_exhausted': 'engine', 'route_outage_bound': 'engine', 'route_traffic_bound': 'engine', 'step_grace': 'engine', 'route_suspended_tenants': 'engine',
+    'reconcile_operations': 'engine',
     'sweep_account': 'engine', 'refresh_listings': 'engine', 'startup_summary': 'engine', 'dispatch_next': 'engine',
     'housekeeping': 'api', 'retry_sightings': 'api', 'watch': 'api'}
 # Every call the engine program's loops make on the engine, and every task the API spawns.

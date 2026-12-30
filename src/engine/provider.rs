@@ -209,6 +209,15 @@ fn project_alarm(account: &str, unproven: bool) {
     );
 }
 
+/// D-205: read one account at its provider, with a client that cannot change anything there.
+pub(in crate::engine) async fn check(account: &str, config: &Value) -> anyhow::Result<Vec<Value>> {
+    anyhow::ensure!(
+        config["kind"] == crate::terms::HETZNER,
+        "only a Hetzner Cloud account can be checked"
+    );
+    hetzner::check::read(&crate::terms::engine_descriptor(account, config)?).await
+}
+
 impl Driver {
     /// PRV-44/STO-54: ordinary dispatch and recovery use the same account configuration.
     pub(in crate::engine) fn configured(

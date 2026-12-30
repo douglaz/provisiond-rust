@@ -9353,7 +9353,7 @@ ended. Each start did the same again, and nothing was charged.
   refused by name. One less far ahead goes to the pass, which leaves out any that is later than its own `observed_at`, as LDG-59 says.
 - **A price has at most seven digits before the point and five after it.** With these, the runway rate of a monthly
   offer fits 64 bits at every margin and haircut that can be stated. Refused: carrying the runway rate in wider numbers, which changes a stored column for prices no venue gives.
-- **EUR alone.** The engine does not start when a venue is named and another currency is stated: that currency would be in an outage for ever.
+- **EUR alone.** The engine does not start when a venue is named and another currency is stated: that currency would be in an outage for ever. [D-206](#d-206-an-account-billed-in-usd-and-a-dollar-price-that-three-venues-share) adds USD.
 - **A venue that refuses is left alone** for the time in its `Retry-After`, from 60 seconds to a day. The process keeps this in memory. A restart asks once more.
 - **`venues` is a layer** beside the drivers. The engine alone names it. It uses the request code of `src/http.rs` through one new function, `read_public`,
   which takes no credential, follows no redirect and reads at most 64 KiB.
@@ -9511,7 +9511,8 @@ departs from the specification for an account whose descriptor states `grace_sec
   that the operator bore. It is written once. A machine that was paid for one hour is kept for one hour.
 - **The customer's charge ends at the first reading that shows the server off.** The last increments are posted, the commitment closes and the rest goes back to
   the balance. `shutdown` is asked first, and `poweroff` after `call_seconds`. If no reading shows the server off within the account's wind-down, which the
-  reservation covers, the charge ends there. `runway_grace_not_off` is raised, `poweroff` is asked again each minute, and the deletion comes at its time.
+  reservation covers, the charge ends there. A reading that began earlier and is not written yet is written first, because it can show that the server was gone before.
+  `runway_grace_not_off` is raised, `poweroff` is asked again each minute, and the deletion comes at its time.
 - **The operator bears the rest.** One `operator_deficiencies` row with the cause `runway_grace` for each grace holds the span and its cost. It grows each minute, so the
   payables count it like the span of a closed rate outage. The meter's mark moves with it, and nothing charges that time later.
 - **Switching is no operation.** What is wanted is in the row. A loop writes down a change, asks for it, and reads the server, and only a reading ends a step. Asking twice
@@ -9620,3 +9621,73 @@ caller had written, was believed. The API now believes the last entry only. The 
 
 One proxy is supported, and it must append or replace the header with the address that it saw. A chain of two would charge the inner proxy's address: too strict, never too loose. The network policy that lets nobody but the proxy reach the port is
 the other half ([why both](kubernetes.md#who-reaches-what)).
+
+## Suspend a tenant, and read a provider before selling
+
+### D-201. A suspension is worked off by a periodic pass
+
+- **[API-58](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/04-api-contract.md#L654) as it stands:** the admission writes the status `suspended` and the parent operation `suspend_tenant` in one transaction, under the tenant's lock. Every write of the
+  tenant takes the same lock and reads the status after it. An engine pass then fails what nobody began, opens or joins a deletion for each machine, and settles the parent when none of the
+  tenant's operations is queued or running. Machines in a runway grace are included, and no server is switched on for a suspended tenant.
+- **The parent is no worker's operation.** It calls no provider, so a claim, a lease and an outcome would guard nothing. Each pass is one transaction that starts from what the
+  database says, so a crash or a failover at any point is followed by the same pass. The deletions are the ordinary ones, with their fence and their reconciliation.
+- **A new request retries a deletion that had failed before it.** API-58 leaves that to `retry` on each episode
+  ([API-64](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/04-api-contract.md#L1210)). The person who answers a notice has one lever, and the same request with a new key is it. An operator who keeps a machine after the request keeps it.
+- **A deletion that was lost is sent again by the pass.** If the engine dies between the fence and the provider's answer, or no answer comes, the outcome is unknown and nothing is sent until a reading. If that
+  reading, after the account's window, shows the server still there, the attempt is `failed` with the resolution `not_applied` and the episode stalls. API-64 says "A `stalled` episode is never retried by a
+  timer", because "the attempt settled `failed` because the provider rejected it and did not act". Nobody rejected this one, and a crash must not leave a machine of a suspended tenant running until
+  somebody looks. So the pass opens a new attempt while the tenant is suspended, each only after the reading that settled the last one. A deletion that the provider refused waits for a person, as before.
+  The departure ends if the specification lets a suspension repeat an attempt that is proven not applied.
+- **`reason` is a required field.** [WIR-39](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L529) has only `{"acknowledge_destruction": true}`. The audit line needs what the request answers, so `reason` is an opaque reference like the other
+  operator references, and prose is refused. The departure ends if the specification adopts a field.
+- **One ceiling for both verbs,** `operator_suspension_limit` ([SEC-39](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/07-security-requirements.md#L207)). It has no default, as the others.
+- **`resume` ([WIR-41](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L584)) is built:** it is one status under the same lock, and it is refused while a suspension is at work.
+
+### D-202. The operator's view of a suspension names each machine
+
+WIR-39 returns "an ordinary operation view" whose `result` lists the deletions, "read through the existing `GET /v1/operations` surface". With that alone the operator reads one operation for each
+machine to learn whether a server still runs. On the operator listener the view of a `suspend_tenant` also has `machines` and `unsettled_creates`. `gone` is the time of the provider's reading that
+showed the server missing, and `null` until then: a deletion that `succeeded`, failed or is uncertain is never taken for it. The customer's surface does not have the fields.
+The departure ends if the specification adopts the fields.
+
+### D-203. A suspended tenant can still revoke a stolen token
+
+`POST /v1/recovery/revoke` answers a suspended tenant as it does any other, as API-56, API-58 and CNF-209 say: “a suspended owner must still be able to revoke a stolen credential”. The new spending
+token can do no more than the old one, because every write that buys, extends or deposits is refused for the tenant and not for the token.
+
+### D-204. Prices as the provider's API gives them, and notices in a mailbox
+
+- **The stand-in and the price table** use the prices and places that the provider's API gave to an account billed in USD on 2026-12-30. They are no quote. The stand-in starts with the stock of one moment of that day, which changes within hours. The engine reads its own.
+  Traffic over the allowance costs $1.20 a TB there, a fifth more than the euro that [D-153](#d-153-a-machine-with-a-traffic-allowance-is-sold-and-deleted-at-half-of-it) counts with.
+- **The abuse cases of [WIR-43 to WIR-45](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L1188) and the address route of [WIR-46](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L1302) are not built:** no case with a deadline, and no `GET /v1/address-resolution`. For about ten customers the notice stays in the mailbox and the
+  audit line has its reference. The question that the address route answers is one documented query over `machines`, which keeps the addresses and times of a machine that is gone.
+  It ends when notices come more often than one person can follow in a mailbox.
+
+### D-205. A provider is read before anything is sold, by a client that cannot write
+
+`engine --check-provider ACCOUNT` takes the descriptor on its standard input, as it is before the account is in any database, and the token from the credentials directory. It uses the driver's own
+reading of types, prices, stock and allowance, so it shows what the listing would sell. It also asks whether each offer's image exists for the processor of its server type. **Its client is another type,** `Client<false>`: the one function that sends refuses every method but `GET` for it, and
+ordering, deleting and switching do not exist on that type. A flag would be one mistake away from an order. The token may be the one with write access.
+
+### D-206. An account billed in USD, and a dollar price that three venues share
+
+**PRV-13, OVR-19, LDG-1/4/58/59/60/61.** The provider bills an account in EUR or in USD.
+
+- **The descriptor states the currency,** and the engine does not start with any other word. The provider's API states it too. If the two differ, the driver refuses the whole price list, so
+  nothing is sold. This is found at the first listing and not at the start, because an engine that cannot reach the provider must still start to delete machines. `max_month_cents` is in cents of that currency.
+- **BTC/USD is derived:** the last BTC/EUR trade of each venue times the last EUR/USD trade at Kraken. The accepted venues have no BTC/USD market that trades often enough. The arithmetic is in integers. The product is cut
+  after five decimal places, the bound of `pvr-03pb`. That makes a bitcoin cheaper by less than $0.00001 and so a cent dearer in satoshis: the rounding never undercharges.
+- **A departure from LDG-58:** “The rate MUST be the median of at least three independent sources. *Independent* means not sharing a venue, an operator or an upstream feed”. The three BTC/EUR prices are independent, and the
+  factor is not: one trade, at a venue that is also one of the three. A wrong factor moves all three prices together, and neither the median nor the band of LDG-60 sees it.
+- **What limits it:** the operator states `rates.usd_per_eur` with a reference, a band of at most 1000 bps and a staleness bound of its own. A trade outside the band is refused by name
+  (`usd_per_eur_outside_band`), then no source has a price, sales stop, and `rate_source_excluded` and the rate outage are raised as for any silent source. Inside the band an error passes: at 500 bps, a price that is up to 5% wrong.
+  LDG-61 holds: both the pair and the band are fixed when the process starts.
+- **A converted quote has two trades, and each has its own bound** (LDG-59). It ends with the first of them to become stale. EUR/USD is not given the bound of bitcoin, because it trades at other hours.
+- Refused: a median of EUR/USD over several venues, which needs terms accepted with more of them; and a fixed factor from the parameters file, which would be wrong by any move of the market.
+
+**The departure ends** when three independent venues with accepted terms trade BTC/USD often enough, or give EUR/USD.
+
+### D-207. An offer names its processor and its image
+
+The offer of WIR-30 has two more fields, which WIR-2 allows (“clients MUST ignore unknown response fields”): `architecture`, `x86_64` or `aarch64` as the provider states it for the server type, and `image`, the one image that
+the offer is sold with. Both are `null` where a driver does not state them. A customer who brings an installer needs to know both before the purchase.

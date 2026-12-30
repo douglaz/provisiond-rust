@@ -326,6 +326,7 @@ so the API and the engine do not start without them:
 | `operator_resolution_limit` | resolve an operation | `operator_resolutions` |
 | `operator_retry_limit` | retry a delete episode | `operator_retries` |
 | `operator_keep_limit` | keep a machine | `operator_keeps` |
+| `operator_suspension_limit` | suspend a tenant, or lift a suspension | `operator_suspensions` |
 | `operator_account_status_limit` | record a provider account's status | `operator_account_statuses` |
 | `operator_billing_limit` | record provider billing | `operator_billing_records` |
 
@@ -337,7 +338,7 @@ Each tenant has three more, counted over the same interval and stated the same w
 | `destroyed_limit` | deletes | `machines_destroyed` |
 | `spend_limit` | satoshis reserved by creates and runway extensions | `spend` |
 
-This control plane enforces all eight itself. The API counts the use in the transaction that admits the
+This control plane enforces all nine itself. The API counts the use in the transaction that admits the
 request, after the replay of an earlier key and before any other write. Nothing in front of the API
 enforces one.
 
@@ -376,14 +377,29 @@ The API writes one JSON line an event on its standard output:
   status is none of the five the release knows. Do not edit the row. Check that the running release
   matches the schema, stop, and escalate.
 
-## Deposit attribution and tenant suspend or resume
+## Suspend a tenant
 
-These operator verbs are reserved on the operator listener but **not implemented** in this
-prototype: `POST /v1/deposits/{id}/actions/attribute`, `POST /v1/tenants/{id}/actions/suspend`
-and `.../resume` answer `unsupported` (see [scope](scope.md)). There is no supported way to
-attribute an unmatched deposit or to suspend a tenant here. Record the case with its deposit or
-tenant id and stop orders with the lever if a tenant must not buy. Do not edit tenant or deposit
-rows by hand.
+One request deletes every machine of a tenant and stops everything that the tenant can spend (API-58, WIR-39). [Abuse notices](abuse.md) has the commands.
+
+- **From the answer on** the tenant cannot buy, extend or deposit. Reading, deleting, revoking a stolen token and logging in to a machine that still runs go on. A new token can spend no more than the old one.
+- **Every machine is deleted**, with its disk, also one in a runway grace. One that is being ordered is deleted when it is there, and an order that nobody began fails without a charge.
+- **The answer and `GET $OP/v1/operations/$ID`** show each machine. `gone` is the time of the provider's reading that proved it, else `null`. `succeeded` means that every deletion
+  has ended, also one that failed.
+- **A deletion that the provider refused** is `cancellation_unfinished`, as for any other. The same request with a new key tries every one of them again. One whose request was lost,
+  for example because the engine died, is sent again by itself once a reading shows the server still there.
+- **The money:** use is charged to that reading, the rest goes back to the balance, and the balance stays the tenant's. A payment that still comes is added.
+
+**After a mistake,** lift the suspension. The balance can be spent again, and the customer buys new machines. **The deleted disks do not come back.** Until the suspension has settled, the
+answer is `409`, `reason: "suspension_in_flight"`: a machine bought before that would be deleted too. To save a machine whose deletion has stalled, [keep its episode](#keep-or-retry-a-delete-episode) first.
+
+```sh
+auth | curl -s -H @- -H "Idempotency-Key: resume-$NOTICE" -H 'Content-Type: application/json' -d '{}' "$OP/v1/tenants/$TENANT/actions/resume" | jq
+```
+
+## Deposit attribution
+
+`POST /v1/deposits/{id}/actions/attribute` is reserved on the operator listener but **not implemented**: it answers `unsupported` (see [scope](scope.md)).
+There is no supported way to attribute an unmatched deposit. Record the case with its deposit id. Do not edit tenant or deposit rows by hand.
 
 ## Record provider billing
 
@@ -595,8 +611,8 @@ SELECT g.machine_id, m.tenant_id, g.ends_at, g.delete_at, g.refused_at, g.off_at
 ```
 
 `refused_at` is the last moment at which an extension would have been refused on our side. `off_at` is `null` while the server is not proven off. `revive_at` is set while
-a customer's extension switches the server on, and nothing is deleted in that time: `deletes_from` is `null`. It is `infinity` when the
-engine has not looked for three minutes, until it looks again. What the graces cost us is in
+a customer's extension switches the server on, and nothing is deleted in that time: `deletes_from` is `null`. When the
+engine has not looked for three minutes, it is `delete_at` and 24 hours, the latest that it can be, until the engine looks again. What the graces cost us is in
 `provisiond.operator_deficiencies` with the cause `runway_grace`. Each machine in a grace holds its place under `max_servers` and `max_month_cents`.
 
 To end a grace sooner, delete the server in the provider's console: the engine finds it gone and closes the books. Its disk is lost. Taking `grace_seconds` out of the descriptor and restarting
@@ -628,7 +644,7 @@ observations inside the window, worked out at that pass and stored with it. A pa
 changes nothing. When the newest observation passes its bound there is no rate, with or without a pass.
 
 The sources are trading venues, read for the last trade of BTC/EUR: `kraken`, `bitvavo`, `binance`, `bitstamp` and
-`okx`. The [rate feed](rate-feed-proposal.md) page has an example configuration, the default set and what must be settled for any other
+`okx`. For an account billed in USD each of these prices is multiplied by one EUR/USD trade, so without a usable one no source has a price. The [rate feed](rate-feed-proposal.md) page has an example configuration, the default set and what must be settled for any other
 venue. With no source named there is no rate, nothing priced in a billed currency is sold, and the
 engine says so at startup with `rate_sources_absent`.
 
@@ -642,10 +658,11 @@ is missing. None has a default.
 | Parameter | Meaning | What a change does |
 |---|---|---|
 | `rederivation_seconds` | The longest a live machine's `runway_until` may go without being worked out again (PRV-13e). Give the [recovery](recovery.md) commands the same number as `PROVISIOND_RECOVERY_INTERVAL_SECONDS`: it is the length of the grace after a restore. | A longer interval reacts later to a rising rate, so more of a machine's reservation can be spent before it is cancelled |
-| `rates.sources` | The fixed source set (LDG-61): an odd number, three or more, or none. The engine does not start with a name it does not know. | Only at a restart. With a venue in the set, `rates.currencies` may state `EUR` alone. |
+| `rates.sources` | The fixed source set (LDG-61): an odd number, three or more, or none. The engine does not start with a name it does not know. | Only at a restart. With a venue in the set, `rates.currencies` may state `EUR` and `USD` alone. |
 | `rates.cadence_seconds` | Time between passes. A window must hold at least three of them. | |
 | `rates.staleness_seconds` | The age at which a source's price no longer counts, from the source's own time for it. An accepted observation gives a rate until its oldest counted price reaches that age (LDG-59). State at least the usual age of a price when it is read, plus the time between passes, plus the passes that may fail in a row: with prices up to 60 seconds old, a pass every 60 seconds and two failures, 240. | Applies to observations accepted from then on. A longer bound does not bring an ended rate back. |
 | `rates.deviation_band_bps` | How far from the median a source may be, in hundredths of a percent (LDG-60) | |
+| `rates.usd_per_eur` | Needed when a venue prices USD. `reference` is what a euro costs in dollars, as text such as `"1.06"`; `band_bps`, at most 1000, is how far from it Kraken's last EUR/USD trade may be; `staleness_seconds` is the age at which that trade no longer counts. | Only at a restart. **Correct `reference` when the market has moved by half the band**, or sales in USD stop at its edge. |
 | `rates.currencies.<code>.window_seconds` | The length of the window (LDG-58) | Takes effect at the next accepting pass. A larger one never ends an outage by itself. |
 | `rates.currencies.<code>.quorum` | How many sources must remain, three or more | |
 | `rates.currencies.<code>.minor_scale`, `haircut_bps` | The currency's decimal places, and the conversion margin stored with each observation (LDG-4). The margin is 0 to 10000. | The engine does not start while a currency that an account bills in has none, or one out of range. The error names `rates.currencies.<code>.haircut_bps`. Not needed for BTC, nor for a pay-first account. |
@@ -678,12 +695,21 @@ Each pass writes one `rate_pass` line with what every source answered:
             {"source": "bitvavo", "left_out": "status_503"}]}
 ```
 
+For USD the line also has the trade that converts, and `refused` says why it does not count:
+
+```json
+"usd_per_eur": {"price": "1.06264", "quoted_at": "2026-12-30T06:20:11Z", "age_ms": 9400, "refused": null}
+```
+
 `price` is the price of one bitcoin, `age_ms` the age of that trade, and `left_out` why the source did not count:
 
 | `left_out` | Meaning |
 |---|---|
 | `stale` | The last trade is older than `staleness_seconds`, or later than the pass |
 | `deviating` | Outside the band around the median |
+| `usd_per_eur_outside_band` | The EUR/USD trade is outside the band around `rates.usd_per_eur.reference`. Look at the market first. If the market has moved, correct `reference` and restart the engine. If it has not, leave it: the trade is wrong. |
+| `usd_per_eur_stale` | The EUR/USD trade is older than its own `staleness_seconds` |
+| `usd_per_eur_` and any reason below | Kraken gave no EUR/USD trade, for that reason |
 | `resting` | The venue asked for a pause, and it is not over |
 | `deadline`, `unreachable` | No whole reply within 5 seconds, or no verified connection |
 | `status_NNN`, `refused` | The venue refused. A redirect is `status_30x`. |
@@ -699,7 +725,7 @@ PROVISIOND_LOCAL_PARAMETERS=/path/to/parameters.json engine --watch-rates 10800
 ```
 
 It opens no database and starts no engine. It reads the `rates` block after validating a complete local parameters file. The last line,
-`rate_watch_ended`, counts the passes, the accepted ones, how often each source was left out and why, and in
+`rate_watch_ended`, counts the passes, the accepted ones, how often each source was left out and why (the reasons of the table above), and in
 `lapsed_before_a_pass` how often an accepted price had run out before the next pass. In service each of those is a short
 time in which nothing is sold and nothing is charged. If the count is not close to zero, raise `staleness_seconds`
 or add two sources.
@@ -741,7 +767,7 @@ limits include in-flight mint reservations. The dual-rail regtest configuration 
 
 ## Profile parameters used here
 
-The five limits and the override of [operator ceilings](#operator-ceilings) are in the local parameters
+The six limits and the override of [operator ceilings](#operator-ceilings) are in the local parameters
 file, with `destroyed_limit`. Restart the API after changing one.
 
 ### The solvency check

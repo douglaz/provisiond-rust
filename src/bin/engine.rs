@@ -10,8 +10,13 @@ use std::{sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() {
     let mut arguments = std::env::args().skip(1);
-    if arguments.next().as_deref() == Some("--watch-rates") {
-        if let Err(error) = watch_rates(arguments.next()).await {
+    let asked = match arguments.next().as_deref() {
+        Some("--watch-rates") => Some(watch_rates(arguments.next()).await),
+        Some("--check-provider") => Some(check_provider(arguments.next()).await),
+        _ => None,
+    };
+    if let Some(answer) = asked {
+        if let Err(error) = answer {
             eprintln!("provisiond engine: {error:#}");
             std::process::exit(1);
         }
@@ -130,6 +135,24 @@ async fn watch_rates(seconds: Option<String>) -> anyhow::Result<()> {
     let settings = provisiond::ledger::rates::Settings::new(parameters.value["rates"].clone())?;
     let show = |line| println!("{line}");
     RateFeed::new(settings)?.watch_rates(length, show).await
+}
+/// D-205: read one account at its provider and print what it would sell. The account's descriptor comes from standard
+/// input. It opens no store, starts no engine and changes nothing.
+async fn check_provider(account: Option<String>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let account = account.context("usage: --check-provider ACCOUNT < descriptor.json")?;
+    let descriptor = std::io::read_to_string(std::io::stdin())?;
+    let descriptor = serde_json::from_str(&descriptor).context("the descriptor is not JSON")?;
+    let lines = provisiond::engine::check_provider(&account, &descriptor).await?;
+    lines.iter().for_each(|line| println!("{line}"));
+    let marked = lines
+        .last()
+        .is_some_and(|line| line["project_marked"] == true);
+    anyhow::ensure!(
+        marked,
+        "the token's project has no key with the name in project_marker"
+    );
+    Ok(())
 }
 /// OPS-27/33: the resolution sweep. Like every loop here, an error ends the engine through the lock
 /// observation, while the other loops stay polled.

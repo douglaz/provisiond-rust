@@ -59,7 +59,8 @@ configMapGenerator:
     literals:
       # Browsers call the API directly, and about ten customers can share one address (a mobile network). Each
       # reads every 3 to 5 seconds while a deposit or an order is open: hence 600 reads and 120 writes a minute.
-      # The rates are those of docs/rate-feed-proposal.md, which says why these three venues and why 300 seconds.
+      # The rates are those of docs/rate-feed-proposal.md, for an account billed in USD. `reference` is what a euro costs in
+      # dollars on the day of the deployment: look at it once a month, because sales stop when the market leaves its band.
       - |-
         parameters.json={
           "rate_interval_ms": 60000, "read_limit": 600, "write_limit": 120,
@@ -68,7 +69,7 @@ configMapGenerator:
           "admission_delay_ms": 500, "admission_validity_seconds": 60, "admission_capacity": 256,
           "source_concurrency": 4,
           "ceiling_seconds": 86400, "created_limit": 10, "destroyed_limit": 20, "spend_limit": 500000,
-          "operator_resolution_limit": 20, "operator_retry_limit": 20, "operator_keep_limit": 20,
+          "operator_resolution_limit": 20, "operator_retry_limit": 20, "operator_keep_limit": 20, "operator_suspension_limit": 20,
           "operator_account_status_limit": 20, "operator_billing_limit": 20,
           "retention_seconds": 604800, "receipt_seconds": 604800,
           "listing_age_seconds": 3600, "listing_refresh_seconds": 1800,
@@ -77,7 +78,8 @@ configMapGenerator:
           "rates": {
             "sources": ["kraken", "bitvavo", "binance"],
             "staleness_seconds": 300, "deviation_band_bps": 200, "cadence_seconds": 60,
-            "currencies": {"EUR": {"window_seconds": 900, "quorum": 3, "minor_scale": 2, "haircut_bps": 100}}
+            "usd_per_eur": {"reference": "1.06", "band_bps": 500, "staleness_seconds": 300},
+            "currencies": {"USD": {"window_seconds": 900, "quorum": 3, "minor_scale": 2, "haircut_bps": 100}}
           }
         }
 

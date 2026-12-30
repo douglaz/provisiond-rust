@@ -42,11 +42,70 @@ impl Price {
     }
 }
 
+/// The decimal places that a price may have. With more, or with more than seven digits before the point, the
+/// runway arithmetic of a monthly offer can leave 64 bits (`pvr-03pb`).
+const PLACES: u32 = 5;
+
+/// A positive price as decimal text states it, in units of 10^-`PLACES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Decimal(i64);
+
+impl Decimal {
+    pub fn read(text: &str) -> Option<Self> {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let (whole, part) = text.split_once('.').unwrap_or((text, "0"));
+        let kept = part.trim_end_matches('0');
+        if !digits(whole) || !digits(part) || part.len() > 9 || kept.len() > PLACES as usize {
+            return None;
+        }
+        let units = format!("{whole}{kept:0<width$}", width = PLACES as usize);
+        Self::units(units.parse().ok()?)
+    }
+    fn units(units: i128) -> Option<Self> {
+        let most = 10_i128.pow(7 + PLACES);
+        (1..most).contains(&units).then_some(())?;
+        i64::try_from(units).ok().map(Self)
+    }
+    /// D-206: the product, rounded down. A lower price of a bitcoin is more satoshis for a cent, so the rounding
+    /// never undercharges.
+    pub fn times(self, factor: Self) -> Option<Self> {
+        Self::units(i128::from(self.0) * i128::from(factor.0) / 10_i128.pow(PLACES))
+    }
+    /// LDG-1/4: satoshis for one minor unit, exactly, where this is the price of one bitcoin.
+    pub fn satoshis(self, minor_scale: i64) -> Option<Price> {
+        let (mut den, mut places) = (self.0, PLACES);
+        while places > 0 && den % 10 == 0 {
+            (den, places) = (den / 10, places - 1);
+        }
+        // One bitcoin is 10^8 satoshis, and its price is `den` units of 10^-places.
+        let power = u32::try_from(i64::from(8 + places) - minor_scale).ok()?;
+        Price::new(10_i64.checked_pow(power)?, den).ok()
+    }
+}
+
+impl TryFrom<String> for Decimal {
+    type Error = &'static str;
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::read(&text).ok_or("not a price in decimal text")
+    }
+}
+
+impl std::fmt::Display for Decimal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let one = 10_i64.pow(PLACES);
+        let places = PLACES as usize;
+        write!(f, "{}.{:0places$}", self.0 / one, self.0 % one)
+    }
+}
+
 /// What one source answered: its price, and the time the source gives for that price, if it gives one.
 #[derive(Clone, Debug)]
 pub struct Quote {
     pub price: Price,
     pub quoted_at: Option<DateTime<Utc>>,
+    /// D-206: the time of the trade that converted this price, and the seconds after which that trade is stale.
+    pub converted: Option<(DateTime<Utc>, i64)>,
 }
 
 /// LDG-59/60: why a source did not count in a pass.
@@ -89,11 +148,15 @@ pub fn pass<'a>(
         };
         // LDG-59: the age counts from the source's own time. A quote with no time, or with one after
         // this pass read it, has no known age. One whose age is the bound has none left.
+        // D-206: a converted quote ends with the first of its two trades to become stale.
+        let left = |(at, bound): (DateTime<Utc>, i64)| {
+            let left = TimeDelta::seconds(bound) - (observed_at - at);
+            (at <= observed_at && left > TimeDelta::zero()).then_some(left)
+        };
         let left = quote
             .quoted_at
-            .filter(|quoted_at| *quoted_at <= observed_at)
-            .map(|quoted_at| TimeDelta::seconds(staleness_seconds) - (observed_at - quoted_at))
-            .filter(|left| *left > TimeDelta::zero());
+            .and_then(|quoted_at| left((quoted_at, staleness_seconds)))
+            .and_then(|own| Some(own.min(quote.converted.map_or(Some(own), left)?)));
         match left {
             None => excluded.push((name.as_str(), Exclusion::Stale)),
             Some(left) => live.push((name.as_str(), quote.price, left)),
@@ -145,6 +208,25 @@ pub struct Settings {
     pub deviation_band_bps: i64,
     pub cadence_seconds: i64,
     pub currencies: BTreeMap<String, Currency>,
+    /// Stated where a trading venue prices USD, which is nowhere else.
+    pub usd_per_eur: Option<Factor>,
+}
+
+/// D-206: what is stated for the one trade that converts every venue's price of a bitcoin from EUR to USD.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Factor {
+    reference: Decimal,
+    band_bps: i64,
+    pub staleness_seconds: i64,
+}
+
+impl Factor {
+    /// Whether a price of one euro in dollars is one that the operator expects.
+    pub fn holds(&self, price: Decimal) -> bool {
+        let (own, base) = (i128::from(price.0), i128::from(self.reference.0));
+        (own - base).abs() * 10_000 <= base * i128::from(self.band_bps)
+    }
 }
 
 /// LDG-58/59: what is stated for one billing currency.
@@ -210,6 +292,14 @@ impl Settings {
             !self.currencies.is_empty(),
             "rates.currencies must state every billing currency"
         );
+        if let Some(factor) = &self.usd_per_eur {
+            // A wide band would accept any price, and nothing else looks at this one.
+            ensure!(
+                (1..=1_000).contains(&factor.band_bps)
+                    && seconds.contains(&factor.staleness_seconds),
+                "invalid parameter rates.usd_per_eur"
+            );
+        }
         for (code, currency) in &self.currencies {
             // LDG-4: BTC converts by a fixed unit and never has a rate.
             ensure!(
@@ -308,6 +398,7 @@ mod tests {
                     let quote = answer.split_once('@').map(|(value, age)| Quote {
                         price: price(value),
                         quoted_at: age.parse::<i64>().ok().map(|age| at(-age)),
+                        converted: None,
                     });
                     (name.to_string(), quote)
                 })
@@ -323,12 +414,61 @@ mod tests {
             Some(Quote {
                 price: price("100"),
                 quoted_at,
+                converted: None,
             })
         };
         for (age, left) in [(1, 59), (59_001, 0), (59_999, 0)] {
             let answers = ["a", "b", "c"].map(|name| (name.to_string(), quote(age)));
             let stamp = pass(&answers, at(0), 60, 500, 3).accepted.map(|a| a.2);
             assert_eq!(stamp, Some(left), "{age}");
+        }
+        // D-206: a converted quote also ends with its other trade, whose bound here is 300 seconds.
+        for (age, left) in [(0, Some(50)), (260, Some(40)), (300, None), (-1, None)] {
+            let quote = Quote {
+                price: price("100"),
+                quoted_at: Some(at(-10)),
+                converted: Some((at(-age), 300)),
+            };
+            let answers = ["a", "b", "c"].map(|name| (name.to_string(), Some(quote.clone())));
+            let stamp = pass(&answers, at(0), 60, 500, 3).accepted.map(|a| a.2);
+            assert_eq!(stamp, left, "{age}");
+        }
+    }
+
+    /// D-206: the product has at most five places and is never above the exact one, and the band is inclusive.
+    #[test]
+    fn ldg4_a_converted_price_is_exact_or_rounded_down() {
+        let read = |text| Decimal::read(text).unwrap();
+        for (euros, factor, dollars) in [
+            ("45000", "1.0626", "47817.00000"),
+            ("44990.25", "1.06263", "47807.98935"),
+            ("0.00001", "1.99999", "0.00001"),
+        ] {
+            let product = read(euros).times(read(factor)).unwrap();
+            assert_eq!(product.to_string(), dollars);
+        }
+        assert_eq!(read("9999999.99999").times(read("1.00001")), None);
+        assert_eq!(read("0.00001").times(read("0.99999")), None);
+        let mut value = stated();
+        value["usd_per_eur"] = json!({"reference":"1.06","band_bps":500,"staleness_seconds":300});
+        let factor = Settings::new(value.clone()).unwrap().usd_per_eur.unwrap();
+        for (price, holds) in [
+            ("1.007", true),
+            ("1.00699", false),
+            ("1.113", true),
+            ("1.11301", false),
+        ] {
+            assert_eq!(factor.holds(read(price)), holds, "{price}");
+        }
+        for (key, wrong) in [
+            ("reference", json!(1.06)),
+            ("reference", json!("0")),
+            ("band_bps", json!(1_001)),
+            ("staleness_seconds", json!(0)),
+        ] {
+            let mut value = value.clone();
+            value["usd_per_eur"][key] = wrong;
+            assert!(Settings::new(value).is_err(), "{key}");
         }
     }
 

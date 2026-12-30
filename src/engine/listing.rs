@@ -294,6 +294,7 @@ mod tests {
             ("operator_resolution_limit", 100),
             ("operator_retry_limit", 100),
             ("operator_keep_limit", 100),
+            ("operator_suspension_limit", 100),
             ("operator_account_status_limit", 100),
             ("operator_billing_limit", 100),
             ("spend_limit", 1000000),

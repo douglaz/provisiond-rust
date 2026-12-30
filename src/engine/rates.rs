@@ -2,18 +2,29 @@
 //! holds the arithmetic and `ledger::observations` the writes; this module reads the sources between
 //! them.
 use super::*;
-use crate::ledger::rates::{Currency, Pass, Price, Quote, Settings, pass, window_rate};
-use crate::venues::{self, Venue};
+use crate::ledger::rates::{Currency, Factor, Pass, Price, Quote, Settings, pass, window_rate};
+use crate::venues::{self, Trade, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::collections::BTreeMap;
 
 /// What each source answered for one currency: its quote, or why it gave none.
-type Answers = Vec<(String, Result<Quote, String>)>;
+struct Answers {
+    quotes: Vec<(String, Result<Quote, String>)>,
+    conversion: Option<Conversion>,
+}
+
+/// D-206: the trade that converts the venues' prices, and why it may not.
+struct Conversion {
+    trade: Option<Trade>,
+    refusal: Option<String>,
+    staleness_seconds: i64,
+}
 
 /// LDG-61: the stated settings and the source set, both fixed when the process starts.
 pub struct RateFeed {
     settings: Settings,
     sources: Vec<Source>,
+    usd_per_eur: Option<(Venue, Factor)>,
 }
 
 impl RateFeed {
@@ -27,21 +38,63 @@ impl RateFeed {
         let venues = sources.iter().any(|s| matches!(s, Source::Venue(_)));
         for code in settings.currencies.keys().filter(|_| venues) {
             ensure!(
-                code == venues::CURRENCY,
-                "no exchange-rate source quotes {code}: rates.currencies may state {} alone",
-                venues::CURRENCY
+                [venues::CURRENCY, venues::CONVERTED].contains(&code.as_str()),
+                "no exchange-rate source quotes {code}: rates.currencies may state {} and {} alone",
+                venues::CURRENCY,
+                venues::CONVERTED
             );
         }
-        Ok(Self { settings, sources })
+        let converts = venues && settings.currencies.contains_key(venues::CONVERTED);
+        let usd_per_eur = if converts {
+            let stated = settings.usd_per_eur.clone().context(
+                "missing parameter rates.usd_per_eur: the exchange-rate sources quote EUR, and rates.currencies states USD",
+            )?;
+            Some((Venue::usd_per_eur()?, stated))
+        } else {
+            None
+        };
+        Ok(Self {
+            settings,
+            sources,
+            usd_per_eur,
+        })
+    }
+    /// D-206: the trade that converts a price to `code`, where the venues do not give one.
+    async fn conversion(&self, code: &str) -> Option<Conversion> {
+        let (venue, stated) = self
+            .usd_per_eur
+            .as_ref()
+            .filter(|_| code == venues::CONVERTED)?;
+        let (trade, refusal) = match venue.last_trade().await {
+            Err(why) => (None, Some(why)),
+            Ok(trade) => {
+                let bound = TimeDelta::seconds(stated.staleness_seconds);
+                let refusal = if !stated.holds(trade.price) {
+                    Some("outside_band".into())
+                } else if Utc::now() - trade.at >= bound {
+                    Some("stale".into())
+                } else {
+                    None
+                };
+                (Some(trade), refusal)
+            }
+        };
+        Some(Conversion {
+            trade,
+            refusal,
+            staleness_seconds: stated.staleness_seconds,
+        })
     }
     /// One read of every source for every currency, side by side.
     async fn answers(&self) -> BTreeMap<&str, Answers> {
         let reads = self.settings.currencies.iter().map(|(code, stated)| async {
+            let conversion = self.conversion(code).await;
             let each = self.sources.iter().map(|source| async {
-                let answer = source.read(code, stated.minor_scale).await;
-                (source.name().to_owned(), answer)
+                let answer = source.read(code, stated.minor_scale, conversion.as_ref());
+                (source.name().to_owned(), answer.await)
             });
-            (code.as_str(), futures_util::future::join_all(each).await)
+            let quotes = futures_util::future::join_all(each).await;
+            (code.as_str(), Answers { quotes, conversion })
         });
         let answers = futures_util::future::join_all(reads).await;
         answers.into_iter().collect()
@@ -127,7 +180,7 @@ fn quotes(answers: &Answers) -> Vec<(String, Option<Quote>)> {
     let quote = |(name, answer): &(String, Result<Quote, String>)| {
         (name.clone(), answer.as_ref().ok().cloned())
     };
-    answers.iter().map(quote).collect()
+    answers.quotes.iter().map(quote).collect()
 }
 
 /// The price of one bitcoin in the currency, rounded down to its minor unit, for a person to read.
@@ -150,17 +203,24 @@ fn shown(
         let excluded = result.excluded.iter().find(|(source, _)| *source == name);
         excluded.map(|(_, why)| format!("{why:?}").to_lowercase())
     };
+    let age = |at: DateTime<Utc>| (observed_at - at).num_milliseconds();
     let quotes: Vec<_> = answers
+        .quotes
         .iter()
         .map(|(name, answer)| match answer {
             Err(reason) => json!({"source":name,"left_out":reason}),
             Ok(quote) => json!({"source":name,"price":bitcoin(quote.price, stated),
                 "quoted_at":quote.quoted_at.map(|at| at.to_rfc3339()),
-                "age_ms":quote.quoted_at.map(|at| (observed_at - at).num_milliseconds()),
+                "age_ms":quote.quoted_at.map(age),
                 "left_out":why(name)}),
         })
         .collect();
-    json!({"currency":code,"quotes":quotes,
+    let conversion = answers.conversion.as_ref().map(|conversion| {
+        json!({"price":conversion.trade.map(|trade| trade.price.to_string()),
+            "quoted_at":conversion.trade.map(|trade| trade.at.to_rfc3339()),
+            "age_ms":conversion.trade.map(|trade| age(trade.at)),"refused":conversion.refusal})
+    });
+    json!({"currency":code,"quotes":quotes,"usd_per_eur":conversion,
         "median":result.accepted.map(|(_, price, _)| bitcoin(price, stated))})
 }
 
@@ -246,7 +306,7 @@ impl Engine {
                 "observation":result.accepted.map(|(source, price, _)| json!({"source":source,"price":pair(price)})),
                 "staleness_bound_seconds":result.accepted.map(|(_, _, left)| left),
                 "window_rate":accepted.verdict.map(pair),"closed_outages":accepted.closed_outages,
-                "quotes":shown["quotes"],"median":shown["median"],
+                "quotes":shown["quotes"],"usd_per_eur":shown["usd_per_eur"],"median":shown["median"],
                 "excluded":result.excluded.iter().map(|(source, why)| json!([source, format!("{why:?}").to_lowercase()]))
                     .collect::<Vec<_>>()}));
                 if accepted.written {
@@ -327,10 +387,32 @@ impl Source {
         }
     }
     /// LDG-59: this source's answer for one currency, or why it has none. Any failure is silence.
-    async fn read(&self, currency: &str, minor_scale: i64) -> Result<Quote, String> {
+    async fn read(
+        &self,
+        currency: &str,
+        minor_scale: i64,
+        conversion: Option<&Conversion>,
+    ) -> Result<Quote, String> {
         let _ = currency;
         match self {
-            Self::Venue(venue) => venue.last_trade(minor_scale).await,
+            // D-206: without a usable conversion no venue has a price, and each says why.
+            Self::Venue(venue) => {
+                if let Some(why) = conversion.and_then(|c| c.refusal.as_ref()) {
+                    return Err(format!("usd_per_eur_{why}"));
+                }
+                let trade = venue.last_trade().await?;
+                let factor = conversion.and_then(|c| Some((c.trade?, c.staleness_seconds)));
+                let price = match factor {
+                    None => Some(trade.price),
+                    Some((factor, _)) => trade.price.times(factor.price),
+                };
+                let price = price.and_then(|price| price.satoshis(minor_scale));
+                Ok(Quote {
+                    price: price.ok_or("no_usable_price")?,
+                    quoted_at: Some(trade.at),
+                    converted: factor.map(|(factor, bound)| (factor.at, bound)),
+                })
+            }
             #[cfg(feature = "store-test-hooks")]
             Self::Simulator(name) => simulated(name, currency).ok_or("silent".into()),
         }
@@ -350,5 +432,6 @@ fn simulated(name: &str, currency: &str) -> Option<Quote> {
             None => Some(chrono::Utc::now()),
             Some(at) => at.as_str().and_then(|at| at.parse().ok()),
         },
+        converted: None,
     })
 }

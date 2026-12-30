@@ -87,7 +87,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     PACKAGE = "${lib.cleanSource ../.}"
-    DOCUMENTS = ("${../../../docs/kubernetes.md}", "${../../../docs/provider-token.md}")
+    DOCUMENTS = ("${../../../docs/kubernetes.md}", "${../../../docs/provider-token.md}", "${../../../docs/abuse.md}")
     REGTEST = "${tools}"
     IMAGES = dict(test="${images.image-test}", next="${images.image-test-next}", real="${images.image}", database="${images.image-database}")
   '' + builtins.readFile ./test.py;

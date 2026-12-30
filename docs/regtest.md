@@ -300,7 +300,7 @@ After the balance is credited, order a machine.
 ```sh
 get /v1/providers/hetzner/offers
 ssh-keygen -q -t ed25519 -N '' -C customer -f run/lab/key
-order=$(post /v1/machines "{\"provider_account\": \"hetzner\", \"offer\": \"small\", \"region\": \"fsn1\",
+order=$(post /v1/machines "{\"provider_account\": \"hetzner\", \"offer\": \"small\", \"region\": \"hel1\",
   \"hostname\": \"first\", \"image\": null, \"user_data\": \"#cloud-config\", \"labels\": {}, \"provider_options\": {},
   \"ssh_public_keys\": [\"$(cat run/lab/key.pub)\"], \"runway_seconds\": 86400, \"max_commitment_sats\": 5000,
   \"acknowledge_purchase\": true}" -H "Authorization: Bearer $token" -H 'Idempotency-Key: first-machine' | field id)
@@ -309,11 +309,11 @@ get /v1/operations/$order
 get /v1/machines
 ```
 
-The machine is `running` about five seconds after the order, with addresses from the ranges for documentation. Nothing listens there. The price of a euro
-comes from stand-ins for three exchanges, at about 45,000 euros a bitcoin. The lab builds the service with its test hooks, because an ordinary build asks only the real
+The machine is `running` about five seconds after the order, with addresses from the ranges for documentation. Nothing listens there. The project is billed in
+dollars. Their price comes from stand-ins for three exchanges, at about 45,000 euros a bitcoin and 1.06 dollars a euro. The lab builds the service with its test hooks, because an ordinary build asks only the real
 provider and the real exchanges. Usage is charged each second, and no invoice of the provider has to be paid.
 
-The stand-in shows what it holds, and does what a real project does by chance. `traffic` moves a server's counter: at 10 TB the service deletes the machine.
+The stand-in shows what it holds, and does what a real project does by chance. `traffic` moves a server's counter: at half of its 20 TB, which the provider counts in units of 2^40 bytes, the service deletes the machine.
 `stock` empties a server type, `refuse_token` refuses the service's token, `status` switches a server on or off as
 somebody in the console would, `ignores_shutdown` makes one ignore a shutdown, and `faults` loses or delays one reply:
 
@@ -323,7 +323,7 @@ control() { curl -sS -o /dev/null http://localhost:25489/control -d "$1"; }
 control '{"stock": {"cpx22": false}}'
 control '{"faults": [{"method": "POST", "path": "/v1/servers", "kind": "lose"}]}'
 server=$(curl -sS http://localhost:25489/inspect | python3 -c 'import json, sys; print(json.load(sys.stdin)["servers"][0]["id"])')
-control "{\"traffic\": {\"$server\": 10000000000000}}"
+control "{\"traffic\": {\"$server\": 10995116277760}}"
 sleep 15
 get /v1/machines
 ```

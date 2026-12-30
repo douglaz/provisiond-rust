@@ -13,7 +13,7 @@ if it ends with an error, what it printed or wrote counts for nothing.
 - [What runs](#what-runs) · [Secrets](#secrets) · [Who reaches what](#who-reaches-what) · [The status page](#the-status-page)
 - [Build the images](#build-the-images) · [First deployment](#first-deployment) · [The first hour](#the-first-hour)
 - [If Argo CD applies the package](#if-argo-cd-applies-the-package)
-- [Stop selling at once](#stop-selling-at-once) · [Stop everything](#stop-everything) · [Start again](#start-again)
+- [Stop selling at once](#stop-selling-at-once) · [An abuse notice](#an-abuse-notice) · [Stop everything](#stop-everything) · [Start again](#start-again)
 - [Update](#update) · [Back to the previous image](#back-to-the-previous-image) · [Replace a secret](#replace-a-secret)
 - [A full disk](#a-full-disk) · [Dumps](#dumps) · [The encrypted copies](#the-encrypted-copies) · [Prove that a copy opens](#prove-that-a-copy-opens)
 - [Restore a dump](#restore-a-dump) · [The last hour is missing](#the-last-hour-is-missing) · [The public entrance](#the-public-entrance)
@@ -200,6 +200,31 @@ With Argo CD, [the command that proves the rule](#if-argo-cd-applies-the-package
 
 6. Record the provider account. `~/provisiond-cluster/account.json` holds the [descriptor](hetzner.md#the-account) with both caps; begin with `"max_servers": 1`.
    With `grace_seconds`, a machine whose paid time is over is kept for that long, switched off and at our cost, and holds its place under `max_servers`: with a cap of 1, nothing is sold in that time.
+   Its `currency` is the one that the provider bills in, and the overlay's `rates` price the same one.
+
+   First [read the project](hetzner.md#read-the-project-before-you-sell) with this descriptor and this token, in a pod like the engine's. It can only read. Each offer must show `in_stock` and `image_exists` as `true` and the price that you expect,
+   and the last line no server that you do not know:
+
+   ```sh
+   (
+   set -euo pipefail
+   kubectl -n provisiond delete pod provider-check --ignore-not-found
+   kubectl create -k "$OVERLAY" -l 'app.kubernetes.io/component=engine' --dry-run=client -o json |
+     jq 'select(.kind == "Deployment") | {apiVersion: "v1", kind: "Pod",
+       metadata: {name: "provider-check", namespace: "provisiond", labels: .spec.template.metadata.labels},
+       spec: (.spec.template.spec | .restartPolicy = "Never" | .containers |= map(if .name == "engine" then
+         del(.livenessProbe, .readinessProbe, .startupProbe) + {args: ["--check-provider", "hetzner"], stdin: true, stdinOnce: true} else . end))}' |
+     kubectl create -f -
+   kubectl -n provisiond wait --for=condition=Ready pod/provider-check --timeout=120s
+   kubectl -n provisiond attach -i provider-check -c engine < ~/provisiond-cluster/account.json > /dev/null
+   DONE=0; kubectl -n provisiond wait --for=jsonpath='{.status.phase}'=Succeeded pod/provider-check --timeout=60s || DONE=1
+   kubectl -n provisiond logs provider-check -c engine
+   kubectl -n provisiond delete pod provider-check
+   exit $DONE
+   )
+   ```
+
+   Then record it:
 
    ```sh
    (
@@ -335,6 +360,18 @@ To sell again, put the number of the account back:
 ```sh
 kubectl -n provisiond exec database-0 -c primary -- psql -Xq -v ON_ERROR_STOP=1 -c \
   "UPDATE provisiond.provider_accounts SET descriptor = descriptor || '{\"max_servers\": 1}' WHERE account = 'hetzner'"
+```
+
+## An abuse notice
+
+The provider forwards a complaint about one address, with a time by which it wants an answer. Follow [the page about abuse](abuse.md) on the node. It finds the customer and deletes every machine of theirs. Open the operator listener in a second terminal
+(`kubectl -n provisiond port-forward deployment/api 8081:8081`), and give the names of that page their meaning in the cluster:
+
+```sh
+OP=http://127.0.0.1:8081
+HETZNER_TOKEN_FILE=~/provisiond-secrets/engine-credentials/hetzner
+auth() { printf 'Authorization: Bearer %s\n' "$(cat ~/provisiond-secrets/api-credentials/operator-tokens_OPERATOR_TOKEN)"; }
+psql() { kubectl -n provisiond exec -i database-0 -c primary -- psql "${@/#service=*/dbname=postgres}"; }
 ```
 
 ## Stop everything
