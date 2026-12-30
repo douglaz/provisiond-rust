@@ -2,7 +2,9 @@
 """A stand-in for the Hetzner Cloud API on loopback, which sells machines that do not exist.
 
 The shapes, error bodies, actions, pages, labels and rate-limit headers follow the published description
-(docs.hetzner.cloud, read 2026-12-29), for the calls that the driver makes. The prices are invented.
+(docs.hetzner.cloud, read 2026-12-29), for the calls that the driver makes. The prices, the places and what is sold
+out are those of the public pages (hetzner.com/cloud, read 2026-12-30), and no quote: only the provider's API gives the
+price that counts. The identifiers are invented.
 `GET /inspect` shows what it holds, and `POST /control` changes it: see `Cloud.control`. Neither needs the
 token, and neither exists at the real provider."""
 import argparse
@@ -25,9 +27,18 @@ HOST = '127.0.0.1'
 TB = 10**12
 LOCATIONS = dict(
     fsn1=dict(id=1, description='Falkenstein DC Park 1', country='DE', city='Falkenstein', network_zone='eu-central'),
+    nbg1=dict(id=2, description='Nuremberg DC Park 1', country='DE', city='Nuremberg', network_zone='eu-central'),
     hel1=dict(id=3, description='Helsinki DC Park 1', country='FI', city='Helsinki', network_zone='eu-central'))
-# name: (id, cores, GB of memory, GB of disk, architecture, net price of an hour and of a month)
-TYPES = dict(cpx22=(104, 2, 4, 80, 'x86', '0.0100', '6.2300'), cax11=(45, 2, 4, 40, 'arm', '0.0060', '3.7900'))
+# name: (id, cores, GB of memory, GB of disk, architecture, {place: net price of an hour and of a month}). The pages state
+# a server with its IPv4 address, and the API states the address apart: 0.0008 and 0.50 are taken off here. They state
+# the hour of the cheapest place alone. The others follow from the ratio that all of those have: a month is 624 hours.
+TYPES = dict(
+    cpx02=(101, 1, 1, 20, 'x86', dict(hel1=('0.0080', '4.9900'), nbg1=('0.0096', '5.9900'), fsn1=('0.0096', '5.9900'))),
+    cpx12=(102, 1, 2, 40, 'x86', dict(hel1=('0.0152', '9.4900'), nbg1=('0.0185', '11.4900'), fsn1=('0.0185', '11.4900'))),
+    cpx22=(104, 2, 4, 80, 'x86', dict(hel1=('0.0264', '16.4900'), nbg1=('0.0313', '19.4900'))),
+    cx23=(103, 2, 4, 40, 'x86', dict(hel1=('0.0088', '5.4900'), nbg1=('0.0088', '5.4900'))),
+    cax11=(45, 2, 4, 40, 'arm', dict(hel1=('0.0096', '5.9900'), nbg1=('0.0096', '5.9900'))))
+SOLD_OUT = 'cx23', 'cax11'
 IMAGES = {'debian-13': 'x86 arm', 'ubuntu-24.04': 'x86 arm'}
 LABEL = re.compile(r'([A-Za-z0-9.-]{1,253}/)?[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?')
 HOSTNAME = re.compile(r'(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*')
@@ -72,9 +83,9 @@ class Cloud:
         self.servers, self.keys, self.addresses = {}, {}, {}
         self.next, self.used = 4_000_000_000, 0
         self.requests, self.faults, self.released = [], [], threading.Event()
-        self.stock = {(kind, place): True for kind in TYPES for place in LOCATIONS}
+        self.stock = {(name, place): name not in SOLD_OUT for name, kind in TYPES.items() for place in kind[5]}
         self.budget, self.refilled = 3600.0, time.monotonic()
-        self.prices = {name: kind[5:] for name, kind in TYPES.items()}
+        self.prices = {name: dict(kind[5]) for name, kind in TYPES.items()}
         self.refuse_token = self.keep_addresses = self.elsewhere = False
         # The operator's own key that marks the project. It is apart, because no order makes it.
         self.marker = dict(id=self.id(), name='lab-project', fingerprint='00', public_key='', labels={}, created=now())
@@ -86,15 +97,16 @@ class Cloud:
         (`{server: "running"}` is somebody who switches it on in the console);
         `locked`: {server: how many deletions are refused}; `blocked`, `hidden` (in no list),
         `ignores_shutdown` (its system does not react to a shutdown): {server: bool};
-        `included_traffic`: {server: bytes}; `prices`: {type: [net of an hour, net of a month]};
+        `included_traffic`: {server: bytes}; `prices`: {type: [net of an hour, net of a month]}, in all its places;
         `keep_addresses`: a server's addresses outlive it; `elsewhere`: the token is one of another project, which is empty;
         `refuse_token`, `delete_seconds`, `boot_seconds`, `budget`;
         `faults`: requests to spoil, each {method, path (its start), kind, times}, where kind is `lose` (do it, then
         close without a reply), `hold` (do it, wait for `release`, then close without a reply, or answer if
         `answer` is set), `slow` (wait `seconds` first) or `status` (do nothing and answer `status`)."""
         for kind, available in change.pop('stock', {}).items():
-            self.stock.update({(kind, place): available for place in LOCATIONS})
-        self.prices.update(change.pop('prices', {}))
+            self.stock.update({(kind, place): available for place in TYPES[kind][5]})
+        for kind, amounts in change.pop('prices', {}).items():
+            self.prices[kind] = dict.fromkeys(TYPES[kind][5], amounts)
         for field in ('traffic', 'status', 'locked', 'blocked', 'hidden', 'ignores_shutdown', 'included_traffic'):
             for server, value in change.pop(field, {}).items():
                 self.servers[int(server)][field] = value
@@ -142,13 +154,12 @@ class Cloud:
 
     def server_type(self, name):
         number, cores, memory, disk, architecture, *_ = TYPES[name]
-        hour, month = self.prices[name]
         return dict(id=number, name=name, description=name.upper(), cores=cores, memory=memory, disk=disk, deprecated=False,
                     prices=[dict(location=place, price_hourly=price(hour), price_monthly=price(month), included_traffic=20*TB,
-                                 price_per_tb_traffic=price('1.0000')) for place in LOCATIONS],
+                                 price_per_tb_traffic=price('1.0000')) for place, (hour, month) in self.prices[name].items()],
                     storage_type='local', cpu_type='shared', category='Shared vCPU', architecture=architecture, deprecation=None,
                     locations=[dict(id=LOCATIONS[place]['id'], name=place, deprecation=None, recommended=True,
-                                    available=self.stock[name, place]) for place in LOCATIONS])
+                                    available=self.stock[name, place]) for place in TYPES[name][5]])
 
     def server(self, s):
         net = {}
@@ -182,7 +193,7 @@ class Cloud:
         if any(s['name'] == body['name'] for s in self.servers.values()):
             raise Refusal(409, 'uniqueness_error', 'server name is already used')
         kind, place, image = body.get('server_type'), body.get('location', 'fsn1'), body.get('image')
-        if kind not in TYPES or place not in LOCATIONS:
+        if kind not in TYPES or place not in TYPES[kind][5]:
             raise invalid('server_type', 'server type or location not found')
         if TYPES[kind][4] not in IMAGES.get(image, ''):
             raise invalid('image', 'image not found')
@@ -443,9 +454,9 @@ def account(base_url, credential_name, **changes):
     """The service's description of an account here. Every bound suits a person at a keyboard, or a test."""
     return dict(dict(
         kind='hetzner_cloud', allow_orders=True, base_url=base_url, credential_name=credential_name, currency='EUR',
-        project_marker='lab-project', price_basis='net', max_servers=5, max_month_cents=3000, traffic_unread_seconds=600, offers=[
-            dict(id='small', name='2 cores, 4 GB, 80 GB', server_type='cpx22', location='fsn1', image='debian-13'),
-            dict(id='small-arm', name='2 Arm cores, 4 GB, 40 GB', server_type='cax11', location='hel1', image='debian-13')],
+        project_marker='lab-project', price_basis='net', max_servers=5, max_month_cents=10_000, traffic_unread_seconds=600, offers=[
+            dict(id='small', name='2 cores, 4 GB, 80 GB', server_type='cpx22', location='hel1', image='debian-13'),
+            dict(id='small-intel', name='2 Intel cores, 4 GB, 40 GB', server_type='cx23', location='hel1', image='debian-13')],
         meter_seconds=1, call_seconds=10, read_seconds=5, visibility_seconds=5, resolution_seconds=5, hold_seconds=1,
         margin_seconds=1, margin_bps=1000, max_rate_outage_seconds=600, negative_seconds=60), **changes)
 

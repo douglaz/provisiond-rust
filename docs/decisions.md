@@ -9545,3 +9545,51 @@ in a grace at that moment keep the end that was written.
 - **If the server cannot be switched on,** the reservation goes back once a reading later than the account's wind-down shows it off. `runway_revival_failed` is raised, `grace` is there again with
   the same `ends_at`, and the customer can try again. Without such a reading the reservation stays, because the server may run, and nothing is deleted.
 - **The end's reason** is `customer` for the customer's own deletion, and `runway_over` for any other end of a machine in a runway grace, also one that vanishes at the provider.
+
+## Suspend a tenant, and read a provider before selling
+
+### D-201. A suspension is worked off by a periodic pass
+
+- **[API-58](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/04-api-contract.md#L654) as it stands:** the admission writes the status `suspended` and the parent operation `suspend_tenant` in one transaction, under the tenant's lock. Every write of the
+  tenant takes the same lock and reads the status after it. An engine pass then fails what nobody began, opens or joins a deletion for each machine, and settles the parent when none of the
+  tenant's operations is queued or running. Machines in a runway grace are included, and no server is switched on for a suspended tenant.
+- **The parent is no worker's operation.** It calls no provider, so a claim, a lease and an outcome would guard nothing. Each pass is one transaction that starts from what the
+  database says, so a crash or a failover at any point is followed by the same pass. The deletions are the ordinary ones, with their fence and their reconciliation.
+- **A new request retries a deletion that had failed before it.** API-58 leaves that to `retry` on each episode
+  ([API-64](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/04-api-contract.md#L1210)). The person who answers a notice has one lever, and the same request with a new key is it. An operator who keeps a machine after the request keeps it.
+- **A deletion that was lost is sent again by the pass.** If the engine dies between the fence and the provider's answer, or no answer comes, the outcome is unknown and nothing is sent until a reading. If that
+  reading, after the account's window, shows the server still there, the attempt is `failed` with the resolution `not_applied` and the episode stalls. API-64 says "A `stalled` episode is never retried by a
+  timer", because "the attempt settled `failed` because the provider rejected it and did not act". Nobody rejected this one, and a crash must not leave a machine of a suspended tenant running until
+  somebody looks. So the pass opens a new attempt while the tenant is suspended, each only after the reading that settled the last one. A deletion that the provider refused waits for a person, as before.
+  The departure ends if the specification lets a suspension repeat an attempt that is proven not applied.
+- **`reason` is a required field.** [WIR-39](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L529) has only `{"acknowledge_destruction": true}`. The audit line needs what the request answers, so `reason` is an opaque reference like the other
+  operator references, and prose is refused. The departure ends if the specification adopts a field.
+- **One ceiling for both verbs,** `operator_suspension_limit` ([SEC-39](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/07-security-requirements.md#L207)). It has no default, as the others.
+- **`resume` ([WIR-41](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L584)) is built:** it is one status under the same lock, and it is refused while a suspension is at work.
+
+### D-202. The operator's view of a suspension names each machine
+
+WIR-39 returns "an ordinary operation view" whose `result` lists the deletions, "read through the existing `GET /v1/operations` surface". With that alone the operator reads one operation for each
+machine to learn whether a server still runs. On the operator listener the view of a `suspend_tenant` also has `machines` and `unsettled_creates`. `gone` is the time of the provider's reading that
+showed the server missing, and `null` until then: a deletion that `succeeded`, failed or is uncertain is never taken for it. The customer's surface does not have the fields.
+The departure ends if the specification adopts the fields.
+
+### D-203. A suspended tenant gets no new spending token
+
+API-58 says that "the maintenance actions of `API-7` step 2 remain reachable, because a suspended owner must still be able to revoke a stolen credential (`API-56`, `CNF-209`)". Here
+`POST /v1/recovery/revoke` answers `403 suspended`, because it gives out a new spending token in the same step. With the tenant suspended, neither the stolen token nor a new one can spend, and the
+refusal writes nothing, so its key can be used after the suspension is lifted. The cost: a stolen token can go on reading the tenant's data and deleting its machines, which are deleted anyway.
+**The departure ends** if the owner prefers the clause, which is one line in `State::revoke`.
+
+### D-204. Prices from the public pages, and notices in a mailbox
+
+- **The stand-in and the price table** use the prices, places and stock of the provider's public pages of 2026-12-30. They are no quote. The engine reads its prices from the API.
+- **The abuse cases of [WIR-43 to WIR-45](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L1188) and the address route of [WIR-46](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L1302) are not built:** no case with a deadline, and no `GET /v1/address-resolution`. For about ten customers the notice stays in the mailbox and the
+  audit line has its reference. The question that the address route answers is one documented query over `machines`, which keeps the addresses and times of a machine that is gone.
+  It ends when notices come more often than one person can follow in a mailbox.
+
+### D-205. A provider is read before anything is sold, by a client that cannot write
+
+`engine --check-provider ACCOUNT` takes the descriptor on its standard input, as it is before the account is in any database, and the token from the credentials directory. It uses the driver's own
+reading of types, prices, stock and allowance, so it shows what the listing would sell. **Its client is another type,** `Client<false>`: the one function that sends refuses every method but `GET` for it, and
+ordering, deleting and switching do not exist on that type. A flag would be one mistake away from an order. The token may be the one with write access.

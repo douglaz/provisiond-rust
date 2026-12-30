@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import subprocess
 import sys
 from threading import Thread
 import time
@@ -28,8 +29,8 @@ from w6_rates import configure, venue_stand_in
 from workflow import PARAMETERS, Workflow
 
 TOKEN = 'standintoken' * 5
-# What a machine of this offer can cost in a whole month: 6.23 euros and 744 hours of the address, in cents.
-WHOLE_MONTH = 683
+# What a machine of this offer can cost in a whole month: 16.49 euros and 744 hours of the address, in cents.
+WHOLE_MONTH = 1709
 MARKER = 'first-boot-host-key-marker'
 # A first-boot script with everything that a careless copy changes: line ends, quotes, escapes, two forms of one letter.
 SCRIPT = f'''#!/bin/sh\r\nprintf '%s\\n' "it's {MARKER}" `id` $HOME \\\\ \\u0041\t\n{{"é": "e\u0301 鍵 🔑 \u2028"}}  \n\n'''
@@ -59,7 +60,7 @@ class HetznerWorkflow(LnvpsWorkflow):
         return Workflow.launch_api(self)
 
     def body(self, tenant, **changes):
-        return dict(dict(self.create_body(tenant), offer='small', region='fsn1', max_commitment_sats=100_000), **changes)
+        return dict(dict(self.create_body(tenant), offer='small', region='hel1', max_commitment_sats=100_000), **changes)
 
     def order(self, tenant, key, status=202, **changes):
         reply = self.request('POST', '/v1/machines', self.body(tenant, **changes), tenant, 'order-'+key, status=status)
@@ -148,6 +149,12 @@ class HetznerWorkflow(LnvpsWorkflow):
         return result
 
 
+def check_provider(w, **changes):
+    """D-205: what an operator runs before the account is in any database."""
+    return subprocess.run([w.h.target/'debug'/'engine', '--check-provider', 'lab'], input=json.dumps(dict(w.account, **changes)),
+                          env=dict(w.h.env, CREDENTIALS_DIRECTORY=str(w.credentials)), capture_output=True, text=True, timeout=60)
+
+
 @contextmanager
 def hetzner_workflow(**changes):
     with journey_database('hooks') as h:
@@ -199,7 +206,7 @@ def answers(w, tenant, op):
 class HetznerJourneyTests(unittest.TestCase):
     def test_a_whole_life_and_a_foreign_server(self):
         with hetzner_workflow() as w:
-            stranger = lambda: w.cloud.create_server(dict(name='foreign', server_type='cax11', image='debian-13'))[1]['server']['id']
+            stranger = lambda: w.cloud.create_server(dict(name='foreign', server_type='cpx02', image='debian-13'))[1]['server']['id']
             w.fault('POST', '/v1/servers', 'status', status=422, code='invalid_input')
             tenant = funded(w, 'life', 5000)
             refused = w.order(tenant, 'refused', user_data=SCRIPT)
@@ -333,7 +340,7 @@ class HetznerJourneyTests(unittest.TestCase):
 
             # Another server with the order's label is reported, and is not the order's.
             op, ours = unlisted('unread')
-            other = w.cloud.create_server(dict(name='copy', server_type='cax11', image='debian-13', labels=dict(provisiond_operation=op)))[1]['server']['id']
+            other = w.cloud.create_server(dict(name='copy', server_type='cpx02', image='debian-13', labels=dict(provisiond_operation=op)))[1]['server']['id']
             eventually(lambda: w.events('engine', 'resolution_found_another_resource'))
             self.assertIsNone(w.sold_out(tenant, 'beside-a-copy'))
             w.cloud.remove(other)
@@ -352,7 +359,7 @@ class HetznerJourneyTests(unittest.TestCase):
             w.fault('GET', '/v1/servers', 'status', status=503, times=1000)
             op = w.order(tenant, 'two')
             w.wait_status(op, 'needs_reconciliation')
-            other = w.cloud.create_server(dict(name='second', server_type='cax11', image='debian-13', labels=dict(provisiond_operation=op)))[1]['server']['id']
+            other = w.cloud.create_server(dict(name='second', server_type='cpx02', image='debian-13', labels=dict(provisiond_operation=op)))[1]['server']['id']
             w.cloud.faults.clear()
             self.assertIsNone(w.sold_out(tenant, 'beside-two'))
             self.assertEqual(w.status(op), 'needs_reconciliation')
@@ -415,7 +422,7 @@ class HetznerJourneyTests(unittest.TestCase):
                     w.stop_engine()
                     cap(1)
                     status, again = ask(loser, 'dearer')[1]
-                    w.cloud.control(dict(prices=dict(cpx22=['0.0100', '6.2400'])))
+                    w.cloud.control(dict(prices=dict(cpx22=['0.0264', '16.5000'])))
                     w.start_engine()
                     w.wait_status(again['id'], 'failed')
                     self.assertEqual(snapshot(w, again['id'])['operation']['error']['details']['reason'], 'price_moved')
@@ -425,6 +432,14 @@ class HetznerJourneyTests(unittest.TestCase):
         with hetzner_workflow() as w:
             tenant, _, machine = w.buy('stock')
             eventually(lambda: not w.cloud.keys)
+            changes = [r for r in w.cloud.requests if r['method'] != 'GET']
+            checked = check_provider(w, max_month_cents=3000)
+            small, intel, project = [json.loads(line) for line in checked.stdout.splitlines()]
+            self.assertEqual((checked.returncode, project), (0, dict(project_marked=True, servers=1, ssh_keys=1, addresses=2)))
+            self.assertEqual([(o['offer'], o['in_stock'], o['euro_an_hour'], o['caps_hold']) for o in (small, intel)],
+                             [('small', True, '0.0272', 1), ('small-intel', False, '0.0096', 4)])
+            self.assertEqual(check_provider(w, project_marker='another').returncode, 1)
+            self.assertEqual([r for r in w.cloud.requests if r['method'] != 'GET'], changes)
             # The listing says yes, and the order says no.
             w.fault('POST', '/v1/servers', 'status', status=412, code='resource_unavailable')
             op = w.order(tenant, 'late')
@@ -432,9 +447,11 @@ class HetznerJourneyTests(unittest.TestCase):
             error = w.request('GET', '/v1/operations/'+op, tenant=tenant)['error']
             self.assertEqual((error['message'], error['details']['sold_out'], error['retryable']), ('sold out', True, True))
             self.assertEqual(snapshot(w, op)['commitment']['state'], 'closed')
-            w.cloud.control(dict(stock=dict(cpx22=False)))
+            # The other offer has been sold out from the start.
+            self.assertIs(w.order(tenant, 'other', status=400, offer='small-intel')['details']['sold_out'], True)
+            w.cloud.control(dict(stock=dict(cpx22=False, cx23=True)))
             offers = lambda: [o['id'] for o in w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers']]
-            eventually(lambda: offers() == ['small-arm'])
+            eventually(lambda: offers() == ['small-intel'])
             self.assertIs(w.order(tenant, 'none', status=400)['details']['sold_out'], True)
 
             # The token of another project: our machine is a 404 there, and is not recorded as gone.
@@ -451,7 +468,7 @@ class HetznerJourneyTests(unittest.TestCase):
             w.cloud.control(dict(refuse_token=True))
             eventually(lambda: alarms(w, 'provider_credential_refused'))
             calls = len(w.cloud.requests)
-            self.assertEqual(w.order(tenant, 'refused', status=409, offer='small-arm', region='hel1')['message'], 'provider account unavailable')
+            self.assertEqual(w.order(tenant, 'refused', status=409, offer='small-intel')['message'], 'provider account unavailable')
             skipped = lambda: len(w.events('engine', 'offer_listing_read_skipped'))
             before = skipped()
             eventually(lambda: skipped() >= before+2)

@@ -1,5 +1,6 @@
 //! D-151, PRV-44/47: the Hetzner Cloud client. It buys by the hour on the account's later invoice, finds
 //! its machines by a label that carries the operation, and never keeps what the provider writes in an error.
+pub(in crate::engine) mod check;
 mod credential;
 #[cfg(test)]
 mod tests;
@@ -39,7 +40,9 @@ const PAGES: u64 = 40;
 /// Below this many requests left in the hour no create begins, so that reads and deletes can go on.
 const RESERVED_REQUESTS: u64 = 300;
 
-pub(in crate::engine) struct Client {
+/// `CHANGES` says whether this client may send anything but a GET. It is a part of the type: a `Client<false>` has none
+/// of the methods that change something, and `send` refuses every other request of it (D-205).
+pub(in crate::engine) struct Client<const CHANGES: bool = true> {
     endpoint: http::Endpoint,
     token: Zeroizing<String>,
     /// The name of the key that marks the project, and whether the token's project has it. Unknown until asked.
@@ -270,7 +273,7 @@ fn origin(descriptor: &Value, test_build: bool) -> anyhow::Result<&str> {
     stated.context("a test build asks only a stand-in on the loopback interface")
 }
 
-impl Client {
+impl<const CHANGES: bool> Client<CHANGES> {
     pub(in crate::engine) fn configured(
         descriptor: &Value,
         observer: impl Fn(Value) + Send + Sync + 'static,
@@ -320,6 +323,9 @@ impl Client {
         on_accepted: http::StatusObserver<'_>,
     ) -> Result<Vec<u8>> {
         let write = method != "GET";
+        if write && !CHANGES {
+            return Err(refused("unsupported", "this client only reads", false));
+        }
         let body = body.map(|body| body.to_string().into_bytes());
         let mut headers = BTreeMap::from([
             ("Host".into(), self.endpoint.authority()),
@@ -476,8 +482,8 @@ impl Client {
         if marked { Ok(()) } else { Err(unproven()) }
     }
 
-    /// PRV-13, D-151: the operator's products with today's price and stock.
-    async fn listing(&self, deadline: Instant) -> Result<Value> {
+    /// The types that the provider sells, and the prices of the addresses.
+    async fn catalogue(&self, deadline: Instant) -> Result<(Vec<ServerType>, Pricing)> {
         let types: Vec<ServerType> = self.all("server_types", "", deadline).await?;
         let mut body: Value = self.get("/pricing", deadline).await?;
         let pricing: Pricing =
@@ -489,6 +495,12 @@ impl Client {
                 false,
             ));
         }
+        Ok((types, pricing))
+    }
+
+    /// PRV-13, D-151: the operator's products with today's price and stock.
+    async fn listing(&self, deadline: Instant) -> Result<Value> {
+        let (types, pricing) = self.catalogue(deadline).await?;
         Ok(self
             .offers
             .iter()
@@ -519,9 +531,11 @@ impl Client {
         pricing: &Pricing,
     ) -> Option<Value> {
         let kind = types.iter().find(|kind| kind.name == offer.server_type)?;
-        kind.locations.iter().find(|place| {
-            place.name == offer.location && place.available && place.deprecation.is_none()
-        })?;
+        offer.in_stock(kind).then_some(())?;
+        self.price(offer, kind, pricing)
+    }
+
+    fn price(&self, offer: &HetznerOffer, kind: &ServerType, pricing: &Pricing) -> Option<Value> {
         let price = kind.prices.iter().find(|p| p.location == offer.location)?;
         let units = |price: &Amount| units(if self.gross { &price.gross } else { &price.net });
         let address = |kind: &str| {
@@ -549,7 +563,9 @@ impl Client {
             "sellable": true, "sold_out": false,
         }))
     }
+}
 
+impl Client {
     /// PRV-9: register the create's key under the operation's name.
     async fn register_key(
         &self,
@@ -912,6 +928,14 @@ impl Client {
         wire::least(bad).map_err(|mut error| {
             error.0["details"]["accepted"] = json!(false);
             error
+        })
+    }
+}
+
+impl HetznerOffer {
+    fn in_stock(&self, kind: &ServerType) -> bool {
+        kind.locations.iter().any(|place| {
+            place.name == self.location && place.available && place.deprecation.is_none()
         })
     }
 }

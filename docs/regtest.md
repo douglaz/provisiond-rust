@@ -300,7 +300,7 @@ After the balance is credited, order a machine.
 ```sh
 get /v1/providers/hetzner/offers
 ssh-keygen -q -t ed25519 -N '' -C customer -f run/lab/key
-order=$(post /v1/machines "{\"provider_account\": \"hetzner\", \"offer\": \"small\", \"region\": \"fsn1\",
+order=$(post /v1/machines "{\"provider_account\": \"hetzner\", \"offer\": \"small\", \"region\": \"hel1\",
   \"hostname\": \"first\", \"image\": null, \"user_data\": \"#cloud-config\", \"labels\": {}, \"provider_options\": {},
   \"ssh_public_keys\": [\"$(cat run/lab/key.pub)\"], \"runway_seconds\": 86400, \"max_commitment_sats\": 5000,
   \"acknowledge_purchase\": true}" -H "Authorization: Bearer $token" -H 'Idempotency-Key: first-machine' | field id)

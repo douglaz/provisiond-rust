@@ -47,7 +47,7 @@ EDGES = {
 TRAIT = {'CreateRequest', 'DeleteRequest', 'Enqueue', 'EpisodeAction', 'Queue', 'Resolution'}
 EXPORTS = {name: {'api', 'program'} for name in TRAIT} | {name: {'program'} for name in (
     'Claim', 'Dispatcher', 'Engine', 'EngineSettings', 'ListingRefresh', 'ListingSchedule', 'Outcome',
-    'RateFeed', 'local_engine_settings', 'recovery', 'test_claim', 'test_lnvps_journey',
+    'RateFeed', 'check_provider', 'local_engine_settings', 'recovery', 'test_claim', 'test_lnvps_journey',
     'test_simulator_stop_cost', 'test_step')}
 # The identifiers the trait's file may use in its public items. None is a credential, driver or client.
 SIGNATURE = TRAIT | {

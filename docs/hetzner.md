@@ -37,7 +37,8 @@ One row in `provisiond.provider_accounts` for the project. Two rows with the sam
   "traffic_headroom_percent": 50,
   "traffic_unread_seconds": 600,
   "offers": [
-    {"id": "small", "name": "2 cores, 4 GB, 80 GB", "server_type": "cpx22", "location": "fsn1", "image": "debian-13"}
+    {"id": "small", "name": "2 cores, 4 GB, 80 GB", "server_type": "cpx22", "location": "hel1", "image": "debian-13"},
+    {"id": "small-intel", "name": "2 Intel cores, 4 GB, 40 GB", "server_type": "cx23", "location": "hel1", "image": "debian-13"}
   ],
   "margin_bps": 1000,
   "meter_seconds": 60, "call_seconds": 60, "read_seconds": 10, "visibility_seconds": 60, "resolution_seconds": 10,
@@ -57,7 +58,19 @@ One row in `provisiond.provider_accounts` for the project. Two rows with the sam
 | `traffic_unread_seconds` | After how long without a reading `traffic_counter_unread` is raised |
 | `offers` | What is sold. Price, stock and allowance come from the provider. A type that is missing, deprecated or not available there is sold out |
 
-The month's cap often comes before the count: a `cpx22` with its address is €6.83 for a whole month without tax, so €30 holds four of them, not five.
+The month's cap often comes before the count. For servers in Helsinki with an IPv4 address, without tax, from the provider's public pages of 2026-12-30. **Only the provider's
+API gives the price that counts**, and [one command](#read-the-project-before-you-sell) reads it:
+
+| Type | An hour | A whole month in the caps | €30 holds | €100 holds | A grace of 72 hours costs us |
+|---|---|---|---|---|---|
+| `cpx02` | €0.0088 | €5.59 | 5 | 17 | €0.64 |
+| `cpx12` | €0.0160 | €10.09 | 2 | 9 | €1.16 |
+| `cpx22` | €0.0272 | €17.09 | **1** | 5 | €1.96 |
+| `cx23`, sold out that day | €0.0096 | €6.09 | 4 | 16 | €0.70 |
+| `cax11`, sold out that day | €0.0104 | €6.59 | 4 | 15 | €0.75 |
+
+A whole month here is the server's monthly price and 744 hours of its address. `max_servers` can hold less. `cpx22` is not sold in Falkenstein, and an offer in a place
+where its type is not sold is sold out.
 
 **What the caps do not hold:** traffic over the allowance, and a price that the provider raises for servers that already run. When a price rises, read the new sum in the
 console and delete what is too much.
@@ -70,6 +83,16 @@ The two caps have no default, and an account without both does not start. `accou
 traffic readings: use 60. The rate feed needs EUR.
 
 The provider refuses an image that it no longer has, and the create then fails without a charge. The listing does not check images.
+
+## Read the project before you sell
+
+```sh
+CREDENTIALS_DIRECTORY=/path/to/credentials engine --check-provider hetzner < descriptor.json
+```
+
+It reads the provider's real API once, with the descriptor above and the token in the file `credential_name`. It needs no database, and it cannot change anything, whatever the token may do: its
+client has no way to send a request but `GET` (D-205). One line for each offer has its price, stock and allowance, and `caps_hold`: how many the two caps hold in an empty project.
+The last line counts the project's servers, keys and addresses. It ends with an error if the provider refuses the token, or if no key has the name in `project_marker`.
 
 ## What a customer gets
 

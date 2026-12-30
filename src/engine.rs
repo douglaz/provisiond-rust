@@ -1333,6 +1333,10 @@ async fn apply_outcome(tx: &mut Transaction, c: &Claim, outcome: &Outcome) -> Re
 
 pub use dispatch::Dispatcher;
 pub use enqueue::{DeleteRequest, Enqueue, EpisodeAction, Queue};
+/// D-205: what `engine --check-provider` prints. It needs no store and no running engine.
+pub async fn check_provider(account: &str, config: &Value) -> Result<Vec<Value>> {
+    provider::check(account, config).await
+}
 pub use listing::{ListingRefresh, ListingSchedule};
 pub use rates::RateFeed;
 
