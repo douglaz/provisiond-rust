@@ -1,0 +1,105 @@
+# Nothing in this namespace is reached or reaches anything, but for what stands below.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nothing-else
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: database
+spec:
+  # No rule for its own connections: it reaches nothing.
+  podSelector:
+    matchLabels: {app.kubernetes.io/component: database}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - {key: app.kubernetes.io/component, operator: In, values: [api, engine, migrate, recovery, dump]}
+      ports: [{port: 5432}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: to-the-database
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app.kubernetes.io/component, operator: In, values: [api, engine, migrate, recovery, dump]}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/component: database}
+      ports: [{port: 5432}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/component: api}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # D-195: this rule is what makes X-Forwarded-For believable. Only Traefik's pods come this far.
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: traefik}
+      ports: [{port: 8080}]
+    # The status page, for the node alone. The overlay has its address.
+    - from: [{ipBlock: {cidr: 192.0.2.1/32}}]
+      ports: [{port: 9090}]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/component: engine}
+      ports: [{port: 9090}]
+---
+# The overlay states where the Lightning node is.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-to-lightning
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/component: api}
+  policyTypes: [Egress]
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: engine
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/component: engine}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/component: api}
+      ports: [{port: 9090}]
+  egress:
+    # The provider and the price venues change their addresses, so the rule is HTTPS to the public Internet:
+    # no pod, no service, no host of a private network and no metadata service.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+        - ipBlock:
+            cidr: 2000::/3
+      ports: [{port: 443}]

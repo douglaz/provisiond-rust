@@ -1,0 +1,10 @@
+# Optional: each good dump is copied to a second volume, for example one of another machine. The claim
+# `dumps-copy` is the operator's. The copy is not encrypted here.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target: {kind: CronJob, name: dump}
+    patch: |-
+      - {op: add, path: /spec/jobTemplate/spec/template/spec/containers/0/env/-, value: {name: DUMP_COPY, value: /copy}}
+      - {op: add, path: /spec/jobTemplate/spec/template/spec/containers/0/volumeMounts/-, value: {name: copy, mountPath: /copy}}
+      - {op: add, path: /spec/jobTemplate/spec/template/spec/volumes/-, value: {name: copy, persistentVolumeClaim: {claimName: dumps-copy}}}

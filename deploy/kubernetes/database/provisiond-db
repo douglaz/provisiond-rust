@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# What the database image does. docs/kubernetes.md says when an operator calls which one.
+set -euo pipefail
+umask 077
+
+share=/share/provisiond
+primary=/data/primary standby=/data/standby
+secret() { cat "$CREDENTIALS_DIRECTORY/$1"; }
+fail() {
+  printf '{"event":"alarm","component":"database","message":"%s","operator_action_required":true}\n' "$1" >&2
+  exit 1
+}
+server() { # DIRECTORY PORT ADDRESSES
+  exec postgres -D "$1" -p "$2" -c listen_addresses="$3" \
+    -c config_file=$share/postgresql.conf -c hba_file=$share/pg_hba.conf
+}
+# A volume with something in it that is no finished database is never written over.
+unused() { # FOLDER
+  rm -rf "$1/new"
+  [ -z "$(ls -A -I 'aside-*' "$1")" ] || fail "$1 holds files and no database: look at them before anything else"
+}
+
+newest() { # FOLDER: the names sort by time, and only the newest dumps stay
+  printf '%s\n' "$1"/*.dump | sort -r | tail -n "+$((DUMP_KEEP + 1))" | while read -r old; do rm -f "$old"; done
+}
+
+case "${1-}" in
+primary) # the server that the components use
+  if [ ! -s $primary/pgdata/PG_VERSION ]; then
+    unused $primary
+    initdb -D $primary/new -U administrator --auth=reject --no-locale --encoding=UTF8 --data-checksums
+    # The standby logs in before there is one commit, so its role cannot wait for a commit.
+    printf "CREATE ROLE replicator LOGIN REPLICATION PASSWORD '%s';\n" "$(secret replicator-password)" |
+      postgres --single -D $primary/new postgres >/dev/null
+    mv $primary/new $primary/pgdata
+  fi
+  server $primary/pgdata 5432 '*'
+  ;;
+standby) # STO-7: the designated synchronous standby, over the loopback interface of the same pod
+  printf '127.0.0.1:5432:*:replicator:%s\n' "$(secret replicator-password)" >/run/postgresql/replicator
+  until pg_isready -q -h 127.0.0.1 -p 5432; do sleep 1; done
+  source="host=127.0.0.1 port=5432 user=replicator passfile=/run/postgresql/replicator"
+  if [ ! -s $standby/pgdata/PG_VERSION ]; then
+    unused $standby
+    pg_basebackup -d "$source" -D $standby/new -X stream --checkpoint=fast --no-password
+    pg_verifybackup --quiet $standby/new
+    touch $standby/new/standby.signal
+    printf "primary_conninfo = '%s application_name=provisiond_sync'\n" "$source" >$standby/new/postgresql.auto.conf
+    mv $standby/new $standby/pgdata
+  fi
+  server $standby/pgdata 5433 127.0.0.1
+  ;;
+wait) # until the primary answers: a new pod's network policy can be a moment behind it
+  for _ in $(seq 120); do
+    ! pg_isready -q -t 1 -h database -p 5432 || exit 0
+    sleep 1
+  done
+  fail 'the database did not answer for two minutes'
+  ;;
+setup) # the roles with the passwords of the mounted secrets, and what a migration needs; it can be repeated
+  psql -Xq -v ON_ERROR_STOP=1 <<SQL
+SELECT format('CREATE ROLE %s', role) FROM unnest('{app,migrator,dumper}'::text[]) role
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = role) \gexec
+\set replicator \`cat "$CREDENTIALS_DIRECTORY/replicator-password"\`
+\set app \`cat "$CREDENTIALS_DIRECTORY/app-password"\`
+\set migrator \`cat "$CREDENTIALS_DIRECTORY/migrator-password"\`
+\set dumper \`cat "$CREDENTIALS_DIRECTORY/dumper-password"\`
+ALTER ROLE replicator PASSWORD :'replicator';
+ALTER ROLE app PASSWORD :'app';
+ALTER ROLE migrator LOGIN PASSWORD :'migrator';
+ALTER ROLE dumper LOGIN PASSWORD :'dumper';
+GRANT pg_read_all_data TO dumper;
+SELECT to_regnamespace('store_guard') IS NULL AS fresh \gset
+\if :fresh
+BEGIN;
+\i $share/privileges.sql
+COMMIT;
+\endif
+SQL
+  ;;
+app-off) # STO-13: no migration while the application can log in
+  psql -Xq -v ON_ERROR_STOP=1 -c 'ALTER ROLE app NOLOGIN'
+  ;;
+app-on)
+  psql -Xq -v ON_ERROR_STOP=1 -c 'ALTER ROLE app LOGIN'
+  ;;
+dump) # one dump, checked after it is written; the state of the dumps is one small file for the status page
+  cd /dumps
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  last=$(cat last-good 2>/dev/null || true)
+  state() { # FAILED_SINCE
+    local good=null
+    [ -z "$last" ] || good="\"$last\""
+    printf '{"last_good":%s,"failed_since":%s}\n' "$good" "$1" >status/new
+    chmod 644 status/new
+    mv status/new status/dump.json
+  }
+  bad() {
+    rm -f files/part
+    [ -s failed-since ] || printf '%s' "$now" >failed-since
+    state "\"$(cat failed-since)\""
+    fail "the dump failed: $1"
+  }
+  tries=0
+  mkdir -p files status
+  # The kubelet makes this folder if the API starts before the first dump, and then it is open already.
+  chmod 755 status 2>/dev/null || true
+  rm -f files/part
+  until pg_isready -q -t 1 -h "$DUMP_HOST" || [ $((tries += 1)) -gt 60 ]; do sleep 1; done
+  printf '*:5432:*:dumper:%s\n' "$(secret dumper-password)" >/tmp/password
+  pg_dump -d "host=$DUMP_HOST user=dumper dbname=postgres passfile=/tmp/password" -Fc -f files/part || bad 'pg_dump ended with an error'
+  pg_restore --list files/part >/tmp/list || bad 'pg_restore cannot read it'
+  grep -q 'TABLE DATA provisiond ledger_entries ' /tmp/list || bad 'the ledger is not in it'
+  size=$(stat -c %s files/part)
+  [ "$size" -ge "$DUMP_FLOOR_BYTES" ] || bad "it has $size bytes, below the floor of $DUMP_FLOOR_BYTES"
+  sync files/part
+  mv files/part "files/$now.dump"
+  printf '%s' "$now" >last-good
+  rm -f failed-since
+  last=$now
+  state null
+  newest files
+  if [ -n "${DUMP_COPY-}" ]; then
+    # The dump here is good, whatever happens there: a copy that fails is a failed job and no lost dump.
+    if ! { cp "files/$now.dump" "$DUMP_COPY/part" && cmp "files/$now.dump" "$DUMP_COPY/part" &&
+      mv "$DUMP_COPY/part" "$DUMP_COPY/$now.dump"; }; then
+      bad 'the copy to the second volume'
+    fi
+    newest "$DUMP_COPY"
+  fi
+  printf '{"event":"dump_complete","file":"%s.dump","bytes":%s}\n' "$now" "$size"
+  ;;
+prune) # NUMBER: keep the newest dumps of that number and delete the older ones
+  DUMP_KEEP=$2
+  newest /dumps/files
+  ls /dumps/files
+  ;;
+restore) # FILE: one dump into a database that has no table of the service yet
+  [ -r "${2-}" ] || fail 'name one file below /dumps/files'
+  found=$(psql -XAtq -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_tables WHERE schemaname='provisiond'")
+  [ "$found" = 0 ] || fail 'this database has tables of the service: set it aside first'
+  pg_restore --clean --if-exists --exit-on-error --single-transaction -d postgres "$2"
+  psql -XAtq -v ON_ERROR_STOP=1 -c "ANALYZE" -c "SELECT 'restored: schema '||max(version)||', '||
+    (SELECT count(*) FROM provisiond.ledger_entries)||' ledger entries, the last of '||
+    COALESCE((SELECT max(created_at)::text FROM provisiond.ledger_entries),'no day') FROM provisiond.schema_migrations"
+  ;;
+set-aside) # both servers' files go to a folder beside them; run it only while the database is stopped
+  now=$(date -u +%Y%m%dT%H%M%SZ)
+  for folder in $primary $standby; do
+    [ ! -e "$folder/pgdata" ] || mv "$folder/pgdata" "$folder/aside-$now"
+  done
+  echo "{\"event\":\"database_set_aside\",\"folder\":\"aside-$now\"}"
+  ;;
+*)
+  echo 'usage: provisiond-db primary|standby|wait|setup|app-off|app-on|dump|prune NUMBER|restore FILE|set-aside' >&2
+  exit 2
+  ;;
+esac

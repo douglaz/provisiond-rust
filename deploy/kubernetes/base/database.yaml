@@ -1,0 +1,109 @@
+# STO-7, D-191: the primary and its synchronous standby are two containers of one pod, each with a volume of
+# its own. The standby follows over the loopback interface, so its name, role and address are the same after
+# every restart. docs/kubernetes.md says what this pair protects from, and what not.
+apiVersion: v1
+kind: Service
+metadata:
+  name: database
+spec:
+  selector: {app.kubernetes.io/component: database}
+  # The API and the engine check the servers themselves; a standby that starts must not hide the primary.
+  publishNotReadyAddresses: true
+  ports: [{name: postgres, port: 5432, targetPort: 5432}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: database
+  labels: {app.kubernetes.io/component: database}
+spec:
+  serviceName: database
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/component: database}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/component: database}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10002
+        runAsGroup: 10002
+        fsGroup: 10002
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: primary
+          image: provisiond-database
+          command: [/bin/provisiond-db, primary]
+          env: [{name: CREDENTIALS_DIRECTORY, value: /credentials}]
+          ports: [{name: postgres, containerPort: 5432}]
+          securityContext: &container
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 100m, memory: 768Mi}
+            limits: {cpu: "2", memory: 768Mi}
+          readinessProbe:
+            exec: {command: [/bin/pg_isready, -q, -h, 127.0.0.1, -p, "5432"]}
+            periodSeconds: 5
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: primary, mountPath: /data/primary}
+            - {name: primary-run, mountPath: /run/postgresql}
+            - {name: primary-tmp, mountPath: /tmp}
+            - {name: passwords, mountPath: /credentials, readOnly: true}
+            # Only a restore reads here.
+            - {name: dumps, mountPath: /dumps, readOnly: true}
+        - name: standby
+          image: provisiond-database
+          command: [/bin/provisiond-db, standby]
+          env: [{name: CREDENTIALS_DIRECTORY, value: /credentials}]
+          securityContext: *container
+          resources:
+            requests: {cpu: 50m, memory: 768Mi}
+            limits: {cpu: "2", memory: 768Mi}
+          readinessProbe:
+            exec: {command: [/bin/pg_isready, -q, -h, 127.0.0.1, -p, "5433"]}
+            periodSeconds: 5
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: standby, mountPath: /data/standby}
+            - {name: standby-run, mountPath: /run/postgresql}
+            - {name: standby-tmp, mountPath: /tmp}
+            - {name: replicator, mountPath: /credentials, readOnly: true}
+      volumes:
+        - {name: primary-run, emptyDir: {medium: Memory, sizeLimit: 1Mi}}
+        - {name: standby-run, emptyDir: {medium: Memory, sizeLimit: 1Mi}}
+        - {name: primary-tmp, emptyDir: {sizeLimit: 256Mi}}
+        - {name: standby-tmp, emptyDir: {sizeLimit: 256Mi}}
+        - {name: dumps, persistentVolumeClaim: {claimName: dumps}}
+        - name: passwords
+          secret: {secretName: database-passwords, defaultMode: 0440}
+        - name: replicator
+          secret:
+            secretName: database-passwords
+            defaultMode: 0440
+            items: [{key: replicator-password, path: replicator-password}]
+  volumeClaimTemplates:
+    - metadata: {name: primary}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 10Gi}}
+    - metadata: {name: standby}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 10Gi}}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dumps
+  labels: {app.kubernetes.io/component: database}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 10Gi}}

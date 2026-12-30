@@ -9492,3 +9492,73 @@ age”. When a create recorded temporary keys, the implementation preserves the 
 ownership evidence through the machine's life and the retention window after
 deletion. The ordinary operation view and idempotency horizon still expire on time.
 This departure ends when key ownership survives independently of the operation row.
+
+### D-191. A package for one node, with both database servers in one pod
+
+`deploy/kubernetes/` runs the service on one Kubernetes node ([how](kubernetes.md)). The specification's supported deployment has "one
+PostgreSQL primary and one designated synchronous physical standby in separate failure domains", and STO-54 asks for "continuous WAL archiving".
+This package has neither.
+
+- **The pair.** Both servers are containers of one pod. The standby follows over the loopback interface, so its name, role and address are true
+  after every restart, although pod addresses change. Two pods would need an address that Kubernetes does not promise, or a weaker check.
+  Each server has a volume of its own. This protects from damage to the files of one server. It does not protect from the loss of the disks or of the node, which hold both.
+  `synchronous_commit`, the check of the standby and the 250 ms checkout bound are unchanged.
+- **Dumps in the place of WAL archiving.** Six checked dumps a day, and a nightly encrypted copy of the volumes off the host, which is not part of the package. The recovery point is up to four
+  hours for the database alone, and up to a day for the disks.
+- **Encryption at rest.** STO-15 says that the database volume "MUST be encrypted at rest". The package cannot see what is under a volume, so it does not check. The document makes it a condition of the first deployment, or the operator
+  accepts the risk in writing. The same holds for the cluster's store of Secrets.
+- **One of each.** `Recreate` ends the old pod before an update starts the new one. When a person deletes a pod, Kubernetes starts its successor while the old one
+  still stops, for at most five seconds. The lifetime lock (OPS-47) decides that case: the new engine waits up to 20 seconds for it.
+- **Process 1.** The programs have no signal handler, and the kernel does not deliver a default signal to process 1. The pods share one process namespace, so
+  the request to stop ends the program at once. That is the crash every component is built for.
+- **Images.** Nix builds them from the locked sources, so one commit has one digest. The service's image has no shell. The build that speaks to the stand-in provider has another name, and only the
+  test's own folder uses it.
+
+The departures are for the internal test (D-192) only. They end when a second host carries the standby, the WAL is archived outside the first, and the disks of both are encrypted.
+
+### D-192. The profile `internal-test`
+
+OVR-20 says: "It starts only on the operator's recorded go-ahead, given after its gate below is met and its admission record reviewed", and allows one machine and no customer before every conformance item
+is demonstrated. The internal test comes before that, with invited customers and a few machines. `PROVISIOND_PROFILE=internal-test` is the one value for it, and it is as
+narrow as it can be. A process with it starts only if:
+
+- every provider account is a real one of the kind `hetzner_cloud` with both caps, and there is at least one;
+- the API takes enrolments by invitation, and its one rail is the Lightning-only rail on mainnet;
+- the build has no test hooks.
+
+A simulator of any kind is refused. The loss is bounded by the two caps of the account, the holdings cap of the rail and the invitations given. No conformance item is met by this profile, and the open ones stay open in the [launch gate](launch-gate.md).
+The departure ends with the internal test, or when OVR-20's gate is met.
+
+### D-193. A status page for the open alarms
+
+Nothing in a small cluster reads log lines, and OVR-18 wants an alarm to reach somebody. The alarm lines stay as they are. In addition the API and the engine each serve one page on a port
+of its own, if `PROVISIOND_STATUS_LISTEN` is set. The API's page has the engine's in it. A monitor reads one address.
+
+- **An alarm is listed while its condition lasts.** The stored episodes come from the database. Conditions that exist in one process only, such as a Lightning node that is away, are held in that process until they are over. A
+  monitor that misses a poll loses nothing.
+- **What cannot be read makes the page unhealthy.** `unreadable` names the part. The page answers without the database, the Lightning node or the engine.
+- **It names kinds, counts and times.** No subject is on it, so it needs no login. A network policy lets only the node reach it.
+- **The engine's round** is a resolution sweep that ended without an error. A dump and an engine round that are late are alarms of the page itself, because a stopped part raises none.
+
+### D-194. An invoice that the Lightning node forgot
+
+Before this, a deposit whose invoice LND did not know kept one of the 32 watch slots until a person freed it, so 32 of them ended all deposits. D-172 keeps a watch "until LND confirms
+settlement or cancellation". The API now also ends it when LND has said "not found", and nothing else, for 24 hours after the invoice's expiry.
+
+- Only time between two such answers that are at most a minute apart counts. While the node or the API is down, the count stands still. Any other answer starts it again. So does a restart of the API, because the count is in memory:
+  the release then comes later, never earlier, and needs no new column.
+- A node that is restored late, or that runs with the wrong data for a while, therefore loses no payment.
+- `lightning_invoice_not_found` is raised at the first such answer, and `lightning_invoice_released` at the release. The second stays until a person has looked and removes it. A payment that is
+  found later is [credited by the usual path](lightning.md#an-invoice-that-the-node-forgot).
+- **The replay of a recovery** (D-175) passes over an invoice that LND does not know, with the first alarm, and no longer keeps the API down for it. STO-54(3) requires that "both rails are replayed": every answer that the node can give is applied before the first request, and the open deposit is
+  asked about again from then on.
+
+This ends D-172's rule for this one case. Its other cases stand.
+
+### D-195. The last forwarded address
+
+D-176 took the rightmost address that is not a trusted proxy. In a cluster the trusted range has to be the pod range, because the proxy's address changes. A caller inside that range was then skipped, and the entry before it, which that
+caller had written, was believed. The API now believes the last entry only. The trusted peer itself wrote it.
+
+One proxy is supported, and it must append or replace the header with the address that it saw. A chain of two would charge the inner proxy's address: too strict, never too loose. The network policy that lets nobody but the proxy reach the port is
+the other half ([why both](kubernetes.md#who-reaches-what)).

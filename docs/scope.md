@@ -71,6 +71,17 @@ which the specification does not let anyone sell before a live test of the provi
 machine at half of the allowance instead, by a recorded departure. Rescue, install, resize, power and
 reverse DNS are not built for it. [D-151 to D-154](decisions.md#d-151-a-driver-for-hetzner-cloud).
 
+### The internal-test profile
+
+`PROVISIOND_PROFILE` has two values. `local-simulator` is everything above. `internal-test` is for one deployment: an internal test with real machines, real satoshis
+and a few invited customers. It starts only with real `hetzner_cloud` accounts that have both caps, enrolment by invitation and the Lightning-only rail on mainnet, and it refuses every
+simulator ([D-192](decisions.md#d-192-the-profile-internal-test)). The [cluster package](kubernetes.md) uses it.
+
+It is a test, and no claim of conformance. The items of the [launch gate](launch-gate.md) and the [open items](open-items.md) stay open. Both database servers are on one node, and what is lost with its disks is up
+to a day ([D-191](decisions.md#d-191-a-package-for-one-node-with-both-database-servers-in-one-pod)). The package ran in a virtual machine against stand-ins only. The profile itself has never run against the real provider.
+
+### After a start
+
 After every start the engine begins its first resolution sweep and one pass per provider account at
 once, each in a loop of its own so that none waits for another account's provider. It claims no
 create on an account until a complete pass of its own has run there

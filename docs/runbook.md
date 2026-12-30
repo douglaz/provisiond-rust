@@ -246,6 +246,8 @@ engine stopped. Check the unit before anything else.
 
 ## Replace a refused provider credential
 
+In the [cluster package](kubernetes.md), follow [its own page](provider-token.md) instead.
+
 After one authentication refusal the engine sends nothing more with that credential, on any account
 that uses it, and records each of those accounts `credentials_rejected` (PRV-41). Once that is
 recorded, restarting does not try the credential again. If the engine exits before the record commits,
@@ -560,6 +562,21 @@ The engine also writes one line with no episode when the store itself waits: "Th
 request with the same idempotency key gets the first answer. Restore the standby as in [recovery.md](recovery.md). Do not remove it
 from `synchronous_standby_names` to make the writes go on.
 
+### The status page
+
+With `PROVISIOND_STATUS_LISTEN=ADDRESS:PORT` the API and the engine each serve `GET /status` there: the open alarms as JSON, by kind, with
+their count and the time of the oldest. It needs no login and names nobody. Keep it on a private address. [Its fields](kubernetes.md#the-status-page),
+[why](decisions.md#d-193-a-status-page-for-the-open-alarms).
+
+- `PROVISIOND_STATUS_ENGINE=HOST:PORT` is where the API finds the engine's page.
+- `PROVISIOND_STATUS_DUMP=FILE` is the state of the database dumps, `{"last_good": TIME, "failed_since": TIME}`.
+- `PROVISIOND_STATUS_TEST_ALARM=FILE` is where `api --test-alarm SECONDS` raises a test alarm, which ends by itself.
+
+The API with a page needs all three, and does not start without them.
+
+Four kinds are on this page only: `engine_round_late` (no resolution sweep without an error for 5 minutes: look at the engine), `dump_late` and `dump_failed` (look at the last dump), and `test_alarm`.
+`standby_not_confirming`, `commit_observer_lost` and `database_checkout_failing` are the store's own conditions: look at the two database servers first.
+
 ## Metering cadence
 
 The engine charges each machine once every `meter_seconds` of its provider account's descriptor
@@ -673,11 +690,12 @@ request must reach the API within five seconds. Bodies have an 8 KiB limit. Auth
 creation accepts up to 2 MiB. Replies have a five-second write deadline.
 
 Set `PROVISIOND_TRUSTED_PROXIES` to comma-separated CIDRs or `none`. Mainnet and non-loopback
-customer binds require an explicit value. The operator listener remains loopback. Each trusted
+customer binds require an explicit value. The operator listener remains loopback. The trusted
 proxy must append its observed upstream address to `X-Forwarded-For`. Trust only the proxy's own
 addresses. Use network rules to let only the HTTPS proxy reach the cleartext customer API port.
-Keep other workloads and translated peers outside the trusted ranges. The API uses the rightmost
-nontrusted address for a trusted peer and refuses a chain with no usable address. Direct peers'
+Keep other workloads and translated peers outside the trusted ranges, or shut them out of the port as
+the [cluster package](kubernetes.md#who-reaches-what) does. The API uses the last entry for a trusted
+peer and refuses a request without a usable one ([D-195](decisions.md#d-195-the-last-forwarded-address)). Direct peers'
 forwarding headers are ignored. Source limits group IPv6 callers by /64. Each listener applies
 source limits before credential lookup and keeps source counters apart from principal counters.
 Each source table holds 4,096 counters and replaces the oldest when full. Tenants sharing a

@@ -1,0 +1,20 @@
+# The API answers browsers from every origin by itself, so nothing here adds a CORS header.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api
+  annotations:
+    cert-manager.io/cluster-issuer: from-the-overlay
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts: [from-the-overlay]
+      secretName: api-tls
+  rules:
+    - host: from-the-overlay
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: api, port: {name: http}}}

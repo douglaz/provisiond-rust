@@ -1,0 +1,8 @@
+# Every container of this package asks for as much memory as it may use. Where a node gives swap to pods at all
+# (`LimitedSwap`), such a container gets none, so no token and no macaroon is written to a disk that way.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: provisiond
+  labels:
+    pod-security.kubernetes.io/enforce: restricted

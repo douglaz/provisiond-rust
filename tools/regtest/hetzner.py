@@ -86,7 +86,7 @@ class Cloud:
         `locked`: {server: how many deletions are refused}; `blocked`, `hidden` (in no list): {server: bool};
         `included_traffic`: {server: bytes}; `prices`: {type: [net of an hour, net of a month]};
         `keep_addresses`: a server's addresses outlive it; `elsewhere`: the token is one of another project, which is empty;
-        `refuse_token`, `delete_seconds`, `boot_seconds`, `budget`;
+        `token`: the one that is accepted from now on; `refuse_token`, `delete_seconds`, `boot_seconds`, `budget`;
         `faults`: requests to spoil, each {method, path (its start), kind, times}, where kind is `lose` (do it, then
         close without a reply), `hold` (do it, wait for `release`, then close without a reply, or answer if
         `answer` is set), `slow` (wait `seconds` first) or `status` (do nothing and answer `status`)."""
@@ -101,7 +101,7 @@ class Cloud:
         if change.pop('release', False):
             self.released.set()
         for name, value in change.items():
-            assert name in ('refuse_token', 'keep_addresses', 'elsewhere', 'delete_seconds', 'boot_seconds', 'budget'), name
+            assert name in ('token', 'refuse_token', 'keep_addresses', 'elsewhere', 'delete_seconds', 'boot_seconds', 'budget'), name
             setattr(self, name, value)
 
     def inspect(self):
