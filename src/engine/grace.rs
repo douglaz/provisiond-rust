@@ -30,7 +30,7 @@ pub(super) struct Grace {
     pub revive_at: Option<DateTime<Utc>>,
     poweron_at: Option<DateTime<Utc>>,
     watched_at: DateTime<Utc>,
-    /// No deletion of the machine is decided or running, so a revival can still go on.
+    /// No deletion of the machine is decided or running and its tenant is not suspended, so a revival can still go on.
     free: bool,
     due: bool,
     now: DateTime<Utc>,
@@ -51,7 +51,8 @@ impl Transaction {
                 "SELECT g.id::text,g.charge_until::text,g.settled_at IS NOT NULL,g.patience_seconds,
                     g.shutdown_at::text,g.off_at IS NOT NULL,g.revive_at::text,g.poweron_at::text,g.watched_at::text,
                     m.destroy_committed IS NULL AND NOT EXISTS(SELECT 1 FROM provisiond.operations o
-                        WHERE o.machine_id=m.id AND o.kind='delete' AND o.status='running'),
+                        WHERE o.machine_id=m.id AND o.kind='delete' AND o.status='running')
+                      AND NOT EXISTS(SELECT 1 FROM provisiond.tenants t WHERE t.id=m.tenant_id AND t.status='suspended'),
                     COALESCE(g.step_at<=transaction_timestamp(),
                         m.state<>'stopped' AND m.state_observed_at>g.off_at,false),
                     transaction_timestamp()::text
@@ -195,6 +196,7 @@ impl Transaction {
         tenant: &str,
         call: TimeDelta,
         check_age: i64,
+        ceiling: DateTime<Utc>,
     ) -> Result<Option<Step>> {
         ensure!(self.engine_fenced, "a grace requires a generation fence");
         ledger::serialize(self, &[tenant]).await?;
@@ -202,8 +204,9 @@ impl Transaction {
             return Ok(None);
         };
         let now = grace.now;
-        if !grace.settled && now >= grace.charge_until {
-            // The server did not go off in the stated time. Nobody pays for it any longer.
+        if !grace.settled && now.min(ceiling) >= grace.charge_until {
+            // The server did not go off in the stated time. Nobody pays for it any longer. LDG-38: a reading that began
+            // before that time and is not written yet can still show that it was gone earlier, so it is written first.
             let stop = grace.charge_until;
             self.settle_grace(&grace, machine, tenant, stop).await?;
             grace.settled = true;
@@ -451,13 +454,17 @@ impl Engine {
                 .as_i64()
                 .context("call_seconds")?,
         );
+        let ceiling = self.meter_ceiling(machine);
         // LDG-38/74: from before the reading until it is written, no tick charges past it.
         let _exit_read = self.begin_exit_read(machine);
         let (id, owner) = (machine.to_owned(), tenant.to_owned());
         let step = self
             .transaction(component, move |tx| {
                 let (machine, tenant) = (id.clone(), owner.clone());
-                Box::pin(async move { tx.step_grace(&machine, &tenant, call, check_age).await })
+                Box::pin(async move {
+                    tx.step_grace(&machine, &tenant, call, check_age, ceiling)
+                        .await
+                })
             })
             .await?;
         let Some(step) = step else {

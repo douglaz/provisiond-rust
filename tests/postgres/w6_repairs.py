@@ -177,7 +177,7 @@ def operator_ceilings(w,path,body):
     has spent both of operator-a's resolutions; `path` names one more."""
     from w6 import create,operator
     limits=dict(PARAMETERS,operator_resolution_limit=2,operator_retry_limit=1,operator_keep_limit=1,
-                operator_account_status_limit=1,operator_billing_limit=1,ceiling_seconds=86400)
+                operator_account_status_limit=1,operator_billing_limit=1,operator_suspension_limit=1,ceiling_seconds=86400)
     w.restart_api(limits)
     observed=w.h.sql("SELECT provisiond.wire_time(clock_timestamp())")
     _,_,machine=create(w,'operator-ceilings')
@@ -185,16 +185,20 @@ def operator_ceilings(w,path,body):
     ids=[w.h.sql(f"INSERT INTO provisiond.episodes(machine_id,key,reasons,state) VALUES('{machine}','ceiling-{n}','[\"exhausted\"]','stalled') RETURNING id").splitlines()[0] for n in range(4)]
     billing=lambda n:dict(kind='payment',currency='USD',amount_minor=1,provider_ref=f'ceiling-{n}',billing_period=None,occurred_at=observed,voids_row_id=None,operator_ref='ceiling')
     status=lambda n:dict(status='healthy',observed_at=observed,operator_ref=f'ceiling-{n}')
-    calls={'operator_retries':[(f'/v1/episodes/{i}/actions/retry',dict(reason='ceiling')) for i in ids[:2]],
+    # The machine's own tenant is not one of them: it stays as the following cases need it.
+    tenants=[w.enrol()['tenant_id'] for _ in range(2)]
+    calls={'operator_suspensions':[(f'/v1/tenants/{t}/actions/suspend',dict(acknowledge_destruction=True,reason='ceiling')) for t in tenants],
+           'operator_retries':[(f'/v1/episodes/{i}/actions/retry',dict(reason='ceiling')) for i in ids[:2]],
            'operator_keeps':[(f'/v1/episodes/{i}/actions/keep',dict(operator_ref='ceiling')) for i in ids[2:]],
            'operator_account_statuses':[('/v1/provider-accounts/sim-a/actions/record-status',status(n)) for n in (1,2)],
            'operator_billing_records':[('/v1/provider-accounts/sim-a/actions/record-billing',billing(n)) for n in (1,2)]}
-    tables=('operations','episodes','provider_account_status','provider_billing','idempotency_records','ceiling_counters')
+    tables=('operations','episodes','tenants','provider_account_status','provider_billing','idempotency_records','ceiling_counters')
     state=lambda:{t:w.h.sql(f'SELECT md5(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text)::text) FROM provisiond.{t} t') for t in tables}
     for ceiling,((first,sent),(second,again)) in calls.items():
-        reply=operator(w,first,sent,ceiling+'-first')
+        accepted=202 if ceiling=='operator_suspensions' else 200
+        reply=operator(w,first,sent,ceiling+'-first',status=accepted)
         before=state()
-        assert operator(w,first,sent,ceiling+'-first')==reply,'a replay spends nothing'
+        assert operator(w,first,sent,ceiling+'-first',status=accepted)==reply,'a replay spends nothing'
         refusal=operator(w,second,again,ceiling+'-second',status=429)['error']
         assert refusal['kind']=='ceiling_exceeded' and refusal['details'].pop('retry_after_ms')>0
         assert refusal['details']==dict(ceiling=ceiling,limit=1,interval_seconds=86400),refusal
@@ -206,7 +210,7 @@ def operator_ceilings(w,path,body):
     started=w.events('api','operator_ceiling_override')
     assert [(e['principal'],e['incident'],e['open']) for e in started]==[(principal,'incident-7',True)],started
     for ceiling,(_,(target,sent)) in calls.items():
-        operator(w,target,sent,ceiling+'-second')
+        operator(w,target,sent,ceiling+'-second',status=202 if ceiling=='operator_suspensions' else 200)
         event=[e for e in w.events('api','operator_decision') if e['outcome']=='acknowledged'][-1]
         limit=2 if ceiling=='operator_resolutions' else 1
         assert event['ceiling_override']==dict(incident='incident-7',ceiling=ceiling,limit=limit,used=limit+1),event

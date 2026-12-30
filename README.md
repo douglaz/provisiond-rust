@@ -106,6 +106,7 @@ root on [memory-backed storage](docs/testing.md#where-the-harness-root-lives).
   The limits leave out traffic over the allowance and later price rises
 - [Release](docs/release.md): install or upgrade offline, step by step
 - [Operator runbook](docs/runbook.md): stop orders, resolve operations, record billing, answer alarms
+- [Abuse notices](docs/abuse.md): from an address to a customer, and every machine of that customer deleted
 - [Recovery](docs/recovery.md): promotion, restore and connection-exhaustion procedures
 
 **Test it**

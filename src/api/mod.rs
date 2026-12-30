@@ -14,6 +14,7 @@ mod operator;
 mod pacing;
 mod routes;
 mod selection;
+mod suspension;
 use crate::{
     engine::{CreateRequest, DeleteRequest, Enqueue, EpisodeAction, Queue},
     http::{self, Request},

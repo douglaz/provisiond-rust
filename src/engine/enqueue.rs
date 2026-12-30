@@ -50,6 +50,14 @@ pub trait Enqueue: Send + Sync {
         tx: &'a mut Transaction,
         action: &'a EpisodeAction<'a>,
     ) -> BoxFuture<'a, Result<()>>;
+    /// WIR-39: enqueues the suspension of a tenant that this transaction suspended. Returns the operation's id.
+    fn suspend<'a>(
+        &self,
+        tx: &'a mut Transaction,
+        tenant: &'a str,
+        correlation: &'a str,
+        body: &'a Value,
+    ) -> BoxFuture<'a, Result<String>>;
     /// API-63: records one account's status. `before` is the status this call found.
     fn account_status<'a>(
         &self,
@@ -89,6 +97,15 @@ impl Enqueue for Queue {
         action: &'a EpisodeAction<'a>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(tx.episode_action(action))
+    }
+    fn suspend<'a>(
+        &self,
+        tx: &'a mut Transaction,
+        tenant: &'a str,
+        correlation: &'a str,
+        body: &'a Value,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(tx.admit_suspension(tenant, correlation, body))
     }
     fn account_status<'a>(
         &self,

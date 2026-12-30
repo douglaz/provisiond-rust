@@ -273,6 +273,9 @@ pub fn hetzner_offers(config: &Value) -> Result<Vec<HetznerOffer>> {
     Ok(offers)
 }
 
+/// The currencies that the provider bills an account in, each with 100 cents.
+pub const HETZNER_CURRENCIES: [&str; 2] = ["EUR", "USD"];
+
 /// The most hours in a month.
 pub const MONTH_HOURS: u16 = 744;
 
@@ -341,12 +344,14 @@ fn hetzner_declaration(account: &str, config: &Value) -> Result<Map<String, Valu
         "a Hetzner account must state project_marker, the name of an SSH key in its project"
     );
     ensure!(
-        config["currency"] == "EUR"
+        config["currency"]
+            .as_str()
+            .is_some_and(|code| HETZNER_CURRENCIES.contains(&code))
             && matches!(config["price_basis"].as_str(), Some("net" | "gross"))
             && config["traffic_unread_seconds"]
                 .as_u64()
                 .is_some_and(|n| n > 0 && n <= i32::MAX as u64),
-        "a Hetzner account must state currency EUR, price_basis and traffic_unread_seconds"
+        "a Hetzner account must state currency EUR or USD, price_basis and traffic_unread_seconds"
     );
     let allow_orders = config["allow_orders"]
         .as_bool()

@@ -1,11 +1,15 @@
 //! D-151, PRV-44/47: the Hetzner Cloud client. It buys by the hour on the account's later invoice, finds
 //! its machines by a label that carries the operation, and never keeps what the provider writes in an error.
+pub(in crate::engine) mod check;
 mod credential;
 #[cfg(test)]
 mod tests;
 use crate::{
     http,
-    terms::{HetznerOffer, MONTH_HOURS, decimal_id, hetzner_offers, traffic_headroom_percent},
+    terms::{
+        HETZNER_CURRENCIES, HetznerOffer, MONTH_HOURS, decimal_id, hetzner_offers,
+        traffic_headroom_percent,
+    },
     wire,
 };
 use k256::elliptic_curve::zeroize::Zeroizing;
@@ -29,7 +33,7 @@ type Observer = Box<dyn Fn(Value) + Send + Sync>;
 const LABEL: &str = "provisiond_operation";
 /// The one host that is given the token (D-151).
 const ORIGIN: &str = "https://api.hetzner.cloud";
-/// Provider prices have more digits than money needs. They are added in 10^-8 of a euro: with that, and an
+/// Provider prices have more digits than money needs. They are added in 10^-8 of a euro or a dollar: with that, and an
 /// hour of at most `DEAREST_HOUR`, each price keeps its runway within 64 bits at every rate that a venue can
 /// give and at every margin and haircut (LDG-33).
 const PRICE_SCALE: u32 = 8;
@@ -39,13 +43,17 @@ const PAGES: u64 = 40;
 /// Below this many requests left in the hour no create begins, so that reads and deletes can go on.
 const RESERVED_REQUESTS: u64 = 300;
 
-pub(in crate::engine) struct Client {
+/// `CHANGES` says whether this client may send anything but a GET. It is a part of the type: a `Client<false>` has none
+/// of the methods that change something, and `send` refuses every other request of it (D-205).
+pub(in crate::engine) struct Client<const CHANGES: bool = true> {
     endpoint: http::Endpoint,
     token: Zeroizing<String>,
     /// The name of the key that marks the project, and whether the token's project has it. Unknown until asked.
     marker: String,
     marked: Mutex<Option<bool>>,
     offers: Vec<HetznerOffer>,
+    /// What the account is billed in, as the operator states it.
+    currency: String,
     gross: bool,
     headroom_percent: u64,
     allow_orders: bool,
@@ -110,6 +118,8 @@ struct SshKey {
 #[derive(Deserialize)]
 struct ServerType {
     name: String,
+    #[serde(default)]
+    architecture: String,
     prices: Vec<LocationPrice>,
     locations: Vec<TypeLocation>,
 }
@@ -147,6 +157,17 @@ struct IpPrice {
 struct IpLocationPrice {
     location: String,
     price_hourly: Amount,
+}
+
+impl ServerType {
+    /// The processor as systems and images name it, which the provider does not.
+    fn processor(&self) -> Option<&'static str> {
+        match self.architecture.as_str() {
+            "x86" => Some("x86_64"),
+            "arm" => Some("aarch64"),
+            _ => None,
+        }
+    }
 }
 
 impl Server {
@@ -270,7 +291,7 @@ fn origin(descriptor: &Value, test_build: bool) -> anyhow::Result<&str> {
     stated.context("a test build asks only a stand-in on the loopback interface")
 }
 
-impl Client {
+impl<const CHANGES: bool> Client<CHANGES> {
     pub(in crate::engine) fn configured(
         descriptor: &Value,
         observer: impl Fn(Value) + Send + Sync + 'static,
@@ -291,6 +312,7 @@ impl Client {
             marker: text("project_marker")?.to_owned(),
             marked: Mutex::new(None),
             offers: hetzner_offers(descriptor)?,
+            currency: text("currency")?.to_owned(),
             gross: descriptor["price_basis"] == "gross",
             headroom_percent: traffic_headroom_percent(descriptor)?,
             allow_orders: descriptor["allow_orders"] == true,
@@ -320,6 +342,9 @@ impl Client {
         on_accepted: http::StatusObserver<'_>,
     ) -> Result<Vec<u8>> {
         let write = method != "GET";
+        if write && !CHANGES {
+            return Err(refused("unsupported", "this client only reads", false));
+        }
         let body = body.map(|body| body.to_string().into_bytes());
         let mut headers = BTreeMap::from([
             ("Host".into(), self.endpoint.authority()),
@@ -476,19 +501,29 @@ impl Client {
         if marked { Ok(()) } else { Err(unproven()) }
     }
 
-    /// PRV-13, D-151: the operator's products with today's price and stock.
-    async fn listing(&self, deadline: Instant) -> Result<Value> {
+    /// The types that the provider sells, and the prices of the addresses.
+    async fn catalogue(&self, deadline: Instant) -> Result<(Vec<ServerType>, Pricing)> {
         let types: Vec<ServerType> = self.all("server_types", "", deadline).await?;
         let mut body: Value = self.get("/pricing", deadline).await?;
         let pricing: Pricing =
             serde_json::from_value(body["pricing"].take()).map_err(|_| bad_reply(false))?;
-        if pricing.currency != "EUR" {
-            return Err(refused(
-                "provider",
-                "the Hetzner Cloud account is not billed in EUR",
-                false,
-            ));
+        // Another currency than the stated one would sell at the wrong rate and count the wrong cents.
+        if pricing.currency != self.currency {
+            let known = |code: &&str| *code == pricing.currency;
+            let billed = HETZNER_CURRENCIES.into_iter().find(known);
+            let message = format!(
+                "the Hetzner Cloud account is billed in {}, and its descriptor states {}",
+                billed.unwrap_or("another currency"),
+                self.currency
+            );
+            return Err(refused("provider", &message, false));
         }
+        Ok((types, pricing))
+    }
+
+    /// PRV-13, D-151: the operator's products with today's price and stock.
+    async fn listing(&self, deadline: Instant) -> Result<Value> {
+        let (types, pricing) = self.catalogue(deadline).await?;
         Ok(self
             .offers
             .iter()
@@ -496,10 +531,11 @@ impl Client {
                 let mut row = json!({
                     "id": offer.id, "name": offer.name, "kind": "virtual", "regions": [offer.location],
                     "recurring_price": null, "recurring_period": "hour", "setup_fee": "0",
-                    "currency": "EUR", "period_seconds": 3600,
+                    "currency": self.currency, "period_seconds": 3600,
                     "billing_unit": {"seconds": 3600, "native_floor": null},
                     "install_strategies": [], "cancellation_bound": null, "attachments": [],
                     "sellable": false, "sold_out": true,
+                    "image": offer.image, "architecture": offer.kind(&types).and_then(ServerType::processor),
                 });
                 if let Some(terms) = self.terms(offer, &types, &pricing) {
                     for (key, value) in terms.as_object().into_iter().flatten() {
@@ -518,10 +554,12 @@ impl Client {
         types: &[ServerType],
         pricing: &Pricing,
     ) -> Option<Value> {
-        let kind = types.iter().find(|kind| kind.name == offer.server_type)?;
-        kind.locations.iter().find(|place| {
-            place.name == offer.location && place.available && place.deprecation.is_none()
-        })?;
+        let kind = offer.kind(types)?;
+        offer.in_stock(kind).then_some(())?;
+        self.price(offer, kind, pricing)
+    }
+
+    fn price(&self, offer: &HetznerOffer, kind: &ServerType, pricing: &Pricing) -> Option<Value> {
         let price = kind.prices.iter().find(|p| p.location == offer.location)?;
         let units = |price: &Amount| units(if self.gross { &price.gross } else { &price.net });
         let address = |kind: &str| {
@@ -549,7 +587,9 @@ impl Client {
             "sellable": true, "sold_out": false,
         }))
     }
+}
 
+impl Client {
     /// PRV-9: register the create's key under the operation's name.
     async fn register_key(
         &self,
@@ -912,6 +952,17 @@ impl Client {
         wire::least(bad).map_err(|mut error| {
             error.0["details"]["accepted"] = json!(false);
             error
+        })
+    }
+}
+
+impl HetznerOffer {
+    fn kind<'a>(&self, types: &'a [ServerType]) -> Option<&'a ServerType> {
+        types.iter().find(|kind| kind.name == self.server_type)
+    }
+    fn in_stock(&self, kind: &ServerType) -> bool {
+        kind.locations.iter().any(|place| {
+            place.name == self.location && place.available && place.deprecation.is_none()
         })
     }
 }

@@ -38,6 +38,7 @@ impl Parameters {
             "operator_resolution_limit",
             "operator_retry_limit",
             "operator_keep_limit",
+            "operator_suspension_limit",
             "operator_account_status_limit",
             "operator_billing_limit",
             "spend_limit",
@@ -165,7 +166,7 @@ mod tests {
             "admission_validity_seconds":60,"admission_capacity":256,"source_concurrency":2,
             "rate_interval_ms":1000,"read_limit":1000,"write_limit":1000,"created_limit":100,
             "destroyed_limit":100,"operator_resolution_limit":100,"operator_retry_limit":100,
-            "operator_keep_limit":100,"operator_account_status_limit":100,"operator_billing_limit":100,
+            "operator_keep_limit":100,"operator_suspension_limit":100,"operator_account_status_limit":100,"operator_billing_limit":100,
             "spend_limit":1000000,"ceiling_seconds":3600,"retention_seconds":86400,
             "receipt_seconds":86400,"listing_age_seconds":3600,"lightning_floor_sats":1,
             "solvency_check_age_seconds":60,"onchain_floor_sats":20,"confirmation_depth":2});
@@ -221,6 +222,7 @@ mod tests {
             "operator_resolution_limit",
             "operator_retry_limit",
             "operator_keep_limit",
+            "operator_suspension_limit",
             "operator_account_status_limit",
             "operator_billing_limit",
         ];

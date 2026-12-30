@@ -13,7 +13,7 @@ import time
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).parents[2]/'tools/regtest'))
-from exchange import Exchange
+from exchange import Exchange, VENUES
 from harness import eventually
 from w4_regressions import funded
 from w4_pools import transmitted, within
@@ -1535,7 +1535,7 @@ def venues(w):
     with venue_stand_in(w) as (trades, last), fifth(w):
         w.stop_engine()
         w.stop_api()
-        configure(w, dict(sources=list(trades), staleness_seconds=5, deviation_band_bps=200, cadence_seconds=1,
+        configure(w, dict(sources=VENUES, staleness_seconds=5, deviation_band_bps=200, cadence_seconds=1,
                           currencies=dict(EUR=dict(window_seconds=3600, quorum=3, minor_scale=2, haircut_bps=100))))
         w.offer = dict(w.offer, currency='EUR')
         w.provider_control(offers={a: [w.offer] for a in ('sim-a', 'sim-b')})

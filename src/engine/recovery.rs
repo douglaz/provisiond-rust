@@ -329,8 +329,8 @@ pub async fn close(store: &Store, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// STO-54/56: a local database operator explicitly disposes a held parent. This
-/// adds no suspension enqueuer or fan-out worker to the simulator profile.
+/// STO-54/56: a local database operator explicitly disposes a held parent. The
+/// engine's pass over the suspensions leaves it alone until then (D-201).
 pub async fn parent(
     store: &Store,
     incident: &str,

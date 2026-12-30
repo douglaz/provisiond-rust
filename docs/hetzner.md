@@ -30,14 +30,15 @@ One row in `provisiond.provider_accounts` for the project. Two rows with the sam
   "project_marker": "provisiond-pilot",
   "credential_name": "hetzner",
   "allow_orders": true,
-  "currency": "EUR",
+  "currency": "USD",
   "price_basis": "net",
   "max_servers": 5,
   "max_month_cents": 3000,
   "traffic_headroom_percent": 50,
   "traffic_unread_seconds": 600,
   "offers": [
-    {"id": "small", "name": "2 cores, 4 GB, 80 GB", "server_type": "cpx22", "location": "fsn1", "image": "debian-13"}
+    {"id": "small-intel", "name": "2 Intel cores, 4 GB, 40 GB", "server_type": "cx23", "location": "nbg1", "image": "ubuntu-26.04"},
+    {"id": "small", "name": "2 cores, 4 GB, 80 GB", "server_type": "cpx22", "location": "hel1", "image": "ubuntu-26.04"}
   ],
   "margin_bps": 1000,
   "meter_seconds": 60, "call_seconds": 60, "read_seconds": 10, "visibility_seconds": 60, "resolution_seconds": 10,
@@ -49,15 +50,29 @@ One row in `provisiond.provider_accounts` for the project. Two rows with the sam
 | Setting | What it is |
 |---|---|
 | `project_marker` | The name of the SSH key that marks the project: letters, digits, `_` and `-`, at most 63 |
+| `currency` | What the provider bills the account in, `EUR` or `USD`. If the provider's API states another one, nothing is sold. The [rate feed](rate-feed-proposal.md) must price it |
 | `price_basis` | `net` if the invoice has no tax that you must bear, else `gross`. It decides the cost that prices and caps start from |
 | `max_servers` | The most servers at once. It counts those that run, those being ordered, those with an unknown outcome and those whose deletion is not confirmed |
-| `max_month_cents` | The most that a UTC month can cost, in euro cents. This month: what it cost so far and the worst case to its end. The next one: every server for the whole month |
+| `max_month_cents` | The most that a UTC month can cost, in cents of `currency`. This month: what it cost so far and the worst case to its end. The next one: every server for the whole month |
 | `traffic_headroom_percent` | The part of the provider's allowance that is not sold. A machine is deleted at the rest. 50 if it is not stated |
 | `grace_seconds` | How long a machine is kept, switched off and at your cost, after its paid time: 1 second to 30 days, and never longer than was paid for it. Without it the machine is deleted at once |
 | `traffic_unread_seconds` | After how long without a reading `traffic_counter_unread` is raised |
-| `offers` | What is sold. Price, stock and allowance come from the provider. A type that is missing, deprecated or not available there is sold out |
+| `offers` | What is sold. Price, stock, allowance and processor come from the provider. A type that is missing, deprecated or not available there is sold out |
 
-The month's cap often comes before the count: a `cpx22` with its address is €6.83 for a whole month without tax, so €30 holds four of them, not five.
+The month's cap often comes before the count. **The provider's API and price list leave the IPv4 address out: it costs $0.0010 an hour and
+$0.60 a month more.** The driver adds it, and so does this table, for servers in Helsinki in an account billed in USD without tax, as the API gave them on 2026-12-30.
+[One command](#read-the-project-before-you-sell) reads the prices of today:
+
+| Type | An hour | A whole month in the caps | $30 holds | $100 holds | A grace of 72 hours costs us |
+|---|---|---|---|---|---|
+| `cpx02` | $0.0106 | $6.74 | 4 | 14 | $0.77 |
+| `cpx12` | $0.0186 | $11.74 | 2 | 8 | $1.34 |
+| `cpx22` | $0.0322 | $20.24 | **1** | 4 | $2.32 |
+| `cx23` | $0.0114 | $7.24 | 4 | 13 | $0.83 |
+| `cax11` | $0.0122 | $7.74 | 3 | 12 | $0.88 |
+
+A whole month here is the server's monthly price and 744 hours of its address. `max_servers` can hold less. In Nuremberg and Falkenstein the `cpx` types cost more,
+`cpx22` for example $0.0378 an hour, and `cx23` and `cax11` the same. An offer in a place where its type is not in stock is sold out. **Stock changes within hours,** in each place by itself: the command shows it.
 
 **What the caps do not hold:** traffic over the allowance, and a price that the provider raises for servers that already run. When a price rises, read the new sum in the
 console and delete what is too much.
@@ -67,15 +82,27 @@ console and delete what is too much.
 the address, and a pass in that moment stops sales until the next one.
 
 The two caps have no default, and an account without both does not start. `account_sweep_seconds` in the parameters is the interval of the
-traffic readings: use 60. The rate feed needs EUR.
+traffic readings: use 60.
 
-The provider refuses an image that it no longer has, and the create then fails without a charge. The listing does not check images.
+An image has the same name for both processors, and the server gets the one of its type. The provider refuses an image that it no longer has, and the create then fails without a
+charge. The listing does not check images. The command below does.
+
+## Read the project before you sell
+
+```sh
+CREDENTIALS_DIRECTORY=/path/to/credentials engine --check-provider hetzner < descriptor.json
+```
+
+It reads the provider's real API once, with the descriptor above and the token in the file `credential_name`. It needs no database, and it cannot change anything, whatever the token may do: its
+client has no way to send a request but `GET` (D-205). One line for each offer has the account's currency, the price with the IPv4 address, stock, allowance and `architecture`, `image_exists`: whether the provider has the image for
+that processor, and `caps_hold`: how many the two caps hold in an empty project. The last line counts the project's servers, keys and addresses. It ends with an error if the provider
+refuses the token, if no key has the name in `project_marker`, or if the account is billed in another currency than the descriptor states. The error names the right one.
 
 ## What a customer gets
 
 - **An order** has one Ed25519 key, an optional `user_data` of at most 32 KiB, and `image` `null` or the offer's own. Labels are kept in the service and
   not sent to the provider. The server's name is the first part of `hostname` with 8 characters of the operation's identifier.
-- **The offer** has `"traffic_bound": {"limit_bytes": N}` and says in `traffic_disclosure` that a machine that reaches it is deleted.
+- **The offer** has `image`, `architecture` (`x86_64` or `aarch64`, and `null` from a provider that does not say), `"traffic_bound": {"limit_bytes": N}` and says in `traffic_disclosure` that a machine that reaches it is deleted.
 - **The machine view** has `"traffic": {"limit_bytes": N, "used_bytes": N, "observed_at": "…"}` for this month's outgoing traffic, and `end_reason`:
   `null`, `customer`, `runway_over`, `rate_outage`, `traffic_limit` or `other`.
 - **"Sold out"** is `invalid_request` with `details.sold_out` `true`. It means that a cap is reached, that the project holds something unknown, or that the provider has none left.
@@ -131,6 +158,8 @@ An order that was licensed seconds before can still be sent, so read the project
 
 `"allow_orders": false` with a restart of the API and the engine also refuses any order in the driver itself. Reading, metering and deletion go on in both cases.
 
+To delete every machine of one customer, see [abuse notices](abuse.md).
+
 If the service cannot run, delete the servers in Hetzner's console: the engine then finds them gone and stops their meters. If the token may have leaked, delete it
 there first.
 
@@ -182,5 +211,5 @@ Read on 2026-12-29 at docs.hetzner.cloud and docs.hetzner.com:
 - "Your server's bill will never exceed its monthly price cap." and "We always round up the hourly usage of a server."
 - "We only bill for outgoing traffic. Incoming and internal traffic is free." The allowance is `included_traffic` of the server type in its location.
   Whether a server that lives for a part of the month has the whole allowance is not stated.
-- An IPv4 Primary IP costs €0.0008 an hour and €0.50 a month without tax, also when no server uses it. An IPv6 network is free.
+- An IPv4 Primary IP costs money also when no server uses it. An IPv6 network is free.
 - 3600 requests an hour for each project, one more each second.

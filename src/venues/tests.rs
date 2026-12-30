@@ -1,4 +1,5 @@
 use super::*;
+use crate::ledger::rates::Price;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::json;
 use std::sync::Arc;
@@ -36,9 +37,9 @@ fn layout(name: &str) -> &'static Layout {
     LAYOUTS.iter().find(|layout| layout.name == name).unwrap()
 }
 
-fn read(name: &str, reply: &str) -> Result<Quote, &'static str> {
+fn read(name: &str, reply: &str) -> Result<Trade, &'static str> {
     let now = DateTime::from_timestamp(1_798_564_530, 0).unwrap();
-    layout(name).quote(&http::exact(reply.as_bytes()).unwrap(), 2, now)
+    layout(name).newest(&http::exact(reply.as_bytes()).unwrap(), now)
 }
 
 /// LDG-4/59: the exact price, in satoshis for one cent, and the trade's own time.
@@ -52,9 +53,9 @@ fn ldg59_each_venue_gives_its_last_trade_with_that_trades_time() {
         (10_000_000, 452_241, "2026-12-29T17:14:43.955Z"),
     ];
     for ((name, reply), (num, den, at)) in REPLIES.into_iter().zip(expected) {
-        let quote = read(name, reply).unwrap();
-        assert_eq!(quote.price, Price { num, den }, "{name}");
-        assert_eq!(quote.quoted_at, at.parse().ok(), "{name}");
+        let trade = read(name, reply).unwrap();
+        assert_eq!(trade.price.satoshis(2), Some(Price { num, den }), "{name}");
+        assert_eq!(Some(trade.at), at.parse().ok(), "{name}");
         // LDG-61: over a verified connection to the venue's own host.
         let endpoint = Endpoint::parse(layout(name).origin).unwrap();
         assert!(
@@ -62,6 +63,12 @@ fn ldg59_each_venue_gives_its_last_trade_with_that_trades_time() {
             "{name}"
         );
     }
+    // D-206: the pair that converts, as it was read once on 2026-12-30.
+    let reply = r#"{"error":[],"result":{"ZEURZUSD":[["1.06264","100.00000000",1798564502.1044972,"b","l","",7]],"last":"1"}}"#;
+    let now = DateTime::from_timestamp(1_798_564_530, 0).unwrap();
+    let trade = USD_PER_EUR.newest(&http::exact(reply.as_bytes()).unwrap(), now);
+    assert_eq!(trade.unwrap().price.to_string(), "1.06264");
+    assert!(read("kraken", reply).is_err());
 }
 
 #[test]
@@ -137,7 +144,7 @@ fn ldg59_what_is_no_dated_price_of_the_pair_is_no_quote() {
 #[test]
 fn ldg33_the_longest_accepted_prices_keep_a_runway() {
     for text in ["9999999.99999", "0.00001", "45184.39", "1"] {
-        let price = satoshis(text, 2).unwrap();
+        let price = Decimal::read(text).unwrap().satoshis(2).unwrap();
         for (recurring, period) in [
             ("0.01", 2_678_400),
             ("9999.99", 2_678_400),
@@ -217,10 +224,10 @@ async fn ldg61_a_read_is_verified_anonymous_bounded_and_follows_no_redirect() {
     let now = Utc::now().timestamp_millis();
     let body = REPLIES[1].1.replace("1798564528728", &now.to_string());
     let venue = server.venue("bitvavo");
-    let (quote, head) = tokio::join!(venue.last_trade(2), async {
+    let (quote, head) = tokio::join!(venue.last_trade(), async {
         server.answer(&ok(&body)).await
     });
-    assert_eq!(quote.unwrap().price.den, 45_189);
+    assert_eq!(quote.unwrap().price.to_string(), "45189.00000");
     assert!(head.starts_with("GET /v2/BTC-EUR/trades?limit=1 HTTP/1.1\r\n"));
     let named: Vec<_> = head
         .lines()
@@ -239,7 +246,7 @@ async fn ldg61_a_read_is_verified_anonymous_bounded_and_follows_no_redirect() {
         (&large, "unreadable_reply"),
         (&ok("<html>"), "not_json"),
     ] {
-        let (quote, _) = tokio::join!(venue.last_trade(2), server.answer(reply));
+        let (quote, _) = tokio::join!(venue.last_trade(), server.answer(reply));
         assert_eq!(quote.unwrap_err(), why);
     }
     // Nobody followed the redirect.
@@ -249,7 +256,7 @@ async fn ldg61_a_read_is_verified_anonymous_bounded_and_follows_no_redirect() {
     // A server that the system's authorities do not vouch for.
     let origin = format!("https://{}", server.listener.local_addr().unwrap());
     let stranger = Venue::at(layout("bitvavo"), &origin).unwrap();
-    let (quote, refused) = tokio::join!(stranger.last_trade(2), async {
+    let (quote, refused) = tokio::join!(stranger.last_trade(), async {
         let (stream, _) = server.listener.accept().await.unwrap();
         server.acceptor.accept(stream).await.is_err()
     });
@@ -273,15 +280,15 @@ async fn ldg59_a_venue_that_limits_requests_is_left_alone() {
         ("kraken", kraken.as_str(), "refused", 59),
     ] {
         let venue = server.venue(name);
-        let (quote, _) = tokio::join!(venue.last_trade(2), server.answer(reply));
+        let (quote, _) = tokio::join!(venue.last_trade(), server.answer(reply));
         assert_eq!(quote.unwrap_err(), why);
         let until = venue.resting.lock().unwrap().unwrap();
         let left = until - Instant::now();
         assert!((least..=least + 1).contains(&left.as_secs()), "{left:?}");
         // No connection is made meanwhile.
-        assert_eq!(venue.last_trade(2).await.unwrap_err(), "resting");
+        assert_eq!(venue.last_trade().await.unwrap_err(), "resting");
         *venue.resting.lock().unwrap() = Some(Instant::now());
-        let (quote, _) = tokio::join!(venue.last_trade(2), server.answer(&empty));
+        let (quote, _) = tokio::join!(venue.last_trade(), server.answer(&empty));
         assert_ne!(quote.unwrap_err(), "resting");
     }
     let date = (Utc::now() + TimeDelta::seconds(300)).to_rfc2822();
