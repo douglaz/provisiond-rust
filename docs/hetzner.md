@@ -37,7 +37,7 @@ One row in `provisiond.provider_accounts` for the project. Two rows with the sam
   "traffic_headroom_percent": 50,
   "traffic_unread_seconds": 600,
   "offers": [
-    {"id": "small-intel", "name": "2 Intel cores, 4 GB, 40 GB", "server_type": "cx23", "location": "nbg1", "image": "ubuntu-26.04"},
+    {"id": "small-cx", "name": "2 shared cores, 4 GB, 40 GB", "server_type": "cx23", "location": "nbg1", "image": "ubuntu-26.04"},
     {"id": "small", "name": "2 cores, 4 GB, 80 GB", "server_type": "cpx22", "location": "hel1", "image": "ubuntu-26.04"}
   ],
   "margin_bps": 1000,

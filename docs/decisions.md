@@ -9641,7 +9641,7 @@ the other half ([why both](kubernetes.md#who-reaches-what)).
 - **`reason` is a required field.** [WIR-39](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L529) has only `{"acknowledge_destruction": true}`. The audit line needs what the request answers, so `reason` is an opaque reference like the other
   operator references, and prose is refused. The departure ends if the specification adopts a field.
 - **One ceiling for both verbs,** `operator_suspension_limit` ([SEC-39](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/07-security-requirements.md#L207)). It has no default, as the others.
-- **`resume` ([WIR-41](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L584)) is built:** it is one status under the same lock, and it is refused while a suspension is at work.
+- **`resume` ([WIR-41](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L584)) is built:** it is one status under the same lock, and it is refused while a suspension is at work and for a signup that nobody paid for: only a payment activates one (API-34).
 
 ### D-202. The operator's view of a suspension names each machine
 

@@ -442,7 +442,7 @@ class HetznerJourneyTests(unittest.TestCase):
             small, intel, project = [json.loads(line) for line in checked.stdout.splitlines()]
             self.assertEqual((checked.returncode, project), (0, dict(currency='USD', project_marked=True, servers=1, ssh_keys=1, addresses=2)))
             self.assertEqual([(o['offer'], o['in_stock'], o['an_hour_with_address'], o['caps_hold']) for o in (small, intel)],
-                             [('small', True, '0.0322', 1), ('small-intel', False, '0.0114', 4)])
+                             [('small', True, '0.0322', 1), ('small-cx', False, '0.0114', 4)])
             self.assertEqual([(o['image_exists'], o['architecture']) for o in (small, intel)], [(True, 'x86_64')]*2)
             other = check_provider(w, offers=[dict(w.account['offers'][0], image='debian-1')])
             self.assertIs(json.loads(other.stdout.splitlines()[0])['image_exists'], False)
@@ -462,10 +462,10 @@ class HetznerJourneyTests(unittest.TestCase):
             self.assertEqual((error['message'], error['details']['sold_out'], error['retryable']), ('sold out', True, True))
             self.assertEqual(snapshot(w, op)['commitment']['state'], 'closed')
             # The other offer has been sold out from the start.
-            self.assertIs(w.order(tenant, 'other', status=400, offer='small-intel')['details']['sold_out'], True)
+            self.assertIs(w.order(tenant, 'other', status=400, offer='small-cx')['details']['sold_out'], True)
             w.cloud.control(dict(stock=dict(cpx22=False, cx23=True)))
             offers = lambda: [o['id'] for o in w.request('GET', '/v1/providers/lab/offers', tenant=tenant)['offers']]
-            eventually(lambda: offers() == ['small-intel'])
+            eventually(lambda: offers() == ['small-cx'])
             self.assertIs(w.order(tenant, 'none', status=400)['details']['sold_out'], True)
 
             # The token of another project: our machine is a 404 there, and is not recorded as gone.
@@ -482,7 +482,7 @@ class HetznerJourneyTests(unittest.TestCase):
             w.cloud.control(dict(refuse_token=True))
             eventually(lambda: alarms(w, 'provider_credential_refused'))
             calls = len(w.cloud.requests)
-            self.assertEqual(w.order(tenant, 'refused', status=409, offer='small-intel')['message'], 'provider account unavailable')
+            self.assertEqual(w.order(tenant, 'refused', status=409, offer='small-cx')['message'], 'provider account unavailable')
             skipped = lambda: len(w.events('engine', 'offer_listing_read_skipped'))
             before = skipped()
             eventually(lambda: skipped() >= before+2)
@@ -767,6 +767,8 @@ class HetznerJourneyTests(unittest.TestCase):
             # The provider refuses one deletion, and the engine dies in the middle of another.
             w.fault('DELETE', f'/v1/servers/{server(running)}', 'status', status=422, code='invalid_input', times=1000)
             w.fault('DELETE', f'/v1/servers/{server(off)}', 'hold')
+            # The request for a third is lost on its way: the server stays, until the suspension asks again.
+            w.fault('DELETE', f'/v1/servers/{server(back)}', 'drop')
             w.cloud.released.clear()
             w.start_engine()
             eventually(lambda: w.sent('DELETE', f'/v1/servers/{server(off)}'), 40)
@@ -781,7 +783,9 @@ class HetznerJourneyTests(unittest.TestCase):
             eventually(lambda: report(first)['status'] == 'succeeded' and not report(first)['unsettled_creates'] and left(first) == [running], 60)
             seen = report(first)
             self.assertEqual(len(seen['machines']), 4)
-            # The attempt that the engine died in is sent again, and the one that the provider refused is not.
+            # The one that was lost is sent again once a reading proves it, and the one that the provider refused is not.
+            lost = f"SELECT count(*) FROM provisiond.operations WHERE machine_id='{back}' AND kind='delete' AND resolution='not_applied' AND resolved_by='engine'"
+            self.assertEqual((w.h.sql(lost), len(w.sent('DELETE', f'/v1/servers/{server(back)}'))), ('1', 2))
             refused = f"SELECT count(*) FROM provisiond.episodes e JOIN provisiond.operations o ON o.id=e.current_operation_id WHERE e.machine_id='{running}' AND e.state='stalled' AND o.status='failed' AND o.resolution IS NULL"
             eventually(lambda: w.h.sql(refused) == '1', 40)
             asked = len(w.sent('DELETE', f'/v1/servers/{server(running)}'))
@@ -823,6 +827,11 @@ class HetznerJourneyTests(unittest.TestCase):
             w.h.sql("UPDATE provisiond.funding_health SET solvency_halt=false; UPDATE provisiond.rates SET available=true")
             self.assertEqual(resume('resume-mistake', 200), dict(tenant_id=owner, status='active'))
             w.request('POST', '/v1/deposits', {'amount_sats': 60}, tenant, 'after-resume')
+            # API-34: a resume does not activate a signup that nobody paid for.
+            unpaid = w.enrol()['tenant_id']
+            refused = operator(w, f'/v1/tenants/{unpaid}/actions/resume', {}, 'resume-unpaid', 409)
+            self.assertEqual(refused['error']['details']['reason'], 'state')
+            self.assertEqual(w.h.sql(f"SELECT status FROM provisiond.tenants WHERE id='{unpaid}'"), 'pending')
 
     def test_a_server_that_does_not_switch(self):
         with hetzner_workflow(grace_seconds=259_200, call_seconds=3, read_seconds=3) as w:
