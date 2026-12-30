@@ -374,23 +374,24 @@ impl Transaction {
 impl Engine {
     /// D-181 to D-183: one pass over the graces for which something is due. A restore's grace freezes them, as it
     /// freezes every cancellation (STO-54): a machine that was extended after the backup must not be switched off.
-    pub async fn keep_graces(&self, d: &Dispatcher, check_age_seconds: i64) -> Result<()> {
+    /// Returns whether a grace is open. While none is, one short read is all that this takes from the loops that share
+    /// its checkout.
+    pub async fn keep_graces(&self, d: &Dispatcher, check_age_seconds: i64) -> Result<bool> {
         self.test_hold("hold-resolution-sweep", "graces").await?;
         self.database.ensure_new_work()?;
         let component = self.database.reconciliation_component();
-        let due = self
+        let open = self
             .transaction(&component, |tx| {
                 Box::pin(async move {
                     let watch = WATCH.num_seconds();
                     let rows = tx
                         .rows(
-                            "SELECT m.id::text,m.tenant_id,m.provider_account FROM provisiond.runway_graces g
-                             JOIN provisiond.machines m ON m.id=g.machine_id
-                             WHERE g.closed_at IS NULL AND (g.step_at<=transaction_timestamp()
+                            "SELECT m.id::text,m.tenant_id,m.provider_account,COALESCE(g.step_at<=transaction_timestamp()
                                  OR g.watched_at<=transaction_timestamp()-$1::bigint*interval '1 second'
                                  OR g.settled_at IS NULL AND g.charge_until<=transaction_timestamp()
-                                 OR g.step_at IS NULL AND m.state<>'stopped' AND m.state_observed_at>g.off_at)
-                               AND NOT EXISTS (SELECT 1 FROM provisiond.recovery_incidents i WHERE i.closed_at IS NULL
+                                 OR g.step_at IS NULL AND m.state<>'stopped' AND m.state_observed_at>g.off_at,false)
+                             FROM provisiond.runway_graces g JOIN provisiond.machines m ON m.id=g.machine_id
+                             WHERE g.closed_at IS NULL AND NOT EXISTS (SELECT 1 FROM provisiond.recovery_incidents i WHERE i.closed_at IS NULL
                                  AND (i.grace_ends_at IS NULL OR i.grace_ends_at>transaction_timestamp()))
                              ORDER BY g.step_at,g.id",
                             &[&watch],
@@ -398,12 +399,19 @@ impl Engine {
                         .await?;
                     Ok(rows
                         .iter()
-                        .map(|row| (row.get(0), row.get(1), row.get(2)))
-                        .collect::<Vec<(String, String, String)>>())
+                        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+                        .collect::<Vec<(String, String, String, bool)>>())
                 })
             })
             .await?;
-        for (machine, tenant, account) in &due {
+        // D-182: the machines whose grace is over, for the reason that began it.
+        let over = "runway_grace_over";
+        if open.is_empty() {
+            self.subjects_left(&component, over, |_| false).await?;
+        } else {
+            self.route_bound(over, "delete_at", "exhausted").await?;
+        }
+        for (machine, tenant, account, _) in open.iter().filter(|(.., due)| *due) {
             self.database.ensure_new_work()?;
             let step = self.keep_grace(&component, d, machine, tenant, account, check_age_seconds);
             let step = async { Ok((step.await?, true)) };
@@ -411,9 +419,10 @@ impl Engine {
                 .await?;
         }
         self.subjects_left(&component, "runway_grace", |id| {
-            due.iter().any(|(machine, ..)| machine == id)
+            open.iter().any(|(machine, .., due)| *due && machine == id)
         })
-        .await
+        .await?;
+        Ok(!open.is_empty())
     }
     async fn keep_grace(
         &self,

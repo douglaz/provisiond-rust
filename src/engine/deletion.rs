@@ -9,10 +9,7 @@ impl Engine {
     pub async fn route_cancellations(&self) -> Result<()> {
         self.route_exhausted_machines().await?;
         self.route_outage_bound().await?;
-        self.route_traffic_bound().await?;
-        // D-182: the machines whose runway grace is over, for the reason that began it.
-        self.route_bound("runway_grace_over", "delete_at", "exhausted")
-            .await
+        self.route_traffic_bound().await
     }
     async fn route_outage_bound(&self) -> Result<()> {
         self.route_bound("outage_bound", "deadline", "rate_outage_bound")
@@ -23,7 +20,7 @@ impl Engine {
             .await
     }
     /// The machines of one bound's view, each cancelled once with the bound's reason.
-    async fn route_bound(
+    pub(super) async fn route_bound(
         &self,
         bound: &'static str,
         order: &'static str,

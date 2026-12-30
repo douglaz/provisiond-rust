@@ -175,11 +175,20 @@ async fn keep_graces(
     check_age_seconds: i64,
 ) -> anyhow::Result<()> {
     loop {
-        if let Err(error) = engine.keep_graces(&dispatcher, check_age_seconds).await {
-            engine.observe_lock().await?;
-            return Err(error);
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let seconds = match engine.keep_graces(&dispatcher, check_age_seconds).await {
+            Ok(open) => {
+                if open {
+                    1
+                } else {
+                    5
+                }
+            }
+            Err(error) => {
+                engine.observe_lock().await?;
+                return Err(error);
+            }
+        };
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
     }
 }
 /// OPS-32, LDG-74: every account's passes, each account on its own schedule, so that one provider's
