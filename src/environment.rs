@@ -1,6 +1,6 @@
 //! Settings read from the process environment, and the credentials directory (D-73, D-80).
 //! No secret's value is repeated in an error (SEC-3).
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{env, ffi::OsString, path::PathBuf};
 
 /// D-73, D-79, D-80 (pvr-qe54): the credentials directory the supervisor delivered, for every
@@ -78,6 +78,18 @@ pub(crate) fn secret_from(
         value.pop();
     }
     Ok(value)
+}
+
+pub fn positive(name: &str, default: usize, max: usize) -> Result<usize> {
+    let n = if std::env::var_os(name).is_some() {
+        var(name)?
+            .parse()
+            .with_context(|| format!("invalid {name}"))?
+    } else {
+        default
+    };
+    ensure!(n != 0 && n <= max, "{name} must be between 1 and {max}");
+    Ok(n)
 }
 
 /// D-80 (pvr-qe54) tests: a check that needs a real working directory and real settings runs in

@@ -99,9 +99,11 @@ root on [memory-backed storage](docs/testing.md#where-the-harness-root-lives).
 **Run it**
 
 - [Regtest](docs/regtest.md): pay a deposit by hand on a private Lightning network, then buy a machine from the real
-  LNVPS software, log in to it and delete it
+  LNVPS software, log in to it and delete it; or develop a client against stand-in Hetzner Cloud machines
 - [Local prototype](docs/local-prototype.md): settings, database bootstrap, the customer and operator
   APIs, retention and reconciliation behaviour
+- [Hetzner Cloud](docs/hetzner.md): sell its servers from one project, with hard limits on what they cost.
+  The limits leave out traffic over the allowance and later price rises
 - [Release](docs/release.md): install or upgrade offline, step by step
 - [Operator runbook](docs/runbook.md): stop orders, resolve operations, record billing, answer alarms
 - [Recovery](docs/recovery.md): promotion, restore and connection-exhaustion procedures

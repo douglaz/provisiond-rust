@@ -33,6 +33,18 @@ impl Transaction {
             .unwrap_or_else(|| "account_unreachable".into());
         if self.rows("UPDATE provisiond.provider_account_status SET status=status WHERE provider_account=$1 AND status='healthy' RETURNING provider_account",&[&account]).await?.is_empty(){return Err(crate::wire::Error::conflicting(if status=="terminated"{crate::wire::Reason::AccountTerminated}else{crate::wire::Reason::State},"provider account unavailable",status!="terminated").into());}
         if self.rows("UPDATE provisiond.tenants SET status=status WHERE id=$1 AND status<>'suspended' RETURNING id",&[&c.tenant]).await?.is_empty(){return Err(crate::wire::Error::conflict(crate::wire::Reason::TenantSuspended).into());}
+        // D-152: the caps are read again under the row lock that this licence holds, so the create that
+        // leaves is counted before another one can be.
+        let offer = self
+            .rows(
+                "SELECT (request_summary#>'{offer,accepted_terms,offer}')::text
+                 FROM provisiond.operations WHERE id=$1::text::uuid",
+                &[&c.id],
+            )
+            .await?[0]
+            .get::<_, Option<String>>(0);
+        let offer = serde_json::from_str(offer.as_deref().unwrap_or("null"))?;
+        self.room_for(&account, Some(&c.id), &offer).await?;
         if pay_first {
             // PRV-33: no provider correlator. The claim still gets the OPS-43 licence.
             return Ok(!self.rows(

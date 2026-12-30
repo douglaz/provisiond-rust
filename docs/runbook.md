@@ -547,10 +547,13 @@ the next pass, is a new episode with a new `episode_id`.
 | `meter_late` | The usage meter of an account's machines is more than one cadence behind an increment that fell due (LDG-37). `details` has the account, its `cadence_seconds`, how many machines were behind and the oldest due time. Usage is not lost: the next pass charges the whole span, up to each machine's commitment. Past the commitment the cost is ours. An engine that was stopped for longer than two cadences writes this when it starts. | After a planned stop, none. Otherwise check that the engine runs and its passes complete (`meter_pass_complete`), then the database load. If it comes back, state a longer cadence. See [Metering cadence](#metering-cadence). |
 | `rate_outage` | A billing currency has no rate (LDG-64). `details` has the currency, when the outage started, how many machines are priced in it and the earliest `deadline`. Customers are charged nothing in that time and we carry the provider's cost. Sales and extensions in the currency are refused. At the deadline every one of those machines is cancelled and its disk destroyed. A `started_at` of `null` means the store holds no observation that ever gave a rate, as after a loss of history. Each machine's outage then counts from the time it was last charged through, so **the deadlines hold all the same** and each machine has its own. Machines sold for a prepaid term are not in the count and are not cancelled. | Find why no pass accepts: see [The exchange rate](#the-exchange-rate). With no source configured this alarm is expected, and it is written once. Act before the deadline. |
 | `cancellation_unfinished` | A cancellation that the system asked for (no runway, a suspended tenant, a rate outage past its bound) ended without proof that the machine is gone, and nothing repeats it. `details` has the episode, its `state`, the machine, the operation, the reasons and the account. `stalled`: the attempt failed. `uncertain`: its outcome is not known yet; the engine still reads, and it can settle or stall by itself. The machine may run on at our cost. One line for each attempt; it clears when the episode is retried or closes. | Read the machine at the provider. `stalled`: [keep the machine or retry the delete](#keep-or-retry-a-delete-episode). `uncertain` and not settled after a few passes: [resolve the operation](#resolve-an-operation). |
+| `traffic_counter_unread` | The provider's traffic counter of a machine with a limit could not be read for `traffic_unread_seconds` (D-153). `details` has the machine, the account and `read_at`, the last reading. Until it is read, the machine is not stopped at its limit, and traffic over the provider's allowance is our cost. | Look for `subject_skipped` and `provider_credential_refused`, and see the machine's traffic in the provider's console. If it is near the allowance and the counter stays unread, delete the machine. |
+| `traffic_allowance_smaller` | The provider states a smaller traffic allowance for this one server than for its type (D-153). `details` has the machine, the account, `allowance_bytes` of the server and `limit_bytes`, the bound that its customer accepted. The machine is stopped at that bound, so the headroom is smaller than planned, and gone where the bound is over the allowance. | Compare both numbers. If the bound is over the allowance, watch the machine's traffic in the provider's console. [Raise the headroom](hetzner.md#raise-the-headroom) before more is sold. |
 | `subject_skipped` | One account, machine, operation or currency has data that a periodic pass cannot process, so the pass goes on without it. `details` has the pass, the subject and the error. The pass tries again each time; the alarm clears when it works or the subject is gone. Until then that subject is behind: `metering` is not charged, `exhausted` and `outage_bound` are not cancelled, `runway` has old dates, `offers` keeps the old listing. The API writes the same name with the pass `recovery_replay` when its recovery passes over a payment that can never be credited: `details` has the deposit, the incident, the rail, the error and a digest of the observation. That one is no episode, and a repeated recovery writes it again. | For `recovery_replay`, compare the wallet's record with the deposit and correct the balance by hand if the customer paid. Otherwise find the record or the provider's reply and correct it at its source. For a machine that is not charged or not cancelled, act before its paid time ends: the provider goes on billing. |
 | `rate_source_excluded` | One source was left out of three or more passes in a row (LDG-60). `details` has the source, the currency, the first pass's time, the count, and the last reason: `silent` (no usable answer), `stale` (its price has reached the bound, is dated in the future or has no time) or `deviating` (outside the band around the median). | Compare the source with the others. The source set can only be changed in the configuration, with a restart. It clears when the source counts again. |
 | `provider_credential_refused` | The provider refused the credential this account uses (`details.provider_account`). One line for each account configured with it. The engine sends nothing more on them. It is not an episode: each refusal writes its own line, with its own `episode_id`. | [Replace the credential](#replace-a-refused-provider-credential). |
-| `unrecorded_provider_resource` | A complete account pass listed a billable machine that no `machines` row records (`details.provider_account`, `details.external_id`). It is never auto-attached. | Identify the machine at the provider. Attach it to a tenant only as an operator action, or delete it at the provider; the episode clears when a complete pass no longer lists it unrecorded. |
+| `provider_project_unproven` | The provider accepts the token of `details.provider_account`, but its project has no SSH key with the name in `project_marker` (D-151). Its machines are neither read as gone nor deleted, and nothing is bought. They run on and are charged. It is not an episode: the engine writes one line when it finds the key missing. | See in the provider's console whether the token's project is the right one. If it is, add the key again, and the next account pass goes on. If it is not, [replace the token](#replace-a-refused-provider-credential). |
+| `unrecorded_provider_resource` | A complete account pass listed a billable machine that no `machines` row records, or on a Hetzner Cloud account one that was recorded gone before (`details.provider_account`, `details.external_id`). It is never auto-attached. | Identify the machine at the provider. Attach it to a tenant only as an operator action, or delete it at the provider; the episode clears when a complete pass no longer lists it unrecorded. On a Hetzner Cloud account it also stops all sales until then (D-152). |
 
 The engine also writes one line with no episode when the store itself waits: "The designated synchronous standby has confirmed no COMMIT for
 2000 ms, and every write waits for it: restore the standby". Requests then hang or time out, and nothing is lost: a caller that repeats its
@@ -653,11 +656,45 @@ This reads the venues for a stated number of seconds, as the engine would, and p
 PROVISIOND_LOCAL_PARAMETERS=/path/to/parameters.json engine --watch-rates 10800
 ```
 
-It opens no database and starts no engine. It uses only the `rates` block of the file. The last line,
+It opens no database and starts no engine. It reads the `rates` block after validating a complete local parameters file. The last line,
 `rate_watch_ended`, counts the passes, the accepted ones, how often each source was left out and why, and in
 `lapsed_before_a_pass` how often an accepted price had run out before the next pass. In service each of those is a short
 time in which nothing is sold and nothing is charged. If the count is not close to zero, raise `staleness_seconds`
 or add two sources.
+
+## Shared Lightning and customer API ingress
+
+Use the [Lightning rail runbook](lightning.md) to set up the node identity, four-method credential
+and invoice replay. Use the [invitation runbook](invitations.md) to admit customers.
+
+`PROVISIOND_API_CONNECTIONS` defaults to 128 and `PROVISIOND_OPERATOR_CONNECTIONS` to 16. Each
+listener stops accepting while its own slots are occupied. Headers have a 16 KiB bound and the
+request must reach the API within five seconds. Bodies have an 8 KiB limit. Authenticated machine
+creation accepts up to 2 MiB. Replies have a five-second write deadline.
+
+Set `PROVISIOND_TRUSTED_PROXIES` to comma-separated CIDRs or `none`. Mainnet and non-loopback
+customer binds require an explicit value. The operator listener remains loopback. Each trusted
+proxy must append its observed upstream address to `X-Forwarded-For`. Trust only the proxy's own
+addresses. Use network rules to let only the HTTPS proxy reach the cleartext customer API port.
+Keep other workloads and translated peers outside the trusted ranges. The API uses the rightmost
+nontrusted address for a trusted peer and refuses a chain with no usable address. Direct peers'
+forwarding headers are ignored. Source limits group IPv6 callers by /64. Each listener applies
+source limits before credential lookup and keeps source counters apart from principal counters.
+Each source table holds 4,096 counters and replaces the oldest when full. Tenants sharing a
+source address, such as behind one NAT, share its allowance. Set `read_limit` and
+`write_limit` for the combined traffic expected at a shared address.
+
+Each API replica needs `PROVISIOND_API_READ_REQUESTS + PROVISIOND_API_WRITE_REQUESTS + 6` ordinary
+PostgreSQL connections. Both settings default to 1. A public deployment must raise both request
+settings above 1 so a busy customer checkout leaves capacity for other requests. The ordinary pools
+serve both listeners. The six cover the two periodic read checkouts,
+three periodic write checkouts and one checked-message connection. Add all API replicas, the
+engine's budget and other ordinary users before setting PostgreSQL's connection limit. Keep the
+reserved administrative connections outside the sum. The checkout deadline remains 250 ms.
+
+`PROVISIOND_PENDING_DEPOSIT_LIMIT` defaults to 2 and `PROVISIOND_ACTIVE_DEPOSIT_LIMIT` to 10. The
+limits include in-flight mint reservations. The dual-rail regtest configuration can declare
+`watch_range_end` as the inclusive high index of the imported range, default 9999.
 
 ## Profile parameters used here
 

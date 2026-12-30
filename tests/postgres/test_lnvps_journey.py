@@ -131,14 +131,14 @@ iteration_only = unittest.skipIf(os.environ.get('PROVISIOND_BLOCKING_UNITS') == 
 
 
 @contextmanager
-def journey_database():
+def journey_database(variant='default'):
     cache = journey_target(os.environ.get('CARGO_TARGET_DIR', 'target'))
     ready = cache / WARM_BUILD / 'ready.json'
-    prepared = ready.exists() and json.loads(ready.read_text())['source'] == checkout_identity()
+    prepared = variant == 'default' and ready.exists() and json.loads(ready.read_text())['source'] == checkout_identity()
     root = Path(os.environ['PROVISIOND_HARNESS_ROOT'])
     unit = os.environ['PROVISIOND_HARNESS_UNIT']
     with patch.multiple(harness, ROOT=root, UNIT=unit), \
-            invocation(root, 1, journey_variant='default', prepared=prepared), worker_slot():
+            invocation(root, 1, journey_variant=variant, prepared=prepared), worker_slot():
         h = Harness('journey', 20261124)
         try:
             yield h
@@ -646,10 +646,22 @@ def removed_order(journey, upstream, key, payment_hash):
     return op, ended
 
 
-def retire(w, op):
-    """STO-33: age only this operation's receipts and wait for retention to prune its row."""
+def expire_operation_receipts(w, op):
     w.h.sql(f"""UPDATE provisiond.idempotency_records SET expires_at=clock_timestamp()-interval '1 second'
                WHERE resource_kind='operation' AND resource_id='{op}'""")
+
+
+def age_deleted_machine(w, machine):
+    aged = w.h.sql(f"""WITH aged AS (
+        UPDATE provisiond.machines SET meter_stopped_at=clock_timestamp()-interval '2 days'
+        WHERE id='{machine}' AND state='deleted' RETURNING id
+    ) SELECT id FROM aged""")
+    assert aged == machine
+
+
+def retire(w, op):
+    """STO-33: age only this operation's receipts and wait for retention to prune its row."""
+    expire_operation_receipts(w, op)
     eventually(lambda: w.h.sql(f"""SELECT (SELECT count(*) FROM provisiond.operations WHERE id='{op}')
         ||':'||(SELECT count(*) FROM provisiond.retired_operations WHERE id='{op}')""") == '0:1')
 
@@ -1022,6 +1034,16 @@ class PilotSpendTests(unittest.TestCase):
             third = spend.stage('lab', '2027-01-03T00:00:00Z')
             self.assertFalse(spend.decide(third))
             self.assertEqual(spend.evidence(third)[-1], 'monthly_ceiling')
+
+            # D-176: a live machine keeps its temporary key owner. End the machine
+            # before making its create eligible for retirement under the account lock.
+            (machine,) = snapshot(w, first)['machines']
+            deleted = deletion(w, journey.tenant, machine['id'], 'month-delete')
+            eventually(lambda: upstream.vm_delete_started)
+            upstream.stage = 'gone'
+            w.wait_status(deleted, 'succeeded')
+            eventually(lambda: not upstream.keys)
+            age_deleted_machine(w, machine['id'])
 
             # Retire the first operation while a decision from the old month waits on its account.
             boundary = '2027-02-01T00:00:00Z'
@@ -2174,24 +2196,27 @@ COMMIT /* store COMMIT */;
             self.assertEqual((coverage['orders'][other]['paid_msat'], coverage['orders'][other]['discharged']),
                              (None, False))
 
-            # STO-61: pruning the operation row changes none of it, across a restart.
-            retire(w, op)
+            # D-176: the customer history expires while the live machine keeps its key owner.
+            expire_operation_receipts(w, op)
+            w.request('GET', f'/v1/operations/{op}', tenant=tenant, status=410)
             w.stop_engine()
             w.start_engine()
             account_passes(w)
             self.assertEqual(order_coverage(h), coverage)
+            self.assertEqual(h.sql(f"SELECT count(*) FROM provisiond.operations WHERE id='{op}'"), '1')
             self.assertEqual(upstream.deleted_keys, [], 'PRV-9 retains a key the provider VM still uses')
 
             deleted = deletion(w, tenant, machine['id'], 'msat-delete')
             eventually(lambda: upstream.vm_delete_started)
             upstream.stage = 'gone'
             w.wait_status(deleted, 'succeeded')
-            # PRV-9 (ADR-0056): once retention removes the row, no key that create registered is
-            # bound, so the unused key is kept and reported rather than deleted.
-            eventually(lambda: cleanup_reports(h) == {'1', '2', '3'})
+            # The retained owner permits deletion of its key. Unbound registrations remain.
+            eventually(lambda: cleanup_reports(h) == {'2', '3'} and upstream.deleted_keys == [1])
+            age_deleted_machine(w, machine['id'])
+            retire(w, op)
             account_passes(w)
-            self.assertEqual(upstream.deleted_keys, [], 'a pruned row binds no key')
-            self.assertEqual(upstream.keys, {1: op, 2: op, 3: 'operator-fixture'},
+            self.assertEqual(upstream.deleted_keys, [1])
+            self.assertEqual(upstream.keys, {2: op, 3: 'operator-fixture'},
                              'PRV-9 retains registrations without a stored owner')
             # LDG-4: the BTC leg read no exchange rate and opened no outage.
             self.assertEqual(h.sql("SELECT count(*) FROM provisiond.rate_observations WHERE currency='BTC'"), '0')

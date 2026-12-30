@@ -26,7 +26,25 @@ The operator who sells machines publishes them with the rest of the terms.
   `rate_outage_deadline` in the machine view is the instant the limit is reached. It is `null` while
   there is a rate, and it goes back to `null` if a rate returns first. A machine sold for a prepaid
   term is not cancelled for this reason: its offer says `null` as the limit.
+- **Where an offer has a traffic limit, a machine that reaches it is deleted and its disk destroyed,** however much
+  runway it has. The limit is `limit_bytes` in the offer's `traffic_bound`, for the outgoing traffic of a calendar month. `traffic` in the
+  machine view shows the use so far and when it was read. The reading can be late, so a machine can pass the limit before it is
+  deleted. Nothing is charged for that traffic. A reading of a month's first six hours (UTC) deletes nothing.
+- **`end_reason` in the machine view says why a machine ended:** `customer`, `runway_over`, `rate_outage`, `traffic_limit` or `other`.
 
 The operator who publishes these terms states the number behind `max_rate_outage_seconds`
 ([LDG-64](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L1583)) and the
 re-derivation interval. The software has no default for either.
+
+
+## Deposits
+
+This deployment issues Lightning invoices. Each payment is credited when Lightning settles it,
+in whole satoshis. A failed payment has no credit, and one invoice can settle once. The invoice
+shows its expiry. If it settles around expiry or while the service is unavailable, the credit may
+appear later. Previously issued invoices remain payable during a solvency halt through their
+expiry. Payments are non-refundable.
+
+In a test deployment that offers an on-chain address, the address stays payable after expiry and
+may no longer be watched. Payments that are observed during a solvency halt are credited as
+unsecured claims. A deployment that offers only Lightning displays no on-chain address.

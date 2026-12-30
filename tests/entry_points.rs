@@ -166,7 +166,9 @@ fn shipped_units_pass_the_database_address_as_a_credential() {
         assert!(
             settings
                 .iter()
-                .all(|l| !l.contains("PROVISIOND_DATABASE_URL") && !l.starts_with("Environment=")),
+                .all(|l| !l.contains("PROVISIOND_DATABASE_URL")
+                    && (!l.starts_with("Environment=")
+                        || *l == "Environment=LEAN_ABORT_ON_PANIC=1")),
             "{component} unit must not carry the database address"
         );
     }
@@ -190,9 +192,9 @@ fn shipped_api_unit_passes_operator_tokens_as_credentials() {
         )
     );
     assert!(
-        settings
-            .iter()
-            .all(|l| !l.starts_with("Environment=") && !l.starts_with("SetCredential")),
+        settings.iter().all(|l| (!l.starts_with("Environment=")
+            || *l == "Environment=LEAN_ABORT_ON_PANIC=1")
+            && !l.starts_with("SetCredential")),
         "the API unit must not carry a token value"
     );
     let engine = std::fs::read_to_string(root.join("deploy/systemd/provisiond-engine@.service"))

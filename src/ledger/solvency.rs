@@ -45,10 +45,20 @@ pub(crate) async fn check(tx: &mut Transaction, facts: &Value) -> Result<Option<
     )
     .await?;
     if short {
-        return Ok(Some(json!({"name":"payables_headroom_shortfall",
-                                "subject":"deployment","details":{"held_sats":held,
-                                "required_sats":check.required_sats.to_string(),
-                                "omitted_currencies":check.omitted}})));
+        let shared: bool = tx
+            .rows(
+                "SELECT lightning_only FROM provisiond.holdings_observation WHERE singleton",
+                &[],
+            )
+            .await?[0]
+            .get(0);
+        let mut details = json!({"required_sats":check.required_sats.to_string(),"omitted_currencies":check.omitted});
+        if !shared {
+            details["held_sats"] = json!(held);
+        }
+        return Ok(Some(
+            json!({"name":"payables_headroom_shortfall","subject":"deployment","details":details}),
+        ));
     }
     Ok(None)
 }

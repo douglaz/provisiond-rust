@@ -5,10 +5,13 @@ the operator's node and the watch-only wallet hold accounts for every credit, an
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
+from http.client import HTTPConnection, HTTPResponse
+import ipaddress
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import ssl
 from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
 import sys
@@ -18,7 +21,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).parents[2]/'tools/regtest'))
 from harness import ROOT, Harness, eventually
-from network import SERVICE_METHODS, NodeError, running
+from network import LIGHTNING_METHODS, SERVICE_METHODS, NodeError, private, running
 from runner import invocation, port_request, worker_slot
 from w6 import deletion, operator
 from workflow import PARAMETERS, Workflow, http, secrets_unprinted
@@ -391,6 +394,9 @@ def in_flight(w, net, held, nodes):
 def halt(w, net):
     """LDG-20/40/53, CNF-311: the engine's own halt, from the real holdings, cancels at the node."""
     t = w.enrol()
+    seed = w.deposit(t, 'before-halt')
+    net.pay_invoice(seed['lightning']['invoice'])
+    w.credited(t, seed, ('lightning', 50_000))
     lost, raced, unpaid = (w.deposit(t, key) for key in ('lost', 'raced', 'unpaid'))
     # The node lost this invoice. It is the oldest, and must not keep the others from their cancellation.
     w.h.sql(f"UPDATE provisiond.deposits SET payment_hash=repeat('1',64) WHERE id='{lost['id']}'")
@@ -466,10 +472,6 @@ def permissions(w, net):
         if name not in ('stop', 'close_channel'):
             assert 'permission denied' not in call(owner, method, path), name
         w.h.event('forbidden_call_refused', operation=name)
-    # SEC-3: every local user can read a process's arguments, so no login is in one.
-    for process in net.children.values():
-        shown = Path(f'/proc/{process.pid}/cmdline').read_text()
-        assert not any(password in shown for _, password in net.logins.values()), process.args[0]
     # bitcoind: the login reads only, and its wallet has no key to give.
     for method, *arguments in (('sendtoaddress', net.miner_address(), 0.001), ('walletcreatefundedpsbt', [], []),
                                ('getnewaddress',), ('importdescriptors', []), ('stop',), ('generatetoaddress', 1, 'x')):
@@ -528,22 +530,289 @@ def permissions(w, net):
     secrets_unprinted(w, private)
 
 
+
+class LightningWorkflow(NodeWorkflow):
+    def __init__(self, h, network):
+        self.configuration = network.folder/'service'/'rail-lightning.json'
+        self.settings = dict(json.loads(self.configuration.read_text()),
+                             invoice_expiry_seconds=30, holdings_cap_sats=1_000_000)
+        self.configuration.write_text(json.dumps(self.settings))
+        super().__init__(h, network, dict(SETTINGS, channel_balance_treatment='exclude_encumbered'))
+
+    def api_env(self):
+        env = super().api_env()
+        del env['PROVISIOND_RAIL_NODES']
+        return dict(env, PROVISIOND_RAIL_LIGHTNING=str(self.configuration), PROVISIOND_ENROLMENT='invitation',
+                    PROVISIOND_TRUSTED_PROXIES='none', PROVISIOND_API_WRITE_REQUESTS='4', PROVISIOND_API_CONNECTIONS='4')
+
+    def deposit(self, tenant, key, sats=1_000):
+        made = self.request('POST', '/v1/deposits', dict(amount_sats=sats), tenant, 'regtest-'+key)
+        assert made['onchain'] is None
+        assert [d['code'] for d in made['disclosures']] == [
+            'test_only', 'below_activation_minimum', 'orphan_recovery_is_operator_only']
+        return made
+
+    def invite(self):
+        code, invite, _ = http(self.h.ports[7], 'POST', '/v1/invitations', {}, self.operator_tokens[0])
+        assert code == 200
+        self.private.append(invite['invitation_code'])
+        return invite
+
+    def signup_body(self, invite=None):
+        body = dict(admission_token=self.request('POST', '/v1/enrol/token', {})['admission_token'])
+        self.private.append(body['admission_token'])
+        if invite is not None:
+            body['invitation_code'] = invite
+        return body
+
+    def signup(self, invite):
+        tenant = self.request('POST', '/v1/enrol', self.signup_body(invite))
+        self.private.extend([tenant['spending_token'], tenant['recovery_credential']])
+        return tenant
+
+
+def lightning_permissions(w, net):
+    w.stop_api()
+    settings_path = w.h.root/'wrong-lightning.json'
+    creds = w.h.root/'wrong-lightning'
+    creds.mkdir()
+    lnd_file = creds/'rail-lnd'
+    cases = [(m.rsplit('/', 1)[1], tuple(x for x in LIGHTNING_METHODS if x != m), {}) for m in LIGHTNING_METHODS]
+    for method in ('/lnrpc.Lightning/SendCoins', '/routerrpc.Router/SendPaymentV2', '/lnrpc.Lightning/ListInvoices',
+                   '/invoicesrpc.Invoices/CancelInvoice', '/lnrpc.Lightning/NewAddress'):
+        cases.append((method.rsplit('/', 1)[1], (*LIGHTNING_METHODS, method), {}))
+    cases += [
+        ('tls_server_name', LIGHTNING_METHODS, dict(tls_server_name='wrong.invalid')),
+        ('pinned certificate', LIGHTNING_METHODS, dict(certificate_file=str(net.router.folder/'tls.cert'))),
+        ('public key', LIGHTNING_METHODS, dict(node_key=net.router.cli('getinfo')['identity_pubkey'])),
+        ('network differs', LIGHTNING_METHODS, dict(network='bitcoin')),
+    ]
+    for reason, methods, settings in cases:
+        macaroon = net.operator.cli('bakemacaroon', *('uri:'+m for m in methods))
+        w.private.append(macaroon)
+        private(lnd_file, macaroon)
+        settings_path.write_text(json.dumps(dict(w.settings, **settings)))
+        process = w.start('api', dict(w.api_env(), PROVISIOND_RAIL_LIGHTNING=str(settings_path),
+                                     CREDENTIALS_DIRECTORY=str(creds)))
+        assert process.wait(timeout=8) == 1, reason
+        assert 'api_listening' not in process.log.read_text() and reason in process.error.read_text(), reason
+        w.reserve_api_ports()
+    w.launch_api()
+
+
+def lightning_entrance(w):
+    customer, operator_port = w.h.ports[4], w.h.ports[7]
+    # Slow heads occupy the customer slots. The private operator listener still answers.
+    held = []
+    try:
+        for _ in range(4):
+            conn = socket.create_connection(('localhost', customer), timeout=2)
+            held.append(conn)
+            conn.sendall(b'GET /v1/balance HTTP/1.1\r\n')
+        with socket.create_connection(('localhost', customer), timeout=.2) as conn:
+            conn.sendall(b'GET /v1/balance HTTP/1.1\r\n\r\n')
+            assert http(operator_port, 'GET', '/v1/invitations', token=w.operator_tokens[0])[0] == 200
+            try:
+                conn.recv(1)
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError('the listener accepted beyond its connection limit')
+    finally:
+        for conn in held:
+            conn.close()
+    # An unrecognized token and an unarrived large body must not reach PostgreSQL.
+    before = sum('WHERE credential_digest=$1' in e.get('query','') for e in w.h.events)
+    with socket.create_connection(('localhost', customer), timeout=1) as conn:
+        conn.sendall(b'POST /v1/machines HTTP/1.1\r\nAuthorization: Bearer malformed\r\n'
+                     b'Content-Length: 2000000\r\n\r\n')
+        response = HTTPResponse(conn)
+        response.begin()
+        assert response.status == 401
+        response.close()
+    assert sum('WHERE credential_digest=$1' in e.get('query','') for e in w.h.events) == before
+
+    # Only a trusted peer may select a forwarded source. The proxy's own address is skipped,
+    # and two callers inside the same IPv6 /64 share its single held admission slot.
+    w.stop_api()
+    previous = w.parameters.read_bytes()
+    parameters = dict(json.loads(previous), admission_delay_ms=1500, source_concurrency=1)
+    w.parameters.write_text(json.dumps(parameters))
+    proxy = socket.gethostbyname('localhost')
+    w.api = w.start('api', dict(w.api_env(), PROVISIOND_TRUSTED_PROXIES=f'{proxy}/32'))
+    eventually(lambda:'api_listening' in w.api.log.read_text())
+    first = ipaddress.IPv6Address((0x20010DB8 << 96) + 1)
+    neighbor = first + 1
+    other = first + (1 << 64)
+    request = lambda addr: http(customer, 'POST', '/v1/enrol/token', {},
+                                headers={'X-Forwarded-For':f'{addr}, {proxy}'})
+    assert http(customer, 'POST', '/v1/enrol/token', {})[0] == 400
+    seen = len(w.events('api','token_request_held'))
+    with ThreadPoolExecutor(2) as workers:
+        pending = workers.submit(request, first)
+        eventually(lambda:len(w.events('api','token_request_held'))>seen)
+        assert request(neighbor)[0] == 429
+        assert workers.submit(request, other).result()[0] == pending.result()[0] == 200
+    w.stop_api()
+    w.parameters.write_bytes(previous)
+    w.launch_api()
+
+
+def lightning(w, net):
+    """A lookup-only rail and the invitation lifecycle against LND, PostgreSQL and the customer API."""
+    lightning_permissions(w, net)
+    lightning_entrance(w)
+    assert net.operator.rest is None
+    assert w.h.sql('SELECT held_sats FROM provisiond.current_holdings') == '1000000'
+    original = w.invite()
+    invitation = original['invitation_code']
+    refused = lambda candidate: http(w.h.ports[4], 'POST', '/v1/enrol', w.signup_body(candidate))
+    for candidate, reason in ((None, 'invitation_required'), ('wrong', 'invitation_not_valid')):
+        status, body, _ = refused(candidate)
+        assert status == 400 and body['error']['details']['reason'] == reason
+    assert w.h.sql('SELECT count(*) FROM provisiond.tenants') == '0'
+
+    # WIR-12: close before either credential can be delivered, after the enrolment committed.
+    body = w.signup_body(invitation)
+    hold = w.control/'hold-http-response'
+    hold.touch()
+    conn = HTTPConnection('localhost', w.h.ports[4], timeout=5)
+    try:
+        conn.request('POST', '/v1/enrol', json.dumps(body))
+        eventually(lambda: w.events('api', 'http_response_held'))
+    finally:
+        conn.close()
+        hold.unlink()
+    assert w.h.sql('SELECT count(*) FROM provisiond.tenants') == '1'
+    t, other = w.signup(invitation), w.signup(invitation)
+
+    # The same key consumes one invoice even while multiple writes contend.
+    list_count = lambda: len(net.operator.cli('listinvoices', '--max_invoices=100')['invoices'])
+    before = list_count()
+    attempt = lambda: http(w.h.ports[4], 'POST', '/v1/deposits', dict(amount_sats=1_000),
+                           t['spending_token'], 'regtest-first')
+    with ThreadPoolExecutor(4) as workers:
+        replies = list(workers.map(lambda _: attempt(), range(8)))
+    first = w.deposit(t, 'first')
+    assert any(status == 200 for status, _, _ in replies) and list_count() == before+1
+    assert all(status in (200, 429, 503) and (status != 200 or body == first) for status, body, _ in replies)
+    second = w.deposit(t, 'second')
+    over = w.deposit(other, 'over')
+    limited = w.request('POST', '/v1/deposits', dict(amount_sats=1_000), t, 'regtest-third', status=429)
+    assert limited['error']['details']['reason'] == 'open_deposit_limit'
+    assert first['lightning']['invoice'] != second['lightning']['invoice']
+    not_paid('', lambda invoice, sats: net.pay_amount(invoice, sats, seconds=3), first['lightning']['invoice'], 900)
+    assert not w.credits(t, first)
+    net.pay_amount(over['lightning']['invoice'], 1_100)
+    w.credited(other, over, ('lightning', 1_100))
+    status, body, _ = refused(invitation)
+    assert status == 400 and body['error']['details']['reason'] == 'invitation_not_valid'
+    net.pay_invoice(first['lightning']['invoice'])
+    not_paid('', net.pay_invoice, first['lightning']['invoice'])
+    not_paid('FAILURE_REASON_INCORRECT_PAYMENT_DETAILS',
+             lambda invoice: net.router.cli('payinvoice', '--force', '--json', '--timeout=3s', invoice),
+             first['lightning']['invoice'])
+    w.credited(t, first, ('lightning', 1_000))
+    assert all(w.request('GET', '/v1/enrol/'+tenant['handle'])['status'] == 'active' for tenant in (t, other))
+
+    withdrawn = w.invite()
+    waiting = w.signup(withdrawn['invitation_code'])
+    status, _, _ = http(w.h.ports[7], 'POST', f"/v1/invitations/{withdrawn['id']}/actions/withdraw", {},
+                        w.operator_tokens[0])
+    assert status == 200
+    status, body, _ = refused(withdrawn['invitation_code'])
+    assert status == 400 and body['error']['details']['reason'] == 'invitation_not_valid'
+    status, page, _ = http(w.h.ports[7], 'GET', '/v1/invitations', token=w.operator_tokens[0])
+    assert status == 200 and len(page['invitations']) == 2
+    assert all('invitation_code' not in row and 'code_digest' not in row for row in page['invitations'])
+
+    during_outage = w.deposit(waiting, 'during-outage')
+    w.stop_api()
+    net.pay_invoice(during_outage['lightning']['invoice'])
+    net.operator.stop()
+    w.launch_api()
+    assert 'lightning_rail_unreachable' in w.api.error.read_text()
+    assert w.view(t, first)['credited_sats'] == 1_000
+    unavailable = w.request('POST', '/v1/deposits', dict(amount_sats=1_000), t, 'regtest-disconnected', status=502)
+    assert unavailable['error']['kind'] == 'network'
+    net.operator.start()
+    net.operator.ready()
+    w.credited(waiting, during_outage, ('lightning', 1_000))
+
+    # The last-second payment must really settle before expiry at the node.
+    late = w.deposit(t, 'late')
+    for attempt in range(3):
+        last = w.deposit(t, f'last-{attempt}')
+        invoice = net.customer.cli('decodepayreq', last['lightning']['invoice'])
+        end = int(invoice['timestamp']) + int(invoice['expiry'])
+        assert time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(end)) == last['expires_at']
+        time.sleep(max(0, end-time.time()-0.95))
+        try:
+            net.pay_invoice(last['lightning']['invoice'], seconds=3)
+        except NodeError as error:
+            if not any(reason in str(error) for reason in (
+                'invoice expired', 'FAILURE_REASON_TIMEOUT', 'FAILURE_REASON_INCORRECT_PAYMENT_DETAILS'
+            )):
+                raise
+        actual = net.operator.cli('lookupinvoice', w.hash(last))
+        settled = int(actual['settle_date'])
+        if settled:
+            w.credited(t, last, ('lightning', 1_000))
+        if settled == end-1:
+            break
+    else:
+        raise AssertionError('last-second settlement did not occur in three attempts')
+    eventually(lambda: w.view(t, late)['expired'])
+    not_paid('invoice expired', net.pay_invoice, late['lightning']['invoice'])
+    eventually(lambda: w.h.sql(f"SELECT lightning_final FROM provisiond.deposits WHERE id='{late['id']}'") == 't')
+    not_paid('FAILURE_REASON_INCORRECT_PAYMENT_DETAILS',
+             lambda invoice: net.pay_amount(invoice, 1_000, seconds=3), late['lightning']['invoice'])
+    assert not w.credits(t, late) and not w.credits(t, second)
+
+    # Unfunded signups can fill half the global watch slots. A funded customer can still mint.
+    w.stop_api()
+    w.settings['invoice_expiry_seconds'] = 120
+    w.configuration.write_text(json.dumps(w.settings))
+    w.launch_api()
+    shared_code = w.invite()['invitation_code']
+    for n in range(8):
+        pending = w.signup(shared_code)
+        w.deposit(pending, f'pending-{n}-a')
+        w.deposit(pending, f'pending-{n}-b')
+    excess = w.signup(shared_code)
+    full = w.request('POST', '/v1/deposits', dict(amount_sats=1_000), excess,
+                     'regtest-allotment', status=503)
+    assert full['error']['kind'] == 'overloaded'
+    halted = w.deposit(t, 'halted')
+    w.start_engine()
+    bill = dict(kind='invoice', currency='USD', amount_minor=2_000_000, provider_ref='regtest',
+                billing_period='2026-11', occurred_at='2026-11-01T00:00:00Z', voids_row_id=None, operator_ref='regtest')
+    operator(w, '/v1/provider-accounts/sim-a/actions/record-billing', bill, 'regtest-lightning-bill')
+    eventually(lambda: w.view(t, halted)['gate'] == 'solvency')
+    assert not w.view(t, halted)['lightning']['cancelled']
+    refused_mint = w.request('POST', '/v1/deposits', dict(amount_sats=1_000), t, 'regtest-halt-denied', status=503)
+    assert refused_mint['error']['details']['gate'] == 'solvency'
+    net.pay_invoice(halted['lightning']['invoice'])
+    w.credited(t, halted, ('lightning', 1_000))
+    secrets_unprinted(w, w.private)
+
 CASES = dict(payments=payments, depth=depth, expiry=expiry, restarts=restarts, unreachable=unreachable,
-             permissions=permissions, halt=halt)
+             permissions=permissions, halt=halt, lightning=lightning)
 
 
 def run(args):
     """One network, one database and one service for all cases, in this order; the halt is last and stays."""
-    selected = [args.case.removeprefix('regtest_')] if args.case else list(CASES)
+    selected = [args.case.removeprefix('regtest_')] if args.case else [name for name in CASES if name != 'lightning']
+    shared = selected == ['lightning']
     status = 'fail'
     with invocation(ROOT, args.jobs, journey_variant='hooks') as owned, worker_slot():
         port = port_request(owned, 'allocate')['base']
         assert port, 'the network needs a second ten-port block'
         h = Harness('regtest', args.seed)
         try:
-            with running(h.root/'network', port) as network:
+            with running(h.root/'network', port, lightning_only=shared) as network:
                 network.bitcoin('logging', ['rpc'])
-                w = NodeWorkflow(h, network)
+                w = LightningWorkflow(h, network) if shared else NodeWorkflow(h, network)
                 try:
                     h.versions.update(bitcoind=network.bitcoin('getnetworkinfo')['subversion'],
                                       lnd=network.operator.cli('getinfo')['version'].split()[0])

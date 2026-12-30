@@ -20,7 +20,7 @@ RELEASE_HISTORY = [
     [11, 5], [12, 5], [13, 5], [14, 5], [15, 5],
     [16, 5], [17, 5], [18, 5], [19, 5], [20, 5],
     [21, 5], [22, 5], [23, 5], [24, 5], [25, 5],
-    [26, 5],
+    [26, 5], [27, 5], [28, 5],
 ]
 RELEASE_VERSION, RELEASE_SEMANTICS = RELEASE_HISTORY[-1]
 
@@ -201,7 +201,7 @@ def migrations(h):
     legacy_machine=h.sql("INSERT INTO provisiond.machines(tenant_id,provider_account,external_id,offer_id,kind,state,billing_unit_seconds) VALUES('upgrade-tenant','upgrade-account','TEST-UPGRADE-RESOURCE','test-offer','virtual','running',3600) RETURNING id").splitlines()[0]
     h.sql(f"INSERT INTO provisiond.operator_deficiencies(provider_account,machine_id,operation_id,cause,native_minor,currency,clamped_sats,rate_num,rate_den,idempotency_key) VALUES('upgrade-account','{legacy_machine}',gen_random_uuid(),'clamp_overflow',3,'SIM',7,2,3,'upgrade-deficiency')")
     deficiency_opened=h.sql("SELECT created_at::text FROM provisiond.operator_deficiencies WHERE idempotency_key='upgrade-deficiency'")
-    retained="SELECT jsonb_build_object('generation',(SELECT generation FROM provisiond.startup_generation),'history',(SELECT to_jsonb(v)-'stop_order'-'contract_step'-'rollback_floor' FROM provisiond.schema_migrations v WHERE version=1),'tenant',(SELECT to_jsonb(t)-'issued_credential_generation' FROM provisiond.tenants t WHERE id='upgrade-tenant'),'deposit',(SELECT to_jsonb(d)-'invoice'-'lightning_cancelled' FROM provisiond.deposits d WHERE tenant_id='upgrade-tenant'),'ledger',(SELECT to_jsonb(l)-'billing_period'-'increment_end' FROM provisiond.ledger_entries l WHERE tenant_id='upgrade-tenant'))::text"
+    retained="SELECT jsonb_build_object('generation',(SELECT generation FROM provisiond.startup_generation),'history',(SELECT to_jsonb(v)-'stop_order'-'contract_step'-'rollback_floor' FROM provisiond.schema_migrations v WHERE version=1),'tenant',(SELECT to_jsonb(t)-'issued_credential_generation' FROM provisiond.tenants t WHERE id='upgrade-tenant'),'deposit',(SELECT to_jsonb(d)-'invoice'-'lightning_cancelled'-'lightning_final'-'lightning_only' FROM provisiond.deposits d WHERE tenant_id='upgrade-tenant'),'ledger',(SELECT to_jsonb(l)-'billing_period'-'increment_end' FROM provisiond.ledger_entries l WHERE tenant_id='upgrade-tenant'))::text"
     before_upgrade=h.sql(retained)
     for name in ('api','engine'):
         r=binary(h,name,'--check-schema',ok=False)

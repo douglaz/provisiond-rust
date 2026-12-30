@@ -12,6 +12,33 @@ pub fn secret(prefix: &str) -> anyhow::Result<String> {
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ))
 }
+pub(super) fn exact_secret(token: &str, prefix: &str) -> bool {
+    token.strip_prefix(prefix).is_some_and(|rest| {
+        rest.len() == 64 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+pub(super) fn bearer<'a>(r: &'a crate::http::Request, prefix: &str) -> Option<&'a str> {
+    r.headers
+        .get("authorization")?
+        .strip_prefix("Bearer ")
+        .filter(|v| exact_secret(v, prefix))
+}
+pub(super) fn spending_required() -> Error {
+    Error::new(
+        "authentication",
+        "authentication required",
+        false,
+        json!({"reason":"token"}),
+    )
+}
+pub(super) fn recovery_required() -> Error {
+    Error::new(
+        "authentication",
+        "recovery credential required",
+        false,
+        json!({"reason":"token"}),
+    )
+}
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }

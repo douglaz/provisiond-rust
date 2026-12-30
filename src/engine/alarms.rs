@@ -47,6 +47,10 @@ fn message(name: &str) -> &'static str {
             "a system cancellation failed or its outcome is unknown, and no timer repeats it: the \
              machine may still run and cost money until an operator acts"
         }
+        "traffic_counter_unread" => {
+            "the provider's traffic counter of a machine with a traffic limit was not read for the \
+             account's stated time: the machine can pass its limit unseen"
+        }
         "subject_skipped" => {
             "one account, machine, operation or currency is passed over because its data cannot be \
              processed; the others go on, and it is tried again on every pass"
@@ -94,6 +98,8 @@ impl Engine {
                                           FROM provisiond.meter_lateness
                                           UNION ALL
                                           SELECT name,subject,details FROM provisiond.rate_conditions
+                                          UNION ALL
+                                          SELECT name,subject,details FROM provisiond.traffic_conditions
                                           UNION ALL
                                           -- OPS-48: no timer repeats either. Each attempt alarms once.
                                           SELECT 'cancellation_unfinished',

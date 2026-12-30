@@ -1405,10 +1405,15 @@ def correlation_secrets(w):
     send('admission_token_duplicated','POST','/v1/enrol',None,admission[-128:],
         raw=('{"admission_token":"%s","admission_token":"x"}'%admission).encode())
     # pvr-jlid (D-88): the last 128 bytes of a token in a signup padded with white space to near
-    # the body limit (2 MiB) are not adopted either.
+    # the 8 KiB body limit are not adopted either.
     admission=w.request('POST','/v1/enrol/token',{})['admission_token'];w.private.append(admission)
-    padded=('{"admission_token":"%s"'%admission).encode();padded+=b' '*(2_000_000-len(padded))+b'}'
+    padded=('{"admission_token":"%s"'%admission).encode();padded+=b' '*(8191-len(padded))+b'}'
     send('admission_token_padded','POST','/v1/enrol',None,admission[-128:],raw=padded)
+    # SEC-3/29: an oversized signup body is refused without adopting the supplied ID.
+    admission=w.request('POST','/v1/enrol/token',{})['admission_token'];w.private.append(admission)
+    oversized=('{"admission_token":"%s"'%admission).encode()
+    oversized+=b' '*(8192-len(oversized))+b'}'
+    send('admission_token_above_body_limit','POST','/v1/enrol',None,admission[-128:],raw=oversized)
     # pvr-jlid (D-88): an ordinary id on a signup body the handler refuses, of each kind, is adopted
     # and echoed; each body carries a live token the handler never consumes. The same body with
     # no id gives the same reply apart from the id.
@@ -1476,7 +1481,7 @@ def correlation_secrets(w):
     send('ordinary_within_allowance','POST','/v1/enrol',{'admission_token':admission},str(uuid.uuid4()))
     tokens=[w.request('POST','/v1/enrol/token',{})['admission_token'] for _ in range(3)];w.private.extend(tokens)
     send('ordinary_past_allowance','POST','/v1/enrol',{'admission_token':tokens[0]},f'trace-{random.token_hex(4)}')
-    near=('{"admission_token":"%s"'%tokens[0]).encode();near+=b' '*(2_097_151-len(near))+b'}'
+    near=('{"admission_token":"%s"'%tokens[0]).encode();near+=b' '*(8191-len(near))+b'}'
     send('ordinary_past_allowance_at_the_limit','POST','/v1/enrol',None,str(uuid.uuid4()),raw=near)
     send('admission_token_past_allowance','POST','/v1/enrol',{'admission_token':tokens[1]},'trace-'+tokens[1][-40:])
     send('admission_token_duplicated_past_allowance','POST','/v1/enrol',None,tokens[2][-128:],
@@ -1501,7 +1506,7 @@ def correlation_secrets(w):
     # Operation views and error replies carry the id in the body (WIR-9, WIR-10b): it must be there.
     carried={'bearer','idempotency_key','admission_token_duplicated','operator_bearer','operator_bearer_inside',
         'admission_token_past_allowance','admission_token_duplicated_past_allowance',
-        'admission_token_stray_escape','admission_token_stray_escape_unquoted'}
+        'admission_token_stray_escape','admission_token_stray_escape_unquoted','admission_token_above_body_limit'}
     for name,r in sent.items():
         if name.startswith('ordinary'):continue
         value=r['correlation'];reply=dict(r['reply']);reply.pop('idempotency_key',None)
@@ -1573,7 +1578,7 @@ def correlation_secrets(w):
     # its stored correlation id (the generated one), one access line and its audit record or none.
     expected={'bearer':202,'idempotency_key':202,'idempotency_key_inside':200,'spending_token_without_stem':200,'prefix_spending':200,
         'prefix_recovery':200,'prefix_admission':200,'admission_token':200,'admission_token_first_128':200,'admission_token_last_128':200,
-        'admission_token_duplicated':400,'recovery_credential':200,'admission_token_padded':200,
+        'admission_token_duplicated':400,'recovery_credential':200,'admission_token_padded':200,'admission_token_above_body_limit':400,
         'admission_token_past_allowance':429,'admission_token_duplicated_past_allowance':429,
         'admission_token_stray_escape':400,'admission_token_stray_escape_unquoted':400}
     assert {n:observed[n]['status'] for n in expected}==expected,{n:o['status'] for n,o in observed.items()}
@@ -1586,6 +1591,7 @@ def correlation_secrets(w):
         audited(w,sent[name]['generated'],tenant=tid,verb='deposit',outcome='succeeded')
     for name in ('prefix_recovery','prefix_admission','admission_token_duplicated','admission_token_past_allowance',
             'admission_token_duplicated_past_allowance','admission_token_stray_escape','admission_token_stray_escape_unquoted',
+            'admission_token_above_body_limit',
             *(n for n in statuses if statuses[n]!=200)):
         unaudited(w,sent[name]['generated'])
     for name in ('admission_token','admission_token_first_128','admission_token_last_128','admission_token_padded','ordinary_within_allowance',

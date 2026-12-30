@@ -62,7 +62,7 @@ there is no asynchronous fallback, automatic promotion, connection authority or 
 6. **Close backup sessions; migrate offline if necessary.** Wait for backup and verification to
    finish before component recovery. On the verified replacement topology, run the deployable
    `migrate` binary as the migrator, following [release.md](release.md), including disabled
-   application login and zero old backends. This release requires schema 26 with semantics 5. The runner
+   application login and zero old backends. This release requires schema 28 with semantics 5. The runner
    records one acknowledged migration per transaction and never runs in API/engine startup.
    Unsupported schema/semantic history and legacy incident prerequisites refuse startup. There
    is no down-migration or mixed-release service.
@@ -115,6 +115,14 @@ there is no asynchronous fallback, automatic promotion, connection authority or 
    its original grace end. Its listener stays down until acknowledgment. Before stopping an engine
    to retry after step 2, observe both its persisted mark and its post-COMMIT
    `recovery_step_acknowledged` event; `restart_pass_complete` precedes that boundary.
+
+   The shared Lightning rail asks for every surviving invoice by payment hash. If the node has
+   forgotten an invoice, keep the listener closed and work with the node administrator to restore
+   the authoritative invoice history before retrying. Use the [forgotten-invoice procedure](lightning.md#release-a-slot-for-a-forgotten-invoice)
+   to establish the terminal outcome from retained history. Releasing a watch slot on intact
+   history does not resolve an incident replay. Keep the incident open and escalate an unresolved
+   claim if the retained history cannot establish its outcome.
+
 9. **Reconcile and expose only permitted behavior.** Use independent simulator histories,
    exact retained correlators and non-mutating confirmation. The first complete account pass
    records no absence; only a second pass separated by the current effective visibility window

@@ -1,0 +1,152 @@
+# Hetzner Cloud machines
+
+How to sell Hetzner Cloud servers from one project, with limits on what they can cost. The reasons are in
+[D-151 to D-154](decisions.md#d-151-a-driver-for-hetzner-cloud). No live run has been made: everything here ran against
+[a stand-in](regtest.md#hetzner-cloud-machines-that-do-not-exist).
+
+## The project and its token
+
+Make one project at Hetzner that is used for nothing else. The engine reports every server in it that it did not order, and the caps count only
+its own. Make one API token there with **Read & Write**. A token belongs to one project and reaches no other.
+
+Mark the project: add one SSH key to it in the console, with a name that no other project has, and state that name as `project_marker`. Make a new key pair for this
+and throw the private half away, because the provider takes each public key once in a project and nobody has to log in with it. The engine looks for this key at its start and in each account
+pass. If the token belongs to another project, the key is not there. The engine then believes no answer, buys and deletes nothing, and raises
+`provider_project_unproven`. Leave the key there while the account exists.
+
+Put the token alone in a file of the engine's credentials directory (`CREDENTIALS_DIRECTORY`), for example with systemd's `LoadCredential=`.
+`credential_name` is the file's name. The engine reads it once, at its start, and sends it to `api.hetzner.cloud` only. The API process does not need it.
+
+When the provider refuses the token, the engine stops all calls on the account and raises `provider_credential_refused`: see
+[the runbook](runbook.md#replace-a-refused-provider-credential). Machines that run go on running and costing money until then.
+
+## The account
+
+One row in `provisiond.provider_accounts` for the project. Two rows with the same token or the same marker do not start, because each row has caps of its own. Its descriptor:
+
+```json
+{
+  "kind": "hetzner_cloud",
+  "project_marker": "provisiond-pilot",
+  "credential_name": "hetzner",
+  "allow_orders": true,
+  "currency": "EUR",
+  "price_basis": "net",
+  "max_servers": 5,
+  "max_month_cents": 3000,
+  "traffic_headroom_percent": 50,
+  "traffic_unread_seconds": 600,
+  "offers": [
+    {"id": "small", "name": "2 cores, 4 GB, 80 GB", "server_type": "cpx22", "location": "fsn1", "image": "debian-13"}
+  ],
+  "margin_bps": 1000,
+  "meter_seconds": 60, "call_seconds": 60, "read_seconds": 10, "visibility_seconds": 60, "resolution_seconds": 10,
+  "hold_seconds": 5, "margin_seconds": 60, "negative_seconds": 900, "max_rate_outage_seconds": 21600
+}
+```
+
+| Setting | What it is |
+|---|---|
+| `project_marker` | The name of the SSH key that marks the project: letters, digits, `_` and `-`, at most 63 |
+| `price_basis` | `net` if the invoice has no tax that you must bear, else `gross`. It decides the cost that prices and caps start from |
+| `max_servers` | The most servers at once. It counts those that run, those being ordered, those with an unknown outcome and those whose deletion is not confirmed |
+| `max_month_cents` | The most that a UTC month can cost, in euro cents. This month: what it cost so far and the worst case to its end. The next one: every server for the whole month |
+| `traffic_headroom_percent` | The part of the provider's allowance that is not sold. A machine is deleted at the rest. 50 if it is not stated |
+| `traffic_unread_seconds` | After how long without a reading `traffic_counter_unread` is raised |
+| `offers` | What is sold. Price, stock and allowance come from the provider. A type that is missing, deprecated or not available there is sold out |
+
+The month's cap often comes before the count: a `cpx22` with its address is €6.83 for a whole month without tax, so €30 holds four of them, not five.
+
+**What the caps do not hold:** traffic over the allowance, and a price that the provider raises for servers that already run. When a price rises, read the new sum in the
+console and delete what is too much.
+
+**A server or an address that the engine does not know stops all sales** of the account, because it costs money that no cap counts. The alarm
+`unrecorded_provider_resource` names it. Remove it at the provider: the next account pass sells again. After a deletion the provider can take a moment to remove
+the address, and a pass in that moment stops sales until the next one.
+
+The two caps have no default, and an account without both does not start. `account_sweep_seconds` in the parameters is the interval of the
+traffic readings: use 60. The rate feed needs EUR.
+
+The provider refuses an image that it no longer has, and the create then fails without a charge. The listing does not check images.
+
+## What a customer gets
+
+- **An order** has one Ed25519 key, an optional `user_data` of at most 32 KiB, and `image` `null` or the offer's own. Labels are kept in the service and
+  not sent to the provider. The server's name is the first part of `hostname` with 8 characters of the operation's identifier.
+- **The offer** has `"traffic_bound": {"limit_bytes": N}` and says in `traffic_disclosure` that a machine that reaches it is deleted.
+- **The machine view** has `"traffic": {"limit_bytes": N, "used_bytes": N, "observed_at": "…"}` for this month's outgoing traffic, and `end_reason`:
+  `null`, `customer`, `runway_over`, `rate_outage`, `traffic_limit` or `other`.
+- **"Sold out"** is `invalid_request` with `details.sold_out` `true`. It means that a cap is reached, that the project holds something unknown, or that the provider has none left.
+- **The same key twice:** a second order with a key that is still registered fails with a conflict that says so. The key is free again about a minute after
+  the first machine runs.
+
+`user_data` can hold a secret, for example a one-time key. The provider gets exactly the customer's text, and nothing is joined to it. It is in the
+stored request until the create settles, and then in no table. No log and no answer shows it. It is in the database's write-ahead log and in
+backups made in that time, and the server's own metadata service shows it to every program on the machine. PostgreSQL must not log the parameters of statements, or the text can reach its log:
+set `log_parameter_max_length = 0` and `log_parameter_max_length_on_error = 0`. A text with U+0000 is refused.
+
+## Stop selling
+
+This stops at once every order that has no licence yet, also those that wait in the queue, and touches no machine:
+
+```sql
+UPDATE provisiond.provider_accounts SET descriptor = descriptor || '{"max_servers": 0}' WHERE account = 'hetzner';
+```
+
+An order that was licensed seconds before can still be sent, so read the project once afterwards.
+
+`"allow_orders": false` with a restart of the API and the engine also refuses any order in the driver itself. Reading, metering and deletion go on in both cases.
+
+If the service cannot run, delete the servers in Hetzner's console: the engine then finds them gone and stops their meters. If the token may have leaked, delete it
+there first.
+
+A deletion that ends without proof raises `cancellation_unfinished` when the system asked for it, and nothing repeats it: see
+[the runbook](runbook.md#alarms).
+
+## Raise the headroom
+
+The engine reads `traffic_headroom_percent` at its start. Set `max_servers` to 0, change it, restart the engine, and read the offer: `limit_bytes` must be the new one. Then
+set `max_servers` back and sell again. A machine that runs keeps the limit that its customer accepted.
+
+## Check that the project is empty
+
+After the last machine is deleted, the console must show **no server, no Primary IP and no SSH key but the marker**. An address without a server costs money, and the engine never
+deletes one: remove it by hand.
+The engine compares the project with its records in each account pass and raises `unrecorded_provider_resource` for a server or an address
+(`primary_ip-…`), and `unowned_provider_key` for a key. A key is left over when the reply to its registration was lost. Remove it by hand: until then
+nobody can order with that public key.
+
+```sql
+SELECT resource_kind, resource_id, observed_at FROM provisiond.cleanup_reports WHERE provider_account = 'hetzner';
+SELECT id, state, end_reason FROM provisiond.machines WHERE provider_account = 'hetzner' AND meter_stopped_at IS NULL;
+```
+
+Both must be empty.
+
+## What the first live test must read
+
+A real account, order or payment needs an explicit approval first: see [what is claimed](scope.md). Do it with `max_servers` 1 and a small `max_month_cents`, and record each answer with its date.
+
+1. **Counter freshness.** Send a known amount, for example 20 GB, and note when `outgoing_traffic` shows it. Do it once with one long connection
+   and once with many. The age decides whether [D-153](decisions.md#d-153-a-machine-with-a-traffic-allowance-is-sold-and-deleted-at-half-of-it) can end.
+   Note the speed too: the provider publishes none. Read `included_traffic` of the server itself: if a server that is made during the month has
+   less than its type states, [raise the headroom](#raise-the-headroom) before anything is sold. At the end of a month, note when the counter goes back to zero: the engine expects
+   it within six hours after midnight UTC.
+2. **Price.** Compare the offer's cost with the console's price for the server and the address, and see whether the invoice adds tax.
+3. **The billed hour.** Delete a machine after some minutes and read what the console charges. The caps assume a whole begun hour for the server and for the address.
+4. **Deletion.** After `succeeded`, look in the console for the server, both addresses and the key. Note how long it took,
+   and how long an address stays in the list after its server.
+5. **The replies' form.** See how long a new server takes to appear in the list and in a direct read. The first complete account pass shows that the lists are read. A `404` must be accepted as absence: the deletion above shows it.
+6. **The login.** Log in with the customer's key over IPv4 and IPv6, and see that `user_data` ran. Note the time from the accepted create until port 22 answers.
+7. **Who can still read `user_data`.** See whether any reply of the provider's API gives it back, and whether the metadata service on the
+   machine still gives it a day later and after a restart. A one-time key in it must be of no use by then.
+
+## Published facts
+
+Read on 2026-12-29 at docs.hetzner.cloud and docs.hetzner.com:
+
+- "Your server's bill will never exceed its monthly price cap." and "We always round up the hourly usage of a server."
+- "We only bill for outgoing traffic. Incoming and internal traffic is free." The allowance is `included_traffic` of the server type in its location.
+  Whether a server that lives for a part of the month has the whole allowance is not stated.
+- An IPv4 Primary IP costs €0.0008 an hour and €0.50 a month without tax, also when no server uses it. An IPv6 network is free.
+- 3600 requests an hour for each project, one more each second.

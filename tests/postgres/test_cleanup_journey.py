@@ -6,9 +6,9 @@ import unittest
 from uuid import uuid4
 
 from harness import eventually
-from test_lnvps_journey import iteration_only, journey_database, retire
+from test_lnvps_journey import age_deleted_machine, iteration_only, journey_database, retire
 from w4_regressions import funded
-from w6 import mutation_request_count, operation_state, operator
+from w6 import deletion, mutation_request_count, operation_state, operator
 from workflow import Workflow
 
 ACCOUNT = 'sim-a'
@@ -43,10 +43,10 @@ def hold_sweep(w, held):
     w.provider_control(evidence=dict(operation=None, **({'enumeration': 'rate_limited'} if held else {})))
 
 
-def settle(w, suffix, mode='normal'):
+def settle(w, suffix, mode='normal', *, tenant=None):
     """A create settled through the engine. Returns its operation, machine id and external id."""
     w.provider_control(mode=mode)
-    t = funded(w, suffix)
+    t = funded(w, suffix) if tenant is None else tenant
     assert t['account'] == ACCOUNT
     op = w.request('POST', '/v1/machines', w.create_body(t), t, suffix, status=202)['id']
     w.wait_status(op, 'succeeded')
@@ -244,9 +244,13 @@ class CleanupJourneyTests(unittest.TestCase):
             refused, _, _ = settle(w, 'cnf303-unowned-ack', mode='unowned_key_reply')
             (refused_key,) = registrations(w, refused)
             self.assertEqual(recorded_keys(w, refused), [], 'a negative acknowledgement binds nothing')
-            # A row retention removes binds nothing, whatever its machine reads.
-            retained, _, _ = settle(w, 'cnf303-retained')
+            # D-176: an acknowledged key becomes unbound only after its gone machine ages out.
+            tenant = funded(w, 'cnf303-retained')
+            retained, machine, _ = settle(w, 'cnf303-retained', tenant=tenant)
             (retained_key,) = registrations(w, retained)
+            gone = deletion(w, tenant, machine, 'cnf303-retained-delete')
+            w.wait_status(gone, 'succeeded')
+            age_deleted_machine(w, machine)
             retire(w, retained)
             # A lost registration reply: the provider registered and tagged the key; no order.
             w.provider_control(mode='drop_key_reply')

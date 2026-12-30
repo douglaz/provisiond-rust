@@ -33,7 +33,7 @@ def lnvps_arguments():
 LNVPS_ARGS = lnvps_arguments() if __name__ == '__main__' else None
 
 from harness import CommandFailure, Harness, ROOT, source_digest
-from runner import BLOCKING_CLEANUP_SECONDS, invocation, invocation_leftovers, worker_slot
+from runner import BLOCKING_CLEANUP_SECONDS, invocation, invocation_leftovers, port_blocks, worker_slot
 from w5 import snapshot
 from w6 import create, deletion, lost, purchase_counts
 from workflow import Workflow, trace_events
@@ -88,10 +88,12 @@ def listeners(first, last):
 
 
 def host_preflight():
+    bank = port_blocks(int(os.environ['PROVISIOND_HARNESS_PORT_BASE']))
+    allow_busy = os.environ.get('PROVISIOND_HARNESS_ALLOW_BUSY_HOST') == '1'
     while True:
         if shutil.disk_usage('/').free < 60 * 1024**3:
             raise RuntimeError('journey requires at least 60 GiB free on /')
-        if os.getloadavg()[0] <= 24 and not listeners(25500, 25999):
+        if (allow_busy or os.getloadavg()[0] <= 24) and not listeners(bank.start, bank.stop-1):
             return
         time.sleep(2)
 
@@ -628,6 +630,24 @@ class LnvpsWorkflow(Workflow):
         self.h.sql("INSERT INTO provisiond.provider_accounts(account,assignable,descriptor) "
                    f"VALUES('lab',true,'{descriptor}')")
         return super().launch_api()
+
+    def api_env(self):
+        env = super().api_env()
+        if self.account.get('internal_pilot', {}).get('operator_only'):
+            env['PROVISIOND_ENROLMENT'] = 'invitation'
+        return env
+
+    def enrol(self):
+        if self.api_env().get('PROVISIOND_ENROLMENT') != 'invitation':
+            return super().enrol()
+        from workflow import http
+        status, invitation, _ = http(self.h.ports[7], 'POST', '/v1/invitations', {}, self.operator_tokens[0])
+        assert status == 200
+        code = invitation['invitation_code']
+        token = self.request('POST', '/v1/enrol/token', {})['admission_token']
+        tenant = self.request('POST', '/v1/enrol', dict(admission_token=token, invitation_code=code))
+        self.private.extend([code, token, tenant['spending_token'], tenant['recovery_credential']])
+        return tenant
 
     def start_engine(self, extra=None):
         return super().start_engine(dict(PROVISIOND_PROVIDER_SIMULATOR='',

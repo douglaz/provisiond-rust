@@ -5,8 +5,11 @@ mod auth;
 mod billing;
 mod catalogue;
 mod correlation;
+mod deposit_mint;
+mod entrance;
 mod extension;
 mod funding;
+mod invitations;
 mod operator;
 mod pacing;
 mod routes;
@@ -49,7 +52,21 @@ fn operation_history(operations: &str, receipts: &str, retention_seconds: i64) -
 // including other scopes, rather than scanning live receipts per operation.
 // Receipt presence is distinct from expiry; receiptless rows keep the strict age
 // fallback. Both statements evaluate this relation afresh at statement time.
-const SETTLED_RETENTION: &str = "(WITH candidates AS MATERIALIZED (SELECT id,updated_at FROM provisiond.operations WHERE status IN ('succeeded','failed')) SELECT c.id,COALESCE(r.expires_at,c.updated_at+$1::bigint*interval '1 second') AS retained_until FROM candidates c LEFT JOIN (SELECT r.resource_id,max(r.expires_at) AS expires_at FROM provisiond.idempotency_records r JOIN candidates c ON c.id=r.resource_id WHERE r.resource_kind='operation' GROUP BY r.resource_id) r ON r.resource_id=c.id WHERE (r.resource_id IS NOT NULL AND r.expires_at<=statement_timestamp()) OR (r.resource_id IS NULL AND c.updated_at<statement_timestamp()-$1::bigint*interval '1 second'))";
+const SETTLED_RETENTION: &str = "(WITH candidates AS MATERIALIZED (
+    SELECT o.id,o.updated_at FROM provisiond.operations o
+    WHERE o.status IN ('succeeded','failed')
+      AND NOT (o.kind='create'
+        AND COALESCE(o.request_summary->'temporary_key_ids','[]'::jsonb)<>'[]'::jsonb
+        AND EXISTS (SELECT 1 FROM provisiond.machines m WHERE m.provider_account=o.provider_account
+          AND (m.id=o.machine_id OR (m.correlator_kind='operation_uuid' AND m.correlator_value=o.id::text))
+          AND (m.state<>'deleted' OR COALESCE(m.meter_stopped_at,m.updated_at)
+              >=statement_timestamp()-$1::bigint*interval '1 second'))))
+    SELECT c.id,COALESCE(r.expires_at,c.updated_at+$1::bigint*interval '1 second') AS retained_until
+    FROM candidates c LEFT JOIN (SELECT r.resource_id,max(r.expires_at) AS expires_at
+        FROM provisiond.idempotency_records r JOIN candidates c ON c.id=r.resource_id
+        WHERE r.resource_kind='operation' GROUP BY r.resource_id) r ON r.resource_id=c.id
+    WHERE (r.resource_id IS NOT NULL AND r.expires_at<=statement_timestamp())
+       OR (r.resource_id IS NULL AND c.updated_at<statement_timestamp()-$1::bigint*interval '1 second'))";
 // WIR-16: earliest_runway_until is the minimum non-null runway_until over the
 // non-deleted billable machines: running, stopped and cancellation_scheduled
 // (LDG-37) and failed, which does not stop the meter (LDG-74; D-82).
@@ -81,6 +98,11 @@ struct State {
     queue: Box<dyn Enqueue>,
     sources: Mutex<BTreeMap<IpAddr, Arc<Semaphore>>>,
     rates: Mutex<BTreeMap<String, (Instant, i64)>>,
+    source_rates: Mutex<BTreeMap<(IpAddr, bool), (Instant, i64)>>,
+    operator_sources: Mutex<BTreeMap<(IpAddr, bool), (Instant, i64)>>,
+    proxies: entrance::Proxies,
+    enrolment: invitations::Mode,
+    deposit_limits: deposit_mint::Limits,
     trace: Trace,
     operators: Option<operator::Authority>,
     rail: Arc<funding::Rail>,
@@ -88,7 +110,11 @@ struct State {
 impl State {
     /// A panic inside one of these locks fails every later request that takes it.
     fn poisoned(&self) -> bool {
-        self.sources.is_poisoned() || self.rates.is_poisoned() || self.admission.poisoned()
+        self.sources.is_poisoned()
+            || self.rates.is_poisoned()
+            || self.source_rates.is_poisoned()
+            || self.operator_sources.is_poisoned()
+            || self.admission.poisoned()
     }
 }
 /// WIR-10a: the closed values of an operation view that a list may be filtered by.
@@ -147,18 +173,43 @@ fn as_error(e: anyhow::Error) -> Error {
 }
 impl State {
     fn rate(&self, principal: &str, write: bool) -> Result<()> {
-        let mut rates = self.rates.lock().expect("rates");
+        self.rate_in(&self.rates, format!("{principal}:{write}"), write, false)
+    }
+    fn source_rate(&self, ip: IpAddr, write: bool, operator: bool) -> Result<()> {
+        let table = if operator {
+            &self.operator_sources
+        } else {
+            &self.source_rates
+        };
+        self.rate_in(table, (ip, write), write, true)
+    }
+    fn rate_in<K: Clone + Ord>(
+        &self,
+        table: &Mutex<BTreeMap<K, (Instant, i64)>>,
+        key: K,
+        write: bool,
+        source: bool,
+    ) -> Result<()> {
+        let mut rates = table.lock().expect("rates");
         let interval = Duration::from_millis(self.p.n("rate_interval_ms") as u64);
         rates.retain(|_, (start, _)| start.elapsed() < interval);
-        let key = format!("{principal}:{write}");
         if !rates.contains_key(&key) && rates.len() >= 4096 {
-            return Err(Error::new(
-                "rate_limited",
-                "traffic capacity",
-                true,
-                json!({"retry_after_ms":self.p.n("rate_interval_ms")}),
-            )
-            .into());
+            if !source {
+                return Err(Error::new(
+                    "rate_limited",
+                    "traffic capacity",
+                    true,
+                    json!({"retry_after_ms":self.p.n("rate_interval_ms")}),
+                )
+                .into());
+            }
+            // A burst of distinct sources must not close admission to a new caller.
+            let oldest = rates
+                .iter()
+                .min_by_key(|(_, (start, _))| *start)
+                .map(|(key, _)| key.clone())
+                .expect("full source rates");
+            rates.remove(&oldest);
         }
         let entry = rates.entry(key).or_insert((Instant::now(), 0));
         let limit = self.p.n(if write { "write_limit" } else { "read_limit" });
@@ -169,62 +220,31 @@ impl State {
         Ok(())
     }
     async fn authenticate(&self, r: &Request) -> Result<Value> {
-        let token = r
-            .headers
-            .get("authorization")
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .unwrap_or("");
+        let token = auth::bearer(r, "pvd_s_").ok_or_else(auth::spending_required)?;
         let digest = wire::digest(token.as_bytes());
         let tenant=self.store.value("SELECT COALESCE((SELECT jsonb_build_object('id',id,'status',status,'digest',credential_digest,'generation',credential_generation) FROM provisiond.tenants WHERE credential_digest=$1 AND issued_credential_generation=credential_generation),'null'::jsonb)::text",&[&digest]).await?;
         let stored = tenant["digest"]
             .as_str()
             .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000");
-        if token.is_empty()
-            || !bool::from(digest.as_bytes().ct_eq(stored.as_bytes()))
-            || tenant.is_null()
-        {
-            return Err(Error::new(
-                "authentication",
-                "authentication required",
-                false,
-                json!({"reason":"token"}),
-            )
-            .into());
+        if !bool::from(digest.as_bytes().ct_eq(stored.as_bytes())) || tenant.is_null() {
+            return Err(auth::spending_required().into());
         }
         Ok(tenant)
     }
     /// API-56/WIR-38/API-7: recovery-only maintenance, serialized per tenant.
     /// No response containing a live bearer is retained for replay.
-    async fn revoke(
-        &self,
-        r: &Request,
-        source: IpAddr,
-        correlation: &str,
-        audit: &Audit,
-    ) -> Result<(u16, Value)> {
-        let token = r
-            .headers
-            .get("authorization")
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .unwrap_or("");
+    async fn revoke(&self, r: &Request, correlation: &str, audit: &Audit) -> Result<(u16, Value)> {
+        let token = auth::bearer(r, "pvd_r_").ok_or_else(auth::recovery_required)?;
         let digest = wire::digest(token.as_bytes());
         let tenant = self.store.value("SELECT COALESCE((SELECT jsonb_build_object('id',id,'digest',recovery_digest) FROM provisiond.tenants WHERE recovery_digest=$1),'null'::jsonb)::text", &[&digest]).await?;
-        if token.is_empty()
-            || tenant.is_null()
+        if tenant.is_null()
             || !bool::from(
                 digest
                     .as_bytes()
                     .ct_eq(tenant["digest"].as_str().unwrap_or("").as_bytes()),
             )
         {
-            self.rate(&format!("source:{source}"), true)?;
-            return Err(Error::new(
-                "authentication",
-                "recovery credential required",
-                false,
-                json!({"reason":"token"}),
-            )
-            .into());
+            return Err(auth::recovery_required().into());
         }
         let id = tenant["id"].as_str().context("recovery tenant")?;
         // SEC-32: the recovery credential identified the caller; every outcome from here is recorded.
@@ -253,6 +273,7 @@ impl State {
         let component = self.store.component();
         let mut tx = component.begin().await?;
         tx.serialize_tenants(&[id]).await?;
+        deposit_mint::vacant(&mut tx, id, key, &fingerprint).await?;
         let prior = tx.rows("SELECT fingerprint FROM provisiond.credential_replacements WHERE tenant_id=$1 AND key=$2", &[&id,&key]).await?;
         if let Some(row) = prior.first() {
             audit.stage(Stage::Replay);
@@ -409,14 +430,14 @@ impl State {
             ));
         }
         if act == Some(Act::Enrol) {
-            self.rate(&source.to_string(), true)?;
             // API-33/40, WIR-12, CNF-8: reserve atomically before other body validation. A body that
             // does not parse holds no token, and is refused as any other without one.
             let v = wire::parse(&r.body).unwrap_or_default();
             let admission = self
                 .admission
                 .consume(v["admission_token"].as_str().unwrap_or(""))?;
-            wire::least(wire::unknown(&v, &["admission_token"]))?;
+            wire::least(wire::unknown(&v, &["admission_token", "invitation_code"]))?;
+            let invitation = invitations::digest(self.enrolment, &v)?;
             let spending = auth::secret("pvd_s_")?;
             let recovery = auth::secret("pvd_r_")?;
             let handle = uuid::Uuid::new_v4().to_string();
@@ -451,6 +472,7 @@ impl State {
                 }
                 return Err(error);
             }
+            let invitation = invitations::admit(&mut tx, &invitation).await?;
             let count: i64 = tx
                 .rows(
                     "SELECT count(*) FROM provisiond.tenants WHERE status='pending'",
@@ -473,7 +495,7 @@ impl State {
             )
             .await?;
             tx.rows("INSERT INTO provisiond.tenants(id,credential_digest,recovery_digest,status) VALUES($1,$2,$3,'pending') RETURNING id",&[&id,&wire::digest(spending.as_bytes()),&wire::digest(recovery.as_bytes())]).await?;
-            tx.rows("INSERT INTO provisiond.enrolments(handle,tenant_id,expires_at) VALUES($1::text::uuid,$2,$3::text::timestamptz) RETURNING handle",&[&handle,&id,&auth::time(expiry)]).await?;
+            tx.rows("INSERT INTO provisiond.enrolments(handle,tenant_id,expires_at,invitation_id) VALUES($1::text::uuid,$2,$3::text::timestamptz,$4::text::uuid) RETURNING handle",&[&handle,&id,&auth::time(expiry),&invitation]).await?;
             // SEC-32 (D-83): a signup is recorded once it writes, naming the tenant it creates;
             // there is no caller identity yet.
             audit.signup(&id);
@@ -487,7 +509,6 @@ impl State {
             ));
         }
         if act == Some(Act::Enrolment) {
-            self.rate(&source.to_string(), false)?;
             let v=self.store.value("SELECT COALESCE((SELECT jsonb_build_object('status',t.status) FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE e.handle::text=$1),'null'::jsonb)::text",&[&named]).await?;
             if v.is_null() {
                 return Err(Error::missing().into());
@@ -499,27 +520,9 @@ impl State {
             return Err(Error::missing().into());
         }
         if act == Some(Act::Revoke) {
-            return self.revoke(r, source, correlation, audit).await;
+            return self.revoke(r, correlation, audit).await;
         }
-        // API-3/29/50: identify valid callers through the ordinary checked read
-        // before consulting the failed-auth source allowance. That allowance
-        // must not block unrelated principals sharing an address. Credential
-        // verification still uses the bounded pool; this is no pre-database cap.
-        let source_key = format!("source:{source}");
-        let tenant = match self.authenticate(r).await {
-            Ok(tenant) => tenant,
-            Err(error) => {
-                // Only a credential refusal spends the abuse allowance. Successful
-                // callers sharing an address retain their own API-50 budgets.
-                if error
-                    .downcast_ref::<Error>()
-                    .is_some_and(|e| e.0["kind"] == "authentication")
-                {
-                    self.rate(&source_key, write)?;
-                }
-                return Err(error);
-            }
-        };
+        let tenant = self.authenticate(r).await?;
         let id = tenant["id"].as_str().context("tenant")?;
         // SEC-32: the spending token identified the caller; a changing request is recorded
         // whatever its outcome from here.
@@ -611,14 +614,6 @@ impl State {
         if tenant["status"] == "suspended" {
             return Err(Error::new("suspended", "tenant suspended", false, json!({})).into());
         }
-        // LDG-46: the invoice exists at the node before the store or the customer knows of it.
-        let minted = match (&*self.rail, act) {
-            (funding::Rail::Nodes(nodes), Some(Act::Deposit)) => {
-                let status = tenant["status"].as_str().unwrap_or_default();
-                Some(self.mint(nodes, id, status, &v).await?)
-            }
-            _ => None,
-        };
         // API-7 step 5a repeats under tenant serialization to close concurrent replay.
         let component = self.store.component();
         let mut tx = match component.begin().await {
@@ -657,27 +652,27 @@ impl State {
                 .await?
                 .context("replay disappeared");
         }
-        // API-3/34, WIR-5/9a: expiry can reap the authenticated pending
-        // principal before LDG-35 serialization. The lock needs no live row.
-        let rows = tx
-            .rows("SELECT status FROM provisiond.tenants WHERE id=$1", &[&id])
-            .await?;
-        let row = rows.first().ok_or_else(|| {
-            Error::new(
-                "authentication",
-                "authentication required",
-                false,
-                json!({"reason":"token"}),
-            )
-        })?;
-        let status: String = row.get(0);
-        if status == "suspended" {
-            return Err(Error::new("suspended", "tenant suspended", false, json!({})).into());
+        // API-3/34, WIR-5/9a: expiry can reap the authenticated pending principal.
+        let status = self.tenant_status(&mut tx, id).await?;
+        deposit_mint::vacant(&mut tx, id, key, &fingerprint).await?;
+        if act == Some(Act::Deposit) {
+            let amount = v["amount_sats"].as_i64().context("amount")?;
+            return self
+                .deposit_request(
+                    tx,
+                    deposit_mint::Request {
+                        tenant: id,
+                        key,
+                        fingerprint: &fingerprint,
+                        status: &status,
+                        amount,
+                    },
+                    audit,
+                    correlation,
+                )
+                .await;
         }
-        let response = if act == Some(Act::Deposit) {
-            self.deposit(&mut tx, id, key, &fingerprint, &v, &status, minted)
-                .await?
-        } else if let Some(machine) = delete_machine {
+        let response = if let Some(machine) = delete_machine {
             self.delete(&mut tx, id, machine, r, &v, correlation)
                 .await?
         } else if let Some(machine) = extended_machine {
@@ -699,12 +694,6 @@ impl State {
         }
         self.commit_request(&component, tx, audit, correlation)
             .await?;
-        if act == Some(Act::Deposit) {
-            return self
-                .receipt(id, key, &fingerprint, None)
-                .await?
-                .context("missing deposit receipt");
-        }
         Ok(response)
     }
     async fn authorize_account(&self, tenant: &str, account: &str) -> Result<()> {
@@ -718,6 +707,18 @@ impl State {
         }
         Ok(())
     }
+    /// API-3/34: recheck the tenant after acquiring its serialization lock.
+    async fn tenant_status(&self, tx: &mut Transaction, id: &str) -> Result<String> {
+        let rows = tx
+            .rows("SELECT status FROM provisiond.tenants WHERE id=$1", &[&id])
+            .await?;
+        let status: String = rows.first().ok_or_else(auth::spending_required)?.get(0);
+        if status == "suspended" {
+            return Err(Error::new("suspended", "tenant suspended", false, json!({})).into());
+        }
+        Ok(status)
+    }
+
     /// LDG-20/40, API-34: the latest instant a deposit minted now may expire, or why there is none.
     async fn deposit_expiry(
         &self,
@@ -725,6 +726,9 @@ impl State {
         tenant: &str,
         status: &str,
     ) -> Result<i64> {
+        if let funding::Rail::Lightning(lnd) = &*self.rail {
+            lnd.deposit_gate()?;
+        }
         let health = tx
             .rows(
                 "SELECT halted,stale FROM provisiond.solvency_verdict($1)",
@@ -736,7 +740,11 @@ impl State {
                 return Err(gate(name).into());
             }
         }
-        let mut expiry = auth::now() + self.p.n("deposit_seconds");
+        let mut expiry = auth::now()
+            + match &*self.rail {
+                funding::Rail::Lightning(lnd) => lnd.expiry,
+                _ => self.p.n("deposit_seconds"),
+            };
         if status == "pending" {
             let rows = tx.rows("SELECT floor(extract(epoch FROM expires_at))::bigint FROM provisiond.enrolments WHERE tenant_id=$1",&[&tenant]).await?;
             let remaining: i64 = rows
@@ -754,57 +762,6 @@ impl State {
     async fn derivation_index(tx: &mut Transaction) -> Result<i64> {
         let sql = "SELECT nextval('provisiond.deposit_derivation_index')";
         Ok(tx.rows(sql, &[]).await?[0].get(0))
-    }
-    /// LDG-46/50, WIR-14: the two destinations at the nodes. No transaction is open while the nodes
-    /// answer. What is made here and then not stored was shown to nobody: the invoice expires and
-    /// its index is not used again. The caller may repeat the request with the same key.
-    async fn mint(
-        &self,
-        nodes: &funding::nodes::Nodes,
-        tenant: &str,
-        status: &str,
-        v: &Value,
-    ) -> Result<funding::nodes::Minted> {
-        let amount = v["amount_sats"].as_i64().context("amount")?;
-        if amount > funding::nodes::LARGEST_SATS {
-            return Err(Error::field("/amount_sats").into());
-        }
-        let component = self.store.component();
-        let mut tx = component.begin().await?;
-        let latest = self.deposit_expiry(&mut tx, tenant, status).await?;
-        let index = Self::derivation_index(&mut tx).await?;
-        tx.rollback().await?;
-        let _call = component.external(crate::store::ExternalKind::Rail)?;
-        nodes.mint(amount, latest, index).await.map_err(|error| {
-            (self.trace)(json!({"event":"deposit_mint_failed","error":format!("{error:#}")}));
-            let message = "the payment nodes made no deposit; repeat the request";
-            Error::new("network", message, true, json!({})).into()
-        })
-    }
-    #[allow(clippy::too_many_arguments)]
-    async fn deposit(
-        &self,
-        tx: &mut Transaction,
-        tenant: &str,
-        key: &str,
-        fingerprint: &str,
-        v: &Value,
-        status: &str,
-        minted: Option<funding::nodes::Minted>,
-    ) -> Result<(u16, Value)> {
-        let latest = self.deposit_expiry(tx, tenant, status).await?;
-        let id = uuid::Uuid::new_v4().to_string();
-        let amount = v["amount_sats"].as_i64().context("amount")?;
-        let to = match minted {
-            Some(minted) => minted,
-            // STO-54 and the deposit schema: derive the simulator address from its
-            // index, so a rollback fixture can actually detect address reuse.
-            None => funding::simulated(&id, Self::derivation_index(tx).await?, amount, latest),
-        };
-        let body = funding::deposit_body(&id, &to, amount, &self.rail, &self.p);
-        tx.rows("INSERT INTO provisiond.deposits(id,tenant_id,requested_sats,payment_hash,address,derivation_index,idempotency_key,expires_at,invoice) VALUES($1::text::uuid,$2,$3,$4,$5,$9,$6,$7::text::timestamptz,$8) RETURNING id",&[&id,&tenant,&amount,&to.payment_hash,&to.address,&key,&auth::time(to.expires),&to.invoice,&to.index]).await?;
-        tx.rows("INSERT INTO provisiond.idempotency_records(scope_kind,scope_id,key,fingerprint,resource_kind,resource_id,status,response_body,expires_at) VALUES('tenant',$1,$2,$3,'deposit',$4::text::uuid,200,$5::text::jsonb,transaction_timestamp()+$6::bigint*interval '1 second') RETURNING resource_id",&[&tenant,&key,&fingerprint,&id,&body.to_string(),&self.p.n("receipt_seconds")]).await?;
-        Ok((200, body))
     }
 }
 impl State {
@@ -880,6 +837,7 @@ impl State {
             )
             .into());
         }
+        crate::terms::check_user_data(v, descriptor)?;
         let accepted_rate = &selected.rate;
         let rate = !accepted_rate.is_null();
         if let Some(o) = offer {
@@ -912,7 +870,9 @@ impl State {
                 snapshot["status"] != "terminated",
             ));
         }
-        if !sellable {
+        if offer.is_some_and(|offer| offer["sold_out"] == true) {
+            refusals.push(Error::sold_out());
+        } else if !sellable {
             refusals.push(Error::new(
                 "invalid_request",
                 "offer not sellable",
@@ -1000,6 +960,8 @@ impl State {
             )
             .into());
         }
+        // D-152: under the same row lock, and before any money is set aside.
+        tx.room_for(account, None, &o).await?;
         let declared =
             pricing::cancellation_date(&o, descriptor)?.map(|date| format!("{date}T00:00:00Z"));
         let request = CreateRequest {
@@ -1370,6 +1332,19 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         read.periodic >= reads.periodic && write.periodic >= writes.periodic,
         "the store sets aside no checkout for the API's periodic components"
     );
+    let needed = read.checkouts() + write.checkouts() + crate::store::MESSAGE_CONNECTIONS;
+    let capacity = store
+        .value(
+            "SELECT to_json(current_setting('max_connections')::int
+        - current_setting('superuser_reserved_connections')::int
+        - current_setting('reserved_connections')::int)::text",
+            &[],
+        )
+        .await?;
+    ensure!(
+        capacity.as_u64().is_some_and(|n| n >= needed as u64),
+        "API pools and check message need {needed} ordinary PostgreSQL connections"
+    );
     let incident = crate::store::incident::current(&store).await?;
     trace(json!({"event":"recovery_startup_decision","component":"api","incident":incident}));
     ensure!(
@@ -1381,12 +1356,34 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     let p = Parameters::load()?;
     // OVR-10b, STO-13: validate the whole local service configuration before
     // binding or reporting readiness. --check-schema never enters this path.
-    let address = crate::address::loopback(
-        &crate::environment::var("PROVISIOND_API_LISTEN")
-            .context("missing PROVISIOND_API_LISTEN")?,
-    )
-    .context("PROVISIOND_API_LISTEN must be a loopback socket address with a positive port")?;
     let rail = Arc::new(funding::Rail::load()?);
+    let enrolment = invitations::Mode::load(rail.real_money())?;
+    let deposit_limits = deposit_mint::Limits::load()?;
+    let (address, proxies) = entrance::Proxies::load(rail.real_money())?;
+    if enrolment == invitations::Mode::Open {
+        let restricted = store.value("SELECT to_json(EXISTS(SELECT FROM provisiond.provider_accounts
+            WHERE assignable AND descriptor->'internal_pilot'->'operator_only'='true'::jsonb))::text", &[]).await?;
+        ensure!(
+            restricted != true,
+            "open enrolment is incompatible with an assignable operator_only account"
+        );
+    }
+    if let funding::Rail::Lightning(lnd) = &*rail {
+        ensure!(
+            lnd.expiry < p.n("tenant_seconds") - p.n("finality_seconds"),
+            "Lightning invoice_expiry_seconds must fit inside the signup window"
+        );
+    }
+    let customer_connections = Arc::new(Semaphore::new(crate::environment::positive(
+        "PROVISIOND_API_CONNECTIONS",
+        128,
+        4096,
+    )?));
+    let operator_connections = Arc::new(Semaphore::new(crate::environment::positive(
+        "PROVISIOND_OPERATOR_CONNECTIONS",
+        16,
+        4096,
+    )?));
     let operators = operator::Authority::load()?;
     if let Some(authority) = &operators {
         authority.exclude_customer_credentials(&store).await?;
@@ -1444,6 +1441,11 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
         queue: Box::new(Queue),
         sources: Mutex::new(BTreeMap::new()),
         rates: Mutex::new(BTreeMap::new()),
+        source_rates: Mutex::default(),
+        operator_sources: Mutex::default(),
+        proxies,
+        enrolment,
+        deposit_limits,
         trace: trace.clone(),
         operators,
         rail: rail.clone(),
@@ -1500,16 +1502,15 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
                         ensure!(!state.poisoned(), "API request task panicked in shared state");
                     }
                 }
-                (socket, peer) = accepted(&listener, &trace) => {
+                (socket, peer) = accepted(&listener, &trace), if customer_connections.available_permits() != 0 => {
+                    let permit = customer_connections.clone().try_acquire_owned().expect("admitted connection");
                     let state = state.clone();
-                    requests.spawn(async move {
-                        // Caller disconnects carry no secret diagnostic.
-                        let _ = connection(socket, peer, state, false).await;
-                    });
+                    requests.spawn(connection_with_slot(socket, peer, state, false, permit));
                 }
-                (socket, peer) = async {match &operator_listener {Some(listener)=>accepted(listener, &trace).await,None=>std::future::pending().await}} => {
-                    let state=state.clone();
-                    requests.spawn(async move {let _=connection(socket,peer,state,true).await;});
+                (socket, peer) = async {match &operator_listener {Some(listener)=>accepted(listener, &trace).await,None=>std::future::pending().await}}, if operator_connections.available_permits() != 0 => {
+                    let permit = operator_connections.clone().try_acquire_owned().expect("admitted connection");
+                    let state = state.clone();
+                    requests.spawn(connection_with_slot(socket, peer, state, true, permit));
                 }
             }
         }
@@ -1595,13 +1596,86 @@ async fn answered<T>(r: &Request, work: impl Future<Output = T>) -> T {
         work.await
     }
 }
+async fn connection_with_slot(
+    socket: TcpStream,
+    peer: SocketAddr,
+    state: Arc<State>,
+    operator: bool,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let _ = connection(socket, peer, state, operator).await;
+}
 async fn connection(
     mut socket: TcpStream,
     peer: SocketAddr,
     state: Arc<State>,
     operator: bool,
 ) -> Result<()> {
-    let r = tokio::time::timeout(Duration::from_secs(5), http::read(&mut socket)).await??;
+    const READ: Duration = Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + READ;
+    let mut reader = tokio::io::BufReader::new(&mut socket);
+    let (mut r, len) = tokio::time::timeout_at(deadline, http::read_head(&mut reader)).await??;
+    let path = r.target.split('?').next().unwrap_or(&r.target);
+    let act = routes::act(&r.method, path, Listener::Customer).map(|(act, _, _)| act);
+    let hidden = routes::hidden(&r.method, path);
+    // WIR-4a: the source budget exempts only the customer preflight answered here.
+    let preflight = !operator
+        && !hidden
+        && r.method == "OPTIONS"
+        && len <= entrance::SMALL_BODY
+        && (path == "/v1" || path.starts_with("/v1/"));
+    let source = if operator {
+        Ok(entrance::group(peer.ip()))
+    } else {
+        state.proxies.source(peer.ip(), &r)
+    };
+    let prepared = async {
+        let ip = *source.as_ref().map_err(|_| Error::field("/source"))?;
+        if !preflight && (operator || r.method == "OPTIONS" || (!hidden && act != Some(Act::Token)))
+        {
+            state.source_rate(ip, r.method != "GET", operator)?;
+        }
+        if len <= entrance::SMALL_BODY {
+            return Ok(entrance::SMALL_BODY);
+        }
+        if operator || act != Some(Act::Create) || len > http::LARGE_BODY {
+            return Err(Error::field("/body").into());
+        }
+        let tenant = answered(&r, state.authenticate(&r)).await?;
+        if tenant["status"] == "pending" {
+            return Err(Error::new(
+                "not_activated",
+                "funding required",
+                false,
+                json!({"activation_minimum_sats":state.p.n("activation_sats")}),
+            )
+            .into());
+        }
+        // Authorize again at the normal handler entry after receiving the body. The credential
+        // and tenant state can change while the sender is still transmitting.
+        Ok(http::LARGE_BODY)
+    }
+    .await;
+    let read_limit = match &prepared {
+        Ok(limit) => Some(*limit),
+        // SEC-3 (D-88): screen a source-limited signup's correlation ID without
+        // parsing its body. The same size and read deadline still apply.
+        Err(_)
+            if !operator
+                && act == Some(Act::Enrol)
+                && source.is_ok()
+                && len <= entrance::SMALL_BODY =>
+        {
+            Some(entrance::SMALL_BODY)
+        }
+        Err(_) => None,
+    };
+    if let Some(limit) = read_limit {
+        tokio::time::timeout_at(deadline, http::read_body(&mut reader, &mut r, len, limit))
+            .await??;
+    }
+    let prepared = prepared.map(|_| ());
+    let _ = reader.into_inner();
     #[cfg(feature = "store-test-hooks")]
     if std::env::var("PROVISIOND_TEST_CONTROL").is_ok_and(|root| {
         std::fs::remove_file(std::path::Path::new(&root).join("panic-request")).is_ok()
@@ -1611,11 +1685,11 @@ async fn connection(
     // D-88: test-hook builds count the strict parses this request causes, the decision's included.
     #[cfg(feature = "store-test-hooks")]
     let parses = wire::PARSES.load(std::sync::atomic::Ordering::SeqCst);
-    // WIR-4/API-28, SEC-3 (D-87, D-88): the one decision on the caller's id, after the whole
-    // request is read and before anything about it is printed or stored, on both listeners. A
-    // value that could be a secret is not adopted and the request gets a generated id, as with no
-    // header. It parses no body: the signup handler parses its body once, after its allowance.
-    let correlation = correlation::adopted(&r, operator)
+    // WIR-4/API-28, SEC-3 (D-87, D-88): a request with an unread body or a possible
+    // secret in its correlation ID gets a generated ID. The decision never parses the
+    // body. The signup handler parses it once, after its allowance.
+    let correlation = read_limit
+        .and_then(|_| correlation::adopted(&r, operator))
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut headers = vec![
@@ -1626,19 +1700,15 @@ async fn connection(
         ),
         ("Access-Control-Allow-Origin".into(), "*".into()),
         ("Vary".into(), "Origin".into()),
+        ("Cache-Control".into(), "no-store".into()),
     ];
-    let hidden = routes::hidden(&r.method, r.target.split('?').next().unwrap_or(&r.target));
     // SEC-32/33/34 (D-83): the customer request's audit context. Only `handle` fills it; it is
     // read and printed below, here only, so every customer route reaches the same record.
     let audit = Audit::new(&r.method, r.target.split('?').next().unwrap_or(&r.target));
     if operator || hidden {
-        headers.retain(|(k, _)| k == "X-Correlation-Id");
+        headers.retain(|(k, _)| k == "X-Correlation-Id" || k == "Cache-Control");
     }
-    let (status, body) = if !operator
-        && !hidden
-        && r.method == "OPTIONS"
-        && r.target.starts_with("/v1")
-    {
+    let (status, body) = if prepared.is_ok() && preflight {
         headers.extend([
             (
                 "Access-Control-Allow-Methods".into(),
@@ -1654,15 +1724,17 @@ async fn connection(
     } else {
         // WIR-49: dropping the held caller cancels issuance and frees its source slot.
         let result = if operator {
-            answered(&r, state.operator_handle(&r, &correlation)).await
+            answered(&r, state.operator_handle(&r, &correlation, prepared)).await
+        } else if let Err(error) = prepared {
+            Err(error)
         } else if r.target.split('?').next() == Some("/v1/enrol/token") && r.method == "POST" {
             let mut peek = [0];
-            tokio::select! {result=state.handle(&r,peer.ip(),&correlation,&audit)=>result,_=socket.peek(&mut peek)=>{(state.trace)(json!({"event":"token_request_abandoned","correlation_id":correlation}));return Ok(());}}
+            tokio::select! {result=state.handle(&r,source?,&correlation,&audit)=>result,_=socket.peek(&mut peek)=>{(state.trace)(json!({"event":"token_request_abandoned","correlation_id":correlation}));return Ok(());}}
         } else {
             // STO-7/CNF-296: cancel a real HTTP handler in a fixture while its
             // sent COMMIT remains owned by Process. Ordinary builds ignore it.
             tokio::select! {
-                result = answered(&r, state.handle(&r, peer.ip(), &correlation, &audit)) => result,
+                result = answered(&r, state.handle(&r, source?, &correlation, &audit)) => result,
                 _ = async {
                     #[cfg(feature = "store-test-hooks")]
                     if std::env::var("PROVISIOND_TEST_CONTROL").is_ok_and(|root|std::path::Path::new(&root).join("cancel-disconnected").exists()) {
@@ -1755,7 +1827,9 @@ async fn reply(
         (state.trace)(event);
     }
     (state.trace)(
-        json!({"event":"http_response","method":r.method,"path":r.target.split('?').next(),"status":status,"correlation_id":correlation}),
+        json!({"event":"http_response","method":r.method,"path":r.target.split('?').next()
+            .filter(|path| !path.to_ascii_lowercase().contains(wire::CREDENTIAL_STEM)),
+            "status":status,"correlation_id":correlation}),
     );
     // SEC-32 (D-119): a client that has its reply finds the request's lines written.
     state.flush_trace().await;
@@ -1777,7 +1851,11 @@ async fn reply(
             }
         }
     }
-    http::respond(socket, status, &body, headers).await
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        http::respond(socket, status, &body, headers),
+    )
+    .await?
 }
 
 /// STO-55 (D-93): a statement of housekeeping's transaction refused on a lock wait or deadlock.
@@ -1808,9 +1886,19 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
             }
         }
         let probe = format!(
-            "SELECT to_json(EXISTS(SELECT 1 FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE t.status='pending' AND e.expires_at<statement_timestamp()) OR EXISTS(SELECT 1 FROM {SETTLED_RETENTION} due))::text"
+            "SELECT to_json(EXISTS(SELECT 1 FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE t.status='pending' AND e.expires_at<statement_timestamp()
+                AND NOT EXISTS(SELECT FROM provisiond.deposits d WHERE d.tenant_id=t.id
+                  AND (d.expires_at+$2::bigint*interval '1 second'>statement_timestamp()
+                      OR (d.lightning_only AND NOT d.lightning_final))))
+                OR EXISTS(SELECT 1 FROM {SETTLED_RETENTION} due) OR EXISTS(SELECT FROM provisiond.deposit_mints WHERE bridge_until<=statement_timestamp()))::text"
         );
-        let work = match store.value(&probe, &[&p.n("retention_seconds")]).await {
+        let work = match store
+            .value(
+                &probe,
+                &[&p.n("retention_seconds"), &p.n("finality_seconds")],
+            )
+            .await
+        {
             Ok(work) => work,
             Err(error) => {
                 skipped(&component, "work_probe", &error);
@@ -1839,13 +1927,17 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
             }
             tx.rows("SELECT pg_advisory_xact_lock(1347572816,0)", &[])
                 .await?;
-        let expired=tx.rows("SELECT e.tenant_id FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE t.status='pending' AND e.expires_at<transaction_timestamp() AND NOT EXISTS(SELECT 1 FROM provisiond.deposits d WHERE d.tenant_id=t.id AND d.expires_at+$1::bigint*interval '1 second'>transaction_timestamp()) ORDER BY e.tenant_id",&[&p.n("finality_seconds")]).await?;
+        let expired=tx.rows("SELECT e.tenant_id FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id WHERE t.status='pending' AND e.expires_at<transaction_timestamp() AND NOT EXISTS(SELECT 1 FROM provisiond.deposits d WHERE d.tenant_id=t.id AND (d.expires_at+$1::bigint*interval '1 second'>transaction_timestamp()
+            OR (d.lightning_only AND NOT d.lightning_final))) ORDER BY e.tenant_id",&[&p.n("finality_seconds")]).await?;
         for row in expired {
             let tenant: String = row.get(0);
             tx.serialize_tenants(&[&tenant]).await?;
             tx.rows(
-                "DELETE FROM provisiond.tenants WHERE id=$1 AND status='pending' RETURNING id",
-                &[&tenant],
+                "DELETE FROM provisiond.tenants WHERE id=$1 AND status='pending'
+                 AND NOT EXISTS(SELECT FROM provisiond.deposits d WHERE d.tenant_id=$1
+                    AND (d.expires_at+$2::bigint*interval '1 second'>statement_timestamp()
+                    OR (d.lightning_only AND NOT d.lightning_final))) RETURNING id",
+                &[&tenant,&p.n("finality_seconds")],
             )
             .await?;
             tx.rows("DELETE FROM provisiond.enrolments e WHERE tenant_id=$1 AND NOT EXISTS(SELECT 1 FROM provisiond.tenants t WHERE t.id=e.tenant_id) RETURNING handle",&[&tenant]).await?;
@@ -1856,6 +1948,7 @@ async fn housekeeping(store: Arc<Store>, p: Parameters) -> Result<()> {
             "WITH due AS MATERIALIZED (SELECT id,retained_until FROM {SETTLED_RETENTION} eligible), removed AS (DELETE FROM provisiond.operations o USING due WHERE o.id=due.id RETURNING o.id,o.tenant_id,o.created_at,o.kind,o.machine_id) INSERT INTO provisiond.retired_operations(id,tenant_id,created_at,retained_until,kind,machine_id) SELECT o.id,o.tenant_id,o.created_at,due.retained_until,o.kind,o.machine_id FROM removed o JOIN due ON due.id=o.id RETURNING id"
         );
         tx.rows(&purge, &[&p.n("retention_seconds")]).await?;
+        tx.rows("DELETE FROM provisiond.deposit_mints WHERE bridge_until<=statement_timestamp() RETURNING attempt", &[]).await?;
             Ok(true)
         }
         .await;
@@ -1945,17 +2038,51 @@ mod reply_tests {
                 process.trace(),
             )?),
             p: Parameters {
-                value: json!({"source_concurrency":2}),
+                value: json!({"source_concurrency":2,"rate_interval_ms":60_000,"read_limit":1}),
             },
             admission: Admission::new(1, 60, 16)?,
             catalog: BTreeMap::new(),
             queue: Box::new(Queue),
             sources: Mutex::default(),
             rates: Mutex::default(),
+            source_rates: Mutex::default(),
+            operator_sources: Mutex::default(),
+            proxies: entrance::Proxies::default(),
+            enrolment: invitations::Mode::Open,
+            deposit_limits: deposit_mint::Limits::load()?,
             trace: process.trace(),
             operators: None,
             rail: Arc::new(funding::Rail::Simulator(([127, 0, 0, 1], 9).into())),
         }))
+    }
+
+    #[tokio::test]
+    async fn a_full_source_table_does_not_close_customer_admission() {
+        let mut process = Process::new(Arc::new(|_| {}));
+        let (first, second, entries, tenant) = {
+            let state = state(&process).unwrap();
+            let mut sources = state.source_rates.lock().unwrap();
+            let now = Instant::now();
+            sources.extend((0..4096u128).map(|n| {
+                let ip = std::net::Ipv6Addr::from(n << 64).into();
+                ((ip, false), (now, 1))
+            }));
+            drop(sources);
+            let caller = std::net::Ipv6Addr::from(4096u128 << 64).into();
+            let first = state.source_rate(caller, false, false);
+            let second = state.source_rate(caller, false, false);
+            let entries = state.source_rates.lock().unwrap().len();
+            (first, second, entries, state.rate("tenant", false))
+        };
+        Arc::get_mut(&mut process)
+            .unwrap()
+            .shutdown(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(first.is_ok(), "full source table refused a new caller");
+        assert!(second.is_err());
+        assert_eq!(entries, 4096);
+        assert!(tenant.is_ok());
     }
 
     /// Serves one `POST /v1/enrol/token`, which needs no database, with `serve`. The process's

@@ -26,6 +26,9 @@ suite:
   without it the journey fails before it starts anything.
 - `/` must have at least 60 GiB free, wherever the harness root lives. With less, the journey refuses
   to start.
+- The selected port allocation must be free. Journeys normally wait for a one-minute load at or
+  below 24. On a capped host designated for busy runs, set `PROVISIOND_HARNESS_ALLOW_BUSY_HOST=1`
+  to start regardless of CPU load. The port, storage and journey deadline checks still apply.
 
 ### Where the harness root lives
 
@@ -173,6 +176,10 @@ the others are the driver's to handle, or do not reach the service.
 | A payment on the chain carries its block's time, and none before it is in a block | Each payment carries the time the test gives |
 | A paid AMP invoice is `SETTLED` with index 0, and its payment uses an index that LND shows for no invoice | It has no such invoice. The driver leaves it out and goes past the missing index |
 | `bitcoind` does not relay a taproot output below 330 sats | It accepts any amount, and older cases use 55 to 66 sats |
+
+To exercise the shared gRPC rail and invitation enrolment, run `--phase regtest --case regtest_lightning --jobs 1`.
+It uses its own real regtest nodes and PostgreSQL pair. The [client API notes](client-funding.md) describe
+the payment cases. The focused run is separate from the dual-rail regtest inventory.
 
 ## A purchase from the real provider software
 

@@ -73,7 +73,7 @@ impl super::Transaction {
     pub async fn effective_descriptor(&mut self, account: &str) -> Result<Value> {
         let row=self.rows("SELECT descriptor::text,ceil(greatest((descriptor->>'visibility_seconds')::numeric,COALESCE((SELECT max(extract(epoch FROM observed_at-dispatched_at)) FROM provisiond.provider_observations WHERE provider_account=$1),0)))::bigint FROM provisiond.provider_accounts WHERE account=$1",&[&account]).await?.remove(0);
         let mut descriptor: Value = serde_json::from_str(&row.get::<_, String>(0))?;
-        if descriptor["kind"] == "lnvps" {
+        if descriptor["kind"] != "local_simulator" {
             descriptor = crate::terms::engine_descriptor(account, &descriptor)?;
         }
         Ok(crate::pricing::with_visibility(&descriptor, row.get(1)))

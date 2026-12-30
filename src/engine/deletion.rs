@@ -3,22 +3,40 @@ use super::*;
 use crate::wire::{Error, Reason};
 impl Engine {
     /// LDG-13/16/64: the exhaustion sweep, then the sweep at an outage's bound. A currency with a rate
-    /// has only the first and one without has only the second. Each machine is routed in its own
+    /// has only the first and one without has only the second. Then the machines at their traffic bound,
+    /// which neither rate nor money changes (D-153). Each machine is routed in its own
     /// transaction.
     pub async fn route_cancellations(&self) -> Result<()> {
         self.route_exhausted_machines().await?;
-        self.route_outage_bound().await
+        self.route_outage_bound().await?;
+        self.route_traffic_bound().await
     }
     async fn route_outage_bound(&self) -> Result<()> {
+        self.route_bound("outage_bound", "deadline", "rate_outage_bound")
+            .await
+    }
+    async fn route_traffic_bound(&self) -> Result<()> {
+        self.route_bound("traffic_bound", "traffic_observed_at", "traffic_allowance")
+            .await
+    }
+    /// The machines of one bound's view, each cancelled once with the bound's reason.
+    async fn route_bound(
+        &self,
+        bound: &'static str,
+        order: &'static str,
+        reason: &'static str,
+    ) -> Result<()> {
         self.database.ensure_new_work()?;
         let component = self.database.reconciliation_component();
         let reached = self
-            .transaction(&component, |tx| {
+            .transaction(&component, move |tx| {
                 Box::pin(async move {
                     let rows = tx
                         .rows(
-                            "SELECT machine_id::text,tenant_id FROM provisiond.outage_bound_machines
-                             ORDER BY deadline,machine_id",
+                            &format!(
+                                "SELECT machine_id::text,tenant_id FROM provisiond.{bound}_machines
+                                 ORDER BY {order},machine_id"
+                            ),
                             &[],
                         )
                         .await?;
@@ -33,17 +51,16 @@ impl Engine {
             let (id, owner) = (machine.clone(), tenant.clone());
             let routing = self.transaction(&component, move |tx| {
                 let (machine, tenant) = (id.clone(), owner.clone());
-                Box::pin(async move { tx.route_outage_bound(&machine, &tenant).await })
+                Box::pin(async move { tx.route_bound(&machine, &tenant, bound, reason).await })
             });
             let routing = async { Ok((routing.await?, true)) };
-            let routed = self
-                .subject(&component, "outage_bound", machine, routing)
-                .await?;
+            let routed = self.subject(&component, bound, machine, routing).await?;
             if routed == Some(true) {
-                component.trace(json!({"event":"outage_bound_machine_routed","machine":machine}));
+                component
+                    .trace(json!({"event":format!("{bound}_machine_routed"),"machine":machine}));
             }
         }
-        self.subjects_left(&component, "outage_bound", |id| {
+        self.subjects_left(&component, bound, |id| {
             reached.iter().any(|(machine, _)| machine == id)
         })
         .await
@@ -98,7 +115,7 @@ impl Engine {
         // OPS-2/23, WIR-22: repeat caller validation before decision/fence,
         // capability, marker or dispatch. System cleanup and operator retries
         // never had a customer acknowledgment to repeat.
-        let data=self.preflight_value(c,component,e,"delete_target","SELECT jsonb_build_object('account',o.provider_account,'external_id',m.external_id,'machine_id',m.id,'machine_account',m.provider_account,'request',o.request,'requested_by',o.requested_by,'summary',o.request_summary)::text FROM provisiond.operations o LEFT JOIN provisiond.machines m ON m.id=o.machine_id AND m.tenant_id=o.tenant_id WHERE o.id::text=$1",&[&c.id]).await?;
+        let data=self.preflight_value(c,component,e,"delete_target","SELECT jsonb_build_object('account',o.provider_account,'external_id',m.external_id,'machine_id',m.id,'machine_account',m.provider_account,'request',o.request,'requested_by',o.requested_by,'summary',o.request_summary,'correlator',m.correlator_value,'traffic',EXISTS(SELECT 1 FROM provisiond.episodes e WHERE e.id=o.episode_id AND e.reasons ? 'traffic_allowance'))::text FROM provisiond.operations o LEFT JOIN provisiond.machines m ON m.id=o.machine_id AND m.tenant_id=o.tenant_id WHERE o.id::text=$1",&[&c.id]).await?;
         if data["requested_by"] == "caller" {
             let mut bad = crate::wire::unknown(&data["request"], &["acknowledge_destruction"]);
             if data["request"]["acknowledge_destruction"] != true {
@@ -128,13 +145,28 @@ impl Engine {
             )
             .into());
         }
+        let account = data["account"].as_str().context("delete account")?;
+        let descriptor = d.catalog.get(account).context("delete descriptor")?;
+        // D-153: a disk is destroyed for its traffic only on a counter that was read just now.
+        let mut counter = None;
+        if data["traffic"] == true {
+            let get = json!({"account":account,"operation":c.id,"external_id":data["external_id"]});
+            let read = self
+                .credential_read(component, d, descriptor, "/get", &get, e.into())
+                .await?;
+            counter = read
+                .ok()
+                .filter(|machine| machine["correlator"] == data["correlator"])
+                .and_then(|machine| machine["traffic_bytes"].as_i64())
+                .map(|bytes| (bytes, chrono::Utc::now()));
+        }
         let claim = c.clone();
         let decision = self
             .transaction_stoppable(
                 component,
                 &mut move |tx| {
                     let c = claim.clone();
-                    Box::pin(async move { tx.delete_decision(&c).await })
+                    Box::pin(async move { tx.delete_decision(&c, counter).await })
                 },
                 Some(&e.stopped),
                 None,
@@ -144,8 +176,6 @@ impl Engine {
         if decision == "finished" || decision == "deferred" || decision == "no_rate" {
             return Ok(None);
         }
-        let account = data["account"].as_str().context("delete account")?;
-        let descriptor = d.catalog.get(account).context("delete descriptor")?;
         if !crate::pricing::has(descriptor, "delete_machine") {
             return Err(Error::new(
                 "unsupported",
@@ -190,7 +220,8 @@ impl Engine {
                 component,
                 d,
                 "/delete",
-                &json!({"account":account,"operation":c.id,"external_id":data["external_id"]}),
+                &json!({"account":account,"operation":c.id,"external_id":data["external_id"],
+                    "correlator":data["correlator"]}),
                 e,
             )
             .await?;

@@ -25,7 +25,7 @@ TOKEN = re.compile(r'''
 # The layer of each file: the longest matching prefix decides. A new top-level file needs a line here.
 LAYERS = {
     'address.rs': 'core', 'alarm.rs': 'core', 'environment.rs': 'core', 'local.rs': 'core',
-    'pricing.rs': 'core', 'retry.rs': 'core', 'terms.rs': 'terms', 'wire.rs': 'core', 'lib.rs': 'root', 'http.rs': 'http',
+    'pricing.rs': 'core', 'retry.rs': 'core', 'terms.rs': 'terms', 'wire.rs': 'core', 'lib.rs': 'root', 'http.rs': 'http', 'http/': 'http',
     'venues.rs': 'venues', 'venues/': 'venues',
     'store/': 'store', 'entry.rs': 'entry', 'ledger.rs': 'ledger', 'ledger/': 'ledger',
     'engine.rs': 'engine', 'engine/': 'engine', 'engine/provider.rs': 'provider',
@@ -54,12 +54,12 @@ SIGNATURE = TRAIT | {
     'BoxFuture', 'Option', 'Result', 'Send', 'String', 'Sync', 'Transaction', 'Value', 'bool', 'str', 'i64',
     'DateTime', 'Utc', 'chrono', 'crate', 'fn', 'for', 'impl', 'mut', 'pub', 'self', 'struct', 'trait'}
 # What owns or borrows a provider credential: no public item of the engine may name one of these.
-CREDENTIAL = {'Client', 'Credential', 'Driver', 'SigningKey', 'credential', 'lnvps', 'provider'}
+CREDENTIAL = {'Client', 'Credential', 'Driver', 'SigningKey', 'credential', 'hetzner', 'lnvps', 'provider'}
 # External crates with a power OVR-9/10a keeps in one place. `std::env` reads are placed below.
 CRATES = {
     'tokio_postgres': {'store'}, 'deadpool': {'store'}, 'socket2': {'store'},
     'k256': {'provider', 'api'}, 'bech32': {'provider', 'api'}, 'lightning_invoice': {'provider'}, 'hmac': {'api'}, 'subtle': {'api'},
-    'tokio_rustls': {'http'}, 'webpki_roots': {'http'}, 'rustls': {'http', 'core'},
+    'tokio_rustls': {'http'}, 'h2': {'http'}, 'bytes': {'http'}, 'http_types': {'http'}, 'prost': {'api'}, 'webpki_roots': {'http'}, 'rustls': {'http', 'core'},
     'provisiond_guard_ffi': {'core', 'ledger', 'program'}}
 OPEN_CRATES = {'anyhow', 'base64', 'chrono', 'futures_util', 'serde', 'serde_json', 'sha2', 'tokio', 'uuid'}
 MACROS = set('''json format ensure bail anyhow matches vec println eprintln write writeln include_str select join
@@ -89,7 +89,7 @@ CONTROL = re.compile(r'(?:^|;)\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK(?!
 COMPONENTS = {
     'meter_tick': 'ledger', 'accept_rate': 'ledger', 'prune_rates': 'ledger', 'due_runways': 'ledger',
     'rederive_runway': 'ledger', 'record_exclusions': 'ledger', 'leaves_wire_range': 'ledger', 'coverage': 'ledger',
-    'route_exhausted': 'engine', 'route_outage_bound': 'engine', 'reconcile_operations': 'engine',
+    'route_exhausted': 'engine', 'route_outage_bound': 'engine', 'route_traffic_bound': 'engine', 'reconcile_operations': 'engine',
     'sweep_account': 'engine', 'refresh_listings': 'engine', 'startup_summary': 'engine', 'dispatch_next': 'engine',
     'housekeeping': 'api', 'retry_sightings': 'api', 'watch': 'api'}
 # Every call the engine program's loops make on the engine, and every task the API spawns.

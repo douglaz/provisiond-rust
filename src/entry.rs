@@ -92,7 +92,11 @@ pub fn local_store(process: Arc<Process>, trace: Trace) -> Result<Store> {
 }
 /// The `api` replica: stated request concurrency plus the API's periodic reservations.
 pub fn local_api_store(process: Arc<Process>, trace: Trace) -> Result<Store> {
-    let (read, write) = pool_sizes(API_READ_REQUESTS, API_WRITE_REQUESTS, API_PERIODIC);
+    let reads =
+        crate::environment::positive("PROVISIOND_API_READ_REQUESTS", API_READ_REQUESTS, 256)?;
+    let writes =
+        crate::environment::positive("PROVISIOND_API_WRITE_REQUESTS", API_WRITE_REQUESTS, 256)?;
+    let (read, write) = pool_sizes(reads, writes, API_PERIODIC);
     local_store_sized(process, trace, read, write)
 }
 /// The engine: its stated workers plus its periodic components.

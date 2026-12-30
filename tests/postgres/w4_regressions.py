@@ -3,6 +3,7 @@ import concurrent.futures
 from datetime import datetime, timezone
 from fractions import Fraction
 import hashlib
+from ipaddress import IPv4Address
 import json
 import math
 import socket
@@ -171,6 +172,9 @@ def unauthenticated(w):
         w.h.event('unauthenticated_pacing_observed',credential_kind='missing' if token is None else 'recovery' if token==t['recovery_credential'] else 'invalid',statuses=codes)
         assert codes==[401,401,429],'unauthenticated requests must be source limited'
         for i in range(3):assert http(w.h.ports[4],'OPTIONS','/v1/machines')[0]==200
+        # WIR-4a: the exemption only applies to a locally answered preflight.
+        assert http(w.h.ports[4],'OPTIONS','/unserved')[0]==429
+        assert http(w.h.ports[4],'OPTIONS','/v1/machines',raw=b' '*(8192+1))[0]==429
         assert http(w.h.ports[4],'POST','/v1/machines',token='fresh-invalid-token',key='unauth-rate-test',raw=b'{')[0]==429
         assert http(w.h.ports[4],'GET','/v1/provider-accounts')[0]==404
         assert http(w.h.ports[4],'GET','/v1/balance',token='bad-read')[0]==401 # read/write separate
@@ -192,13 +196,16 @@ def pacing(w):
         deployment_exit(w.h,'api',w.api,case='polling-budget')
         w.reserve_api_ports()
     assert rejected,'incoherent polling budget must be rejected'
+    # API-50 is per caller. Behind a shared address both tenants use the same source guard.
+    callers = ((t, None), (other, (str(IPv4Address(LOOPBACK) + 1), 0)))
     for interval,limit,cycles in [(1000,3,4),(1500,6,5)]:
         w.restart_api(dict(PARAMETERS,read_limit=limit,rate_interval_ms=interval))
         statuses=[]
         for cycle in range(cycles):
-            for tenant in [t,other]:
+            for tenant, source_address in callers:
                 for path in ['/v1/operations?terminal=false','/v1/balance','/v1/machines']:
-                    code,value,headers=http(w.h.ports[4],'GET',path,token=tenant['spending_token']);statuses.append(code)
+                    code,value,headers=http(w.h.ports[4],'GET',path,token=tenant['spending_token'],source_address=source_address)
+                    statuses.append(code)
                     assert code==200,'obedient fleet polling must not be throttled'
                     if 'poll_after_ms' in value:assert int(headers['Retry-After'])*1000==value['poll_after_ms']==1000
             # Wait only the explicitly advertised caller cadence, never as fault proof.
@@ -325,7 +332,9 @@ def settlement(w):
         # The machine's reserve is spent as it is bought. Its meter and its cancellation wait until the repeat is read.
         later=[w.control/name for name in ('hold-meter','hold-resolution-sweep')]
         for pause in later:pause.touch()
-        hold=w.control/'hold-step-9';hold.touch();w.start_engine()
+        hold=w.control/'hold-step-9';hold.touch()
+        # PRV-13b: with one worker, an unrelated operation cannot take the settlement gate.
+        w.start_engine({'PROVISIOND_WORKERS':'1'})
         eventually(lambda:any(e.get('operation')==op and e.get('step')==9 for e in w.events('engine','dispatch_step_held')))
         w.h.sql(f"UPDATE provisiond.commitments SET reserved_sats={remaining},version=version+1 WHERE operation_id='{op}'")
         if current_rate:
@@ -669,15 +678,18 @@ def provider_ambiguity(w):
 
 
 def mixed_pacing(w):
-    """API-3/7/29/50, WIR-4/5/9a: one source, independent valid caller budgets."""
+    """API-3/7/29/50, WIR-4/5/9a: source refusals and independent principal budgets."""
     h=w.h;w.stop_engine();a=funded(w,'mixed-a');b=funded(w,'mixed-b')
     pending=w.enrol();suspended=w.enrol()
     h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{suspended['tenant_id']}'")
     interval=10000;limit=30;writes=2
     w.restart_api(dict(PARAMETERS,rate_interval_ms=interval,read_limit=limit,write_limit=writes))
+    source_a, source_b, fresh_source, status_source = (
+        (str(IPv4Address(LOOPBACK) + offset), 0) for offset in range(1, 5)
+    )
     started=time.monotonic();observations=[]
-    def call(label,method,path,token=None,body=None,key=None,raw=None):
-        code,value,headers=http(h.ports[4],method,path,body,token,key,raw)
+    def call(label,method,path,token=None,body=None,key=None,raw=None,*,source_address=None):
+        code,value,headers=http(h.ports[4],method,path,body,token,key,raw,source_address=source_address)
         assert value.get('correlation_id',headers['X-Correlation-Id'])==headers['X-Correlation-Id']
         assert 'Retry-After' in headers['Access-Control-Expose-Headers']
         if code>=400:assert set(value)=={'error','correlation_id'} and set(value['error'])=={'kind','message','retryable','details'}
@@ -693,34 +705,36 @@ def mixed_pacing(w):
         code,value=call('invalid-write-'+str(i),'POST','/v1/deposits',token,key='mixed-invalid',raw=b'{')
         assert code==(401 if i<writes else 429)
     h.event('mixed_source_exhausted',budget='write',limit=writes,statuses=[v['status'] for v in observations],interval_ms=interval)
-    # The baseline red must be exactly this valid request after proven exhaustion.
-    code,deposit=call('valid-a-first-write','POST','/v1/deposits',a['spending_token'],{'amount_sats':1},'mixed-a-first')
-    assert code==200, 'API-50 valid caller must reach independent write budget after failed-auth source exhaustion'
+    # The exhausted source refuses even a valid credential. A separate source can use its allowance.
+    assert call('valid-at-exhausted-source','POST','/v1/deposits',a['spending_token'],{'amount_sats':1},'mixed-a-first')[0]==429
+    code,deposit=call('valid-a-first-write','POST','/v1/deposits',a['spending_token'],{'amount_sats':1},'mixed-a-first',source_address=source_a)
+    assert code==200, "a saturated source must leave a valid principal's other source and write budget available"
     assert deposit['requested_sats']==1
-    for name,t in [('a',a),('b',b)]:
+    principals = (('a', a, source_a), ('b', b, source_b))
+    for name,t,source in principals:
         for i in range(1 if name=='a' else 0,writes):
-            code,value=call('valid-'+name+'-write-'+str(i),'POST','/v1/deposits',t['spending_token'],{'amount_sats':1},'mixed-'+name+'-'+str(i))
+            code,value=call('valid-'+name+'-write-'+str(i),'POST','/v1/deposits',t['spending_token'],{'amount_sats':1},'mixed-'+name+'-'+str(i),source_address=source)
             assert code==200, 'unexpected 429 or refusal before valid principal write allowance exhausted'
             assert value['requested_sats']==1 and value['id']!=deposit['id']
-        assert call('exhausted-'+name+'-write','POST','/v1/deposits',t['spending_token'],{'amount_sats':1},'mixed-'+name+'-exhausted')[0]==429
+        assert call('exhausted-'+name+'-write','POST','/v1/deposits',t['spending_token'],{'amount_sats':1},'mixed-'+name+'-exhausted',source_address=fresh_source)[0]==429
     # Source reads have their own full allowance despite exhausted source writes.
     for i in range(limit+2):
         token=(None,'unknown-read-'+str(i),a['recovery_credential'])[i%3]
         assert call('invalid-read-'+str(i),'GET','/v1/balance',token)[0]==(401 if i<limit else 429)
     h.event('mixed_source_exhausted',budget='read',limit=limit,interval_ms=interval)
-    assert call('valid-pending','POST','/v1/machines',pending['spending_token'],raw=b'{')[1]['error']['kind']=='not_activated'
-    assert call('valid-suspended','POST','/v1/deposits',suspended['spending_token'],{'amount_sats':1},'mixed-suspended')[1]['error']['kind']=='suspended'
+    assert call('valid-pending','POST','/v1/machines',pending['spending_token'],raw=b'{',source_address=status_source)[1]['error']['kind']=='not_activated'
+    assert call('valid-suspended','POST','/v1/deposits',suspended['spending_token'],{'amount_sats':1},'mixed-suspended',source_address=status_source)[1]['error']['kind']=='suspended'
     paths=['/v1/operations?terminal=false','/v1/balance','/v1/machines']
-    for name,t in [('a',a),('b',b)]:
+    for name,t,source in principals:
         # Deliberate burst to exhaust this principal, not obedient polling. The
         # separate pacing case verifies sustained advertised-cadence cycles.
         for i in range(limit):
-            code,value=call('valid-'+name+'-read-'+str(i),'GET',paths[i%3],t['spending_token'])
+            code,value=call('valid-'+name+'-read-'+str(i),'GET',paths[i%3],t['spending_token'],source_address=source)
             assert code==200, 'unexpected 429 or refusal before valid principal read allowance exhausted'
             if i%3==0:assert value['operations']==[] and value['poll_after_ms']==1000
             elif i%3==1:assert value['available_sats']==115
             else:assert value['machines']==[]
-        assert call('exhausted-'+name+'-read','GET','/v1/balance',t['spending_token'])[0]==429
+        assert call('exhausted-'+name+'-read','GET','/v1/balance',t['spending_token'],source_address=fresh_source)[0]==429
     assert call('still-invalid-write','POST','/v1/deposits','new-invalid-spelling',raw=b'{')[0]==429
     assert call('still-invalid-read','GET','/v1/balance','new-invalid-read')[0]==429
     elapsed=round((time.monotonic()-started)*1000)

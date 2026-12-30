@@ -29,6 +29,9 @@ pub(super) enum Act {
     RecordStatus,
     RecordBilling,
     Billing,
+    InvitationList,
+    InvitationCreate,
+    InvitationWithdraw,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +127,31 @@ pub(super) const ROUTES: [Route; 44] = [
     row("POST", "/v1/machines/{id}/attachments/{attachment_id}/actions/release", Operator, Later, None),
 ];
 
+// D-174: private operator extension to the pinned API-48 surface.
+const INVITATIONS: [Route; 3] = [
+    row(
+        "GET",
+        "/v1/invitations",
+        Operator,
+        Now,
+        Some(Act::InvitationList),
+    ),
+    row(
+        "POST",
+        "/v1/invitations",
+        Operator,
+        Now,
+        Some(Act::InvitationCreate),
+    ),
+    row(
+        "POST",
+        "/v1/invitations/{id}/actions/withdraw",
+        Operator,
+        Now,
+        Some(Act::InvitationWithdraw),
+    ),
+];
+
 impl Route {
     /// The variable segment of `path`, or `""` for a row that has none; `None` when it is another
     /// route's path.
@@ -153,6 +181,7 @@ impl Route {
 pub(super) fn find<'a>(method: &str, path: &'a str) -> Option<(&'static Route, &'a str)> {
     ROUTES
         .iter()
+        .chain(&INVITATIONS)
         .filter(|route| route.method == method)
         .find_map(|route| Some((route, route.matches(path)?)))
 }
@@ -166,6 +195,8 @@ pub(super) fn hidden(method: &str, path: &str) -> bool {
     path == "/v1/provider-accounts"
         || path.starts_with("/v1/provider-accounts/")
         || path.starts_with("/v1/tenants/")
+        || path == "/v1/invitations"
+        || path.starts_with("/v1/invitations/")
         || find(method, path).is_some_and(|(route, _)| route.listener == Operator)
 }
 
