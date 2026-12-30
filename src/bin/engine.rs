@@ -52,6 +52,11 @@ async fn main() {
             settings.check_age_seconds,
         );
         let cancellations = route_cancellations(engine.clone(), settings.rederivation);
+        let graces = keep_graces(
+            engine.clone(),
+            dispatcher.clone(),
+            settings.check_age_seconds,
+        );
         let sweeps = sweep_accounts(engine.clone(), dispatcher.clone(), settings.account_sweep);
         let listings = refresh_listings(engine.clone(), dispatcher, settings.listings);
         let meter = meter_machines(engine.clone());
@@ -64,6 +69,7 @@ async fn main() {
             controls,
             resolution,
             cancellations,
+            graces,
             sweeps,
             listings,
             meter,
@@ -75,6 +81,7 @@ async fn main() {
             result = &mut controls => result,
             result = &mut resolution => result,
             result = &mut cancellations => result,
+            result = &mut graces => result,
             result = &mut sweeps => result,
             result = &mut listings => result,
             result = &mut meter => result,
@@ -155,6 +162,20 @@ async fn route_cancellations(engine: Arc<Engine>, rederivation: Duration) -> any
         }
         .await;
         if let Err(error) = result {
+            engine.observe_lock().await?;
+            return Err(error);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+/// D-181: the runway graces, in a loop of their own: a slow provider delays no cancellation.
+async fn keep_graces(
+    engine: Arc<Engine>,
+    dispatcher: Arc<provisiond::engine::Dispatcher>,
+    check_age_seconds: i64,
+) -> anyhow::Result<()> {
+    loop {
+        if let Err(error) = engine.keep_graces(&dispatcher, check_age_seconds).await {
             engine.observe_lock().await?;
             return Err(error);
         }

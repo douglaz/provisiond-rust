@@ -14,6 +14,8 @@ import tempfile
 
 LEAN = Path(__file__).resolve().parents[2]/'lean'
 BINARY = LEAN/'.lake/build/bin/oracle'
+# The rows that say which time of a machine the operator bore, uncharged: without a rate, or in a runway grace (D-181).
+SPANS = ('rate_outage', 'runway_grace')
 
 # `at` is the instant of the row's commit. A tenant's transactions hold its lock until they commit, so
 # these instants give the order in which its books changed. A row's own times are those of the
@@ -180,9 +182,9 @@ def translate(raw):
         fee = {'unrecoverable_setup_fee': 'setup_fee', 'unrecoverable_first_unit': 'first_unit'}.get(cause)
         if d['id'] in inserted.get('operator_deficiencies', ()):
             missing['a deficiency that a test wrote'] += 1
-            if cause == 'rate_outage' and d['subject_kind'] == 'machine':
+            if cause in SPANS and d['subject_kind'] == 'machine':
                 outages.setdefault(d['subject_id'], []).append(d)
-        elif cause == 'rate_outage':
+        elif cause in SPANS:
             covered['operator_deficiencies'] += 1
             outages.setdefault(machine, []).append(d)
         elif d['idempotency_key'] in clamps:

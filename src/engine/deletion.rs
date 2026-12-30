@@ -9,7 +9,10 @@ impl Engine {
     pub async fn route_cancellations(&self) -> Result<()> {
         self.route_exhausted_machines().await?;
         self.route_outage_bound().await?;
-        self.route_traffic_bound().await
+        self.route_traffic_bound().await?;
+        // D-182: the machines whose runway grace is over, for the reason that began it.
+        self.route_bound("runway_grace_over", "delete_at", "exhausted")
+            .await
     }
     async fn route_outage_bound(&self) -> Result<()> {
         self.route_bound("outage_bound", "deadline", "rate_outage_bound")
@@ -95,8 +98,8 @@ impl Engine {
             let routed = self
                 .subject(&component, "exhausted", machine, routing)
                 .await?;
-            if routed == Some(true) {
-                component.trace(json!({"event":"exhausted_machine_routed","machine":machine}));
+            if let Some(event) = routed.flatten() {
+                component.trace(json!({"event":event,"machine":machine}));
             }
         }
         self.subjects_left(&component, "exhausted", |id| {
