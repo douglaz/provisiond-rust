@@ -1,8 +1,8 @@
 # Hetzner Cloud machines
 
 How to sell Hetzner Cloud servers from one project, with limits on what they can cost. The reasons are in
-[D-151 to D-154](decisions.md#d-151-a-driver-for-hetzner-cloud). No live run has been made: everything here ran against
-[a stand-in](regtest.md#hetzner-cloud-machines-that-do-not-exist).
+[D-151 to D-154](decisions.md#d-151-a-driver-for-hetzner-cloud). The tests run against
+[a stand-in](regtest.md#hetzner-cloud-machines-that-do-not-exist). [One real server](#what-the-first-live-server-showed) was bought, used and deleted on 2026-12-30.
 
 ## The project and its token
 
@@ -102,7 +102,8 @@ refuses the token, if no key has the name in `project_marker`, or if the account
 
 - **An order** has one Ed25519 key, an optional `user_data` of at most 32 KiB, and `image` `null` or the offer's own. Labels are kept in the service and
   not sent to the provider. The server's name is the first part of `hostname` with 8 characters of the operation's identifier.
-- **The offer** has `image`, `architecture` (`x86_64` or `aarch64`, and `null` from a provider that does not say), `"traffic_bound": {"limit_bytes": N}` and says in `traffic_disclosure` that a machine that reaches it is deleted.
+- **The offer** has `image`, `architecture` (`x86_64` or `aarch64`, and `null` from a provider that does not say),
+  `"size": {"cpus": 2, "cpus_shared": true, "memory_gb": 4, "disk_gb": 40}` as the provider's list has it (`null` where it is not known), `"traffic_bound": {"limit_bytes": N}` and says in `traffic_disclosure` that a machine that reaches it is deleted.
 - **The machine view** has `"traffic": {"limit_bytes": N, "used_bytes": N, "observed_at": "…"}` for this month's outgoing traffic, and `end_reason`:
   `null`, `customer`, `runway_over`, `rate_outage`, `traffic_limit` or `other`.
 - **"Sold out"** is `invalid_request` with `details.sold_out` `true`. It means that a cap is reached, that the project holds something unknown, or that the provider has none left.
@@ -203,6 +204,22 @@ A real account, order or payment needs an explicit approval first: see [what is 
 6. **The login.** Log in with the customer's key over IPv4 and IPv6, and see that `user_data` ran. Note the time from the accepted create until port 22 answers.
 7. **Who can still read `user_data`.** See whether any reply of the provider's API gives it back, and whether the metadata service on the
    machine still gives it a day later and after a restart. A one-time key in it must be of no use by then.
+
+## What the first live server showed
+
+One `cx23` in Nuremberg, 2026-12-30, 31 minutes, in an account billed in USD. One measurement each, so no promise.
+
+| Question | Answer |
+|---|---|
+| From the accepted order | in the project's list after 7 s, `running` after 9 s, port 22 after 36 s, a login after 41 s, over IPv4. Port 22 answers over IPv6 too |
+| Deletion | the server left the list after 3 s, its addresses after 10 s, the engine's key after 13 s |
+| Price | the console showed $0.01 for the project, without tax. The price list says $0.0114 for the begun hour |
+| `included_traffic` | 0 in the first seconds, then the allowance of the type. The driver reads the 0 as "not stated yet" |
+| `outgoing_traffic` | **still 0 when the last byte of 2 GB was 25 minutes old.** Its real age is not known, so point 1 above is open and the headroom stays |
+| `user_data` | it ran. The API's reply for the server does not have it. **The metadata service on the machine still gives it to every program, also after a restart** |
+| The addresses | not in the project's list in the first seconds |
+
+After its start the engine sold nothing for about two minutes: a price needs three readings, one each `cadence_seconds`.
 
 ## Published facts
 

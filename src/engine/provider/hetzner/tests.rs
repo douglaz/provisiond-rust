@@ -135,3 +135,18 @@ async fn a_client_that_only_reads_sends_no_change() {
         assert_eq!(refused.unwrap_err().0["message"], "this client only reads");
     }
 }
+
+#[test]
+fn an_allowance_that_a_new_server_does_not_have_yet_is_not_a_smaller_one() {
+    let read = |included: Value| {
+        let server: Server = serde_json::from_value(json!({
+            "id":1,"name":"first","status":"initializing","location":{"name":"nbg1"},
+            "public_net":{"ipv4":null,"ipv6":null},"outgoing_traffic":0,"included_traffic":included
+        }))
+        .unwrap();
+        server.resource(&json!("hetzner"))
+    };
+    assert_eq!(read(json!(0))["traffic_allowance_bytes"], Value::Null);
+    assert_eq!(read(json!(0))["traffic_bytes"], 0);
+    assert_eq!(read(json!(7))["traffic_allowance_bytes"], 7);
+}

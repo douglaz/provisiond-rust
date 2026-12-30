@@ -177,7 +177,7 @@ class Cloud:
                     server_type=self.server_type(s['server_type']), location=self.location(s['location']),
                     image=dict(id=1, type='system', status='available', name=s['image'], description=s['image']),
                     iso=None, rescue_enabled=False, locked=s['locked'] > 0, backup_window=None,
-                    outgoing_traffic=s['traffic'], ingoing_traffic=0, included_traffic=s['included_traffic'],
+                    outgoing_traffic=s['traffic'], ingoing_traffic=0, included_traffic=0 if s['status'] == 'initializing' else s['included_traffic'],
                     protection=dict(delete=False, rebuild=False), labels=s['labels'], volumes=[], load_balancers=[],
                     primary_disk_size=TYPES[s['server_type']][3], placement_group=None)
 

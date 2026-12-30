@@ -146,7 +146,9 @@ class Service:
               'the first check of the holdings is complete')
         if venues:
             (currency,) = self.provider.rates()['currencies']
-            until(lambda: self.sql(f"SELECT 1 FROM provisiond.rate_at('{currency}',now()) WHERE available"), 30,
+            # It takes `quorum` readings, one each `cadence_seconds`.
+            until(lambda: self.sql(f"SELECT 1 FROM provisiond.rate_at('{currency}',now()) WHERE available"),
+                  30+4*self.provider.rates()['cadence_seconds'],
                   'there is a price of a bitcoin')
 
     def component(self, name, ready, env):

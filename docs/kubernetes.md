@@ -135,10 +135,10 @@ kubectl -n provisiond logs deployment/api | grep '"event":"alarm"' || true
 kubectl -n provisiond logs deployment/engine | grep '"event":"alarm"' || true
 ```
 
-One command raises a test alarm for a number of seconds, and it clears by itself. Use it to see that a person gets it:
+One command raises a test alarm for a number of seconds, and it clears by itself. Use it to see that a person gets it. Six minutes are longer than the interval of any reader above, so it cannot miss it:
 
 ```sh
-kubectl -n provisiond exec deployment/api -- /bin/api --test-alarm 60
+kubectl -n provisiond exec deployment/api -- /bin/api --test-alarm 360
 ```
 
 ## Build the images
@@ -357,10 +357,12 @@ spec:
 
 - **Git goes down first and comes up last.** The overlay has the numbers of the API, the engine and the database under `replicas`. Before a procedure stops one of them, commit 0 for what it stops, and sync by hand. When the procedure is over and
   the service is healthy, commit the numbers that run, and sync: that changes nothing. So a sync in the middle can stop something, and never start it. What stays stopped stays at 0 in Git until [Start again](#start-again) is over.
+- **A sync that fails because Argo CD cannot read Git has changed nothing.** Repeat it, and go on only when Argo CD says that it is synced to the new commit.
 - **A commit and a sync take the place of `kubectl apply`.** Where a procedure applies everything but the API and the engine, commit the new overlay with 0 for both. Where it applies everything, commit 1 for both. The first deployment begins with 0 for both,
   and its sync also brings the Secrets of step 3, if they are sealed in Git.
 - **For the way back,** commit the folder that step 1 of the update kept, first with 0 for both. The commit before the present one is not it: that one has the new images already.
-- **Afterwards, make Git equal to what runs:** the same digests and the same overlay. With `OVERLAY` as the folder of a fresh checkout, this prints nothing:
+- **Afterwards, make Git equal to what runs:** the same digests and the same overlay. With `OVERLAY` as the folder of a fresh checkout, this shows on each object only the annotation
+  `argocd.argoproj.io/tracking-id`, which Argo CD writes by itself, and the `generation` with it:
 
   ```sh
   kubectl diff -k "$OVERLAY"
@@ -708,7 +710,7 @@ Each dump that passed its checks is also written encrypted, to the public key th
 
 | | |
 |---|---|
-| Claim | `dumps-encrypted`, in the namespace `provisiond` |
+| Claim | `dumps-encrypted`, in the namespace `provisiond`. It is `Pending` until the first dump, and Argo CD says `Progressing` so long |
 | File | `provisiond-YYYYMMDDTHHMMSSZ.dump.age`, with the UTC time at which the dump started. A file with any other name is not complete |
 | Kept there | the last 48 |
 | Folder on the node | what the next command prints |

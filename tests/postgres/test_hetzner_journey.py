@@ -226,6 +226,7 @@ class HetznerJourneyTests(unittest.TestCase):
             self.assertEqual(offer['traffic_bound'], dict(limit_bytes=10*hetzner.TB))
             self.assertIn('deleted', offer['traffic_disclosure'])
             self.assertEqual((offer['image'], offer['architecture']), ('ubuntu-26.04', 'x86_64'))
+            self.assertEqual(offer['size'], dict(cpus=2, cpus_shared=True, memory_gb=4, disk_gb=80))
             w.fault('POST', '/v1/servers', 'hold')
             # Nothing is bought beside a server that no record owns, and its removal lifts that.
             foreign = stranger()
@@ -771,7 +772,8 @@ class HetznerJourneyTests(unittest.TestCase):
             w.fault('DELETE', f'/v1/servers/{server(back)}', 'drop')
             w.cloud.released.clear()
             w.start_engine()
-            eventually(lambda: w.sent('DELETE', f'/v1/servers/{server(off)}'), 40)
+            # Both have arrived: an engine that dies before it sends the third leaves one more to prove and send again.
+            eventually(lambda: all(w.sent('DELETE', f'/v1/servers/{server(m)}') for m in (off, back)), 40)
             w.engine.kill()
             w.engine.wait(timeout=5)
             w.engine = None
@@ -785,7 +787,8 @@ class HetznerJourneyTests(unittest.TestCase):
             self.assertEqual(len(seen['machines']), 4)
             # The one that was lost is sent again once a reading proves it, and the one that the provider refused is not.
             lost = f"SELECT count(*) FROM provisiond.operations WHERE machine_id='{back}' AND kind='delete' AND resolution='not_applied' AND resolved_by='engine'"
-            self.assertEqual((w.h.sql(lost), len(w.sent('DELETE', f'/v1/servers/{server(back)}'))), ('1', 2))
+            self.assertEqual((w.h.sql(lost), len(w.sent('DELETE', f'/v1/servers/{server(back)}'))), ('1', 2),
+                w.h.sql(f"SELECT json_agg(o ORDER BY created_at) FROM provisiond.operations o WHERE machine_id='{back}' AND kind='delete'"))
             refused = f"SELECT count(*) FROM provisiond.episodes e JOIN provisiond.operations o ON o.id=e.current_operation_id WHERE e.machine_id='{running}' AND e.state='stalled' AND o.status='failed' AND o.resolution IS NULL"
             eventually(lambda: w.h.sql(refused) == '1', 40)
             asked = len(w.sent('DELETE', f'/v1/servers/{server(running)}'))
