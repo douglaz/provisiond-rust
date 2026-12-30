@@ -8,8 +8,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 /// A round takes seconds, and minutes when a provider answers slowly.
 const ROUND_AGE: TimeDelta = TimeDelta::minutes(5);
-/// The package makes a dump every four hours: one that is missing shows.
-const DUMP_AGE: TimeDelta = TimeDelta::minutes(4 * 60 + 30);
+/// How much later than its interval a dump may be. The file that the dumps leave states the interval.
+const DUMP_GRACE: TimeDelta = TimeDelta::minutes(30);
 const TEST_ALARM: &str = "PROVISIOND_STATUS_TEST_ALARM";
 const KINDS: &str = "SELECT COALESCE(jsonb_agg(jsonb_build_object('kind',kind,'count',n,'oldest',oldest)),'[]')::text
     FROM (SELECT kind,count(*) AS n,min(since) AS oldest FROM (
@@ -98,6 +98,10 @@ fn merge(
     add("engine", engine.map(|page| &page["alarms"]));
     let round = engine.and_then(|page| instant(&page["last_round"]));
     let good = dump.and_then(|dump| instant(&dump["last_good"]));
+    let every = dump
+        .and_then(|dump| dump["interval_seconds"].as_i64())
+        .filter(|seconds| (1..=86_400).contains(seconds))
+        .map(TimeDelta::seconds);
     let failed = dump.and_then(|dump| instant(&dump["failed_since"]));
     let mut own = |kind: &str, since: DateTime<Utc>| {
         alarms.push(json!({"component":"api","kind":kind,"count":1,"oldest":since}));
@@ -107,8 +111,8 @@ fn merge(
         Some(_) => {}
         None => unreadable.push("last_engine_round".into()),
     }
-    match good {
-        Some(at) if now - at > DUMP_AGE => own("dump_late", at),
+    match good.zip(every) {
+        Some((at, every)) if now - at > every + DUMP_GRACE => own("dump_late", at),
         Some(_) => {}
         None => unreadable.push("last_good_dump".into()),
     }
@@ -163,7 +167,7 @@ fn a_part_that_cannot_be_read_or_is_late_is_never_healthy() {
     let now: DateTime<Utc> = "2027-01-02T12:00:00Z".parse().unwrap();
     let none = json!([]);
     let engine = |at: &str| json!({"alarms":[],"last_round":at});
-    let dump = |at: &str| json!({"last_good":at,"failed_since":null});
+    let dump = |at: &str| json!({"last_good":at,"failed_since":null,"interval_seconds":3600});
     let round = || Some(engine("2027-01-02T11:59:58Z"));
     let good = || Some(dump("2027-01-02T11:00:00Z"));
     let read = || Some(json!([]));
@@ -185,8 +189,9 @@ fn a_part_that_cannot_be_read_or_is_late_is_never_healthy() {
     assert!(!healthy(read(), Some(no_round), good()));
     let late = engine("2027-01-02T11:54:00Z");
     assert!(!healthy(read(), Some(late), good()));
-    let old = dump("2027-01-02T07:00:00Z");
+    let old = dump("2027-01-02T10:29:00Z");
     assert!(!healthy(read(), round(), Some(old)));
-    let failed = json!({"last_good":"2027-01-02T11:00:00Z","failed_since":"2027-01-02T11:30:00Z"});
+    let mut failed = dump("2027-01-02T11:00:00Z");
+    failed["failed_since"] = json!("2027-01-02T11:30:00Z");
     assert!(!healthy(read(), round(), Some(failed)));
 }

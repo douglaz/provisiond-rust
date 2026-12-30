@@ -9,8 +9,6 @@ resources:
 components:
   # The public entrance, at the go-live step and not before: it makes the host name public.
   # - ../ingress
-  # Each dump also to the claim `dumps-copy`.
-  # - ../dump-copy
 
 # Always by digest: a tag can change under a running service. Both digests come from the build.
 images:
@@ -28,7 +26,7 @@ configMapGenerator:
       # The pod range of the node (`kubectl get node -o jsonpath='{.items[0].spec.podCIDR}'`). Traefik's address
       # changes inside it, and the network policy `api` lets nobody else of this range reach the API.
       - PROVISIOND_TRUSTED_PROXIES=REPLACE-10.42.0.0/24
-  - name: entrance
+  - name: cluster
     options:
       annotations: {config.kubernetes.io/local-config: "true"}
     literals:
@@ -36,6 +34,11 @@ configMapGenerator:
       - issuer=REPLACE-cluster-issuer
       # The node's own address in the pod range: the first one of it. Only it reads the status page.
       - node=REPLACE-10.42.0.1/32
+      # The hours at which a dump is made, as cron writes them: */1 is each hour. One must be at 03:00 UTC, before the
+      # nightly copy of the volumes. The status page takes its limit for a late dump from here too.
+      - dump-hours=*/1
+      # The public half of the key for the encrypted dumps, from `age-keygen -y`. The private half is on no machine.
+      - dump-recipient=REPLACE-age1
   - name: api-files
     literals:
       - operator-authority.json=[{"principal":"operator","token_env":"OPERATOR_TOKEN","admin":true}]
@@ -92,15 +95,26 @@ patches:
             ports: [{port: 10009}]
 
 replacements:
-  - source: {kind: ConfigMap, name: entrance, fieldPath: data.node}
+  - source: {kind: ConfigMap, name: cluster, fieldPath: data.dump-hours}
+    targets:
+      - select: {kind: CronJob, name: dump}
+        fieldPaths: [spec.schedule]
+        options: {delimiter: " ", index: 1}
+      - select: {kind: CronJob, name: dump}
+        fieldPaths: ["spec.jobTemplate.spec.template.spec.containers.[name=dump].env.[name=DUMP_HOURS].value"]
+  - source: {kind: ConfigMap, name: cluster, fieldPath: data.dump-recipient}
+    targets:
+      - select: {kind: CronJob, name: dump}
+        fieldPaths: ["spec.jobTemplate.spec.template.spec.containers.[name=dump].env.[name=DUMP_RECIPIENT].value"]
+  - source: {kind: ConfigMap, name: cluster, fieldPath: data.node}
     targets:
       - select: {kind: NetworkPolicy, name: api}
         fieldPaths: [spec.ingress.1.from.0.ipBlock.cidr]
-  - source: {kind: ConfigMap, name: entrance, fieldPath: data.host}
+  - source: {kind: ConfigMap, name: cluster, fieldPath: data.host}
     targets:
       - select: {kind: Ingress, name: api}
         fieldPaths: [spec.rules.0.host, spec.tls.0.hosts.0]
-  - source: {kind: ConfigMap, name: entrance, fieldPath: data.issuer}
+  - source: {kind: ConfigMap, name: cluster, fieldPath: data.issuer}
     targets:
       - select: {kind: Ingress, name: api}
         fieldPaths: ["metadata.annotations.[cert-manager.io/cluster-issuer]"]

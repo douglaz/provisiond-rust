@@ -11,7 +11,8 @@ a command that does not work fails the test. Stop at the first command that fail
 - [Build the images](#build-the-images) · [First deployment](#first-deployment) · [The first hour](#the-first-hour)
 - [Stop selling at once](#stop-selling-at-once) · [Stop everything](#stop-everything) · [Start again](#start-again)
 - [Update](#update) · [Back to the previous image](#back-to-the-previous-image) · [Replace a secret](#replace-a-secret)
-- [A full disk](#a-full-disk) · [Dumps](#dumps) · [Restore a dump](#restore-a-dump) · [The public entrance](#the-public-entrance)
+- [A full disk](#a-full-disk) · [Dumps](#dumps) · [The encrypted copies](#the-encrypted-copies) · [Prove that a copy opens](#prove-that-a-copy-opens)
+- [Restore a dump](#restore-a-dump) · [The last hour is missing](#the-last-hour-is-missing) · [The public entrance](#the-public-entrance)
 
 ## What runs
 
@@ -20,7 +21,7 @@ a command that does not work fails the test. Stop at the first command that fail
 | Deployment `api` | The customer API on port 8080, the operator listener on the pod's loopback, the status page on 9090 |
 | Deployment `engine` | Buys, meters and deletes. One, never two: its pod is gone before the next one starts (`Recreate`), and a lock in the database refuses a second one that starts anyway |
 | StatefulSet `database` | One pod with two containers: `primary` and `standby`, each with a volume of its own |
-| CronJob `dump` | A checked dump to the volume `dumps`, at 03:00, 07:00, 11:00, 15:00, 19:00 and 23:00 UTC |
+| CronJob `dump` | A checked dump each hour to the volume `dumps`, and an encrypted copy of it to `dumps-encrypted` |
 | CronJobs `migrate`, `recovery`, `set-aside` | Suspended for ever. An operator starts one by hand |
 
 **What the database pair protects from.** Nothing commits until the standby has it (STO-7), so a primary whose files are damaged leaves
@@ -95,7 +96,7 @@ curl -s "http://$(kubectl -n provisiond get service status -o jsonpath='{.spec.c
 | `healthy` | `true` only if no alarm is open and every part could be read. Otherwise the reply has the status 503 as well |
 | `alarms` | Each kind with its `component`, its `count` and the time of the `oldest`. It stays until its condition is over |
 | `last_engine_round` | The last round of the engine without an error. Later than 5 minutes is the alarm `engine_round_late` |
-| `last_good_dump` | The last dump that passed its checks. Later than 4 hours and 30 minutes is `dump_late`; a dump that failed is `dump_failed` |
+| `last_good_dump` | The last dump that passed its checks. Later than the interval of the dumps and 30 minutes is `dump_late`; a dump or an encrypted copy that failed is `dump_failed` |
 | `unreadable` | The parts that could not be read: `database`, `engine`, `last_engine_round`, `last_good_dump` |
 
 **The package has no reader for this page.** Something on the node must read it at least every five minutes, and tell a person when one of these is true: no answer within ten seconds, which
@@ -132,7 +133,7 @@ Write both digests into the overlay. `--preserve-digests` makes the registry ser
 ## First deployment
 
 Before step 1: copy `deploy/kubernetes` to a private folder, `~/provisiond-cluster`, and replace every `REPLACE` in `overlay/kustomization.yaml`.
-The project at the provider is [marked](hetzner.md#the-project-and-its-token). The commands run on the node, as an administrator of the cluster, with `kubectl`, `jq`, `openssl` and `curl`.
+The project at the provider is [marked](hetzner.md#the-project-and-its-token), and the [key of the encrypted copies](#the-encrypted-copies) is made. The commands run on the node, as an administrator of the cluster, with `kubectl`, `jq`, `openssl` and `curl`.
 The node's clock is kept by a time server: with a clock that is late,
 the engine refuses the prices of the venues as prices from the future, and nothing is sold.
 
@@ -233,6 +234,8 @@ encrypted. Nothing in the package checks this.
 
 10. Read [the status page](#the-status-page): `healthy` must be `true` within two minutes. Then go on with [the first hour](#the-first-hour).
 
+11. Before anybody is invited: [prove that a copy opens](#prove-that-a-copy-opens), and see that another machine fetches the copies each hour.
+
 To make an invitation, open the operator listener in a second terminal and use the token from `$SECRETS`:
 
 ```text
@@ -330,7 +333,7 @@ The service is down for one to two minutes. Machines run on, and the time is met
    cp -a ~/provisiond-cluster ~/provisiond-cluster-previous
    ```
 
-2. Copy the new release's `deploy/kubernetes/base`, `ingress` and `dump-copy` over the ones in `~/provisiond-cluster`, and write the new digests into
+2. Copy the new release's `deploy/kubernetes/base` and `ingress` over the ones in `~/provisiond-cluster`, and write the new digests into
    `overlay/kustomization.yaml`. Read the difference:
 
    ```sh
@@ -523,19 +526,110 @@ commit that cannot be written is not acknowledged.
 
 ## Dumps
 
-Each dump is written under another name, read back with `pg_restore --list`, looked through for the ledger, compared with a smallest size, and only then renamed. A dump that fails any of these ends the job
-with an error, writes an alarm line and raises `dump_failed`; the good ones before it stay. The newest 42 are kept, a week. The one of 03:00 is finished or has failed
-by 03:14, in time for the copy of the volumes at 03:30 UTC that takes them off the host. The dumps are not encrypted: they hold every customer's data and
+Each hour, one dump is written under another name, read back with `pg_restore --list`, looked through for the ledger, compared with a smallest size, and only then renamed. A dump that fails any of these ends the job
+with an error, writes an alarm line and raises `dump_failed`; the good ones before it stay. The newest 168 are kept, a week. The one of 03:00 is finished or has failed
+by 03:14, in time for the copy of the volumes at 03:30 UTC that takes them off the host. `dump-hours` in the overlay is the one setting for the interval, also for the page's limit.
+
+The volume `dumps` is on the node, and its dumps are not encrypted: they hold every customer's data and
 the hashes of their credentials. The macaroon, the provider's token and the passwords are not in them.
 
 **What can be lost:**
 
-- **The database alone:** everything after the last good dump, up to four hours.
-- **The disks:** everything after the last nightly copy, up to a day.
+- **The database alone:** everything after the last good dump, about an hour.
+- **The disks:** everything after the last encrypted copy that another machine has. That is about an hour if one fetches them each hour. **If nobody does, it is a day:** then only the nightly copy of the volumes is left.
 
-Both are accepted for the internal test only. The component `dump-copy` of the overlay copies each dump to a second volume, for example one on another machine, and makes the second case like the first. It is off.
+Both are accepted for the internal test only.
 
 The nightly copy of the two database volumes themselves is no backup: the files change while they are copied. Restore from a dump.
+
+## The encrypted copies
+
+Each dump that passed its checks is also written encrypted, to the public key that the overlay names as `dump-recipient`. Nothing in the cluster can open it again.
+
+| | |
+|---|---|
+| Claim | `dumps-encrypted`, in the namespace `provisiond` |
+| File | `provisiond-YYYYMMDDTHHMMSSZ.dump.age`, with the UTC time at which the dump started. A file with any other name is not complete |
+| Kept there | the last 48 |
+| Folder on the node | what the next command prints |
+
+```sh
+kubectl get pv "$(kubectl -n provisiond get pvc dumps-encrypted -o jsonpath='{.spec.volumeName}')" -o jsonpath='{.spec.local.path}{.spec.hostPath.path}{"\n"}'
+```
+
+**A copy on the cluster's node is not off the host.** A timer on another machine has to fetch it there each hour, and to keep the last 48 and one of each day for 30 days. `NODE` is how ssh reaches the node as root, and `FOLDER` is
+what the command printed:
+
+```sh
+mkdir -p copies
+rsync -rt --ignore-existing --include='provisiond-*.dump.age' --exclude='*' "$NODE:$FOLDER/" copies/
+```
+
+The timer has to tell a person when its newest file is older than two hours. The status page knows nothing of it.
+
+### The key
+
+Make it once, on a machine that is not of the cluster, with [age](https://age-encryption.org):
+
+```sh
+umask 077
+age-keygen -o provisiond-dump.key
+age-keygen -y provisiond-dump.key
+```
+
+The last line is the public half: write it into the overlay as `dump-recipient`. Put the content of the file into a password vault, read it there once more, and delete the file. **The private half stays on no machine, and never comes near the
+cluster.** Without it no copy can be opened, by anybody. For a new key, change the overlay and apply it; the older copies still need the older key.
+
+## Prove that a copy opens
+
+Before anybody is invited, and again after a new key or a new version of PostgreSQL. It opens one copy on a machine that is not the node, and compares its books with the ones in the cluster. That machine needs `age`, `rsync`,
+`ssh` and PostgreSQL 18. Work there as an ordinary user, in an empty folder on an encrypted disk.
+
+1. On both machines, write down what is compared: the number of rows of each table, the sum of each kind of entry in the ledger, and the sum of the balances.
+
+   ```sh
+   cat > ~/books.sql <<'SQL'
+   SELECT format('SELECT %L, count(*) FROM provisiond.%I', tablename, tablename) FROM pg_tables WHERE schemaname = 'provisiond' ORDER BY tablename \gexec
+   SELECT 'ledger', kind, count(*), sum(amount_sats) FROM provisiond.ledger_entries GROUP BY kind ORDER BY kind;
+   SELECT 'balances', count(*), sum(balance_after) FROM
+     (SELECT DISTINCT ON (tenant_id) balance_after FROM provisiond.ledger_entries ORDER BY tenant_id, seq DESC) newest;
+   SQL
+   ```
+
+2. On the node: stop the two writers for a minute, make a dump, and count.
+
+   ```sh
+   kubectl -n provisiond scale deployment/api deployment/engine --replicas=0
+   kubectl -n provisiond wait --for=delete pod -l 'app.kubernetes.io/component in (api,engine)' --timeout=60s
+   kubectl -n provisiond delete job dump-now --ignore-not-found
+   kubectl -n provisiond create job dump-now --from=cronjob/dump
+   kubectl -n provisiond wait --for=condition=complete job/dump-now --timeout=300s
+   kubectl -n provisiond exec -i database-0 -c primary -- psql -XAtq -v ON_ERROR_STOP=1 < ~/books.sql > ~/books-node.txt
+   kubectl -n provisiond scale deployment/api deployment/engine --replicas=1
+   kubectl -n provisiond rollout status deployment/engine --timeout=180s
+   kubectl -n provisiond rollout status deployment/api --timeout=180s
+   ```
+
+3. On the other machine: fetch the copy [as above](#the-encrypted-copies), and the counts: `scp "$NODE:books-node.txt" .`
+
+4. There, take the key out of the vault into `provisiond-dump.key`, load the newest copy into an empty PostgreSQL that listens on no network, and compare.
+
+   ```sh
+   COPY=$(ls copies/provisiond-*.dump.age | sort | tail -1)
+   initdb -D check -U postgres --auth=trust --no-locale --encoding=UTF8 > /dev/null
+   pg_ctl -D check -w -l check/log -o "-c listen_addresses='' -k $PWD/check" start
+   age --decrypt -i provisiond-dump.key "$COPY" |
+     pg_restore -h "$PWD/check" -U postgres -d postgres --no-owner --no-privileges --exit-on-error
+   psql -h "$PWD/check" -U postgres -d postgres -XAtq -v ON_ERROR_STOP=1 -f ~/books.sql > books-copy.txt
+   diff books-node.txt books-copy.txt && echo 'the copy has the same books'
+   ```
+
+5. Remove the opened books and the key from that machine.
+
+   ```sh
+   pg_ctl -D check -m fast stop
+   rm -rf check provisiond-dump.key
+   ```
 
 ## Restore a dump
 
@@ -551,7 +645,7 @@ For a database that is lost or damaged. When only the standby is damaged, do not
    kubectl -n provisiond wait --for=delete pod/database-0 --timeout=120s
    ```
 
-2. Move the old files aside. They stay on the volumes for whoever has to look for a payment later. After a loss of the disks, put the copied volume `dumps` back first.
+2. Move the old files aside. They stay on the volumes for whoever has to look for a payment later. After a loss of the disks there is nothing to move: make the [first deployment](#first-deployment) up to step 4 with the Secrets of the old one, and go on with step 3 here.
 
    ```sh
    kubectl -n provisiond delete job set-aside-now --ignore-not-found
@@ -575,6 +669,8 @@ For a database that is lost or damaged. When only the standby is damaged, do not
    kubectl -n provisiond exec database-0 -c primary -- provisiond-db restore "/dumps/files/$DUMP"
    kubectl -n provisiond exec database-0 -c primary -- provisiond-db app-on
    ```
+
+   If the volume `dumps` is gone, or its dumps are bad, take [an encrypted copy](#from-an-encrypted-copy) in the place of this step.
 
 5. Tell the service that its history was replaced ([recovery](recovery.md)). The identifier is made once and used again if this step has to be repeated. If `recovery report` shows that the restored books already had an open incident, put its
    identifier in the place of `none`.
@@ -613,7 +709,7 @@ For a database that is lost or damaged. When only the standby is damaged, do not
    kubectl -n provisiond patch cronjob dump -p '{"spec":{"suspend":false}}'
    ```
 
-8. Do what [the books do not know](#what-the-restored-books-do-not-know) asks for. Then sell again, as [Stop selling at once](#stop-selling-at-once) says.
+8. Find [what is missing](#the-last-hour-is-missing). Only when every line of it is explained, sell again, as [Stop selling at once](#stop-selling-at-once) says.
 
 9. At least one hour later, close the incident. Until then no machine is deleted for its credit, and `recovery_incident_open` is on the status page. A refusal names what is still missing; wait and repeat.
 
@@ -622,19 +718,70 @@ For a database that is lost or damaged. When only the standby is damaged, do not
    mv ~/provisiond-cluster/incident ~/provisiond-cluster/incident-closed
    ```
 
-### What the restored books do not know
+### From an encrypted copy
+
+In the place of step 4, on the machine that has the copies. Take the key out of the vault into `provisiond-dump.key`. It stays there: the node gets the opened dump alone, and only through ssh.
+
+```sh
+COPY=$(ls copies/provisiond-*.dump.age | sort | tail -1)
+age --decrypt -i provisiond-dump.key "$COPY" |
+  ssh "$NODE" kubectl -n provisiond exec -i database-0 -c primary -- provisiond-db restore -
+ssh "$NODE" kubectl -n provisiond exec database-0 -c primary -- provisiond-db app-on
+rm provisiond-dump.key
+```
+
+### The last hour is missing
+
+What happened after the dump is not in the restored books. Step 6 of the restore closed the sale, and **no new order is taken until the node's payments and the provider's servers both agree with the books,** or each difference is
+explained in the incident's record.
+
+| What happened after the dump | What the recovery does by itself | What a person does |
+|---|---|---|
+| A deposit from before the dump was paid | The API finds the payment at the Lightning node at its start, and credits it once | nothing |
+| A deposit was made and paid | **Nothing.** The books have no trace of it, and nothing is credited without one | finds it with steps 1 and 2, and pays it back or writes it down |
+| A server was ordered | The status page shows `unrecorded_provider_resource`, and the account sells nothing until it is gone. It is never attached to a customer | finds it with step 3, and deletes it with its customer |
+| A server was deleted | Two complete account passes find it gone, and its meter ends at the last proof | credits the hours that were charged twice |
+| A machine's time was charged | It is charged again from the books' last mark, and once in these books | nothing |
 
 Write to every customer first: each spending token is dead after a restore. The recovery credential makes a new one with `POST /v1/recovery/revoke`.
 
-- **A server that was ordered after the dump.** The status page shows `unrecorded_provider_resource`, and the account sells nothing until it is gone. `SELECT resource_kind, resource_id, details FROM provisiond.cleanup_reports` names it.
-  It is never attached to a customer by itself. Its name at the provider begins with the customer's own host name: ask the customers of the test whose it is. Tell that customer to save the data, agree on a time, and
-  delete the server and its address in the provider's console, and the SSH key too if there is an alarm `unowned_provider_key`. We bear its cost.
-- **A server that was deleted after the dump.** The books say that it runs. Two complete account passes find it gone, and its meter ends at the last proof. The hours between can be charged twice: credit them by hand.
-- **A deposit that was made before the dump and paid after it.** The API finds the payment at the Lightning node in step 7 and credits it once.
-- **A deposit that was made after the dump.** The books have no trace of it, and the service credits nothing without one. Take the node's settled invoices with the text `provisiond deposit` after the dump's time, on the node itself,
-  and compare each payment hash with `SELECT payment_hash FROM provisiond.deposits`. What is left is money of somebody. A customer proves a payment with the invoice and its preimage. Pay it back over Lightning, or keep the
-  amount in the incident's record. The folder `aside-…` may still hold the row.
-- **Money that was charged after the dump** is charged again for the time that a machine ran, from the books' last mark. Nothing is charged twice in the restored books.
+1. **Payments.** The Lightning node knows them, if its data survived: it is often on the same host. As its administrator, list every paid invoice of the service, and bring the file to the cluster's node:
+
+   ```sh
+   lncli listinvoices --max_invoices 100000 |
+     jq -r '.invoices[] | select(.state == "SETTLED" and .memo == "provisiond deposit") | "\(.r_hash) \(.amt_paid_sat) \(.settle_date)"' |
+     sort > ~/paid-node.txt
+   ```
+
+2. On the cluster's node, list the ones that the books do not have, with their satoshis and the time:
+
+   ```sh
+   kubectl -n provisiond exec database-0 -c primary -- psql -XAtq -v ON_ERROR_STOP=1 -c \
+     "SELECT d.payment_hash FROM provisiond.payments p JOIN provisiond.deposits d ON d.id = p.deposit_id" | sort > ~/paid-books.txt
+   join -v 1 ~/paid-node.txt ~/paid-books.txt
+   ```
+
+   Each line is money of somebody. A customer proves a payment with the invoice and its preimage. Pay it back over Lightning, or keep the amount in the incident's record. The folder `aside-…` may still hold the row.
+   If the node's data is gone too, only the customers can tell: ask all of them.
+
+3. **Servers.** The provider's own list, against the books. The first command after the two lists prints what only the provider has, and the second what only the books have.
+
+   ```sh
+   export SECRETS=~/provisiond-secrets
+   printf 'Authorization: Bearer %s' "$(cat "$SECRETS/engine-credentials/hetzner")" |
+     curl -sS --fail-with-body -H @- 'https://api.hetzner.cloud/v1/servers?per_page=50' |
+     jq -r '.servers[] | "\(.id) \(.name) \(.created)"' | sort > ~/servers-provider.txt
+   kubectl -n provisiond exec database-0 -c primary -- psql -XAtq -v ON_ERROR_STOP=1 -c \
+     "SELECT external_id FROM provisiond.machines WHERE state <> 'deleted'" | sort > ~/servers-books.txt
+   join -v 1 ~/servers-provider.txt ~/servers-books.txt
+   join -v 2 ~/servers-provider.txt ~/servers-books.txt
+   ```
+
+   A server that only the provider has: its name begins with the customer's own host name, so ask the customers of the test whose it is. Tell that customer to save the data, agree on a time, and
+   delete the server and its address in the provider's console, and the SSH key too if there is an alarm `unowned_provider_key`. We bear its cost.
+   One that only the books have is gone at the provider: the engine finds that by itself within a few minutes.
+
+4. Do all three again. Every line that is left has its explanation in the incident's record. Then go on with step 8 of the restore.
 
 ### Only the standby is damaged
 

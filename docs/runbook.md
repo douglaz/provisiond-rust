@@ -569,7 +569,7 @@ their count and the time of the oldest. It needs no login and names nobody. Keep
 [why](decisions.md#d-193-a-status-page-for-the-open-alarms).
 
 - `PROVISIOND_STATUS_ENGINE=HOST:PORT` is where the API finds the engine's page.
-- `PROVISIOND_STATUS_DUMP=FILE` is the state of the database dumps, `{"last_good": TIME, "failed_since": TIME}`.
+- `PROVISIOND_STATUS_DUMP=FILE` is the state of the database dumps, `{"last_good": TIME, "failed_since": TIME, "interval_seconds": NUMBER}`. A dump is late 30 minutes after its interval.
 - `PROVISIOND_STATUS_TEST_ALARM=FILE` is where `api --test-alarm SECONDS` raises a test alarm, which ends by itself.
 
 The API with a page needs all three, and does not start without them.

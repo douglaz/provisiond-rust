@@ -7,7 +7,8 @@ metadata:
   labels: {app.kubernetes.io/component: dump}
 spec:
   # The dump of 03:00 starts by 03:04 and ends or fails by 03:14, and the volumes leave the host at 03:30.
-  schedule: "0 3,7,11,15,19,23 * * *"
+  # The overlay sets the hours. */1 is each hour.
+  schedule: "0 */1 * * *"
   timeZone: Etc/UTC
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 240
@@ -40,8 +41,11 @@ spec:
                 - {name: DUMP_HOST, value: database}
                 # An empty ledger with all its tables is above it, and a dump without them is below.
                 - {name: DUMP_FLOOR_BYTES, value: "100000"}
-                # A week of six a day.
-                - {name: DUMP_KEEP, value: "42"}
+                # A week of one each hour, and two days of the encrypted ones.
+                - {name: DUMP_KEEP, value: "168"}
+                - {name: ENCRYPTED_KEEP, value: "48"}
+                - {name: DUMP_HOURS, value: from-the-overlay}
+                - {name: DUMP_RECIPIENT, value: from-the-overlay}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -51,10 +55,12 @@ spec:
                 limits: {cpu: "1", memory: 256Mi}
               volumeMounts:
                 - {name: dumps, mountPath: /dumps}
+                - {name: dumps-encrypted, mountPath: /encrypted}
                 - {name: tmp, mountPath: /tmp}
                 - {name: password, mountPath: /credentials, readOnly: true}
           volumes:
             - {name: dumps, persistentVolumeClaim: {claimName: dumps}}
+            - {name: dumps-encrypted, persistentVolumeClaim: {claimName: dumps-encrypted}}
             - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
             - name: password
               secret:

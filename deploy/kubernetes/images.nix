@@ -83,7 +83,7 @@ in {
   image-database = oci (pkgs.dockerTools.buildLayeredImage {
     name = "provisiond-database";
     tag = "package";
-    contents = [ pkgs.postgresql_18 pkgs.bash pkgs.coreutils pkgs.gnugrep databaseScripts ];
+    contents = [ pkgs.postgresql_18 pkgs.bash pkgs.coreutils pkgs.gnugrep pkgs.age databaseScripts ];
     config = {
       User = "10002:10002";
       # A fast shutdown: the default signal waits for every client to leave.

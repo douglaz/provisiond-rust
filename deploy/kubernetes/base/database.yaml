@@ -107,3 +107,13 @@ metadata:
 spec:
   accessModes: [ReadWriteOnce]
   resources: {requests: {storage: 10Gi}}
+---
+# Each dump once more, encrypted to a key that no machine of the cluster has. Another machine fetches them.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dumps-encrypted
+  labels: {app.kubernetes.io/component: database}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 5Gi}}

@@ -35,7 +35,8 @@ pkgs.testers.runNixOSTest {
     networking.dhcpcd.denyInterfaces = [ "veth*" "cni*" "flannel*" ];
     # Like a real node, which speaks to its own services from its main address.
     networking.defaultGateway = { address = "192.168.1.2"; interface = "eth1"; };
-    environment.systemPackages = [ pkgs.kubectl pkgs.jq pkgs.openssl pkgs.curl ];
+    environment.systemPackages = [ pkgs.kubectl pkgs.jq pkgs.openssl pkgs.curl pkgs.rsync ];
+    services.openssh.enable = true;
     environment.variables.KUBECONFIG = "/etc/rancher/k3s/k3s.yaml";
     services.k3s = {
       enable = true;
@@ -58,7 +59,10 @@ pkgs.testers.runNixOSTest {
   nodes.outside = {
     virtualisation = { cores = 2; memorySize = 2048; restrictNetwork = true; };
     networking.firewall.enable = false;
-    environment.systemPackages = [ pkgs.python3 pkgs.bitcoind pkgs.lnd pkgs.curl pkgs.openssh pkgs.openssl ];
+    environment.systemPackages = [ pkgs.python3 pkgs.bitcoind pkgs.lnd pkgs.curl pkgs.openssh pkgs.openssl pkgs.jq pkgs.age pkgs.rsync ];
+    environment.extraInit = "export PATH=${pkgs.postgresql_18}/bin:$PATH";
+    # Who keeps the encrypted dumps, on a machine that is not the node.
+    users.users.keeper.isNormalUser = true;
     environment.etc.provider-token.text = lib.concatStrings (lib.genList (_: "standintoken") 5);
     systemd.services = {
       lightning = tool "${tools}/network.py --dir /var/lib/stand-in/net start --lightning-only --port 10000";

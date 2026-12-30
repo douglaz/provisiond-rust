@@ -68,14 +68,27 @@ def blocks(heading):
     return found
 
 
-def procedure(heading, *steps, title="", before=None, prelude=""):
+def procedure(heading, *steps, title="", before=None, prelude="", pick=None, on=None, swap=("", "")):
+    """Runs the blocks on the node, or `on` the other machine as that user. `pick` is one block by its place."""
     script = ["set -euo pipefail", "export OVERLAY=~/provisiond-cluster/overlay SECRETS=~/provisiond-secrets", prelude]
     chosen = [b for b in blocks(heading) if (not steps or b[1] in steps) and (not b[0] or b[0].startswith(title))]
+    chosen = blocks(heading)[pick:pick + 1] if pick is not None else chosen
     assert chosen, (heading, steps, title)
     for _, number, code in chosen:
-        script += [f"echo '== {heading}: {number}' >&2", (before or {}).get(number, ""), code]
-    write(node, "/root/procedure.sh", "\n".join(script) + "\n")
-    return node.succeed("bash /root/procedure.sh")
+        assert swap[0] in code, code
+        script += [f"echo '== {heading}: {number}' >&2", (before or {}).get(number, ""), code.replace(*swap) if swap[0] else code]
+    machine = outside if on else node
+    write(machine, "/tmp/procedure.sh", "\n".join(script) + "\n")
+    return machine.succeed(f"su - {on or 'root'} -c 'bash /tmp/procedure.sh'")
+
+
+def fetch_the_copies():
+    folder = procedure("The encrypted copies", pick=0).strip()
+    procedure("The encrypted copies", pick=1, on="keeper", prelude=f"NODE=root@{NODE} FOLDER={folder}")
+
+
+def out_of_the_vault():
+    outside.succeed("su - keeper -c 'cp vault/provisiond-dump.key .'")
 
 
 def status():
@@ -122,6 +135,12 @@ def call(method, path, body=None, token=None, key=None, *, options=(), at=None):
         return int(code), json.loads(text or "null")
     except ValueError:
         return int(code), text
+
+
+def answers(tenant):
+    """Waits until the API answers this customer. Behind Traefik, nobody may listen yet."""
+    door["machine"].wait_until_succeeds(shlex.join(["curl", "-skf", "-o", "/dev/null", *door["options"], "-H", "Authorization: Bearer "
+                                                    + tenant["spending_token"], door["base"] + "/v1/balance"]), timeout=90)
 
 
 def ask(*arguments, **options):
@@ -247,6 +266,10 @@ def copy_of(component, name, change):
 
 
 def prepare():
+    recipient = procedure("The key", on="keeper").strip().splitlines()[-1]
+    outside.succeed("""su - keeper -c 'mkdir vault .ssh && mv provisiond-dump.key vault/ && ssh-keygen -q -t ed25519 -N "" -f .ssh/id_ed25519 &&
+      echo StrictHostKeyChecking=accept-new > .ssh/config' """)
+    write(node, "/root/.ssh/authorized_keys", outside.succeed("cat /home/keeper/.ssh/id_ed25519.pub"))
     """What the document asks for before step 1: an overlay with this cluster's values, an account, two secrets."""
     net = "/var/lib/stand-in/net"
     rail = json.loads(outside.succeed(f"cat {net}/service/rail-lightning.json"))
@@ -268,6 +291,7 @@ def prepare():
         '"kraken", "bitvavo", "binance", "bitstamp", "okx"': '"kraken", "bitvavo", "binance"',
         '"cadence_seconds": 20': '"cadence_seconds": 2', '"listing_refresh_seconds": 1800': '"listing_refresh_seconds": 10',
         '"account_sweep_seconds": 60, "rederivation_seconds": 3600': '"account_sweep_seconds": 5, "rederivation_seconds": 5',
+        "REPLACE-age1": recipient,
         "components:\n": "components:\n  - ../test\n",
     }.items():
         assert text.count(old) == 1, (old, text.count(old))
@@ -335,7 +359,7 @@ def journey():
             2: "sed -i 's|^  # - ../ingress|  - ../ingress|' $OVERLAY/kustomization.yaml"})
         assert out.startswith("Local\n"), out
         door.update(machine=outside, base=f"https://{HOST}", options=["--resolve", f"{HOST}:443:{NODE}"])
-        until(lambda: call("GET", "/v1/balance", token=tenant["spending_token"])[0] == 200, 60, "the API behind Traefik")
+        answers(tenant)
         write(outside, "/tmp/load.py", LOAD)
         # 640 reads from one address, each with another forged address in front: exactly the 600 of one address pass.
         counts = json.loads(outside.succeed(f"python3 /tmp/load.py limit 192.168.1.4 {NODE} {HOST} 640"))
@@ -409,7 +433,7 @@ def journey():
         node.start()
         cluster_ready()
         healthy(420)
-        until(lambda: call("GET", "/v1/balance", token=tenant["spending_token"])[0] == 200, 60, "the API behind Traefik")
+        answers(tenant)
         assert machine(tenant, kept)["state"] == "running" and len(cloud()["servers"]) == 1
 
     running = lambda: node.succeed(f"{KUBECTL}get pod {pod('engine')} -o jsonpath='{{.spec.containers[0].image}}'")
@@ -492,6 +516,29 @@ def journey():
         assert "dump_failed" in kinds()
         assert '"event":"alarm"' in node.succeed(f"{KUBECTL}logs job/small")
 
+        # A copy that cannot be encrypted is as loud, and the dump itself stays.
+        kept_dumps = lambda: int(node.succeed(f"{KUBECTL}exec database-0 -c primary -- ls /dumps/files | wc -l"))
+        before = kept_dumps()
+        node.succeed(f"""{KUBECTL}create job unsealed --from=cronjob/dump --dry-run=client -o json | jq '.spec.backoffLimit=0|
+          (.spec.template.spec.containers[0].env[]|select(.name=="DUMP_RECIPIENT").value)="age1nobody"' | kubectl create -f -""",
+                     f"{KUBECTL}wait --for=condition=failed job/unsealed --timeout=60s")
+        assert "dump_failed" in kinds() and kept_dumps() == before + 1
+        procedure("First deployment", 8)
+        healthy()
+
+    with step("another machine fetches an encrypted copy, opens it and finds the same books") as entry:
+        for where in (None, "keeper"):
+            procedure("Prove that a copy opens", 1, on=where)
+        procedure("Prove that a copy opens", 2)
+        forward()
+        fetch_the_copies()
+        outside.succeed(f"su - keeper -c 'scp -q root@{NODE}:books-node.txt .'")
+        out_of_the_vault()
+        assert "the copy has the same books" in procedure("Prove that a copy opens", 4, on="keeper")
+        entry["books"] = outside.succeed("grep -E '^(ledger|balances|deposits|machines)[|]' /home/keeper/books-copy.txt").split()
+        procedure("Prove that a copy opens", 5, on="keeper")
+        healthy()
+
     with step("a full disk: the dumps are thinned out and the database starts again"):
         procedure("A full disk")
         procedure("First deployment", 8)
@@ -501,13 +548,20 @@ def journey():
         sell(2)
         late = deposit(tenant, "late")
         procedure("First deployment", 8)
+        fetch_the_copies()
         pay(late)
         after = deposit(tenant, "after")
         pay(after)
         credited(tenant, after)
+        lost = sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{after['id']}'")
         orphan = done(tenant, order(tenant, "orphan"))
-        out = procedure("Restore a dump", 1, 2, 3, 4, 5, 6, 7)
-        entry["restored"] = next(line for line in out.splitlines() if line.startswith("restored:"))
+        # Once from the volume `dumps`, and then, as if that volume were gone too, from the copy on the other machine.
+        restored = lambda out: next(line for line in out.splitlines() if line.startswith("restored:"))
+        entry["restored"] = restored(procedure("Restore a dump", 1, 2, 3, 4))
+        procedure("Restore a dump", 1, 2, 3)
+        out_of_the_vault()
+        assert restored(procedure("From an encrypted copy", on="keeper", prelude=f"NODE=root@{NODE}")) == entry["restored"]
+        procedure("Restore a dump", 5, 6, 7)
         forward()
         assert call("GET", "/v1/balance", token=tenant["spending_token"])[0] == 401
         tenant.update(ask("POST", "/v1/recovery/revoke", {}, tenant["recovery_credential"], "after-the-restore"))
@@ -517,10 +571,19 @@ def journey():
         assert call("GET", "/v1/operations/" + orphan["id"], token=tenant["spending_token"])[0] == 404
         until(lambda: {"recovery_incident_open", "unrecorded_provider_resource"} <= kinds(), 60, "both alarms")
         assert machine(tenant, kept)["state"] == "running" and len(cloud()["servers"]) == 2
+        # The two that a person has to find: the payment at the Lightning node, and the server at the provider.
+        net = "/var/lib/stand-in/net"
+        lncli = f"lncli() {{ command lncli --lnddir={net}/operator --rpcserver=127.0.0.1:10001 --network=regtest \"$@\"; }}"
+        procedure("The last hour is missing", 1, on="root", prelude=lncli)
+        write(node, "/root/paid-node.txt", outside.succeed("cat /root/paid-node.txt"))
+        payment = procedure("The last hour is missing", 2).split()
+        assert len(payment) == 3 and payment[:2] == [lost, "20000"], payment
+        servers = lambda: procedure("The last hour is missing", 3, swap=("https://api.hetzner.cloud", f"http://{OUTSIDE}:4010")).splitlines()
+        found = servers()
         known = sql(f"SELECT external_id FROM provisiond.machines WHERE id='{kept}'")
-        for server in cloud()["servers"]:
-            if str(server["id"]) != known:
-                in_the_console(f"servers/{server['id']}")
+        assert len(found) == 1 and " orphan" in found[0] and found[0].split()[0] != known, found
+        in_the_console("servers/" + found[0].split()[0])
+        assert servers() == []
         for key in cloud()["ssh_keys"]:
             in_the_console(f"ssh_keys/{key['id']}")
         function = re.search(r"^recovery\(\) \{.*?^\}", next(c for _, n, c in blocks("Restore a dump") if n == 5), re.M | re.S)[0]
@@ -554,6 +617,9 @@ def journey():
             node.fail(f"grep -qF -f {path} /root/everything")
         for secret in (tenant["spending_token"], tenant["recovery_credential"]):
             node.fail(f"grep -qF {secret} /root/everything")
+        # The key that opens the copies never came near the node.
+        key = outside.succeed("grep AGE-SECRET-KEY /home/keeper/vault/provisiond-dump.key").strip()
+        node.fail(f"grep -rqF {key} /root /tmp /etc/rancher /var/lib/rancher/k3s/storage /var/lib/rancher/k3s/server")
 
 
 # `limit`: as many reads as the machine can make, each with another forged address. `pace`: 25 seconds of ten readers.

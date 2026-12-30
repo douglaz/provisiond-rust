@@ -9503,8 +9503,8 @@ This package has neither.
   after every restart, although pod addresses change. Two pods would need an address that Kubernetes does not promise, or a weaker check.
   Each server has a volume of its own. This protects from damage to the files of one server. It does not protect from the loss of the disks or of the node, which hold both.
   `synchronous_commit`, the check of the standby and the 250 ms checkout bound are unchanged.
-- **Dumps in the place of WAL archiving.** Six checked dumps a day, and a nightly encrypted copy of the volumes off the host, which is not part of the package. The recovery point is up to four
-  hours for the database alone, and up to a day for the disks.
+- **Dumps in the place of WAL archiving.** One checked dump each hour, and an encrypted copy of it in a volume of its own, for another machine to fetch. The cluster has the public half of the key alone. The recovery point is about an
+  hour, for the disks too if somebody fetches the copies each hour, and a day if nobody does. Neither the fetching nor the nightly copy of the volumes is part of the package.
 - **Encryption at rest.** STO-15 says that the database volume "MUST be encrypted at rest". The package cannot see what is under a volume, so it does not check. The document makes it a condition of the first deployment, or the operator
   accepts the risk in writing. The same holds for the cluster's store of Secrets.
 - **One of each.** `Recreate` ends the old pod before an update starts the new one. When a person deletes a pod, Kubernetes starts its successor while the old one

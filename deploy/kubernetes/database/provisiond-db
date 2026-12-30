@@ -20,8 +20,8 @@ unused() { # FOLDER
   [ -z "$(ls -A -I 'aside-*' "$1")" ] || fail "$1 holds files and no database: look at them before anything else"
 }
 
-newest() { # FOLDER: the names sort by time, and only the newest dumps stay
-  printf '%s\n' "$1"/*.dump | sort -r | tail -n "+$((DUMP_KEEP + 1))" | while read -r old; do rm -f "$old"; done
+newest() { # FOLDER NUMBER: the names sort by time, and only the newest dumps stay
+  printf '%s\n' "$1"/*.dump* | sort -r | tail -n "+$(($2 + 1))" | while read -r old; do rm -f "$old"; done
 }
 
 case "${1-}" in
@@ -87,16 +87,20 @@ app-on)
 dump) # one dump, checked after it is written; the state of the dumps is one small file for the status page
   cd /dumps
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  name=provisiond-$(date -u -d "$now" +%Y%m%dT%H%M%SZ).dump
+  # The hours as cron has them, `*/1`: the schedule and the page's limit for a late dump come from this one setting.
+  hours=${DUMP_HOURS#\*/}
+  case $hours in '' | 0* | *[!0-9]*) fail 'the hours of the dumps must be */ and a number' ;; esac
   last=$(cat last-good 2>/dev/null || true)
   state() { # FAILED_SINCE
     local good=null
     [ -z "$last" ] || good="\"$last\""
-    printf '{"last_good":%s,"failed_since":%s}\n' "$good" "$1" >status/new
+    printf '{"last_good":%s,"failed_since":%s,"interval_seconds":%s}\n' "$good" "$1" "$((hours * 3600))" >status/new
     chmod 644 status/new
     mv status/new status/dump.json
   }
   bad() {
-    rm -f files/part
+    rm -f files/part /encrypted/part
     [ -s failed-since ] || printf '%s' "$now" >failed-since
     state "\"$(cat failed-since)\""
     fail "the dump failed: $1"
@@ -114,32 +118,30 @@ dump) # one dump, checked after it is written; the state of the dumps is one sma
   size=$(stat -c %s files/part)
   [ "$size" -ge "$DUMP_FLOOR_BYTES" ] || bad "it has $size bytes, below the floor of $DUMP_FLOOR_BYTES"
   sync files/part
-  mv files/part "files/$now.dump"
+  mv files/part "files/$name"
   printf '%s' "$now" >last-good
-  rm -f failed-since
   last=$now
+  newest files "$DUMP_KEEP"
+  # The dump here is good, whatever happens to the copy that may leave the host: then the job has failed, and no dump is lost.
+  age --encrypt --recipient "$DUMP_RECIPIENT" --output /encrypted/part "files/$name" || bad 'it could not be encrypted'
+  [ "$(stat -c %s /encrypted/part)" -gt "$size" ] || bad 'its encrypted copy is too small'
+  sync /encrypted/part
+  mv /encrypted/part "/encrypted/$name.age"
+  newest /encrypted "$ENCRYPTED_KEEP"
+  rm -f failed-since
   state null
-  newest files
-  if [ -n "${DUMP_COPY-}" ]; then
-    # The dump here is good, whatever happens there: a copy that fails is a failed job and no lost dump.
-    if ! { cp "files/$now.dump" "$DUMP_COPY/part" && cmp "files/$now.dump" "$DUMP_COPY/part" &&
-      mv "$DUMP_COPY/part" "$DUMP_COPY/$now.dump"; }; then
-      bad 'the copy to the second volume'
-    fi
-    newest "$DUMP_COPY"
-  fi
-  printf '{"event":"dump_complete","file":"%s.dump","bytes":%s}\n' "$now" "$size"
+  printf '{"event":"dump_complete","file":"%s","bytes":%s}\n' "$name" "$size"
   ;;
 prune) # NUMBER: keep the newest dumps of that number and delete the older ones
-  DUMP_KEEP=$2
-  newest /dumps/files
+  newest /dumps/files "$2"
   ls /dumps/files
   ;;
-restore) # FILE: one dump into a database that has no table of the service yet
-  [ -r "${2-}" ] || fail 'name one file below /dumps/files'
+restore) # FILE, or - for standard input: one dump into a database that has no table of the service yet
+  file=("${2-}")
+  if [ "${2-}" = - ]; then file=(); else [ -r "${2-}" ] || fail 'name one file below /dumps/files'; fi
   found=$(psql -XAtq -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_tables WHERE schemaname='provisiond'")
   [ "$found" = 0 ] || fail 'this database has tables of the service: set it aside first'
-  pg_restore --clean --if-exists --exit-on-error --single-transaction -d postgres "$2"
+  pg_restore --clean --if-exists --exit-on-error --single-transaction -d postgres "${file[@]}"
   psql -XAtq -v ON_ERROR_STOP=1 -c "ANALYZE" -c "SELECT 'restored: schema '||max(version)||', '||
     (SELECT count(*) FROM provisiond.ledger_entries)||' ledger entries, the last of '||
     COALESCE((SELECT max(created_at)::text FROM provisiond.ledger_entries),'no day') FROM provisiond.schema_migrations"
@@ -152,7 +154,7 @@ set-aside) # both servers' files go to a folder beside them; run it only while t
   echo "{\"event\":\"database_set_aside\",\"folder\":\"aside-$now\"}"
   ;;
 *)
-  echo 'usage: provisiond-db primary|standby|wait|setup|app-off|app-on|dump|prune NUMBER|restore FILE|set-aside' >&2
+  echo 'usage: provisiond-db primary|standby|wait|setup|app-off|app-on|dump|prune NUMBER|restore FILE|-|set-aside' >&2
   exit 2
   ;;
 esac
