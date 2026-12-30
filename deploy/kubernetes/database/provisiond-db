@@ -89,8 +89,18 @@ SQL
 app-off) # STO-13: no migration while the application can log in
   psql -Xq -v ON_ERROR_STOP=1 -c 'ALTER ROLE app NOLOGIN'
   ;;
-app-on)
-  psql -Xq -v ON_ERROR_STOP=1 -c 'ALTER ROLE app LOGIN'
+app-on) # STO-54: on restored books, only after `recovery establish` has recorded an incident that is newer than the restore
+  psql -Xq -v ON_ERROR_STOP=1 <<'SQL'
+DO $$
+DECLARE restored timestamptz := (SELECT shobj_description(oid,'pg_authid') FROM pg_roles WHERE rolname='app');
+BEGIN
+  IF restored IS NOT NULL AND NOT EXISTS (SELECT FROM provisiond.recovery_incidents WHERE restore_instant >= restored) THEN
+    RAISE EXCEPTION 'these books were restored at %, and no incident says so: run recovery establish first, with a new identifier', restored;
+  END IF;
+  ALTER ROLE app LOGIN;
+  COMMENT ON ROLE app IS NULL;
+END $$;
+SQL
   ;;
 dump) # one dump, checked after it is written; the state of the dumps is one small file for the status page
   cd /dumps
@@ -149,6 +159,14 @@ restore) # FILE, or - for standard input: one dump into a database that has no t
   if [ "${2-}" = - ]; then file=(); else [ -r "${2-}" ] || fail 'name one file below /dumps/files'; fi
   found=$(psql -XAtq -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_tables WHERE schemaname='provisiond'")
   [ "$found" = 0 ] || fail 'this database has tables of the service: set it aside first'
+  # Neither the API nor the engine logs in to these books before `app-on`, whoever starts them.
+  psql -Xq -v ON_ERROR_STOP=1 <<'SQL'
+DO $$ BEGIN
+  ALTER ROLE app NOLOGIN;
+  EXECUTE format('COMMENT ON ROLE app IS %L', clock_timestamp());
+END $$;
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'app' \g /dev/null
+SQL
   pg_restore --clean --if-exists --exit-on-error --single-transaction -d postgres "${file[@]}"
   psql -XAtq -v ON_ERROR_STOP=1 -c "ANALYZE" -c "SELECT 'restored: schema '||max(version)||', '||
     (SELECT count(*) FROM provisiond.ledger_entries)||' ledger entries, the last of '||

@@ -568,6 +568,15 @@ def journey():
         procedure("Restore a dump", 1, 2, 3)
         out_of_the_vault()
         assert restored(procedure("From an encrypted copy", on="keeper", prelude=f"NODE=root@{NODE}")) == entry["restored"]
+        # Somebody starts the engine too early: it cannot log in to the restored books, and `app-on` does not help. It
+        # stays on, and works once the incident is recorded.
+        touched = lambda: (sql("SELECT generation FROM provisiond.startup_generation"), len(cloud()["requests"]))
+        before = touched()
+        node.succeed(f"{KUBECTL}scale deployment/engine --replicas=1")
+        node.wait_until_succeeds(f"{KUBECTL}logs database-0 -c primary | grep 'role \"app\" is not permitted to log in'", timeout=120)
+        assert "run recovery establish first" in node.fail(f"{KUBECTL}exec database-0 -c primary -- provisiond-db app-on 2>&1")
+        time.sleep(10)
+        assert touched() == before
         procedure("Restore a dump", 5, 6, 7)
         forward()
         assert call("GET", "/v1/balance", token=tenant["spending_token"])[0] == 401

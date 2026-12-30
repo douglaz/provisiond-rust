@@ -179,11 +179,8 @@ spec:
           volumes:
             - {name: parameters, configMap: {name: parameters}}
             - name: credentials
-              secret:
-                # The database login alone, without the provider's token beside it.
-                secretName: engine-credentials
-                defaultMode: 0440
-                items: [{key: database-url, path: database-url}]
+              # The migrator's login: after a restore the application's own stays closed until this job has established the incident.
+              secret: {secretName: migrate-credentials, defaultMode: 0440}
 ---
 # Moves the files of both servers to a folder beside them, so that a restore starts empty and deletes nothing.
 apiVersion: batch/v1

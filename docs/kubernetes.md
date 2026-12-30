@@ -54,9 +54,9 @@ readable in its own store unless it was started to encrypt them; k3s does that w
 | `api-credentials` | `database-url` | Address with the role `app` | generated | API |
 | | `operator-tokens_OPERATOR_TOKEN` | The operator's bearer token | generated | API |
 | | `rail-lnd` | A macaroon in hexadecimal with [four methods](lightning.md) and no more | the Lightning node's administrator | API |
-| `engine-credentials` | `database-url` | Address with the role `app` | generated | engine; `recovery` gets this file alone |
+| `engine-credentials` | `database-url` | Address with the role `app` | generated | engine |
 | | `hetzner` | The API token of the one [project](hetzner.md#the-project-and-its-token) | whoever holds the provider account | engine |
-| `migrate-credentials` | `database-url` | Address with the role `migrator` | generated | `migrate` |
+| `migrate-credentials` | `database-url` | Address with the role `migrator` | generated | `migrate`, `recovery` |
 
 With the entrance on, cert-manager makes one more, `api-tls`, for Traefik.
 
@@ -288,7 +288,7 @@ every procedure that scales, suspends or applies something,** the first deployme
 
    **If a parent application (an app of apps) made this one, it puts the setting back.** Then do steps 1 and 2 for the parent first, and after that for this one.
 
-3. Do the procedure.
+3. Do the procedure. **Nobody presses Sync until it is over.** A sync by hand works with automatic sync off too, and starts the engine and the API, because Git says one of each.
 
 4. Make the copy in Git equal to what runs: the same digests and the same overlay. With `OVERLAY` as the folder of a fresh checkout, this prints nothing:
 
@@ -305,6 +305,18 @@ every procedure that scales, suspends or applies something,** the first deployme
    ```
 
 The namespace and the four volume claims carry `argocd.argoproj.io/sync-options: Prune=false,Delete=false`. Argo CD then keeps them, with the books and the dumps, when it prunes and when the application is deleted. Everything else of the package goes with the application.
+
+A parent application can prune the application itself. So it carries the same annotation, and no `automated` until the first deployment is done:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: NAME
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+```
 
 ## Stop selling at once
 
@@ -331,7 +343,7 @@ kubectl -n provisiond exec database-0 -c primary -- psql -Xq -v ON_ERROR_STOP=1 
 
 ## Stop everything
 
-If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first.
+If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first. Nobody presses Sync until the procedure is over: Git still says one engine and one API.
 
 1. Stop the API and the engine, and see that they are gone.
 
@@ -370,7 +382,8 @@ A restart of the node needs none of this: everything comes back by itself. The A
 
 ## Update
 
-If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first.
+If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first. Nobody presses Sync until the procedure is over: Git still says one engine and one API.
+An engine that is started between steps 4 and 5 all the same cannot log in, and `migrate` refuses while one is still connected.
 
 The service is down for one to two minutes. Machines run on, and the time is metered afterwards.
 
@@ -688,7 +701,7 @@ Before anybody is invited, and again after a new key or a new version of Postgre
 
 ## Restore a dump
 
-If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first.
+If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first. Nobody presses Sync until the procedure is over: Git still says one engine and one API.
 
 For a database that is lost or damaged. When only the standby is damaged, do not restore: see the end of this section.
 
@@ -719,18 +732,17 @@ For a database that is lost or damaged. When only the standby is damaged, do not
    kubectl -n provisiond exec database-0 -c primary -- provisiond-db setup
    ```
 
-4. Restore the newest dump, or name another one. The last line shows how old the books are: write it down.
+4. Restore the newest dump, or name another one. The last line shows how old the books are: write it down. From here to step 6 the API and the engine cannot log in, whoever starts them.
 
    ```sh
    kubectl -n provisiond exec database-0 -c primary -- ls -l /dumps/files
    DUMP=$(kubectl -n provisiond exec database-0 -c primary -- ls /dumps/files | grep 'dump$' | sort | tail -1)
    kubectl -n provisiond exec database-0 -c primary -- provisiond-db restore "/dumps/files/$DUMP"
-   kubectl -n provisiond exec database-0 -c primary -- provisiond-db app-on
    ```
 
    If the volume `dumps` is gone, or its dumps are bad, take [an encrypted copy](#from-an-encrypted-copy) in the place of this step.
 
-5. Tell the service that its history was replaced ([recovery](recovery.md)). The identifier is made once and used again if this step has to be repeated. If `recovery report` shows that the restored books already had an open incident, put its
+5. Tell the service that its history was replaced ([recovery](recovery.md)). The identifier is made once and used again if this step has to be repeated. For another restore it is a new one: delete the file `incident` first. If `recovery report` shows that the restored books already had an open incident, put its
    identifier in the place of `none`.
 
    ```sh
@@ -748,11 +760,12 @@ For a database that is lost or damaged. When only the standby is damaged, do not
    recovery establish establish "$(cat ~/provisiond-cluster/incident)" none
    ```
 
-6. Stop selling before anything starts: the books do not know every machine.
+6. Stop selling before anything starts, because the books do not know every machine. Then open the login of the API and the engine. `app-on` refuses if step 5 has not succeeded since this restore.
 
    ```sh
    kubectl -n provisiond exec database-0 -c primary -- psql -Xq -v ON_ERROR_STOP=1 -c \
      "UPDATE provisiond.provider_accounts SET descriptor = descriptor || '{\"max_servers\": 0}' WHERE account = 'hetzner'"
+   kubectl -n provisiond exec database-0 -c primary -- provisiond-db app-on
    ```
 
 7. Start the engine, and then the API. The API asks the Lightning node about every invoice in the books before it answers anybody, so the node has to run.
@@ -784,7 +797,6 @@ In the place of step 4, on the machine that has the copies. Take the key out of 
 COPY=$(ls copies/provisiond-*.dump.age | sort | tail -1)
 age --decrypt -i provisiond-dump.key "$COPY" |
   ssh "$NODE" kubectl -n provisiond exec -i database-0 -c primary -- provisiond-db restore -
-ssh "$NODE" kubectl -n provisiond exec database-0 -c primary -- provisiond-db app-on
 rm provisiond-dump.key
 ```
 

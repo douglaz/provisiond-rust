@@ -9563,6 +9563,8 @@ This package has neither.
 - **One of each.** `Recreate` ends the old pod before an update starts the new one. When a person deletes a pod, Kubernetes starts its successor while the old one
   still stops, for at most five seconds. The lifetime lock (OPS-47) decides that case: the new engine waits up to 20 seconds for it.
 - **One program at a time on a volume.** Each database server holds a file lock on its volume, and `set-aside` moves nothing without both locks. The kernel ends a lock with its process, so none stays after a crash, as `postmaster.pid` does.
+- **Restored books are closed until the incident is recorded (STO-54).** `restore` takes the login from the role `app` and notes the time, and `app-on` gives it back only when an incident newer than that is in the books. So an API or an engine that something starts
+  too early cannot log in. The `recovery` job uses the login of `migrator`, which works at that time. That role owns the tables, so the job could do more than before; the program runs fixed statements, and never the one write that only the owner may do (an attestation).
 - **Argo CD.** The namespace and the volume claims tell it never to prune or delete them. Its automatic sync works against every procedure that stops something, so [it is switched off for each](kubernetes.md#if-argo-cd-applies-the-package).
 - **Process 1.** The programs have no signal handler, and the kernel does not deliver a default signal to process 1. The pods share one process namespace, so
   the request to stop ends the program at once. That is the crash every component is built for.
