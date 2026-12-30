@@ -37,8 +37,8 @@ One row in `provisiond.provider_accounts` for the project. Two rows with the sam
   "traffic_headroom_percent": 50,
   "traffic_unread_seconds": 600,
   "offers": [
-    {"id": "small", "name": "2 cores, 4 GB, 80 GB", "server_type": "cpx22", "location": "hel1", "image": "ubuntu-26.04"},
-    {"id": "small-intel", "name": "2 Intel cores, 4 GB, 40 GB", "server_type": "cx23", "location": "hel1", "image": "ubuntu-26.04"}
+    {"id": "small-intel", "name": "2 Intel cores, 4 GB, 40 GB", "server_type": "cx23", "location": "nbg1", "image": "ubuntu-26.04"},
+    {"id": "small", "name": "2 cores, 4 GB, 80 GB", "server_type": "cpx22", "location": "hel1", "image": "ubuntu-26.04"}
   ],
   "margin_bps": 1000,
   "meter_seconds": 60, "call_seconds": 60, "read_seconds": 10, "visibility_seconds": 60, "resolution_seconds": 10,
@@ -68,11 +68,11 @@ $0.60 a month more.** The driver adds it, and so does this table, for servers in
 | `cpx02` | $0.0106 | $6.74 | 4 | 14 | $0.77 |
 | `cpx12` | $0.0186 | $11.74 | 2 | 8 | $1.34 |
 | `cpx22` | $0.0322 | $20.24 | **1** | 4 | $2.32 |
-| `cx23`, sold out that day | $0.0114 | $7.24 | 4 | 13 | $0.83 |
-| `cax11`, sold out that day but in Nuremberg | $0.0122 | $7.74 | 3 | 12 | $0.88 |
+| `cx23` | $0.0114 | $7.24 | 4 | 13 | $0.83 |
+| `cax11` | $0.0122 | $7.74 | 3 | 12 | $0.88 |
 
 A whole month here is the server's monthly price and 744 hours of its address. `max_servers` can hold less. In Nuremberg and Falkenstein the `cpx` types cost more,
-`cpx22` for example $0.0378 an hour, and `cx23` and `cax11` the same. An offer in a place where its type is not in stock is sold out.
+`cpx22` for example $0.0378 an hour, and `cx23` and `cax11` the same. An offer in a place where its type is not in stock is sold out. **Stock changes within hours,** in each place by itself: the command shows it.
 
 **What the caps do not hold:** traffic over the allowance, and a price that the provider raises for servers that already run. When a price rises, read the new sum in the
 console and delete what is too much.

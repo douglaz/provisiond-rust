@@ -3,7 +3,8 @@
 
 The shapes, error bodies, actions, pages, labels and rate-limit headers follow the published description
 (docs.hetzner.cloud, read 2026-12-29), for the calls that the driver makes. The server types, their prices in
-dollars, the number formats and what is sold out are those that the API gave to an account billed in USD on 2026-12-30.
+dollars and the number formats are those that the API gave to an account billed in USD on 2026-12-30. What is sold out at
+the start is the state of one moment of that day: the real stock changes within hours.
 A project billed in EUR has the same numbers here, with a tax of 19% in the gross price. Other identifiers are invented.
 `GET /inspect` shows what it holds, and `POST /control` changes it: see `Cloud.control`. Neither needs the
 token, and neither exists at the real provider."""

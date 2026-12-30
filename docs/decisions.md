@@ -9581,7 +9581,7 @@ token can do no more than the old one, because every write that buys, extends or
 
 ### D-204. Prices as the provider's API gives them, and notices in a mailbox
 
-- **The stand-in and the price table** use the prices, places and stock that the provider's API gave to an account billed in USD on 2026-12-30. They are no quote. The engine reads its own.
+- **The stand-in and the price table** use the prices and places that the provider's API gave to an account billed in USD on 2026-12-30. They are no quote. The stand-in starts with the stock of one moment of that day, which changes within hours. The engine reads its own.
   Traffic over the allowance costs $1.20 a TB there, a fifth more than the euro that [D-153](#d-153-a-machine-with-a-traffic-allowance-is-sold-and-deleted-at-half-of-it) counts with.
 - **The abuse cases of [WIR-43 to WIR-45](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L1188) and the address route of [WIR-46](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L1302) are not built:** no case with a deadline, and no `GET /v1/address-resolution`. For about ten customers the notice stays in the mailbox and the
   audit line has its reference. The question that the address route answers is one documented query over `machines`, which keeps the addresses and times of a machine that is gone.
