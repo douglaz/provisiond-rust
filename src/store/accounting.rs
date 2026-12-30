@@ -113,7 +113,9 @@ impl Accounting {
     }
     pub(super) fn finish(&self, owner: u64, deliver: impl FnOnce(Duration)) {
         let mut state = self.state.lock().expect("accounting");
-        state.stalled = false;
+        if std::mem::take(&mut state.stalled) {
+            crate::alarm::over("standby_not_confirming", "");
+        }
         let mut attempt = state.attempts.remove(&owner).expect("registered COMMIT");
         attempt.end_run();
         (self.trace)(
@@ -208,6 +210,7 @@ impl Accounting {
                 "The designated synchronous standby has confirmed no COMMIT for 2000 ms, and every write waits for it: restore the standby",
                 2000,
             );
+            crate::alarm::open("standby_not_confirming", "");
         }
         ensure!(
             !missing,
@@ -243,6 +246,7 @@ impl Accounting {
                                 json!({"event":"commit_observer_reestablished","session":connected.pid,"backend_start":connected.backend_start,"checked":true}),
                             );
                             session = Some(connected);
+                            crate::alarm::over("commit_observer_lost", "");
                             break;
                         }
                         Ok(Err(error)) => last_error = Some(error),
@@ -262,6 +266,7 @@ impl Accounting {
                     backoff = (backoff * 2).min(Duration::from_secs(1));
                     if !alarmed && started.elapsed() >= Duration::from_millis(2000) {
                         crate::alarm::alarm("engine", &reason, 2000);
+                        crate::alarm::open("commit_observer_lost", "");
                         alarmed = true;
                     }
                     if started.elapsed() >= retry_bound {

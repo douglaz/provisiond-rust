@@ -70,7 +70,7 @@ fn only_a_priced_type_in_stock_is_offered() {
         call_bound: Duration::from_secs(1),
         budget: Mutex::new(None),
         observer: Box::new(|_| ()),
-        foreign: Box::new(|| ()),
+        foreign: Box::new(|_| ()),
     };
     let terms = |kind: &Value, pricing: &Value| {
         let kind = serde_json::from_value(kind.clone()).unwrap();

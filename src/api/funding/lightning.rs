@@ -28,6 +28,10 @@ pub(in crate::api) const WATCH_LIMIT: i64 = 32;
 const POLL: Duration = Duration::from_secs(3);
 const HOLDINGS: Duration = Duration::from_secs(1);
 const REFUSAL_RETRY: Duration = Duration::from_secs(60);
+/// D-194: how long the node must say that it does not know an expired invoice before its slot is free.
+const FORGOTTEN: Duration = Duration::from_secs(24 * 3600);
+/// D-194: the longest time between two such answers that counts. A node that is away says nothing.
+const FORGOTTEN_GAP: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -230,6 +234,8 @@ impl Lightning {
                         "{}",
                         json!({"event":"lightning_rail_restored","component":"api"})
                     );
+                    provisiond::alarm::over("lightning_rail_unreachable", "");
+                    provisiond::alarm::over("lightning_rail_refused", "");
                 }
                 Ok(())
             }
@@ -265,6 +271,8 @@ impl Lightning {
             } else {
                 "lightning_rail_refused"
             };
+            provisiond::alarm::over("lightning_rail_unreachable", "");
+            provisiond::alarm::open(name, "");
             provisiond::alarm::named_alarm("api", name, name, &format!("{error:#}"), &json!({}));
         }
     }
@@ -550,6 +558,16 @@ async fn settle(
         _ => anyhow::bail!("LND returned an unknown invoice state"),
     }
     let final_word = invoice.state == SETTLED || asked >= target.expires;
+    ended(component, target, final_word, false).await
+}
+
+/// The rail's word on one invoice. `forgotten`: the node has none, so a person has to look (D-194).
+async fn ended(
+    component: &Component,
+    target: &Target,
+    final_word: bool,
+    forgotten: bool,
+) -> Result<()> {
     let mut tx = component.begin().await?;
     tx.rows(
         "UPDATE provisiond.deposits SET lightning_final=$2,
@@ -559,9 +577,90 @@ async fn settle(
         &[&target.id, &final_word],
     )
     .await?;
+    if forgotten {
+        tx.rows(
+            "INSERT INTO provisiond.alarm_episodes(name,subject,details,alerted_at)
+             VALUES('lightning_invoice_released',$1,jsonb_build_object('deposit',$1::text),
+                transaction_timestamp()) ON CONFLICT (name,subject) DO NOTHING",
+            &[&target.id],
+        )
+        .await?;
+    }
     ensure!(
         component.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,
         "LND final state unacknowledged"
+    );
+    Ok(())
+}
+
+/// D-194: for how long the node has said of each expired invoice that it does not know it.
+#[derive(Default)]
+struct Forgotten(BTreeMap<String, (Instant, Duration)>);
+
+impl Forgotten {
+    /// One more such answer. Only the time between two of them that are close together counts.
+    fn unknown(&mut self, deposit: &str, expired: bool, now: Instant) -> Duration {
+        let (last, held) = self
+            .0
+            .entry(deposit.to_owned())
+            .or_insert((now, Duration::ZERO));
+        let gap = now.saturating_duration_since(*last);
+        if expired && gap <= FORGOTTEN_GAP {
+            *held += gap;
+        }
+        *last = now;
+        *held
+    }
+}
+
+fn forgotten_after() -> Duration {
+    #[cfg(feature = "store-test-hooks")]
+    if let Ok(root) = std::env::var("PROVISIOND_TEST_CONTROL")
+        && let Ok(text) =
+            std::fs::read_to_string(std::path::Path::new(&root).join("forgotten-seconds"))
+    {
+        return Duration::from_secs(text.trim().parse().expect("fixture seconds"));
+    }
+    FORGOTTEN
+}
+
+fn not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<grpc::Status>()
+        .is_some_and(grpc::Status::not_found)
+}
+
+fn not_found_alarm(target: &Target) {
+    provisiond::alarm::named_alarm(
+        "api",
+        "lightning_invoice_not_found",
+        &target.id,
+        "LND does not know the invoice of this deposit: check that the node runs with its own, current data",
+        &json!({"deposit":target.id}),
+    );
+}
+
+/// LDG-51, D-194: the slot of an invoice that the node does not know is freed in the end, and never
+/// because the node was away, or had the wrong data for a while.
+async fn unknown(component: &Component, target: &Target, forgotten: &mut Forgotten) -> Result<()> {
+    if !forgotten.0.contains_key(&target.id) {
+        not_found_alarm(target);
+        provisiond::alarm::open("lightning_invoice_not_found", &target.id);
+    }
+    let expired = auth::now() >= target.expires;
+    if forgotten.unknown(&target.id, expired, Instant::now()) < forgotten_after() {
+        return Ok(());
+    }
+    ended(component, target, true, true).await?;
+    forgotten.0.remove(&target.id);
+    provisiond::alarm::over("lightning_invoice_not_found", &target.id);
+    provisiond::alarm::named_alarm(
+        "api",
+        "lightning_invoice_released",
+        &target.id,
+        "the deposit's invoice is no longer watched, because LND has not known it for 24 hours after its \
+         expiry: look for a payment in the node's own history",
+        &json!({"deposit":target.id}),
     );
     Ok(())
 }
@@ -577,7 +676,8 @@ pub(super) async fn watch(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut next = tokio::time::Instant::now();
     let mut watch_failed = false;
-    let mut oversized = BTreeSet::new();
+    let mut oversized = BTreeSet::<String>::new();
+    let mut forgotten = Forgotten::default();
     loop {
         tick.tick().await;
         hold(&component).await;
@@ -590,6 +690,18 @@ pub(super) async fn watch(
         next = tokio::time::Instant::now() + POLL;
         let result = async {
             let batch = targets(&store, "", false).await?;
+            // A deposit that is over in another way has no condition left.
+            let watched = |kind, deposit: &String| {
+                let still = batch.iter().any(|target| target.id == *deposit);
+                if !still {
+                    provisiond::alarm::over(kind, deposit);
+                }
+                still
+            };
+            forgotten
+                .0
+                .retain(|id, _| watched("lightning_invoice_not_found", id));
+            oversized.retain(|id| watched(OVERSIZED, id));
             if batch.is_empty() {
                 return Ok(false);
             }
@@ -597,18 +709,25 @@ pub(super) async fn watch(
                 .await
                 .inspect_err(|e| lnd.failed(e))?;
             let mut failed = false;
-            let mut too_large = BTreeSet::new();
             for (target, reply) in batch.iter().zip(replies) {
+                let silent = reply.as_ref().is_err_and(unavailable);
+                let unknown_here = reply.as_ref().is_err_and(not_found);
+                if !silent && !unknown_here && forgotten.0.remove(&target.id).is_some() {
+                    provisiond::alarm::over("lightning_invoice_not_found", &target.id);
+                }
+                let too_large = reply.as_ref().is_err_and(|e| e.is::<grpc::ReplyTooLarge>());
+                if !silent && !too_large && oversized.remove(&target.id) {
+                    provisiond::alarm::over(OVERSIZED, &target.id);
+                }
                 let result = match reply {
+                    Err(_) if unknown_here => unknown(&component, target, &mut forgotten).await,
                     Ok((invoice, asked)) => {
                         settle(&component, &store, &p, target, invoice, asked).await
                     }
                     Err(error) => {
-                        if error.is::<grpc::ReplyTooLarge>() {
-                            too_large.insert(target.id.clone());
-                            if !oversized.contains(&target.id) {
-                                oversized_alarm(target);
-                            }
+                        if too_large && oversized.insert(target.id.clone()) {
+                            oversized_alarm(target);
+                            provisiond::alarm::open(OVERSIZED, &target.id);
                         }
                         if unavailable(&error)
                             || error
@@ -624,7 +743,6 @@ pub(super) async fn watch(
                     failed = true;
                 }
             }
-            oversized = too_large;
             Ok::<_, anyhow::Error>(failed)
         }
         .await;
@@ -637,6 +755,9 @@ pub(super) async fn watch(
                 "An LND invoice lookup or credit is unresolved and will be repeated",
                 &json!({}),
             );
+            provisiond::alarm::open("lightning_watch_pending", "");
+        } else if !failed {
+            provisiond::alarm::over("lightning_watch_pending", "");
         }
         watch_failed = failed;
     }
@@ -660,6 +781,11 @@ pub(super) async fn replay(
                     oversized_alarm(target);
                     continue;
                 }
+                // D-194: nothing is inferred from it. An open deposit stays open, and its watcher goes on.
+                Err(error) if not_found(&error) => {
+                    not_found_alarm(target);
+                    continue;
+                }
                 result => result?,
             };
             settle(component, store, p, target, invoice, asked).await?;
@@ -672,14 +798,33 @@ pub(super) async fn replay(
     }
 }
 
+const OVERSIZED: &str = "lightning_invoice_reply_too_large";
+
 fn oversized_alarm(target: &Target) {
     provisiond::alarm::named_alarm(
         "api",
-        "lightning_invoice_reply_too_large",
+        OVERSIZED,
         &target.id,
         "LND invoice reply exceeded the size limit. The invoice needs operator reconciliation",
         &json!({"deposit":target.id}),
     );
+}
+
+#[test]
+fn only_uninterrupted_answers_after_the_expiry_count_as_forgotten() {
+    let (mut forgotten, start) = (Forgotten::default(), Instant::now());
+    let mut ask = |expired, seconds| {
+        let held = forgotten.unknown("d", expired, start + Duration::from_secs(seconds));
+        held.as_secs()
+    };
+    assert_eq!((ask(false, 0), ask(false, 30)), (0, 0));
+    assert_eq!((ask(true, 60), ask(true, 90)), (30, 60));
+    // The node was away for a day: that is no answer, and the day does not count.
+    assert_eq!((ask(true, 90 + 86_400), ask(true, 93 + 86_400)), (60, 63));
+    // Any other answer removes the entry, and the time starts again.
+    forgotten.0.remove("d");
+    let later = start + Duration::from_secs(200_000);
+    assert_eq!(forgotten.unknown("d", true, later), Duration::ZERO);
 }
 
 #[test]

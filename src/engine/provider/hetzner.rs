@@ -55,7 +55,7 @@ pub(in crate::engine) struct Client {
     budget: Mutex<Option<(u64, Instant)>>,
     observer: Observer,
     /// Called when the token turns out to belong to another project.
-    foreign: Box<dyn Fn() + Send + Sync>,
+    foreign: Box<dyn Fn(bool) + Send + Sync>,
 }
 
 impl fmt::Debug for Client {
@@ -274,7 +274,7 @@ impl Client {
     pub(in crate::engine) fn configured(
         descriptor: &Value,
         observer: impl Fn(Value) + Send + Sync + 'static,
-        foreign: impl Fn() + Send + Sync + 'static,
+        foreign: impl Fn(bool) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
         use anyhow::Context as _;
         let text = |name: &'static str| descriptor[name].as_str().context(name);
@@ -467,8 +467,8 @@ impl Client {
                 })?;
                 let marked = keys.iter().any(|key| key.name == self.marker);
                 let before = self.marked.lock().expect("project marker").replace(marked);
-                if !marked && before != Some(false) {
-                    (self.foreign)();
+                if before != Some(marked) {
+                    (self.foreign)(!marked);
                 }
                 marked
             }

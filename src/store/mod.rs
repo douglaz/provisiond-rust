@@ -235,6 +235,8 @@ impl Checkout {
 #[derive(Default)]
 struct Streak {
     started: Option<std::time::Instant>,
+    /// D-193: the name under which this streak's alarm is open.
+    alarmed: Option<String>,
     ordinary_refused: bool,
     // A reserved checkout succeeded while the stated share was exhausted; on the base that
     // component would have been refused too and retried after the share freed.
@@ -251,6 +253,9 @@ impl Streak {
     ) -> Option<std::time::Instant> {
         if ok {
             if consumer == Consumer::Ordinary || !self.ordinary_refused || ordinary_free {
+                if let Some(subject) = self.alarmed.take() {
+                    crate::alarm::over("database_checkout_failing", &subject);
+                }
                 *self = Self::default();
             } else {
                 self.periodic_succeeded = true;
@@ -277,6 +282,9 @@ impl Streak {
             *self = Self::default();
             return false;
         }
+        let subject = format!("{started:?}");
+        crate::alarm::open("database_checkout_failing", &subject);
+        self.alarmed = Some(subject);
         true
     }
 }

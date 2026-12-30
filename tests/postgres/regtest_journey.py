@@ -542,8 +542,20 @@ class LightningWorkflow(NodeWorkflow):
     def api_env(self):
         env = super().api_env()
         del env['PROVISIOND_RAIL_NODES']
+        self.h.release_port(self.h.ports[9])
         return dict(env, PROVISIOND_RAIL_LIGHTNING=str(self.configuration), PROVISIOND_ENROLMENT='invitation',
+                    PROVISIOND_STATUS_LISTEN=f'127.0.0.1:{self.h.ports[9]}', PROVISIOND_STATUS_ENGINE='127.0.0.1:1',
+                    PROVISIOND_STATUS_DUMP=str(self.control/'dump.json'),
+                    PROVISIOND_STATUS_TEST_ALARM=str(self.control/'test-alarm'),
                     PROVISIOND_TRUSTED_PROXIES='none', PROVISIOND_API_WRITE_REQUESTS='4', PROVISIOND_API_CONNECTIONS='4')
+
+    def status(self):
+        conn = HTTPConnection('localhost', self.h.ports[9], timeout=8)
+        try:
+            conn.request('GET', '/status')
+            return json.loads(conn.getresponse().read())
+        finally:
+            conn.close()
 
     def deposit(self, tenant, key, sats=1_000):
         made = self.request('POST', '/v1/deposits', dict(amount_sats=sats), tenant, 'regtest-'+key)
@@ -632,8 +644,8 @@ def lightning_entrance(w):
         response.close()
     assert sum('WHERE credential_digest=$1' in e.get('query','') for e in w.h.events) == before
 
-    # Only a trusted peer may select a forwarded source. The proxy's own address is skipped,
-    # and two callers inside the same IPv6 /64 share its single held admission slot.
+    # D-195: only the last entry counts, and only from the trusted peer: whatever a caller wrote before it
+    # chooses nothing. Two callers inside the same IPv6 /64 share its single held admission slot.
     w.stop_api()
     previous = w.parameters.read_bytes()
     parameters = dict(json.loads(previous), admission_delay_ms=1500, source_concurrency=1)
@@ -644,18 +656,48 @@ def lightning_entrance(w):
     first = ipaddress.IPv6Address((0x20010DB8 << 96) + 1)
     neighbor = first + 1
     other = first + (1 << 64)
-    request = lambda addr: http(customer, 'POST', '/v1/enrol/token', {},
-                                headers={'X-Forwarded-For':f'{addr}, {proxy}'})
+    request = lambda addr, forged='192.0.2.1': http(customer, 'POST', '/v1/enrol/token', {},
+                                                    headers={'X-Forwarded-For':f'{forged}, {addr}'})
     assert http(customer, 'POST', '/v1/enrol/token', {})[0] == 400
     seen = len(w.events('api','token_request_held'))
     with ThreadPoolExecutor(2) as workers:
         pending = workers.submit(request, first)
         eventually(lambda:len(w.events('api','token_request_held'))>seen)
-        assert request(neighbor)[0] == 429
+        assert request(neighbor)[0] == request(neighbor, '192.0.2.2')[0] == request(first, other)[0] == 429
         assert workers.submit(request, other).result()[0] == pending.result()[0] == 200
     w.stop_api()
     w.parameters.write_bytes(previous)
     w.launch_api()
+
+
+def forgotten_invoice(w, net, t):
+    """D-194: an invoice that the node forgot frees its slot by itself, and only after unbroken answers."""
+    limit = w.control/'forgotten-seconds'
+    limit.write_text('12')
+    lost = w.deposit(t, 'forgotten')
+    hash_ = w.hash(lost)
+    kinds = lambda: {a['kind'] for a in w.status()['alarms']}
+    final = lambda: w.h.sql(f"SELECT lightning_final FROM provisiond.deposits WHERE id='{lost['id']}'") == 't'
+    net.operator.cli('cancelinvoice', hash_)
+    net.operator.cli('deletecanceledinvoice', hash_)
+    eventually(lambda: 'lightning_invoice_not_found' in kinds())
+    eventually(lambda: w.view(t, lost)['expired'], 40)
+    net.operator.stop()
+    eventually(lambda: 'lightning_rail_unreachable' in kinds())
+    time.sleep(13)
+    assert not final(), 'a node that is away released the slot'
+    net.operator.start()
+    net.operator.ready()
+    eventually(lambda: 'lightning_rail_unreachable' not in kinds())
+    eventually(final, 40)
+    line = next(json.loads(l) for l in w.api.error.read_text().splitlines() if '"lightning_invoice_released"' in l)
+    assert line['details'] == dict(deposit=lost['id'])
+    # The page keeps the alarm until a person ends it, also while the engine keeps its own.
+    assert 'lightning_invoice_released' in kinds() and 'lightning_invoice_not_found' not in kinds()
+    assert w.status()['healthy'] is False
+    w.h.sql(f"DELETE FROM provisiond.alarm_episodes WHERE name='lightning_invoice_released' AND subject='{lost['id']}'")
+    assert 'lightning_invoice_released' not in kinds()
+    limit.unlink()
 
 
 def lightning(w, net):
@@ -768,6 +810,8 @@ def lightning(w, net):
     not_paid('FAILURE_REASON_INCORRECT_PAYMENT_DETAILS',
              lambda invoice: net.pay_amount(invoice, 1_000, seconds=3), late['lightning']['invoice'])
     assert not w.credits(t, late) and not w.credits(t, second)
+
+    forgotten_invoice(w, net, t)
 
     # Unfunded signups can fill half the global watch slots. A funded customer can still mint.
     w.stop_api()
