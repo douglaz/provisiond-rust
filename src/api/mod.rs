@@ -1622,6 +1622,7 @@ async fn connection(
     let preflight = !operator
         && !hidden
         && r.method == "OPTIONS"
+        && len <= entrance::SMALL_BODY
         && (path == "/v1" || path.starts_with("/v1/"));
     let source = if operator {
         Ok(entrance::group(peer.ip()))

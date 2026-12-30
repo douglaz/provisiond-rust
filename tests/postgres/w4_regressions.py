@@ -174,6 +174,7 @@ def unauthenticated(w):
         for i in range(3):assert http(w.h.ports[4],'OPTIONS','/v1/machines')[0]==200
         # WIR-4a: the exemption only applies to a locally answered preflight.
         assert http(w.h.ports[4],'OPTIONS','/unserved')[0]==429
+        assert http(w.h.ports[4],'OPTIONS','/v1/machines',raw=b' '*(8192+1))[0]==429
         assert http(w.h.ports[4],'POST','/v1/machines',token='fresh-invalid-token',key='unauth-rate-test',raw=b'{')[0]==429
         assert http(w.h.ports[4],'GET','/v1/provider-accounts')[0]==404
         assert http(w.h.ports[4],'GET','/v1/balance',token='bad-read')[0]==401 # read/write separate
