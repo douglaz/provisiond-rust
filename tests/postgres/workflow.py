@@ -61,8 +61,8 @@ def deployment_exit(h,component,process,**data):
     h.event(component+'_fixture_deployment_exit',result='fail',**exit_evidence(process),**data)
 
 
-def http(port,method,path,body=None,token=None,key=None,raw=None,headers=None):
-    conn=HTTPConnection('127.0.0.1',port,timeout=8)
+def http(port,method,path,body=None,token=None,key=None,raw=None,headers=None,*,source_address=None):
+    conn=HTTPConnection(LOOPBACK,port,timeout=8,source_address=source_address)
     hs={'Content-Type':'application/json'}
     if token:hs['Authorization']='Bearer '+token
     if key:hs['Idempotency-Key']=key

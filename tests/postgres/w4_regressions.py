@@ -3,6 +3,7 @@ import concurrent.futures
 from datetime import datetime, timezone
 from fractions import Fraction
 import hashlib
+from ipaddress import IPv4Address
 import json
 import math
 import socket
@@ -192,13 +193,16 @@ def pacing(w):
         deployment_exit(w.h,'api',w.api,case='polling-budget')
         w.reserve_api_ports()
     assert rejected,'incoherent polling budget must be rejected'
+    # API-50 is per caller. Behind a shared address both tenants use the same source guard.
+    callers = ((t, None), (other, (str(IPv4Address(LOOPBACK) + 1), 0)))
     for interval,limit,cycles in [(1000,3,4),(1500,6,5)]:
         w.restart_api(dict(PARAMETERS,read_limit=limit,rate_interval_ms=interval))
         statuses=[]
         for cycle in range(cycles):
-            for tenant in [t,other]:
+            for tenant, source_address in callers:
                 for path in ['/v1/operations?terminal=false','/v1/balance','/v1/machines']:
-                    code,value,headers=http(w.h.ports[4],'GET',path,token=tenant['spending_token']);statuses.append(code)
+                    code,value,headers=http(w.h.ports[4],'GET',path,token=tenant['spending_token'],source_address=source_address)
+                    statuses.append(code)
                     assert code==200,'obedient fleet polling must not be throttled'
                     if 'poll_after_ms' in value:assert int(headers['Retry-After'])*1000==value['poll_after_ms']==1000
             # Wait only the explicitly advertised caller cadence, never as fault proof.

@@ -9479,6 +9479,14 @@ slot under its lock, commit, then call the rail without a checkout. A 15-second 
 fences lost replies and stalled callers. A replacement attempt can publish only the
 invoice it owns.
 
+API-50 says “A caller obeying every `Retry-After` MUST never be throttled by the
+deployment's caller-throughput pacing.” The source guard also covers callers
+sharing an address, such as tenants behind one NAT, and may refuse their combined
+traffic before any authentication. The per-tenant pacing guarantee still holds
+within that source budget. Set the read and write allowances for the combined
+traffic expected at a shared source. The shared-source limit ceases to affect
+these callers when the deployment can supply separate trusted source addresses.
+
 STO-14 says retention “MUST remove **settled** operations older than a configured
 age”. When a create recorded temporary keys, the implementation preserves the store's
 ownership evidence through the machine's life and the retention window after

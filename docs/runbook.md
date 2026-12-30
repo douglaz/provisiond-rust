@@ -680,7 +680,9 @@ Keep other workloads and translated peers outside the trusted ranges. The API us
 nontrusted address for a trusted peer and refuses a chain with no usable address. Direct peers'
 forwarding headers are ignored. Source limits group IPv6 callers by /64. Each listener applies
 source limits before credential lookup and keeps source counters apart from principal counters.
-Each source table holds 4,096 counters and replaces the oldest when full.
+Each source table holds 4,096 counters and replaces the oldest when full. Tenants sharing a
+source address, such as behind one NAT, share its allowance. Set `read_limit` and
+`write_limit` for the combined traffic expected at a shared address.
 
 Each API replica needs `PROVISIOND_API_READ_REQUESTS + PROVISIOND_API_WRITE_REQUESTS + 6` ordinary
 PostgreSQL connections. Both settings default to 1. A public deployment must raise both request
