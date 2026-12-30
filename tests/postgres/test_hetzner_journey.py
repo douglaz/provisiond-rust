@@ -655,6 +655,32 @@ class HetznerJourneyTests(unittest.TestCase):
             w.ended(tenant, machine, 'runway_over')
             self.assertEqual(usage(operation_state(w, op)), before)
 
+            # LDG-38: a server that is read as gone before its charge ends, and that reading is written later. Neither
+            # the customer nor the operator bears anything past it.
+            tenant, op, machine = w.buy('late-reading', runway_seconds=36_000)
+            (server,) = w.cloud.servers
+            w.fault('POST', f'/v1/servers/{server}/actions/', 'status', status=503, times=1000)
+            hold = w.control/'hold-gone-write'
+            hold.touch()
+            w.run_out(tenant, op, machine, wait=False)
+            deletion(w, tenant, machine, 'read-early')
+            eventually(lambda: w.events('engine', 'test_held'))
+            read = w.h.sql('SELECT clock_timestamp()')
+            self.assertGreater(at(w.grace(machine)['charge_until']), at(read))
+            eventually(lambda: w.h.sql('SELECT charge_until<now() FROM provisiond.runway_graces WHERE closed_at IS NULL') == 't', 40)
+            for _ in range(2):
+                w.age(machine, 0)
+                aged = w.grace(machine)['watched_at']
+                eventually(lambda: w.grace(machine)['watched_at'] != aged)
+            hold.unlink()
+            w.ended(tenant, machine, 'customer')
+            state = operation_state(w, op)
+            self.assertEqual([d for d in state['deficiencies'] if d['cause'] == 'runway_grace'], [])
+            self.assertLessEqual(mark(state), at(read))
+            self.assertEqual(mark(state), at(state['machine']['meter_stopped_at']))
+            w.cloud.faults.clear()
+            w.empty()
+
             # A suspended tenant gets no grace.
             tenant, op, machine = w.buy('suspended', runway_seconds=36_000)
             w.h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant['tenant_id']}'")

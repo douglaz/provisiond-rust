@@ -9511,7 +9511,8 @@ departs from the specification for an account whose descriptor states `grace_sec
   that the operator bore. It is written once. A machine that was paid for one hour is kept for one hour.
 - **The customer's charge ends at the first reading that shows the server off.** The last increments are posted, the commitment closes and the rest goes back to
   the balance. `shutdown` is asked first, and `poweroff` after `call_seconds`. If no reading shows the server off within the account's wind-down, which the
-  reservation covers, the charge ends there. `runway_grace_not_off` is raised, `poweroff` is asked again each minute, and the deletion comes at its time.
+  reservation covers, the charge ends there. A reading that began earlier and is not written yet is written first, because it can show that the server was gone before.
+  `runway_grace_not_off` is raised, `poweroff` is asked again each minute, and the deletion comes at its time.
 - **The operator bears the rest.** One `operator_deficiencies` row with the cause `runway_grace` for each grace holds the span and its cost. It grows each minute, so the
   payables count it like the span of a closed rate outage. The meter's mark moves with it, and nothing charges that time later.
 - **Switching is no operation.** What is wanted is in the row. A loop writes down a change, asks for it, and reads the server, and only a reading ends a step. Asking twice
