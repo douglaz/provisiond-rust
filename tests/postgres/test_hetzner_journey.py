@@ -664,7 +664,8 @@ class HetznerJourneyTests(unittest.TestCase):
             hold.touch()
             w.run_out(tenant, op, machine, wait=False)
             deletion(w, tenant, machine, 'read-early')
-            eventually(lambda: w.events('engine', 'test_held'))
+            # The deletion reads it and the account pass too, at the same time, and either may write first.
+            eventually(lambda: len({held['subject'] for held in w.events('engine', 'test_held')}) == 2)
             read = w.h.sql('SELECT clock_timestamp()')
             self.assertGreater(at(w.grace(machine)['charge_until']), at(read))
             eventually(lambda: w.h.sql('SELECT charge_until<now() FROM provisiond.runway_graces WHERE closed_at IS NULL') == 't', 40)
