@@ -9691,3 +9691,10 @@ ordering, deleting and switching do not exist on that type. A flag would be one 
 
 The offer of WIR-30 has two more fields, which WIR-2 allows (“clients MUST ignore unknown response fields”): `architecture`, `x86_64` or `aarch64` as the provider states it for the server type, and `image`, the one image that
 the offer is sold with. Both are `null` where a driver does not state them. A customer who brings an installer needs to know both before the purchase.
+
+### D-208. An offer states its size, and an unpaid signup lives for three days in the cluster package
+
+- The offer of WIR-30 has one more field, as in [D-207](#d-207-an-offer-names-its-processor-and-its-image): `size`, with `cpus`, `cpus_shared`, `memory_gb` and `disk_gb`, the numbers of the provider's own list. A client no longer has to
+  read them out of `name`, which is the operator's text. It is `null` from a driver that does not state it, and so is each number that the provider leaves out. LNVPS offers have `null`.
+- The package sets `tenant_seconds` to three days and no longer to three hours. API-34 calls “a value of several days” the sensible default. A customer who saves the recovery code and pays the next day keeps the account. The ceiling of
+  API-41 stays at 64, because each signup of the package needs an invitation.

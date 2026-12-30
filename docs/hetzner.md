@@ -102,7 +102,8 @@ refuses the token, if no key has the name in `project_marker`, or if the account
 
 - **An order** has one Ed25519 key, an optional `user_data` of at most 32 KiB, and `image` `null` or the offer's own. Labels are kept in the service and
   not sent to the provider. The server's name is the first part of `hostname` with 8 characters of the operation's identifier.
-- **The offer** has `image`, `architecture` (`x86_64` or `aarch64`, and `null` from a provider that does not say), `"traffic_bound": {"limit_bytes": N}` and says in `traffic_disclosure` that a machine that reaches it is deleted.
+- **The offer** has `image`, `architecture` (`x86_64` or `aarch64`, and `null` from a provider that does not say),
+  `"size": {"cpus": 2, "cpus_shared": true, "memory_gb": 4, "disk_gb": 40}` as the provider's list has it (`null` where it is not known), `"traffic_bound": {"limit_bytes": N}` and says in `traffic_disclosure` that a machine that reaches it is deleted.
 - **The machine view** has `"traffic": {"limit_bytes": N, "used_bytes": N, "observed_at": "…"}` for this month's outgoing traffic, and `end_reason`:
   `null`, `customer`, `runway_over`, `rate_outage`, `traffic_limit` or `other`.
 - **"Sold out"** is `invalid_request` with `details.sold_out` `true`. It means that a cap is reached, that the project holds something unknown, or that the provider has none left.

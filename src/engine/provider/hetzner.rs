@@ -120,6 +120,14 @@ struct ServerType {
     name: String,
     #[serde(default)]
     architecture: String,
+    #[serde(default)]
+    cores: Option<u32>,
+    #[serde(default)]
+    cpu_type: Option<String>,
+    #[serde(default)]
+    memory: Option<serde_json::Number>,
+    #[serde(default)]
+    disk: Option<u32>,
     prices: Vec<LocationPrice>,
     locations: Vec<TypeLocation>,
 }
@@ -160,6 +168,15 @@ struct IpLocationPrice {
 }
 
 impl ServerType {
+    /// D-208: the numbers of the provider's own list. What it does not state is null.
+    fn size(&self) -> Value {
+        let shared = match self.cpu_type.as_deref() {
+            Some("shared") => Some(true),
+            Some("dedicated") => Some(false),
+            _ => None,
+        };
+        json!({"cpus": self.cores, "cpus_shared": shared, "memory_gb": self.memory, "disk_gb": self.disk})
+    }
     /// The processor as systems and images name it, which the provider does not.
     fn processor(&self) -> Option<&'static str> {
         match self.architecture.as_str() {
@@ -538,6 +555,7 @@ impl<const CHANGES: bool> Client<CHANGES> {
                     "install_strategies": [], "cancellation_bound": null, "attachments": [],
                     "sellable": false, "sold_out": true,
                     "image": offer.image, "architecture": offer.kind(&types).and_then(ServerType::processor),
+                    "size": offer.kind(&types).map(ServerType::size),
                 });
                 if let Some(terms) = self.terms(offer, &types, &pricing) {
                     for (key, value) in terms.as_object().into_iter().flatten() {

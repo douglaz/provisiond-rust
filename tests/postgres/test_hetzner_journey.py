@@ -226,6 +226,7 @@ class HetznerJourneyTests(unittest.TestCase):
             self.assertEqual(offer['traffic_bound'], dict(limit_bytes=10*hetzner.TB))
             self.assertIn('deleted', offer['traffic_disclosure'])
             self.assertEqual((offer['image'], offer['architecture']), ('ubuntu-26.04', 'x86_64'))
+            self.assertEqual(offer['size'], dict(cpus=2, cpus_shared=True, memory_gb=4, disk_gb=80))
             w.fault('POST', '/v1/servers', 'hold')
             # Nothing is bought beside a server that no record owns, and its removal lifts that.
             foreign = stranger()
