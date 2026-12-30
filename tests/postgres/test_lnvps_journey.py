@@ -1035,6 +1035,16 @@ class PilotSpendTests(unittest.TestCase):
             self.assertFalse(spend.decide(third))
             self.assertEqual(spend.evidence(third)[-1], 'monthly_ceiling')
 
+            # D-176: a live machine keeps its temporary key owner. End the machine
+            # before making its create eligible for retirement under the account lock.
+            (machine,) = snapshot(w, first)['machines']
+            deleted = deletion(w, journey.tenant, machine['id'], 'month-delete')
+            eventually(lambda: upstream.vm_delete_started)
+            upstream.stage = 'gone'
+            w.wait_status(deleted, 'succeeded')
+            eventually(lambda: not upstream.keys)
+            age_deleted_machine(w, machine['id'])
+
             # Retire the first operation while a decision from the old month waits on its account.
             boundary = '2027-02-01T00:00:00Z'
             held = spend.stage('lab', boundary, crossing=True)
