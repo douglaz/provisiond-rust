@@ -7,6 +7,8 @@ describes. The files are in [deploy/kubernetes/](../deploy/kubernetes/). The rea
 Every procedure below is a list of steps with literal commands. The test in a virtual machine runs these same blocks from this file, so
 a command that does not work fails the test. Stop at the first command that fails, and read what it printed.
 
+**If Argo CD applies the package,** its application has no automatic sync and no finalizer, ever: [the rule, and the command that proves it](#if-argo-cd-applies-the-package).
+
 - [What runs](#what-runs) · [Secrets](#secrets) · [Who reaches what](#who-reaches-what) · [The status page](#the-status-page)
 - [Build the images](#build-the-images) · [First deployment](#first-deployment) · [The first hour](#the-first-hour)
 - [If Argo CD applies the package](#if-argo-cd-applies-the-package)
@@ -142,7 +144,7 @@ the engine refuses the prices of the venues as prices from the future, and nothi
 whoever gets the disk then has the customers' data, the provider's token and the macaroon. `lsblk -s -o NAME,TYPE "$(df --output=source /var/lib/rancher | tail -1)"` shows a line of the type `crypt` for a disk that is
 encrypted. Nothing in the package checks this.
 
-If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first.
+With Argo CD, [the command that proves the rule](#if-argo-cd-applies-the-package) must print nothing before step 1.
 
 1. Name the two folders, and see that nothing was forgotten in the overlay.
 
@@ -269,44 +271,8 @@ and the previous image has them too. The [runbook](runbook.md#alarms) has the ac
 
 ## If Argo CD applies the package
 
-With automatic sync on, Argo CD undoes what these procedures do. With `selfHeal` it starts the engine again in the middle of a stop, an update or a restore. So its automatic sync is **off during
-every procedure that scales, suspends or applies something,** the first deployment too, which is made by hand. `NAME` is the application. The test in the virtual machine has no Argo CD, so it does not run these commands.
-
-1. Switch automatic sync off. In an emergency this comes before everything else: a change in Git takes too long.
-
-   ```sh
-   kubectl -n argocd patch application NAME --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
-   ```
-
-2. See that it is off and that no sync still runs. This prints `{"automatic":null,"running":false}` and then `true`. With `"running":true`, wait and repeat it.
-
-   ```sh
-   kubectl -n argocd get application NAME -o json |
-     jq -ce '{automatic: .spec.syncPolicy.automated, running: (.operation != null or .status.operationState.phase == "Running")}
-       | ., (.automatic == null and (.running | not))'
-   ```
-
-   **If a parent application (an app of apps) made this one, it puts the setting back.** Then do steps 1 and 2 for the parent first, and after that for this one.
-
-3. Do the procedure. **Nobody presses Sync until it is over.** A sync by hand works with automatic sync off too, and starts the engine and the API, because Git says one of each.
-
-4. Make the copy in Git equal to what runs: the same digests and the same overlay. With `OVERLAY` as the folder of a fresh checkout, this prints nothing:
-
-   ```sh
-   kubectl diff -k "$OVERLAY"
-   ```
-
-   While something is stopped on purpose, automatic sync stays off: the package says one API, one engine and one database.
-
-5. Switch automatic sync on again, this one first and its parent last. `prune` is not needed.
-
-   ```sh
-   kubectl -n argocd patch application NAME --type=merge -p '{"spec":{"syncPolicy":{"automated":{"selfHeal":true}}}}'
-   ```
-
-The namespace and the four volume claims carry `argocd.argoproj.io/sync-options: Prune=false,Delete=false`. Argo CD then keeps them, with the books and the dumps, when it prunes and when the application is deleted. Everything else of the package goes with the application.
-
-A parent application can prune the application itself. So it carries the same annotation, and no `automated` until the first deployment is done:
+**The application of this package has no automatic sync, from its first day on, and never gets one.** With it, Argo CD would start the engine again in the middle of a stop, an update or a restore.
+Without it, Argo CD shows how Git and the cluster differ, and a person applies, with the procedures of this page. The example has generic names. `path` is the folder in Git that has the overlay:
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
@@ -315,12 +281,38 @@ metadata:
   name: NAME
   namespace: argocd
   annotations:
+    # A parent application neither prunes nor deletes this one.
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
+  # No `finalizers`: with resources-finalizer.argocd.argoproj.io, deleting this object deletes what it applied.
+spec:
+  project: default
+  source:
+    repoURL: https://git.example.org/cluster.git
+    targetRevision: main
+    path: provisiond-cluster/overlay
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: provisiond
+  # No `syncPolicy.automated`: nothing is applied, started or pruned by itself.
 ```
 
-## Stop selling at once
+- **Before the first deployment, and again before a restore,** this must print nothing. If it prints an automatic sync or a finalizer, correct the application in Git, where its parent takes it from, and repeat it.
 
-Argo CD does not undo step 1, which is in the database. Before the API is stopped, [switch its automatic sync off](#if-argo-cd-applies-the-package).
+  ```sh
+  kubectl -n argocd get application NAME -o jsonpath='{.spec.syncPolicy.automated}{.metadata.finalizers}'
+  ```
+
+- **Nobody presses Sync until the procedure is over.** Git says one engine and one API at all times, so a sync starts both.
+- **Afterwards, make Git equal to what runs:** the same digests and the same overlay. With `OVERLAY` as the folder of a fresh checkout, this prints nothing:
+
+  ```sh
+  kubectl diff -k "$OVERLAY"
+  ```
+
+The second guard is in the package: the namespace and the four volume claims carry the same annotation, so Argo CD keeps the books and the dumps also when somebody prunes, or deletes the application with everything in it.
+The test in the virtual machine has no Argo CD, so it does not run these commands.
+
+## Stop selling at once
 
 1. No order gets a licence after this command, also none that waits. Machines that run go on, and are metered and deleted as usual.
 
@@ -343,7 +335,7 @@ kubectl -n provisiond exec database-0 -c primary -- psql -Xq -v ON_ERROR_STOP=1 
 
 ## Stop everything
 
-If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first. Nobody presses Sync until the procedure is over: Git still says one engine and one API.
+With Argo CD, nobody presses Sync until this is over.
 
 1. Stop the API and the engine, and see that they are gone.
 
@@ -382,7 +374,7 @@ A restart of the node needs none of this: everything comes back by itself. The A
 
 ## Update
 
-If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first. Nobody presses Sync until the procedure is over: Git still says one engine and one API.
+With Argo CD, nobody presses Sync until this is over.
 An engine that is started between steps 4 and 5 all the same cannot log in, and `migrate` refuses while one is still connected.
 
 The service is down for one to two minutes. Machines run on, and the time is metered afterwards.
@@ -443,8 +435,6 @@ If the migration fails, nothing of it is kept that is not whole. Read `kubectl -
 
 ## Back to the previous image
 
-If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first.
-
 1. Ask the previous image whether it can read the database as it is now. It prints nothing and ends well if it can.
 
    ```sh
@@ -483,8 +473,6 @@ If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-appl
    ```
 
 ## Replace a secret
-
-If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first.
 
 Every case ends with this step, which gives the cluster the new files. `kubectl replace` keeps no second copy, as `kubectl apply` would.
 
@@ -548,8 +536,6 @@ secret() { kubectl -n provisiond create secret generic "$1" --from-file="$SECRET
    ```
 
 ## A full disk
-
-If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first.
 
 The signs: `dump_failed`, `standby_not_confirming` or `database_checkout_failing` on the status page, and `No space left on device` in a log. Nothing that was acknowledged is lost, because a
 commit that cannot be written is not acknowledged.
@@ -701,7 +687,7 @@ Before anybody is invited, and again after a new key or a new version of Postgre
 
 ## Restore a dump
 
-If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first. Nobody presses Sync until the procedure is over: Git still says one engine and one API.
+With Argo CD, [the command that proves the rule](#if-argo-cd-applies-the-package) must print nothing before step 1, and nobody presses Sync until this is over.
 
 For a database that is lost or damaged. When only the standby is damaged, do not restore: see the end of this section.
 
@@ -869,8 +855,6 @@ kubectl -n provisiond rollout status deployment/api --timeout=180s
 ```
 
 ## The public entrance
-
-If Argo CD applies the package, [switch its automatic sync off](#if-argo-cd-applies-the-package) first.
 
 The go-live step, and not before it. **It makes the host name public for good:** in the DNS, and in the public logs of certificates. Everything but HTTPS can be tested without it, through the Service `api`.
 

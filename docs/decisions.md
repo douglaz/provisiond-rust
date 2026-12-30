@@ -9565,7 +9565,8 @@ This package has neither.
 - **One program at a time on a volume.** Each database server holds a file lock on its volume, and `set-aside` moves nothing without both locks. The kernel ends a lock with its process, so none stays after a crash, as `postmaster.pid` does.
 - **Restored books are closed until the incident is recorded (STO-54).** `restore` takes the login from the role `app` and notes the time, and `app-on` gives it back only when an incident newer than that is in the books. So an API or an engine that something starts
   too early cannot log in. The `recovery` job uses the login of `migrator`, which works at that time. That role owns the tables, so the job could do more than before; the program runs fixed statements, and never the one write that only the owner may do (an attestation).
-- **Argo CD.** The namespace and the volume claims tell it never to prune or delete them. Its automatic sync works against every procedure that stops something, so [it is switched off for each](kubernetes.md#if-argo-cd-applies-the-package).
+- **Argo CD.** The namespace and the volume claims tell it never to prune or delete them. Its application has [no automatic sync and no finalizer](kubernetes.md#if-argo-cd-applies-the-package), from its first day on. Automatic sync works against every procedure that stops something, and to switch it off for each
+  one does not hold where a parent application puts it back.
 - **Process 1.** The programs have no signal handler, and the kernel does not deliver a default signal to process 1. The pods share one process namespace, so
   the request to stop ends the program at once. That is the crash every component is built for.
 - **Images.** Nix builds them from the locked sources, so one commit has one digest. The service's image has no shell. The build that speaks to the stand-in provider has another name, and only the
