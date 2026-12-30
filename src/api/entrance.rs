@@ -62,22 +62,13 @@ impl Proxies {
         if !self.trusts(peer) {
             return Ok(group(peer));
         }
-        for entry in r
-            .headers
+        // D-195: the last entry is what the proxy itself saw, and a caller can write every other one. It
+        // counts even inside a trusted range, so a caller beside the proxy is charged as itself.
+        r.headers
             .get("x-forwarded-for")
-            .into_iter()
-            .flat_map(|v| v.rsplit(','))
-        {
-            let ip = entry
-                .trim()
-                .parse()
-                .map(normal)
-                .map_err(|_| Error::field("/source"))?;
-            if !self.trusts(ip) {
-                return Ok(group(ip));
-            }
-        }
-        Err(Error::field("/source").into())
+            .and_then(|chain| chain.rsplit(',').next()?.trim().parse().ok())
+            .map(group)
+            .ok_or_else(|| Error::field("/source").into())
     }
 }
 
