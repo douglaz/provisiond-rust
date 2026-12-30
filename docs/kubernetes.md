@@ -668,7 +668,7 @@ the hashes of their credentials. The macaroon, the provider's token and the pass
 **What can be lost:**
 
 - **The database alone:** everything after the last good dump, about an hour.
-- **The disks:** everything after the last encrypted copy that another machine has. That is about an hour if one fetches them each hour. **If nobody does, it is a day:** then only the nightly copy of the volumes is left.
+- **The disks:** everything after the last encrypted copy that another machine has. That is about an hour if one fetches them each hour. **If nobody does, it is a day at best:** then only a nightly copy of the volumes is left, if the node has one that leaves it. The package makes none and does not look for one.
 
 Both are accepted for the internal test only.
 
@@ -995,13 +995,22 @@ Write to every customer first: each spending token is dead after a restore. The 
 
 ### Only the standby is damaged
 
-The primary still has everything, and nothing commits. Stop the API and the engine, move the standby's files aside inside its volume, and restart the pod. It copies the primary again, and no incident is needed.
+The primary still has everything, and nothing commits. Stop everything, move the standby's files aside inside its volume, and start the pair again. The standby copies the primary, and no incident is needed. The job works on the volume alone, so it does not matter whether the standby still starts.
 
 ```sh
+(
+set -euo pipefail
 kubectl -n provisiond scale deployment/api deployment/engine --replicas=0
-kubectl -n provisiond exec database-0 -c standby -- mv /data/standby/pgdata "/data/standby/aside-$(date -u +%Y%m%dT%H%M%SZ)"
-kubectl -n provisiond delete pod database-0
+kubectl -n provisiond scale statefulset/database --replicas=0
+kubectl -n provisiond wait --for=delete pod/database-0 --timeout=120s
+kubectl -n provisiond delete job set-aside-now --ignore-not-found
+kubectl -n provisiond create job set-aside-now --from=cronjob/set-aside --dry-run=client -o json |
+  kubectl patch --local -f - --type=json -o json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/command","value":["/bin/provisiond-db","set-aside","standby"]}]' |
+  kubectl create -f -
+kubectl -n provisiond wait --for=condition=complete job/set-aside-now --timeout=120s
+kubectl -n provisiond scale statefulset/database --replicas=1
 kubectl -n provisiond rollout status statefulset/database --timeout=600s
+)
 kubectl -n provisiond scale deployment/api deployment/engine --replicas=1
 kubectl -n provisiond rollout status deployment/engine --timeout=180s
 kubectl -n provisiond rollout status deployment/api --timeout=180s

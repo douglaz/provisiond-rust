@@ -497,8 +497,19 @@ def journey():
           jq '.spec.template.spec|=(.containers[0].args=["--check-schema"]|{real})' | kubectl create -f -""",
                      f"{KUBECTL}wait --for=condition=complete job/real --timeout=60s", f"{KUBECTL}delete job real")
         profile = '(.containers[0].env)+=[{"name":"PROVISIOND_PROFILE","value":"internal-test"}]'
-        entry = {name: copy_of(name, "real-" + name, f"{real}|{profile}") for name in ("engine", "api")}
-        report["steps"][-1]["said"] = {name: said.strip().splitlines()[-1][:300] for name, said in entry.items()}
+        kind = "UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(descriptor,'{kind}','\"%s\"')"
+        refusal = lambda name: copy_of(name, "real-" + name, f"{real}|{profile}")
+        # The engine that runs would hold the lock, and the copy would end before it looks at the accounts.
+        node.succeed(f"{KUBECTL}scale deployment/engine --replicas=0",
+                     f"{KUBECTL}wait --for=delete pod -l app.kubernetes.io/component=engine --timeout=60s")
+        sql(kind % "simulator")
+        said = refusal("engine")
+        assert "internal-test refuses provider account" in said, said
+        sql(kind % "hetzner_cloud")
+        node.succeed(f"{KUBECTL}scale deployment/engine --replicas=1", f"{KUBECTL}rollout status deployment/engine --timeout=180s")
+        said = refusal("api")
+        assert "needs invitations and the Lightning rail on bitcoin" in said, said
+        healthy()
 
     with step("stop selling at once, and sell again"):
         procedure("Stop selling at once", 1)
@@ -548,6 +559,8 @@ def journey():
                      f"{KUBECTL}wait --for=condition=failed job/small --timeout=60s")
         assert "dump_failed" in kinds()
         assert '"event":"alarm"' in node.succeed(f"{KUBECTL}logs job/small")
+        procedure("First deployment", 8)
+        healthy()
 
         # A copy that cannot be encrypted is as loud, and the dump itself stays.
         kept_dumps = lambda: int(node.succeed(f"{KUBECTL}exec database-0 -c primary -- ls /dumps/files | wc -l"))
@@ -556,6 +569,7 @@ def journey():
           (.spec.template.spec.containers[0].env[]|select(.name=="DUMP_RECIPIENT").value)="age1nobody"' | kubectl create -f -""",
                      f"{KUBECTL}wait --for=condition=failed job/unsealed --timeout=60s")
         assert "dump_failed" in kinds() and kept_dumps() == before + 1
+        assert "it could not be encrypted" in node.succeed(f"{KUBECTL}logs job/unsealed")
         # Two at once wait for each other, and both are good.
         for name in ("both-a", "both-b"):
             node.succeed(f"{KUBECTL}create job {name} --from=cronjob/dump")
@@ -582,7 +596,8 @@ def journey():
         procedure("Prove that a copy opens", 5, on="keeper")
         healthy()
 
-    with step("a full disk: the dumps are thinned out and the database starts again"):
+    # Nothing fills the disk here: this shows that the commands work, and not that they are enough.
+    with step("the procedure for a full disk: the dumps are thinned out and the database starts again"):
         procedure("A full disk")
         procedure("First deployment", 8)
         healthy()

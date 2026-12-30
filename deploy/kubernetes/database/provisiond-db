@@ -155,16 +155,13 @@ dump) # one dump, checked after it is written; the state of the dumps is one sma
   pg_restore -f /dev/null files/part || bad 'its data cannot be read to the end'
   size=$(stat -c %s files/part)
   [ "$size" -ge "$DUMP_FLOOR_BYTES" ] || bad "it has $size bytes, below the floor of $DUMP_FLOOR_BYTES"
-  sync files/part
-  mv files/part "files/$name"
-  printf '%s' "$now" >last-good
+  { sync files/part && mv files/part "files/$name" && printf '%s' "$now" >last-good; } || bad 'it could not be stored'
   last=$now
   newest files "$DUMP_KEEP"
   # The dump here is good, whatever happens to the copy that may leave the host: then the job has failed, and no dump is lost.
   age --encrypt --recipient "$DUMP_RECIPIENT" --output /encrypted/part "files/$name" || bad 'it could not be encrypted'
   [ "$(stat -c %s /encrypted/part)" -gt "$size" ] || bad 'its encrypted copy is too small'
-  sync /encrypted/part
-  mv /encrypted/part "/encrypted/$name.age"
+  { sync /encrypted/part && mv /encrypted/part "/encrypted/$name.age"; } || bad 'its encrypted copy could not be stored'
   newest /encrypted "$ENCRYPTED_KEEP"
   rm -f failed-since
   state null
@@ -194,17 +191,22 @@ SQL
     (SELECT count(*) FROM provisiond.ledger_entries)||' ledger entries, the last of '||
     COALESCE((SELECT max(created_at)::text FROM provisiond.ledger_entries),'no day') FROM provisiond.schema_migrations"
   ;;
-set-aside) # both servers' files go to a folder beside them, while the database is stopped
+set-aside) # [standby]: the files of both servers, or of the standby alone, go to a folder beside them, while the database is stopped
+  case ${2-} in
+  '') folders=("$primary" "$standby") ;;
+  standby) folders=("$standby") ;;
+  *) fail 'set-aside takes nothing, or the word standby' ;;
+  esac
   exec 8>$primary/lock 9>$standby/lock
   if ! flock -n 8 || ! flock -n 9; then fail 'a server still uses these files: stop the database first'; fi
   now=$(date -u +%Y%m%dT%H%M%SZ)
-  for folder in $primary $standby; do
+  for folder in "${folders[@]}"; do
     [ ! -e "$folder/pgdata" ] || mv "$folder/pgdata" "$folder/aside-$now"
   done
   echo "{\"event\":\"database_set_aside\",\"folder\":\"aside-$now\"}"
   ;;
 *)
-  echo 'usage: provisiond-db primary|standby|wait|setup|app-off|app-on|dump|prune NUMBER|restore FILE|-|set-aside' >&2
+  echo 'usage: provisiond-db primary|standby|wait|setup|app-off|app-on|dump|prune NUMBER|restore FILE|-|set-aside [standby]' >&2
   exit 2
   ;;
 esac

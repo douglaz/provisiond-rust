@@ -46,7 +46,7 @@ For the [cluster package](kubernetes.md), in a few minutes. Use it when the toke
    ```
 
    If this prints a line, it is a customer's machine: leave it. If it prints nothing, there is no label `provisiond_operation`, and the books were never restored, the service did not make it: delete it. After a restore,
-   ask [the old books](kubernetes.md#the-last-hour-is-missing) first. A key without the label is not the service's either: delete it.
+   ask [the old books](kubernetes.md#the-last-hour-is-missing) first. A key without the label is not the service's either: delete it, but never the one that `project_marker` names. Without that one the account sells nothing.
    A server with the label can be a customer's, for example from the hours that a restore lost. Do not delete it: [find out whose it is](kubernetes.md#the-last-hour-is-missing). A server that the service made and that is gone is found by the engine,
    which ends its meter; tell its customer.
 

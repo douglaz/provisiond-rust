@@ -697,8 +697,9 @@ def forgotten_invoice(w, net, t):
     net.operator.ready()
     eventually(lambda: 'lightning_rail_unreachable' not in kinds())
     eventually(final, 40)
-    line = next(json.loads(l) for l in w.api.error.read_text().splitlines() if '"lightning_invoice_released"' in l)
-    assert line['details'] == dict(deposit=lost['id'])
+    # The line comes after the commit that `final` reads.
+    (line,) = eventually(lambda: [l for l in w.api.error.read_text().splitlines() if '"lightning_invoice_released"' in l])
+    assert json.loads(line)['details'] == dict(deposit=lost['id'])
     # The page keeps the alarm until a person ends it, also while the engine keeps its own.
     assert 'lightning_invoice_released' in kinds() and 'lightning_invoice_not_found' not in kinds()
     assert w.status()['healthy'] is False

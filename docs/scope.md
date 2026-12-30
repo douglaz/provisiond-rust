@@ -80,7 +80,7 @@ and a few invited customers. It starts only with real `hetzner_cloud` accounts t
 simulator ([D-192](decisions.md#d-192-the-profile-internal-test)). The [cluster package](kubernetes.md) uses it.
 
 It is a test, and no claim of conformance. The items of the [launch gate](launch-gate.md) and the [open items](open-items.md) stay open. Both database servers are on one node, and what is lost with its disks is an
-hour if another machine fetches the encrypted dumps, and up to a day if none does ([D-191](decisions.md#d-191-a-package-for-one-node-with-both-database-servers-in-one-pod)). The package ran in a virtual machine against stand-ins only. The profile itself has never run against the real provider.
+hour if another machine fetches the encrypted dumps, and a day or more if none does ([D-191](decisions.md#d-191-a-package-for-one-node-with-both-database-servers-in-one-pod)). The package ran in a virtual machine against stand-ins only. The profile itself has never run against the real provider.
 
 ### After a start
 

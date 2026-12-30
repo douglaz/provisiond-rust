@@ -10,6 +10,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 const ROUND_AGE: TimeDelta = TimeDelta::minutes(5);
 /// How much later than its interval a dump may be. The file that the dumps leave states the interval.
 const DUMP_GRACE: TimeDelta = TimeDelta::minutes(30);
+/// A time that is further ahead than this comes from a clock that was set back, and proves nothing.
+const AHEAD: TimeDelta = TimeDelta::minutes(1);
 const TEST_ALARM: &str = "PROVISIOND_STATUS_TEST_ALARM";
 const KINDS: &str = "SELECT COALESCE(jsonb_agg(jsonb_build_object('kind',kind,'count',n,'oldest',oldest)),'[]')::text
     FROM (SELECT kind,count(*) AS n,min(since) AS oldest FROM (
@@ -107,12 +109,14 @@ fn merge(
         alarms.push(json!({"component":"api","kind":kind,"count":1,"oldest":since}));
     };
     match round {
-        Some(at) if now - at > ROUND_AGE => own("engine_round_late", at),
+        Some(at) if now - at > ROUND_AGE || at - now > AHEAD => own("engine_round_late", at),
         Some(_) => {}
         None => unreadable.push("last_engine_round".into()),
     }
     match good.zip(every) {
-        Some((at, every)) if now - at > every + DUMP_GRACE => own("dump_late", at),
+        Some((at, every)) if now - at > every + DUMP_GRACE || at - now > AHEAD => {
+            own("dump_late", at)
+        }
         Some(_) => {}
         None => unreadable.push("last_good_dump".into()),
     }
@@ -189,6 +193,17 @@ fn a_part_that_cannot_be_read_or_is_late_is_never_healthy() {
     assert!(!healthy(read(), Some(no_round), good()));
     let late = engine("2027-01-02T11:54:00Z");
     assert!(!healthy(read(), Some(late), good()));
+    // The clock was set back since.
+    assert!(!healthy(
+        read(),
+        Some(engine("2027-01-02T13:00:00Z")),
+        good()
+    ));
+    assert!(!healthy(
+        read(),
+        round(),
+        Some(dump("2027-01-02T13:00:00Z"))
+    ));
     let old = dump("2027-01-02T10:29:00Z");
     assert!(!healthy(read(), round(), Some(old)));
     let mut failed = dump("2027-01-02T11:00:00Z");
