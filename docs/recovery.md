@@ -116,12 +116,11 @@ there is no asynchronous fallback, automatic promotion, connection authority or 
    to retry after step 2, observe both its persisted mark and its post-COMMIT
    `recovery_step_acknowledged` event; `restart_pass_complete` precedes that boundary.
 
-   The shared Lightning rail asks for every surviving invoice by payment hash. If the node has
-   forgotten an invoice, keep the listener closed and work with the node administrator to restore
-   the authoritative invoice history before retrying. Use the [forgotten-invoice procedure](lightning.md#release-a-slot-for-a-forgotten-invoice)
-   to establish the terminal outcome from retained history. Releasing a watch slot on intact
-   history does not resolve an incident replay. Keep the incident open and escalate an unresolved
-   claim if the retained history cannot establish its outcome.
+   The shared Lightning rail asks for every surviving invoice by payment hash. The replay passes over an
+   invoice that the node does not know, with the alarm `lightning_invoice_not_found`. It credits nothing for it
+   and does not end it ([D-194](decisions.md#d-194-an-invoice-that-the-lightning-node-forgot)). If there is one, check first that
+   the node runs with its own, current data. Follow the [procedure](lightning.md#an-invoice-that-the-node-forgot) and keep
+   the incident open until each of them is explained.
 
 9. **Reconcile and expose only permitted behavior.** Use independent simulator histories,
    exact retained correlators and non-mutating confirmation. The first complete account pass
