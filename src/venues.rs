@@ -1,8 +1,9 @@
-//! LDG-58/59/61: the public last trade of BTC/EUR at each trading venue, as a quote for the rate pass.
+//! LDG-58/59/61: the public last trade of BTC/EUR at each trading venue, for the rate pass, and the one of EUR/USD
+//! that converts it (D-206).
 //! The host, the path and the pair are fixed here. A request carries no credential and names nobody.
 use crate::{
     http::{self, Endpoint},
-    ledger::rates::{Price, Quote},
+    ledger::rates::Decimal,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -12,10 +13,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The one currency whose pair is read below.
+/// The currency in which the venues price a bitcoin.
 pub const CURRENCY: &str = "EUR";
+/// The currency that a price is converted to with `Venue::usd_per_eur`.
+pub const CONVERTED: &str = "USD";
 /// One venue's time for one reply, connection included. The sources of a pass are read side by side, so
-/// this is also the longest that a slow one delays it: a small part of a staleness bound of 120 s.
+/// this is also the longest that a slow one delays it, and twice this with the conversion, which is read first: a
+/// small part of a staleness bound of 120 s.
 const DEADLINE: Duration = Duration::from_secs(5);
 /// A trade dated further ahead than this is nonsense. One dated less far ahead goes to the pass, which
 /// counts none that is later than its own reading (LDG-59).
@@ -92,6 +96,25 @@ const LAYOUTS: [Layout; 5] = [
     },
 ];
 
+/// D-206: what a euro costs in dollars.
+const USD_PER_EUR: Layout = Layout {
+    name: "kraken",
+    origin: "https://api.kraken.com",
+    target: "/0/public/Trades?pair=EURUSD&count=1",
+    trades: "/result/ZEURZUSD",
+    price: "/0",
+    time: "/2",
+    milliseconds: false,
+    pair: None,
+};
+
+/// LDG-59: a trade's price, and that trade's own time.
+#[derive(Clone, Copy, Debug)]
+pub struct Trade {
+    pub price: Decimal,
+    pub at: DateTime<Utc>,
+}
+
 #[derive(Debug)]
 pub struct Venue {
     layout: &'static Layout,
@@ -104,11 +127,17 @@ impl Venue {
     /// LDG-61: the venue of this name, if one is built.
     pub fn named(name: &str) -> Option<Result<Self>> {
         let layout = LAYOUTS.iter().find(|layout| layout.name == name)?;
-        Some(if cfg!(feature = "store-test-hooks") {
-            stand_in().and_then(|origin| Self::at(layout, &origin))
+        Some(Self::built(layout))
+    }
+    pub fn usd_per_eur() -> Result<Self> {
+        Self::built(&USD_PER_EUR)
+    }
+    fn built(layout: &'static Layout) -> Result<Self> {
+        if cfg!(feature = "store-test-hooks") {
+            Self::at(layout, &stand_in()?)
         } else {
             Self::at(layout, layout.origin)
-        })
+        }
     }
     fn at(layout: &'static Layout, origin: &str) -> Result<Self> {
         Ok(Self {
@@ -120,8 +149,8 @@ impl Venue {
     pub fn name(&self) -> &'static str {
         self.layout.name
     }
-    /// LDG-59: the last trade's price with that trade's own time, or why there is none.
-    pub async fn last_trade(&self, minor_scale: i64) -> Result<Quote, String> {
+    /// LDG-59: the last trade, or why there is none.
+    pub async fn last_trade(&self) -> Result<Trade, String> {
         let resting = *self.resting.lock().expect("venue rest");
         if resting.is_some_and(|until| Instant::now() < until) {
             return Err("resting".into());
@@ -151,7 +180,7 @@ impl Venue {
             }
             return Err("refused".into());
         }
-        Ok(self.layout.quote(&body, minor_scale, Utc::now())?)
+        Ok(self.layout.newest(&body, Utc::now())?)
     }
     fn rest(&self, seconds: u64) {
         let seconds = seconds.clamp(*REST.start(), *REST.end());
@@ -182,12 +211,7 @@ fn seconds_asked(text: &str) -> u64 {
 }
 
 impl Layout {
-    fn quote(
-        &self,
-        body: &Value,
-        minor_scale: i64,
-        now: DateTime<Utc>,
-    ) -> Result<Quote, &'static str> {
+    fn newest(&self, body: &Value, now: DateTime<Utc>) -> Result<Trade, &'static str> {
         let trades = body.pointer(self.trades).and_then(Value::as_array);
         let mut newest: Option<(DateTime<Utc>, &Value)> = None;
         for trade in trades.ok_or("unexpected_reply")? {
@@ -208,12 +232,8 @@ impl Layout {
             return Err("trade_in_the_future");
         }
         let price = trade.pointer(self.price).and_then(Value::as_str);
-        Ok(Quote {
-            price: price
-                .and_then(|text| satoshis(text, minor_scale))
-                .ok_or("no_usable_price")?,
-            quoted_at: Some(at),
-        })
+        let price = price.and_then(Decimal::read).ok_or("no_usable_price")?;
+        Ok(Trade { price, at })
     }
 }
 
@@ -238,24 +258,6 @@ fn instant(value: &Value, milliseconds: bool) -> Option<DateTime<Utc>> {
         return None;
     }
     DateTime::from_timestamp(whole.parse().ok()?, format!("{part:0<9}").parse().ok()?)
-}
-
-/// LDG-1/4: satoshis for one minor unit, exactly, from the price of one bitcoin as decimal text. The
-/// text has at most seven digits before the point and five after it: with more, the runway arithmetic
-/// of a monthly offer can leave 64 bits (`pvr-03pb`).
-fn satoshis(text: &str, minor_scale: i64) -> Option<Price> {
-    let (whole, part) = text.split_once('.').unwrap_or((text, "0"));
-    if !digits(whole) || !digits(part) || part.len() > 9 {
-        return None;
-    }
-    let part = part.trim_end_matches('0');
-    if whole.len() > 7 || part.len() > 5 {
-        return None;
-    }
-    // One bitcoin is 10^8 satoshis, and its price is `den` units of 10^-part.
-    let power = 8 + i64::try_from(part.len()).ok()? - minor_scale;
-    let num = 10_i64.checked_pow(u32::try_from(power).ok()?)?;
-    Price::new(num, format!("{whole}{part}").parse().ok()?).ok()
 }
 
 #[cfg(test)]

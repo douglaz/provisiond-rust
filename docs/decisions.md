@@ -9353,7 +9353,7 @@ ended. Each start did the same again, and nothing was charged.
   refused by name. One less far ahead goes to the pass, which leaves out any that is later than its own `observed_at`, as LDG-59 says.
 - **A price has at most seven digits before the point and five after it.** With these, the runway rate of a monthly
   offer fits 64 bits at every margin and haircut that can be stated. Refused: carrying the runway rate in wider numbers, which changes a stored column for prices no venue gives.
-- **EUR alone.** The engine does not start when a venue is named and another currency is stated: that currency would be in an outage for ever.
+- **EUR alone.** The engine does not start when a venue is named and another currency is stated: that currency would be in an outage for ever. [D-206](#d-206-an-account-billed-in-usd-and-a-dollar-price-that-three-venues-share) adds USD.
 - **A venue that refuses is left alone** for the time in its `Retry-After`, from 60 seconds to a day. The process keeps this in memory. A restart asks once more.
 - **`venues` is a layer** beside the drivers. The engine alone names it. It uses the request code of `src/http.rs` through one new function, `read_public`,
   which takes no credential, follows no redirect and reads at most 64 KiB.
@@ -9579,9 +9579,10 @@ The departure ends if the specification adopts the fields.
 `POST /v1/recovery/revoke` answers a suspended tenant as it does any other, as API-56, API-58 and CNF-209 say: “a suspended owner must still be able to revoke a stolen credential”. The new spending
 token can do no more than the old one, because every write that buys, extends or deposits is refused for the tenant and not for the token.
 
-### D-204. Prices from the public pages, and notices in a mailbox
+### D-204. Prices as the provider's API gives them, and notices in a mailbox
 
-- **The stand-in and the price table** use the prices, places and stock of the provider's public pages of 2026-12-30. They are no quote. The engine reads its prices from the API.
+- **The stand-in and the price table** use the prices, places and stock that the provider's API gave to an account billed in USD on 2026-12-30. They are no quote. The engine reads its own.
+  Traffic over the allowance costs $1.20 a TB there, a fifth more than the euro that [D-153](#d-153-a-machine-with-a-traffic-allowance-is-sold-and-deleted-at-half-of-it) counts with.
 - **The abuse cases of [WIR-43 to WIR-45](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L1188) and the address route of [WIR-46](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/13-wire-contract.md#L1302) are not built:** no case with a deadline, and no `GET /v1/address-resolution`. For about ten customers the notice stays in the mailbox and the
   audit line has its reference. The question that the address route answers is one documented query over `machines`, which keeps the addresses and times of a machine that is gone.
   It ends when notices come more often than one person can follow in a mailbox.
@@ -9591,3 +9592,21 @@ token can do no more than the old one, because every write that buys, extends or
 `engine --check-provider ACCOUNT` takes the descriptor on its standard input, as it is before the account is in any database, and the token from the credentials directory. It uses the driver's own
 reading of types, prices, stock and allowance, so it shows what the listing would sell. **Its client is another type,** `Client<false>`: the one function that sends refuses every method but `GET` for it, and
 ordering, deleting and switching do not exist on that type. A flag would be one mistake away from an order. The token may be the one with write access.
+
+### D-206. An account billed in USD, and a dollar price that three venues share
+
+**PRV-13, OVR-19, LDG-1/4/58/59/60/61.** The provider bills an account in EUR or in USD.
+
+- **The descriptor states the currency,** and the engine does not start with any other word. The provider's API states it too. If the two differ, the driver refuses the whole price list, so
+  nothing is sold. This is found at the first listing and not at the start, because an engine that cannot reach the provider must still start to delete machines. `max_month_cents` is in cents of that currency.
+- **BTC/USD is derived:** the last BTC/EUR trade of each venue times the last EUR/USD trade at Kraken. The accepted venues have no BTC/USD market that trades often enough. The arithmetic is in integers. The product is cut
+  after five decimal places, the bound of `pvr-03pb`. That makes a bitcoin cheaper by less than $0.00001 and so a cent dearer in satoshis: the rounding never undercharges.
+- **A departure from LDG-58:** “The rate MUST be the median of at least three independent sources. *Independent* means not sharing a venue, an operator or an upstream feed”. The three BTC/EUR prices are independent, and the
+  factor is not: one trade, at a venue that is also one of the three. A wrong factor moves all three prices together, and neither the median nor the band of LDG-60 sees it.
+- **What limits it:** the operator states `rates.usd_per_eur` with a reference, a band of at most 1000 bps and a staleness bound of its own. A trade outside the band is refused by name
+  (`usd_per_eur_outside_band`), then no source has a price, sales stop, and `rate_source_excluded` and the rate outage are raised as for any silent source. Inside the band an error passes: at 500 bps, a price that is up to 5% wrong.
+  LDG-61 holds: both the pair and the band are fixed when the process starts.
+- **A converted quote has two trades, and each has its own bound** (LDG-59). It ends with the first of them to become stale. EUR/USD is not given the bound of bitcoin, because it trades at other hours.
+- Refused: a median of EUR/USD over several venues, which needs terms accepted with more of them; and a fixed factor from the parameters file, which would be wrong by any move of the market.
+
+**The departure ends** when three independent venues with accepted terms trade BTC/USD often enough, or give EUR/USD.

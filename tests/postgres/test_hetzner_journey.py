@@ -27,13 +27,14 @@ from w4_regressions import funded
 from w5 import snapshot
 from w6 import deletion, operation_state, operator
 from w6_extension import at, mark, usage
+from exchange import VENUES
 from w6_rates import configure, venue_stand_in
 from w7 import reissue
 from workflow import PARAMETERS, Workflow
 
 TOKEN = 'standintoken' * 5
-# What a machine of this offer can cost in a whole month: 16.49 euros and 744 hours of the address, in cents.
-WHOLE_MONTH = 1709
+# What a machine of this offer can cost in a whole month: 19.49 dollars and 744 hours of the address, in cents.
+WHOLE_MONTH = 2024
 MARKER = 'first-boot-host-key-marker'
 # A first-boot script with everything that a careless copy changes: line ends, quotes, escapes, two forms of one letter.
 SCRIPT = f'''#!/bin/sh\r\nprintf '%s\\n' "it's {MARKER}" `id` $HOME \\\\ \\u0041\t\n{{"é": "e\u0301 鍵 🔑 \u2028"}}  \n\n'''
@@ -57,9 +58,9 @@ class HetznerWorkflow(LnvpsWorkflow):
 
     def launch_api(self):
         if self.children[-1:] == [self.rail]:
-            rate = dict(self.rate, currency='EUR')
-            self.h.sql(f"INSERT INTO provisiond.rates VALUES('EUR','{json.dumps(rate)}',true)")
-            return super().launch_api()
+            result = super().launch_api()
+            self.h.sql(f"INSERT INTO provisiond.rates VALUES('USD','{json.dumps(self.rate)}',true)")
+            return result
         return Workflow.launch_api(self)
 
     def body(self, tenant, **changes):
@@ -112,7 +113,7 @@ class HetznerWorkflow(LnvpsWorkflow):
         return [r['path'].rsplit('/', 1)[1] for r in self.sent('POST', '/v1/servers/')]
 
     def reprice(self, times):
-        self.h.sql(f"UPDATE provisiond.rates SET value=jsonb_set(value,'{{rate_num}}','{times*self.rate['rate_num']}') WHERE currency='EUR'")
+        self.h.sql(f"UPDATE provisiond.rates SET value=jsonb_set(value,'{{rate_num}}','{times*self.rate['rate_num']}') WHERE currency='USD'")
 
     def run_out(self, tenant, op, machine, wait=True, again=False):
         """The paid runway of a machine that is two hours old ends now. A second time a much higher price ends it,
@@ -209,7 +210,7 @@ def answers(w, tenant, op):
 class HetznerJourneyTests(unittest.TestCase):
     def test_a_whole_life_and_a_foreign_server(self):
         with hetzner_workflow() as w:
-            stranger = lambda: w.cloud.create_server(dict(name='foreign', server_type='cpx02', image='debian-13'))[1]['server']['id']
+            stranger = lambda: w.cloud.create_server(dict(name='foreign', server_type='cpx02', image='ubuntu-26.04'))[1]['server']['id']
             w.fault('POST', '/v1/servers', 'status', status=422, code='invalid_input')
             tenant = funded(w, 'life', 5000)
             refused = w.order(tenant, 'refused', user_data=SCRIPT)
@@ -343,7 +344,7 @@ class HetznerJourneyTests(unittest.TestCase):
 
             # Another server with the order's label is reported, and is not the order's.
             op, ours = unlisted('unread')
-            other = w.cloud.create_server(dict(name='copy', server_type='cpx02', image='debian-13', labels=dict(provisiond_operation=op)))[1]['server']['id']
+            other = w.cloud.create_server(dict(name='copy', server_type='cpx02', image='ubuntu-26.04', labels=dict(provisiond_operation=op)))[1]['server']['id']
             eventually(lambda: w.events('engine', 'resolution_found_another_resource'))
             self.assertIsNone(w.sold_out(tenant, 'beside-a-copy'))
             w.cloud.remove(other)
@@ -362,7 +363,7 @@ class HetznerJourneyTests(unittest.TestCase):
             w.fault('GET', '/v1/servers', 'status', status=503, times=1000)
             op = w.order(tenant, 'two')
             w.wait_status(op, 'needs_reconciliation')
-            other = w.cloud.create_server(dict(name='second', server_type='cpx02', image='debian-13', labels=dict(provisiond_operation=op)))[1]['server']['id']
+            other = w.cloud.create_server(dict(name='second', server_type='cpx02', image='ubuntu-26.04', labels=dict(provisiond_operation=op)))[1]['server']['id']
             w.cloud.faults.clear()
             self.assertIsNone(w.sold_out(tenant, 'beside-two'))
             self.assertEqual(w.status(op), 'needs_reconciliation')
@@ -425,7 +426,7 @@ class HetznerJourneyTests(unittest.TestCase):
                     w.stop_engine()
                     cap(1)
                     status, again = ask(loser, 'dearer')[1]
-                    w.cloud.control(dict(prices=dict(cpx22=['0.0264', '16.5000'])))
+                    w.cloud.control(dict(prices=dict(cpx22=['0.0312', '19.50'])))
                     w.start_engine()
                     w.wait_status(again['id'], 'failed')
                     self.assertEqual(snapshot(w, again['id'])['operation']['error']['details']['reason'], 'price_moved')
@@ -438,10 +439,16 @@ class HetznerJourneyTests(unittest.TestCase):
             changes = [r for r in w.cloud.requests if r['method'] != 'GET']
             checked = check_provider(w, max_month_cents=3000)
             small, intel, project = [json.loads(line) for line in checked.stdout.splitlines()]
-            self.assertEqual((checked.returncode, project), (0, dict(project_marked=True, servers=1, ssh_keys=1, addresses=2)))
-            self.assertEqual([(o['offer'], o['in_stock'], o['euro_an_hour'], o['caps_hold']) for o in (small, intel)],
-                             [('small', True, '0.0272', 1), ('small-intel', False, '0.0096', 4)])
+            self.assertEqual((checked.returncode, project), (0, dict(currency='USD', project_marked=True, servers=1, ssh_keys=1, addresses=2)))
+            self.assertEqual([(o['offer'], o['in_stock'], o['an_hour_with_address'], o['caps_hold']) for o in (small, intel)],
+                             [('small', True, '0.0322', 1), ('small-intel', False, '0.0114', 4)])
             self.assertEqual(check_provider(w, project_marker='another').returncode, 1)
+            # D-206: an account in another currency than the stated one sells nothing.
+            self.assertIn('billed in USD, and its descriptor states EUR', check_provider(w, currency='EUR').stderr)
+            w.cloud.control(dict(currency='EUR'))
+            w.wait_status(w.order(tenant, 'in-euros'), 'failed')
+            self.assertEqual(json.loads(check_provider(w, currency='EUR').stdout.splitlines()[0])['currency'], 'EUR')
+            w.cloud.control(dict(currency='USD'))
             self.assertEqual([r for r in w.cloud.requests if r['method'] != 'GET'], changes)
             # The listing says yes, and the order says no.
             w.fault('POST', '/v1/servers', 'status', status=412, code='resource_unavailable')
@@ -831,27 +838,35 @@ class HetznerJourneyTests(unittest.TestCase):
             w.empty()
 
     def test_venues_price_a_sale_and_a_meter_far_behind_still_stops(self):
-        with hetzner_workflow() as w, venue_stand_in(w) as (trades, _):
+        with hetzner_workflow() as w, venue_stand_in(w) as (trades, last):
             w.stop_engine()
             w.stop_api()
-            w.h.sql("SET session_replication_role=replica; DELETE FROM provisiond.rate_observations WHERE currency='EUR'")
-            configure(w, dict(sources=list(trades), staleness_seconds=60, deviation_band_bps=200, cadence_seconds=1, currencies=dict(
-                EUR=dict(window_seconds=3600, quorum=3, minor_scale=2, haircut_bps=100))), listing_refresh_seconds=1, rederivation_seconds=1)
+            w.h.sql("SET session_replication_role=replica; DELETE FROM provisiond.rate_observations WHERE currency='USD'")
+            configure(w, dict(sources=VENUES, staleness_seconds=60, deviation_band_bps=200, cadence_seconds=1, usd_per_eur=dict(
+                reference='1.06', band_bps=500, staleness_seconds=60), currencies=dict(
+                USD=dict(window_seconds=3600, quorum=3, minor_scale=2, haircut_bps=100))), listing_refresh_seconds=1, rederivation_seconds=1)
             w.launch_api()
             w.start_engine()
             eventually(lambda: any(e['window_rate'] for e in w.events('engine', 'rate_pass')))
             tenant, op, machine = w.buy('venues', runway_seconds=36_000)
             (first,) = [e for e in operation_state(w, op)['ledger'] if e['kind'] == 'first_unit_debit']
-            self.assertEqual((first['rate_num'], first['rate_den'], first['haircut_bps']), (10**6, 45000, 100))
+            # D-206: 45000 euros at 1.06264 dollars, exactly.
+            self.assertEqual((first['rate_num'], first['rate_den'], first['haircut_bps']), (10**7, 478188, 100))
+            for price, dated, why in (('1.2', {}, 'outside_band'), ('1.06264', dict(dollar=time.time_ns()//10**6-61_000), 'stale')):
+                trades['dollar'] = price
+                last.update(dated)
+                seen = eventually(lambda: (lambda e: e if e['usd_per_eur']['refused'] == why else None)(w.events('engine', 'rate_pass')[-1]))
+                self.assertFalse(seen['accepted'])
+                self.assertEqual({q['left_out'] for q in seen['quotes']}, {'usd_per_eur_'+why})
 
             # No tick is due for an hour, so the stop meets a change of the rate in each of the last 300 seconds.
             w.stop_engine()
             set_cadence(w, 3600)
             start = mark(rewind(w, op, 300))
-            w.h.sql("""UPDATE provisiond.fixture_rate_history SET accepted_at=accepted_at-interval '1 day' WHERE currency='EUR';
+            w.h.sql("""UPDATE provisiond.fixture_rate_history SET accepted_at=accepted_at-interval '1 day' WHERE currency='USD';
                 INSERT INTO provisiond.fixture_rate_history(currency,value,available,accepted_at)
-                SELECT 'EUR',r.value||jsonb_build_object('rate_num',20+g%7),true,transaction_timestamp()-(310-g)*interval '1 second'
-                FROM provisiond.rates r,generate_series(1,310) g WHERE r.currency='EUR' ORDER BY g""")
+                SELECT 'USD',r.value||jsonb_build_object('rate_num',20+g%7),true,transaction_timestamp()-(310-g)*interval '1 second'
+                FROM provisiond.rates r,generate_series(1,310) g WHERE r.currency='USD' ORDER BY g""")
             (server,) = w.cloud.servers
             w.cloud.control(dict(traffic={str(server): 10*hetzner.TB}))
             w.start_engine()

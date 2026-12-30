@@ -2,15 +2,16 @@
 """A stand-in for the Hetzner Cloud API on loopback, which sells machines that do not exist.
 
 The shapes, error bodies, actions, pages, labels and rate-limit headers follow the published description
-(docs.hetzner.cloud, read 2026-12-29), for the calls that the driver makes. The prices, the places and what is sold
-out are those of the public pages (hetzner.com/cloud, read 2026-12-30), and no quote: only the provider's API gives the
-price that counts. The identifiers are invented.
+(docs.hetzner.cloud, read 2026-12-29), for the calls that the driver makes. The server types, their prices in
+dollars, the number formats and what is sold out are those that the API gave to an account billed in USD on 2026-12-30.
+A project billed in EUR has the same numbers here, with a tax of 19% in the gross price. Other identifiers are invented.
 `GET /inspect` shows what it holds, and `POST /control` changes it: see `Cloud.control`. Neither needs the
 token, and neither exists at the real provider."""
 import argparse
 import base64
 import binascii
 from datetime import datetime, timezone
+from decimal import Decimal
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -24,22 +25,22 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 HOST = '127.0.0.1'
-TB = 10**12
+TB = 2**40  # what the provider calls a terabyte of traffic
 LOCATIONS = dict(
     fsn1=dict(id=1, description='Falkenstein DC Park 1', country='DE', city='Falkenstein', network_zone='eu-central'),
     nbg1=dict(id=2, description='Nuremberg DC Park 1', country='DE', city='Nuremberg', network_zone='eu-central'),
     hel1=dict(id=3, description='Helsinki DC Park 1', country='FI', city='Helsinki', network_zone='eu-central'))
-# name: (id, cores, GB of memory, GB of disk, architecture, {place: net price of an hour and of a month}). The pages state
-# a server with its IPv4 address, and the API states the address apart: 0.0008 and 0.50 are taken off here. They state
-# the hour of the cheapest place alone. The others follow from the ratio that all of those have: a month is 624 hours.
+# name: (id, cores, GB of memory, GB of disk, architecture, {place: net price of an hour and of a month}, category). The
+# API states the IPv4 address apart from them.
+EVERYWHERE = lambda *amounts: dict.fromkeys(LOCATIONS, amounts)
 TYPES = dict(
-    cpx02=(101, 1, 1, 20, 'x86', dict(hel1=('0.0080', '4.9900'), nbg1=('0.0096', '5.9900'), fsn1=('0.0096', '5.9900'))),
-    cpx12=(102, 1, 2, 40, 'x86', dict(hel1=('0.0152', '9.4900'), nbg1=('0.0185', '11.4900'), fsn1=('0.0185', '11.4900'))),
-    cpx22=(104, 2, 4, 80, 'x86', dict(hel1=('0.0264', '16.4900'), nbg1=('0.0313', '19.4900'))),
-    cx23=(103, 2, 4, 40, 'x86', dict(hel1=('0.0088', '5.4900'), nbg1=('0.0088', '5.4900'))),
-    cax11=(45, 2, 4, 40, 'arm', dict(hel1=('0.0096', '5.9900'), nbg1=('0.0096', '5.9900'))))
-SOLD_OUT = 'cx23', 'cax11'
-IMAGES = {'debian-13': 'x86 arm', 'ubuntu-24.04': 'x86 arm'}
+    cpx02=(118, 1, 1, 20, 'x86', dict(EVERYWHERE('0.0120', '7.49'), hel1=('0.0096', '5.99')), 'regular_purpose'),
+    cpx12=(108, 1, 2, 40, 'x86', dict(EVERYWHERE('0.0216', '13.49'), hel1=('0.0176', '10.99')), 'regular_purpose'),
+    cpx22=(109, 2, 4, 80, 'x86', dict(EVERYWHERE('0.0368', '22.99'), hel1=('0.0312', '19.49')), 'regular_purpose'),
+    cx23=(114, 2, 4, 40, 'x86', EVERYWHERE('0.0104', '6.49'), 'cost_optimized'),
+    cax11=(45, 2, 4, 40, 'arm', EVERYWHERE('0.0112', '6.99'), 'cost_optimized'))
+SOLD_OUT = {('cx23', place) for place in LOCATIONS} | {('cax11', 'fsn1'), ('cax11', 'hel1')}
+IMAGES = {'debian-13': 'x86 arm', 'ubuntu-24.04': 'x86 arm', 'ubuntu-26.04': 'x86 arm'}
 LABEL = re.compile(r'([A-Za-z0-9.-]{1,253}/)?[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?')
 HOSTNAME = re.compile(r'(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*')
 CREATE = set('name location server_type start_after_create image placement_group ssh_keys volumes networks firewalls '
@@ -56,9 +57,9 @@ def now():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def price(net):
-    """The provider writes the price with tax with many digits."""
-    return dict(net=net+'000000', gross=f'{int(net.replace(".", ""))*119:07d}'[:-6]+'.'+f'{int(net.replace(".", ""))*119:07d}'[-6:]+'0000')
+def price(net, tax=0):
+    """The provider's own number of digits."""
+    return dict(net=f'{Decimal(net):.10f}', gross=f'{Decimal(net)*(100+tax)/100:.16f}')
 
 
 def selected(labels, selector):
@@ -83,7 +84,8 @@ class Cloud:
         self.servers, self.keys, self.addresses = {}, {}, {}
         self.next, self.used = 4_000_000_000, 0
         self.requests, self.faults, self.released = [], [], threading.Event()
-        self.stock = {(name, place): name not in SOLD_OUT for name, kind in TYPES.items() for place in kind[5]}
+        self.stock = {(name, place): (name, place) not in SOLD_OUT for name, kind in TYPES.items() for place in kind[5]}
+        self.currency = 'USD'
         self.budget, self.refilled = 3600.0, time.monotonic()
         self.prices = {name: dict(kind[5]) for name, kind in TYPES.items()}
         self.refuse_token = self.keep_addresses = self.elsewhere = False
@@ -99,6 +101,7 @@ class Cloud:
         `ignores_shutdown` (its system does not react to a shutdown): {server: bool};
         `included_traffic`: {server: bytes}; `prices`: {type: [net of an hour, net of a month]}, in all its places;
         `keep_addresses`: a server's addresses outlive it; `elsewhere`: the token is one of another project, which is empty;
+        `currency`: what the account is billed in, USD or EUR;
         `refuse_token`, `delete_seconds`, `boot_seconds`, `budget`;
         `faults`: requests to spoil, each {method, path (its start), kind, times}, where kind is `lose` (do it, then
         close without a reply), `hold` (do it, wait for `release`, then close without a reply, or answer if
@@ -115,7 +118,7 @@ class Cloud:
         if change.pop('release', False):
             self.released.set()
         for name, value in change.items():
-            assert name in ('refuse_token', 'keep_addresses', 'elsewhere', 'delete_seconds', 'boot_seconds', 'budget'), name
+            assert name in ('currency', 'refuse_token', 'keep_addresses', 'elsewhere', 'delete_seconds', 'boot_seconds', 'budget'), name
             setattr(self, name, value)
 
     def inspect(self):
@@ -153,12 +156,12 @@ class Cloud:
         return dict(LOCATIONS[name], name=name, latitude=50.47612, longitude=12.370071)
 
     def server_type(self, name):
-        number, cores, memory, disk, architecture, *_ = TYPES[name]
-        return dict(id=number, name=name, description=name.upper(), cores=cores, memory=memory, disk=disk, deprecated=False,
-                    prices=[dict(location=place, price_hourly=price(hour), price_monthly=price(month), included_traffic=20*TB,
-                                 price_per_tb_traffic=price('1.0000')) for place, (hour, month) in self.prices[name].items()],
-                    storage_type='local', cpu_type='shared', category='Shared vCPU', architecture=architecture, deprecation=None,
-                    locations=[dict(id=LOCATIONS[place]['id'], name=place, deprecation=None, recommended=True,
+        number, cores, memory, disk, architecture, *_, category = TYPES[name]
+        return dict(id=number, name=name, description=name.upper(), cores=cores, memory=memory, disk=disk,
+                    prices=[dict(location=place, price_hourly=self.price(hour), price_monthly=self.price(month), included_traffic=20*TB,
+                                 price_per_tb_traffic=self.price('1.20')) for place, (hour, month) in self.prices[name].items()],
+                    storage_type='local', cpu_type='shared', category=category, architecture=architecture, deprecation=None,
+                    locations=[dict(id=LOCATIONS[place]['id'], name=place, deprecation=None, recommended=False,
                                     available=self.stock[name, place]) for place in TYPES[name][5]])
 
     def server(self, s):
@@ -252,10 +255,16 @@ class Cloud:
             last_page=last, total_entries=len(items)))}
 
     def pricing(self):
-        places = lambda net: [dict(location=place, price_hourly=price(net), price_monthly=price('0.5000')) for place in LOCATIONS]
+        address = [dict(location=place, price_hourly=self.price('0.001'), price_monthly=self.price('0.60')) for place in LOCATIONS]
         types = [dict(id=t['id'], name=t['name'], prices=t['prices']) for t in map(self.server_type, TYPES)]
-        return 200, dict(pricing=dict(currency='EUR', vat_rate='19.000000', primary_ips=[
-            dict(type='ipv4', prices=places('0.0008')), dict(type='ipv6', prices=places('0.0000'))], server_types=types))
+        return 200, dict(pricing=dict(currency=self.currency, vat_rate=f'{self.tax():.6f}',
+                                      primary_ips=[dict(type='ipv4', prices=address)], server_types=types))
+
+    def tax(self):
+        return 19 if self.currency == 'EUR' else 0
+
+    def price(self, net):
+        return price(net, self.tax())
 
     def delete(self, kind, number):
         if kind == 'servers':
@@ -431,7 +440,8 @@ class Hetzner:
 
     def rates(self):
         return dict(sources=['kraken', 'bitvavo', 'binance'], staleness_seconds=60, deviation_band_bps=200, cadence_seconds=1,
-                    currencies=dict(EUR=dict(window_seconds=900, quorum=3, minor_scale=2, haircut_bps=100)))
+                    usd_per_eur=dict(reference='1.06', band_bps=500, staleness_seconds=300),
+                    currencies=dict(USD=dict(window_seconds=900, quorum=3, minor_scale=2, haircut_bps=100)))
 
     def ready(self):
         from network import until
@@ -453,10 +463,10 @@ class Hetzner:
 def account(base_url, credential_name, **changes):
     """The service's description of an account here. Every bound suits a person at a keyboard, or a test."""
     return dict(dict(
-        kind='hetzner_cloud', allow_orders=True, base_url=base_url, credential_name=credential_name, currency='EUR',
-        project_marker='lab-project', price_basis='net', max_servers=5, max_month_cents=10_000, traffic_unread_seconds=600, offers=[
-            dict(id='small', name='2 cores, 4 GB, 80 GB', server_type='cpx22', location='hel1', image='debian-13'),
-            dict(id='small-intel', name='2 Intel cores, 4 GB, 40 GB', server_type='cx23', location='hel1', image='debian-13')],
+        kind='hetzner_cloud', allow_orders=True, base_url=base_url, credential_name=credential_name, currency='USD',
+        project_marker='lab-project', price_basis='net', max_servers=5, max_month_cents=12_000, traffic_unread_seconds=600, offers=[
+            dict(id='small', name='2 cores, 4 GB, 80 GB', server_type='cpx22', location='hel1', image='ubuntu-26.04'),
+            dict(id='small-intel', name='2 Intel cores, 4 GB, 40 GB', server_type='cx23', location='hel1', image='ubuntu-26.04')],
         meter_seconds=1, call_seconds=10, read_seconds=5, visibility_seconds=5, resolution_seconds=5, hold_seconds=1,
         margin_seconds=1, margin_bps=1000, max_rate_outage_seconds=600, negative_seconds=60), **changes)
 

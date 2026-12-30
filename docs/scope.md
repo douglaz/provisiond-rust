@@ -451,7 +451,8 @@ history holds none, an end and a bound that cancels every machine but a pay-firs
 ([D-130](decisions.md#d-130-the-rate-window-and-time-without-a-rate),
 [D-139](decisions.md#d-139-ages-of-a-price-and-of-the-solvency-check-and-the-start-of-every-outage)). The sources are the public
 last trades of BTC/EUR at venues that the deployment names ([D-162](decisions.md#d-162-the-exchange-rate-comes-from-the-last-trades-of-named-venues)).
-With none named there is no rate, and nothing is sold in a billed currency. No other currency has a source. The tests use a simulator and a
+A price in USD is that one times one EUR/USD trade, which all venues then share ([D-206](decisions.md#d-206-an-account-billed-in-usd-and-a-dollar-price-that-three-venues-share)).
+With no venue named there is no rate, and nothing is sold in a billed currency. No other currency has a source. The tests use a simulator and a
 local stand-in, and never a venue.
 
 `tests/postgres/workflow.py` owns the disclosed local parameter fixture: activation 100 sats, a 3600 s

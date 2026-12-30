@@ -627,7 +627,7 @@ observations inside the window, worked out at that pass and stored with it. A pa
 changes nothing. When the newest observation passes its bound there is no rate, with or without a pass.
 
 The sources are trading venues, read for the last trade of BTC/EUR: `kraken`, `bitvavo`, `binance`, `bitstamp` and
-`okx`. The [rate feed](rate-feed-proposal.md) page has an example configuration, the default set and what must be settled for any other
+`okx`. For an account billed in USD each of these prices is multiplied by one EUR/USD trade, so without a usable one no source has a price. The [rate feed](rate-feed-proposal.md) page has an example configuration, the default set and what must be settled for any other
 venue. With no source named there is no rate, nothing priced in a billed currency is sold, and the
 engine says so at startup with `rate_sources_absent`.
 
@@ -641,10 +641,11 @@ is missing. None has a default.
 | Parameter | Meaning | What a change does |
 |---|---|---|
 | `rederivation_seconds` | The longest a live machine's `runway_until` may go without being worked out again (PRV-13e). Give the [recovery](recovery.md) commands the same number as `PROVISIOND_RECOVERY_INTERVAL_SECONDS`: it is the length of the grace after a restore. | A longer interval reacts later to a rising rate, so more of a machine's reservation can be spent before it is cancelled |
-| `rates.sources` | The fixed source set (LDG-61): an odd number, three or more, or none. The engine does not start with a name it does not know. | Only at a restart. With a venue in the set, `rates.currencies` may state `EUR` alone. |
+| `rates.sources` | The fixed source set (LDG-61): an odd number, three or more, or none. The engine does not start with a name it does not know. | Only at a restart. With a venue in the set, `rates.currencies` may state `EUR` and `USD` alone. |
 | `rates.cadence_seconds` | Time between passes. A window must hold at least three of them. | |
 | `rates.staleness_seconds` | The age at which a source's price no longer counts, from the source's own time for it. An accepted observation gives a rate until its oldest counted price reaches that age (LDG-59). State at least the usual age of a price when it is read, plus the time between passes, plus the passes that may fail in a row: with prices up to 60 seconds old, a pass every 60 seconds and two failures, 240. | Applies to observations accepted from then on. A longer bound does not bring an ended rate back. |
 | `rates.deviation_band_bps` | How far from the median a source may be, in hundredths of a percent (LDG-60) | |
+| `rates.usd_per_eur` | Needed when a venue prices USD. `reference` is what a euro costs in dollars, as text such as `"1.06"`; `band_bps`, at most 1000, is how far from it Kraken's last EUR/USD trade may be; `staleness_seconds` is the age at which that trade no longer counts. | Only at a restart. **Correct `reference` when the market has moved by half the band**, or sales in USD stop at its edge. |
 | `rates.currencies.<code>.window_seconds` | The length of the window (LDG-58) | Takes effect at the next accepting pass. A larger one never ends an outage by itself. |
 | `rates.currencies.<code>.quorum` | How many sources must remain, three or more | |
 | `rates.currencies.<code>.minor_scale`, `haircut_bps` | The currency's decimal places, and the conversion margin stored with each observation (LDG-4). The margin is 0 to 10000. | The engine does not start while a currency that an account bills in has none, or one out of range. The error names `rates.currencies.<code>.haircut_bps`. Not needed for BTC, nor for a pay-first account. |
@@ -677,12 +678,21 @@ Each pass writes one `rate_pass` line with what every source answered:
             {"source": "bitvavo", "left_out": "status_503"}]}
 ```
 
+For USD the line also has the trade that converts, and `refused` says why it does not count:
+
+```json
+"usd_per_eur": {"price": "1.06264", "quoted_at": "2026-12-30T06:20:11Z", "age_ms": 9400, "refused": null}
+```
+
 `price` is the price of one bitcoin, `age_ms` the age of that trade, and `left_out` why the source did not count:
 
 | `left_out` | Meaning |
 |---|---|
 | `stale` | The last trade is older than `staleness_seconds`, or later than the pass |
 | `deviating` | Outside the band around the median |
+| `usd_per_eur_outside_band` | The EUR/USD trade is outside the band around `rates.usd_per_eur.reference`. Look at the market first. If the market has moved, correct `reference` and restart the engine. If it has not, leave it: the trade is wrong. |
+| `usd_per_eur_stale` | The EUR/USD trade is older than its own `staleness_seconds` |
+| `usd_per_eur_` and any reason below | Kraken gave no EUR/USD trade, for that reason |
 | `resting` | The venue asked for a pause, and it is not over |
 | `deadline`, `unreachable` | No whole reply within 5 seconds, or no verified connection |
 | `status_NNN`, `refused` | The venue refused. A redirect is `status_30x`. |
@@ -698,7 +708,7 @@ PROVISIOND_LOCAL_PARAMETERS=/path/to/parameters.json engine --watch-rates 10800
 ```
 
 It opens no database and starts no engine. It reads the `rates` block after validating a complete local parameters file. The last line,
-`rate_watch_ended`, counts the passes, the accepted ones, how often each source was left out and why, and in
+`rate_watch_ended`, counts the passes, the accepted ones, how often each source was left out and why (the reasons of the table above), and in
 `lapsed_before_a_pass` how often an accepted price had run out before the next pass. In service each of those is a short
 time in which nothing is sold and nothing is charged. If the count is not close to zero, raise `staleness_seconds`
 or add two sources.

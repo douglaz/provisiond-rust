@@ -145,8 +145,9 @@ class Service:
         until(lambda: self.sql('SELECT 1 FROM provisiond.funding_health WHERE solvency_checked_at IS NOT NULL'), 30,
               'the first check of the holdings is complete')
         if venues:
-            until(lambda: self.sql("SELECT 1 FROM provisiond.rate_at('EUR',now()) WHERE available"), 30,
-                  'there is a price of a euro')
+            (currency,) = self.provider.rates()['currencies']
+            until(lambda: self.sql(f"SELECT 1 FROM provisiond.rate_at('{currency}',now()) WHERE available"), 30,
+                  'there is a price of a bitcoin')
 
     def component(self, name, ready, env):
         process = self.launch(name, [self.binary(name)], env)

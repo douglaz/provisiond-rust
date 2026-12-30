@@ -11,7 +11,7 @@ pub(in crate::engine) async fn read(descriptor: &Value) -> anyhow::Result<Vec<Va
     let (types, pricing) = client.catalogue(until()).await.map_err(told)?;
     let mut lines = Vec::new();
     for offer in &client.offers {
-        let kind = types.iter().find(|kind| kind.name == offer.server_type);
+        let kind = offer.kind(&types);
         let price = kind.and_then(|kind| client.price(offer, kind, &pricing));
         let price = price.unwrap_or(Value::Null);
         let holds = price["recurring_price"]
@@ -25,7 +25,8 @@ pub(in crate::engine) async fn read(descriptor: &Value) -> anyhow::Result<Vec<Va
         lines.push(json!({
             "offer": offer.id, "server_type": offer.server_type, "location": offer.location,
             "in_stock": kind.is_some_and(|kind| offer.in_stock(kind)),
-            "euro_an_hour": price["recurring_price"], "euro_a_month_at_most": price["month_limit"],
+            "currency": client.currency,
+            "an_hour_with_address": price["recurring_price"], "a_month_at_most_with_address": price["month_limit"],
             "traffic": price["traffic_bound"], "caps_hold": holds,
         }));
     }
@@ -33,7 +34,7 @@ pub(in crate::engine) async fn read(descriptor: &Value) -> anyhow::Result<Vec<Va
     let servers: Vec<Server> = client.all("servers", "", until()).await.map_err(told)?;
     let addresses: Vec<PrimaryIp> = client.all("primary_ips", "", until()).await.map_err(told)?;
     lines.push(json!({
-        "project_marked": keys.iter().any(|key| key.name == client.marker),
+        "currency": client.currency, "project_marked": keys.iter().any(|key| key.name == client.marker),
         "servers": servers.len(), "ssh_keys": keys.len(), "addresses": addresses.len(),
     }));
     Ok(lines)

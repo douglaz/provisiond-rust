@@ -50,19 +50,20 @@ fn server_names_are_valid_and_carry_the_operation() {
 #[test]
 fn only_a_priced_type_in_stock_is_offered() {
     let amount = |net: &str| json!({"net":net,"gross":"9"});
-    let kind = json!({"name":"cpx22","prices":[{"location":"hel1","price_hourly":amount("0.0264"),
-        "price_monthly":amount("16.49"),"included_traffic":11}],
+    let kind = json!({"name":"cpx22","prices":[{"location":"hel1","price_hourly":amount("0.0312"),
+        "price_monthly":amount("19.49"),"included_traffic":11}],
         "locations":[{"name":"hel1","available":true,"deprecation":null}]});
-    let pricing = json!({"currency":"EUR","primary_ips":[{"type":"ipv4","prices":[
-        {"location":"hel1","price_hourly":amount("0.0008")}]}]});
+    let pricing = json!({"currency":"USD","primary_ips":[{"type":"ipv4","prices":[
+        {"location":"hel1","price_hourly":amount("0.0010")}]}]});
     let client: Client = Client {
         endpoint: http::Endpoint::parse("https://provider.example").unwrap(),
         token: Zeroizing::new("token".into()),
         marker: "project".into(),
         marked: Mutex::new(None),
         offers: serde_json::from_value(json!([{"id":"small","name":"Small","server_type":"cpx22",
-            "location":"hel1","image":"debian-13"}]))
+            "location":"hel1","image":"ubuntu-26.04"}]))
         .unwrap(),
+        currency: "USD".into(),
         gross: false,
         headroom_percent: 50,
         allow_orders: true,
@@ -78,9 +79,9 @@ fn only_a_priced_type_in_stock_is_offered() {
         client.terms(&client.offers[0], &[kind], &pricing)
     };
     let sold = terms(&kind, &pricing).unwrap();
-    // 16.49 and 744 hours of the address; the headroom is rounded up.
-    assert_eq!(sold["recurring_price"], "0.0272");
-    assert_eq!(sold["month_limit"], "17.0852");
+    // 19.49 and 744 hours of the address; the headroom is rounded up.
+    assert_eq!(sold["recurring_price"], "0.0322");
+    assert_eq!(sold["month_limit"], "20.234");
     assert_eq!(
         sold["traffic_bound"],
         json!({"allowance_bytes":11,"headroom_bytes":6})
@@ -116,6 +117,7 @@ async fn a_client_that_only_reads_sends_no_change() {
         marker: "project".into(),
         marked: Mutex::new(Some(true)),
         offers: Vec::new(),
+        currency: "USD".into(),
         gross: false,
         headroom_percent: 50,
         allow_orders: true,
