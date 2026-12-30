@@ -665,6 +665,13 @@ def lightning_entrance(w):
         eventually(lambda:len(w.events('api','token_request_held'))>seen)
         assert request(neighbor)[0] == request(neighbor, '192.0.2.2')[0] == request(first, other)[0] == 429
         assert workers.submit(request, other).result()[0] == pending.result()[0] == 200
+    # A caller beside the proxy, inside the trusted range, is charged as itself and not as what it wrote.
+    seen = len(w.events('api','token_request_held'))
+    with ThreadPoolExecutor(1) as workers:
+        pending = workers.submit(request, proxy)
+        eventually(lambda:len(w.events('api','token_request_held'))>seen)
+        assert request(proxy, '192.0.2.2')[0] == 429
+        assert pending.result()[0] == 200
     w.stop_api()
     w.parameters.write_bytes(previous)
     w.launch_api()
