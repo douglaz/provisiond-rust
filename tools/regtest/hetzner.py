@@ -83,7 +83,9 @@ class Cloud:
     def control(self, change):
         """What a test or a developer can do to the project:
         `stock`: {type: available}; `traffic`: {server: bytes sent this month}; `status`: {server: status};
-        `locked`: {server: how many deletions are refused}; `blocked`, `hidden` (in no list): {server: bool};
+        (`{server: "running"}` is somebody who switches it on in the console);
+        `locked`: {server: how many deletions are refused}; `blocked`, `hidden` (in no list),
+        `ignores_shutdown` (its system does not react to a shutdown): {server: bool};
         `included_traffic`: {server: bytes}; `prices`: {type: [net of an hour, net of a month]};
         `keep_addresses`: a server's addresses outlive it; `elsewhere`: the token is one of another project, which is empty;
         `token`: the one that is accepted from now on; `refuse_token`, `delete_seconds`, `boot_seconds`, `budget`;
@@ -93,7 +95,7 @@ class Cloud:
         for kind, available in change.pop('stock', {}).items():
             self.stock.update({(kind, place): available for place in LOCATIONS})
         self.prices.update(change.pop('prices', {}))
-        for field in ('traffic', 'status', 'locked', 'blocked', 'hidden', 'included_traffic'):
+        for field in ('traffic', 'status', 'locked', 'blocked', 'hidden', 'ignores_shutdown', 'included_traffic'):
             for server, value in change.pop(field, {}).items():
                 self.servers[int(server)][field] = value
         for fault in change.pop('faults', []):
@@ -121,11 +123,13 @@ class Cloud:
                 del self.addresses[address['id']]
 
     def settle(self):
-        """What the provider finishes by itself: a start, and a deletion with the addresses."""
+        """What the provider finishes by itself: a start, a stop, and a deletion with the addresses."""
         at = time.monotonic()
         for server in list(self.servers.values()):
             if server['status'] == 'initializing' and at >= server['since']+self.boot_seconds:
                 server['status'] = 'running'
+            if server['switching'] and at >= server['switching'][0]:
+                server['status'], server['switching'] = server['switching'][1], None
             if server['deleting'] and at >= server['deleting']+self.delete_seconds:
                 self.remove(server['id'])
 
@@ -194,7 +198,7 @@ class Cloud:
         self.servers[number] = dict(
             id=number, name=body['name'], server_type=kind, location=place, image=image, labels=labels, created=now(),
             since=time.monotonic(), status='initializing', deleting=None, locked=0, traffic=0, blocked=False,
-            hidden=False, included_traffic=20*TB,
+            hidden=False, ignores_shutdown=False, switching=None, included_traffic=20*TB,
             user_data=body.get('user_data'), ssh_keys=[self.keys[key]['public_key'] for key in body.get('ssh_keys', [])])
         for family in ('ipv4', 'ipv6'):
             if body.get('public_net', {}).get('enable_'+family, True):
@@ -255,6 +259,17 @@ class Cloud:
         del getattr(self, dict(ssh_keys='keys', primary_ips='addresses')[kind])[number]
         return 204, None
 
+    def switch(self, number, command):
+        """One of the power actions, which end some time after their answer. A shutdown only asks the server's system."""
+        server = self.servers[number]
+        if server['switching'] or server['deleting']:
+            raise Refusal(423, 'locked', 'server is locked by a running action')
+        target = 'running' if command == 'poweron' else 'off'
+        if server['status'] != target and not (command == 'shutdown' and server['ignores_shutdown']):
+            server['switching'] = time.monotonic()+self.boot_seconds, target
+            server['status'] = 'starting' if command == 'poweron' else server['status']
+        return 201, dict(action=self.action(dict(poweron='start_server', poweroff='stop_server', shutdown='shutdown_server')[command], number))
+
     def serve(self, method, path, query, body):
         self.settle()
         found = dict(servers=self.servers, ssh_keys=self.keys, primary_ips=self.addresses)
@@ -277,6 +292,9 @@ class Cloud:
                 elif kind == 'ssh_keys' and not self.elsewhere:
                     items.append(self.marker)
                 return self.listing(kind, items, query)
+            case 'POST', 'servers', _ if match := re.fullmatch(r'(\d+)/actions/(poweron|poweroff|shutdown)', number):
+                if int(match[1]) in found[kind]:
+                    return self.switch(int(match[1]), match[2])
             case 'GET' | 'DELETE', 'servers' | 'ssh_keys' | 'primary_ips', _ if number.isdigit():
                 number = int(number)
                 if number not in found[kind]:

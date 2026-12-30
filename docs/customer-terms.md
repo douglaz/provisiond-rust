@@ -5,14 +5,21 @@ The operator who sells machines publishes them with the rest of the terms.
 
 - **Use is charged while the machine exists.** The charge runs from the end of the prepaid first
   unit, at the current rate, to the second. A powered-off machine costs the same: powering off does
-  not stop it. Only deleting it does.
+  not stop it. Only deleting it does, or a runway grace.
 - **The runway is a reservation, not a payment.** Buying or extending a machine reserves balance for
   it. Deleting it early returns what was not used.
-- **When the runway ends, the machine is cancelled and its disk is destroyed with it.** There is no
-  grace period after that and no copy of the disk is kept. Nothing is sent as a warning.
+- **When the runway ends, the machine is cancelled and its disk is destroyed with it.** No copy of the
+  disk is kept, and nothing is sent as a warning. Only a machine of an account with a runway grace is
+  kept a little longer: see the next point.
   `runway_until` in the machine view is the date. It is worked out again at least once every
   re-derivation interval the operator states, so it moves when the exchange rate moves: a higher rate
   brings it closer.
+- **With a runway grace, the machine is first switched off and its disk is kept, without a charge.** The
+  charge ends when the machine is seen off, and what was reserved and not used returns to the balance.
+  `grace.ends_at` in the machine view is how long it is kept: as long as was paid for the machine in all, and
+  three days at most where the operator states three days. An extension until then switches the same
+  machine on again, and the bought time starts when it runs. After that date the machine is deleted and its
+  disk destroyed. A payment that arrives too late stays in the balance.
 - **Extending in time keeps the machine.** Once a cancellation has committed, an extension is refused
   and no balance is taken.
 - **While there is no exchange rate for the machine's currency,** use is not charged, now or later.

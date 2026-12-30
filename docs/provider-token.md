@@ -43,7 +43,9 @@ From the first refusal until step 4 the engine sends nothing to the provider:
 - **An order that the provider already has** waits. After step 4 the engine finds its server and hands it over. It does not order a second one.
 - **An order that has not reached the provider** is not sent with the old token. It fails or waits, and is charged only if a machine comes of it.
 - **A deletion that a customer asks for** ends as `failed`, and the machine runs on, at the customer's cost. **Tell the customers** to ask again after step 4.
-- **A deletion that the engine starts by itself,** because the credit is used up or a limit is reached, fails too, and is not repeated by itself. The machine then runs on at our cost. The status page shows `cancellation_unfinished`:
+- **A machine whose paid time is over** is not switched off for its [grace](runbook.md#machines-in-a-runway-grace), and runs on at our cost. The status page shows `runway_grace_not_off`. After step 4 the engine switches it off by itself. One that is
+  already off, and that its customer renews meanwhile, is not switched on: `runway_revival_failed`. After step 4 the customer has the machine or the money back, and can renew again.
+- **A deletion that the engine starts by itself,** because the paid time and its grace are over or a limit is reached, fails too, and is not repeated by itself. The machine then runs on at our cost. The status page shows `cancellation_unfinished`:
   [retry each one](runbook.md#keep-or-retry-a-delete-episode) after step 4.
 - **Machines that run** are not touched. Their time is metered as usual.
 

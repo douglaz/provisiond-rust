@@ -89,12 +89,12 @@ CONTROL = re.compile(r'(?:^|;)\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK(?!
 COMPONENTS = {
     'meter_tick': 'ledger', 'accept_rate': 'ledger', 'prune_rates': 'ledger', 'due_runways': 'ledger',
     'rederive_runway': 'ledger', 'record_exclusions': 'ledger', 'leaves_wire_range': 'ledger', 'coverage': 'ledger',
-    'route_exhausted': 'engine', 'route_outage_bound': 'engine', 'route_traffic_bound': 'engine', 'reconcile_operations': 'engine',
+    'route_exhausted': 'engine', 'route_outage_bound': 'engine', 'route_traffic_bound': 'engine', 'step_grace': 'engine', 'reconcile_operations': 'engine',
     'sweep_account': 'engine', 'refresh_listings': 'engine', 'startup_summary': 'engine', 'dispatch_next': 'engine',
     'housekeeping': 'api', 'retry_sightings': 'api', 'watch': 'api'}
 # Every call the engine program's loops make on the engine, and every task the API spawns.
 LOOPS = {
-    'dispatch_next', 'observe_lock', 'reconcile_operations', 'rederive_runways', 'route_cancellations',
+    'dispatch_next', 'observe_lock', 'reconcile_operations', 'rederive_runways', 'route_cancellations', 'keep_graces',
     'reconciliation_alarms', 'sweep_account', 'startup_summary', 'refresh_listings', 'meter_machines', 'read_rates',
     'record_stop', 'test_record', 'wait_records', 'is_fatal', 'clone'}
 TASKS = {'housekeeping', 'funding::retry_sightings', 'funding::watch'}

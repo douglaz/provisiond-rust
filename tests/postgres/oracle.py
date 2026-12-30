@@ -14,6 +14,8 @@ import tempfile
 
 LEAN = Path(__file__).resolve().parents[2]/'lean'
 BINARY = LEAN/'.lake/build/bin/oracle'
+# The rows that say which time of a machine the operator bore, uncharged: without a rate, or in a runway grace (D-181).
+SPANS = ('rate_outage', 'runway_grace')
 
 # `at` is the instant of the row's commit. A tenant's transactions hold its lock until they commit, so
 # these instants give the order in which its books changed. A row's own times are those of the
@@ -26,6 +28,8 @@ TABLES = (('ledger_entries', 'tenant_id,seq'), ('payments', 'id'), ('commitments
           ('operations', 'id', " WHERE kind='create' AND commitment_id IS NOT NULL"), ('operator_deficiencies', 'opened_at,id'),
           ('meter_totals', 'subject_id,billing_period'), ('machines', 'id'), ('episodes', 'id'),
           ('recovery_incidents', 'id'),
+          # D-183: an extension that was accepted while the time before the runway grace was still charged.
+          ('runway_graces', 'id', ' WHERE revive_at<settled_at AND revive_sats IS NOT NULL'),
           # Only what states a reserve: retention cases store receipts by the million.
           ('idempotency_records', 'created_at', """ WHERE resource_kind IN ('operation','machine')
               AND response_body->>'committed_sats' IS NOT NULL
@@ -124,7 +128,19 @@ def translate(raw):
             elif w['new']['state'] == 'open' and w['new']['reserved_sats'] != w['old']['reserved_sats']:
                 missing['a reserve that a test set'] += 1
                 event(w['at'], 0, 'reserve_by_hand', row, commitment=c['id'], tenant=c['tenant_id'], reserved=w['new']['reserved_sats'])
+        # What it reserved pays for no time before it. So for the model the old reserve ends where that time is
+        # settled, and the new one opens there.
+        early = [g for g in raw['runway_graces'] if g['machine_id'] == c['machine_id'] and c['opened_at'] < g['revive_at']
+                 and (c['closed_at'] is None or g['settled_at'] < c['closed_at'])]
+        for g in early:
+            old = [entered[l['id']] for l in own if l['kind'] == 'usage_debit' and increment_end(l['idempotency_key']) <= micros(g['charge_until'])]
+            old += [when(d, 'opened_at') for d in raw['operator_deficiencies'] if d['cause'] == 'clamp_overflow' and d['machine_id'] == c['machine_id']
+                    and d['idempotency_key'].startswith('usage:') and increment_end(d['idempotency_key']) <= micros(g['charge_until'])]
+            event(max([micros(g['settled_at']), *old]), 3, 'reserve_by_hand', 'runway_graces/'+g['id'], commitment=c['id'],
+                  tenant=c['tenant_id'], reserved=g['revive_sats'])
         for r in raw['idempotency_records']:
+            if any(g['revive_at'] <= r['created_at'] < g['settled_at'] for g in early) and r['resource_id'] == c['machine_id']:
+                continue
             # LDG-62: the receipt of an extension states the reserve it left.
             if (r['resource_kind'], r['resource_id']) == ('machine', c['machine_id']) and r['created_at'] != c['opened_at'] \
                     and c['opened_at'] < r['created_at'] and (c['closed_at'] is None or r['created_at'] < c['closed_at']) \
@@ -180,9 +196,9 @@ def translate(raw):
         fee = {'unrecoverable_setup_fee': 'setup_fee', 'unrecoverable_first_unit': 'first_unit'}.get(cause)
         if d['id'] in inserted.get('operator_deficiencies', ()):
             missing['a deficiency that a test wrote'] += 1
-            if cause == 'rate_outage' and d['subject_kind'] == 'machine':
+            if cause in SPANS and d['subject_kind'] == 'machine':
                 outages.setdefault(d['subject_id'], []).append(d)
-        elif cause == 'rate_outage':
+        elif cause in SPANS:
             covered['operator_deficiencies'] += 1
             outages.setdefault(machine, []).append(d)
         elif d['idempotency_key'] in clamps:

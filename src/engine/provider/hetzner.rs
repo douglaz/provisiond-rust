@@ -692,6 +692,44 @@ impl Client {
         Ok(json!({"gone":true}))
     }
 
+    /// D-181: read the server that this `create` made and, where it is not as wanted yet, ask for one change. The
+    /// answer is the reading from before that request: only the next one proves what became of it.
+    async fn power(
+        &self,
+        id: u64,
+        create: Option<&str>,
+        action: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Option<Server>> {
+        let Some(server) = self.one::<Server>("servers", id, deadline).await? else {
+            return Ok(None);
+        };
+        if create.is_none() || server.labelled().map(String::as_str) != create {
+            return Err(refused(
+                "unsupported",
+                "the server does not carry the label of this machine's order",
+                false,
+            ));
+        }
+        let wanted = match action {
+            Some("poweron") => server.status == "off",
+            Some("shutdown" | "poweroff") => server.status != "off",
+            Some(_) => return Err(internal()),
+            None => false,
+        };
+        if let Some(action) = action.filter(|_| wanted) {
+            let path = format!("/servers/{id}/actions/{action}");
+            match self.send("POST", &path, None, deadline, None).await {
+                // Locked by a running action, or throttled: the next step asks again.
+                Err(error) if ![409, 423, 429].iter().any(|status| is(&error, *status)) => {
+                    return Err(error);
+                }
+                _ => (),
+            }
+        }
+        Ok(Some(server))
+    }
+
     /// A second between two questions, if the time allows one more.
     async fn pause(&self, deadline: Instant) -> bool {
         let second = Duration::from_secs(1);
@@ -798,6 +836,12 @@ impl Client {
                 let id = decimal_id(text("external_id")?)?;
                 self.delete(id, body["correlator"].as_str(), deadline, on_accepted)
                     .await
+            }
+            "/power" => {
+                let id = decimal_id(text("external_id")?)?;
+                let (create, action) = (body["correlator"].as_str(), body["action"].as_str());
+                let server = self.power(id, create, action, deadline).await?;
+                Ok(server.map_or(Value::Null, |server| server.resource(account)))
             }
             "/keys" | "/order" if self.allow_orders => {
                 let operation = text("operation")?;

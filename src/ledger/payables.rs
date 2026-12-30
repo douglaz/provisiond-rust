@@ -614,7 +614,9 @@ pub(crate) fn facts(value: &Value) -> Result<(Vec<Row>, Vec<Cost>)> {
         .context("cost records")?
         .iter()
         .map(|c| {
-            let outage = if c["cause"] != "rate_outage" {
+            // D-181: a runway grace's cost is a closed span from its first day on, which grows.
+            let span = c["cause"] == "rate_outage" || c["cause"] == "runway_grace";
+            let outage = if !span {
                 Outage::None
             } else {
                 let from = instant(&c["from"]).context("outage start")?;

@@ -70,6 +70,8 @@ one on their cost in a UTC month. It has run against a local stand-in only. Its 
 which the specification does not let anyone sell before a live test of the provider's counter: the engine deletes a
 machine at half of the allowance instead, by a recorded departure. Rescue, install, resize, power and
 reverse DNS are not built for it. [D-151 to D-154](decisions.md#d-151-a-driver-for-hetzner-cloud).
+It can keep a machine, switched off, for a few days after its paid time, which departs from the specification:
+[D-181 to D-183](decisions.md#d-181-a-runway-grace-switched-off-for-up-to-three-days-and-then-deleted).
 
 ### The internal-test profile
 

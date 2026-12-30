@@ -464,9 +464,9 @@ def pause_dispatch(w,p):
 
 def periodic_held(w,p):
     """With hold-resolution-sweep set before the start and hold-reconciliation-record set, wait until
-    neither the sweep, nor the cancellations, nor any account's pass can begin a transaction."""
+    neither the sweep, nor the cancellations, nor the runway graces, nor any account's pass can begin a transaction."""
     from harness import eventually
-    eventually(lambda:{'operations','cancellations'}<={e['subject'] for e in events(p,'test_held') if e['hold']=='hold-resolution-sweep'})
+    eventually(lambda:{'operations','cancellations','graces'}<={e['subject'] for e in events(p,'test_held') if e['hold']=='hold-resolution-sweep'})
     accounts=set(w.h.sql('SELECT account FROM provisiond.provider_accounts').splitlines())
     held=eventually(lambda:(rows:=events(p,'reconciliation_evidence_held')) and accounts<={e['subject'] for e in rows} and rows)
     assert all(e['checkout_held'] is False for e in held)

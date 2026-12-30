@@ -51,6 +51,17 @@ fn message(name: &str) -> &'static str {
             "the provider's traffic counter of a machine with a traffic limit was not read for the \
              account's stated time: the machine can pass its limit unseen"
         }
+        "runway_grace_not_off" => {
+            "the server of a machine whose paid runway is over did not switch off in the stated time: nobody \
+             pays for it now, it is asked again each minute, and it is deleted at the end of its grace"
+        }
+        "runway_grace_switched_on" => {
+            "a server that was off in its runway grace was switched on from outside; it is switched off again"
+        }
+        "runway_revival_failed" => {
+            "a machine whose customer extended it in its runway grace is not switched on in the stated time; the \
+             customer is not charged, and gets the reservation back when the server is read as off"
+        }
         "subject_skipped" => {
             "one account, machine, operation or currency is passed over because its data cannot be \
              processed; the others go on, and it is tried again on every pass"
@@ -100,6 +111,8 @@ impl Engine {
                                           SELECT name,subject,details FROM provisiond.rate_conditions
                                           UNION ALL
                                           SELECT name,subject,details FROM provisiond.traffic_conditions
+                                          UNION ALL
+                                          SELECT name,subject,details FROM provisiond.runway_grace_conditions
                                           UNION ALL
                                           -- OPS-48: no timer repeats either. Each attempt alarms once.
                                           SELECT 'cancellation_unfinished',

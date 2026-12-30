@@ -299,7 +299,7 @@ def prepare():
     node.succeed(f"cp -r {PACKAGE} /root/provisiond-cluster && chmod -R u+w /root/provisiond-cluster")
     write(node, "/root/provisiond-cluster/overlay/kustomization.yaml", text)
     write(node, "/root/provisiond-cluster/account.json",
-          json.dumps(hetzner.account("http://127.0.0.1:4010", "hetzner", max_servers=1), indent=1))
+          json.dumps(hetzner.account("http://127.0.0.1:4010", "hetzner", max_servers=1, grace_seconds=259200), indent=1))
     secrets = "/root/provisiond-secrets"
     write(node, secrets + "/api-credentials/rail-lnd", outside.succeed(f"cat {net}/service/credentials/rail-lnd"))
     write(node, secrets + "/engine-credentials/hetzner", outside.succeed("cat /etc/provider-token"))

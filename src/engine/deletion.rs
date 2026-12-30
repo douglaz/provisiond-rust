@@ -20,7 +20,7 @@ impl Engine {
             .await
     }
     /// The machines of one bound's view, each cancelled once with the bound's reason.
-    async fn route_bound(
+    pub(super) async fn route_bound(
         &self,
         bound: &'static str,
         order: &'static str,
@@ -95,8 +95,8 @@ impl Engine {
             let routed = self
                 .subject(&component, "exhausted", machine, routing)
                 .await?;
-            if routed == Some(true) {
-                component.trace(json!({"event":"exhausted_machine_routed","machine":machine}));
+            if let Some(event) = routed.flatten() {
+                component.trace(json!({"event":event,"machine":machine}));
             }
         }
         self.subjects_left(&component, "exhausted", |id| {

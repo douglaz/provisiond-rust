@@ -67,8 +67,10 @@ impl Transaction {
         super::serialize(self, &[tenant]).await?;
         let rows = self
             .rows(
-                "SELECT state,effective_cancellation_date::text
-                 FROM provisiond.machines WHERE id=$1::text::uuid AND meter_stopped_at IS NULL",
+                "SELECT state,effective_cancellation_date::text,
+                    (SELECT charge_until::text FROM provisiond.runway_graces
+                     WHERE machine_id=m.id AND closed_at IS NULL)
+                 FROM provisiond.machines m WHERE id=$1::text::uuid AND meter_stopped_at IS NULL",
                 &[&machine],
             )
             .await?;
@@ -79,7 +81,11 @@ impl Transaction {
             .get::<_, Option<&str>>(1)
             .map(parse_pg_time)
             .transpose()?;
-        let stop = exit_boundary(row.get(0), end, now);
+        let mut stop = exit_boundary(row.get(0), end, now);
+        // D-181: in a runway grace the customer pays for no time after this instant.
+        if let Some(last) = row.get::<_, Option<&str>>(2) {
+            stop = stop.min(parse_pg_time(last)?);
+        }
         self.meter_increment(machine, tenant, &stop, stop < now)
             .await
     }
@@ -331,15 +337,18 @@ impl Transaction {
             meter_step_guard(micros, &rate_num, &rate_den, credit_num, credit_den).await?;
         let (native_cost, next_carry) =
             native_step(carry.parse()?, priced.native, !computed.is_zero())?;
-        // LDG-31: the reservation bounds the debit; the exact excess is the operator's.
+        // LDG-31: the reservation bounds the debit; the exact excess is the operator's. D-183: what a
+        // revival reserved pays for no time before it, and nothing else is charged while a grace is open.
         // Keep the native partition and both remainders exact even beyond bigint.
         let clamp = self
             .rows(
                 "WITH clamped AS (
                         SELECT c.id::text, c.version,
-                               least(coalesce(c.reserved_sats,0),$2::text::numeric)::bigint AS debit
+                               least(greatest(coalesce(c.reserved_sats,0)-coalesce(g.revive_sats,0),0),$2::text::numeric)::bigint AS debit
                         FROM (VALUES (1)) AS subject(n) LEFT JOIN provisiond.commitments c
                           ON c.machine_id=$1::text::uuid AND c.state='open'
+                        LEFT JOIN provisiond.runway_graces g
+                          ON g.machine_id=$1::text::uuid AND g.closed_at IS NULL
                      )
                      SELECT id,version,debit,
                             CASE WHEN debit=0 THEN '0' WHEN debit=$2::text::numeric THEN $3::text
@@ -430,6 +439,55 @@ impl Transaction {
         end: DateTime<Utc>,
     ) -> Result<()> {
         self.rows("INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark) VALUES('machine',$1::text::uuid,$2,$3::text::timestamptz) ON CONFLICT(subject_kind,subject_id,billing_period) DO UPDATE SET high_water_mark=EXCLUDED.high_water_mark RETURNING subject_id",&[&machine,&period,&end.to_rfc3339()]).await?;
+        Ok(())
+    }
+    /// D-181, LDG-31/75: the operator bears a machine's time in a runway grace, from where the charge ended up
+    /// to `until`. One row for each grace grows with it, and the mark follows, so that nothing charges it later. The
+    /// last write states the true end, which can be a little before the last booking.
+    pub(crate) async fn bear_grace(
+        &mut self,
+        machine: &str,
+        grace: &str,
+        from: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<()> {
+        let rows = self
+            .rows(
+                "SELECT native_terms::text,meter_quarantined FROM provisiond.machines
+                 WHERE id=$1::text::uuid AND native_terms IS NOT NULL",
+                &[&machine],
+            )
+            .await?;
+        let Some(row) = rows.first().filter(|_| until > from) else {
+            return Ok(());
+        };
+        let native = pricing::outage_close_minor(&serde_json::from_str(row.get(0))?, from, until)?;
+        self.rows(
+            "INSERT INTO provisiond.operator_deficiencies(provider_account,machine_id,subject_kind,subject_id,
+                operation_id,cause,native_minor,currency,idempotency_key,absorbed_seconds,absorbed_from,absorbed_until)
+             SELECT m.provider_account,m.id,'machine',m.id,COALESCE((SELECT id FROM provisiond.operations
+                    WHERE machine_id=m.id ORDER BY created_at DESC LIMIT 1),m.id),
+                'runway_grace',$3::text::numeric,m.native_terms->'offer'->>'currency','runway_grace:'||$2,
+                ceil(extract(epoch FROM $5::text::timestamptz-$4::text::timestamptz))::bigint,
+                $4::text::timestamptz,$5::text::timestamptz
+             FROM provisiond.machines m WHERE m.id=$1::text::uuid
+             ON CONFLICT(idempotency_key) DO UPDATE SET native_minor=EXCLUDED.native_minor,
+                absorbed_seconds=EXCLUDED.absorbed_seconds,absorbed_until=EXCLUDED.absorbed_until
+             RETURNING id",
+            &[
+                &machine,
+                &grace,
+                &native.to_string(),
+                &from.to_rfc3339(),
+                &until.to_rfc3339(),
+            ],
+        )
+        .await?;
+        // LDG-72: a quarantined meter keeps its state as evidence.
+        if !row.get::<_, bool>(1) {
+            self.advance_mark(machine, &until.format("%Y-%m").to_string(), until)
+                .await?;
+        }
         Ok(())
     }
     /// STO-37: the end of the closed row that already absorbed the time at `at`, if one did.

@@ -193,6 +193,7 @@ encrypted. Nothing in the package checks this.
    ```
 
 6. Record the provider account. `~/provisiond-cluster/account.json` holds the [descriptor](hetzner.md#the-account) with both caps; begin with `"max_servers": 1`.
+   With `grace_seconds`, a machine whose paid time is over is kept for that long, switched off and at our cost, and holds its place under `max_servers`: with a cap of 1, nothing is sold in that time.
 
    ```sh
    { printf "\\set descriptor '"; tr -d '\n' < ~/provisiond-cluster/account.json; printf "'\n"
@@ -302,7 +303,7 @@ kubectl -n provisiond exec database-0 -c primary -- psql -Xq -v ON_ERROR_STOP=1 
 
 **What then happens to the rented servers: nothing, and that costs money.** They run on at the provider. Nobody meters them, deletes one whose credit is used up, or stops
 one at its traffic limit. When the engine runs again, it charges the time that passed, as far as the credit goes, and deletes what is
-due. The rest is our loss. If the service stays down for more than a few hours, delete the servers in the provider's console: the
+due, or first switches it off for its [grace](runbook.md#machines-in-a-runway-grace). The rest is our loss. If the service stays down for more than a few hours, delete the servers in the provider's console: the
 engine finds them gone and ends their meters. If the provider's token may have leaked, [replace it](provider-token.md) first.
 
 Never use `kubectl delete -k` or delete the namespace: that deletes the volumes with the books and the dumps.
@@ -711,7 +712,7 @@ For a database that is lost or damaged. When only the standby is damaged, do not
 
 8. Find [what is missing](#the-last-hour-is-missing). Only when every line of it is explained, sell again, as [Stop selling at once](#stop-selling-at-once) says.
 
-9. At least one hour later, close the incident. Until then no machine is deleted for its credit, and `recovery_incident_open` is on the status page. A refusal names what is still missing; wait and repeat.
+9. For an hour after step 7 no machine is switched off or deleted for its credit. After it, what is due goes on, also while the incident is open. Close the incident then. Until it is closed, `recovery_incident_open` is on the status page. A refusal names what is still missing; wait and repeat.
 
    ```sh
    recovery close close "$(cat ~/provisiond-cluster/incident)"
@@ -742,6 +743,7 @@ explained in the incident's record.
 | A server was ordered | The status page shows `unrecorded_provider_resource`, and the account sells nothing until it is gone. It is never attached to a customer | finds it with step 3, and deletes it with its customer |
 | A server was deleted | Two complete account passes find it gone, and its meter ends at the last proof | credits the hours that were charged twice |
 | A machine's time was charged | It is charged again from the books' last mark, and once in these books | nothing |
+| A machine's time was extended | **Nothing.** The money is in the customer's balance again, and the machine ends at its older date | tells the customer at once to extend it again: an hour after step 7 of the restore it can be switched off or deleted |
 
 Write to every customer first: each spending token is dead after a restore. The recovery credential makes a new one with `POST /v1/recovery/revoke`.
 

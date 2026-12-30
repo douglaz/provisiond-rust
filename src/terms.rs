@@ -300,6 +300,19 @@ pub fn caps(config: &Value) -> Result<Option<Caps>> {
     }))
 }
 
+/// D-181: how long this account keeps the disk of a machine whose paid runway is over. `None`: such a machine is
+/// deleted at once.
+pub fn grace_seconds(config: &Value) -> Result<Option<i64>> {
+    let stated = &config["grace_seconds"];
+    if config["kind"] != HETZNER || stated.is_null() {
+        return Ok(None);
+    }
+    let seconds = stated.as_i64().filter(|n| (1..=30 * 86_400).contains(n));
+    seconds
+        .map(Some)
+        .context("invalid Hetzner grace_seconds: 1 second to 30 days")
+}
+
 /// D-153: the part of the provider's allowance that is never sold, in percent.
 pub fn traffic_headroom_percent(config: &Value) -> Result<u64> {
     config
@@ -312,6 +325,7 @@ pub fn traffic_headroom_percent(config: &Value) -> Result<u64> {
 /// D-151: validate the deployment's settings, and give what the driver declares.
 fn hetzner_declaration(account: &str, config: &Value) -> Result<Map<String, Value>> {
     caps(config)?;
+    grace_seconds(config)?;
     traffic_headroom_percent(config)?;
     ensure!(
         !hetzner_offers(config)?.is_empty(),
