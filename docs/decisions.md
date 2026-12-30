@@ -9699,7 +9699,7 @@ the offer is sold with. Both are `null` where a driver does not state them. A cu
 - The package sets `tenant_seconds` to three days and no longer to three hours. API-34 calls “a value of several days” the sensible default. A customer who saves the recovery code and pays the next day keeps the account. The ceiling of
   API-41 stays at 64, because each signup of the package needs an invitation.
 - Evidence. PostgreSQL 18.6, Rust 1.97.1, Cargo 1.97.0, Python 3.14.7, Nix 2.35.6, Lean 4.30.0 and k3s 1.35.8+k3s1. Each command ended with exit status 0, on 2026-12-30:
-  - `bash tools/check.sh` and `python3 -B tests/postgres/suite.py --part test_hetzner_journey` at commit `2117338`. The journey reads `size` from the API's reply; the provider is the stand-in of `tools/regtest/hetzner.py`.
+  - `bash tools/check.sh` and `python3 -B tests/postgres/suite.py --part test_hetzner_journey --report FILE` at commit `2117338`, in the environment that [testing.md](testing.md) describes. The journey reads `size` from the API's reply; the provider is the stand-in of `tools/regtest/hetzner.py`.
   - `nix build --offline .#kubernetes-test` at commit `47169f6`: its 24 steps deploy the package with the three days in it. The record is `report.json` in the build's output.
 
   The raw records stay outside this repository. No test waits for the three days to pass: the expiry itself is tested with a shorter value.
