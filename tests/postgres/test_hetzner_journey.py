@@ -28,6 +28,7 @@ from w5 import snapshot
 from w6 import deletion, operation_state, operator
 from w6_extension import at, mark, usage
 from w6_rates import configure, venue_stand_in
+from w7 import reissue
 from workflow import PARAMETERS, Workflow
 
 TOKEN = 'standintoken' * 5
@@ -716,9 +717,13 @@ class HetznerJourneyTests(unittest.TestCase):
             self.assertEqual(sorted(first['unsettled_creates']), sorted([begun, untouched]))
             self.assertEqual(suspend('suspend-1'), first)
             self.assertEqual(resume('too-early', 409)['error']['details']['reason'], 'suspension_in_flight')
+            # API-58, CNF-209 (D-203): a stolen token can still be revoked, and the new one can spend no more than it.
+            stolen = tenant['spending_token']
+            reissue(w, tenant, 'suspended-token')
+            w.request('GET', '/v1/balance', tenant=stolen, status=401)
+            w.request('GET', '/v1/balance', tenant=tenant)
             refusals = [w.order(tenant, 'refused', 403), w.extend(tenant, running, 'refused', 403)['error'],
-                        w.request('POST', '/v1/deposits', {'amount_sats': 60}, tenant, 'refused-deposit', status=403)['error'],
-                        w.request('POST', '/v1/recovery/revoke', {}, tenant['recovery_credential'], 'refused-token', status=403)['error']]
+                        w.request('POST', '/v1/deposits', {'amount_sats': 60}, tenant, 'refused-deposit', status=403)['error']]
             self.assertEqual({error['kind'] for error in refusals}, {'suspended'})
 
             # The provider refuses one deletion, and the engine dies in the middle of another.

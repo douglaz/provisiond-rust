@@ -1300,11 +1300,7 @@ def credentials(w):
     w.request('GET','/v1/balance',tenant=values[0]['spending_token'],status=401)
     tenant['spending_token']=values[1]['spending_token'];w.request('GET','/v1/balance',tenant=tenant)
     h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{tenant['tenant_id']}'")
-    # D-203: a suspended tenant gets no new spending token, and the key of the refusal is free afterwards.
-    refused=http(h.ports[4],'POST','/v1/recovery/revoke',{},recovery,'suspended-recovery-key')
-    assert (refused[0],refused[1]['error']['kind'])==(403,'suspended'),refused
-    h.sql(f"UPDATE provisiond.tenants SET status='active' WHERE id='{tenant['tenant_id']}'")
-    assert reissue(w,tenant,'suspended-recovery-key')['credential_generation']==4
+    suspended=reissue(w,tenant,'suspended-recovery-key');assert suspended['credential_generation']==4
     w.request('POST','/v1/deposits',{'amount_sats':9},tenant,'pending-recovery-key',status=409)
     assert h.sql(f"SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id='{tenant['tenant_id']}' ORDER BY seq DESC LIMIT 1")==before
     assert h.sql(f"SELECT count(*) FROM provisiond.credential_replacements WHERE tenant_id='{tenant['tenant_id']}'")=='4'
@@ -1340,7 +1336,7 @@ def credentials(w):
         return [(e['outcome'],e['status'],e['error_kind']) for e in rows],rows
     revokes,_=mine('revoke')
     assert revokes==[('refused',400,'invalid_request'),('succeeded',200,None),('replayed',409,'conflict'),('succeeded',200,None),
-        ('succeeded',200,None),('refused',403,'suspended'),('succeeded',200,None),('succeeded',200,None),('replayed',409,'conflict'),('succeeded',200,None)],revokes
+        ('succeeded',200,None),('succeeded',200,None),('succeeded',200,None),('replayed',409,'conflict'),('succeeded',200,None)],revokes
     deposits,rows=mine('deposit')
     assert deposits==[('succeeded',200,None),('replayed',200,None),('replayed',410,'gone'),('replayed',409,'conflict')],deposits
     assert [(e['credential'],e['credential_generation'],e['operation_id'],e['machine_id']) for e in rows[:1]]==[('spending',1,None,None)]
@@ -1356,7 +1352,7 @@ def credentials(w):
     h.event('w7_causal_trace',scenario=w.case,customer_audit_records=len(w.events('api','customer_audit')),
         signup_record_without_identity=True,unidentified_requests_unrecorded=True,replays_recorded_replayed=True)
 
-    h.event('w7_causal_trace',scenario=w.case,authentication_before_body=True,pending_maintenance=True,suspended_replacement_refused=True,
+    h.event('w7_causal_trace',scenario=w.case,authentication_before_body=True,pending_and_suspended_maintenance=True,
         concurrent_generations=[2,3],latest_generation=4,old_token_dead=True,balance_unchanged=True,bearer_response_retained=False)
 
 def correlation_secrets(w):

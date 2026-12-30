@@ -9574,12 +9574,10 @@ machine to learn whether a server still runs. On the operator listener the view 
 showed the server missing, and `null` until then: a deletion that `succeeded`, failed or is uncertain is never taken for it. The customer's surface does not have the fields.
 The departure ends if the specification adopts the fields.
 
-### D-203. A suspended tenant gets no new spending token
+### D-203. A suspended tenant can still revoke a stolen token
 
-API-58 says that "the maintenance actions of `API-7` step 2 remain reachable, because a suspended owner must still be able to revoke a stolen credential (`API-56`, `CNF-209`)". Here
-`POST /v1/recovery/revoke` answers `403 suspended`, because it gives out a new spending token in the same step. With the tenant suspended, neither the stolen token nor a new one can spend, and the
-refusal writes nothing, so its key can be used after the suspension is lifted. The cost: a stolen token can go on reading the tenant's data and deleting its machines, which are deleted anyway.
-**The departure ends** if the owner prefers the clause, which is one line in `State::revoke`.
+`POST /v1/recovery/revoke` answers a suspended tenant as it does any other, as API-56, API-58 and CNF-209 say: “a suspended owner must still be able to revoke a stolen credential”. The new spending
+token can do no more than the old one, because every write that buys, extends or deposits is refused for the tenant and not for the token.
 
 ### D-204. Prices from the public pages, and notices in a mailbox
 

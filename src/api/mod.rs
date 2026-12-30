@@ -290,8 +290,6 @@ impl State {
             audit.stage(Stage::Replay);
             return Err(Error::conflict(Reason::IdempotencyMismatch).into());
         }
-        // D-203: a suspended tenant gets no new token, because it lets the holder spend.
-        self.tenant_status(&mut tx, id).await?;
         let replacement = auth::secret("pvd_s_")?;
         let rows = tx.rows("UPDATE provisiond.tenants SET credential_digest=$2,credential_generation=credential_generation+1,issued_credential_generation=credential_generation+1 WHERE id=$1 AND recovery_digest=$3 RETURNING credential_generation,provisiond.wire_time(transaction_timestamp())", &[&id,&wire::digest(replacement.as_bytes()),&digest]).await?;
         let row = rows.first().ok_or_else(|| {
