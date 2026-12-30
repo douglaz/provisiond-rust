@@ -23,7 +23,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "provisiond-kubernetes";
-  globalTimeout = 2400;
+  globalTimeout = 3000;
   skipTypeCheck = true;
 
   nodes.node = {
@@ -35,7 +35,7 @@ pkgs.testers.runNixOSTest {
     networking.dhcpcd.denyInterfaces = [ "veth*" "cni*" "flannel*" ];
     # Like a real node, which speaks to its own services from its main address.
     networking.defaultGateway = { address = "192.168.1.2"; interface = "eth1"; };
-    environment.systemPackages = [ pkgs.kubectl pkgs.jq pkgs.openssl pkgs.curl pkgs.rsync ];
+    environment.systemPackages = [ pkgs.kubectl pkgs.jq pkgs.openssl pkgs.curl pkgs.rsync pkgs.rrsync ];
     services.openssh.enable = true;
     environment.variables.KUBECONFIG = "/etc/rancher/k3s/k3s.yaml";
     services.k3s = {

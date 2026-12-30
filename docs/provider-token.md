@@ -12,7 +12,10 @@ For the [cluster package](kubernetes.md), in a few minutes. Use it when the toke
 
    ```sh
    export SECRETS=~/provisiond-secrets
+   (
+   set -euo pipefail
    kubectl -n provisiond create secret generic engine-credentials --from-file="$SECRETS/engine-credentials/" --dry-run=client -o yaml | kubectl replace -f -
+   )
    kubectl -n provisiond rollout restart deployment/engine
    kubectl -n provisiond rollout status deployment/engine --timeout=180s
    ```
@@ -21,10 +24,13 @@ For the [cluster package](kubernetes.md), in a few minutes. Use it when the toke
    terminal: `kubectl -n provisiond port-forward deployment/api 8081:8081`.
 
    ```sh
+   (
+   set -euo pipefail
    printf 'Authorization: Bearer %s' "$(cat "$SECRETS/api-credentials/operator-tokens_OPERATOR_TOKEN")" |
      curl -sS --fail-with-body -X POST -H @- -H 'Content-Type: application/json' -H "Idempotency-Key: token-$(date -u +%Y%m%dT%H%M%SZ)" \
        -d "{\"status\":\"healthy\",\"observed_at\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"operator_ref\":\"token\"}" \
        http://127.0.0.1:8081/v1/provider-accounts/hetzner/actions/record-status
+   )
    ```
 
 5. Delete the old token in the console, if step 1 did not.
@@ -32,7 +38,8 @@ For the [cluster package](kubernetes.md), in a few minutes. Use it when the toke
 6. Read [the status page](kubernetes.md#the-status-page): `provider_credential_refused` is gone within a minute. If it comes back, the new token is wrong.
    If it shows `cancellation_unfinished`, a deletion failed meanwhile: [retry it](runbook.md#keep-or-retry-a-delete-episode).
 
-7. After a leak, look at the project in the console, and at the page for `unrecorded_provider_resource`. A server or a key that the service did not make is somebody else's: delete it. A server that the service made and that is gone is found by the engine,
+7. After a leak, look at the project in the console, and at the page for `unrecorded_provider_resource`. A server or a key without the label `provisiond_operation` was not made by the service: it is somebody else's, so delete it.
+   A server with the label can be a customer's, for example from the hours that a restore lost. Do not delete it: [find out whose it is](kubernetes.md#the-last-hour-is-missing). A server that the service made and that is gone is found by the engine,
    which ends its meter; tell its customer.
 
 ## What happens meanwhile

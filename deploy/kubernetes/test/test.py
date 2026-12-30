@@ -68,7 +68,7 @@ def blocks(heading):
     return found
 
 
-def procedure(heading, *steps, title="", before=None, prelude="", pick=None, on=None, swap=("", "")):
+def procedure(heading, *steps, title="", before=None, prelude="", pick=None, on=None, swap=("", ""), key=False):
     """Runs the blocks on the node, or `on` the other machine as that user. `pick` is one block by its place."""
     script = ["set -euo pipefail", "export OVERLAY=~/provisiond-cluster/overlay SECRETS=~/provisiond-secrets", prelude]
     chosen = [b for b in blocks(heading) if (not steps or b[1] in steps) and (not b[0] or b[0].startswith(title))]
@@ -79,16 +79,25 @@ def procedure(heading, *steps, title="", before=None, prelude="", pick=None, on=
         script += [f"echo '== {heading}: {number}' >&2", (before or {}).get(number, ""), code.replace(*swap) if swap[0] else code]
     machine = outside if on else node
     write(machine, "/tmp/procedure.sh", "\n".join(script) + "\n")
-    return machine.succeed(f"su - {on or 'root'} -c 'bash /tmp/procedure.sh'")
+    # What a person pastes when a block asks for the key.
+    return machine.succeed(f"su - {on or 'root'} -c '{'cat vault/key |' if key else ''} bash /tmp/procedure.sh'")
 
 
 def fetch_the_copies():
     folder = procedure("The encrypted copies", pick=0).strip()
-    procedure("The encrypted copies", pick=1, on="keeper", prelude=f"NODE=root@{NODE} FOLDER={folder}")
+    # The timer's key gets the line of the document. The other key is a person's.
+    line = re.search(r"^restrict,command=.*$", open(DOCUMENTS[0]).read(), re.M)[0].replace("FOLDER", folder)
+    timer = outside.succeed("cat /home/keeper/.ssh/id_ed25519.pub").split()[1]
+    write(node, "/root/.ssh/authorized_keys", outside.succeed("cat /home/keeper/.ssh/person.pub") + line.replace("PUBLIC-HALF", timer) + "\n")
+    procedure("The encrypted copies", pick=1, on="keeper", prelude=f"NODE=root@{NODE}")
+    return folder
 
 
-def out_of_the_vault():
-    outside.succeed("su - keeper -c 'cp vault/provisiond-dump.key .'")
+def close_the_incident():
+    function = re.search(r"^recovery\(\) \(.*?^\)", next(c for _, n, c in blocks("Restore a dump") if n == 5), re.M | re.S)[0]
+    time.sleep(12)
+    procedure("Restore a dump", 9, prelude=function)
+    procedure("Stop selling at once", 0)
 
 
 def status():
@@ -267,9 +276,9 @@ def copy_of(component, name, change):
 
 def prepare():
     recipient = procedure("The key", on="keeper").strip().splitlines()[-1]
-    outside.succeed("""su - keeper -c 'mkdir vault .ssh && mv provisiond-dump.key vault/ && ssh-keygen -q -t ed25519 -N "" -f .ssh/id_ed25519 &&
-      echo StrictHostKeyChecking=accept-new > .ssh/config' """)
-    write(node, "/root/.ssh/authorized_keys", outside.succeed("cat /home/keeper/.ssh/id_ed25519.pub"))
+    outside.succeed("""su - keeper -c 'mkdir vault .ssh && grep AGE-SECRET-KEY provisiond-key/dump.key > vault/key && rm -r provisiond-key &&
+      for name in id_ed25519 person; do ssh-keygen -q -t ed25519 -N "" -f .ssh/$name; done' """)
+    write(outside, "/home/keeper/.ssh/config", f"StrictHostKeyChecking accept-new\nHost person\n  HostName {NODE}\n  User root\n  IdentityFile ~/.ssh/person\n  IdentitiesOnly yes\n")
     """What the document asks for before step 1: an overlay with this cluster's values, an account, two secrets."""
     net = "/var/lib/stand-in/net"
     rail = json.loads(outside.succeed(f"cat {net}/service/rail-lightning.json"))
@@ -445,11 +454,13 @@ def journey():
         procedure("Update", before={2: change})
         healthy()
         assert running().endswith(digest("next"))
-        procedure("Back to the previous image")
+        procedure("Back to the previous image", 1, 3, 4)
         healthy()
         assert running().endswith(digest("test"))
         node.succeed(f"grep -q {digest('test')} /root/provisiond-cluster/overlay/kustomization.yaml")
-        # A migration that the image does not know: the check refuses, before anything is stopped.
+
+    with step("an update with a migration that the previous image does not know: back through the dump of the update"):
+        procedure("Update", before={2: change})
         sql("INSERT INTO provisiond.schema_migrations SELECT (jsonb_populate_record(m,jsonb_build_object('version',m.version+1))).* "
             "FROM provisiond.schema_migrations m ORDER BY version DESC LIMIT 1")
         try:
@@ -458,8 +469,20 @@ def journey():
             node.succeed(f"{KUBECTL}wait --for=condition=failed job/schema-check --timeout=5s")
         else:
             raise AssertionError("the previous image takes a schema that it does not know")
-        finally:
-            sql("DELETE FROM provisiond.schema_migrations WHERE version=(SELECT max(version) FROM provisiond.schema_migrations)")
+        procedure("Back to the previous image", pick=1)
+        for what, at in (("deployment/api", ".spec"), ("deployment/engine", ".spec"), ("cronjob/recovery", ".spec.jobTemplate.spec"), ("cronjob/migrate", ".spec.jobTemplate.spec")):
+            found = json.loads(node.succeed(f"{KUBECTL}get {what} -o json | jq -c '[.spec.replicas, {at}.template.spec.containers[0].image]'"))
+            assert found[0] in (0, None) and found[1].endswith(digest("test")), (what, found)
+        procedure("Back to the previous image", 4)
+        procedure("Restore a dump", 1, 2, 3)
+        assert "restored:" in procedure("Back to the previous image", pick=2)
+        procedure("Restore a dump", 5, 6, 7)
+        forward()
+        tenant.update(ask("POST", "/v1/recovery/revoke", {}, tenant["recovery_credential"], "after-the-way-back"))
+        close_the_incident()
+        procedure("First deployment", 8)
+        healthy()
+        assert running().endswith(digest("test")) and machine(tenant, kept)["state"] == "running"
 
     with step("the released image: its own schema check passes, and the internal-test profile refuses a wrong configuration"):
         real = f'(.containers[0].image)="registry.test/provisiond@{digest("real")}"'
@@ -526,6 +549,11 @@ def journey():
           (.spec.template.spec.containers[0].env[]|select(.name=="DUMP_RECIPIENT").value)="age1nobody"' | kubectl create -f -""",
                      f"{KUBECTL}wait --for=condition=failed job/unsealed --timeout=60s")
         assert "dump_failed" in kinds() and kept_dumps() == before + 1
+        # Two at once wait for each other, and both are good.
+        for name in ("both-a", "both-b"):
+            node.succeed(f"{KUBECTL}create job {name} --from=cronjob/dump")
+        node.succeed(f"{KUBECTL}wait --for=condition=complete job/both-a job/both-b --timeout=120s")
+        assert "part" not in node.succeed(f"{KUBECTL}exec database-0 -c primary -- ls /dumps/files").split()
         procedure("First deployment", 8)
         healthy()
 
@@ -534,10 +562,15 @@ def journey():
             procedure("Prove that a copy opens", 1, on=where)
         procedure("Prove that a copy opens", 2)
         forward()
-        fetch_the_copies()
-        outside.succeed(f"su - keeper -c 'scp -q root@{NODE}:books-node.txt .'")
-        out_of_the_vault()
-        assert "the copy has the same books" in procedure("Prove that a copy opens", 4, on="keeper")
+        folder = fetch_the_copies()
+        # The timer's key reads that folder and does nothing else.
+        for wanted in (f"ssh root@{NODE} id", f"rsync vault/key root@{NODE}:planted", f"scp vault/key root@{NODE}:{folder}/planted",
+                       f"rsync root@{NODE}:/etc/hostname stolen", f"rsync root@{NODE}:../../../etc/hostname stolen", f"scp root@{NODE}:/etc/hostname stolen"):
+            outside.fail(f"su - keeper -c '{wanted}'")
+        outside.fail("test -e /home/keeper/stolen")
+        node.fail(f"test -e {folder}/planted || test -e /root/planted")
+        outside.succeed("su - keeper -c 'scp -q person:books-node.txt .'")
+        assert "the copy has the same books" in procedure("Prove that a copy opens", 4, on="keeper", key=True)
         entry["books"] = outside.succeed("grep -E '^(ledger|balances|deposits|machines)[|]' /home/keeper/books-copy.txt").split()
         procedure("Prove that a copy opens", 5, on="keeper")
         healthy()
@@ -558,6 +591,7 @@ def journey():
         credited(tenant, after)
         lost = sql(f"SELECT payment_hash FROM provisiond.deposits WHERE id='{after['id']}'")
         orphan = done(tenant, order(tenant, "orphan"))
+        owner = sql(f"SELECT tenant_id FROM provisiond.operations WHERE id='{orphan['id']}'")
         # Once from the volume `dumps`, and then, as if that volume were gone too, from the copy on the other machine.
         restored = lambda out: next(line for line in out.splitlines() if line.startswith("restored:"))
         # While the database runs, nothing is moved.
@@ -566,8 +600,17 @@ def journey():
         assert "a server still uses these files" in node.succeed(f"{KUBECTL}logs job/set-aside-early")
         entry["restored"] = restored(procedure("Restore a dump", 1, 2, 3, 4))
         procedure("Restore a dump", 1, 2, 3)
-        out_of_the_vault()
-        assert restored(procedure("From an encrypted copy", on="keeper", prelude=f"NODE=root@{NODE}")) == entry["restored"]
+        # A restore whose stream stalls: nothing else restores or opens the login beside it, and it leaves nothing when its stream breaks.
+        inside = f"{KUBECTL}exec -i database-0 -c primary --"
+        node.succeed(f"systemd-run --unit=stalled -E KUBECONFIG=$KUBECONFIG -E PATH=$PATH bash -c "
+                     f"'({inside} bash -c \"cat /dumps/files/*.dump | head -c 20000\" < /dev/null; sleep 600) | {inside} provisiond-db restore -'")
+        node.wait_until_succeeds(f"{inside} flock -n /data/primary/restore.lock true < /dev/null; test $? = 1", timeout=30)
+        for other in ("restore /dumps/files/$(ls /dumps/files | tail -1)", "app-on"):
+            assert "a restore still runs" in node.fail(f"{inside} bash -c 'provisiond-db {other}' < /dev/null 2>&1")
+        node.succeed("systemctl stop stalled")
+        node.wait_until_succeeds(f"{inside} flock -n /data/primary/restore.lock true < /dev/null", timeout=60)
+        assert sql("SELECT count(*) FROM pg_tables WHERE schemaname='provisiond'") == "0"
+        assert restored(procedure("From an encrypted copy", on="keeper", prelude="NODE=person", key=True)) == entry["restored"]
         # Somebody starts the engine too early: it cannot log in to the restored books, and `app-on` does not help. It
         # stays on, and works once the incident is recorded.
         touched = lambda: (sql("SELECT generation FROM provisiond.startup_generation"), len(cloud()["requests"]))
@@ -597,16 +640,17 @@ def journey():
         servers = lambda: procedure("The last hour is missing", 3, swap=("https://api.hetzner.cloud", f"http://{OUTSIDE}:4010")).splitlines()
         found = servers()
         known = sql(f"SELECT external_id FROM provisiond.machines WHERE id='{kept}'")
-        assert len(found) == 1 and " orphan" in found[0] and found[0].split()[0] != known, found
+        assert len(found) == 1 and found[0].split()[1] == orphan["id"] and found[0].split()[0] != known, found
+        # Whose they are is in the files that were set aside.
+        whose = [line.split("|")[:3] for line in procedure("The last hour is missing", 4, swap=(
+            "OPERATIONS-AND-PAYMENT-HASHES", f"{orphan['id']} {lost}")).splitlines()]
+        assert sorted(whose) == [["deposit", after["id"], owner], ["operation", orphan["id"], owner]], whose
         in_the_console("servers/" + found[0].split()[0])
         assert servers() == []
         for key in cloud()["ssh_keys"]:
             in_the_console(f"ssh_keys/{key['id']}")
-        function = re.search(r"^recovery\(\) \{.*?^\}", next(c for _, n, c in blocks("Restore a dump") if n == 5), re.M | re.S)[0]
         until(lambda: "unrecorded_provider_resource" not in kinds(), 60, "a project without unknown servers")
-        time.sleep(10)
-        procedure("Restore a dump", 9, prelude=function)
-        procedure("Stop selling at once", 0)
+        close_the_incident()
         procedure("First deployment", 8)
         healthy()
 

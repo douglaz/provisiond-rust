@@ -20,10 +20,18 @@ hold() { # FOLDER
   exec 9>"$1/lock"
   flock -w 30 9 || fail "another program uses the files in $1"
 }
+one_restore() { # and no `app-on` beside it
+  exec 8>$primary/restore.lock
+  flock -n 8 || fail 'a restore still runs on this database: let it end, or end it by deleting the pod database-0'
+}
+one_publisher() { # scheduled or by hand, a dump and a pruning never share a file
+  exec 7>/dumps/lock
+  flock -w 240 7 || fail 'another dump or pruning did not end in four minutes'
+}
 # A volume with something in it that is no finished database is never written over.
 unused() { # FOLDER
   rm -rf "$1/new"
-  [ -z "$(ls -A -I 'aside-*' -I lock "$1")" ] || fail "$1 holds files and no database: look at them before anything else"
+  [ -z "$(ls -A -I 'aside-*' -I '*lock' "$1")" ] || fail "$1 holds files and no database: look at them before anything else"
 }
 
 newest() { # FOLDER NUMBER: the names sort by time, and only the newest dumps stay
@@ -37,8 +45,15 @@ primary) # the server that the components use
     unused $primary
     initdb -D $primary/new -U administrator --auth=reject --no-locale --encoding=UTF8 --data-checksums
     # The standby logs in before there is one commit, so its role cannot wait for a commit.
-    printf "CREATE ROLE replicator LOGIN REPLICATION PASSWORD '%s';\n" "$(secret replicator-password)" |
-      postgres --single -D $primary/new postgres >/dev/null
+    # SEC-3: as in postgresql.conf, an error here never writes the statement with the password to the log.
+    alone() {
+      postgres --single -c log_statement=none -c log_min_error_statement=panic -c log_parameter_max_length=0 \
+        -c log_parameter_max_length_on_error=0 -D $primary/new postgres
+    }
+    printf "CREATE ROLE replicator LOGIN REPLICATION PASSWORD '%s';\n" "$(secret replicator-password)" | alone >/dev/null
+    # An error does not end this kind of server, so the role is looked at before the folder gets its name.
+    echo "SELECT 'made' FROM pg_roles WHERE rolname='replicator' AND rolcanlogin AND rolreplication" | alone |
+      grep '= "made"' >/dev/null || fail 'the role of the standby was not made'
     mv $primary/new $primary/pgdata
   fi
   server $primary/pgdata 5432 '*'
@@ -90,6 +105,7 @@ app-off) # STO-13: no migration while the application can log in
   psql -Xq -v ON_ERROR_STOP=1 -c 'ALTER ROLE app NOLOGIN'
   ;;
 app-on) # STO-54: on restored books, only after `recovery establish` has recorded an incident that is newer than the restore
+  one_restore
   psql -Xq -v ON_ERROR_STOP=1 <<'SQL'
 DO $$
 DECLARE restored timestamptz := (SELECT shobj_description(oid,'pg_authid') FROM pg_roles WHERE rolname='app');
@@ -104,6 +120,7 @@ SQL
   ;;
 dump) # one dump, checked after it is written; the state of the dumps is one small file for the status page
   cd /dumps
+  one_publisher
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   name=provisiond-$(date -u -d "$now" +%Y%m%dT%H%M%SZ).dump
   # The hours as cron has them, `*/1`: the schedule and the page's limit for a late dump come from this one setting.
@@ -133,6 +150,7 @@ dump) # one dump, checked after it is written; the state of the dumps is one sma
   pg_dump -d "host=$DUMP_HOST user=dumper dbname=postgres passfile=/tmp/password" -Fc -f files/part || bad 'pg_dump ended with an error'
   pg_restore --list files/part >/tmp/list || bad 'pg_restore cannot read it'
   grep -q 'TABLE DATA provisiond ledger_entries ' /tmp/list || bad 'the ledger is not in it'
+  pg_restore -f /dev/null files/part || bad 'its data cannot be read to the end'
   size=$(stat -c %s files/part)
   [ "$size" -ge "$DUMP_FLOOR_BYTES" ] || bad "it has $size bytes, below the floor of $DUMP_FLOOR_BYTES"
   sync files/part
@@ -151,10 +169,12 @@ dump) # one dump, checked after it is written; the state of the dumps is one sma
   printf '{"event":"dump_complete","file":"%s","bytes":%s}\n' "$name" "$size"
   ;;
 prune) # NUMBER: keep the newest dumps of that number and delete the older ones
+  one_publisher
   newest /dumps/files "$2"
   ls /dumps/files
   ;;
 restore) # FILE, or - for standard input: one dump into a database that has no table of the service yet
+  one_restore
   file=("${2-}")
   if [ "${2-}" = - ]; then file=(); else [ -r "${2-}" ] || fail 'name one file below /dumps/files'; fi
   found=$(psql -XAtq -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_tables WHERE schemaname='provisiond'")

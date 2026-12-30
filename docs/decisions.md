@@ -9562,7 +9562,7 @@ This package has neither.
   accepts the risk in writing. The same holds for the cluster's store of Secrets.
 - **One of each.** `Recreate` ends the old pod before an update starts the new one. When a person deletes a pod, Kubernetes starts its successor while the old one
   still stops, for at most five seconds. The lifetime lock (OPS-47) decides that case: the new engine waits up to 20 seconds for it.
-- **One program at a time on a volume.** Each database server holds a file lock on its volume, and `set-aside` moves nothing without both locks. The kernel ends a lock with its process, so none stays after a crash, as `postmaster.pid` does.
+- **One program at a time on a volume.** Each database server holds a file lock on its volume, and `set-aside` moves nothing without both locks. In the same way there is one restore at a time and no `app-on` beside it, and one dump or pruning at a time. The kernel ends a lock with its process, so none stays after a crash, as `postmaster.pid` does.
 - **Restored books are closed until the incident is recorded (STO-54).** `restore` takes the login from the role `app` and notes the time, and `app-on` gives it back only when an incident newer than that is in the books. So an API or an engine that something starts
   too early cannot log in. The `recovery` job uses the login of `migrator`, which works at that time. That role owns the tables, so the job could do more than before; the program runs fixed statements, and never the one write that only the owner may do (an attestation).
 - **Argo CD.** The namespace and the volume claims tell it never to prune or delete them. Its application has [no automatic sync and no finalizer](kubernetes.md#if-argo-cd-applies-the-package), from its first day on. Automatic sync works against every procedure that stops something, and to switch it off for each
@@ -9605,7 +9605,7 @@ settlement or cancellation". The API now also ends it when LND has said "not fou
 
 - Only time between two such answers that are at most a minute apart counts. While the node or the API is down, the count stands still. Any other answer starts it again. So does a restart of the API, because the count is in memory:
   the release then comes later, never earlier, and needs no new column.
-- A node that is restored late, or that runs with the wrong data for a while, therefore loses no payment.
+- An outage of the node stops the count and does not start it again. So a node that comes back with older data can lose the watch of a paid invoice before its own data is back. The payment is not lost: the alarm stays, and it is credited when it is found.
 - `lightning_invoice_not_found` is raised at the first such answer, and `lightning_invoice_released` at the release. The second stays until a person has looked and removes it. A payment that is
   found later is [credited by the usual path](lightning.md#an-invoice-that-the-node-forgot).
 - **The replay of a recovery** (D-175) passes over an invoice that LND does not know, with the first alarm, and no longer keeps the API down for it. STO-54(3) requires that "both rails are replayed": every answer that the node can give is applied before the first request, and the open deposit is
