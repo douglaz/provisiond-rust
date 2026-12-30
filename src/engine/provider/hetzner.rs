@@ -198,7 +198,9 @@ impl Server {
             "correlator": self.labelled(), "present": true, "state": state, "name": self.name,
             "region": self.location.name, "public_ips": ips,
             "provider_restricted": self.addresses().any(|address| address.blocked),
-            "traffic_bytes": self.outgoing_traffic, "traffic_allowance_bytes": self.included_traffic,
+            "traffic_bytes": self.outgoing_traffic,
+            // A new server says 0 for some seconds, before the provider knows its allowance.
+            "traffic_allowance_bytes": self.included_traffic.filter(|bytes| *bytes > 0),
         })
     }
 }
