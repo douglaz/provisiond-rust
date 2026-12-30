@@ -9698,3 +9698,5 @@ the offer is sold with. Both are `null` where a driver does not state them. A cu
   read them out of `name`, which is the operator's text. It is `null` from a driver that does not state it, and so is each number that the provider leaves out. LNVPS offers have `null`.
 - The package sets `tenant_seconds` to three days and no longer to three hours. API-34 calls “a value of several days” the sensible default. A customer who saves the recovery code and pays the next day keeps the account. The ceiling of
   API-41 stays at 64, because each signup of the package needs an invitation.
+- Evidence, with the versions that `flake.lock` pins: `bash tools/check.sh` and the journey `test_hetzner_journey`, which reads `size` from a real offer reply, ended with exit status 0. So did `nix build .#kubernetes-test`, which
+  deploys the package with the three days in it. No test waits for the three days to pass: the expiry itself is tested with a shorter value.

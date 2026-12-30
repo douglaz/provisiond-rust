@@ -709,7 +709,7 @@ def journey():
         node.succeed("(" + KUBECTL + "get configmap,deployment,statefulset,cronjob,job,pod,event -o yaml; for pod in $(" + KUBECTL
                      + "get pod -o name); do " + KUBECTL + "logs --all-containers $pod; done) > /root/everything")
         # The checks of the two servers name a user that may connect: a refused one fills the log.
-        node.fail("grep -F no pg_hba.conf entry /root/everything")
+        node.fail("grep -F 'no pg_hba.conf entry' /root/everything")
         for path in node.succeed("find /root/provisiond-secrets -type f ! -name database-url").split():
             node.fail(f"grep -qF -f {path} /root/everything")
         for secret in (tenant["spending_token"], tenant["recovery_credential"]):
