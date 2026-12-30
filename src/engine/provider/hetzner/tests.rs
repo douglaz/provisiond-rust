@@ -71,7 +71,7 @@ fn only_a_priced_type_in_stock_is_offered() {
         call_bound: Duration::from_secs(1),
         budget: Mutex::new(None),
         observer: Box::new(|_| ()),
-        foreign: Box::new(|| ()),
+        foreign: Box::new(|_| ()),
     };
     let terms = |kind: &Value, pricing: &Value| {
         let kind = serde_json::from_value(kind.clone()).unwrap();
@@ -125,7 +125,7 @@ async fn a_client_that_only_reads_sends_no_change() {
         call_bound: Duration::from_secs(1),
         budget: Mutex::new(None),
         observer: Box::new(|_| panic!("a request was sent")),
-        foreign: Box::new(|| ()),
+        foreign: Box::new(|_| ()),
     };
     for method in ["POST", "DELETE", "PUT", "get"] {
         let deadline = Instant::now() + Duration::from_secs(1);

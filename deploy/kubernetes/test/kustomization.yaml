@@ -1,0 +1,43 @@
+# For the test alone: the way to the stand-ins, and times that a test can wait for. No other file names it.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources: [network.yaml]
+configMapGenerator:
+  - name: common
+    behavior: merge
+    literals:
+      - PROVISIOND_PROFILE=local-simulator
+      - PROVISIOND_TEST_CONTROL=/control
+  - name: recovery
+    behavior: merge
+    literals:
+      - PROVISIOND_RECOVERY_INTERVAL_SECONDS=5
+  - name: control
+    literals: ["venues=http://127.0.0.1:4011"]
+patches:
+  # The test build speaks to a stand-in on its own loopback interface and to nothing else.
+  - target: {kind: Deployment, name: engine}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/initContainers/0
+        value: &forward
+          name: provider
+          image: test.local/socat:local
+          restartPolicy: Always
+          command: [/bin/socat, "TCP-LISTEN:4010,bind=127.0.0.1,fork,reuseaddr", "TCP:192.168.1.2:4010"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      - op: add
+        path: /spec/template/spec/initContainers/0
+        value:
+          <<: *forward
+          name: venues
+          command: [/bin/socat, "TCP-LISTEN:4011,bind=127.0.0.1,fork,reuseaddr", "TCP:192.168.1.2:4011"]
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: control, configMap: {name: control, items: [{key: venues, path: rates/venues}]}}
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: control, mountPath: /control, readOnly: true}

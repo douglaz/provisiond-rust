@@ -151,7 +151,9 @@ impl Engine {
                         .rows(
                             "WITH current AS (SELECT DISTINCT ON (name,subject) name,subject,details
                                 FROM jsonb_to_recordset($1::text::jsonb) AS c(name text,subject text,details jsonb)),
+                             -- D-194: the API records a released invoice, and a person ends that alarm.
                              cleared AS (DELETE FROM provisiond.alarm_episodes e WHERE e.alerted_at IS NOT NULL
+                                AND e.name<>'lightning_invoice_released'
                                 AND (e.name<>'subject_skipped' OR e.details ? 'ended')
                                 AND NOT EXISTS (SELECT 1 FROM current c WHERE c.name=e.name AND c.subject=e.subject)),
                              raised AS (INSERT INTO provisiond.alarm_episodes AS e(name,subject,details)

@@ -1,5 +1,6 @@
 //! Bounded HTTP transport for loopback services and the LNVPS provider.
 pub mod grpc;
+pub mod status;
 
 use crate::address::Address;
 use anyhow::{Context, Result, ensure};

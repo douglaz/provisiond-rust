@@ -14,6 +14,7 @@ mod operator;
 mod pacing;
 mod routes;
 mod selection;
+mod status;
 mod suspension;
 use crate::{
     engine::{CreateRequest, DeleteRequest, Enqueue, EpisodeAction, Queue},
@@ -1323,8 +1324,14 @@ impl State {
 }
 
 pub async fn serve(store: Store, trace: Trace) -> Result<()> {
-    store.compatible_schema().await?;
     let store = Arc::new(store);
+    status::beside(store.clone(), run(store, trace)).await
+}
+pub fn raise_test_alarm(seconds: Option<String>) -> Result<()> {
+    status::raise_test_alarm(seconds)
+}
+async fn run(store: Arc<Store>, trace: Trace) -> Result<()> {
+    store.compatible_schema().await?;
     // STO-55, OVR-17: each periodic component checks out from the checkouts the store sets
     // aside for it, never from the requests' share; a store without them refuses to serve.
     let (read, write) = store.pool_sizes();
@@ -1404,6 +1411,13 @@ pub async fn serve(store: Store, trace: Trace) -> Result<()> {
     }
     let descriptors=store.value("SELECT COALESCE(jsonb_object_agg(account,descriptor),'{}'::jsonb)::text FROM provisiond.provider_accounts",&[]).await?;
     let descriptors = descriptors.as_object().context("catalog")?;
+    if crate::entry::internal_test()? {
+        crate::entry::internal_test_accounts(descriptors.iter())?;
+        ensure!(
+            rail.real_money() && enrolment == invitations::Mode::Invitation,
+            "PROVISIOND_PROFILE=internal-test needs invitations and the Lightning rail on bitcoin"
+        );
+    }
     // OVR-10c, CNF-173: the engine alone receives a provider credential. One that a deployment also
     // gives this process, in its environment or its credentials directory, stops the start.
     let delivered = crate::environment::credentials_directory();

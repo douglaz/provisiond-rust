@@ -3,6 +3,7 @@ use provisiond::{
     alarm,
     engine::{Engine, ListingRefresh, ListingSchedule, RateFeed},
     entry,
+    http::status,
     store::{Process, startup_milliseconds},
 };
 use std::{sync::Arc, time::Duration};
@@ -34,6 +35,9 @@ async fn main() {
         // OVR-19, OPS-51 (D-94): the profile's offer-listing refresh interval is validated with
         // the rest of the profile before the startup lock, the generation advance or any claim.
         let settings = provisiond::engine::local_engine_settings()?;
+        // D-193: reachable from here on, so the wait for the startup lock is no restart.
+        let listener = status::listen().await?;
+        tokio::spawn(status::serve(listener, || async { status::engine_page() }));
         provisiond_guard_ffi::ensure_started()?;
         entry::continue_pre_lock(&store, trace).await?;
         let engine = Engine::start(
@@ -171,6 +175,7 @@ async fn resolve_operations(
             engine.observe_lock().await?;
             return Err(error);
         }
+        status::round_completed();
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }

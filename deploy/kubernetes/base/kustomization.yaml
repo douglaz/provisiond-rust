@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Every value of a cluster is in ../overlay/kustomization.yaml. This folder does not work alone.
+resources:
+  - namespace.yaml
+  - database.yaml
+  - api.yaml
+  - engine.yaml
+  - jobs.yaml
+  - network.yaml
+configMapGenerator:
+  - name: common
+    literals:
+      - PROVISIOND_PROFILE=internal-test
+      - CREDENTIALS_DIRECTORY=/credentials
+      - PROVISIOND_LOCAL_PARAMETERS=/etc/provisiond/parameters.json
+      - PROVISIOND_STATUS_LISTEN=0.0.0.0:9090
+      # The standby, as the primary sees it from inside their one pod.
+      - PROVISIOND_STANDBY_NAME=provisiond_sync
+      - PROVISIOND_STANDBY_ROLE=replicator
+      - PROVISIOND_STANDBY_ADDRESS=127.0.0.1
+  - name: recovery
+    literals:
+      - PROVISIOND_COMPONENTS_STOPPED=yes
+      # The same number as `rederivation_seconds` in the parameters.
+      - PROVISIOND_RECOVERY_INTERVAL_SECONDS=3600
+      - PROVISIOND_RECOVERY_DERIVATION_GAP=10000

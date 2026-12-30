@@ -82,6 +82,43 @@ pub fn pool_sizes(
     )
 }
 
+/// D-192: whether this is the internal test with real servers and real money. There is no third profile.
+/// A build with test hooks speaks to stand-ins, so it never runs under this name.
+pub fn internal_test() -> Result<bool> {
+    match env::var("PROVISIOND_PROFILE").as_deref() {
+        Ok("local-simulator") => Ok(false),
+        Ok("internal-test") => {
+            ensure!(
+                !cfg!(feature = "store-test-hooks"),
+                "a build with test hooks refuses PROVISIOND_PROFILE=internal-test"
+            );
+            Ok(true)
+        }
+        _ => anyhow::bail!(
+            "pre-conformance prototype requires PROVISIOND_PROFILE=local-simulator or internal-test"
+        ),
+    }
+}
+
+/// D-152, D-192: every configured account is one of the real provider's and states both caps.
+pub fn internal_test_accounts<'a>(
+    descriptors: impl Iterator<Item = (&'a String, &'a serde_json::Value)>,
+) -> Result<()> {
+    let mut accounts = 0;
+    for (account, descriptor) in descriptors {
+        ensure!(
+            crate::terms::caps(descriptor)?.is_some(),
+            "PROVISIOND_PROFILE=internal-test refuses provider account {account}: only a Hetzner Cloud account with both caps"
+        );
+        accounts += 1;
+    }
+    ensure!(
+        accounts > 0,
+        "PROVISIOND_PROFILE=internal-test needs a provider account"
+    );
+    Ok(())
+}
+
 /// No deployment defaults are selected by the prototype. This named profile uses
 /// D-6's provisional local fixture settings and cannot contact external providers.
 /// For a process that runs no periodic component (migrate, recovery, test tools): one read
@@ -115,10 +152,7 @@ fn local_store_sized(
     read: PoolSize,
     write: PoolSize,
 ) -> Result<Store> {
-    ensure!(
-        env::var("PROVISIOND_PROFILE").as_deref() == Ok("local-simulator"),
-        "pre-conformance prototype requires PROVISIOND_PROFILE=local-simulator"
-    );
+    internal_test()?;
     let connection = database_url()?
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid database connection configuration"))?;
@@ -293,6 +327,25 @@ mod tests {
             pool_sizes(2, 2, &reader),
             (PoolSize::new(2, 1), PoolSize::new(2, 0))
         );
+    }
+
+    /// D-192: the internal test runs with the real provider and its two caps, or not at all.
+    #[test]
+    fn the_internal_test_takes_only_capped_accounts_of_the_real_provider() {
+        use serde_json::json;
+        let accepted = |accounts: serde_json::Value| {
+            internal_test_accounts(accounts.as_object().unwrap().iter()).is_ok()
+        };
+        let real = json!({"kind":"hetzner_cloud","max_servers":3,"max_month_cents":5000});
+        assert!(accepted(json!({"a":real})));
+        assert!(!accepted(json!({})));
+        assert!(!accepted(json!({"a":real,"b":{"kind":"simulator"}})));
+        assert!(!accepted(
+            json!({"a":{"kind":"hetzner_cloud","max_servers":3}})
+        ));
+        assert!(!accepted(
+            json!({"a":{"kind":"hetzner_cloud","max_month_cents":5000}})
+        ));
     }
 
     /// SEC-3, pvr-w6nq: the database address credential is named, never repeated, and decides

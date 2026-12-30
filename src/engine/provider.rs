@@ -194,7 +194,11 @@ pub(in crate::engine) fn refusal_alarm(component: &str, account: &str) {
 }
 
 /// D-151: the provider accepts the credential, and it is one of another project.
-fn project_alarm(account: &str) {
+fn project_alarm(account: &str, unproven: bool) {
+    if !unproven {
+        return crate::alarm::over("provider_project_unproven", account);
+    }
+    crate::alarm::open("provider_project_unproven", account);
     crate::alarm::named_alarm(
         "engine",
         "provider_project_unproven",
@@ -244,7 +248,7 @@ impl Driver {
                         json!({"event":"hetzner_request","account":account,"request":request}),
                     );
                 },
-                move || project_alarm(&owner),
+                move |unproven| project_alarm(&owner, unproven),
             )?))
         } else {
             Self::Simulator(Client::configured()?)

@@ -871,6 +871,7 @@ fn passed_over(
             .collect::<Vec<_>>()
             .join(": "),
     };
+    provisiond::alarm::open("subject_skipped", &digest);
     provisiond::alarm::named_alarm(
         "api",
         "subject_skipped",

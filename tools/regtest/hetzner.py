@@ -102,7 +102,7 @@ class Cloud:
         `ignores_shutdown` (its system does not react to a shutdown): {server: bool};
         `included_traffic`: {server: bytes}; `prices`: {type: [net of an hour, net of a month]}, in all its places;
         `keep_addresses`: a server's addresses outlive it; `elsewhere`: the token is one of another project, which is empty;
-        `currency`: what the account is billed in, USD or EUR;
+        `currency`: what the account is billed in, USD or EUR; `token`: the one that is accepted from now on;
         `refuse_token`, `delete_seconds`, `boot_seconds`, `budget`;
         `faults`: requests to spoil, each {method, path (its start), kind, times}, where kind is `lose` (do it, then
         close without a reply), `hold` (do it, wait for `release`, then close without a reply, or answer if
@@ -119,7 +119,7 @@ class Cloud:
         if change.pop('release', False):
             self.released.set()
         for name, value in change.items():
-            assert name in ('currency', 'refuse_token', 'keep_addresses', 'elsewhere', 'delete_seconds', 'boot_seconds', 'budget'), name
+            assert name in ('currency', 'token', 'refuse_token', 'keep_addresses', 'elsewhere', 'delete_seconds', 'boot_seconds', 'budget'), name
             setattr(self, name, value)
 
     def inspect(self):

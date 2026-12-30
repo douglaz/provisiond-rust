@@ -6,7 +6,7 @@ use crate::{pricing, terms};
 pub(in crate::engine) async fn read(descriptor: &Value) -> anyhow::Result<Vec<Value>> {
     use anyhow::Context as _;
     let caps = terms::caps(descriptor)?.context("account without caps")?;
-    let client = Client::<false>::configured(descriptor, |_| (), || ())?;
+    let client = Client::<false>::configured(descriptor, |_| (), |_| ())?;
     let until = || Instant::now() + client.read_bound;
     let (types, pricing) = client.catalogue(until()).await.map_err(told)?;
     let images: Vec<Image> = client

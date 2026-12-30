@@ -40,6 +40,11 @@ impl Status {
         self.permission_denied
     }
 
+    /// LND knows no invoice with this payment hash. An older LND answers with another code.
+    pub fn not_found(&self) -> bool {
+        self.code == 5
+    }
+
     pub fn unavailable(&self) -> bool {
         matches!(self.code, 4 | 14) || self.starting
     }

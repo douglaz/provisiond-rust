@@ -227,6 +227,20 @@ be complete each time.
 | It states no transfer limit for a plan without one | The offer is hidden until the operator declares the bound in the account's descriptor |
 | It does not use the customer's hostname: the guest is called `VM1` | Not shown to the customer as a difference (`pvr-zyu5`) |
 
+## The cluster package
+
+```sh
+nix build .#kubernetes-test --print-build-logs && cat result/report.json
+```
+
+It starts two virtual machines without any other network: a single-node k3s with the images of `deploy/kubernetes/`, and a machine with the regtest
+Lightning network, the provider's stand-in and the customers. It runs the command blocks of [the document](kubernetes.md) and of [the page on the token](provider-token.md) as they are written, from the first
+deployment to a restore, with a journey of a customer between them. `report.json` has each step with its result and time. It needs `/dev/kvm`, 8 GiB of memory and
+about 20 minutes. The service in it is the build with the test hooks, and the profile is `local-simulator`. The released image only
+shows there that it starts, reads the database and refuses a wrong configuration.
+
+A block with the mark `sh` in that document is executed by this test, and one with the mark `text` is not.
+
 ## Iteration check
 
 Run `tools/iteration.sh` and `tools/postgres.sh` detached against the exact candidate. Both

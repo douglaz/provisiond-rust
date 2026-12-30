@@ -1,0 +1,227 @@
+# The dump runs by itself. The three others are suspended for ever: an operator starts one with
+# `kubectl create job NAME --from=cronjob/…`, as docs/kubernetes.md says.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: dump
+  labels: {app.kubernetes.io/component: dump}
+spec:
+  # The dump of 03:00 starts by 03:04 and ends or fails by 03:14, and the volumes leave the host at 03:30.
+  # The overlay sets the hours. */1 is each hour.
+  schedule: "0 */1 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 240
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 600
+      backoffLimit: 2
+      template:
+        metadata:
+          labels: {app.kubernetes.io/component: dump}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10002
+            runAsGroup: 10002
+            fsGroup: 10002
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: dump
+              image: provisiond-database
+              command: [/bin/provisiond-db, dump]
+              env:
+                - {name: CREDENTIALS_DIRECTORY, value: /credentials}
+                - {name: DUMP_HOST, value: database}
+                # An empty ledger with all its tables is above it, and a dump without them is below.
+                - {name: DUMP_FLOOR_BYTES, value: "100000"}
+                # A week of one each hour, and two days of the encrypted ones.
+                - {name: DUMP_KEEP, value: "168"}
+                - {name: ENCRYPTED_KEEP, value: "48"}
+                - {name: DUMP_HOURS, value: from-the-overlay}
+                - {name: DUMP_RECIPIENT, value: from-the-overlay}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 50m, memory: 256Mi}
+                limits: {cpu: "1", memory: 256Mi}
+              volumeMounts:
+                - {name: dumps, mountPath: /dumps}
+                - {name: dumps-encrypted, mountPath: /encrypted}
+                - {name: tmp, mountPath: /tmp}
+                - {name: password, mountPath: /credentials, readOnly: true}
+          volumes:
+            - {name: dumps, persistentVolumeClaim: {claimName: dumps}}
+            - {name: dumps-encrypted, persistentVolumeClaim: {claimName: dumps-encrypted}}
+            - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
+            - name: password
+              secret:
+                secretName: database-passwords
+                defaultMode: 0440
+                items: [{key: dumper-password, path: dumper-password}]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: migrate
+  labels: {app.kubernetes.io/component: migrate}
+spec:
+  schedule: "0 0 1 1 *"
+  suspend: true
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels: {app.kubernetes.io/component: migrate}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          shareProcessNamespace: true
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile: {type: RuntimeDefault}
+          initContainers:
+            # A pod's network policy can be a moment behind its start, and after a restart the database comes last.
+            - name: wait
+              image: provisiond-database
+              command: [/bin/provisiond-db, wait]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 10m, memory: 64Mi}
+                limits: {cpu: 200m, memory: 64Mi}
+          containers:
+            - name: migrate
+              image: provisiond
+              command: [/bin/migrate]
+              envFrom: [{configMapRef: {name: common}}]
+              env: [{name: PROVISIOND_APPLICATION_ROLES, value: app}]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 50m, memory: 256Mi}
+                limits: {cpu: "1", memory: 256Mi}
+              volumeMounts: [{name: credentials, mountPath: /credentials, readOnly: true}]
+          volumes:
+            - name: credentials
+              secret: {secretName: migrate-credentials, defaultMode: 0440}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: recovery
+  labels: {app.kubernetes.io/component: recovery}
+spec:
+  schedule: "0 0 1 1 *"
+  suspend: true
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels: {app.kubernetes.io/component: recovery}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          shareProcessNamespace: true
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile: {type: RuntimeDefault}
+          initContainers:
+            # A pod's network policy can be a moment behind its start, and after a restart the database comes last.
+            - name: wait
+              image: provisiond-database
+              command: [/bin/provisiond-db, wait]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 10m, memory: 64Mi}
+                limits: {cpu: 200m, memory: 64Mi}
+          containers:
+            - name: recovery
+              image: provisiond
+              command: [/bin/recovery]
+              args: [report]
+              envFrom: [{configMapRef: {name: common}}, {configMapRef: {name: recovery}}]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 50m, memory: 256Mi}
+                limits: {cpu: "1", memory: 256Mi}
+              volumeMounts:
+                - {name: credentials, mountPath: /credentials, readOnly: true}
+                - {name: parameters, mountPath: /etc/provisiond, readOnly: true}
+          volumes:
+            - {name: parameters, configMap: {name: parameters}}
+            - name: credentials
+              # The migrator's login: after a restore the application's own stays closed until this job has established the incident.
+              secret: {secretName: migrate-credentials, defaultMode: 0440}
+---
+# Moves the files of both servers to a folder beside them, so that a restore starts empty and deletes nothing.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: set-aside
+  labels: {app.kubernetes.io/component: set-aside}
+spec:
+  schedule: "0 0 1 1 *"
+  suspend: true
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels: {app.kubernetes.io/component: set-aside}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10002
+            runAsGroup: 10002
+            fsGroup: 10002
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: set-aside
+              image: provisiond-database
+              command: [/bin/provisiond-db, set-aside]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {cpu: "1", memory: 64Mi}
+              volumeMounts:
+                - {name: primary, mountPath: /data/primary}
+                - {name: standby, mountPath: /data/standby}
+          volumes:
+            - {name: primary, persistentVolumeClaim: {claimName: primary-database-0}}
+            - {name: standby, persistentVolumeClaim: {claimName: standby-database-0}}

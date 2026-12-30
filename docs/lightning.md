@@ -15,8 +15,8 @@ Set exactly one rail. `PROVISIOND_RAIL_LIGHTNING` names a JSON file with these f
 Provisiond uses TLS and HTTP/2 directly. Bitcoind and LND's REST listener are unnecessary for this
 rail. Keep the LND invoice database, including cancelled invoices, through node restarts. Leave
 `gc-canceled-invoices-on-startup` and `gc-canceled-invoices-on-the-fly` off. Preserve the configured
-node identity and invoice history when moving the service. An invoice unknown to LND remains
-unresolved and consumes a watch slot.
+node identity and invoice history when moving the service. An invoice unknown to LND keeps its
+watch slot until [24 hours after its expiry](#an-invoice-that-the-node-forgot).
 
 ## Macaroon and startup
 
@@ -53,8 +53,8 @@ retries the entire check once per minute. Deposit minting resumes only after the
 Run one funding API replica for this profile. It looks up at most 32 unresolved invoices in a batch,
 starting batches at least three seconds apart. Pending tenants share at most 16 of those slots.
 Each gRPC call has a two-second deadline and a 256 KiB reply limit. Outstanding invoices count
-against the cap even after expiry and across restarts. A slot is freed when LND confirms finality
-and PostgreSQL acknowledges the result.
+against the cap even after expiry and across restarts. A slot is freed when LND confirms finality,
+or has not known the invoice for 24 hours after its expiry, and PostgreSQL acknowledges the result.
 A lost `AddInvoice` reply leaves an invoice that nobody was shown. It expires on LND.
 
 Set `channel_balance_treatment` in the local parameters to enable solvency checks. The shared rail
@@ -72,37 +72,42 @@ settlements are credited.
 | `lightning_rail_refused` | Identity, TLS, credential or RPC contract checks failed. Correct the named check. Restart if the API configuration or credential file changed |
 | `lightning_invoice_reply_too_large` | One invoice exceeds the reply cap. Look up the named deposit with the node administrator. Other invoices continue to be credited |
 | `lightning_watch_pending` | At least one invoice observation or credit failed. Compare known deposit IDs with LND privately and verify the store and invoice history. A failed lookup stays unresolved |
+| `lightning_invoice_not_found` | LND does not know the invoice of the deposit in `details.deposit`. Check at once that the node runs with its own, current data. The alarm ends with any other answer, or with the release |
+| `lightning_invoice_released` | LND has not known the invoice for 24 hours after its expiry, and it is no longer watched. [Look for a payment](#an-invoice-that-the-node-forgot), and then delete the alarm. Nothing else ends it |
 | `holdings_unavailable`, `solvency_check_stale` | The balance observation or counted verdict expired. Check LND and PostgreSQL |
 | `payables_headroom_shortfall` | Counted holdings fell below the required cover. Confirm the allocated cap and liabilities before restoring cover |
 | `deposit_address_range_low` | The dual-rail regtest wallet has used at least 70% of its configured range. Import a wider range and update `watch_range_end` together |
 
-## Release a slot for a forgotten invoice
+## An invoice that the node forgot
 
-Find the deposit ID and payment hash in the store. Use the authoritative LND invoice history to
-check that the invoice ended cancelled and unpaid. If LND has forgotten the invoice, use retained
-history from before it was removed. Keep the slot unresolved when the evidence is ambiguous. If
-the invoice was paid, reconcile the payment under the recovery procedure.
+LND can lose an invoice: its data was restored from an older copy, or somebody deleted the invoice. The API raises `lightning_invoice_not_found`
+with the deposit. **Check at once that the node runs with its own, current data.** With the right data back, the answer changes and nothing was lost.
 
-After the invoice expires and its unpaid cancellation is established, stop the API for maintenance.
-Use the checked primary and designated standby, and bind both the deposit ID and payment hash
-as SQL parameters. This update releases only the matching unpaid slot.
+If LND says "not found" without another answer for 24 hours after the invoice's expiry, the API stops asking and frees the slot. Time in which
+the node or the API is down does not count, and a restart of the API starts the 24 hours again ([D-194](decisions.md#d-194-an-invoice-that-the-lightning-node-forgot)). The API then raises `lightning_invoice_released`, which stays until a person ends it:
 
-```sql
-BEGIN;
-SET LOCAL synchronous_commit = 'remote_apply';
-UPDATE provisiond.deposits AS d
-SET lightning_final = true
-WHERE d.id = :'deposit_id'::uuid
-  AND d.payment_hash = :'payment_hash'
-  AND d.lightning_only
-  AND NOT d.lightning_final
-  AND d.expires_at < statement_timestamp()
-  AND NOT EXISTS (SELECT FROM provisiond.payments AS p WHERE p.deposit_id = d.id)
-RETURNING d.id;
-```
+1. Take the payment hash of the deposit, and look for it in the node's own history and in its backups. The deposit's identifier is in the alarm line, and in the database:
 
-Commit only if exactly the intended ID was returned. Keep the evidence with the maintenance
-record and start the API.
+   ```sql
+   SELECT d.id, d.payment_hash, d.amount_sats, d.expires_at FROM provisiond.alarm_episodes a
+   JOIN provisiond.deposits d ON d.id::text = a.subject WHERE a.name = 'lightning_invoice_released';
+   ```
+
+2. **If the running node knows the invoice again,** watch it again. The API asks about it within seconds, and credits a settled one once. An unpaid one ends by itself.
+
+   ```sql
+   UPDATE provisiond.deposits SET lightning_final = false
+   WHERE id = :'deposit_id'::uuid AND lightning_only AND lightning_final
+     AND NOT EXISTS (SELECT FROM provisiond.payments p WHERE p.deposit_id = :'deposit_id'::uuid);
+   ```
+
+3. **If only a backup shows a payment,** the running node cannot prove it, and the service credits nothing by itself. Keep the record with its preimage, and settle it with the customer
+   as in [After a restore](#after-a-restore).
+4. End the alarm:
+
+   ```sql
+   DELETE FROM provisiond.alarm_episodes WHERE name = 'lightning_invoice_released' AND subject = :'deposit_id';
+   ```
 
 ## After a restore
 

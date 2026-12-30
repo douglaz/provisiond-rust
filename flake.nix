@@ -10,6 +10,12 @@
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in {
+      # The images of deploy/kubernetes/, and its test in a virtual machine (docs/kubernetes.md).
+      packages.x86_64-linux =
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          images = import ./deploy/kubernetes/images.nix { inherit pkgs; };
+        in images // { kubernetes-test = import ./deploy/kubernetes/test { inherit pkgs images; }; };
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [

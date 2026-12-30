@@ -285,6 +285,7 @@ impl Nodes {
         if index * 10 >= (self.watch_range_end + 1) * 7
             && !self.range_alarm.swap(true, Ordering::Relaxed)
         {
+            provisiond::alarm::open("deposit_address_range_low", "");
             provisiond::alarm::named_alarm(
                 "api",
                 "deposit_address_range_low",

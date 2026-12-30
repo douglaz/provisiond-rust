@@ -37,7 +37,7 @@ EDGES = {
     # LDG-58/61: public prices, read without a credential. The engine names the venues and never `http`.
     'venues': {'core', 'http', 'ledger', 'venues'},
     'store': {'core', 'terms', 'store'},
-    'entry': {'core', 'store', 'entry'}, 'ledger': {'core', 'store', 'ledger'},
+    'entry': {'core', 'terms', 'store', 'entry'}, 'ledger': {'core', 'store', 'ledger'},
     'provider': {'core', 'terms', 'http', 'store', 'provider'},
     'engine': {'core', 'terms', 'store', 'entry', 'ledger', 'engine', 'provider', 'venues'},
     'api': {'core', 'terms', 'http', 'store', 'entry', 'ledger', 'engine', 'api'},
@@ -80,7 +80,7 @@ CORE_NUMBERS = {
                    100, 1000, 10_000, 1_000_000},   # cents, millisatoshis, basis points, satoshis for a cent
     'wire.rs': {0, 1, 2, 15, 200, 400, 401, 402, 403, 404, 409, 410, 422, 429, 500, 501, 502, 503,
                 8, 16, 50, 64, 128, 253, 256, 16_384, 1_048_576, 2**53-1}}  # statuses, field lengths, page sizes
-CORE_CONSTANTS = {'MARK', 'BTC_SCALE', 'SAFE_INTEGER', 'ALL', 'PARSES', 'REDACTED', 'CREDENTIAL_STEM', 'CREDENTIAL_HEX',
+CORE_CONSTANTS = {'MARK', 'OPEN', 'BTC_SCALE', 'SAFE_INTEGER', 'ALL', 'PARSES', 'REDACTED', 'CREDENTIAL_STEM', 'CREDENTIAL_HEX',
                   'CREDENTIAL_PIECE'}
 CONTROL = re.compile(r'(?:^|;)\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK(?!\s+TO\b)|END|PREPARE\s+TRANSACTION)\b\s*'
                      r'(?:;|$|READ|WORK|TRANSACTION|ISOLATION|/\*)')

@@ -11,6 +11,14 @@ use provisiond::{
 use std::{sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() {
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some("--test-alarm") {
+        if let Err(error) = api::raise_test_alarm(arguments.next()) {
+            eprintln!("provisiond api: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // D-119: one trace writer thread prints every event this process traces.
     let mut process = Process::new(Arc::new(|event| println!("{event}")));
     let trace = process.trace();

@@ -1,4 +1,33 @@
-//! OVR-18/19: the alarm lines every component writes to stderr.
+//! OVR-18/19: the alarm lines every component writes to stderr, and the ones that are open (D-193).
+use chrono::{DateTime, Utc};
+use std::{collections::BTreeMap, sync::Mutex};
+
+/// D-193: the conditions this process alarmed that are not over, by kind and subject. Conditions that
+/// the store records (`alarm_episodes`, account status, quarantines) are read there instead.
+static OPEN: Mutex<BTreeMap<(&'static str, String), DateTime<Utc>>> = Mutex::new(BTreeMap::new());
+
+pub fn open(kind: &'static str, subject: &str) {
+    let mut open = OPEN.lock().expect("open alarms");
+    open.entry((kind, subject.to_owned()))
+        .or_insert_with(Utc::now);
+}
+
+pub fn over(kind: &'static str, subject: &str) {
+    let mut open = OPEN.lock().expect("open alarms");
+    open.remove(&(kind, subject.to_owned()));
+}
+
+/// Each kind once, with how many are open and since when the oldest is. No subject leaves here.
+pub fn open_kinds() -> serde_json::Value {
+    let mut kinds: BTreeMap<&str, Vec<DateTime<Utc>>> = BTreeMap::new();
+    for ((kind, _), since) in OPEN.lock().expect("open alarms").iter() {
+        kinds.entry(kind).or_default().push(*since);
+    }
+    let kinds = kinds.into_iter().map(|(kind, since)| {
+        serde_json::json!({"kind":kind,"count":since.len(),"oldest":since.iter().min()})
+    });
+    kinds.collect()
+}
 
 /// OVR-18/19, STO-55: stderr is retained by the supervisor journal. Runtime
 /// checkout failure streaks alarm at 2000 ms; fatal component exits alarm at once.

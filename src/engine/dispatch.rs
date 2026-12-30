@@ -16,6 +16,10 @@ pub struct Dispatcher {
 impl Dispatcher {
     pub async fn load(engine: &Arc<Engine>) -> Result<Self> {
         let v = engine.configuration().await?;
+        if crate::entry::internal_test()? {
+            let accounts = v.as_object().context("configured descriptors")?;
+            crate::entry::internal_test_accounts(accounts.iter())?;
+        }
         let mut catalog = BTreeMap::new();
         let mut drivers = BTreeMap::new();
         let mut shared: BTreeMap<String, Vec<String>> = BTreeMap::new();

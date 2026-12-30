@@ -1,0 +1,123 @@
+# Everything that is different in each cluster, and nothing else. Copy this folder to a private place, replace
+# every value that says REPLACE, and apply the copy. docs/kubernetes.md goes through it line by line.
+# No secret belongs in this file: the Secrets are made by hand, once.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: provisiond
+resources:
+  - ../base
+components:
+  # The public entrance, at the go-live step and not before: it makes the host name public.
+  # - ../ingress
+
+# Always by digest: a tag can change under a running service. Both digests come from the build.
+images:
+  - name: provisiond
+    newName: REPLACE.example/provisiond
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: provisiond-database
+    newName: REPLACE.example/provisiond-database
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+configMapGenerator:
+  - name: common
+    behavior: merge
+    literals:
+      # The pod range of the node (`kubectl get node -o jsonpath='{.items[0].spec.podCIDR}'`). Traefik's address
+      # changes inside it, and the network policy `api` lets nobody else of this range reach the API.
+      - PROVISIOND_TRUSTED_PROXIES=REPLACE-10.42.0.0/24
+  - name: cluster
+    options:
+      annotations: {config.kubernetes.io/local-config: "true"}
+    literals:
+      - host=REPLACE.example.org
+      - issuer=REPLACE-cluster-issuer
+      # The node's own address in the pod range: the first one of it. Only it reads the status page.
+      - node=REPLACE-10.42.0.1/32
+      # The hours at which a dump is made, as cron writes them: */1 is each hour. One must be at 03:00 UTC, before the
+      # nightly copy of the volumes. The status page takes its limit for a late dump from here too.
+      - dump-hours=*/1
+      # The public half of the key for the encrypted dumps, from `age-keygen -y`. The private half is on no machine.
+      - dump-recipient=REPLACE-age1
+  - name: api-files
+    literals:
+      - operator-authority.json=[{"principal":"operator","token_env":"OPERATOR_TOKEN","admin":true}]
+      - |-
+        rail-lightning.json={
+          "network": "bitcoin",
+          "address": "REPLACE-lnd.lightning.svc.cluster.local:10009",
+          "tls_server_name": "REPLACE-a-name-in-the-certificate",
+          "certificate_file": "/etc/provisiond-api/lnd.cert",
+          "node_key": "REPLACE-66-hex-digits",
+          "holdings_cap_sats": 500000,
+          "invoice_expiry_seconds": 900
+        }
+      # The node's certificate is public. Its macaroon is a Secret.
+      - |-
+        lnd.cert=REPLACE with the PEM text of the node's tls.cert
+  - name: parameters
+    literals:
+      # Browsers call the API directly, and about ten customers can share one address (a mobile network). Each
+      # reads every 3 to 5 seconds while a deposit or an order is open: hence 600 reads and 120 writes a minute.
+      # The rates are those of docs/rate-feed-proposal.md, for an account billed in USD. `reference` is what a euro costs in
+      # dollars on the day of the deployment: look at it once a month, because sales stop when the market leaves its band.
+      - |-
+        parameters.json={
+          "rate_interval_ms": 60000, "read_limit": 600, "write_limit": 120,
+          "activation_sats": 10000, "lightning_floor_sats": 1, "onchain_floor_sats": 330, "confirmation_depth": 2,
+          "deposit_seconds": 3600, "finality_seconds": 600, "tenant_seconds": 10800, "pending_limit": 64,
+          "admission_delay_ms": 500, "admission_validity_seconds": 60, "admission_capacity": 256,
+          "source_concurrency": 4,
+          "ceiling_seconds": 86400, "created_limit": 10, "destroyed_limit": 20, "spend_limit": 500000,
+          "operator_resolution_limit": 20, "operator_retry_limit": 20, "operator_keep_limit": 20, "operator_suspension_limit": 20,
+          "operator_account_status_limit": 20, "operator_billing_limit": 20,
+          "retention_seconds": 604800, "receipt_seconds": 604800,
+          "listing_age_seconds": 3600, "listing_refresh_seconds": 1800,
+          "account_sweep_seconds": 60, "rederivation_seconds": 3600,
+          "channel_balance_treatment": "exclude_encumbered", "solvency_check_age_seconds": 120,
+          "rates": {
+            "sources": ["kraken", "bitvavo", "binance"],
+            "staleness_seconds": 300, "deviation_band_bps": 200, "cadence_seconds": 60,
+            "usd_per_eur": {"reference": "1.06", "band_bps": 500, "staleness_seconds": 300},
+            "currencies": {"USD": {"window_seconds": 900, "quorum": 3, "minor_scale": 2, "haircut_bps": 100}}
+          }
+        }
+
+patches:
+  # Where the Lightning node is: its namespace, a label of its pod, and its gRPC port.
+  - target: {kind: NetworkPolicy, name: api-to-lightning}
+    patch: |-
+      - op: replace
+        path: /spec/egress
+        value:
+          - to:
+              - namespaceSelector:
+                  matchLabels: {kubernetes.io/metadata.name: REPLACE-lightning}
+                podSelector:
+                  matchLabels: {app: REPLACE-lnd}
+            ports: [{port: 10009}]
+
+replacements:
+  - source: {kind: ConfigMap, name: cluster, fieldPath: data.dump-hours}
+    targets:
+      - select: {kind: CronJob, name: dump}
+        fieldPaths: [spec.schedule]
+        options: {delimiter: " ", index: 1}
+      - select: {kind: CronJob, name: dump}
+        fieldPaths: ["spec.jobTemplate.spec.template.spec.containers.[name=dump].env.[name=DUMP_HOURS].value"]
+  - source: {kind: ConfigMap, name: cluster, fieldPath: data.dump-recipient}
+    targets:
+      - select: {kind: CronJob, name: dump}
+        fieldPaths: ["spec.jobTemplate.spec.template.spec.containers.[name=dump].env.[name=DUMP_RECIPIENT].value"]
+  - source: {kind: ConfigMap, name: cluster, fieldPath: data.node}
+    targets:
+      - select: {kind: NetworkPolicy, name: api}
+        fieldPaths: [spec.ingress.1.from.0.ipBlock.cidr]
+  - source: {kind: ConfigMap, name: cluster, fieldPath: data.host}
+    targets:
+      - select: {kind: Ingress, name: api}
+        fieldPaths: [spec.rules.0.host, spec.tls.0.hosts.0]
+  - source: {kind: ConfigMap, name: cluster, fieldPath: data.issuer}
+    targets:
+      - select: {kind: Ingress, name: api}
+        fieldPaths: ["metadata.annotations.[cert-manager.io/cluster-issuer]"]
