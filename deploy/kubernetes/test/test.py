@@ -70,7 +70,8 @@ def blocks(heading):
 
 def procedure(heading, *steps, title="", before=None, prelude="", pick=None, on=None, swap=("", ""), key=False):
     """Runs the blocks on the node, or `on` the other machine as that user. `pick` is one block by its place."""
-    script = ["set -euo pipefail", "export OVERLAY=~/provisiond-cluster/overlay SECRETS=~/provisiond-secrets", prelude]
+    shell = "" if on else "{\n" + blocks("The shell of every procedure")[0][2] + "\n} >&2"
+    script = ["set -euo pipefail", shell, "export OVERLAY=~/provisiond-cluster/overlay SECRETS=~/provisiond-secrets", prelude]
     chosen = [b for b in blocks(heading) if (not steps or b[1] in steps) and (not b[0] or b[0].startswith(title))]
     chosen = blocks(heading)[pick:pick + 1] if pick is not None else chosen
     assert chosen, (heading, steps, title)
@@ -290,7 +291,7 @@ def prepare():
         f"newName: REPLACE.example/provisiond-database\n    digest: {zero}":
             f"newName: registry.test/provisiond-database\n    digest: {digest('database')}",
         "REPLACE-10.42.0.0/24": "10.42.0.0/24", "REPLACE-10.42.0.1/32": "10.42.0.1/32",
-        "host=REPLACE.example.org": "host=" + HOST, "REPLACE-cluster-issuer": "test",
+        "host=REPLACE.example.org": "host=" + HOST, "REPLACE-cluster-issuer": "test", "REPLACE-traefik": "traefik",
         "REPLACE-lnd.lightning.svc.cluster.local:10009": OUTSIDE + ":10001",
         "REPLACE-a-name-in-the-certificate": rail["tls_server_name"], "REPLACE-66-hex-digits": rail["node_key"],
         "REPLACE with the PEM text of the node's tls.cert": certificate,
@@ -304,8 +305,14 @@ def prepare():
     }.items():
         assert text.count(old) == 1, (old, text.count(old))
         text = text.replace(old, new)
+    # No such Secret is made: the images are on the node already.
+    text = text.replace("REPLACE-registry", "registry")
     node.succeed(f"cp -r {PACKAGE} /root/provisiond-cluster && chmod -R u+w /root/provisiond-cluster")
     write(node, "/root/provisiond-cluster/overlay/kustomization.yaml", text)
+    node.succeed("install -D -m 600 /etc/rancher/k3s/k3s.yaml /root/.kube/provisiond")
+    shell = blocks("The shell of every procedure")[0][2]
+    node.fail(shell)
+    node.succeed("kubectl --kubeconfig /root/.kube/provisiond config rename-context default provisiond", shell)
     write(node, "/root/provisiond-cluster/account.json",
           json.dumps(hetzner.account("http://127.0.0.1:4010", "hetzner", max_servers=1, grace_seconds=259200), indent=1))
     secrets = "/root/provisiond-secrets"
@@ -406,6 +413,7 @@ def journey():
         # No pod has a token for the cluster's API, and no service account of the namespace could read a Secret with one.
         pods = json.loads(node.succeed(f"{KUBECTL}get pod -o json"))["items"]
         for item in pods:
+            assert item["spec"]["imagePullSecrets"] == [dict(name="registry")], item
             assert item["spec"]["automountServiceAccountToken"] is False and "serviceAccountToken" not in json.dumps(item["spec"]["volumes"]), item
         node.fail(f"{KUBECTL}exec database-0 -c primary -- ls /var/run/secrets")
         for account in node.succeed(KUBECTL + "get serviceaccount -o jsonpath='{.items[*].metadata.name}'").split():

@@ -1,6 +1,6 @@
 # Replace the provider's token
 
-For the [cluster package](kubernetes.md), in a few minutes. Use it when the token may be known to somebody else, when the status page shows `provider_credential_refused`, or as a routine.
+For the [cluster package](kubernetes.md), in a few minutes. Begin with [the shell of every procedure](kubernetes.md#the-shell-of-every-procedure), so that no other cluster gets the token. Use it when the token may be known to somebody else, when the status page shows `provider_credential_refused`, or as a routine.
 
 ## Replace the token
 
