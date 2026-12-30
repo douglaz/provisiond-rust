@@ -611,7 +611,7 @@ def journey():
         inside = f"{KUBECTL}exec -i database-0 -c primary --"
         node.succeed(f"systemd-run --unit=stalled -E KUBECONFIG=$KUBECONFIG -E PATH=$PATH bash -c "
                      f"'({inside} bash -c \"cat /dumps/files/*.dump | head -c 20000\" < /dev/null; sleep 600) | {inside} provisiond-db restore -'")
-        node.wait_until_succeeds(f"{inside} flock -n /data/primary/restore.lock true < /dev/null; test $? = 1", timeout=30)
+        node.wait_until_fails(f"{inside} flock -n /data/primary/restore.lock true < /dev/null", timeout=30)
         for other in ("restore /dumps/files/$(ls /dumps/files | tail -1)", "app-on"):
             assert "a restore still runs" in node.fail(f"{inside} bash -c 'provisiond-db {other}' < /dev/null 2>&1")
         node.succeed("systemctl stop stalled")
@@ -689,7 +689,7 @@ def journey():
         for secret in (tenant["spending_token"], tenant["recovery_credential"]):
             node.fail(f"grep -qF {secret} /root/everything")
         # The key that opens the copies never came near the node.
-        key = outside.succeed("grep AGE-SECRET-KEY /home/keeper/vault/provisiond-dump.key").strip()
+        key = outside.succeed("cat /home/keeper/vault/key").strip()
         node.fail(f"grep -rqF {key} /root /tmp /etc/rancher /var/lib/rancher/k3s/storage /var/lib/rancher/k3s/server")
 
 
