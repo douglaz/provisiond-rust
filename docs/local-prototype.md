@@ -88,8 +88,8 @@ from the balance reserved for that machine. `runway_until` in the machine view s
 reservation lasts at the current rate, less what the cancellation itself needs. The engine works it out
 again when the rate changes: no live machine's date is older than `rederivation_seconds`.
 
-**When that date passes, the machine is cancelled and its disk is destroyed.** There is no grace
-period and no warning. The cancellation is an ordinary delete operation with `requested_by` `system`
+**When that date passes, the machine is cancelled and its disk is destroyed**, without a warning. Only a Hetzner
+Cloud account can state [a runway grace](hetzner.md#when-the-paid-time-is-over) before that. The cancellation is an ordinary delete operation with `requested_by` `system`
 and `system_reason` `exhausted`, visible in the operation list. If the machine turns out to be funded when
 that operation runs, as after an extension, it settles `succeeded` with
 `{"no_mutation_required": true}`, the machine stays and `runway_until` is worked out again.
