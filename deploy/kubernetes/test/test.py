@@ -373,8 +373,8 @@ def journey():
         until(lambda: not cloud()["servers"] and not cloud()["primary_ips"], 60, "an empty project")
 
     with step("a test alarm is raised, and clears by itself"):
-        command = next(code for _, _, code in blocks("The status page") if "--test-alarm 60" in code)
-        node.succeed(command.replace("60", "8"))
+        command = next(code for _, _, code in blocks("The status page") if "--test-alarm 360" in code)
+        node.succeed(command.replace("360", "8"))
         until(lambda: "test_alarm" in kinds(), 7, "the test alarm")
         healthy(30)
 

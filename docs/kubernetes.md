@@ -135,10 +135,10 @@ kubectl -n provisiond logs deployment/api | grep '"event":"alarm"' || true
 kubectl -n provisiond logs deployment/engine | grep '"event":"alarm"' || true
 ```
 
-One command raises a test alarm for a number of seconds, and it clears by itself. Use it to see that a person gets it:
+One command raises a test alarm for a number of seconds, and it clears by itself. Use it to see that a person gets it. Six minutes are longer than the interval of any reader above, so it cannot miss it:
 
 ```sh
-kubectl -n provisiond exec deployment/api -- /bin/api --test-alarm 60
+kubectl -n provisiond exec deployment/api -- /bin/api --test-alarm 360
 ```
 
 ## Build the images
