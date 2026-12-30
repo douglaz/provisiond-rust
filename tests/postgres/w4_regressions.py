@@ -172,6 +172,8 @@ def unauthenticated(w):
         w.h.event('unauthenticated_pacing_observed',credential_kind='missing' if token is None else 'recovery' if token==t['recovery_credential'] else 'invalid',statuses=codes)
         assert codes==[401,401,429],'unauthenticated requests must be source limited'
         for i in range(3):assert http(w.h.ports[4],'OPTIONS','/v1/machines')[0]==200
+        # WIR-4a: the exemption only applies to a locally answered preflight.
+        assert http(w.h.ports[4],'OPTIONS','/unserved')[0]==429
         assert http(w.h.ports[4],'POST','/v1/machines',token='fresh-invalid-token',key='unauth-rate-test',raw=b'{')[0]==429
         assert http(w.h.ports[4],'GET','/v1/provider-accounts')[0]==404
         assert http(w.h.ports[4],'GET','/v1/balance',token='bad-read')[0]==401 # read/write separate
@@ -329,7 +331,9 @@ def settlement(w):
         # The machine's reserve is spent as it is bought. Its meter and its cancellation wait until the repeat is read.
         later=[w.control/name for name in ('hold-meter','hold-resolution-sweep')]
         for pause in later:pause.touch()
-        hold=w.control/'hold-step-9';hold.touch();w.start_engine()
+        hold=w.control/'hold-step-9';hold.touch()
+        # PRV-13b: with one worker, an unrelated operation cannot take the settlement gate.
+        w.start_engine({'PROVISIOND_WORKERS':'1'})
         eventually(lambda:any(e.get('operation')==op and e.get('step')==9 for e in w.events('engine','dispatch_step_held')))
         w.h.sql(f"UPDATE provisiond.commitments SET reserved_sats={remaining},version=version+1 WHERE operation_id='{op}'")
         if current_rate:

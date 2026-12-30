@@ -9293,7 +9293,7 @@ deleted since 2026-05-01. The `datacenter` property of a server was removed on 2
   the same. No live test exists. What ADR-0039 item 2 describes is built, and the offer is sold before the test.
 - **What is done.** The offer declares the provider's allowance less a headroom, by default half of it (`traffic_headroom_percent`). The engine reads the
   counter of every machine in each account pass (`account_sweep_seconds`). At the bound it opens a cancellation of its own,
-  `traffic_allowance`, which waits for no runway and no rate. The worker reads the counter again directly before it fences the deletion. Below the bound, or without
+  `traffic_allowance`, which waits for no runway and no rate. The worker reads the counter again directly before it fences a system-initiated deletion. Below the bound, or without
   an answer, it deletes nothing, and the next account pass decides. The listing says before purchase that the machine is deleted at the limit.
 - **How much can pass between two reads.** The provider publishes no port speed. At an assumed 10 Gbit/s, 60 seconds are 75 GB. That costs nothing
   while the other half is unused, and about €0.08 after it, at about €1 a TB. In the EU the other half is 10 TB, which lasts 2.2 hours at that speed. A counter that

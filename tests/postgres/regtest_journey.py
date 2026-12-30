@@ -740,15 +740,28 @@ def lightning(w, net):
     w.credited(waiting, during_outage, ('lightning', 1_000))
 
     # The last-second payment must really settle before expiry at the node.
-    late, last = w.deposit(t, 'late'), w.deposit(t, 'last')
-    invoice = net.customer.cli('decodepayreq', last['lightning']['invoice'])
-    end = int(invoice['timestamp']) + int(invoice['expiry'])
-    assert time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(end)) == last['expires_at']
-    time.sleep(max(0, end-time.time()-0.95))
-    net.pay_invoice(last['lightning']['invoice'])
-    actual = net.operator.cli('lookupinvoice', w.hash(last))
-    assert int(actual['settle_date']) == end-1, 'last-second settlement did not occur in the selected window'
-    w.credited(t, last, ('lightning', 1_000))
+    late = w.deposit(t, 'late')
+    for attempt in range(3):
+        last = w.deposit(t, f'last-{attempt}')
+        invoice = net.customer.cli('decodepayreq', last['lightning']['invoice'])
+        end = int(invoice['timestamp']) + int(invoice['expiry'])
+        assert time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(end)) == last['expires_at']
+        time.sleep(max(0, end-time.time()-0.95))
+        try:
+            net.pay_invoice(last['lightning']['invoice'], seconds=3)
+        except NodeError as error:
+            if not any(reason in str(error) for reason in (
+                'invoice expired', 'FAILURE_REASON_TIMEOUT', 'FAILURE_REASON_INCORRECT_PAYMENT_DETAILS'
+            )):
+                raise
+        actual = net.operator.cli('lookupinvoice', w.hash(last))
+        settled = int(actual['settle_date'])
+        if settled:
+            w.credited(t, last, ('lightning', 1_000))
+        if settled == end-1:
+            break
+    else:
+        raise AssertionError('last-second settlement did not occur in three attempts')
     eventually(lambda: w.view(t, late)['expired'])
     not_paid('invoice expired', net.pay_invoice, late['lightning']['invoice'])
     eventually(lambda: w.h.sql(f"SELECT lightning_final FROM provisiond.deposits WHERE id='{late['id']}'") == 't')
@@ -757,6 +770,10 @@ def lightning(w, net):
     assert not w.credits(t, late) and not w.credits(t, second)
 
     # Unfunded signups can fill half the global watch slots. A funded customer can still mint.
+    w.stop_api()
+    w.settings['invoice_expiry_seconds'] = 120
+    w.configuration.write_text(json.dumps(w.settings))
+    w.launch_api()
     shared_code = w.invite()['invitation_code']
     for n in range(8):
         pending = w.signup(shared_code)

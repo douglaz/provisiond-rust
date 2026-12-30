@@ -270,9 +270,32 @@ python3 tools/regtest/lab.py --dir run/lab --provider hetzner --lightning-only
 ```
 
 Wait for `ready`. The customer API is `http://localhost:25490`, and the lab runs until Ctrl-C.
-[Create an invitation](invitations.md) at the printed operator listener. Send its code in the
-[enrolment request](client-funding.md#enrolment), then pay the deposit's Lightning invoice. Once
-the balance is credited, order a machine.
+[Create an invitation](invitations.md) at the printed operator listener and set the shell variable
+`invitation` to its code. Save the enrolment reply in a private file. The reply holds both customer
+credentials. Pay the deposit and check the balance before ordering a machine.
+
+```sh
+api=http://localhost:25490
+post() (
+  path=$1
+  body=$2
+  shift 2
+  curl -fsS -X POST "$api$path" -H 'Content-Type: application/json' -d "$body" "$@"
+)
+get() { curl -fsS "$api$1" -H "Authorization: Bearer $token" | python3 -m json.tool; }
+field() { python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+
+umask 077
+admission=$(post /v1/enrol/token '{}' | field admission_token)
+post /v1/enrol "$(printf '{"admission_token":"%s","invitation_code":"%s"}' "$admission" "$invitation")" > run/lab/customer.json
+token=$(field spending_token < run/lab/customer.json)
+invoice=$(post /v1/deposits '{"amount_sats":50000}' -H "Authorization: Bearer $token" \
+  -H 'Idempotency-Key: first-deposit' | field lightning | grep -o 'lnbcrt[a-z0-9]*')
+python3 tools/regtest/network.py --dir run/lab/network pay-invoice "$invoice"
+get /v1/balance
+```
+
+After the balance is credited, order a machine.
 
 ```sh
 get /v1/providers/hetzner/offers

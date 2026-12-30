@@ -1617,6 +1617,12 @@ async fn connection(
     let (mut r, len) = tokio::time::timeout_at(deadline, http::read_head(&mut reader)).await??;
     let path = r.target.split('?').next().unwrap_or(&r.target);
     let act = routes::act(&r.method, path, Listener::Customer).map(|(act, _, _)| act);
+    let hidden = routes::hidden(&r.method, path);
+    // WIR-4a: the source budget exempts only the customer preflight answered here.
+    let preflight = !operator
+        && !hidden
+        && r.method == "OPTIONS"
+        && (path == "/v1" || path.starts_with("/v1/"));
     let source = if operator {
         Ok(entrance::group(peer.ip()))
     } else {
@@ -1624,10 +1630,7 @@ async fn connection(
     };
     let prepared = async {
         let ip = *source.as_ref().map_err(|_| Error::field("/source"))?;
-        if operator
-            || (!routes::hidden(&r.method, path)
-                && act != Some(Act::Token)
-                && r.method != "OPTIONS")
+        if !preflight && (operator || r.method == "OPTIONS" || (!hidden && act != Some(Act::Token)))
         {
             state.source_rate(ip, r.method != "GET", operator)?;
         }
@@ -1698,19 +1701,13 @@ async fn connection(
         ("Vary".into(), "Origin".into()),
         ("Cache-Control".into(), "no-store".into()),
     ];
-    let hidden = routes::hidden(&r.method, r.target.split('?').next().unwrap_or(&r.target));
     // SEC-32/33/34 (D-83): the customer request's audit context. Only `handle` fills it; it is
     // read and printed below, here only, so every customer route reaches the same record.
     let audit = Audit::new(&r.method, r.target.split('?').next().unwrap_or(&r.target));
     if operator || hidden {
         headers.retain(|(k, _)| k == "X-Correlation-Id" || k == "Cache-Control");
     }
-    let (status, body) = if prepared.is_ok()
-        && !operator
-        && !hidden
-        && r.method == "OPTIONS"
-        && r.target.starts_with("/v1")
-    {
+    let (status, body) = if prepared.is_ok() && preflight {
         headers.extend([
             (
                 "Access-Control-Allow-Methods".into(),
