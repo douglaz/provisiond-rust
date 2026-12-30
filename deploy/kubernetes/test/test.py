@@ -89,7 +89,7 @@ def fetch_the_copies():
     line = re.search(r"^restrict,command=.*$", open(DOCUMENTS[0]).read(), re.M)[0].replace("FOLDER", folder)
     timer = outside.succeed("cat /home/keeper/.ssh/id_ed25519.pub").split()[1]
     write(node, "/root/.ssh/authorized_keys", outside.succeed("cat /home/keeper/.ssh/person.pub") + line.replace("PUBLIC-HALF", timer) + "\n")
-    procedure("The encrypted copies", pick=1, on="keeper", prelude=f"NODE=root@{NODE}")
+    procedure("The encrypted copies", pick=1, on="keeper", prelude=f"TIMER=root@{NODE}")
     return folder
 
 
@@ -569,7 +569,7 @@ def journey():
             outside.fail(f"su - keeper -c '{wanted}'")
         outside.fail("test -e /home/keeper/stolen")
         node.fail(f"test -e {folder}/planted || test -e /root/planted")
-        outside.succeed("su - keeper -c 'scp -q person:books-node.txt .'")
+        outside.succeed("su - keeper -c 'scp -q person:books-node.txt person:dump-node.txt .'")
         assert "the copy has the same books" in procedure("Prove that a copy opens", 4, on="keeper", key=True)
         entry["books"] = outside.succeed("grep -E '^(ledger|balances|deposits|machines)[|]' /home/keeper/books-copy.txt").split()
         procedure("Prove that a copy opens", 5, on="keeper")
@@ -642,9 +642,13 @@ def journey():
         known = sql(f"SELECT external_id FROM provisiond.machines WHERE id='{kept}'")
         assert len(found) == 1 and found[0].split()[1] == orphan["id"] and found[0].split()[0] != known, found
         # Whose they are is in the files that were set aside.
-        whose = [line.split("|")[:3] for line in procedure("The last hour is missing", 4, swap=(
-            "OPERATIONS-AND-PAYMENT-HASHES", f"{orphan['id']} {lost}")).splitlines()]
-        assert sorted(whose) == [["deposit", after["id"], owner], ["operation", orphan["id"], owner]], whose
+        # A crash leaves the number of its server behind, and that is the number of the running one too.
+        node.succeed(f"{inside} bash -c 'for old in /data/primary/aside-*; do echo 1 > $old/postmaster.pid; done' < /dev/null")
+        number = found[0].split()[0]
+        whose = [line.split("|")[:4] for line in procedure("The last hour is missing", 4, swap=(
+            "NUMBERS OPERATIONS PAYMENT-HASHES", f"{number} {orphan['id']} {lost}")).splitlines()]
+        assert sorted(whose) == [["deposit", lost, after["id"], owner], ["operation", orphan["id"], number, owner], ["server", number, orphan["id"], owner]], whose
+        node.succeed(f"{inside} pg_isready -h 127.0.0.1 -p 5432 < /dev/null")
         in_the_console("servers/" + found[0].split()[0])
         assert servers() == []
         for key in cloud()["ssh_keys"]:

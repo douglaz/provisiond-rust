@@ -38,7 +38,15 @@ For the [cluster package](kubernetes.md), in a few minutes. Use it when the toke
 6. Read [the status page](kubernetes.md#the-status-page): `provider_credential_refused` is gone within a minute. If it comes back, the new token is wrong.
    If it shows `cancellation_unfinished`, a deletion failed meanwhile: [retry it](runbook.md#keep-or-retry-a-delete-episode).
 
-7. After a leak, look at the project in the console, and at the page for `unrecorded_provider_resource`. A server or a key without the label `provisiond_operation` was not made by the service: it is somebody else's, so delete it.
+7. After a leak, look at the project in the console, and at the page for `unrecorded_provider_resource`. Before you delete a server, look up its number, with or without a label: whoever had the token can have removed the label.
+
+   ```sh
+   kubectl -n provisiond exec database-0 -c primary -- psql -XAtq -v ON_ERROR_STOP=1 -c \
+     "SELECT id, tenant_id, state FROM provisiond.machines WHERE external_id = 'NUMBER'"
+   ```
+
+   If this prints a line, it is a customer's machine: leave it. If it prints nothing, there is no label `provisiond_operation`, and the books were never restored, the service did not make it: delete it. After a restore,
+   ask [the old books](kubernetes.md#the-last-hour-is-missing) first. A key without the label is not the service's either: delete it.
    A server with the label can be a customer's, for example from the hours that a restore lost. Do not delete it: [find out whose it is](kubernetes.md#the-last-hour-is-missing). A server that the service made and that is gone is found by the engine,
    which ends its meter; tell its customer.
 

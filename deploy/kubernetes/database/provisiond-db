@@ -50,9 +50,11 @@ primary) # the server that the components use
       postgres --single -c log_statement=none -c log_min_error_statement=panic -c log_parameter_max_length=0 \
         -c log_parameter_max_length_on_error=0 -D $primary/new postgres
     }
-    printf "CREATE ROLE replicator LOGIN REPLICATION PASSWORD '%s';\n" "$(secret replicator-password)" | alone >/dev/null
+    password=$(secret replicator-password)
+    [ -n "$password" ] || fail 'the password of the standby is empty'
+    printf "CREATE ROLE replicator LOGIN REPLICATION PASSWORD '%s';\n" "$password" | alone >/dev/null
     # An error does not end this kind of server, so the role is looked at before the folder gets its name.
-    echo "SELECT 'made' FROM pg_roles WHERE rolname='replicator' AND rolcanlogin AND rolreplication" | alone |
+    echo "SELECT 'made' FROM pg_authid WHERE rolname='replicator' AND rolcanlogin AND rolreplication AND rolpassword IS NOT NULL" | alone |
       grep '= "made"' >/dev/null || fail 'the role of the standby was not made'
     mv $primary/new $primary/pgdata
   fi

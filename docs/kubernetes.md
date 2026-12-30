@@ -660,14 +660,14 @@ Its key can read that one folder, and nothing else. Make one for the timer alone
 restrict,command="rrsync -ro FOLDER" ssh-ed25519 PUBLIC-HALF dumps
 ```
 
-With it the timer gets no shell on the node, writes nothing there, and reads no other folder. `NODE` is `root@` and the node's address:
+With it the timer gets no shell on the node, writes nothing there, and reads no other folder. `TIMER` is `root@` and the node's address, with the timer's key:
 
 ```sh
 mkdir -p copies
-rsync -rt --ignore-existing --include='provisiond-*.dump.age' --exclude='*' "$NODE:" copies/
+rsync -rt --ignore-existing --include='provisiond-*.dump.age' --exclude='*' "$TIMER:" copies/
 ```
 
-To open a copy or to restore one is the work of a person, who reaches the node with an administrator login of their own, never with the timer's key. The timer has to tell a person when its newest file is older than two hours. The status page knows nothing of it.
+To open a copy or to restore one is the work of a person, who reaches the node with an administrator login of their own, never with the timer's key. Below, `NODE` is that login. The timer has to tell a person when its newest file is older than two hours. The status page knows nothing of it.
 
 ### The key
 
@@ -710,17 +710,22 @@ Before anybody is invited, and again after a new key or a new version of Postgre
    kubectl -n provisiond scale deployment/api deployment/engine --replicas=1
    kubectl -n provisiond rollout status deployment/engine --timeout=180s
    kubectl -n provisiond rollout status deployment/api --timeout=180s
+   (
+   set -euo pipefail
+   kubectl -n provisiond logs job/dump-now | grep -o 'provisiond-[0-9TZ]*\.dump' | tail -1 | tee ~/dump-node.txt
+   )
    ```
 
-3. On the other machine: fetch the copy [as above](#the-encrypted-copies), and the counts: `scp "$NODE:books-node.txt" .`
+3. On the other machine: fetch the copies as the timer does, [with `TIMER`](#the-encrypted-copies), and with your own login the counts and the name of this dump: `scp "$NODE:books-node.txt" "$NODE:dump-node.txt" .`
 
-4. There, load the newest copy into an empty PostgreSQL that listens on no network, and compare. The block asks for the key: paste its line from the vault. It is not shown, and never in a file.
+4. There, load the copy of this very dump, and no older one, into an empty PostgreSQL that listens on no network, and compare. The block asks for the key: paste its line from the vault. It is not shown, and never in a file.
 
    ```sh
    (
    set -euo pipefail
+   COPY=copies/$(cat dump-node.txt).age
+   test -s "$COPY"
    read -rsp 'The key from the vault: ' KEY
-   COPY=$(ls copies/provisiond-*.dump.age | sort | tail -1)
    initdb -D check -U postgres --auth=trust --no-locale --encoding=UTF8 > /dev/null
    pg_ctl -D check -w -l check/log -o "-c listen_addresses='' -k $PWD/check" start
    age --decrypt -i <(printf '%s\n' "$KEY") "$COPY" |
@@ -870,7 +875,8 @@ Write to every customer first: each spending token is dead after a restore. The 
    set -euo pipefail
    rm -f ~/paid-node.txt
    lncli listinvoices --max_invoices 100000 |
-     jq -r '.invoices[] | select(.state == "SETTLED" and .memo == "provisiond deposit") | "\(.r_hash) \(.amt_paid_sat) \(.settle_date)"' |
+     jq -r 'if (.invoices | length) >= 100000 then error("the list is cut: raise both numbers") else
+       .invoices[] | select(.state == "SETTLED" and .memo == "provisiond deposit") | "\(.r_hash) \(.amt_paid_sat) \(.settle_date)" end' |
      sort > ~/paid-node.new
    mv ~/paid-node.new ~/paid-node.txt
    )
@@ -911,22 +917,31 @@ Write to every customer first: each spending token is dead after a restore. The 
    One that only the books have is gone at the provider: the engine finds that by itself within a few minutes.
    For one that only the provider has, the line shows the provider's number, the operation that ordered it, the name and the time. **The name proves nothing:** two customers can choose the same one.
 
-4. **Whose they are.** The old files say it, if they survived. This looks up operations of step 3 and payment hashes of step 2 in every folder `aside-…`, and prints the kind, the identifier, the tenant and the time:
+4. **Whose they are.** The old files say it, if they survived. Give it the payment hashes of step 2, and **both the number and the operation** of each server of step 3. It looks in every folder `aside-…`, and prints for each: what it is, what you gave, what
+   belongs to it (the operation of a server, the server of an operation, the deposit of a payment), the tenant and the time. It starts the old database for that, which changes the old files. If the case may need them as evidence, copy the folder first.
 
    ```sh
    (
    set -euo pipefail
-   LOST='OPERATIONS-AND-PAYMENT-HASHES'
+   LOST='NUMBERS OPERATIONS PAYMENT-HASHES'
    kubectl -n provisiond exec -i database-0 -c primary -- bash -s -- $LOST <<'OLD'
-   unread=0
+   exec 8>/data/primary/aside.lock
+   flock -n 8 || { echo 'another lookup still runs' >&2; exit 1; }
+   unread=0 old=
+   stop() { [ ! -f "$old/postmaster.pid" ] || pg_ctl -D "$old" -s -m fast stop; }
+   trap stop EXIT
    for old in /data/primary/aside-*; do
+     rm -f "$old/postmaster.pid" # of a crash: its number can be the one of the running database
      pg_ctl -D "$old" -s -w -l /tmp/old.log -o "-p 5440 -k /tmp -c listen_addresses= -c shared_buffers=16MB -c hba_file=/share/provisiond/pg_hba.conf" start ||
-       { echo "$old does not start" >&2; unread=1; continue; }
+       { echo "$old does not start" >&2; unread=1; stop; continue; }
      psql -h /tmp -p 5440 -XAtq -v ON_ERROR_STOP=1 -v lost="$*" <<'SQL' || { echo "$old cannot be read" >&2; unread=1; }
-   SELECT 'operation', id, tenant_id, created_at FROM provisiond.operations WHERE id::text = ANY(string_to_array(:'lost', ' '))
-   UNION ALL SELECT 'deposit', id, tenant_id, created_at FROM provisiond.deposits WHERE payment_hash = ANY(string_to_array(:'lost', ' '));
+   SELECT 'operation', o.id::text, m.external_id, o.tenant_id, o.created_at FROM provisiond.operations o
+     LEFT JOIN provisiond.machines m ON m.id = o.machine_id WHERE o.id::text = ANY(string_to_array(:'lost', ' '))
+   UNION ALL SELECT 'server', m.external_id, o.id::text, m.tenant_id, m.created_at FROM provisiond.machines m
+     LEFT JOIN provisiond.operations o ON o.machine_id = m.id AND o.kind = 'create' WHERE m.external_id = ANY(string_to_array(:'lost', ' '))
+   UNION ALL SELECT 'deposit', payment_hash, id::text, tenant_id, created_at FROM provisiond.deposits WHERE payment_hash = ANY(string_to_array(:'lost', ' '));
    SQL
-     pg_ctl -D "$old" -s -m fast stop
+     stop
    done
    exit $unread
    OLD
@@ -934,6 +949,7 @@ Write to every customer first: each spending token is dead after a restore. The 
    ```
 
    If it ends with an error, a folder could not be read, and an empty answer proves nothing.
+   A label can be changed or removed by whoever has the provider's token; the number cannot. **If the number and the label lead to different operations, delete nothing,** and ask the customers of both.
    If the old files do not know a server, its customer has to prove it: they name its address, and with their SSH key they put a word that you choose where you can read it from outside. A host name is no proof.
    With its owner known, tell them to save the data, agree on a time, and delete the server and its address in the provider's console, and the SSH key too if there is an alarm `unowned_provider_key`. We bear its cost.
    **If nobody proves it, it stays and we pay.** The account sells nothing in that time.
