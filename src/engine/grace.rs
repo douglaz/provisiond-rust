@@ -30,7 +30,7 @@ pub(super) struct Grace {
     pub revive_at: Option<DateTime<Utc>>,
     poweron_at: Option<DateTime<Utc>>,
     watched_at: DateTime<Utc>,
-    /// No deletion of the machine is decided or running, so a revival can still go on.
+    /// No deletion of the machine is decided or running and its tenant is not suspended, so a revival can still go on.
     free: bool,
     due: bool,
     now: DateTime<Utc>,
@@ -51,7 +51,8 @@ impl Transaction {
                 "SELECT g.id::text,g.charge_until::text,g.settled_at IS NOT NULL,g.patience_seconds,
                     g.shutdown_at::text,g.off_at IS NOT NULL,g.revive_at::text,g.poweron_at::text,g.watched_at::text,
                     m.destroy_committed IS NULL AND NOT EXISTS(SELECT 1 FROM provisiond.operations o
-                        WHERE o.machine_id=m.id AND o.kind='delete' AND o.status='running'),
+                        WHERE o.machine_id=m.id AND o.kind='delete' AND o.status='running')
+                      AND NOT EXISTS(SELECT 1 FROM provisiond.tenants t WHERE t.id=m.tenant_id AND t.status='suspended'),
                     COALESCE(g.step_at<=transaction_timestamp(),
                         m.state<>'stopped' AND m.state_observed_at>g.off_at,false),
                     transaction_timestamp()::text

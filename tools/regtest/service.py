@@ -25,7 +25,7 @@ PARAMETERS = dict(
     activation_sats=1000, deposit_seconds=3600, finality_seconds=600, tenant_seconds=10800, pending_limit=64,
     admission_delay_ms=50, admission_validity_seconds=60, admission_capacity=256, source_concurrency=2,
     read_limit=1000, write_limit=1000, created_limit=100, destroyed_limit=100, operator_resolution_limit=100,
-    operator_retry_limit=100, operator_keep_limit=100, operator_account_status_limit=100, operator_billing_limit=100,
+    operator_retry_limit=100, operator_keep_limit=100, operator_suspension_limit=100, operator_account_status_limit=100, operator_billing_limit=100,
     spend_limit=1000000, ceiling_seconds=3600, rate_interval_ms=1000, retention_seconds=86400, receipt_seconds=86400,
     listing_age_seconds=3600, listing_refresh_seconds=1800, account_sweep_seconds=5, rederivation_seconds=3600,
     # LDG-40, D-133: no deposit or sale without a recent check of what is owed against what the nodes hold.

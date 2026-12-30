@@ -27,6 +27,7 @@ mod settings;
 mod simulated;
 mod startup;
 mod subjects;
+mod suspension;
 use crate::retry::RetryClass;
 use crate::store::{CommitOutcome, Component, EngineDatabase, FatalEngine, Store, Transaction};
 use anyhow::{Context, Result, ensure};
@@ -1332,11 +1333,11 @@ async fn apply_outcome(tx: &mut Transaction, c: &Claim, outcome: &Outcome) -> Re
 }
 
 pub use dispatch::Dispatcher;
-pub use enqueue::{DeleteRequest, Enqueue, EpisodeAction, Queue};
 /// D-205: what `engine --check-provider` prints. It needs no store and no running engine.
 pub async fn check_provider(account: &str, config: &Value) -> Result<Vec<Value>> {
     provider::check(account, config).await
 }
+pub use enqueue::{DeleteRequest, Enqueue, EpisodeAction, Queue};
 pub use listing::{ListingRefresh, ListingSchedule};
 pub use rates::RateFeed;
 

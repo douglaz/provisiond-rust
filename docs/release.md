@@ -65,6 +65,9 @@ Before this procedure, or any start of a component, uses a database that a build
    OPS-32, LDG-74). Use `1` for the existing local profile. The engine refuses
    startup before acquiring its lock if the value is missing or invalid.
 
+   Add `operator_suspension_limit` to the same file before an upgrade to a release that suspends tenants. The API and the
+   engine need it and it has no default: see [operator ceilings](runbook.md#operator-ceilings).
+
    Both shipped systemd units set `LEAN_ABORT_ON_PANIC=1`. Set it in `APP_ENV` for manual
    invocations, including the `--check-schema` runs in step 6 and in [recovery](recovery.md).
    The engine and API require it before they open PostgreSQL.

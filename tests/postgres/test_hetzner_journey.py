@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
+import signal
 import subprocess
 import sys
 from threading import Thread
@@ -660,6 +662,124 @@ class HetznerJourneyTests(unittest.TestCase):
             eventually(lambda: w.h.sql(graces) != '0' or w.view(tenant, machine)['state'] == 'deleted', 40)
             self.assertEqual(w.h.sql(graces), '0')
             w.empty()
+
+    def test_a_suspension_deletes_every_machine(self):
+        """API-58, WIR-39, SEC-45, D-201 to D-203: also with no rate, no sales, a halt and no Lightning node."""
+        with hetzner_workflow(grace_seconds=259_200) as w:
+            tenant, op, running = w.buy('running', runway_seconds=36_000)
+            owner = tenant['tenant_id']
+            deposit = w.request('POST', '/v1/deposits', {'amount_sats': 60}, tenant, 'open-invoice')
+
+            def another(key):
+                # The provider takes a public key once, and the engine removes it when the server runs.
+                eventually(lambda: not w.cloud.keys, 40)
+                order = w.order(tenant, key, runway_seconds=36_000)
+                w.wait_status(order, 'succeeded')
+                return order, w.h.sql(f"SELECT machine_id FROM provisiond.operations WHERE id='{order}'")
+
+            server = lambda machine: w.h.sql(f"SELECT external_id FROM provisiond.machines WHERE id='{machine}'")
+            # One in a runway grace, one whose extension is on its way, one being ordered, one that nobody began.
+            off_op, off = another('off')
+            w.run_out(tenant, off_op, off)
+            back_op, back = another('back')
+            w.run_out(tenant, back_op, back)
+            w.fault('POST', f'/v1/servers/{server(back)}/actions/poweron', 'status', status=503, times=1000)
+            w.extend(tenant, back, 'back')
+            eventually(lambda: 'poweron' in w.powered())
+            # The first hour is paid whatever happens, so the meter of the running one is past it.
+            rewind(w, op, 60)
+            eventually(lambda: not w.cloud.keys, 40)
+            w.fault('POST', '/v1/servers', 'hold')
+            begun = w.order(tenant, 'begun')
+            eventually(lambda: len(w.cloud.servers) == 4)
+            w.engine.kill()
+            w.engine.wait(timeout=5)
+            w.engine = None
+            w.cloud.faults.clear()
+            w.cloud.control(dict(release=True))
+            sent = w.sent('POST', '/v1/servers')
+            untouched = w.order(tenant, 'untouched')
+            w.h.sql("""UPDATE provisiond.provider_accounts SET descriptor=descriptor||'{"max_servers":0}';
+                UPDATE provisiond.funding_health SET solvency_halt=true; UPDATE provisiond.rates SET available=false""")
+            status = lambda: w.h.sql(f"SELECT status FROM provisiond.tenants WHERE id='{owner}'")
+            suspend = lambda key, code=202, **changes: operator(w, f'/v1/tenants/{owner}/actions/suspend',
+                dict(dict(acknowledge_destruction=True, reason='abuse-notice-1'), **changes), key, code)
+            resume = lambda key, code: operator(w, f'/v1/tenants/{owner}/actions/resume', {}, key, code)
+            suspend('unconfirmed', 400, acknowledge_destruction=False)
+            self.assertEqual(status(), 'active')
+            w.rail.send_signal(signal.SIGSTOP)
+            try:
+                first = suspend('suspend-1')
+            finally:
+                w.rail.send_signal(signal.SIGCONT)
+            self.assertEqual({m['machine_id']: m['gone'] for m in first['machines']}, {running: None, off: None, back: None})
+            self.assertEqual(sorted(first['unsettled_creates']), sorted([begun, untouched]))
+            self.assertEqual(suspend('suspend-1'), first)
+            self.assertEqual(resume('too-early', 409)['error']['details']['reason'], 'suspension_in_flight')
+            refusals = [w.order(tenant, 'refused', 403), w.extend(tenant, running, 'refused', 403)['error'],
+                        w.request('POST', '/v1/deposits', {'amount_sats': 60}, tenant, 'refused-deposit', status=403)['error'],
+                        w.request('POST', '/v1/recovery/revoke', {}, tenant['recovery_credential'], 'refused-token', status=403)['error']]
+            self.assertEqual({error['kind'] for error in refusals}, {'suspended'})
+
+            # The provider refuses one deletion, and the engine dies in the middle of another.
+            w.fault('DELETE', f'/v1/servers/{server(running)}', 'status', status=422, code='invalid_input', times=1000)
+            w.fault('DELETE', f'/v1/servers/{server(off)}', 'hold')
+            w.cloud.released.clear()
+            w.start_engine()
+            eventually(lambda: w.sent('DELETE', f'/v1/servers/{server(off)}'), 40)
+            w.engine.kill()
+            w.engine.wait(timeout=5)
+            w.engine = None
+            w.cloud.control(dict(release=True))
+            w.start_engine()
+            report = lambda parent: operator(w, '/v1/operations/'+parent['id'], method='GET')
+            left = lambda parent: [m['machine_id'] for m in report(parent)['machines'] if not m['gone']]
+            # The order with an unknown outcome can settle later than the suspension, and its machine is deleted then.
+            eventually(lambda: report(first)['status'] == 'succeeded' and not report(first)['unsettled_creates'] and left(first) == [running], 60)
+            seen = report(first)
+            self.assertEqual(len(seen['machines']), 4)
+            # The attempt that the engine died in is sent again, and the one that the provider refused is not.
+            refused = f"SELECT count(*) FROM provisiond.episodes e JOIN provisiond.operations o ON o.id=e.current_operation_id WHERE e.machine_id='{running}' AND e.state='stalled' AND o.status='failed' AND o.resolution IS NULL"
+            eventually(lambda: w.h.sql(refused) == '1', 40)
+            asked = len(w.sent('DELETE', f'/v1/servers/{server(running)}'))
+            passes = len(w.events('engine', 'account_pass_complete'))
+            eventually(lambda: len(w.events('engine', 'account_pass_complete')) >= passes+3)
+            self.assertEqual(len(w.sent('DELETE', f'/v1/servers/{server(running)}')), asked)
+            self.assertIn(running, [a['details']['machine'] for a in eventually(lambda: alarms(w, 'cancellation_unfinished'))])
+            self.assertEqual(list(w.cloud.servers), [int(server(running))])
+            self.assertEqual(w.request('GET', '/v1/operations/'+untouched, tenant=tenant)['error']['details']['reason'], 'tenant_suspended')
+
+            # The same request with a new key tries that one again.
+            w.cloud.faults.clear()
+            second = suspend('suspend-2')
+            eventually(lambda: report(second)['status'] == 'succeeded' and not left(second), 60)
+            w.empty()
+            # No server was switched on or ordered after the suspension.
+            self.assertEqual(w.sent('POST', '/v1/servers'), sent)
+            self.assertEqual(w.h.sql("SELECT count(*) FROM provisiond.runway_graces WHERE closed_at IS NULL"), '0')
+
+            # The query of docs/abuse.md finds the customer from an address and a time, also now.
+            query = re.search(r"<<'SQL'\n(.*?)SQL\n", Path('docs/abuse.md').read_text(), re.S)[1]
+            (gone,) = [m for m in seen['machines'] if m['machine_id'] == off]
+            for address, when, count in ((gone['public_ips'][0], gone['gone'], 1), (gone['public_ips'][1][:-1]+'beef', gone['gone'], 1),
+                                         (gone['public_ips'][0], '2026-01-01T00:00:00Z', 0), ('203.0.113.9', gone['gone'], 0)):
+                rows = w.h.sql(query.replace(":'ip'", f"'{address}'").replace(":'at'", f"'{when}'").rstrip().rstrip(';'))
+                self.assertEqual([row.split('|')[:2] for row in rows.splitlines()], [[off, owner]]*count, address)
+
+            # The books: charged to the end that was read, nothing reserved, and the rest stays the tenant's.
+            state = operation_state(w, op)
+            self.assertEqual(mark(state), at(state['machine']['meter_stopped_at']))
+            balance = w.request('GET', '/v1/balance', tenant=tenant)
+            self.assertEqual((status(), balance['committed_sats']), ('suspended', 0))
+            self.assertGreater(balance['balance_sats'], 3000)
+            w.settlement(dict(rail='onchain', destination=deposit['onchain']['address'], txid='ab'*32, vout=0, confirmations=2,
+                              amount_sats=60, settled_at=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')))
+            eventually(lambda: w.request('GET', '/v1/balance', tenant=tenant)['balance_sats'] == balance['balance_sats']+60, 40)
+            self.assertEqual(status(), 'suspended')
+
+            w.h.sql("UPDATE provisiond.funding_health SET solvency_halt=false; UPDATE provisiond.rates SET available=true")
+            self.assertEqual(resume('resume-mistake', 200), dict(tenant_id=owner, status='active'))
+            w.request('POST', '/v1/deposits', {'amount_sats': 60}, tenant, 'after-resume')
 
     def test_a_server_that_does_not_switch(self):
         with hetzner_workflow(grace_seconds=259_200, call_seconds=3, read_seconds=3) as w:

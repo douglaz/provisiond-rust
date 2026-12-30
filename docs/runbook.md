@@ -324,6 +324,7 @@ so the API and the engine do not start without them:
 | `operator_resolution_limit` | resolve an operation | `operator_resolutions` |
 | `operator_retry_limit` | retry a delete episode | `operator_retries` |
 | `operator_keep_limit` | keep a machine | `operator_keeps` |
+| `operator_suspension_limit` | suspend a tenant, or lift a suspension | `operator_suspensions` |
 | `operator_account_status_limit` | record a provider account's status | `operator_account_statuses` |
 | `operator_billing_limit` | record provider billing | `operator_billing_records` |
 
@@ -335,7 +336,7 @@ Each tenant has three more, counted over the same interval and stated the same w
 | `destroyed_limit` | deletes | `machines_destroyed` |
 | `spend_limit` | satoshis reserved by creates and runway extensions | `spend` |
 
-This control plane enforces all eight itself. The API counts the use in the transaction that admits the
+This control plane enforces all nine itself. The API counts the use in the transaction that admits the
 request, after the replay of an earlier key and before any other write. Nothing in front of the API
 enforces one.
 
@@ -374,14 +375,29 @@ The API writes one JSON line an event on its standard output:
   status is none of the five the release knows. Do not edit the row. Check that the running release
   matches the schema, stop, and escalate.
 
-## Deposit attribution and tenant suspend or resume
+## Suspend a tenant
 
-These operator verbs are reserved on the operator listener but **not implemented** in this
-prototype: `POST /v1/deposits/{id}/actions/attribute`, `POST /v1/tenants/{id}/actions/suspend`
-and `.../resume` answer `unsupported` (see [scope](scope.md)). There is no supported way to
-attribute an unmatched deposit or to suspend a tenant here. Record the case with its deposit or
-tenant id and stop orders with the lever if a tenant must not buy. Do not edit tenant or deposit
-rows by hand.
+One request deletes every machine of a tenant and stops everything that the tenant can spend (API-58, WIR-39). [Abuse notices](abuse.md) has the commands.
+
+- **From the answer on** the tenant cannot buy, extend, deposit or get a new spending token. Reading, deleting and logging in to a machine that still runs go on.
+- **Every machine is deleted**, with its disk, also one in a runway grace. One that is being ordered is deleted when it is there, and an order that nobody began fails without a charge.
+- **The answer and `GET $OP/v1/operations/$ID`** show each machine. `gone` is the time of the provider's reading that proved it, else `null`. `succeeded` means that every deletion
+  has ended, also one that failed.
+- **A deletion that the provider refused** is `cancellation_unfinished`, as for any other. The same request with a new key tries every one of them again. One whose request was lost,
+  for example because the engine died, is sent again by itself once a reading shows the server still there.
+- **The money:** use is charged to that reading, the rest goes back to the balance, and the balance stays the tenant's. A payment that still comes is added.
+
+**After a mistake,** lift the suspension. The balance can be spent again, and the customer buys new machines. **The deleted disks do not come back.** Until the suspension has settled, the
+answer is `409`, `reason: "suspension_in_flight"`: a machine bought before that would be deleted too. To save a machine whose deletion has stalled, [keep its episode](#keep-or-retry-a-delete-episode) first.
+
+```sh
+auth | curl -s -H @- -H "Idempotency-Key: resume-$NOTICE" -H 'Content-Type: application/json' -d '{}' "$OP/v1/tenants/$TENANT/actions/resume" | jq
+```
+
+## Deposit attribution
+
+`POST /v1/deposits/{id}/actions/attribute` is reserved on the operator listener but **not implemented**: it answers `unsupported` (see [scope](scope.md)).
+There is no supported way to attribute an unmatched deposit. Record the case with its deposit id. Do not edit tenant or deposit rows by hand.
 
 ## Record provider billing
 
@@ -578,8 +594,8 @@ SELECT g.machine_id, m.tenant_id, g.ends_at, g.delete_at, g.refused_at, g.off_at
 ```
 
 `refused_at` is the last moment at which an extension would have been refused on our side. `off_at` is `null` while the server is not proven off. `revive_at` is set while
-a customer's extension switches the server on, and nothing is deleted in that time: `deletes_from` is `null`. It is `infinity` when the
-engine has not looked for three minutes, until it looks again. What the graces cost us is in
+a customer's extension switches the server on, and nothing is deleted in that time: `deletes_from` is `null`. When the
+engine has not looked for three minutes, it is `delete_at` and 24 hours, the latest that it can be, until the engine looks again. What the graces cost us is in
 `provisiond.operator_deficiencies` with the cause `runway_grace`. Each machine in a grace holds its place under `max_servers` and `max_month_cents`.
 
 To end a grace sooner, delete the server in the provider's console: the engine finds it gone and closes the books. Its disk is lost. Taking `grace_seconds` out of the descriptor and restarting
@@ -723,7 +739,7 @@ limits include in-flight mint reservations. The dual-rail regtest configuration 
 
 ## Profile parameters used here
 
-The five limits and the override of [operator ceilings](#operator-ceilings) are in the local parameters
+The six limits and the override of [operator ceilings](#operator-ceilings) are in the local parameters
 file, with `destroyed_limit`. Restart the API after changing one.
 
 ### The solvency check

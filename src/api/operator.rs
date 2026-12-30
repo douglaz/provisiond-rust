@@ -317,6 +317,8 @@ fn decision(act: Act) -> Option<(&'static str, &'static str)> {
         Act::Resolve => ("operation", "resolve"),
         Act::Keep => ("episode", "keep"),
         Act::Retry => ("episode", "retry"),
+        Act::Suspend => ("tenant", "suspend"),
+        Act::Resume => ("tenant", "resume"),
         Act::RecordStatus => ("provider_account", "record-status"),
         Act::RecordBilling => ("provider_account", "record-billing"),
         Act::InvitationCreate => ("invitation", "create"),
@@ -327,7 +329,7 @@ fn decision(act: Act) -> Option<(&'static str, &'static str)> {
 
 /// SEC-39, OVR-19: each operator verb that writes, the ceiling it spends and the parameter that
 /// states the limit. None has a default. `keep` spends its own, not the retries' (API-68).
-const CEILINGS: [(&str, &str, &str); 5] = [
+const CEILINGS: [(&str, &str, &str); 7] = [
     (
         "resolve",
         "operator_resolutions",
@@ -335,6 +337,16 @@ const CEILINGS: [(&str, &str, &str); 5] = [
     ),
     ("retry", "operator_retries", "operator_retry_limit"),
     ("keep", "operator_keeps", "operator_keep_limit"),
+    (
+        "suspend",
+        "operator_suspensions",
+        "operator_suspension_limit",
+    ),
+    (
+        "resume",
+        "operator_suspensions",
+        "operator_suspension_limit",
+    ),
     (
         "record-status",
         "operator_account_statuses",
@@ -556,9 +568,10 @@ impl State {
                     let sql = format!(
                         "SELECT COALESCE((SELECT jsonb_build_object('body',h.body,'expired',h.expired,'retained_until',provisiond.wire_time(h.expires_at)) FROM {history} h WHERE h.id::text=$1 AND ($2::text IS NULL OR h.tenant_id=$2 OR (h.tenant_id IS NULL AND EXISTS(SELECT 1 FROM provisiond.idempotency_records r WHERE r.resource_kind='operation' AND r.resource_id=h.id AND r.scope_kind='tenant' AND r.scope_id=$2) OR h.tenant_id IS NULL AND EXISTS(SELECT 1 FROM provisiond.episodes e JOIN provisiond.machines m ON m.id=e.machine_id WHERE e.current_operation_id=h.id AND m.tenant_id=$2)))),'null'::jsonb)::text"
                     );
+                    let found = self.store.value(&sql, &[&id, &tenant_override]).await?;
                     Ok((
                         200,
-                        operation_result(&self.store.value(&sql, &[&id, &tenant_override]).await?)?,
+                        self.suspension_report(operation_result(&found)?).await?,
                     ))
                 }
                 _ => Err(unsupported().into()),
@@ -575,6 +588,12 @@ impl State {
             } else {
                 self.record_billing(r, correlation, principal, id).await
             };
+        }
+        if entity == "tenant" {
+            *decision_started = true;
+            return self
+                .tenant_action(r, correlation, principal, tenant_override, (id, verb))
+                .await;
         }
         let key = idempotency_key(r)?;
         let record = if entity == "operation" {

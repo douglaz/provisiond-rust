@@ -154,6 +154,8 @@ An order that was licensed seconds before can still be sent, so read the project
 
 `"allow_orders": false` with a restart of the API and the engine also refuses any order in the driver itself. Reading, metering and deletion go on in both cases.
 
+To delete every machine of one customer, see [abuse notices](abuse.md).
+
 If the service cannot run, delete the servers in Hetzner's console: the engine then finds them gone and stops their meters. If the token may have leaked, delete it
 there first.
 

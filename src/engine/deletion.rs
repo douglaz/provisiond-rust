@@ -7,6 +7,7 @@ impl Engine {
     /// which neither rate nor money changes (D-153). Each machine is routed in its own
     /// transaction.
     pub async fn route_cancellations(&self) -> Result<()> {
+        self.route_suspended_tenants().await?;
         self.route_exhausted_machines().await?;
         self.route_outage_bound().await?;
         self.route_traffic_bound().await

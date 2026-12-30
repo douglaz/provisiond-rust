@@ -22,7 +22,7 @@ RATES=dict(sources=[],staleness_seconds=3600,deviation_band_bps=500,cadence_seco
 PARAMETERS=dict(activation_sats=100,deposit_seconds=3600,finality_seconds=600,tenant_seconds=10800,
  pending_limit=64,admission_delay_ms=50,admission_validity_seconds=60,admission_capacity=256,
  source_concurrency=2,rate_interval_ms=1000,read_limit=1000,write_limit=1000,created_limit=100,
- destroyed_limit=100,operator_resolution_limit=100,operator_retry_limit=100,operator_keep_limit=100,
+ destroyed_limit=100,operator_resolution_limit=100,operator_retry_limit=100,operator_keep_limit=100,operator_suspension_limit=100,
  operator_account_status_limit=100,operator_billing_limit=100,
  spend_limit=1000000,ceiling_seconds=3600,retention_seconds=86400,receipt_seconds=86400,
  listing_age_seconds=3600,listing_refresh_seconds=1800,solvency_check_age_seconds=86400,account_sweep_seconds=1,rederivation_seconds=3600,rates=RATES,lightning_floor_sats=1,onchain_floor_sats=20,confirmation_depth=2)
@@ -99,7 +99,9 @@ def wire_rules(method,path,code,value,headers):
     for o in operations:
         # API-21/CNF-60: a view holds WIR-10's fields only, and nothing of the stored request.
         if 'terminal' in o:
-            assert set(o)<=OPERATION_VIEW and SSH_KEY not in json.dumps(o),('API-21',o)
+            # D-202: the operator's view of a suspension also says what became of each machine.
+            shown=OPERATION_VIEW|({'machines','unsettled_creates'} if o['kind']=='suspend_tenant' else set())
+            assert set(o)<=shown and SSH_KEY not in json.dumps(o),('API-21',o)
             assert o['system_reason'] is None or (
                 o['requested_by']=='system' and o['system_reason'] in PINNED['enums']['system_reason']), ('WIR-10a',o)
     paces=[o.get('poll_after_ms') for o in operations if o.get('terminal') is False]
