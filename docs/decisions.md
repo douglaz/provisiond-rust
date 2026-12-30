@@ -9492,3 +9492,56 @@ age”. When a create recorded temporary keys, the implementation preserves the 
 ownership evidence through the machine's life and the retention window after
 deletion. The ordinary operation view and idempotency horizon still expire on time.
 This departure ends when key ownership survives independently of the operation row.
+
+### D-181. A runway grace: switched off for up to three days, and then deleted
+
+A person who forgets to renew loses the machine and all its data at once. The operator has decided to bear the cost of a few days instead. This
+departs from the specification for an account whose descriptor states `grace_seconds`, which only a Hetzner Cloud account can.
+
+- **What it departs from.** [LDG-13](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L2060): "A machine whose funding fails MUST be cancelled, and cancellation is the only effective remedy —
+  powering a machine off does not stop provider billing. There is no unfunded grace period, because `PRV-13d`'s runway is the grace period and it is
+  committed in advance." [LDG-14](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L2072): "At end of runway the machine MUST be cancelled and its disk destroyed with it".
+  [OPS-39](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/03-operation-lifecycle.md#L1087) opens the cancellation's episode when a sweep finds the condition, and here the sweep opens a grace and the episode follows at its end.
+  The rest stands: [OPS-41](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/03-operation-lifecycle.md#L1140)'s ordered decision and [OPS-42](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/03-operation-lifecycle.md#L1374)'s fence decide the deletion that ends a grace.
+- **The name.** "Grace" in the specification is the pause of cancellations after a restore (STO-56). This one is the *runway grace*, in the table
+  `provisiond.runway_graces`. An open recovery incident whose pause has not ended also stops this one: no server is switched and no grace begins.
+- **When it begins.** The exhaustion sweep makes the same funding test as the deletion's worker, under the tenant's lock, and writes one row in place of the
+  cancellation. A deletion by the customer, a traffic limit, a rate outage's bound, a suspended tenant and a terminated account go the old way.
+- **How long.** `ends_at` is the end of the paid time plus the smaller of `grace_seconds` and the time that was paid for this machine in all, without the time
+  that the operator bore. It is written once. A machine that was paid for one hour is kept for one hour.
+- **The customer's charge ends at the first reading that shows the server off.** The last increments are posted, the commitment closes and the rest goes back to
+  the balance. `shutdown` is asked first, and `poweroff` after `call_seconds`. If no reading shows the server off within the account's wind-down, which the
+  reservation covers, the charge ends there. `runway_grace_not_off` is raised, `poweroff` is asked again each minute, and the deletion comes at its time.
+- **The operator bears the rest.** One `operator_deficiencies` row with the cause `runway_grace` for each grace holds the span and its cost. It grows each minute, so the
+  payables count it like the span of a closed rate outage. The meter's mark moves with it, and nothing charges that time later.
+- **Switching is no operation.** What is wanted is in the row. A loop writes down a change, asks for it, and reads the server, and only a reading ends a step. Asking twice
+  changes nothing, so a crash or a lost reply is followed by one more read. The driver reads the server first and changes only one that has the label of this order.
+- **Somebody can switch the server on at the provider.** The next account pass sees it, `runway_grace_switched_on` is raised, and it is switched off again. Nobody is charged.
+- **The caps count it.** It exists, so it holds its place and its cost (D-152). A project full of machines in grace sells nothing.
+
+The departure ends if the specification adopts such a grace, or if the operator takes `grace_seconds` out of the descriptor. Machines
+in a grace at that moment keep the end that was written.
+
+### D-182. The deletion begins later than the end that the customer sees
+
+- **Two hours after `ends_at`, for every machine.** A deposit invoice lives an hour at most (`invoice_expiry_seconds` is at most 3600), and an hour more is for a payment that settles late and
+  for the customer's next request. It is a constant: the deletion looks at no invoice and no deposit, so nobody can put it off by asking for one.
+- **It waits while an extension would be refused for a reason on the operator's side.** Every minute the engine reads what the extension reads: the solvency verdict and its age, the ledger's
+  audit, and the rate. A Lightning node that does not answer makes the solvency check stale, and so does a stopped API. An engine that did not look for
+  three minutes counts as down for that time, and so does a revival that failed. The deletion comes an hour after the last such moment, and at the latest 24 hours after its date.
+  The view `runway_grace_ends` states the rule. The sweep reads it, and the deletion's worker reads it again before the fence: a deletion that was queued before a stop of the engine and is
+  not due any more ends without effect, and the sweep opens another in time. Once the fence is written the time is not asked again.
+- **The customer is not told.** The view states `ends_at`. The later date is in [the runbook](runbook.md#machines-in-a-runway-grace).
+
+### D-183. An extension in a runway grace revives the machine
+
+- **One field is new in the machine view:** `grace` is `{"ends_at": "…"}` in a runway grace and `null` at all other times. The machine reads `stopped`, which is a state that
+  exists already. It is also `null` from the moment when an extension is accepted, and once the deletion is fenced.
+- **`extend-runway` has the same checks and the price of a new commitment:** the added time at the present rate and the accepted terms, and the wind-down
+  ([LDG-62](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L2090)). The engine then switches the same server on. The bought time and the charge both start at the first reading that shows it running.
+  What the extension reserved pays for no time before that. If the old time costs more than what is left of the old reservation, the operator bears the rest.
+- **The tenant's lock orders it against the deletion, as before.** Either the extension is accepted and a queued deletion finds the machine funded, or the fence is there
+  and the answer is `cancellation_committed`.
+- **If the server cannot be switched on,** the reservation goes back once a reading later than the account's wind-down shows it off. `runway_revival_failed` is raised, `grace` is there again with
+  the same `ends_at`, and the customer can try again. Without such a reading the reservation stays, because the server may run, and nothing is deleted.
+- **The end's reason** is `customer` for the customer's own deletion, and `runway_over` for any other end of a machine in a runway grace, also one that vanishes at the provider.

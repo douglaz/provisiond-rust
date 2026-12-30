@@ -20,6 +20,7 @@ impl Transaction {
                  WHERE m.meter_stopped_at IS NULL AND NOT m.meter_quarantined
                    AND m.effective_cancellation_date IS NULL
                    AND p.descriptor->>'kind' IS DISTINCT FROM 'lnvps'
+                   AND NOT provisiond.in_runway_grace(m.id)
                    AND COALESCE(m.runway_derived_at<=transaction_timestamp()-$1::bigint*interval '1 millisecond',true)
                  ORDER BY m.runway_derived_at NULLS FIRST,m.id",
                 &[&oldest_ms],
@@ -38,7 +39,8 @@ impl Transaction {
         if !self
             .rows(
                 "SELECT id FROM provisiond.machines WHERE id=$1::text::uuid
-                   AND meter_stopped_at IS NULL AND effective_cancellation_date IS NULL",
+                   AND meter_stopped_at IS NULL AND effective_cancellation_date IS NULL
+                   AND NOT provisiond.in_runway_grace(id)",
                 &[&machine],
             )
             .await?

@@ -19,6 +19,9 @@ impl State {
     /// The caller holds LDG-35's tenant serialization, which the cancellation worker's re-check and
     /// fence write also take. The two are totally ordered: a fence already written refuses this
     /// request, and a commitment grown here is what the worker reads (OPS-41, OPS-42).
+    ///
+    /// D-183: in a runway grace the same purchase, at the price of a new commitment, revives the machine. The row of
+    /// the grace says so, the engine switches the server on, and the charge starts when it is seen running.
     pub(super) async fn extend(
         &self,
         tx: &mut Transaction,
@@ -38,10 +41,11 @@ impl State {
                     c.id::text,f.halted OR NOT s.ledger_valid,
                     (SELECT value::text FROM provisiond.current_rates r
                      WHERE r.currency=m.native_terms->'offer'->>'currency' AND r.available),
-                    f.stale
+                    f.stale,g.id::text,g.revive_at IS NOT NULL
                  FROM provisiond.machines m CROSS JOIN provisiond.solvency_verdict($3) f
                  CROSS JOIN provisiond.spending_health s
                  LEFT JOIN provisiond.commitments c ON c.machine_id=m.id AND c.state='open'
+                 LEFT JOIN provisiond.runway_graces g ON g.machine_id=m.id AND g.closed_at IS NULL
                  WHERE m.id::text=$1 AND m.tenant_id=$2",
                 &[&machine, &tenant, &self.p.n("solvency_check_age_seconds")],
             )
@@ -61,6 +65,8 @@ impl State {
         };
         let terms: Value = serde_json::from_str(terms)?;
         let commitment = row.get::<_, Option<String>>(4);
+        let grace = row.get::<_, Option<String>>(8);
+        let revives = grace.is_some() && !row.get::<_, bool>(9);
         let mut refusals = Vec::new();
         if row.get::<_, bool>(2) {
             refusals.push(Error::conflict(Reason::CancellationCommitted));
@@ -81,7 +87,7 @@ impl State {
             // LDG-62: the added time at the current rate, rounded up; a commitment this opens also
             // covers what the wind-down needs, or that would be sold as runnable time.
             reserve = price
-                .extension_sats(seconds, commitment.is_none())
+                .extension_sats(seconds, commitment.is_none() || revives)
                 .ok_or_else(|| {
                     Error::new(
                         "invalid_request",
@@ -129,6 +135,10 @@ impl State {
             tx.rows("UPDATE provisiond.commitments SET reserved_sats=reserved_sats+$2,version=version+1 WHERE id=$1::text::uuid AND state='open' RETURNING id",&[&commitment,&reserve]).await?;
         } else {
             tx.rows("INSERT INTO provisiond.commitments(tenant_id,machine_id,reserved_sats,state) VALUES($1,$2::text::uuid,$3,'open') RETURNING id",&[&tenant,&machine,&reserve]).await?;
+        }
+        if let Some(grace) = &grace {
+            // A second extension before the server is on adds to the first one's reservation.
+            tx.rows("UPDATE provisiond.runway_graces SET revive_at=COALESCE(revive_at,transaction_timestamp()),revive_sats=COALESCE(revive_sats,0)+$2,step_at=transaction_timestamp() WHERE id=$1::text::uuid RETURNING id",&[grace,&reserve]).await?;
         }
         // LDG-33/62: the exhaustion sweep reads the stored date, so it moves with the money.
         if tx.derive_runway(machine).await?.is_none() {

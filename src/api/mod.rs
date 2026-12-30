@@ -71,7 +71,7 @@ const SETTLED_RETENTION: &str = "(WITH candidates AS MATERIALIZED (
 // non-deleted billable machines: running, stopped and cancellation_scheduled
 // (LDG-37) and failed, which does not stop the meter (LDG-74; D-82).
 const BALANCE_TOTALS: &str = "CASE WHEN (SELECT ledger_valid FROM provisiond.spending_health WHERE singleton)
-    THEN jsonb_build_object('balance_sats',COALESCE((SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id=$1 ORDER BY seq DESC LIMIT 1),0),'committed_sats',COALESCE((SELECT sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id=$1 AND state='open'),0),'earliest_runway_until',(SELECT provisiond.wire_time(min(runway_until)) FROM provisiond.machines WHERE tenant_id=$1 AND state IN ('running','stopped','cancellation_scheduled','failed'))) ELSE 'null'::jsonb END";
+    THEN jsonb_build_object('balance_sats',COALESCE((SELECT balance_after FROM provisiond.ledger_entries WHERE tenant_id=$1 ORDER BY seq DESC LIMIT 1),0),'committed_sats',COALESCE((SELECT sum(reserved_sats) FROM provisiond.commitments WHERE tenant_id=$1 AND state='open'),0),'earliest_runway_until',(SELECT provisiond.wire_time(min(runway_until)) FROM provisiond.machines WHERE tenant_id=$1 AND state IN ('running','stopped','cancellation_scheduled','failed') AND NOT EXISTS(SELECT FROM provisiond.runway_graces g WHERE g.machine_id=machines.id AND g.closed_at IS NULL AND g.revive_at IS NULL))) ELSE 'null'::jsonb END";
 
 fn operation_result(v: &Value) -> Result<Value> {
     if !v["body"].is_null() && v["expired"] != true {

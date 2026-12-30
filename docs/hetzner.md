@@ -41,7 +41,8 @@ One row in `provisiond.provider_accounts` for the project. Two rows with the sam
   ],
   "margin_bps": 1000,
   "meter_seconds": 60, "call_seconds": 60, "read_seconds": 10, "visibility_seconds": 60, "resolution_seconds": 10,
-  "hold_seconds": 5, "margin_seconds": 60, "negative_seconds": 900, "max_rate_outage_seconds": 21600
+  "hold_seconds": 5, "margin_seconds": 60, "negative_seconds": 900, "max_rate_outage_seconds": 21600,
+  "grace_seconds": 259200
 }
 ```
 
@@ -52,6 +53,7 @@ One row in `provisiond.provider_accounts` for the project. Two rows with the sam
 | `max_servers` | The most servers at once. It counts those that run, those being ordered, those with an unknown outcome and those whose deletion is not confirmed |
 | `max_month_cents` | The most that a UTC month can cost, in euro cents. This month: what it cost so far and the worst case to its end. The next one: every server for the whole month |
 | `traffic_headroom_percent` | The part of the provider's allowance that is not sold. A machine is deleted at the rest. 50 if it is not stated |
+| `grace_seconds` | How long a machine is kept, switched off and at your cost, after its paid time: 1 second to 30 days, and never longer than was paid for it. Without it the machine is deleted at once |
 | `traffic_unread_seconds` | After how long without a reading `traffic_counter_unread` is raised |
 | `offers` | What is sold. Price, stock and allowance come from the provider. A type that is missing, deprecated or not available there is sold out |
 
@@ -79,6 +81,38 @@ The provider refuses an image that it no longer has, and the create then fails w
 - **"Sold out"** is `invalid_request` with `details.sold_out` `true`. It means that a cap is reached, that the project holds something unknown, or that the provider has none left.
 - **The same key twice:** a second order with a key that is still registered fails with a conflict that says so. The key is free again about a minute after
   the first machine runs.
+
+### When the paid time is over
+
+With `grace_seconds`, the machine is switched off and not deleted. Its view then has `"state": "stopped"` and
+
+```json
+"grace": {"ends_at": "2027-01-04T10:00:00Z"}
+```
+
+- **`grace` is `null` at all other times.** `ends_at` never moves. Show it as the last moment to renew. For some seconds after the end of
+  the paid time the state can still be `running`, and `committed_sats` goes to 0 when the machine is seen off.
+- **Nothing is charged while it is off,** and what was reserved and not used is in the balance again.
+- **To renew, send `extend-runway`** ([the request](local-prototype.md#extending-a-runway)) as for a running machine, after a deposit if the balance is too low. It costs the added time at the present
+  rate and, as in a purchase, what the end of the machine needs. The reply is `200` with the machine view: `grace` is `null` and the state is still `stopped`. Read the view until the state is `running`: same
+  server, disk and address. The bought time counts from that moment, so read `runway_until` again then.
+- **If `grace` comes back** with the same `ends_at` and `committed_sats` is 0, the machine could not be switched on. Nothing was charged. Send a new request with a new key.
+- **Deleting it** works at once, as for a running machine, and `end_reason` is `customer`. Otherwise it is deleted after `ends_at`, and `end_reason` is `runway_over`.
+
+`extend-runway` is refused in a grace for the same reasons as at any other time:
+
+| Reply | What it means here |
+|---|---|
+| `409 conflict`, `reason: cancellation_committed` | The deletion has begun. The machine is lost |
+| `409 conflict`, `reason: state` | The machine is gone, or it still exists and its usage cannot be counted reliably, which only the operator can repair. Read the view: only `deleted` means that it is gone |
+| `402 insufficient_balance` | `available_sats` and `required_sats` say how much to pay in first |
+| `400 invalid_request` with `required_sats` | `max_commitment_sats` is lower than the price |
+| `400 invalid_request` with `field` | The request itself is wrong, or the time is too long to price |
+| `403 suspended` | The tenant is suspended |
+| `429 ceiling_exceeded` | The tenant's spending limit for this interval is used up. `retry_after_ms` says when to try again |
+| `503 halted`, `gate: solvency`, `solvency_check_stale` or `rate_unavailable` | The service cannot sell now. Try again. The machine is not deleted while this lasts and for an hour after it, up to a day |
+
+A refusal takes no money. **A payment that comes after all of this stays as balance** of the tenant and can buy another machine: it brings no deleted machine back.
 
 `user_data` can hold a secret, for example a one-time key. The provider gets exactly the customer's text, and nothing is joined to it. It is in the
 stored request until the create settles, and then in no table. No log and no answer shows it. It is in the database's write-ahead log and in

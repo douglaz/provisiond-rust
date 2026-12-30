@@ -314,7 +314,8 @@ comes from stand-ins for three exchanges, at about 45,000 euros a bitcoin. The l
 provider and the real exchanges. Usage is charged each second, and no invoice of the provider has to be paid.
 
 The stand-in shows what it holds, and does what a real project does by chance. `traffic` moves a server's counter: at 10 TB the service deletes the machine.
-`stock` empties a server type, `refuse_token` refuses the service's token, and `faults` loses or delays one reply:
+`stock` empties a server type, `refuse_token` refuses the service's token, `status` switches a server on or off as
+somebody in the console would, `ignores_shutdown` makes one ignore a shutdown, and `faults` loses or delays one reply:
 
 ```sh
 curl -sS http://localhost:25489/inspect | python3 -m json.tool

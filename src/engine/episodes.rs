@@ -83,8 +83,20 @@ impl Transaction {
             let traffic = bound && self.traffic_reached(&machine, counter).await?;
             let lifted = bound && row.get(10);
             if !retry && !suspended && !traffic {
+                // D-182: a machine in a runway grace is funded only by the extension that revives it, and
+                // neither a rate nor the lack of one changes that. A deletion that is not due, because the
+                // service was down after it was queued, ends here too, and a later pass opens another. Once
+                // the fence is written the server can be gone, so the time is not asked again.
+                let fenced = row.get::<_, Option<String>>(4).as_deref() == Some(&episode);
+                let grace = self.open_grace(&machine).await?;
+                let derived = match &grace {
+                    Some(grace) => Some(
+                        grace.revive_at.is_some() || !(fenced || self.grace_over(&machine).await?),
+                    ),
+                    None => self.derive_runway(&machine).await?,
+                };
                 // OPS-41 steps 3 to 5. `None` is a machine the outage's bound cancels unfunded.
-                let funded = match self.derive_runway(&machine).await? {
+                let funded = match derived {
                     _ if lifted => Some(true),
                     Some(funded) => Some(funded),
                     None if self.outage_bound_reached(&machine).await? => {
@@ -114,12 +126,7 @@ impl Transaction {
                 }
                 // OPS-41 step 3: only an otherwise unfunded rate-present
                 // decision spends the historical paused-grace measure.
-                let paused = if funded.is_none() {
-                    Vec::new()
-                } else {
-                    self.rows("SELECT r.id FROM provisiond.recovery_incidents r JOIN provisiond.machines m ON m.id=$1::text::uuid WHERE r.closed_at IS NULL AND r.grace_ends_at<=transaction_timestamp() AND provisiond.recovery_rate_present(m.native_terms->'offer'->>'currency',r.grace_ends_at-r.rederivation_seconds*interval '1 second',transaction_timestamp())<r.rederivation_seconds", &[&machine]).await?
-                };
-                if !paused.is_empty() {
+                if funded.is_some() && self.restore_pause(&machine).await? {
                     self.defer_briefly(c).await?;
                     return Ok("deferred".into());
                 }
@@ -139,6 +146,10 @@ impl Transaction {
             }
         }
         Ok("dispatch".into())
+    }
+    /// OPS-41, STO-56: whether a restore's grace still counts for this machine, in time with a rate.
+    pub(in crate::engine) async fn restore_pause(&mut self, machine: &str) -> Result<bool> {
+        Ok(!self.rows("SELECT r.id FROM provisiond.recovery_incidents r JOIN provisiond.machines m ON m.id=$1::text::uuid WHERE r.closed_at IS NULL AND r.grace_ends_at<=transaction_timestamp() AND provisiond.recovery_rate_present(m.native_terms->'offer'->>'currency',r.grace_ends_at-r.rederivation_seconds*interval '1 second',transaction_timestamp())<r.rederivation_seconds", &[&machine]).await?.is_empty())
     }
     /// D-153: store the counter that was just read, unless a newer reading is there already, and say
     /// whether the stored one is past the machine's bound.
@@ -188,12 +199,13 @@ impl Transaction {
     }
     /// LDG-13/14/16, STO-54, OPS-39: open one cancellation for each machine whose stored runway has
     /// passed while its currency has a rate. An open episode is the deduplication. The worker's
-    /// re-check and fence decide what happens (OPS-41, OPS-42); this pass only enqueues.
+    /// re-check and fence decide what happens (OPS-41, OPS-42); this pass only enqueues. Where the
+    /// account states one, a runway grace begins instead (D-181). Returns what was done, for the trace.
     pub(in crate::engine) async fn route_exhausted(
         &mut self,
         machine: &str,
         tenant: &str,
-    ) -> Result<bool> {
+    ) -> Result<Option<&'static str>> {
         ensure!(self.engine_fenced, "the sweep requires a generation fence");
         ledger::serialize(self, &[tenant]).await?;
         // The caller's list was read before this lock: an extension or an exit may have won it.
@@ -204,16 +216,19 @@ impl Transaction {
                 &[&machine],
             )
             .await?;
-        let routed = match rows.first() {
-            None => false,
-            // LDG-33: attached while its currency had no rate.
-            Some(row) if row.get(0) => self.derive_runway(machine).await? == Some(false),
-            Some(_) => true,
+        let Some(row) = rows.first() else {
+            return Ok(None);
         };
+        // D-181: it tests the funding itself.
+        if let Some(begun) = self.begin_grace(machine).await? {
+            return Ok(begun.then_some("runway_grace_begun"));
+        }
+        // LDG-33: without a date it was attached while its currency had no rate.
+        let routed = !row.get::<_, bool>(0) || self.derive_runway(machine).await? == Some(false);
         if routed {
             self.enqueue_cleanup(machine, "exhausted").await?;
         }
-        Ok(routed)
+        Ok(routed.then_some("exhausted_machine_routed"))
     }
     /// LDG-64/65, D-153: the one cancellation for a machine at a bound: the outage's, whether or not the
     /// meter opened a record, or the traffic that its customer accepted. The worker decides again before
@@ -261,6 +276,8 @@ impl Transaction {
         // Traffic is the reason only where it is past the bound now, or where there is no other.
         self.rows("UPDATE provisiond.machines m SET end_reason=CASE
                 WHEN o.requested_by='caller' THEN 'customer'
+                WHEN EXISTS(SELECT 1 FROM provisiond.runway_graces g
+                    WHERE g.machine_id=m.id AND g.closed_at IS NULL AND g.revive_at IS NULL) THEN 'runway_over'
                 WHEN e.reasons ? 'traffic_allowance' AND (jsonb_array_length(e.reasons)=1
                     OR provisiond.traffic_reached(m.traffic_bytes,m.traffic_observed_at,m.native_terms)) THEN 'traffic_limit'
                 WHEN e.reasons ? 'rate_outage_bound' THEN 'rate_outage'
@@ -375,8 +392,20 @@ impl Transaction {
             .map(parse_pg_time)
             .transpose()?;
         let stop = exit_boundary(row.get(0), paid_end, *observed);
-        self.meter_close(machine, &tenant, &stop).await?;
-        self.rows("UPDATE provisiond.machines SET state='deleted',state_observed_at=$2::text::timestamptz,end_reason=COALESCE(end_reason,'other'),meter_stopped_at=$3::text::timestamptz,destroy_committed=NULL,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND meter_stopped_at IS NULL RETURNING id",&[&machine,&observed.to_rfc3339(),&stop.to_rfc3339()]).await?;
+        let grace = self.open_grace(machine).await?;
+        // D-181: the customer pays up to the charge's own end, and the operator from there.
+        let charged = grace
+            .as_ref()
+            .map_or(stop, |grace| stop.min(grace.charge_until));
+        self.meter_close(machine, &tenant, &charged).await?;
+        if let Some(grace) = &grace {
+            self.close_grace(grace, machine, stop).await?;
+        }
+        let reason = match grace {
+            Some(grace) if grace.revive_at.is_none() => "runway_over",
+            _ => "other",
+        };
+        self.rows(&format!("UPDATE provisiond.machines SET state='deleted',state_observed_at=$2::text::timestamptz,end_reason=COALESCE(end_reason,'{reason}'),meter_stopped_at=$3::text::timestamptz,destroy_committed=NULL,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND meter_stopped_at IS NULL RETURNING id"),&[&machine,&observed.to_rfc3339(),&stop.to_rfc3339()]).await?;
         self.rows("UPDATE provisiond.episodes SET state='closed',close_reason='resource_gone',closed_at=transaction_timestamp() WHERE machine_id=$1::text::uuid AND state<>'closed' RETURNING id",&[&machine]).await?;
         self.rows("UPDATE provisiond.commitments SET state='closed',reserved_sats=0,version=version+1,closed_at=clock_timestamp() WHERE machine_id=$1::text::uuid AND state='open' RETURNING id",&[&machine]).await?;
         Ok(())
