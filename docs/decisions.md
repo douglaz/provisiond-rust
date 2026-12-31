@@ -9724,4 +9724,8 @@ the offer is sold with. Both are `null` where a driver does not state them. A cu
 - With `outcomes`, a commit that is unresolved has its own line with the outcome, without the ones before it. Whoever looks for a fault in the store sets `all` and starts the service again.
 - The package sets `listing_refresh_seconds` to 300 and no longer to 1800, so the provider's stock is read every two and a half minutes. On the first day of the internal test a server type sold out and came back within minutes, while the
   offers followed a quarter of an hour later. A read is a few requests, of the 3600 that a project has in an hour.
-- Evidence. `entry::tests::only_a_transaction_that_went_well_is_routine` has each kind of line. The cluster's machine test runs the package and fails if the log of the API or of the engine has the line of an ordinary commit.
+- Evidence. PostgreSQL 18.6, Rust 1.97.1, Cargo 1.97.0, Python 3.14.7, Nix 2.35.6, Lean 4.30.0 and k3s 1.35.8+k3s1, at commit `728b657` on 2026-12-31, in the environment that [testing.md](testing.md) describes. Each command ended with exit
+  status 0. The raw records stay outside this repository.
+  - `bash tools/iteration.sh --jobs 3 --evidence FILE`: with `entry::tests::only_a_transaction_that_went_well_is_routine`, which has each kind of line.
+  - `nix build --offline .#kubernetes-test`: its 24 steps run the package, and one fails if the log of the API or of the engine has the line of an ordinary commit.
+  - `bash tools/blocking.sh` and `bash tools/postgres.sh --jobs 3 --evidence FILE`.
