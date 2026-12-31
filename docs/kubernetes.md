@@ -358,6 +358,13 @@ spec:
 - **Git goes down first and comes up last.** The overlay has the numbers of the API, the engine and the database under `replicas`. Before a procedure stops one of them, commit 0 for what it stops, and sync by hand. When the procedure is over and
   the service is healthy, commit the numbers that run, and sync: that changes nothing. So a sync in the middle can stop something, and never start it. What stays stopped stays at 0 in Git until [Start again](#start-again) is over.
 - **A sync that fails because Argo CD cannot read Git has changed nothing.** Repeat it, and go on only when Argo CD says that it is synced to the new commit.
+- **Stop nothing before Argo CD has the new commit.** If it cannot read Git after the API and the engine are stopped, the service stays down until it can. Refresh first, and go on when this prints the commit:
+
+  ```sh
+  kubectl -n argocd annotate application NAME argocd.argoproj.io/refresh=hard --overwrite
+  kubectl -n argocd get application NAME -o jsonpath='{.status.sync.revision}'
+  ```
+
 - **A commit and a sync take the place of `kubectl apply`.** Where a procedure applies everything but the API and the engine, commit the new overlay with 0 for both. Where it applies everything, commit 1 for both. The first deployment begins with 0 for both,
   and its sync also brings the Secrets of step 3, if they are sealed in Git.
 - **For the way back,** commit the folder that step 1 of the update kept, first with 0 for both. The commit before the present one is not it: that one has the new images already.
