@@ -9715,3 +9715,13 @@ the offer is sold with. Both are `null` where a driver does not state them. A cu
   - `python3 -B tests/postgres/harness.py --phase w6 --case w6_extension_refusals --jobs 1 --evidence FILE` at commit `4fdaca2`: exit status 0. With `src/api/extension.rs` as in `8f03395`: exit status 1, because the service answered 200 to the
     cap of zero.
   - `python3 -B tests/postgres/suite.py --part test_hetzner_journey.HetznerJourneyTests.test_a_server_that_does_not_switch --report FILE` at commit `a5dcb25`: exit status 0.
+
+### D-210. The log of an idle service reaches back days, and the stock is read more often
+
+- An idle engine makes about 80 transactions a second, and each writes seven lines that say how its commit went. That is about 90 KB a second, so the 50 MB that a node keeps for a container last about ten minutes: a day after a
+  sale, nothing in the log can explain it. `PROVISIOND_EVENTS=outcomes` leaves these lines out when the commit was acknowledged, and keeps them when it was rejected or is unresolved, when a session is discarded, and when the engine's
+  generation is not the current one. Alarms do not pass this filter. `all` stays the default, because the tests read every line. The cluster package sets `outcomes`.
+- With `outcomes`, a commit that is unresolved has its own line with the outcome, without the ones before it. Whoever looks for a fault in the store sets `all` and starts the service again.
+- The package sets `listing_refresh_seconds` to 300 and no longer to 1800, so the provider's stock is read every two and a half minutes. On the first day of the internal test a server type sold out and came back within minutes, while the
+  offers followed a quarter of an hour later. A read is a few requests, of the 3600 that a project has in an hour.
+- Evidence. `entry::tests::only_a_transaction_that_went_well_is_routine` has each kind of line. The cluster's machine test runs the package and fails if the log of the API or of the engine has the line of an ordinary commit.

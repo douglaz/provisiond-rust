@@ -128,7 +128,8 @@ curl -s "http://$(kubectl -n provisiond get service status -o jsonpath='{.spec.c
 means that the API is down; a status other than 200; `healthy` is not `true`. It names the entries of `alarms` and `unreadable`, and repeats them until they are gone.
 
 The page names no customer, address, invoice, balance or token. The alarm lines have the
-details, and the [runbook](runbook.md#alarms) has the first action for each kind. The node keeps only the last 50 MB of each container's lines, and none of a deleted pod, so save them early:
+details, and the [runbook](runbook.md#alarms) has the first action for each kind. The node keeps only the last 50 MB of each container's lines, and none of a deleted pod. The package
+leaves out the lines of each transaction that went well (`PROVISIOND_EVENTS=outcomes`); with `all`, 50 MB are about ten minutes of an idle engine. Save the lines early all the same:
 
 ```sh
 kubectl -n provisiond logs deployment/api | grep '"event":"alarm"' || true
