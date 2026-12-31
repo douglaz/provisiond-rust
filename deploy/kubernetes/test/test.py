@@ -387,9 +387,9 @@ def journey():
         door.update(machine=outside, base=f"https://{HOST}", options=["--resolve", f"{HOST}:443:{NODE}"])
         answers(tenant)
         write(outside, "/tmp/load.py", LOAD)
-        # 640 reads from one address, each with another forged address in front: exactly the 600 of one address pass.
-        counts = json.loads(outside.succeed(f"python3 /tmp/load.py limit 192.168.1.4 {NODE} {HOST} 640"))
-        assert counts["429"] == 40 and sum(counts.values()) == 640, counts
+        # 2440 reads from one address, each with another forged address in front: exactly the 2400 of one address pass.
+        counts = json.loads(outside.succeed(f"python3 /tmp/load.py limit 192.168.1.4 {NODE} {HOST} 2440"))
+        assert counts["429"] == 40 and sum(counts.values()) == 2440, counts
         other = call("GET", "/v1/balance", token=tenant["spending_token"], options=["--interface", "192.168.1.5"])
         assert other[0] == 200, other
 
@@ -742,7 +742,7 @@ def limit(worker):
     seen = []
     for n in range(int(last) // 8):
         connection = connect()
-        seen.append(read(connection, {'X-Forwarded-For': f'198.51.100.{n + 1}, 10.42.0.{worker + 1}'}))
+        seen.append(read(connection, {'X-Forwarded-For': f'198.51.100.{n % 250 + 1}, 10.42.0.{worker + 1}'}))
         connection.close()
     return seen
 def pace(worker):
