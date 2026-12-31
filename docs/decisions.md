@@ -9711,3 +9711,7 @@ the offer is sold with. Both are `null` where a driver does not state them. A cu
 - The pinned WIR-24 refuses an amount that “exceeds the cap”, so a price of zero with a cap of zero would be admitted, and would switch a machine in its grace on again. No product of the package costs nothing, but a question must
   never buy. This is stricter than the pin, for extensions only. The sentence is proposed to the specification, and the pin moves with its next change.
 - Clients rely on this. `test_a_server_that_does_not_switch` asks while nothing is on sale, and then pays exactly the answer. `w6_extension_refusals` has the price of zero, and failed before the correction.
+- Evidence. PostgreSQL 18.6, Rust 1.97.1, Cargo 1.97.0, Python 3.14.7, Nix 2.35.6 and Lean 4.30.0, on 2026-12-31, in the environment that [testing.md](testing.md) describes. The raw records stay outside this repository:
+  - `python3 -B tests/postgres/harness.py --phase w6 --case w6_extension_refusals --jobs 1 --evidence FILE` at commit `4fdaca2`: exit status 0. With `src/api/extension.rs` as in `8f03395`: exit status 1, because the service answered 200 to the
+    cap of zero.
+  - `python3 -B tests/postgres/suite.py --part test_hetzner_journey.HetznerJourneyTests.test_a_server_that_does_not_switch --report FILE` at commit `a5dcb25`: exit status 0.
