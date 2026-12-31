@@ -846,7 +846,14 @@ class HetznerJourneyTests(unittest.TestCase):
             # It cannot be switched on: the money comes back once the server is read as off, and the grace is as before.
             ends = w.view(tenant, machine)['grace']
             w.fault('POST', f'/v1/servers/{server}/actions/', 'status', status=503, times=1000)
-            self.assertGreater(w.extend(tenant, machine, 'fails')['committed_sats'], 0)
+            # LDG-62, WIR-24: a cap of 0 asks what the time costs, also when nobody can buy that server now. It spends nothing.
+            w.cloud.control(dict(stock={name: False for name, _ in w.cloud.stock}))
+            eventually(lambda: not w.request('GET', '/v1/providers', tenant=tenant)['offers'])
+            asked = w.extend(tenant, machine, 'fails', 400, cap=0)['error']['details']['refusals']
+            (price,) = [e['details']['required_sats'] for e in asked if e['details'].get('field') == '/max_commitment_sats']
+            self.assertEqual((w.view(tenant, machine)['committed_sats'], w.grace(machine)['revive_at']), (0, None))
+            self.assertEqual(w.extend(tenant, machine, 'fails', 400, cap=price-1)['error']['details']['required_sats'], price)
+            self.assertEqual(w.extend(tenant, machine, 'fails', cap=price)['committed_sats'], price)
             eventually(lambda: alarms(w, 'runway_revival_failed'), 40)
             eventually(lambda: w.view(tenant, machine)['committed_sats'] == 0, 20)
             self.assertEqual(w.view(tenant, machine)['grace'], ends)
