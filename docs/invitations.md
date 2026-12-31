@@ -20,4 +20,6 @@ consumes it. If a customer loses the enrolment reply, they can obtain a fresh ad
 enrol again with the same invitation. Fund the signup whose two credentials were saved. A
 withdrawal blocks future enrolments. Earlier pending signups may still pay and activate, including
 multiple signups made with the same invitation. Their normal expiry and recovery rules apply.
-Withdraw a misplaced code promptly. Use existing enrolment limits to constrain pending signups.
+Withdraw a misplaced code promptly. An invitation has at most three pending signups at a time, and refuses
+more with `invitation_not_valid` until one of them expires. So it gives at most three accounts
+([D-212](decisions.md#d-212-one-caller-cannot-use-up-the-places-of-the-others)).

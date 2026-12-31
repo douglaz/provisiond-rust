@@ -18,6 +18,7 @@ import sys
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).parents[2]/'tools/regtest'))
 from harness import ROOT, Harness, eventually
@@ -826,8 +827,10 @@ def lightning(w, net):
     w.settings['invoice_expiry_seconds'] = 120
     w.configuration.write_text(json.dumps(w.settings))
     w.launch_api()
-    shared_code = w.invite()['invitation_code']
     for n in range(8):
+        # D-212: three pending signups are all that one invitation admits.
+        if n % 3 == 0:
+            shared_code = w.invite()['invitation_code']
         pending = w.signup(shared_code)
         w.deposit(pending, f'pending-{n}-a')
         w.deposit(pending, f'pending-{n}-b')
@@ -835,7 +838,20 @@ def lightning(w, net):
     full = w.request('POST', '/v1/deposits', dict(amount_sats=1_000), excess,
                      'regtest-allotment', status=503)
     assert full['error']['kind'] == 'overloaded'
+    status, body, _ = refused(shared_code)
+    assert status == 400 and body['error']['details']['reason'] == 'invitation_not_valid'
     halted = w.deposit(t, 'halted')
+    # D-212: customers without a machine leave the last eight slots to those who have one to lose.
+    watched = lambda: int(w.h.sql('SELECT count(*) FROM provisiond.deposits WHERE lightning_only AND NOT lightning_final'))
+    while watched() < 24:
+        w.deposit(other, f'fill-{watched()}')
+    mint = lambda key, status: w.request('POST', '/v1/deposits', dict(amount_sats=1_000), other, 'regtest-'+key, status=status)
+    assert mint('reserved', 503)['error']['kind'] == 'overloaded'
+    machine = str(uuid4())
+    w.h.sql(f"""INSERT INTO provisiond.machines(id,tenant_id,provider_account,external_id,offer_id,kind,state,billing_unit_seconds)
+        VALUES('{machine}','{other['tenant_id']}','sim-a','D-212','test-small','virtual','running',3600)""")
+    mint('with-a-machine', 200)
+    w.h.sql(f"DELETE FROM provisiond.machines WHERE id='{machine}'")
     w.start_engine()
     bill = dict(kind='invoice', currency='USD', amount_minor=2_000_000, provider_ref='regtest',
                 billing_period='2026-11', occurred_at='2026-11-01T00:00:00Z', voids_row_id=None, operator_ref='regtest')

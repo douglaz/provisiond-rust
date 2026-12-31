@@ -769,7 +769,8 @@ engine's budget and other ordinary users before setting PostgreSQL's connection 
 reserved administrative connections outside the sum. The checkout deadline remains 250 ms.
 
 `PROVISIOND_PENDING_DEPOSIT_LIMIT` defaults to 2 and `PROVISIOND_ACTIVE_DEPOSIT_LIMIT` to 10. The
-limits include in-flight mint reservations. The dual-rail regtest configuration can declare
+limits include in-flight mint reservations. The Lightning rail watches 32 deposits for all customers. The
+last eight of them are for customers with a machine. The dual-rail regtest configuration can declare
 `watch_range_end` as the inclusive high index of the imported range, default 9999.
 
 ## Profile parameters used here
