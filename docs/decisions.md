@@ -9708,4 +9708,6 @@ the offer is sold with. Both are `null` where a driver does not state them. A cu
 
 - `extend-runway` with `max_commitment_sats` 0 is always refused, reserves nothing, and names in `required_sats` what the same extension would reserve now (WIR-24, LDG-62). A client shows that amount and then sends it as the cap, so nobody pays
   more than was shown. It works for a server whose size is sold out, and it includes what a revival adds. The machine's own view has no price: a second formula could differ from the one that charges.
-- Clients rely on this. `test_a_server_that_does_not_switch` protects it: it asks while nothing is on sale, and then pays exactly the answer.
+- The pinned WIR-24 refuses an amount that “exceeds the cap”, so a price of zero with a cap of zero would be admitted, and would switch a machine in its grace on again. No product of the package costs nothing, but a question must
+  never buy. This is stricter than the pin, for extensions only. The sentence is proposed to the specification, and the pin moves with its next change.
+- Clients rely on this. `test_a_server_that_does_not_switch` asks while nothing is on sale, and then pays exactly the answer. `w6_extension_refusals` has the price of zero, and failed before the correction.
