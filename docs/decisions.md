@@ -9737,6 +9737,9 @@ the offer is sold with. Both are `null` where a driver does not state them. A cu
 - The package gives a customer 300 reads and 60 writes a minute, where it gave 600 and 120, and an address eight times that. A customer's page makes about one read every three seconds for each thing that it watches.
 - The check of the address still comes before the credential is looked up, so a caller without a credential costs at most 40 lookups a second. The address keeps a limit, so API-50's promise to each paced customer still ends where the
   combined traffic of an address passes it, as D-176 says. Eight customers at their full allowance now fit.
+- Evidence. PostgreSQL 18.6, Rust 1.97.1, Cargo 1.97.0, Python 3.14.7, Nix 2.35.6 and k3s 1.35.8+k3s1, on 2026-12-31, in the environment that [testing.md](testing.md) describes. Each command ended with exit status 0. The raw records stay outside this repository.
+  - `cargo test --locked --offline --all-features --lib --bins` at commit `206b0bb`, with `one_customer_does_not_use_up_the_address_of_another` and `the_allowance_of_an_address_is_never_below_that_of_a_customer`.
+  - `nix build --offline .#kubernetes-test` at commit `6b589d0`: of 2440 reads from one address through HTTPS, exactly 2400 pass. At `206b0bb` it still expected the 600 of before, and failed.
 
 ### D-212. One caller cannot use up the places of the others
 
@@ -9748,3 +9751,7 @@ Three tables of the service have a fixed size and serve everybody. A review of t
   now answers `overloaded` with a constant pause, as DOM-17 has it for a refusal before any transaction, and the token stays good. The package has room for 16,384 tokens a minute, where one address can spend 480.
 - **Watched Lightning deposits.** All customers share 32. Whoever has no machine is now refused from the 25th on, so a customer whose machine is in its days of grace can still pay. The package allows a customer four open deposits
   and no longer ten.
+- Evidence. PostgreSQL 18.6, Rust 1.97.1, Cargo 1.97.0, Python 3.14.7, Nix 2.35.6, on 2026-12-31 at commit `206b0bb`, in the environment that [testing.md](testing.md) describes. Each command ended with exit status 0. The raw records stay outside this repository.
+  - `python3 -B tests/postgres/harness.py --phase regtest --case regtest_lightning --evidence FILE`, against real Lightning nodes: the fourth pending signup of an invitation is refused, a customer without a machine is refused at 24 watched
+    deposits, and the same customer gets an invoice as soon as it has a machine.
+  - `cargo test --locked --offline --all-features --lib --bins`, with `a_full_table_of_used_codes_is_no_fault_of_the_token`.

@@ -112,8 +112,9 @@ class Probe:
 
 def prepare(h):
     h.init()
-    h.sql(Path('tests/postgres/privileges.sql').read_text())
-    h.sql('CREATE TABLE fixture.deferred(value integer UNIQUE DEFERRABLE INITIALLY DEFERRED); GRANT INSERT ON fixture.deferred TO app;',role='migrator')
+    long=h.config['bootstrap_command_seconds']
+    h.sql(Path('tests/postgres/privileges.sql').read_text(),timeout=long)
+    h.sql('CREATE TABLE fixture.deferred(value integer UNIQUE DEFERRABLE INITIALLY DEFERRED); GRANT INSERT ON fixture.deferred TO app;',role='migrator',timeout=long)
     h.probes=[]
     h.paused=[]
     h.extra=[]
