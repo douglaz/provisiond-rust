@@ -1058,6 +1058,11 @@ kubectl -n provisiond rollout status deployment/api --timeout=180s
 
 The go-live step, and not before it. **It makes the host name public for good:** in the DNS, and in the public logs of certificates. Everything but HTTPS can be tested without it, through the Service `api`.
 
+**To let only some addresses in, do not use the Ingress of step 2: it has no address filter.** Leave `- ../ingress` commented out, and put into the overlay an `IngressRoute` for the host that names a `Middleware` with `ipAllowList`, and a
+`Certificate` for its Secret, with a copy of `ingress/network.yaml` if the issuer proves the name over HTTP. Do not trust an annotation instead: one that the proxy does not know is ignored without an error, and the entrance is then open to everybody. Traefik reads `traefik.ingress.kubernetes.io/...` only with its
+`kubernetesIngress` provider, and not with `kubernetesIngressNGINX`, which serves the class `nginx`; an `IngressRoute` works beside both. Prove the filter before the name is in the DNS: from an address that is not on the list,
+`curl -k --resolve YOUR.HOST:443:NODE-ADDRESS https://YOUR.HOST/v1/balance` must answer 403, also with an `X-Forwarded-For` that names an allowed one.
+
 1. Check that Traefik keeps the caller's address. This must print `Local`; otherwise every caller has the same address and shares one limit.
 
    ```sh
@@ -1074,8 +1079,4 @@ The go-live step, and not before it. **It makes the host name public for good:**
 
 3. Wait for the Secret `api-tls`, and read the API from outside: `curl -i https://YOUR.HOST/v1/offerings`. An answer from the API, also a refusal, shows that the way is open.
 
-**To let only some addresses in, prove the filter before the name is in the DNS.** An annotation that the proxy does not know is ignored without an error, and the entrance is then open to everybody. Traefik reads
-`traefik.ingress.kubernetes.io/...` only with its `kubernetesIngress` provider, and not with `kubernetesIngressNGINX`, which serves the class `nginx`. An `IngressRoute` that names a `Middleware` with `ipAllowList` works with both. From an
-address that is not on the list, `curl -k --resolve YOUR.HOST:443:NODE-ADDRESS https://YOUR.HOST/v1/balance` must answer 403, also with an `X-Forwarded-For` that names an allowed one.
-
-To close it again: put the comment sign back, and `kubectl -n provisiond delete ingress api`.
+To close it again: put the comment sign back, and `kubectl -n provisiond delete ingress api`. An `IngressRoute` is another object: take it out of the overlay and delete it by its name too, or it goes on letting its addresses in.
