@@ -9703,3 +9703,9 @@ the offer is sold with. Both are `null` where a driver does not state them. A cu
   - `nix build --offline .#kubernetes-test` at commit `47169f6`: its 24 steps deploy the package with the three days in it. The record is `report.json` in the build's output.
 
   The raw records stay outside this repository. No test waits for the three days to pass: the expiry itself is tested with a shorter value.
+
+### D-209. A cap of zero is the question what more time costs
+
+- `extend-runway` with `max_commitment_sats` 0 is always refused, reserves nothing, and names in `required_sats` what the same extension would reserve now (WIR-24, LDG-62). A client shows that amount and then sends it as the cap, so nobody pays
+  more than was shown. It works for a server whose size is sold out, and it includes what a revival adds. The machine's own view has no price: a second formula could differ from the one that charges.
+- Clients rely on this. `test_a_server_that_does_not_switch` protects it: it asks while nothing is on sale, and then pays exactly the answer.
