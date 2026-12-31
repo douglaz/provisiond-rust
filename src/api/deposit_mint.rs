@@ -122,14 +122,20 @@ impl State {
                     "WITH slots AS (
                        SELECT tenant_id FROM provisiond.deposits WHERE lightning_only AND NOT lightning_final
                        UNION ALL SELECT tenant_id FROM provisiond.deposit_mints WHERE bridge_until>statement_timestamp())
-                     SELECT count(*), count(*) FILTER (WHERE t.status='pending')
+                     SELECT count(*), count(*) FILTER (WHERE t.status='pending'),
+                       EXISTS (SELECT FROM provisiond.machines WHERE tenant_id=$1 AND state<>'deleted')
                      FROM slots LEFT JOIN provisiond.tenants t ON t.id=slots.tenant_id",
-                    &[],
+                    &[&tenant],
                 ).await?;
                 let live: i64 = counts[0].get(0);
                 let pending: i64 = counts[0].get(1);
                 let limit = funding::lightning::WATCH_LIMIT;
-                if live >= limit || status == "pending" && pending >= limit / 2 {
+                // D-212: the last quarter is for those who would lose a machine without a payment.
+                let keeps_machine: bool = counts[0].get(2);
+                if live >= limit
+                    || !keeps_machine && live >= limit / 4 * 3
+                    || status == "pending" && pending >= limit / 2
+                {
                     return Err(Error::new(
                         "overloaded",
                         "Lightning deposit watch is full",

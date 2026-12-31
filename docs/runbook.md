@@ -755,8 +755,10 @@ peer and refuses a request without a usable one ([D-195](decisions.md#d-195-the-
 forwarding headers are ignored. Source limits group IPv6 callers by /64. Each listener applies
 source limits before credential lookup and keeps source counters apart from principal counters.
 Each source table holds 4,096 counters and replaces the oldest when full. Tenants sharing a
-source address, such as behind one NAT, share its allowance. Set `read_limit` and
-`write_limit` for the combined traffic expected at a shared address.
+source address, such as behind one NAT, share its allowance. `read_limit` and `write_limit` are
+those of one customer. Set `source_read_limit` and `source_write_limit` for the combined traffic
+expected at a shared address. Without them an address has the allowance of one customer, and one
+customer can use it up for the others ([D-211](decisions.md#d-211-an-address-and-a-customer-have-separate-allowances)).
 
 Each API replica needs `PROVISIOND_API_READ_REQUESTS + PROVISIOND_API_WRITE_REQUESTS + 6` ordinary
 PostgreSQL connections. Both settings default to 1. A public deployment must raise both request
@@ -767,7 +769,8 @@ engine's budget and other ordinary users before setting PostgreSQL's connection 
 reserved administrative connections outside the sum. The checkout deadline remains 250 ms.
 
 `PROVISIOND_PENDING_DEPOSIT_LIMIT` defaults to 2 and `PROVISIOND_ACTIVE_DEPOSIT_LIMIT` to 10. The
-limits include in-flight mint reservations. The dual-rail regtest configuration can declare
+limits include in-flight mint reservations. The Lightning rail watches 32 deposits for all customers. The
+last eight of them are for customers with a machine. The dual-rail regtest configuration can declare
 `watch_range_end` as the inclusive high index of the imported range, default 9999.
 
 ## Profile parameters used here

@@ -214,8 +214,7 @@ impl State {
             rates.remove(&oldest);
         }
         let entry = rates.entry(key).or_insert((Instant::now(), 0));
-        let limit = self.p.n(if write { "write_limit" } else { "read_limit" });
-        if entry.1 >= limit {
+        if entry.1 >= self.p.pacing(source, write) {
             return Err(Error::new("rate_limited","request pacing",true,json!({"retry_after_ms":(interval-entry.0.elapsed().min(interval)).as_millis().max(1) as u64})).into());
         }
         entry.1 += 1;
@@ -2043,6 +2042,13 @@ mod reply_tests {
     }
 
     fn state(process: &Arc<Process>) -> Result<Arc<State>> {
+        paced_state(
+            process,
+            json!({"source_concurrency":2,"rate_interval_ms":60_000,"read_limit":1}),
+        )
+    }
+
+    fn paced_state(process: &Arc<Process>, value: Value) -> Result<Arc<State>> {
         let settings = crate::store::Settings::test_unreachable(Duration::from_millis(250));
         Ok(Arc::new(State {
             store: Arc::new(Store::new(
@@ -2052,9 +2058,7 @@ mod reply_tests {
                 1,
                 process.trace(),
             )?),
-            p: Parameters {
-                value: json!({"source_concurrency":2,"rate_interval_ms":60_000,"read_limit":1}),
-            },
+            p: Parameters { value },
             admission: Admission::new(1, 60, 16)?,
             catalog: BTreeMap::new(),
             queue: Box::new(Queue),
@@ -2098,6 +2102,37 @@ mod reply_tests {
         assert!(second.is_err());
         assert_eq!(entries, 4096);
         assert!(tenant.is_ok());
+    }
+
+    /// D-211: a customer who used up its own allowance leaves some for the others behind the address,
+    /// and the address still has a limit.
+    #[tokio::test]
+    async fn one_customer_does_not_use_up_the_address_of_another() {
+        let mut process = Process::new(Arc::new(|_| {}));
+        let admitted = {
+            let state = paced_state(
+                &process,
+                json!({"rate_interval_ms":60_000,"read_limit":2,"source_read_limit":5}),
+            )
+            .unwrap();
+            let caller = std::net::Ipv4Addr::new(192, 0, 2, 1).into();
+            ["one", "one", "one", "two", "two", "three"].map(|tenant| {
+                (
+                    state.source_rate(caller, false, false).is_ok(),
+                    state.rate(tenant, false).is_ok(),
+                )
+            })
+        };
+        Arc::get_mut(&mut process)
+            .unwrap()
+            .shutdown(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let (ok, no) = (true, false);
+        assert_eq!(
+            admitted,
+            [(ok, ok), (ok, ok), (ok, no), (ok, ok), (ok, ok), (no, ok)]
+        );
     }
 
     /// Serves one `POST /v1/enrol/token`, which needs no database, with `serve`. The process's

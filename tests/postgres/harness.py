@@ -348,9 +348,11 @@ class Harness:
         self.configure(self.root/'standby', self.ports[1])
         self.start('standby')
         eventually(lambda: self.sql("SELECT count(*)=1 FROM pg_stat_replication WHERE application_name='provisiond_sync' AND sync_state='sync' AND state='streaming'")=='t')
+        # pvr-7na6: a commit of the preparation waits for the standby, and a full machine can hold that up.
+        long = self.config['bootstrap_command_seconds']
         setup = '\n'.join(f"CREATE ROLE {r} LOGIN NOSUPERUSER PASSWORD '{self.passwords[r]}';" for r in self.passwords if r not in ('replicator','administrator'))
-        self.sql(setup)
-        self.sql('GRANT pg_read_all_stats TO observer;')
+        self.sql(setup,timeout=long)
+        self.sql('GRANT pg_read_all_stats TO observer;',timeout=long)
         self.identity()
         names=['synchronous_commit','synchronous_standby_names','max_connections','superuser_reserved_connections',
                'wal_level','archive_mode','archive_command','restart_after_crash','listen_addresses','port','shared_buffers',
@@ -363,8 +365,8 @@ class Harness:
         self.config['effective_primary']=observed
         self.event('effective_configuration_observed',configuration=observed,
                    sha256=hashlib.sha256(json.dumps(observed,sort_keys=True).encode()).hexdigest())
-        self.sql('CREATE SCHEMA fixture AUTHORIZATION migrator; GRANT USAGE ON SCHEMA fixture TO app;')
-        self.sql('CREATE TABLE fixture.destinations(id integer PRIMARY KEY, destination text NOT NULL); GRANT SELECT, INSERT, UPDATE ON fixture.destinations TO app;',role='migrator')
+        self.sql('CREATE SCHEMA fixture AUTHORIZATION migrator; GRANT USAGE ON SCHEMA fixture TO app;',timeout=long)
+        self.sql('CREATE TABLE fixture.destinations(id integer PRIMARY KEY, destination text NOT NULL); GRANT SELECT, INSERT, UPDATE ON fixture.destinations TO app;',role='migrator',timeout=long)
         self.event('bootstrap_complete', maintenance_mode_exception=False,
                    bootstrap_role='initdb administrator; offline replication identity only',
                    backup_name='bootstrap_backup', designated_name='provisiond_sync')

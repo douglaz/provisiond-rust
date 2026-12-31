@@ -9724,4 +9724,34 @@ the offer is sold with. Both are `null` where a driver does not state them. A cu
 - With `outcomes`, a commit that is unresolved has its own line with the outcome, without the ones before it. Whoever looks for a fault in the store sets `all` and starts the service again.
 - The package sets `listing_refresh_seconds` to 300 and no longer to 1800, so the provider's stock is read every two and a half minutes. On the first day of the internal test a server type sold out and came back within minutes, while the
   offers followed a quarter of an hour later. A read is a few requests, of the 3600 that a project has in an hour.
-- Evidence. `entry::tests::only_a_transaction_that_went_well_is_routine` has each kind of line. The cluster's machine test runs the package and fails if the log of the API or of the engine has the line of an ordinary commit.
+- Evidence. PostgreSQL 18.6, Rust 1.97.1, Cargo 1.97.0, Python 3.14.7, Nix 2.35.6, Lean 4.30.0 and k3s 1.35.8+k3s1, at commit `728b657` on 2026-12-31, in the environment that [testing.md](testing.md) describes. Each command ended with exit
+  status 0. The raw records stay outside this repository.
+  - `bash tools/iteration.sh --jobs 3 --evidence FILE`: with `entry::tests::only_a_transaction_that_went_well_is_routine`, which has each kind of line.
+  - `nix build --offline .#kubernetes-test`: its 24 steps run the package, and one fails if the log of the API or of the engine has the line of an ordinary commit.
+  - `bash tools/blocking.sh` and `bash tools/postgres.sh --jobs 3 --evidence FILE`.
+
+### D-211. An address and a customer have separate allowances
+
+- [D-176](#d-176-listener-budgets-and-temporary-key-retention) gave an address the same allowance as a customer. Customers behind one address, as in a mobile network, share it, so one of them could use it up and the others were refused although
+  each kept to its own. `source_read_limit` and `source_write_limit` now state the allowance of an address. They are optional: without them an address has the allowance of one customer, as before, and a value below that is refused at the start.
+- The package gives a customer 300 reads and 60 writes a minute, where it gave 600 and 120, and an address eight times that. A customer's page makes about one read every three seconds for each thing that it watches.
+- The check of the address still comes before the credential is looked up, so a caller without a credential costs at most 40 lookups a second. The address keeps a limit, so API-50's promise to each paced customer still ends where the
+  combined traffic of an address passes it, as D-176 says. Eight customers at their full allowance now fit.
+- Evidence. PostgreSQL 18.6, Rust 1.97.1, Cargo 1.97.0, Python 3.14.7, Nix 2.35.6 and k3s 1.35.8+k3s1, on 2026-12-31, in the environment that [testing.md](testing.md) describes. Each command ended with exit status 0. The raw records stay outside this repository.
+  - `cargo test --locked --offline --all-features --lib --bins` at commit `206b0bb`, with `one_customer_does_not_use_up_the_address_of_another` and `the_allowance_of_an_address_is_never_below_that_of_a_customer`.
+  - `nix build --offline .#kubernetes-test` at commit `6b589d0`: of 2440 reads from one address through HTTPS, exactly 2400 pass. At `206b0bb` it still expected the 600 of before, and failed.
+
+### D-212. One caller cannot use up the places of the others
+
+Three tables of the service have a fixed size and serve everybody. A review of the code found that one caller could fill each of them.
+
+- **Pending signups (API-41).** An invitation accepted any number of enrolments until its first activation, so one person could take all 64 places for the three days that a signup lives. It now has at most three pending ones, which leaves
+  two for replies that were lost. The refusal is `invitation_not_valid`. All three may still pay and become accounts, because a customer who paid must not be left outside.
+- **Used admission tokens (API-33).** A token is spent before the invitation is read, so a caller without an invitation could fill the table. Everybody else then read “invalid admission token”, which says do not try again. A full table
+  now answers `overloaded` with a constant pause, as DOM-17 has it for a refusal before any transaction, and the token stays good. The package has room for 16,384 tokens a minute, where one address can spend 480.
+- **Watched Lightning deposits.** All customers share 32. Whoever has no machine is now refused from the 25th on, so a customer whose machine is in its days of grace can still pay. The package allows a customer four open deposits
+  and no longer ten.
+- Evidence. PostgreSQL 18.6, Rust 1.97.1, Cargo 1.97.0, Python 3.14.7, Nix 2.35.6, on 2026-12-31 at commit `206b0bb`, in the environment that [testing.md](testing.md) describes. Each command ended with exit status 0. The raw records stay outside this repository.
+  - `python3 -B tests/postgres/harness.py --phase regtest --case regtest_lightning --evidence FILE`, against real Lightning nodes: the fourth pending signup of an invitation is refused, a customer without a machine is refused at 24 watched
+    deposits, and the same customer gets an invoice as soon as it has a machine.
+  - `cargo test --locked --offline --all-features --lib --bins`, with `a_full_table_of_used_codes_is_no_fault_of_the_token`.

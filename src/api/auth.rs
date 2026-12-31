@@ -143,8 +143,17 @@ impl Admission {
             return Err(invalid());
         }
         spent.retain(|_, expiry| *expiry > current);
-        if spent.len() >= self.capacity || spent.contains_key(nonce) {
+        if spent.contains_key(nonce) {
             return Err(invalid());
+        }
+        // D-212: the token is good and stays unspent, so the caller may send it again (DOM-17).
+        if spent.len() >= self.capacity {
+            return Err(Error::new(
+                "overloaded",
+                "too many signups at once",
+                true,
+                json!({"retry_after_ms":1000}),
+            ));
         }
         spent.insert(nonce.to_owned(), t + self.validity);
         Ok(ConsumedAdmission {
@@ -305,6 +314,25 @@ mod tests {
             "a code used once must stay refused after its record is removed"
         );
         assert_eq!(again, unknown);
+    }
+
+    // D-212: a full table is the service's state. It says so, and it keeps the caller's token good.
+    #[test]
+    fn a_full_table_of_used_codes_is_no_fault_of_the_token() {
+        let admission = Admission::new(1, 60, 1).unwrap();
+        let [first, second] = [(); 2].map(|()| admission.issue().unwrap().0);
+        assert!(admission.consume(&first).is_ok());
+        let full = refusal(&admission, &second).unwrap();
+        assert_eq!(
+            (&full["kind"], &full["retryable"]),
+            (&json!("overloaded"), &json!(true))
+        );
+        assert_eq!(
+            refusal(&admission, &first).unwrap()["kind"],
+            "invalid_request"
+        );
+        admission.spent.lock().unwrap().clear();
+        assert!(admission.consume(&second).is_ok());
     }
 
     // API-33/WIR-49, real cleanup: a fresh request removes old records as the lock is released.

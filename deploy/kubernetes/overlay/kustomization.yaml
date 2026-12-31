@@ -66,15 +66,16 @@ configMapGenerator:
   - name: parameters
     literals:
       # Browsers call the API directly, and about ten customers can share one address (a mobile network). Each
-      # reads every 3 to 5 seconds while a deposit or an order is open: hence 600 reads and 120 writes a minute.
+      # reads every 3 to 5 seconds while a deposit or an order is open. One customer has 300 reads and 60 writes a
+      # minute. An address has eight times that, so one customer does not use up what the others need (D-211).
       # The rates are those of docs/rate-feed-proposal.md, for an account billed in USD. `reference` is what a euro costs in
       # dollars on the day of the deployment: look at it once a month, because sales stop when the market leaves its band.
       - |-
         parameters.json={
-          "rate_interval_ms": 60000, "read_limit": 600, "write_limit": 120,
+          "rate_interval_ms": 60000, "read_limit": 300, "write_limit": 60, "source_read_limit": 2400, "source_write_limit": 480,
           "activation_sats": 10000, "lightning_floor_sats": 1, "onchain_floor_sats": 330, "confirmation_depth": 2,
           "deposit_seconds": 3600, "finality_seconds": 600, "tenant_seconds": 259200, "pending_limit": 64,
-          "admission_delay_ms": 500, "admission_validity_seconds": 60, "admission_capacity": 256,
+          "admission_delay_ms": 500, "admission_validity_seconds": 60, "admission_capacity": 16384,
           "source_concurrency": 4,
           "ceiling_seconds": 86400, "created_limit": 10, "destroyed_limit": 20, "spend_limit": 500000,
           "operator_resolution_limit": 20, "operator_retry_limit": 20, "operator_keep_limit": 20, "operator_suspension_limit": 20,

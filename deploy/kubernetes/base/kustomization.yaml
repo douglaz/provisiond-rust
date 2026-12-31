@@ -17,6 +17,8 @@ configMapGenerator:
       - PROVISIOND_STATUS_LISTEN=0.0.0.0:9090
       # D-210: without the lines of each transaction that went well, or the node keeps only minutes of the log.
       - PROVISIOND_EVENTS=outcomes
+      # D-212: open deposits of one customer. The Lightning rail watches 32 for all of them.
+      - PROVISIOND_ACTIVE_DEPOSIT_LIMIT=4
       # The standby, as the primary sees it from inside their one pod.
       - PROVISIOND_STANDBY_NAME=provisiond_sync
       - PROVISIOND_STANDBY_ROLE=replicator

@@ -21,6 +21,10 @@ impl Mode {
     }
 }
 
+/// D-212: a customer whose reply was lost enrols again. More pending signups than these would let one
+/// invitation use up the places of the others (API-41).
+const PENDING: i64 = 3;
+
 fn refused(reason: &str, message: &str) -> Error {
     Error::new("invalid_request", message, false, json!({"reason":reason}))
 }
@@ -54,7 +58,23 @@ pub(super) async fn admit(tx: &mut Transaction, digest: &Option<String>) -> Resu
             &[&digest],
         )
         .await?;
-    Ok(Some(rows.first().ok_or_else(invalid)?.get(0)))
+    let id: String = rows.first().ok_or_else(invalid)?.get(0);
+    let pending: i64 = tx
+        .rows(
+            "SELECT count(*) FROM provisiond.enrolments e JOIN provisiond.tenants t ON t.id=e.tenant_id
+             WHERE e.invitation_id=$1::text::uuid AND t.status='pending'",
+            &[&id],
+        )
+        .await?[0]
+        .get(0);
+    if pending >= PENDING {
+        return Err(refused(
+            "invitation_not_valid",
+            "This invitation has too many signups that nobody paid for",
+        )
+        .into());
+    }
+    Ok(Some(id))
 }
 
 pub(super) async fn activate(tx: &mut Transaction, tenant: &str) -> Result<()> {
