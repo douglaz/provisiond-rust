@@ -96,7 +96,8 @@ impl State {
                         json!({"field":"/additional_seconds"}),
                     )
                 })?;
-            if let Some(cap) = cap.filter(|cap| *cap < reserve) {
+            // D-209: a cap of 0 only asks for the amount, so it buys nothing even where that is 0.
+            if let Some(cap) = cap.filter(|cap| *cap < reserve || *cap == 0) {
                 refusals.push(over_cap(cap, reserve));
             }
             let (_, available) = crate::ledger::balance(tx, tenant).await?;

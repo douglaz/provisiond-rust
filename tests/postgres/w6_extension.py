@@ -271,6 +271,13 @@ def refusals(w):
         h.sql(fence % 'NULL')
         h.sql(f"UPDATE provisiond.episodes SET state='closed',closed_at=clock_timestamp(),close_reason='funded' WHERE id='{episode}'")
         gates(False, False, False)
+        # D-209: a cap of 0 is a question, so it is refused also where the time costs nothing.
+        price = "UPDATE provisiond.machines SET native_terms=jsonb_set(native_terms,'{offer,recurring_price}','%s') WHERE id='" + machine + "'"
+        listed = h.sql(f"SELECT native_terms->'offer'->'recurring_price' FROM provisiond.machines WHERE id='{machine}'")
+        h.sql(price % '"0"')
+        tail(w, tenant, path, 'price-of-zero', dict(additional_seconds=1000, max_commitment_sats=0),
+             [(400, 'invalid_request', dict(field='/max_commitment_sats', max_commitment_sats=0, required_sats=0), False)], [])
+        h.sql(price % listed)
         assert money(w) == before, 'CNF-307: a refusal writes nothing'
 
         # The same for a create, whose account, offer and channel faults come first.
