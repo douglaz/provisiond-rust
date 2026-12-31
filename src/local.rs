@@ -99,6 +99,17 @@ impl Parameters {
                     .context("read budget overflow")?,
             "read budget must admit list, balance and machine polls at advertised cadence"
         );
+        // D-211: the customers behind one address share its allowance, so it holds at least one of theirs.
+        for (shared, own) in [
+            ("source_read_limit", "read_limit"),
+            ("source_write_limit", "write_limit"),
+        ] {
+            ensure!(
+                p.value.get(shared).is_none()
+                    || (p.n(own)..=crate::wire::SAFE_INTEGER).contains(&p.n(shared)),
+                "{shared} must be a whole number and not below {own}"
+            );
+        }
         for k in [
             "lightning_floor_sats",
             "onchain_floor_sats",
@@ -150,6 +161,16 @@ impl Parameters {
             .then(|| stated["incident"].as_str())
             .flatten()
     }
+    /// D-211: the requests of one interval, for one principal or for all behind one source address.
+    pub fn pacing(&self, source: bool, write: bool) -> i64 {
+        let (own, shared) = if write {
+            ("write_limit", "source_write_limit")
+        } else {
+            ("read_limit", "source_read_limit")
+        };
+        let stated = source && self.value.get(shared).is_some();
+        self.n(if stated { shared } else { own })
+    }
     pub fn n(&self, k: &str) -> i64 {
         self.value[k].as_i64().unwrap_or(0)
     }
@@ -174,6 +195,32 @@ mod tests {
             p["listing_refresh_seconds"] = value;
         }
         p
+    }
+
+    /// D-211: an address has the allowance of one customer, unless the deployment states a larger one.
+    #[test]
+    fn the_allowance_of_an_address_is_never_below_that_of_a_customer() {
+        let stated = |value: Value| {
+            let mut p = profile(Some(json!(1800)));
+            p["source_write_limit"] = value;
+            Parameters::new(p)
+        };
+        let paced = Parameters::new(profile(Some(json!(1800)))).unwrap();
+        assert_eq!(paced.pacing(true, true), 1000);
+        let paced = stated(json!(4000)).unwrap();
+        assert_eq!(
+            [(true, true), (false, true), (true, false)].map(|(s, w)| paced.pacing(s, w)),
+            [4000, 1000, 1000]
+        );
+        for value in [
+            json!(999),
+            json!(-1),
+            json!("4000"),
+            json!(1e300),
+            json!(null),
+        ] {
+            assert!(stated(value.clone()).is_err(), "{value}");
+        }
     }
 
     /// OVR-19, OPS-51 (pvr-e0vd): the offer-listing refresh interval is required, a finite,

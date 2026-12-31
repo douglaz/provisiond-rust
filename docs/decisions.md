@@ -9729,3 +9729,11 @@ the offer is sold with. Both are `null` where a driver does not state them. A cu
   - `bash tools/iteration.sh --jobs 3 --evidence FILE`: with `entry::tests::only_a_transaction_that_went_well_is_routine`, which has each kind of line.
   - `nix build --offline .#kubernetes-test`: its 24 steps run the package, and one fails if the log of the API or of the engine has the line of an ordinary commit.
   - `bash tools/blocking.sh` and `bash tools/postgres.sh --jobs 3 --evidence FILE`.
+
+### D-211. An address and a customer have separate allowances
+
+- [D-176](#d-176-listener-budgets-and-temporary-key-retention) gave an address the same allowance as a customer. Customers behind one address, as in a mobile network, share it, so one of them could use it up and the others were refused although
+  each kept to its own. `source_read_limit` and `source_write_limit` now state the allowance of an address. They are optional: without them an address has the allowance of one customer, as before, and a value below that is refused at the start.
+- The package gives a customer 300 reads and 60 writes a minute, where it gave 600 and 120, and an address eight times that. A customer's page makes about one read every three seconds for each thing that it watches.
+- The check of the address still comes before the credential is looked up, so a caller without a credential costs at most 40 lookups a second. The address keeps a limit, so API-50's promise to each paced customer still ends where the
+  combined traffic of an address passes it, as D-176 says. Eight customers at their full allowance now fit.
