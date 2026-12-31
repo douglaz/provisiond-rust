@@ -109,6 +109,10 @@ def run(jobs):
               f"wall_seconds={record['wall_seconds']}", flush=True)
         if code or not record['complete']:
             print((folder/'output').read_text(), file=sys.stderr, flush=True)
+            # The root is in memory and goes with the unit, so the end of each log is printed here.
+            for log in sorted(folder.rglob('*.log')):
+                print(f'== {log.relative_to(folder)}', *log.read_text(errors='replace').splitlines()[-40:],
+                      sep='\n', file=sys.stderr, flush=True)
         return record
 
     started = time.monotonic()

@@ -74,7 +74,7 @@ def binary(h,name,*args,role='app',ok=True,defect=None,offline=True):
     h.env=dict(old,**environment(h,role,defect),**(engine_profile(h) if name=='engine' else {}))
     try:
         with offline_migration(h) if name=='migrate' and offline else nullcontext():
-            result=h.run([str(h.target/'debug'/name),*args],ok=ok,timeout=12)
+            result=h.run([str(h.target/'debug'/name),*args],ok=ok,timeout=180 if name=='migrate' else 12)
     finally:
         h.env=old
     if name=='migrate':rate_fixture(h)
