@@ -15,6 +15,8 @@ configMapGenerator:
       - CREDENTIALS_DIRECTORY=/credentials
       - PROVISIOND_LOCAL_PARAMETERS=/etc/provisiond/parameters.json
       - PROVISIOND_STATUS_LISTEN=0.0.0.0:9090
+      # D-210: without the lines of each transaction that went well, or the node keeps only minutes of the log.
+      - PROVISIOND_EVENTS=outcomes
       # The standby, as the primary sees it from inside their one pod.
       - PROVISIOND_STANDBY_NAME=provisiond_sync
       - PROVISIOND_STANDBY_ROLE=replicator

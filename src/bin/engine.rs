@@ -23,7 +23,11 @@ async fn main() {
         return;
     }
     // D-119: one trace writer thread prints every event this process traces.
-    let mut process = Process::new(Arc::new(|event| println!("{event}")));
+    let printer = entry::event_printer().unwrap_or_else(|error| {
+        eprintln!("provisiond engine: {error:#}");
+        std::process::exit(1);
+    });
+    let mut process = Process::new(printer);
     let trace = process.trace();
     let result = async {
         let store = entry::local_engine_store(process.clone(), trace.clone())?;

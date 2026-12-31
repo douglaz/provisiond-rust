@@ -2,7 +2,42 @@
 use crate::environment::{credentials_directory, secret_from, setting};
 use crate::store::{PoolSize, Process, Settings, Store, Trace, migration::MigrationOptions};
 use anyhow::{Context, Result, ensure};
+use serde_json::Value;
 use std::{env, sync::Arc, time::Duration};
+
+/// D-210: what prints this process's events. `PROVISIOND_EVENTS=outcomes` leaves out the lines of a transaction that
+/// went as it should: an idle engine makes about 80 a second, and with seven lines each a node's log ends within minutes.
+pub fn event_printer() -> Result<Trace> {
+    let outcomes = match env::var_os("PROVISIOND_EVENTS") {
+        None => false,
+        Some(value) if value == "all" => false,
+        Some(value) if value == "outcomes" => true,
+        Some(_) => anyhow::bail!("PROVISIOND_EVENTS must be all or outcomes"),
+    };
+    Ok(Arc::new(move |event| {
+        if !(outcomes && routine(&event)) {
+            println!("{event}");
+        }
+    }))
+}
+
+/// A line that is written for every transaction and says that nothing is wrong with it.
+fn routine(event: &Value) -> bool {
+    match event["event"].as_str().unwrap_or_default() {
+        "owner_accepted"
+        | "commit_possible_dispatch"
+        | "commit_owner_completed"
+        | "commit_accounting_registered"
+        | "commit_accounting_completed"
+        | "commit_observer_sample"
+        | "transaction_rollback_acknowledged"
+        | "external_entry" => true,
+        "commit_classified" => event["outcome"] == "acknowledged",
+        "generation_checked" => event["equal"] == true,
+        "transaction_resources_released" => event["discarded"] == false,
+        _ => false,
+    }
+}
 
 // STO-55: "The deployment MUST state the engine's worker count and each replica's read and
 // write request concurrency (OVR-19); the pools are sized from them." The local profile's
@@ -472,5 +507,34 @@ mod tests {
         // The control: an absolute directory is the supervisor's, and its credential is read.
         let delivered = root.0.join("delivered").into_os_string();
         run(delivered, None, Some("host=127.0.0.1 dbname=delivered"));
+    }
+
+    #[test]
+    fn only_a_transaction_that_went_well_is_routine() {
+        use serde_json::json;
+        for (event, expected) in [
+            (json!({"event":"owner_accepted"}), true),
+            (
+                json!({"event":"commit_classified","outcome":"acknowledged"}),
+                true,
+            ),
+            (
+                json!({"event":"commit_classified","outcome":"unresolved"}),
+                false,
+            ),
+            (
+                json!({"event":"commit_classified","outcome":"rejected"}),
+                false,
+            ),
+            (json!({"event":"generation_checked","equal":false}), false),
+            (
+                json!({"event":"transaction_resources_released","discarded":true}),
+                false,
+            ),
+            (json!({"event":"alarm"}), false),
+            (json!({"no":"event"}), false),
+        ] {
+            assert_eq!(routine(&event), expected, "{event}");
+        }
     }
 }

@@ -298,7 +298,7 @@ def prepare():
         "REPLACE-lightning": "lightning", "REPLACE-lnd": "lnd",
         # What is the test's own: another chain and shorter times.
         '"network": "bitcoin"': '"network": "regtest"',
-        '"cadence_seconds": 60': '"cadence_seconds": 2', '"listing_refresh_seconds": 1800': '"listing_refresh_seconds": 10',
+        '"cadence_seconds": 60': '"cadence_seconds": 2', '"listing_refresh_seconds": 300': '"listing_refresh_seconds": 10',
         '"account_sweep_seconds": 60, "rederivation_seconds": 3600': '"account_sweep_seconds": 5, "rederivation_seconds": 5',
         "REPLACE-age1": recipient,
         "components:\n": "components:\n  - ../test\n",
@@ -708,6 +708,10 @@ def journey():
     with step("no secret is in a log or in an object of the cluster but the Secrets"):
         node.succeed("(" + KUBECTL + "get configmap,deployment,statefulset,cronjob,job,pod,event -o yaml; for pod in $(" + KUBECTL
                      + "get pod -o name); do " + KUBECTL + "logs --all-containers $pod; done) > /root/everything")
+        # D-210: an idle engine must not push the lines that matter out of the node's log.
+        for part in ("api", "engine"):
+            said = node.succeed(f"{KUBECTL}logs deployment/{part} -c {part}")
+            assert '"event":' in said and '"event":"owner_accepted"' not in said, (part, said[-2000:])
         # The checks of the two servers name a user that may connect: a refused one fills the log.
         node.fail("grep -F 'no pg_hba.conf entry' /root/everything")
         for path in node.succeed("find /root/provisiond-secrets -type f ! -name database-url").split():

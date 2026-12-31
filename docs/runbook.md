@@ -581,6 +581,11 @@ The engine also writes one line with no episode when the store itself waits: "Th
 request with the same idempotency key gets the first answer. Restore the standby as in [recovery.md](recovery.md). Do not remove it
 from `synchronous_standby_names` to make the writes go on.
 
+### The events in the log
+
+The API and the engine print one JSON line for each event. `PROVISIOND_EVENTS=outcomes` leaves out what every transaction writes when it goes well, and keeps each commit that was rejected or is
+unresolved, each discarded session and everything else. `all`, the default, prints every line. Use it while you look for a fault in the store itself. Any other value stops the start ([D-210](decisions.md#d-210-the-log-of-an-idle-service-reaches-back-days-and-the-stock-is-read-more-often)).
+
 ### The status page
 
 With `PROVISIOND_STATUS_LISTEN=ADDRESS:PORT` the API and the engine each serve `GET /status` there: the open alarms as JSON, by kind, with
