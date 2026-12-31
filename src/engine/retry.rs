@@ -17,10 +17,8 @@ const PAUSE: Duration = Duration::from_millis(10);
 pub(super) fn commit_class(outcome: &CommitOutcome) -> Option<RetryClass> {
     match outcome {
         CommitOutcome::Unresolved { .. } => Some(RetryClass::LostReply),
-        CommitOutcome::Rejected { reason } if reason.contains("40001") => {
-            Some(RetryClass::Serialization)
-        }
-        CommitOutcome::Rejected { reason } if reason.contains("23") => None,
+        CommitOutcome::Rejected { code, .. } if code == "40001" => Some(RetryClass::Serialization),
+        CommitOutcome::Rejected { code, .. } if code.starts_with("23") => None,
         _ => Some(RetryClass::StoreError),
     }
 }
