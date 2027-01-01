@@ -1,0 +1,123 @@
+# RSC-12/13/15/16/47: the rescue interpreter receives the inputs on stdin.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+exec 2>/dev/null
+
+work=$(mktemp -d)
+target=$work/target
+mkdir "$target"
+mounted=
+cleanup() {
+    if [[ -n $mounted ]]; then umount "$target" || return; fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+
+IFS= read -r line
+host=$(printf '%s' "$line" | base64 -d)
+[[ $host =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]]
+IFS= read -r line
+printf '%s' "$line" | base64 -d > "$work/keys"
+unset line
+test -s "$work/keys"
+
+# Select the first pair in device-name order. A single drive has no RAID.
+inventory=$(lsblk -dnpo NAME,SIZE,TYPE -b)
+mapfile -t disks < <(printf '%s\n' "$inventory" | awk '$3=="disk" && $1 ~ /^\/dev\/[a-z0-9]+$/ {print $1 " " $2}' | sort)
+selected=()
+for ((i=0; i<${#disks[@]}; i++)); do
+    read -r first size <<< "${disks[i]}"
+    for ((j=i+1; j<${#disks[@]}; j++)); do
+        read -r second other <<< "${disks[j]}"
+        if [[ $size == "$other" ]]; then selected=("$first" "$second"); break 2; fi
+    done
+done
+if (( ${#disks[@]} == 1 )); then selected=("${disks[0]%% *}"); fi
+test "${#selected[@]}" -gt 0
+raid=$((${#selected[@]} - 1))
+
+installer=$(command -v installimage || printf '%s' /root/.oldroot/nfs/install/installimage)
+installer=$(readlink -f "$installer")
+test -x "$installer"
+images=$(dirname "$installer")/../images
+image=$(find "$images/" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' |
+    awk 'tolower($0) ~ /^ubuntu-(24\.04(\.[0-9]+)?|2404)(-noble)?-(amd64|64)-(base|minimal)\.tar\.(gz|zst|xz)$/' |
+    sort -V | tail -n 1)
+test -n "$image"
+{
+    printf 'DRIVE1 %s\n' "${selected[0]}"
+    if ((raid)); then printf 'DRIVE2 %s\nSWRAIDLEVEL 1\n' "${selected[1]}"; fi
+    printf 'SWRAID %s\nBOOTLOADER grub\nHOSTNAME %s\n' "$raid" "$host"
+    if test -d /sys/firmware/efi; then echo 'PART /boot/efi esp 256M'; fi
+    printf 'PART /boot ext3 1024M\nPART / ext4 all\nIMAGE %s/%s\n' "$images" "$image"
+    printf 'SSHKEYS_URL %s/keys\nTAKE_OVER_RESCUE_SYSTEM_SSH_PUBLIC_KEYS no\n' "$work"
+} > "$work/config"
+
+# A mark from an earlier run cannot validate this one.
+mark=${work##*/}
+[[ $mark =~ ^[a-zA-Z0-9._-]+$ ]]
+cat > "$work/hook" <<'HOOK'
+@POST_INSTALL@
+HOOK
+printf 'printf "%%s\\n" "%s" > /root/post-install-finished\nsync\n' "$mark" >> "$work/hook"
+chmod 700 "$work/hook"
+# GNU timeout starts its own process group in non-foreground mode.
+timeout --kill-after=5 "${1}s" "$installer" -a -c "$work/config" -x "$work/hook" </dev/null >/dev/null || true
+
+# Find the installed root among the selected drives and their assembled arrays.
+# A mark produced by this run identifies the filesystem even on installer failure.
+devices=$(lsblk -nrpo NAME,FSTYPE "${selected[@]}")
+root=
+while read -r device filesystem; do
+    [[ $filesystem == ext4 && $device =~ ^/dev/[a-zA-Z0-9/_-]+$ ]] || continue
+    if mount -t ext4 -o ro,noload "$device" "$target"; then
+        mounted=yes
+        if [[ -f $target/root/post-install-finished && $(< "$target/root/post-install-finished") == "$mark" ]]; then
+            root=$device
+        fi
+        umount "$target"
+        mounted=
+        [[ -z $root ]] || break
+    fi
+done <<< "$devices"
+test -n "$root"
+mount -t ext4 "$root" "$target"
+mounted=yes
+install -d -m 755 "$target/run/sshd"
+
+# Only now may the caller send the seed. Decode it directly to the installed filesystem.
+printf 'ready\n'
+seed=$target/var/lib/cloud/seed/nocloud
+install -d -m 700 "$seed"
+IFS= read -r line
+printf '%s' "$line" | base64 -d > "$seed/meta-data"
+IFS= read -r line
+printf '%s' "$line" | base64 -d > "$seed/user-data"
+unset line
+chown 0:0 "$seed" "$seed/user-data" "$seed/meta-data"
+chmod 700 "$seed"
+chmod 600 "$seed/user-data" "$seed/meta-data"
+sync
+umount "$target"
+mounted=
+mount -t ext4 -o ro,noload "$root" "$target"
+mounted=yes
+test "$(< "$target/root/post-install-finished")" = "$mark"
+cmp -s "$work/keys" "$target/root/.ssh/authorized_keys"
+# Check the effective SSH configuration including its drop-ins.
+sshd=$(chroot "$target" /usr/sbin/sshd -T)
+for required in 'authenticationmethods publickey' 'passwordauthentication no' 'kbdinteractiveauthentication no' 'authorizedkeysfile .ssh/authorized_keys' 'authorizedkeyscommand none' 'trustedusercakeys none'; do
+    grep -Fxq "$required" <<< "$sshd"
+done
+if grep -iqE '^[[:space:]]*match[[:space:]]' "$target/etc/ssh/sshd_config" "$target"/etc/ssh/sshd_config.d/*.conf; then
+    exit 1
+fi
+grep -Exq 'permitrootlogin (without-password|prohibit-password)' <<< "$sshd"
+for file in user-data meta-data; do
+    digest=$(sha256sum "$seed/$file")
+    printf '%s\n' "${digest%% *}"
+done
+umount "$target"
+mounted=
+hwclock --systohc --utc

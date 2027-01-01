@@ -836,6 +836,27 @@ impl State {
         let snapshot = &selected.snapshot;
         let offer_id = v["offer"].as_str().context("offer")?;
         let offer = selected.offer();
+        if let Some(o) = offer {
+            let ready_by = wire::ready_by(v);
+            let minimum = o["min_ready_seconds"].as_i64().filter(|n| *n > 0);
+            let valid = if o["kind"] == "bare_metal" {
+                match (ready_by, minimum) {
+                    (Some(instant), Some(seconds)) => tx.rows(
+                        "SELECT $1::text::timestamptz >= clock_timestamp() + $2::bigint * interval '1 second'",
+                        &[&instant, &seconds],
+                    ).await?[0].get(0),
+                    _ => false,
+                }
+            } else {
+                v.get("ready_by").is_none()
+            };
+            wire::least(if valid {
+                vec![]
+            } else {
+                vec!["/ready_by".into()]
+            })?;
+            crate::terms::validate_included_install(v, o)?;
+        }
         let pay_first = pricing::pay_first(descriptor);
         let runway = v["runway_seconds"].as_i64().context("runway")?;
         let min_runway = pricing::wind_seconds(descriptor)?;
@@ -1016,7 +1037,7 @@ impl State {
                     .join(" ")
             );
         }
-        tx.rows("UPDATE provisiond.operations SET request=$2::text::jsonb,correlation_id=$3,admitted_sats=$4 WHERE id=$1::text::uuid RETURNING id",&[&id,&request.to_string(),&correlation,&price.reserve]).await?;
+        tx.rows("UPDATE provisiond.operations SET request=$2::text::jsonb,correlation_id=$3,admitted_sats=$4,request_summary=CASE WHEN $5::text IS NULL THEN request_summary ELSE request_summary||jsonb_build_object('ready_by',$5::text) END WHERE id=$1::text::uuid RETURNING id",&[&id,&request.to_string(),&correlation,&price.reserve,&wire::ready_by(v)]).await?;
         self.ceiling(
             tx,
             tenant,
@@ -1089,11 +1110,11 @@ impl State {
             }
             return Ok(v);
         }
-        if act == Some(Act::Providers) {
-            return self.provider_catalogue(tenant, None).await;
-        }
-        if act == Some(Act::Offers) {
-            return self.provider_catalogue(tenant, Some(id)).await;
+        if matches!(act, Some(Act::Providers | Act::Offers)) {
+            let bare_metal = query(&r.target, "include_kinds")?.as_deref() == Some("bare_metal");
+            return self
+                .provider_catalogue(tenant, (act == Some(Act::Offers)).then_some(id), bare_metal)
+                .await;
         }
         if act == Some(Act::Balance) {
             let page = if query(&r.target, "commitments")?.as_deref() == Some("true") {

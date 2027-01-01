@@ -601,7 +601,7 @@ impl State {
             // tenant. Retirement copies the actual kind and audit identity,
             // independently of receipt scope or any prior operator decision.
             // No retired identity is eligible for a new decision below.
-            self.store.value("SELECT COALESCE((SELECT to_jsonb(o) FROM provisiond.operations o WHERE id::text=$1 AND ($2::text IS NULL OR tenant_id=$2)),(SELECT jsonb_build_object('tenant_id',o.tenant_id,'retired',true,'kind',o.kind,'machine_id',o.machine_id) FROM provisiond.retired_operations o WHERE o.id::text=$1 AND ($2::text IS NULL OR o.tenant_id=$2)),'null')::text",&[&id,&tenant_override]).await?
+            self.store.value("SELECT COALESCE((SELECT to_jsonb(o)-'request'-'installation_request' FROM provisiond.operations o WHERE id::text=$1 AND ($2::text IS NULL OR tenant_id=$2)),(SELECT jsonb_build_object('tenant_id',o.tenant_id,'retired',true,'kind',o.kind,'machine_id',o.machine_id) FROM provisiond.retired_operations o WHERE o.id::text=$1 AND ($2::text IS NULL OR o.tenant_id=$2)),'null')::text",&[&id,&tenant_override]).await?
         } else {
             self.store.value("SELECT COALESCE((SELECT to_jsonb(e)||jsonb_build_object('tenant_id',m.tenant_id,'provider_account',m.provider_account) FROM provisiond.episodes e JOIN provisiond.machines m ON m.id=e.machine_id WHERE e.id::text=$1 AND ($2::text IS NULL OR m.tenant_id=$2)),'null')::text",&[&id,&tenant_override]).await?
         };

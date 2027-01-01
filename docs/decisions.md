@@ -9885,3 +9885,63 @@ hold all 128.
 - D-212's room for used admission tokens depends on three settings. With real money the start is
   refused when `admission_capacity` is less than all connections can obtain while a token is valid.
 - An active customer's default is four open deposits, as the package has it, and no longer ten.
+
+### D-220. A rescue attempt owns an in-memory key
+
+RSC-19 says “the engine MUST retain the ephemeral private key in the operation's recovery
+directory” when the rescue exit is uncertain. OPS-52 has yet to hand the server over, so there is
+no customer machine to recover access to. Each attempt uses a fresh Ed25519 key in memory. A
+restart in the installation step starts with a new key and a fresh rescue boot. The rescue
+registration can remain at Robot and is identified by its operation and a unique suffix.
+Manual registration cleanup follows PRV-9. Any future action on an attached machine requires
+the RSC-19 recovery procedure.
+
+The implementation uses russh 0.65.4 with ring, with default features disabled and RSA host-key
+support enabled. The host-key callback verifies the algorithm and SHA-256 digest before public-key
+authentication. A wrong fingerprint requires a TCP key exchange to detect and never reaches
+authentication. Missing pins stop before TCP. The installed start probe completes key exchange
+without sending a login. SSH replies are bounded, checked against an exact read-back protocol
+and discarded. Robot's successful activation body is discarded without decoding its password.
+
+### D-221. The installer receives the keys before it exits and the seed follows
+
+The rescue implementation uses the measured activation and last-rescue behavior in ADR-0041 and
+the Robot notes. The published reference supplies request shape and limits. The measured replies
+control pin timing and selection.
+
+In installimage `65350f6`, `get_options.sh` recognizes `-a -c FILE -x HOOK` and registers the executable hook.
+`autosetup.sh` reads stdin during its countdown and reopens an editor for invalid configuration.
+`functions.sh` reads `SSHKEYS_URL` locally, drops password disabling for an empty key file, and logs
+a failed `execute_postinstall_script`. `install.sh` copies authorized keys and saves the config and
+log. `report.functions.sh` sends the config and log to the provider. `config.sh` locates the rescue
+image inventory. The wrapper closes installer stdin, caps its process group and keeps first-boot
+data outside that process even after a nonzero exit.
+
+The guest hook installs cloud-init if needed, keeps networking and SSH keys from the installer,
+disables password access and writes an attempt-specific completion marker last. The rescue script
+identifies the root filesystem by that marker, writes the root-only NoCloud seed, syncs and mounts
+again read-only. It verifies both digests, the marker, the exact authorized-keys file and effective
+SSH configuration before writing the hardware clock in UTC. The specification's first-boot VM
+verification exercised the seed and cloud-init. Real installer and disk behavior are pending a
+live run.
+
+### D-222. Release and late cancellation share the existing charge boundary
+
+OPS-52 keeps the fingerprint, server number and corroborating main IPv4. The same identity
+protects ownership while the installation is open. OPS-53 uses the database clock for admission,
+the order licence and expiry. The provider sender checks the deadline again at its last send
+boundary. Settlement arbitrates with commitment release under the tenant and operation locks.
+After expiry, an empty auction history alone leaves the operation open for later attribution.
+
+The cancellation licence is written once before its request. A crash between that write and the
+send can leave a cancellation that never left, with no durable proof of that fact. The pass reads
+until the server is gone and raises the unresolved-cancellation alarm. A restored history that
+may have lost a cancellation licence uses the same read-only disposition after fresh attribution.
+An operator compares the provider's records before taking over. A restart after the start step
+was recorded observes the boot within its bound. When no start was observed, the next attempt
+starts from rescue.
+
+An open operation counts in both account caps through delivery and installation. Expiry
+and cancellation change the account's exposure only after a settled order outcome or a direct
+absence. The reserved customer money returns in full on absence. A delivered server's first
+billable unit is recorded as an operator deficiency.

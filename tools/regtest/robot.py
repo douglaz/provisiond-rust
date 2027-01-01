@@ -2,6 +2,7 @@
 from base64 import b64decode, b64encode
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from getpass import getuser
 from hashlib import md5
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address, IPv6Address
@@ -12,6 +13,8 @@ from threading import Lock
 from time import monotonic
 from urllib.parse import parse_qs, unquote
 from zoneinfo import ZoneInfo
+
+from robot_ssh import Guest
 
 
 MARKER = 'auction-account'
@@ -45,7 +48,7 @@ def error(status, code, **details):
 
 
 class Robot:
-    def __init__(self, user, password):
+    def __init__(self, user, password, *, disk_root=None, ssh_port=None):
         self.authorization = 'Basic ' + b64encode(f'{user}:{password}'.encode()).decode()
         self.lock = Lock()
         self.offers = {n: product(n) for n in range(1, 10)}
@@ -73,6 +76,22 @@ class Robot:
         self.failed_logins = 0
         self.locked_until = 0
         self.next_fault = {}
+        self.disk_root, self.ssh_port = disk_root, ssh_port
+        self.guests = {}
+        self.rescue_faults = deque()
+        self.start_faults = deque()
+        self.keep_rescue_active = False
+
+    def close_guests(self):
+        with self.lock:
+            for guest in self.guests.values():
+                guest.stop()
+                events = guest.folder / 'events'
+                if events.exists():
+                    for expected in ('unexpected-command', 'unexpected-installer-input'):
+                        if expected in events.read_text():
+                            self.violations.append(expected)
+
 
     def add_foreign(self, number):
         with self.lock:
@@ -81,6 +100,8 @@ class Robot:
 
     def remove_server(self, number):
         self.servers.pop(number, None)
+        if number in self.guests:
+            self.guests[number].stop()
         if not self.keep_address:
             self.addresses.pop(number, None)
 
@@ -108,6 +129,10 @@ class Robot:
                 continue
             number = t['product']['id'] + 100
             view = server(number)
+            if self.disk_root is not None:
+                ip = str(IPv4Address(int(IPv4Address(socket.gethostbyname('localhost'))) + number))
+                view.update(server_ip=ip, fixture_ssh_port=self.ssh_port)
+                self.guests[number] = Guest(self.disk_root / str(number), ip, self.ssh_port, getuser())
             t.update(status='ready', server_number=number, server_ip=view['server_ip'])
             self.servers[number] = dict(view=view, listed=now+self.hide_list,
                                         readable=now+self.hide_read, gone=None)
@@ -183,7 +208,41 @@ class Robot:
         if path == '/server' and method == 'GET':
             rows = [dict(server=s['view']) for s in self.servers.values() if s['listed'] <= now]
             return (200, rows) if rows else error(404, 'SERVER_NOT_FOUND')
+        if path.startswith(('/boot/', '/reset/')):
+            _, family, raw, *tail = path.split('/')
+            number = int(raw)
+            if (method != 'GET' and number in self.foreign) or number not in self.guests:
+                return self.refuse('rescue write without a delivered server') if method != 'GET' else error(404, 'NOT_FOUND')
+            if number not in self.servers:
+                return error(404, 'SERVER_NOT_FOUND')
+            guest = self.guests[number]
+            ip = self.servers[number]['view']['server_ip']
+            record = dict(server_number=number, server_ip=ip, active=guest.active)
+            if family == 'reset' and not tail and method == 'POST':
+                if args != {'type': ['hw']}:
+                    return self.refuse('non-hardware reset')
+                faults = self.rescue_faults if guest.active else self.start_faults
+                guest.boot(faults.popleft() if faults else None, self.keep_rescue_active)
+                return 200, dict(reset=dict(server_number=number))
+            if family == 'boot' and tail == ['rescue', 'last'] and method == 'GET':
+                return (200, dict(rescue=dict(record, **guest.last))) if guest.last else error(404, 'NOT_FOUND')
+            if family == 'boot' and tail == ['rescue']:
+                if method == 'POST':
+                    keys = args.get('authorized_key[]', [])
+                    if guest.active or set(args) != {'os', 'authorized_key[]'} or args['os'] != ['linux'] or len(keys) != 1:
+                        return self.refuse('unsafe rescue activation')
+                    key = self.keys.get(keys[0], {})
+                    if not key.get('name', '').startswith('rescue-'):
+                        return self.refuse('activation reused an order or customer key')
+                    guest.activate(key['data'])
+                    record.update(active=True, password=secrets.token_hex(16))
+                elif method == 'DELETE':
+                    guest.active = False
+                    record.update(active=False)
+                return 200, dict(rescue=record)
+            return self.refuse('undeclared rescue endpoint')
         if path.startswith('/server/'):
+
             _, _, raw, *rest = path.split('/')
             number = int(raw)
             if method != 'GET' and number in self.foreign:
@@ -233,9 +292,10 @@ class Handler(BaseHTTPRequestHandler):
             now = monotonic()
             order_path = path.startswith('/order/')
             fault = robot.next_fault.pop((method, path), None)
-            family = '/server' if path == '/server' or path.startswith('/server/') else (method, path)
+            family = next((stem for stem in ('/server', '/boot', '/reset')
+                           if path == stem or path.startswith(stem + '/')), (method, path))
             limit, interval = (20, 86400) if method == 'POST' and path == ORDERS else (
-                (200, 3600) if family == '/server' else (500, 3600))
+                ({'/server': 200, '/reset': 50}.get(family, 500), 3600))
             calls = robot.budgets[family]
             while calls and calls[0] <= now - interval:
                 calls.popleft()
@@ -296,6 +356,62 @@ def descriptor(url, credential, **changes):
                      currency='EUR', price_basis='net', max_servers=5, max_month_cents=20000,
                      max_offer_month_cents=5000, min_memory_gb=16, max_offers=10,
                      image='ubuntu-24.04', delivery_alarm_seconds=5400, margin_bps=1000,
+                     rescue_seconds=900, first_start_seconds=900, installation_seconds=3600,
+                     min_ready_seconds=3600, fixture_ssh_user=getuser(),
                      meter_seconds=1, call_seconds=3, read_seconds=3, visibility_seconds=1,
                      resolution_seconds=1, hold_seconds=1, margin_seconds=1,
                      negative_seconds=3, max_rate_outage_seconds=600), **changes)
+
+
+class RobotLab:
+    name = 'robot'
+    vm = None
+
+    def __init__(self, folder, port, ssh_port, rates_port):
+        self.folder, self.port = folder, port
+        self.rates_port = rates_port
+        self.password = secrets.token_hex(32)
+        self.robot = Robot(self.name, self.password, disk_root=folder / 'servers', ssh_port=ssh_port)
+        self.server = self.thread = self.exchange = None
+
+    def start(self):
+        from exchange import Exchange
+        from threading import Thread
+
+        (self.folder / 'servers').mkdir(parents=True, mode=0o700)
+        (self.folder / 'control/rates').mkdir(parents=True)
+        (self.folder / 'control/rates/venues').write_text(f'http://localhost:{self.rates_port}')
+        (self.folder / 'machine.log').touch()
+        self.exchange = Exchange(self.rates_port)
+        self.server = Server(self.port, self.robot)
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def account(self):
+        return descriptor(f'http://localhost:{self.port}', self.name)
+
+    def credential(self):
+        return f'{self.name}\n{self.password}\n'
+
+    def ready(self):
+        assert self.thread.is_alive()
+
+    def engine(self):
+        return dict(PROVISIOND_TEST_CONTROL=str(self.folder / 'control'))
+
+    def rates(self):
+        from hetzner import Hetzner
+        rates = Hetzner.rates(self)
+        rates['currencies']['EUR'] = rates['currencies'].pop('USD')
+        rates['currencies']['EUR']['minor_scale'] = 2
+        return rates
+
+    def stop(self):
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.thread.join(3)
+        self.robot.close_guests()
+        if self.exchange is not None:
+            self.exchange.stop()
+        assert not self.robot.violations, self.robot.violations

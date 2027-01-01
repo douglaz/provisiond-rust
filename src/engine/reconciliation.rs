@@ -1,4 +1,5 @@
 //! OPS-27/28/29/30/32/33: read-only provider evidence, retained across store retries.
+mod installation;
 use super::credentials::ReadTiming;
 use super::resolution::Resolution;
 use super::startup::{PassEnd, Unowned};
@@ -361,7 +362,7 @@ impl Engine {
                 tx.rows("UPDATE provisiond.operations SET mutation_wait_ended_at=updated_at WHERE id=$1::text::uuid AND tenant_id=$2 AND status='needs_reconciliation' AND mutation_wait_ended_at IS NULL RETURNING id",&[&id,&tenant]).await?;
             }
             // OPS-27: a durable LNVPS absence is usable even after credential rejection.
-            let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(o)||jsonb_build_object(
+            let rows=tx.rows("SELECT COALESCE(jsonb_agg((to_jsonb(o)-'installation_request')||jsonb_build_object(
                 'restoring',EXISTS(SELECT 1 FROM provisiond.recovery_incidents WHERE closed_at IS NULL),'wait_ended',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_visibility_ms',ceil(1000*greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))::bigint)),'[]')::text
              FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account
              WHERE o.status='needs_reconciliation' AND o.resolution IS NULL AND (
@@ -418,7 +419,7 @@ impl Engine {
         // eligibility and credential health. Run after the pending-operation reads
         // so a newly observed in-progress match is retained before this check.
         let expired=self.transaction(&component,|tx|Box::pin(async move {
-            let rows=tx.rows("SELECT o.id::text,o.tenant_id FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.kind='create' AND o.status='needs_reconciliation' AND o.resolution IS NULL AND COALESCE(o.error->'details'->'reconciliation'->>'in_progress','false')<>'true' AND COALESCE(o.error->'details'->'reconciliation'->>'single_match','false')<>'true' AND NOT (COALESCE(o.error->'details'->'reconciliation'->>'authoritative','false')='true' AND COALESCE(o.error->'details'->'reconciliation'->>'matches','0')='1') AND clock_timestamp()>=COALESCE(o.mutation_wait_ended_at,o.updated_at)+(a.descriptor->>'negative_seconds')::bigint*interval '1 second' AND EXISTS(SELECT 1 FROM provisiond.commitments c WHERE c.id=o.commitment_id AND c.state='open') ORDER BY o.tenant_id,o.id",&[]).await?;
+            let rows=tx.rows("SELECT o.id::text,o.tenant_id FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account JOIN provisiond.provider_account_status s ON s.provider_account=o.provider_account WHERE o.kind='create' AND o.status='needs_reconciliation' AND o.resolution IS NULL AND o.installation_step IS NULL AND COALESCE(o.error->'details'->'reconciliation'->>'in_progress','false')<>'true' AND COALESCE(o.error->'details'->'reconciliation'->>'single_match','false')<>'true' AND NOT (COALESCE(o.error->'details'->'reconciliation'->>'authoritative','false')='true' AND COALESCE(o.error->'details'->'reconciliation'->>'matches','0')='1') AND clock_timestamp()>=COALESCE(o.mutation_wait_ended_at,o.updated_at)+(a.descriptor->>'negative_seconds')::bigint*interval '1 second' AND EXISTS(SELECT 1 FROM provisiond.commitments c WHERE c.id=o.commitment_id AND c.state='open') ORDER BY o.tenant_id,o.id",&[]).await?;
             Ok(rows.iter().map(|row|(row.get(0),row.get(1))).collect::<Vec<(String,String)>>())
         })).await?;
         for (id, tenant) in &expired {
@@ -459,6 +460,37 @@ impl Engine {
         })
         .await?;
         component.trace(json!({"event":"resolution_sweep_complete"}));
+        Ok(())
+    }
+
+    /// OPS-53: deadlines advance independently of provider reconciliation and SSH.
+    pub async fn release_dedicated_deadlines(&self, d: &Dispatcher) -> Result<()> {
+        if !d
+            .catalog
+            .values()
+            .any(|descriptor| descriptor["kind"] == crate::terms::ROBOT)
+        {
+            return Ok(());
+        }
+        self.database.ensure_new_work()?;
+        let component = self.database.reconciliation_component();
+        let due = self.transaction(&component, |tx| Box::pin(async move {
+            let rows = tx.rows(
+                "SELECT o.id::text,o.tenant_id FROM provisiond.operations o WHERE kind='create'
+                 AND (status='needs_reconciliation' OR (status='running' AND about_to_order_at IS NOT NULL))
+                 AND clock_timestamp()>=(request_summary->>'ready_by')::timestamptz
+                 AND COALESCE(error#>>'{details,reason}','')<>'not_ready_in_time'
+                 ORDER BY tenant_id,id", &[],
+            ).await?;
+            Ok(rows.iter().map(|r| (r.get::<_,String>(0),r.get::<_,String>(1))).collect::<Vec<_>>())
+        })).await?;
+        for (id, tenant) in due {
+            self.transaction(&component, move |tx| {
+                let (id, tenant) = (id.clone(), tenant.clone());
+                Box::pin(async move { tx.release_ready_by(&id, &tenant).await })
+            })
+            .await?;
+        }
         Ok(())
     }
 
@@ -624,6 +656,31 @@ impl Engine {
             })
             .await?;
         let mut known: std::collections::BTreeSet<_> = ordered.into_iter().collect();
+        if descriptor["kind"] == crate::terms::ROBOT {
+            let installed = self.transaction(component, |tx| {
+                let account = account.to_owned();
+                Box::pin(async move {
+                    let rows = tx.rows(
+                        "SELECT request_summary->>'external_id',error#>>'{details,reconciliation,ready_ipv4}'
+                         FROM provisiond.operations WHERE provider_account=$1 AND kind='create'
+                         AND status='needs_reconciliation' AND installation_step IS NOT NULL
+                         AND correlator_kind='ssh_key_fingerprint'
+                         AND (NOT restore_markers_untrusted OR installation_step='cancelling')",
+                        &[&account],
+                    ).await?;
+                    Ok(rows.iter().map(|r| (r.get::<_,String>(0),r.get::<_,String>(1))).collect::<Vec<_>>())
+                })
+            }).await?;
+            for (id, address) in installed {
+                if resources
+                    .get(&id)
+                    .and_then(|r| r["public_ips"].as_array())
+                    .is_some_and(|ips| ips.contains(&json!(address)))
+                {
+                    known.insert(id);
+                }
+            }
+        }
         let robot = descriptor["kind"] == crate::terms::ROBOT;
         if robot {
             // Only report a remaining address that this account recorded on a machine.
@@ -978,6 +1035,36 @@ impl Engine {
         let id = row["id"].as_str().context("operation")?;
         let tenant = row["tenant_id"].as_str().context("tenant")?;
         let account = row["provider_account"].as_str().context("account")?;
+        if row["installation_step"].is_string() {
+            let previous = &row["error"]["details"]["reconciliation"];
+            let overdue = row["about_to_order_at"]
+                .as_str()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .is_some_and(|at| {
+                    (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_seconds()
+                        >= descriptor["delivery_alarm_seconds"]
+                            .as_i64()
+                            .unwrap_or(i64::MAX)
+                });
+            if overdue && previous["delivery_alarm"] != true {
+                crate::alarm::named_alarm(
+                    "engine",
+                    "provider_delivery_overdue",
+                    id,
+                    "Robot order is still unresolved; check the recorded installation step",
+                    &json!({"provider_account":account,"operation":id}),
+                );
+                let mut evidence = previous.clone();
+                evidence["delivery_alarm"] = json!(true);
+                self.transaction(component, |tx| {
+                    let (id, tenant, evidence) =
+                        (id.to_owned(), tenant.to_owned(), evidence.clone());
+                    Box::pin(async move { record_search(tx, &id, &tenant, &evidence).await })
+                })
+                .await?;
+            }
+            return Ok(());
+        }
         let wait_ended = row["wait_ended"].as_str().context("wait end")?;
         let previous = &row["error"]["details"]["reconciliation"];
         let read_at = chrono::Utc::now();
@@ -1018,6 +1105,7 @@ impl Engine {
             "single_match":previous["single_match"] == true,
             "ready_seen_at":previous["ready_seen_at"],
             "ready_ipv4":previous["ready_ipv4"],
+            "ready_ssh_port":previous["ready_ssh_port"],
             "identity_alarm":previous["identity_alarm"] == true,
             "delivery_mismatch":previous["delivery_mismatch"] == true
                 || previous.get("delivery_mismatch").is_none() && previous["identity_alarm"] == true
@@ -1025,8 +1113,8 @@ impl Engine {
             "delivery_alarm":previous["delivery_alarm"] == true,
         });
         let mut machine = Value::Null;
-        let mut earliest_date = None;
-        let mut observed_at = read_at;
+
+        let mut corroborated_transaction = false;
         if let Some(fingerprint) = fingerprint.as_deref() {
             let input = json!({"account":account,"operation":id,"channel":channel,
                 "correlator":fingerprint,"resolution":true});
@@ -1049,6 +1137,7 @@ impl Engine {
                     && resource["account"] == account
                     && resource["channel"] == channel
                     && resource["correlator"] == fingerprint
+                    && found["product_id"] == row["request_summary"]["offer"]["offer_id"]
                     && let Some(external) = resource["external_id"]
                         .as_str()
                         .filter(|n| safe_identity(n))
@@ -1073,6 +1162,7 @@ impl Engine {
                         evidence["provider_identifiers"] = json!([external]);
                         evidence["in_progress"] = json!(false);
                         evidence["single_match"] = json!(true);
+                        corroborated_transaction = true;
                     }
                 }
             }
@@ -1091,15 +1181,15 @@ impl Engine {
                     .await?
                 {
                     Ok(got) if got["present"] == true && got["state"] == "running" => {
-                        observed_at = chrono::Utc::now();
-                        earliest_date = self
-                            .reconciliation_call(component, d, descriptor, "/constraints", &get)
-                            .await?
-                            .ok()
-                            .and_then(|v| {
-                                v["earliest_cancellation_date"].as_str().map(str::to_owned)
-                            });
-                        machine = got;
+                        if corroborated_transaction {
+                            evidence["delivery_mismatch"] = json!(false);
+                        }
+                        if evidence["delivery_mismatch"] == false
+                            && (!untrusted || corroborated_transaction && row["restoring"] != true)
+                        {
+                            evidence["ready_ssh_port"] = got["fixture_ssh_port"].clone();
+                            machine = got;
+                        }
                     }
                     Ok(got) if got.is_null() && evidence["delivery_mismatch"] == false => {
                         let past_visibility = evidence["ready_seen_at"]
@@ -1132,13 +1222,14 @@ impl Engine {
             * 1000;
         let absent = certain_absence
             || evidence["direct_absence"] == true
-            || evidence["authoritative"] == true
+            || row["request_summary"]["ready_by"].is_null()
+                && evidence["authoritative"] == true
                 && evidence["matches"] == 0
                 && evidence["in_progress"] == false
                 && evidence["single_match"] == false
                 && age >= negative
                 && age >= visibility;
-        if !absent && machine.is_null() && evidence["delivery_alarm"] == false {
+        if !absent && evidence["delivery_alarm"] == false {
             let begin = ordered.unwrap_or(wait);
             let alarm_seconds = descriptor["delivery_alarm_seconds"]
                 .as_i64()
@@ -1174,18 +1265,24 @@ impl Engine {
             account.to_owned(),
             window_start.to_owned(),
         );
-        let resolution = (absent || !machine.is_null()).then(|| Resolution {
+        let matched = if absent {
+            None
+        } else {
+            machine["external_id"].as_str().map(str::to_owned)
+        };
+        let resolution = absent.then(|| Resolution {
             id: id.clone(),
             tenant: tenant.clone(),
-            verb: if absent { "absent" } else { "observed" }.into(),
+            verb: "absent".into(),
             resolver: "engine".into(),
             automatic: true,
             evidence: evidence.clone(),
-            machine,
-            earliest_date,
-            observed_at,
+            machine: Value::Null,
+            earliest_date: None,
+            observed_at: read_at,
         });
         self.transaction(component, move |tx| {
+            let matched = matched.clone();
             let (id, tenant, account, window_start, evidence, resolution) = (
                 id.clone(),
                 tenant.clone(),
@@ -1207,7 +1304,12 @@ impl Engine {
                         return Ok(());
                     }
                 }
-                record_search(tx, &id, &tenant, &evidence).await
+                record_search(tx, &id, &tenant, &evidence).await?;
+                if let Some(server) = matched {
+                    tx.begin_installation(&id, &server, corroborated_transaction)
+                        .await?;
+                }
+                Ok(())
             })
         })
         .await?;

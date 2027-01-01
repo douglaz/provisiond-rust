@@ -326,6 +326,18 @@ impl Engine {
             )
         })?;
         let accepted = &summary["offer"]["accepted_terms"]["offer"];
+        crate::terms::validate_included_install(r, accepted)?;
+        wire::least(if summary["offer"]["machine_kind"] == "bare_metal" {
+            if wire::ready_by(r).is_some() && r["ready_by"] == summary["ready_by"] {
+                vec![]
+            } else {
+                vec!["/ready_by".into()]
+            }
+        } else if r.get("ready_by").is_some() {
+            vec!["/ready_by".into()]
+        } else {
+            vec![]
+        })?;
         let kind = summary["offer"]["machine_kind"]
             .as_str()
             .filter(|s| matches!(*s, "virtual" | "bare_metal"));
@@ -365,6 +377,9 @@ impl Engine {
             .into());
         }
         let robot = descriptor["kind"] == crate::terms::ROBOT;
+        if robot && super::provider::robot::ssh::checked_keys(&r["ssh_public_keys"]).is_err() {
+            wire::least(vec!["/ssh_public_keys".into()])?;
+        }
         let offers = self
             .credential_read(
                 component,
@@ -495,6 +510,20 @@ impl Engine {
         .collect();
         let mut command = json!({"account":account,"operation":c.id,"correlator":c.id,"channel":channel,"request":forwarded});
         if robot {
+            // RSC-47: the ordering channel never needs the customer's install inputs.
+            for key in [
+                "hostname",
+                "image",
+                "ssh_public_keys",
+                "user_data",
+                "labels",
+            ] {
+                command["request"]
+                    .as_object_mut()
+                    .expect("forwarded request")
+                    .remove(key);
+            }
+            command["ready_by"] = summary["ready_by"].clone();
             // PRV-26/32: Robot attributes the order through the fingerprint on
             // its transaction. The verifier can keep an accepted delivery open
             // independently of this worker and its short request deadline.

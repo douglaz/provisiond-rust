@@ -330,3 +330,27 @@ get /v1/machines
 
 The last read shows the machine `deleted`, with `end_reason` `traffic_limit`. All controls are described at `Cloud.control` in
 [`hetzner.py`](../tools/regtest/hetzner.py). After `refuse_token` only a new start sells again.
+
+## Dedicated servers in the Robot stand-in
+
+Use the same lab command with Robot selected. Choose fifteen free ports starting at the given
+base. The lab uses OpenSSH and PostgreSQL from the development shell.
+
+```sh
+python3 tools/regtest/lab.py --dir run/robot --port 25500 --provider robot --lightning-only
+```
+
+Use the service and operator addresses printed by the lab. Create an invitation, enrol and fund
+a tenant as above. The dedicated offers appear at
+`/v1/providers/robot/offers?include_kinds=bare_metal`. Send the offer's `id`, its region,
+`provider_account: "robot"`, your hostname and public SSH key, and a `ready_by` UTC timestamp
+at least one hour ahead. Select `image: "ubuntu-24.04"` or leave it null. Poll the operation
+until it succeeds, then read the machine for its main IPv4.
+
+The fixture's SSH port is the base plus eight. The account name for SSH is the local user who
+started the lab. The installed system's public host key is the last `host-*.pub` in
+`run/robot/provider/servers/<external_id>/`. Put that public key and the address and port in a
+private known-hosts file, then connect using the private half of the customer key you submitted.
+The forced command accepts `true` as a login check. The fixture stores the seed on its simulated
+disk and executes no first-boot payload on the lab host. Cancel the machine using the same
+delete route as for a cloud machine and poll the deletion until it succeeds.

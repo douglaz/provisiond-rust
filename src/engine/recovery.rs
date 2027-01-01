@@ -363,7 +363,7 @@ pub async fn parent(
         "waiting parent already received a different operator disposition"
     );
     if disposition == "cancelled" {
-        tx.rows("UPDATE provisiond.operations SET status='failed',request=NULL,error=COALESCE(error,jsonb_build_object('kind','internal','message','recovery parent cancelled by operator','retryable',false,'details','{}'::jsonb)),revision=revision+1,updated_at=transaction_timestamp() WHERE id=$1::text::uuid AND status IN ('queued','running','needs_reconciliation') RETURNING id", &[&operation]).await?;
+        tx.rows("UPDATE provisiond.operations SET status='failed',request=NULL,installation_request=NULL,error=COALESCE(error,jsonb_build_object('kind','internal','message','recovery parent cancelled by operator','retryable',false,'details','{}'::jsonb)),revision=revision+1,updated_at=transaction_timestamp() WHERE id=$1::text::uuid AND status IN ('queued','running','needs_reconciliation') RETURNING id", &[&operation]).await?;
     }
     ensure!(
         store.commit(tx)?.wait().await? == CommitOutcome::Acknowledged,

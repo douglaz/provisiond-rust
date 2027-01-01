@@ -1,9 +1,11 @@
 """RB-A, PRV-9/13/26/32/40/41/42/43 and OPS-33 on the real store."""
 from contextlib import contextmanager
 from datetime import datetime, time, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 from secrets import token_hex
+import subprocess
 import sys
 from threading import Thread
 import unittest
@@ -26,12 +28,21 @@ import robot
 class RobotWorkflow(LnvpsWorkflow):
     def __init__(self, h, **settings):
         password = token_hex(24)
-        self.robot = robot.Robot('auction-journey', password)
+        self.customer_key = h.root / 'customer-key'
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(self.customer_key)],
+                       check=True, timeout=5)
+        self.seed = f'#cloud-config\n# {token_hex(32)}\n'
+        disk_root = h.root / 'guests'
+        disk_root.mkdir(mode=0o700)
+        h.release_port(h.ports[8])
+        self.robot = robot.Robot('auction-journey', password, disk_root=disk_root, ssh_port=h.ports[8])
         h.release_port(h.ports[5])
         self.server = robot.Server(h.ports[5], self.robot)
         Thread(target=self.server.serve_forever, daemon=True).start()
         try:
-            self.account = robot.descriptor(f'http://{LOOPBACK}:{h.ports[5]}', 'auction', **settings)
+            bounds = dict(rescue_seconds=9, first_start_seconds=6, installation_seconds=30, min_ready_seconds=10)
+            bounds.update(settings)
+            self.account = robot.descriptor(f'http://{LOOPBACK}:{h.ports[5]}', 'auction', **bounds)
             self.credentials = h.root / 'credentials'
             self.credentials.mkdir(mode=0o700)
             (self.credentials / 'auction').write_text(f'auction-journey\n{password}\n')
@@ -49,9 +60,14 @@ class RobotWorkflow(LnvpsWorkflow):
             return result
         return Workflow.launch_api(self)
 
-    def ask(self, tenant, key, offer=1):
+    def ask(self, tenant, key, offer=1, **changes):
         body = dict(self.create_body(tenant), offer=str(offer), region='fsn1',
-                    max_commitment_sats=100_000, user_data='first boot data')
+                    max_commitment_sats=100_000, user_data=self.seed,
+                    ready_by=(datetime.now(timezone.utc)+timedelta(minutes=10)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    ssh_public_keys=[self.customer_key.with_suffix('.pub').read_text().strip()])
+        body.update(changes)
+        if body['ready_by'] is None:
+            del body['ready_by']
         return http(self.h.ports[4], 'POST', '/v1/machines', body, tenant['spending_token'], f'auction-{key}')[:2]
 
     def order(self, tenant, key, offer=1):
@@ -111,6 +127,7 @@ def robot_workflow(**settings):
             finally:
                 w.server.shutdown()
                 w.server.server_close()
+                w.robot.close_guests()
                 assert not w.robot.violations, w.robot.violations
                 assert h.cleanup()
 
@@ -133,8 +150,9 @@ class RobotJourneys(unittest.TestCase):
                 (order,) = w.robot.orders.values()
                 order['due'] = 0
                 w.robot.keyless = False
-            self.assertEqual(w.machine(op)['external_id'], '101')
-            eventually(lambda: w.h.sql("SELECT count(*) FROM provisiond.machines WHERE state='deleted'") == '1', 30)
+            w.wait_status(op, 'failed', 30)
+            self.assertEqual(snapshot(w, op)['machines'], [])
+            self.assertEqual(len(w.robot.sent('POST', '/server/101/cancellation')), 1)
             w.clean()
 
         with robot_workflow(delivery_alarm_seconds=3, visibility_seconds=3) as w:
@@ -247,12 +265,13 @@ class RobotJourneys(unittest.TestCase):
                     self.assertEqual(rejected['machines'], [])
                     with w.robot.lock:
                         transaction['product'] = product
-                    machine = w.machine(operation)
+                    eventually(lambda: snapshot(w, operation)['operation']['installation_step'] == 'cancelling')
+                    self.assertFalse(w.robot.sent('POST', '/server/102/cancellation'))
+                    with w.robot.lock:
+                        w.robot.remove_server(102)
+                    w.wait_status(operation, 'failed', 30)
+                    self.assertEqual(snapshot(w, operation)['machines'], [])
                     self.assertEqual(len(w.robot.sent('POST', robot.ORDERS)), 1)
-                    path = f"/server/{machine['external_id']}/cancellation"
-                    w.robot.fault('POST', path, 'lost')
-                    w.cancel(tenant, machine, 'lost-delete')
-                    self.assertEqual(len(w.robot.sent('POST', path)), 1)
             w.robot.fault('POST', robot.ORDERS, 'lost')
             operation = w.order(tenant, 'lost-order', 3)
             machine = w.machine(operation)
@@ -455,6 +474,136 @@ class RobotJourneys(unittest.TestCase):
                 w.robot.remove_server(int(another['external_id']))
             eventually(lambda: w.h.sql("SELECT count(*) FROM provisiond.machines WHERE meter_stopped_at IS NULL") == '0')
             self.assertEqual(w.h.sql(f"SELECT native_minor FROM provisiond.operator_deficiencies WHERE id='{deficiency}'"), '0')
+            w.clean()
+
+
+def private_seed_absent(w):
+    # Keep the dump in memory even if an assertion fails. The test runner logs
+    # stdout for its usual command wrapper.
+    dump = subprocess.run(['pg_dump', '-h', LOOPBACK, '-p', str(w.h.ports[0]), '-U', 'administrator',
+                           '-d', 'postgres', '--no-owner', '--data-only'], env=w.h.env, check=True,
+                          capture_output=True, timeout=20).stdout
+    marker = w.seed.splitlines()[-1].removeprefix('# ').encode()
+    assert marker not in dump, 'first-boot text remained in the database'
+    for log in w.h.root.rglob('*'):
+        if log.is_file() and log.suffix in ('.log', '.stderr', '.jsonl') and 'primary' not in log.parts:
+            assert marker not in log.read_bytes(), f'first-boot text reached {log.name}'
+
+
+@iteration_only
+class IncludedInstallation(unittest.TestCase):
+    def test_robot_first_start(self):
+        with robot_workflow(negative_seconds=2, first_start_seconds=25) as w:
+            tenant = funded(w, 'installed', 5000)
+            for key, changes, field in [('wrong-image', dict(image='unknown'), '/image'),
+                                        ('no-deadline', dict(ready_by=None), '/ready_by')]:
+                code, refusal = w.ask(tenant, key, **changes)
+                self.assertEqual((code, refusal['error']['details']['field']), (400, field))
+            for route in ('/v1/providers', '/v1/providers/lab/offers'):
+                self.assertFalse(w.request('GET', route, tenant=tenant)['offers'])
+                offer = w.request('GET', route+'?include_kinds=bare_metal', tenant=tenant)['offers'][0]
+                self.assertEqual((offer['included_install'], offer['min_ready_seconds']), ('ubuntu-24.04', 10))
+            self.assertFalse(w.robot.orders)
+
+            (w.control / 'hold-robot-installing').touch()
+            operation = w.order(tenant, 'initial')
+            w.restart_at('hold-robot-installing', operation)
+            (w.control / 'hold-robot-after-reboot').touch()
+            w.robot.keep_rescue_active = True
+            eventually(lambda: any(e.get('hold') == 'hold-robot-after-reboot' and e.get('subject') == operation
+                                    for e in w.events('engine', 'test_held')), 35)
+            paused = snapshot(w, operation)
+            self.assertEqual((paused['operation']['installation_step'], paused['commitment']['state'],
+                              paused['machines'], paused['ledger']), ('restarting', 'open', [], []))
+            self.assertEqual(paused['operation']['installation_request']['user_data'], w.seed)
+            # An install in progress cannot make its purchased server look foreign to another order.
+            second = w.order(tenant, 'during-installation', 2)
+            eventually(lambda: len(w.robot.sent('POST', robot.ORDERS)) == 2)
+            self.assertFalse(alarms(w, 'unrecorded_provider_resource'))
+            w.restart_at('hold-robot-after-reboot', operation)
+            self.assertEqual(w.status(operation), 'needs_reconciliation')
+            guest = w.robot.guests[101]
+            with w.robot.lock:
+                guest.active = False
+                w.robot.keep_rescue_active = False
+            machine = w.machine(operation)
+            self.assertIsNone(snapshot(w, operation)['operation']['installation_request'])
+            self.assertEqual((guest.folder/'events').read_text().splitlines(),
+                             ['rescue-login', 'installation', 'utc-clock'])
+            seed = guest.folder/'disk/var/lib/cloud/seed/nocloud'
+            self.assertEqual(hashlib.sha256((seed/'user-data').read_bytes()).digest(),
+                             hashlib.sha256(w.seed.encode()).digest())
+            self.assertIn(f'instance-id: {operation}', (seed/'meta-data').read_text())
+            self.assertEqual((seed.stat().st_mode & 0o777, (seed/'user-data').stat().st_mode & 0o777), (0o700, 0o600))
+            self.assertFalse(any('Failed publickey' in p.read_text() or 'Accepted publickey' in p.read_text()
+                                 for p in guest.folder.glob('guest-*.log')))
+            with (w.h.root/'guest-host-key').open('w') as known:
+                known.write(f'[{guest.ip}]:{guest.port} {guest.current_key.with_suffix(".pub").read_text()}')
+            subprocess.run(['ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+                            '-o', f'UserKnownHostsFile={known.name}', '-o', 'IdentitiesOnly=yes',
+                            '-p', str(guest.port), '-i', str(w.customer_key), f'{guest.user}@{guest.ip}', 'true'],
+                           check=True, capture_output=True, timeout=10)
+            w.cancel(tenant, machine, 'installed')
+            w.cancel(tenant, w.machine(second), 'second-installed')
+            private_seed_absent(w)
+            w.clean()
+
+    def test_robot_attempts_and_deadlines(self):
+        with robot_workflow(negative_seconds=3, rescue_seconds=6, max_servers=1) as w:
+            tenant = funded(w, 'robot-failures', 5000)
+            w.robot.rescue_faults.extend(['wrong-fingerprint', 'hook'])
+            (w.control / 'hold-robot-cancelling').touch()
+            operation = w.order(tenant, 'two-failures')
+            eventually(lambda: snapshot(w, operation)['operation']['installation_step'] == 'cancelling', 40)
+            guest = w.robot.guests[101]
+            self.assertEqual((guest.folder/'events').read_text().splitlines(), ['rescue-login', 'installation'])
+            self.assertFalse(any('Accepted publickey' in log.read_text() for log in guest.folder.glob('rescue-1.log')))
+            w.robot.fault('POST', '/server/101/cancellation', 'lost')
+            w.robot.cancel_delay = 4
+            w.restart_at('hold-robot-cancelling', operation)
+            eventually(lambda: len(w.robot.sent('POST', '/server/101/cancellation')) == 1)
+            w.restart_at()
+            w.wait_status(operation, 'failed', 30)
+            row = snapshot(w, operation)
+            self.assertEqual((row['operation']['resolution'], row['commitment']['reserved_sats'],
+                              row['machines'], row['ledger']), ('absent', 0, [], []))
+            self.assertIsNone(row['operation']['installation_request'])
+            self.assertEqual(len(w.robot.sent('POST', '/server/101/cancellation')), 1)
+
+            for offer, phase in enumerate(('unfound', 'in-progress', 'installing'), 2):
+                w.robot.hide_orders = phase == 'unfound'
+                w.robot.delivery = 0 if phase == 'installing' else 90
+                if phase == 'installing':
+                    (w.control/'hold-robot-installing').touch()
+                op = w.order(tenant, phase, offer)
+                eventually(lambda: len(w.robot.sent('POST', robot.ORDERS)) == offer)
+                if phase == 'in-progress':
+                    eventually(lambda: snapshot(w, op)['operation']['error']['details']['reconciliation']['in_progress'])
+                elif phase == 'installing':
+                    eventually(lambda: snapshot(w, op)['operation']['installation_step'] == 'installing')
+                # Set the stored instant due so the database clock and release transaction arbitrate.
+                w.h.sql(f"""UPDATE provisiond.operations SET request_summary=jsonb_set(request_summary,'{{ready_by}}',
+                    to_jsonb(provisiond.wire_time(clock_timestamp()-interval '1 second'))) WHERE id='{op}'""")
+                eventually(lambda: snapshot(w, op)['commitment']['state'] == 'closed')
+                released = snapshot(w, op)
+                self.assertEqual(released['operation']['status'], 'needs_reconciliation')
+                self.assertIsNone(released['operation']['installation_request'])
+                self.assertEqual(released['machines'], [])
+                view = w.operation_reads(tenant, op, kind='provider')
+                self.assertEqual(view['error']['details']['reason'], 'not_ready_in_time')
+                code, reply = w.ask(tenant, 'retains-cap-'+phase, 9)
+                self.assertEqual((code, reply['error']['details'].get('sold_out')), (400, True))
+                if phase == 'installing':
+                    (w.control/'hold-robot-installing').unlink()
+                with w.robot.lock:
+                    w.robot.hide_orders = False
+                    for order in w.robot.orders.values():
+                        order['due'] = 0
+                w.wait_status(op, 'failed', 30)
+                self.assertEqual(w.operation_reads(tenant, op, kind='provider')['error']['details']['reason'], 'not_ready_in_time')
+                self.assertEqual(len(w.robot.sent('POST', f'/server/{100+offer}/cancellation')), 1)
+                self.assertFalse(w.robot.guests[100+offer].boots)
+            private_seed_absent(w)
             w.clean()
 
 

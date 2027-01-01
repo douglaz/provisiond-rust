@@ -13,6 +13,7 @@ import time
 
 from hetzner import Hetzner
 from network import HOST, interrupted, running
+from robot import RobotLab
 import payer
 from provider import BUILT, Provider, build
 from service import REPOSITORY, Service
@@ -22,8 +23,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--dir', type=Path, required=True, help='a new folder for all of it; this command makes it')
     parser.add_argument('--port', type=int, default=25480, help='the first of 14 free ports (default: 25480)')
-    parser.add_argument('--provider', choices=['lnvps', 'hetzner'], default='lnvps',
-                        help='the real LNVPS software in a virtual machine (default), or a stand-in for Hetzner Cloud')
+    parser.add_argument('--provider', choices=['lnvps', 'hetzner', 'robot'], default='lnvps',
+                        help='real LNVPS in a virtual machine (default), or a stand-in for Hetzner Cloud or Robot')
     parser.add_argument('--lightning-only', action='store_true', help='use LND gRPC and require invitations')
     args = parser.parse_args()
     real = args.provider == 'lnvps'
@@ -44,9 +45,15 @@ def main():
     provider = service = None
     try:
         with running(folder/'network', args.port, real, lightning_only=args.lightning_only) as network:
-            provider = (Provider(folder/'provider', network, args.port+8) if real else
-                        Hetzner(folder/'provider', args.port+9, args.port+8))
-            service = Service(folder/'service', network.folder, args.port+10, provider,
+            service_port = args.port + 10
+            if real:
+                provider = Provider(folder/'provider', network, args.port+8)
+            elif args.provider == 'robot':
+                provider = RobotLab(folder/'provider', args.port+9, args.port+8, args.port+10)
+                service_port += 1
+            else:
+                provider = Hetzner(folder/'provider', args.port+9, args.port+8)
+            service = Service(folder/'service', network.folder, service_port, provider,
                               lightning_only=args.lightning_only)
             try:
                 provider.start()
@@ -59,7 +66,7 @@ def main():
                       f'provider   http://{HOST}:{provider.port}'+(
                           f', and `ssh -F {args.dir}/provider/ssh_config provider`\n'
                           f'payer      python3 tools/regtest/payer.py --dir {args.dir}/payer' if real else ''), flush=True)
-                while provider.vm.poll() is None and all(child.poll() is None for child in service.children):
+                while (provider.vm is None or provider.vm.poll() is None) and all(child.poll() is None for child in service.children):
                     time.sleep(.5)
                 print('a part stopped by itself; the end of its output is below', file=sys.stderr)
                 print((service.folder/'engine.err').read_text()[-2000:], (service.folder/'api.err').read_text()[-2000:],

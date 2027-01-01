@@ -139,6 +139,9 @@ These apply to the pilot and are not in the 204. The state is the map's.
 | [CNF-387](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L5599) | One complete pass removes an owned settled key, and keeps and reports a key no record owns | implemented |
 | [CNF-388](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L5624) | A restart converges each provider account before it buys on it, and says what needs a person | partial |
 | [CNF-390](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L1528) | A solvency check past its greatest age stops new sales and nothing else, and one snapshot orders a purchase and a halt | demonstrated |
+| [CNF-391](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L5726) | An included installation hands over a started system or leaves nothing | implemented |
+| [CNF-392](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L5743) | Two failed installations leave no server or customer charge | implemented |
+| [CNF-393](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L5757) | A dedicated server that misses its deadline does not attach or charge | implemented |
 
 CNF-383 and CNF-384 were also added. They need a second provider account, so they do not apply to a
 pilot on one account. The map marks both `implemented`.

@@ -615,8 +615,8 @@ class RealRepository(unittest.TestCase):
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
             "owner_gated_overlap_with_required_first": 0, "demonstrated": 148, "partial": 53, "partial_named": 38,
-            "partial_cited": 15, "unrecorded": 3, "added_since_sort_total": 13, "added_since_sort_demonstrated": 2,
-            "added_since_sort_partial": 9, "added_since_sort_unrecorded": 2,
+            "partial_cited": 15, "unrecorded": 3, "added_since_sort_total": 16, "added_since_sort_demonstrated": 2,
+            "added_since_sort_partial": 9, "added_since_sort_unrecorded": 5,
         })
         self.assertEqual(compiled["counts"], {
             **compiled["documented_counts"], "demonstrated": 0, "partial": 201, "partial_named": 186,
@@ -1702,7 +1702,7 @@ class Accounting(RepoCase):
         named = len(ec.load_universe(self.root).required["partial_named"])
         for name, old, new in (
                 (ec.LAUNCH_GATE, "204 of the 204 required first", "203 of the 204 required first"),
-                (ec.LAUNCH_GATE, "13 of the 13 added since", "12 of the 13 added since"),
+                (ec.LAUNCH_GATE, "16 of the 16 added since", "15 of the 16 added since"),
                 (ec.LAUNCH_GATE, "No item is demonstrated as a whole.", "1 item is demonstrated as a whole."),
                 (ec.OPEN_ITEMS, f"a recorded run shows some of it | {named} |",
                  f"a recorded run shows some of it | {named - 1} |"),

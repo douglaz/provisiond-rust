@@ -353,7 +353,12 @@ impl Transaction {
         } else {
             Some(crate::wire::redact(error.clone()).to_string())
         };
-        let rows=self.rows("UPDATE provisiond.operations SET status=$3,result=$4::text::jsonb,error=$5::text::jsonb,request=NULL,mutation_wait_ended_at=CASE WHEN $3='needs_reconciliation' THEN COALESCE(mutation_wait_ended_at,clock_timestamp()) ELSE mutation_wait_ended_at END,revision=CASE WHEN status='running' THEN revision+1 ELSE revision END,updated_at=CASE WHEN status='running' THEN clock_timestamp() ELSE updated_at END WHERE id=$1::text::uuid AND tenant_id=$7 AND kind=$8 AND (claim_number=$2 OR $6) AND (status='running' OR (status=$3 AND result IS NOT DISTINCT FROM $4::text::jsonb AND error IS NOT DISTINCT FROM $5::text::jsonb AND request IS NULL)) RETURNING kind,commitment_id::text",&[&c.id,&guard,&target,&result,&error,&bypass,&c.tenant,&c.kind]).await?;
+        let rows=self.rows("UPDATE provisiond.operations SET status=$3,result=$4::text::jsonb,error=CASE WHEN error#>>'{details,reason}'='not_ready_in_time' THEN error ELSE $5::text::jsonb END,
+             installation_request=CASE WHEN status='running' AND $3='needs_reconciliation'
+                 AND EXISTS(SELECT 1 FROM provisiond.commitments WHERE id=operations.commitment_id AND state='open')
+                 THEN provisiond.installation_input(request,request_summary)
+                 WHEN status='needs_reconciliation' AND $3='needs_reconciliation' THEN installation_request ELSE NULL END,
+             request=NULL,mutation_wait_ended_at=CASE WHEN $3='needs_reconciliation' THEN COALESCE(mutation_wait_ended_at,clock_timestamp()) ELSE mutation_wait_ended_at END,revision=CASE WHEN status='running' THEN revision+1 ELSE revision END,updated_at=CASE WHEN status='running' THEN clock_timestamp() ELSE updated_at END WHERE id=$1::text::uuid AND tenant_id=$7 AND kind=$8 AND (claim_number=$2 OR $6) AND (status='running' OR (status=$3 AND result IS NOT DISTINCT FROM $4::text::jsonb AND error IS NOT DISTINCT FROM $5::text::jsonb AND request IS NULL)) RETURNING kind,commitment_id::text",&[&c.id,&guard,&target,&result,&error,&bypass,&c.tenant,&c.kind]).await?;
         let Some(row) = rows.first() else {
             return Ok(false);
         };

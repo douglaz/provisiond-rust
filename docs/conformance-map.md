@@ -1241,9 +1241,9 @@ The auction stand-in covers these paths. [D-216](decisions.md#d-216-rb-a-departu
 
 | Requirement | Pinned source | Implementation symbol | Test ID | Evidence | Status |
 |---|---|---|---|---|---|
-| OPS-52 | [03-operation-lifecycle.md:2251](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/03-operation-lifecycle.md#L2251) | — | — | — | not implemented |
-| OPS-53 | [03-operation-lifecycle.md:2301](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/03-operation-lifecycle.md#L2301) | — | — | — | not implemented |
-| RSC-47 | [06-rescue-install.md:562](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/06-rescue-install.md#L562) | — | — | — | not implemented |
-| CNF-391 | [10-conformance-checklist.md:5726](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L5726) | — | — | — | not implemented |
-| CNF-392 | [10-conformance-checklist.md:5743](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L5743) | — | — | — | not implemented |
-| CNF-393 | [10-conformance-checklist.md:5757](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L5757) | — | — | — | not implemented |
+| OPS-52 | [03-operation-lifecycle.md:2251](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/03-operation-lifecycle.md#L2251) | `Engine::reconcile_installation`, `Transaction::begin_installation` | `test_robot_first_start` | — | implemented |
+| OPS-53 | [03-operation-lifecycle.md:2301](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/03-operation-lifecycle.md#L2301) | `State::create`, `Transaction::license_order`, `Transaction::release_ready_by` | `test_robot_attempts_and_deadlines` | — | implemented |
+| RSC-47 | [06-rescue-install.md:562](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/06-rescue-install.md#L562) | `Rescue::install`, `ssh::started`, `robot/install.sh` | `test_robot_first_start` | — | implemented |
+| CNF-391 | [10-conformance-checklist.md:5726](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L5726) | `Engine::reconcile_installation` | `test_robot_first_start` | — | implemented |
+| CNF-392 | [10-conformance-checklist.md:5743](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L5743) | `Engine::cancel_unattached` | `test_robot_attempts_and_deadlines` | — | implemented |
+| CNF-393 | [10-conformance-checklist.md:5757](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/10-conformance-checklist.md#L5757) | `Transaction::release_ready_by` | `test_robot_attempts_and_deadlines` | — | implemented |

@@ -6,10 +6,15 @@ use std::{collections::BTreeMap, sync::Mutex};
 /// the store records (`alarm_episodes`, account status, quarantines) are read there instead.
 static OPEN: Mutex<BTreeMap<(&'static str, String), DateTime<Utc>>> = Mutex::new(BTreeMap::new());
 
-pub fn open(kind: &'static str, subject: &str) {
+pub fn open(kind: &'static str, subject: &str) -> bool {
     let mut open = OPEN.lock().expect("open alarms");
-    open.entry((kind, subject.to_owned()))
-        .or_insert_with(Utc::now);
+    if let std::collections::btree_map::Entry::Vacant(entry) =
+        open.entry((kind, subject.to_owned()))
+    {
+        entry.insert(Utc::now());
+        return true;
+    }
+    false
 }
 
 pub fn over(kind: &'static str, subject: &str) {

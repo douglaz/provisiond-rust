@@ -142,6 +142,11 @@ const MIGRATIONS: &[(&str, i64, bool)] = &[
         5,
         false,
     ),
+    (
+        include_str!("../../migrations/0030-included-installation.sql"),
+        5,
+        false,
+    ),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub const SEMANTIC_VERSION: i64 = 5;

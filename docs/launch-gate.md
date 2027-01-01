@@ -39,7 +39,7 @@ Unsigned. No step against a real provider is approved, and this page authorizes 
 
 | | |
 |---|---|
-| Open items today | 56 of the 204 required first, and 11 of the 13 added since ([list](open-items.md)) |
+| Open items today | 56 of the 204 required first, and 14 of the 16 added since ([list](open-items.md)) |
 | Exposure accepted | |
 | Who is called | |
 | Name | |
