@@ -1237,6 +1237,9 @@ def ceiling_restart(w):
     from w4_regressions import funded
     from w6 import deletion,external
     h=w.h;t=funded(w,'ceiling-restart',120);w.stop_engine()
+    # The create held below spans an API restart, which must not pass its call limit on a slow machine.
+    descriptor=dict(w.descriptor,account=t['account'],call_seconds=20)
+    h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(descriptor),t['account']))
     parameters=dict(PARAMETERS,created_limit=2,destroyed_limit=1,ceiling_seconds=86400)
     w.restart_api(parameters)
     used=lambda ceiling:h.sql(f"SELECT used FROM provisiond.ceiling_counters WHERE principal='{t['tenant_id']}' AND ceiling='{ceiling}'")
@@ -1263,7 +1266,9 @@ def ceiling_restart(w):
     h.sql(f"UPDATE provisiond.tenants SET status='suspended' WHERE id='{t['tenant_id']}'")
     hold.unlink();w.wait_status(late,'succeeded')
     cancelled=eventually(lambda:h.sql(f"SELECT id FROM provisiond.operations WHERE tenant_id='{t['tenant_id']}' AND kind='delete' AND requested_by='system'"))
-    w.wait_status(cancelled,'succeeded');w.stop_engine();w.restart_api()
+    w.wait_status(cancelled,'succeeded');w.stop_engine()
+    h.sql("UPDATE provisiond.provider_accounts SET descriptor='%s' WHERE account='%s'"%(json.dumps(dict(w.descriptor,account=t['account'])),t['account']))
+    w.restart_api()
     assert (used('machines_created'),used('machines_destroyed'))==('2','1')
     h.event('durable_ceiling_observed',created=2,destroyed=1,interval_seconds=86400,replays_spend_slot=False,retained_across_restart=True)
     h.results.append(dict(test='W4-durable-ceiling-restart',result='pass'))
