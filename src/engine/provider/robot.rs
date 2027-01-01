@@ -394,6 +394,10 @@ impl Client {
         // A login refusal is known from the status line alone.
         if reply.status == Some(401) {
             let kind = if path.starts_with("/order/") {
+                // Ordering can be disabled independently. Reprove the login
+                // outside that namespace before any further request so a
+                // revoked login cannot keep failing on ordering paths alone.
+                state.proven = false;
                 "provider"
             } else {
                 self.refused.store(true, Ordering::Release);

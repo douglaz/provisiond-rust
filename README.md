@@ -103,6 +103,7 @@ root on [memory-backed storage](docs/testing.md#where-the-harness-root-lives).
 - [Local prototype](docs/local-prototype.md): settings, database bootstrap, the customer and operator
   APIs, retention and reconciliation behaviour
 - [Hetzner Cloud](docs/hetzner.md): sell its servers from one project, with hard limits on what they cost.
+- [Hetzner Robot](docs/robot.md) covers dedicated auction orders, account limits and cancellation.
   The limits leave out traffic over the allowance and later price rises
 - [Kubernetes](docs/kubernetes.md): run it on a small cluster, step by step, for an internal test
 - [Release](docs/release.md): install or upgrade offline, step by step
