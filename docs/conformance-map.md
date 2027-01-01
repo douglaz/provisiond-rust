@@ -1239,6 +1239,9 @@ The auction stand-in covers these paths. [D-216](decisions.md#d-216-rb-a-departu
 
 ## Dedicated server installation and readiness
 
+The journeys listed under CNF-391 through CNF-393 exercise selected cases. Each requirement's full
+checklist remains open pending evidence for the remaining cases.
+
 | Requirement | Pinned source | Implementation symbol | Test ID | Evidence | Status |
 |---|---|---|---|---|---|
 | OPS-52 | [03-operation-lifecycle.md:2251](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/03-operation-lifecycle.md#L2251) | `Engine::reconcile_installation`, `Transaction::begin_installation` | `test_robot_first_start` | — | implemented |

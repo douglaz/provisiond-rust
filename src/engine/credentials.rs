@@ -612,11 +612,23 @@ impl Engine {
             Ok(turn) => turn,
             Err(error) => return Ok(Err(error)),
         };
-        let proof = self.transaction(component, |tx| {
-            let (id, account, server, ipv4, step) = (id.to_owned(),account.to_owned(),server.to_owned(),ipv4.to_owned(),step.to_owned());
+        let authority = provider::MutationAuthority {
+            installation: Some(provider::InstallationAuthority {
+                account: account.to_owned(),
+                server: crate::terms::decimal_id(server)?,
+                ipv4: ipv4.parse().context("installation IPv4")?,
+                step: step.into(),
+            }),
+            ..Default::default()
+        };
+        let fingerprint = body["correlator"]
+            .as_str()
+            .context("installation fingerprint")?;
+        let licence = self.transaction(component, |tx| {
+            let (id, account, server, ipv4, step, fingerprint) = (id.to_owned(),account.to_owned(),server.to_owned(),ipv4.to_owned(),step.to_owned(),fingerprint.to_owned());
             Box::pin(async move {
                 let rows = tx.rows(
-                    "SELECT o.correlator_value FROM provisiond.operations o
+                    "SELECT 1 FROM provisiond.operations o
                      WHERE o.id=$1::text::uuid AND o.provider_account=$2 AND o.kind='create'
                         AND o.status='needs_reconciliation' AND o.resolution IS NULL
                         AND o.about_to_order_at IS NOT NULL AND o.correlator_kind='ssh_key_fingerprint'
@@ -627,43 +639,67 @@ impl Engine {
                         AND o.error#>>'{details,reconciliation,single_match}'='true'
                         AND COALESCE(o.error#>>'{details,reconciliation,delivery_mismatch}','false')='false'
                         AND o.installation_step=$5 AND o.installation_attempt=$6
+                        AND o.correlator_value=$7 AND NOT o.restore_markers_untrusted
                         AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_incidents WHERE closed_at IS NULL)
                         AND NOT EXISTS(SELECT 1 FROM provisiond.machines WHERE provider_account=$2
                             AND external_id=$3 AND meter_stopped_at IS NULL)
-                        AND ($5='cancelling' OR (NOT o.restore_markers_untrusted AND o.installation_request IS NOT NULL
+                        AND ($5='cancelling' OR (o.installation_request IS NOT NULL
                             AND (o.request_summary->>'ready_by')::timestamptz>clock_timestamp()
                             AND EXISTS(SELECT 1 FROM provisiond.commitments WHERE id=o.commitment_id AND state='open')))
                      FOR UPDATE OF o",
-                    &[&id,&account,&server,&ipv4,&step,&attempt],
+                    &[&id,&account,&server,&ipv4,&step,&attempt,&fingerprint],
                 ).await?;
-                let Some(row) = rows.first() else { return Ok(None); };
-                let fingerprint: String = row.get(0);
-                if step == "cancelling" && tx.rows(
-                    "UPDATE provisiond.operations SET installation_cancel_sent_at=clock_timestamp()
-                     WHERE id=$1::text::uuid AND installation_cancel_sent_at IS NULL RETURNING id", &[&id],
-                ).await?.is_empty() {
+                if rows.is_empty() {
                     return Ok(None);
                 }
-                Ok(Some(fingerprint))
+                if step != "cancelling" {
+                    return Ok(Some(None));
+                }
+                let written = tx.rows(
+                    "UPDATE provisiond.operations SET installation_cancel_sent_at=clock_timestamp()
+                     WHERE id=$1::text::uuid AND installation_cancel_sent_at IS NULL
+                     RETURNING installation_cancel_sent_at::text", &[&id],
+                ).await?;
+                Ok(written.first().map(|row| Some(row.get::<_, String>(0))))
             })
         }).await?;
-        if !proof.as_deref().is_some_and(|f| body["correlator"] == f) {
+        let Some(marker) = licence else {
             return Ok(Err(provider::not_sent("conflict", "state")));
-        }
-        let authority = provider::MutationAuthority {
-            installation: Some(provider::InstallationAuthority {
-                account: account.to_owned(),
-                server: crate::terms::decimal_id(server)?,
-                ipv4: ipv4.parse().context("installation IPv4")?,
-                step: step.into(),
-            }),
-            ..Default::default()
         };
-        let permit = component.external(crate::store::ExternalKind::Provider)?;
-        let call = driver.call_entered_observing(descriptor, path, body, Some(&authority), None);
-        let sent = credential.exchange(driver, call).await;
-        drop(permit);
+        let sent = match component.external(crate::store::ExternalKind::Provider) {
+            Ok(_permit) => {
+                let call =
+                    driver.call_entered_observing(descriptor, path, body, Some(&authority), None);
+                Ok(credential.exchange(driver, call).await)
+            }
+            Err(error) => Err(error),
+        };
         drop(turn);
+        // OPS-12/52 and D-222: only this live sender can undo its own licence,
+        // and only when it can establish that the change did not happen.
+        if let Some(marker) = marker
+            && sent.as_ref().map_or(true, |sent| {
+                sent.result
+                    .as_ref()
+                    .is_err_and(provider::robot::installation_refused)
+            })
+        {
+            self.transaction(component, |tx| {
+                let (id, marker) = (id.to_owned(), marker.clone());
+                Box::pin(async move {
+                    tx.rows(
+                        "UPDATE provisiond.operations SET installation_cancel_sent_at=NULL
+                         WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL
+                           AND installation_step='cancelling' AND installation_attempt=$2
+                           AND installation_cancel_sent_at=$3::text::timestamptz
+                           AND NOT restore_markers_untrusted RETURNING id",
+                        &[&id,&attempt,&marker],
+                    ).await?;
+                    Ok(())
+                })
+            }).await?;
+        }
+        let sent = sent?;
         if sent.refusal {
             self.record_refusal(component, credential, account, path)
                 .await?;

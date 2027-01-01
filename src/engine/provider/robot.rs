@@ -94,6 +94,16 @@ fn bad_reply() -> Error {
     failure("provider", "invalid Robot response", Some(200), Some(false))
 }
 
+/// OPS-12/52: retry only an established non-send or a definitive provider refusal.
+pub(in crate::engine) fn installation_refused(error: &Error) -> bool {
+    error.0["details"]["never_sent"] == true
+        || (error.0["details"]["accepted"] == false
+            && matches!(
+                error.0["details"]["status"].as_u64(),
+                Some(400 | 401 | 403 | 404 | 405 | 409 | 412 | 422 | 429)
+            ))
+}
+
 fn internal() -> Error {
     not_sent("conflict", "state")
 }
@@ -423,7 +433,10 @@ impl Client {
         }
         let change = matches!(
             request,
-            Request::Order(_) | Request::Cancel { .. } | Request::Rescue { .. }
+            Request::Register(_)
+                | Request::Order(_)
+                | Request::Cancel { .. }
+                | Request::Rescue { .. }
         );
         let activation = matches!(
             request,
@@ -570,9 +583,7 @@ impl Client {
                 reply.status,
                 accepted,
             );
-            if !reply.sent
-                || !change && matches!(request.target.as_str(), "/key") && method == "POST"
-            {
+            if !reply.sent {
                 error.0["details"]["never_sent"] = json!(true);
             }
             held(error)
@@ -1091,17 +1102,7 @@ impl Client {
                     return Err(internal());
                 }
                 if path == "/install/cancel" {
-                    let Some(current) = self.server_read(state, id, deadline).await? else {
-                        return Ok(Value::Null);
-                    };
-                    if current["server_ip"].as_str().and_then(|ip| ip.parse().ok())
-                        != Some(proof.ipv4)
-                    {
-                        return Err(not_sent("conflict", "delivery_identity"));
-                    }
-                    if current["cancelled"] == true {
-                        return Ok(Value::Null);
-                    }
+                    // The pass reads the numbered server and matches its address before licensing.
                     let day = text("offer_day")?;
                     if day != "now" && date(&json!(day), false).is_none() {
                         return Err(internal());
@@ -1145,7 +1146,8 @@ impl Client {
                 }
                 let current = self
                     .rescue_read(state, deadline, id, proof.ipv4, false)
-                    .await?;
+                    .await
+                    .map_err(before_mutation)?;
                 let action = match path {
                     "/install/clear" | "/install/end" if current["active"] == false => {
                         return Ok(Value::Null);

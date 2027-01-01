@@ -9935,16 +9935,20 @@ boundary. Settlement arbitrates with commitment release under the tenant and ope
 After expiry, an empty auction history alone leaves the operation open for later attribution.
 
 OPS-52 says “In `cancelling` the engine sends one cancellation of that server and reads until
-it is gone.” The cancellation licence is written once before its request. A crash between that
-write and the send can leave a cancellation that never left, with no durable proof of that fact.
+it is gone.” The pass checks the current server identity before writing the cancellation licence.
+Only the live sender can clear its own licence, when the transport or provider proves that the
+request never left or was refused. A crash between the write and the send can leave a cancellation
+that never left, with no durable proof of that fact.
 The pass reads until the server is gone and raises the unresolved-cancellation alarm. A restored
 history that may have lost a cancellation licence uses the same read-only disposition after fresh
 attribution. An operator compares the provider's records before taking over. Automatic continuation
 across that gap requires authoritative provider evidence that distinguishes a request that never
 left from one that can still take effect.
 
-A restart after the start step was recorded observes the boot within its bound. When no start
-was observed, the next attempt starts from rescue.
+After a restart, the pass checks for a boot before applying the start bound. Once it sees the
+boot, it records the observation alongside the rescue pins. Direct server reads can then continue
+through pacing or an engine restart until settlement or the readiness deadline. An attempt with
+no observed start can return to rescue after the boot bound.
 
 An open operation counts in both account caps through delivery and installation. Expiry
 and cancellation change the account's exposure only after a settled order outcome or a direct

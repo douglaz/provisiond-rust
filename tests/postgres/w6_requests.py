@@ -134,6 +134,12 @@ def offer_kinds(w):
     # What the claim reads: its own record first, and then the provider's present listing.
     sale.declare('provision_virtual', 'provision_bare_metal', offer_is_resource=True)
     sale.list(virtual, metal)
+    # OPS-53: a virtual offer refuses a dedicated readiness deadline at admission.
+    before = w.h.sql('SELECT count(*) FROM provisiond.commitments'), len(w.external()['events'])
+    deadline = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    error = sale.create(virtual['id'], 400, ready_by=deadline)['error']
+    assert (error['kind'], error['details'].get('field')) == ('invalid_request', '/ready_by'), error
+    assert (w.h.sql('SELECT count(*) FROM provisiond.commitments'), len(w.external()['events'])) == before
     kind = "request_summary=jsonb_set(request_summary,'{offer,machine_kind}','%s')"
     for change in ("request_summary=request_summary#-'{offer,machine_kind}'", kind % '"cluster"', kind % 'null'):
         op = sale.create('test-small')['id']

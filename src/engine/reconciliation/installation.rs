@@ -3,7 +3,14 @@ use super::*;
 use crate::engine::provider::robot::ssh;
 use chrono::{DateTime, Utc};
 use std::net::{Ipv4Addr, SocketAddr};
-use tokio::time::{Instant as Deadline, sleep};
+use tokio::time::{Instant as Deadline, sleep, timeout_at};
+
+const POLL_SECONDS: i64 = if cfg!(feature = "store-test-hooks") {
+    1
+} else {
+    10
+};
+const POLL: Duration = Duration::from_secs(POLL_SECONDS as u64);
 
 struct Installation {
     id: String,
@@ -16,6 +23,7 @@ struct Installation {
     cancel_sent: bool,
     request: Value,
     pins: Vec<ssh::Pin>,
+    started_at: Option<DateTime<Utc>>,
     ready_by: Option<String>,
     seconds_left: Option<i64>,
     fingerprint: String,
@@ -76,7 +84,7 @@ impl Engine {
         &self,
         d: &Dispatcher,
         account: &str,
-        cancelling: bool,
+        step: &str,
     ) -> Result<()> {
         self.database.ensure_new_work()?;
         let descriptor = d.catalog.get(account).context("configured account")?;
@@ -85,36 +93,46 @@ impl Engine {
         }
         let component = self.database.reconciliation_component();
         let next = self.transaction(&component, |tx| {
-            let account = account.to_owned();
+            let (account, step) = (account.to_owned(), step.to_owned());
             Box::pin(async move {
                 let rows = tx.rows(
                     "SELECT id::text,tenant_id,request_summary->>'external_id',
                         error#>>'{details,reconciliation,ready_ipv4}',installation_step,installation_attempt,
-                        floor(extract(epoch FROM clock_timestamp()-COALESCE(installation_cancel_sent_at,installation_step_at)))::bigint,
+                        floor(extract(epoch FROM clock_timestamp()-installation_step_at))::bigint,
                         installation_cancel_sent_at IS NOT NULL,COALESCE(installation_request,'null')::text,
-                        COALESCE(installation_pins,'[]')::text,request_summary->>'ready_by',
+                        COALESCE(installation_pins->'pins',
+                            CASE WHEN jsonb_typeof(installation_pins)='array' THEN installation_pins END,
+                            '[]')::text,request_summary->>'ready_by',
                         ceil(extract(epoch FROM (request_summary->>'ready_by')::timestamptz-clock_timestamp()))::bigint,
-                        correlator_value,error#>>'{details,reconciliation,ready_ssh_port}'
+                        correlator_value,error#>>'{details,reconciliation,ready_ssh_port}',
+                        installation_pins->>'started_at'
                      FROM provisiond.operations o JOIN provisiond.provider_account_status s USING(provider_account)
-                     WHERE provider_account=$1 AND s.status NOT IN ('credentials_rejected','terminated')
+                     WHERE provider_account=$1
+                        AND ($2='cancelling' OR s.status NOT IN ('credentials_rejected','terminated'))
                         AND o.kind='create' AND o.status='needs_reconciliation' AND o.resolution IS NULL
-                        AND installation_step IS NOT NULL AND (installation_step='cancelling')=$2
+                        AND installation_step=$2
+                        AND ($2='installing' OR resolution_attempted_at IS NULL
+                            OR resolution_attempted_at<=clock_timestamp()-$3::bigint*interval '1 second')
                         AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_incidents WHERE closed_at IS NULL)
-                     ORDER BY CASE WHEN $2 THEN COALESCE(resolution_attempted_at,installation_step_at)
-                                   ELSE installation_step_at END,id LIMIT 1",
-                    &[&account,&cancelling],
+                     ORDER BY COALESCE(resolution_attempted_at,installation_step_at),id LIMIT 1",
+                    &[&account,&step,&POLL_SECONDS],
                 ).await?;
                 let Some(row) = rows.first() else { return Ok(None); };
                 let id: String = row.get(0);
-                if cancelling {
-                    tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp()
-                        WHERE id=$1::text::uuid AND status='needs_reconciliation' AND installation_step='cancelling'
-                        AND installation_attempt=$2 RETURNING id", &[&id,&row.get::<_,i32>(5)]).await?;
+                if step != "installing" {
+                    let updated = tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp()
+                        WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL
+                        AND installation_step=$2 AND installation_attempt=$3 RETURNING id",
+                        &[&id,&step,&row.get::<_,i32>(5)]).await?;
+                    if updated.is_empty() {
+                        return Ok(None);
+                    }
                 }
                 Ok(Some(Installation {
                     id, tenant: row.get(1), server: row.get(2), ipv4: row.get(3),
                     step: row.get(4), attempt: row.get(5), age: row.get(6), cancel_sent: row.get(7),
                     request: serde_json::from_str(row.get(8))?, pins: serde_json::from_str(row.get(9))?,
+                    started_at: row.get::<_, Option<&str>>(14).map(parse_pg_time).transpose()?,
                     ready_by: row.get(10), seconds_left: row.get(11), fingerprint: row.get(12),
                     port: if cfg!(feature = "store-test-hooks") {
                         row.get::<_, Option<&str>>(13).and_then(|p| p.parse().ok()).unwrap_or(22)
@@ -126,8 +144,7 @@ impl Engine {
             return Ok(());
         };
         let result = async {
-            self.installation_step(&component, d, descriptor, &next)
-                .await?;
+            Box::pin(self.installation_step(&component, d, descriptor, &next)).await?;
             Ok(((), true))
         };
         self.subject(&component, "installation", &next.id, result)
@@ -144,13 +161,13 @@ impl Engine {
     ) -> Result<()> {
         let account = descriptor["account"].as_str().context("account")?;
         let body = work.body(account);
-        let alarm = |kind, message| {
+        let alarm = |message, phase| {
             crate::alarm::named_alarm(
                 "engine",
-                kind,
+                "provider_installation_attempt_failed",
                 &work.id,
                 message,
-                &json!({"provider_account":account,"operation":work.id,"external_id":work.server}),
+                &json!({"provider_account":account,"operation":work.id,"external_id":work.server,"phase":phase}),
             )
         };
         if work.step == "cancelling" {
@@ -177,56 +194,33 @@ impl Engine {
             ));
         }
         let address = SocketAddr::from((ip, work.port));
-        let seconds = |name| {
-            descriptor[name]
-                .as_u64()
-                .expect("validated Robot installation time")
-        };
-        let restart_seconds = seconds("first_start_seconds");
+        let restart_seconds = descriptor["first_start_seconds"]
+            .as_u64()
+            .context("start bound")?;
         if work.step == "restarting" {
+            if let Some(observed) = work.started_at {
+                return self
+                    .settle_started(component, d, descriptor, work, observed)
+                    .await;
+            }
             let remaining = restart_seconds.saturating_sub(work.age.max(0) as u64);
-            // The provider has consumed rescue before the anonymous key exchange.
             let active = self
                 .reconciliation_call(component, d, descriptor, "/install/active", &body)
                 .await?;
-            if remaining > 0 && active.is_ok_and(|r| r["active"] == false) {
-                let _external = component.external(crate::store::ExternalKind::Rescue)?;
-                let started = ssh::started(address, &work.pins, work.deadline(remaining)).await;
-                drop(_external);
+            let Ok(active) = active else {
+                // A paced or unavailable read supplies no observation of this boot.
+                return Ok(());
+            };
+            if active["active"] == false {
+                let external = component.external(crate::store::ExternalKind::Rescue)?;
+                // Give the first observation after a pause a real probe, even if the
+                // boot bound elapsed while the worker was unavailable.
+                let started = ssh::started(address, &work.pins, work.deadline(10)).await;
+                drop(external);
                 if started {
-                    // Take the database's time immediately after observing the start.
-                    let observed = self.installation_clock(component).await?;
-                    let mut get = body.clone();
-                    get["resolution"] = json!(true);
-                    if let Ok(machine) = self
-                        .reconciliation_call(component, d, descriptor, "/get", &get)
-                        .await?
-                        && machine["present"] == true
-                        && machine["state"] == "running"
-                    {
-                        let earliest_date = self
-                            .reconciliation_call(component, d, descriptor, "/constraints", &body)
-                            .await?
-                            .ok()
-                            .and_then(|v| {
-                                v["earliest_cancellation_date"].as_str().map(str::to_owned)
-                            });
-                        let resolution = Resolution {
-                            id: work.id.clone(),
-                            tenant: work.tenant.clone(),
-                            verb: "observed".into(),
-                            resolver: "engine".into(),
-                            automatic: true,
-                            evidence: json!({"source":"auction_transactions","installation_attempt":work.attempt}),
-                            machine,
-                            earliest_date,
-                            observed_at: observed,
-                        };
-                        self.transaction(component, |tx| {
-                            let resolution = resolution.clone();
-                            Box::pin(async move { tx.resolve(&resolution).await })
-                        })
-                        .await?;
+                    if let Some(observed) = self.record_installation_start(component, work).await? {
+                        self.settle_started(component, d, descriptor, work, observed)
+                            .await?;
                     }
                     return Ok(());
                 }
@@ -234,18 +228,16 @@ impl Engine {
             if remaining > 0 {
                 return Ok(());
             }
-            alarm(
-                "provider_installation_attempt_failed",
-                "Robot installed system did not start",
-            );
+            alarm("Robot installed system did not start", None);
         } else {
             self.test_hold("hold-robot-installing", &work.id).await?;
 
-            let attempt = self
+            match self
                 .install_in_rescue(component, d, descriptor, work, address)
-                .await?;
-            match attempt {
+                .await?
+            {
                 Ok(pins) => {
+                    let deadline = work.deadline(restart_seconds);
                     if self
                         .advance_installation(component, work, "restarting", work.attempt, &pins)
                         .await?
@@ -254,27 +246,25 @@ impl Engine {
                         let mut body = body.clone();
                         body["installation_attempt"] = json!(work.attempt);
                         if self
-                            .robot_installation_write(
+                            .retry_installation_write(
                                 component,
                                 d,
                                 descriptor,
                                 "/install/end",
                                 &body,
-                                "restarting",
+                                deadline,
                             )
                             .await?
-                            .is_ok()
                         {
-                            // A crash after the step write resumes with observation. An unstarted
-                            // system consumes the timeout, then the next attempt starts in rescue.
+                            // A restart of the engine resumes by observing this step.
                             let _ = self
-                                .robot_installation_write(
+                                .retry_installation_write(
                                     component,
                                     d,
                                     descriptor,
                                     "/install/reboot",
                                     &body,
-                                    "restarting",
+                                    deadline,
                                 )
                                 .await?;
                             self.test_hold("hold-robot-after-reboot", &work.id).await?;
@@ -283,17 +273,23 @@ impl Engine {
                     return Ok(());
                 }
                 Err(failed) => {
-                    let message = match failed {
-                        ssh::SshFailure::Integrity => {
-                            "Robot rescue host key did not pass integrity verification"
-                        }
-                        ssh::SshFailure::Unavailable => "Robot rescue was unreachable",
+                    let (message, phase) = match failed {
+                        ssh::SshFailure::Integrity => (
+                            "Robot rescue host key did not pass integrity verification",
+                            None,
+                        ),
+                        ssh::SshFailure::Unavailable => ("Robot rescue was unreachable", None),
                         ssh::SshFailure::Installation => {
-                            "Robot installation did not pass read-back"
+                            ("Robot installation did not pass read-back", None)
                         }
-                        ssh::SshFailure::Clock => "Robot rescue clock disagrees with the database",
+                        ssh::SshFailure::Phase(phase) => {
+                            ("Robot installation script failed", Some(phase))
+                        }
+                        ssh::SshFailure::Clock => {
+                            ("Robot rescue clock disagrees with the database", None)
+                        }
                     };
-                    alarm("provider_installation_attempt_failed", message);
+                    alarm(message, phase);
                 }
             }
         }
@@ -305,6 +301,109 @@ impl Engine {
         self.advance_installation(component, work, step, attempt, &[])
             .await?;
         Ok(())
+    }
+
+    /// RSC-47/OPS-52: preserve the witnessed start while direct server reads are paced.
+    async fn record_installation_start(
+        &self,
+        component: &Component,
+        work: &Installation,
+    ) -> Result<Option<DateTime<Utc>>> {
+        self.transaction(component, |tx| {
+            let (id, attempt) = (work.id.clone(), work.attempt);
+            Box::pin(async move {
+                let rows = tx.rows(
+                    "UPDATE provisiond.operations SET installation_pins=jsonb_build_object(
+                        'pins',installation_pins,'started_at',clock_timestamp()::text)
+                     WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL
+                       AND installation_step='restarting' AND installation_attempt=$2
+                       AND jsonb_typeof(installation_pins)='array' AND NOT restore_markers_untrusted
+                       AND installation_request IS NOT NULL
+                       AND (request_summary->>'ready_by')::timestamptz>clock_timestamp()
+                     RETURNING installation_pins->>'started_at'",
+                    &[&id,&attempt],
+                ).await?;
+                rows.first().map(|row| parse_pg_time(row.get(0))).transpose()
+            })
+        }).await
+    }
+
+    async fn settle_started(
+        &self,
+        component: &Component,
+        d: &Dispatcher,
+        descriptor: &Value,
+        work: &Installation,
+        observed_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut body = work.body(descriptor["account"].as_str().context("account")?);
+        body["resolution"] = json!(true);
+        let Ok(machine) = self
+            .reconciliation_call(component, d, descriptor, "/get", &body)
+            .await?
+        else {
+            return Ok(());
+        };
+        if machine["present"] != true || machine["state"] != "running" {
+            return Ok(());
+        }
+        let earliest_date = self
+            .reconciliation_call(component, d, descriptor, "/constraints", &body)
+            .await?
+            .ok()
+            .and_then(|v| v["earliest_cancellation_date"].as_str().map(str::to_owned));
+        let resolution = Resolution {
+            id: work.id.clone(),
+            tenant: work.tenant.clone(),
+            verb: "observed".into(),
+            resolver: "engine".into(),
+            automatic: true,
+            evidence: json!({"source":"auction_transactions","installation_attempt":work.attempt}),
+            machine,
+            earliest_date,
+            observed_at,
+        };
+        self.transaction(component, |tx| {
+            let resolution = resolution.clone();
+            Box::pin(async move { tx.resolve(&resolution).await })
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// OPS-52: after a certain refusal or non-send, retry the same step inside its time bound.
+    async fn retry_installation_write(
+        &self,
+        component: &Component,
+        d: &Dispatcher,
+        descriptor: &Value,
+        path: &str,
+        body: &Value,
+        deadline: Deadline,
+    ) -> Result<bool> {
+        let step = match path {
+            "/install/end" | "/install/reboot" => "restarting",
+            _ => "installing",
+        };
+        while Deadline::now() < deadline {
+            let reply = timeout_at(
+                deadline,
+                self.robot_installation_write(component, d, descriptor, path, body, step),
+            )
+            .await;
+            match reply {
+                Ok(Ok(Ok(_))) => return Ok(true),
+                Ok(Err(error)) => return Err(error),
+                Ok(Ok(Err(error))) if provider::robot::installation_refused(&error) => {
+                    if Deadline::now() + POLL >= deadline {
+                        break;
+                    }
+                    sleep(POLL).await;
+                }
+                _ => break,
+            }
+        }
+        Ok(false)
     }
 
     async fn advance_installation(
@@ -331,6 +430,7 @@ impl Engine {
                 Ok(!tx.rows(
                     "UPDATE provisiond.operations o SET installation_step=$5,installation_attempt=$6,
                        installation_pins=$7::text::jsonb,installation_step_at=clock_timestamp(),
+                       resolution_attempted_at=NULL,
                        revision=revision+1,updated_at=clock_timestamp()
                      WHERE id=$1::text::uuid AND kind='create' AND status='needs_reconciliation'
                        AND resolution IS NULL AND installation_step=$2 AND installation_attempt=$3
@@ -373,12 +473,21 @@ impl Engine {
         body["installation_attempt"] = json!(work.attempt);
         let start = Deadline::now();
         let rescue_deadline = work.deadline(rescue_seconds);
-        let baseline = match self
-            .reconciliation_call(component, d, descriptor, "/install/last", &body)
-            .await?
-        {
-            Ok(baseline) => baseline,
-            Err(_) => return Ok(Err(ssh::SshFailure::Unavailable)),
+        // The baseline is read-only. Repeat failed reads without spending an attempt.
+        let baseline = loop {
+            match timeout_at(
+                rescue_deadline,
+                self.reconciliation_call(component, d, descriptor, "/install/last", &body),
+            )
+            .await
+            {
+                Ok(Ok(Ok(baseline))) => break baseline,
+                Ok(Err(error)) => return Err(error),
+                _ if Deadline::now() + POLL >= rescue_deadline => {
+                    return Ok(Err(ssh::SshFailure::Unavailable));
+                }
+                _ => sleep(POLL).await,
+            }
         };
         let key = ssh::Key::new()?;
         body["public_key"] = json!(key.public);
@@ -390,11 +499,9 @@ impl Engine {
             "/install/activate",
             "/install/reset",
         ] {
-            if Deadline::now() >= rescue_deadline
-                || self
-                    .robot_installation_write(component, d, descriptor, path, &body, "installing")
-                    .await?
-                    .is_err()
+            if !self
+                .retry_installation_write(component, d, descriptor, path, &body, rescue_deadline)
+                .await?
             {
                 // PRV-18: an ambiguous activation/reset may still have left the next boot armed.
                 if matches!(path, "/install/activate" | "/install/reset")
@@ -427,7 +534,7 @@ impl Engine {
             {
                 break serde_json::from_value(json!(pins))?;
             }
-            sleep(Duration::from_secs(3)).await;
+            sleep(POLL).await;
         };
         let user = if cfg!(feature = "store-test-hooks") {
             descriptor["fixture_ssh_user"]
@@ -445,7 +552,7 @@ impl Engine {
             drop(external);
             match login {
                 Ok(rescue) => break rescue,
-                Err(ssh::SshFailure::Unavailable) => sleep(Duration::from_secs(3)).await,
+                Err(ssh::SshFailure::Unavailable) => sleep(POLL).await,
                 Err(failed) => return Ok(Err(failed)),
             }
         };
@@ -526,22 +633,22 @@ impl Engine {
             .await?;
             return Ok(());
         }
-        if work.cancel_sent {
-            let name = "provider_installation_cancellation_unresolved";
-            if work.age >= descriptor["visibility_seconds"].as_i64().unwrap_or(1)
-                && crate::alarm::open(name, &work.id)
-            {
-                crate::alarm::named_alarm(
-                    "engine",
-                    name,
-                    &work.id,
-                    "Robot cancellation still needs direct confirmation of absence",
-                    &json!({"operation":work.id,"provider_account":body["account"],"external_id":work.server}),
-                );
-            }
-            return Ok(());
+        let name = "provider_installation_cancellation_unresolved";
+        if work.age >= descriptor["visibility_seconds"].as_i64().unwrap_or(1)
+            && crate::alarm::open(name, &work.id)
+        {
+            crate::alarm::named_alarm(
+                "engine",
+                name,
+                &work.id,
+                "Robot cancellation still needs direct confirmation of absence",
+                &json!({"operation":work.id,"provider_account":body["account"],"external_id":work.server}),
+            );
         }
-        if !got.is_ok_and(|server| server["present"] == true && server["cancelled"] == false) {
+        // /get validates both the purchased number and main address before any licence.
+        if work.cancel_sent
+            || !got.is_ok_and(|server| server["present"] == true && server["cancelled"] == false)
+        {
             return Ok(());
         }
         let Ok(constraints) = self
@@ -581,7 +688,19 @@ impl Engine {
             )
             .await?;
         if let Ok(reply) = reply
-            && reply["effective_cancellation_date"].is_string()
+            && let Some(date) = reply["effective_cancellation_date"].as_str()
+            && self
+                .transaction(component, |tx| {
+                    let date = date.to_owned();
+                    Box::pin(async move {
+                        Ok(tx.rows(
+                        "SELECT ($1::text::timestamptz AT TIME ZONE 'Europe/Berlin')::date >
+                            (clock_timestamp() AT TIME ZONE 'Europe/Berlin')::date",
+                        &[&date],
+                    ).await?[0].get::<_, bool>(0))
+                    })
+                })
+                .await?
         {
             crate::alarm::named_alarm(
                 "engine",

@@ -276,13 +276,13 @@ async fn install_dedicated(
 ) -> anyhow::Result<()> {
     let passes = dispatcher
         .accounts()
-        .flat_map(|account| [(account, false), (account, true)]);
-    futures_util::future::try_join_all(passes.map(|(account, cancelling)| {
+        .flat_map(|account| ["installing", "restarting", "cancelling"].map(|step| (account, step)));
+    futures_util::future::try_join_all(passes.map(|(account, step)| {
         let (engine, dispatcher) = (&engine, &dispatcher);
         async move {
             loop {
                 if let Err(error) = engine
-                    .reconcile_installation(dispatcher, account, cancelling)
+                    .reconcile_installation(dispatcher, account, step)
                     .await
                 {
                     engine.observe_lock().await?;

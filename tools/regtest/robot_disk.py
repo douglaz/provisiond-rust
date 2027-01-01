@@ -50,8 +50,15 @@ def tools(folder, name, args):
         (disk / 'root/.ssh').mkdir(parents=True)
         (disk / 'var/lib/cloud/seed').mkdir(parents=True)
         (disk / 'etc/ssh/sshd_config.d').mkdir(parents=True)
-        (disk / 'etc/ssh/sshd_config').touch()
-        (disk / 'etc/ssh/sshd_config.d/00-provisiond.conf').touch()
+        (disk / 'etc/ssh/sshd_config').write_text(
+            f'Include {disk}/etc/ssh/sshd_config.d/*.conf\n')
+        drop_in = hook.read_text().split("00-provisiond.conf <<'CFG'\n", 1)[1].split('\nCFG\n', 1)[0]
+        if fault == 'password':
+            drop_in = drop_in.replace('PasswordAuthentication no', 'PasswordAuthentication yes')
+        (disk / 'etc/ssh/sshd_config.d/00-provisiond.conf').write_text(drop_in + '\n')
+        host_key = max(folder.glob('host-*.pub'), key=lambda key: int(key.stem.removeprefix('host-')))
+        shutil.copyfile(host_key.with_suffix(''), disk / 'etc/ssh/ssh_host_ed25519_key')
+        (disk / 'etc/ssh/ssh_host_ed25519_key').chmod(0o600)
         (disk / 'installimage.conf').write_bytes(config.read_bytes())
         (disk / 'post-install').write_bytes(hook.read_bytes())
         if fault == 'install':
@@ -67,19 +74,30 @@ def tools(folder, name, args):
         if not (disk / 'root').exists():
             return 1
         target = Path(args[-1])
+        if args[0] == '--bind':
+            assert args[1] == '/dev' and target.resolve() == disk / 'dev'
+            (target / 'null').symlink_to('/dev/null')
+            return 0
         target.rmdir()
         target.symlink_to(disk, target_is_directory=True)
         seed = disk / 'var/lib/cloud/seed/nocloud/user-data'
         if fault == 'seed' and 'ro,noload' in args and seed.exists():
             seed.write_bytes(b'damaged')
     elif name == 'umount':
-        target = Path(args[0])
-        target.unlink()
-        target.mkdir()
+        target = Path(args[-1])
+        if target.name == 'dev':
+            (target / 'null').unlink()
+        else:
+            assert not (target / 'dev/null').exists()
+            target.unlink()
+            target.mkdir()
     elif name == 'chroot':
-        print('authenticationmethods publickey\npasswordauthentication no\nkbdinteractiveauthentication no\n'
-              'authorizedkeysfile .ssh/authorized_keys\nauthorizedkeyscommand none\ntrustedusercakeys none\n'
-              'permitrootlogin without-password')
+        target = Path(args[0])
+        assert args[1:] == ['/usr/sbin/sshd', '-T']
+        if not (target / 'dev/null').is_char_device() or not (target / 'run/sshd').is_dir():
+            return 1
+        os.execvp('sshd', ['sshd', '-T', '-f', str(target / 'etc/ssh/sshd_config'),
+                           '-h', str(target / 'etc/ssh/ssh_host_ed25519_key')])
     elif name == 'chown':
         assert args[0] == '0:0' and all(Path(p).is_file() or Path(p).is_dir() for p in args[1:])
     elif name == 'hwclock':

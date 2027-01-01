@@ -86,8 +86,10 @@ as healthy. Three failed logins can lock the source address out for ten minutes.
 ## Included installation
 
 The engine reads the rescue system's disks. With one disk it installs directly. With two or more
-equal-sized disks it uses the first pair by device name in software RAID 1. Other disks are left
-untouched. An inventory with several drives and no equal-sized pair fails the attempt.
+disks it uses the first pair by device name whose larger drive is at most 10 percent larger
+than the smaller drive. Software RAID 1 uses the smaller drive's capacity. If no pair fits, the
+installer uses the first drive by device name. Zero-sized drives are skipped and unused drives
+are left untouched.
 The engine selects the newest matching Ubuntu 24.04 amd64 base image, keeps the installer's
 network configuration and gives root only the supplied public keys. Keep SSH reachable during
 the first boot. The engine checks the new SSH host key without logging in.
@@ -107,7 +109,8 @@ gone. A ready server after release is cancelled at the operator's cost.
 - `provider_delivery_overdue` names an unresolved operation. Check the auction transaction,
   installation step and server state. The alarm leaves the operation open and polling.
 - `provider_installation_attempt_failed` identifies a failed attempt. Check rescue host key
-  publication, clock, reachability, disks or installer state according to the message.
+  publication, clock or reachability according to the message. A script failure names the
+  phase in `details.phase`.
 - `provider_installation_cancellation_scheduled` gives the effective date. Follow the server
   until a direct read confirms it gone.
 - `provider_installation_cancellation_unresolved` calls for checking the provider's cancellation

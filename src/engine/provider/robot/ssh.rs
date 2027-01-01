@@ -139,7 +139,26 @@ pub(in crate::engine) enum SshFailure {
     Unavailable,
     Integrity,
     Installation,
+    Phase(&'static str),
     Clock,
+}
+
+const PHASES: [&str; 8] = [
+    "disks",
+    "image",
+    "installer",
+    "mark",
+    "seed",
+    "sshd",
+    "keys",
+    "clock",
+];
+
+fn failed_phase(output: &[u8]) -> Option<&'static str> {
+    let output = output.strip_prefix(b"ready\n").unwrap_or(output);
+    PHASES
+        .into_iter()
+        .find(|word| output.strip_suffix(b"\n") == Some(word.as_bytes()))
 }
 
 async fn connect(
@@ -163,6 +182,8 @@ async fn connect(
         maximum_packet_size: 4096,
         window_size: 16_384,
         inactivity_timeout: None,
+        keepalive_interval: Some(Duration::from_secs(20)),
+        keepalive_max: 3,
         ..Default::default()
     };
     let attempt = timeout_at(
@@ -304,7 +325,11 @@ impl Rescue {
                             write.eof().await.ok()?;
                             sent = true;
                         }
-                        if !expected.as_bytes().starts_with(&output) {
+                        let phase = output.strip_prefix(b"ready\n").unwrap_or(&output);
+                        if !expected.as_bytes().starts_with(&output)
+                            && failed_phase(&output).is_none()
+                            && !PHASES.iter().any(|word| word.as_bytes().starts_with(phase))
+                        {
                             return None;
                         }
                     }
@@ -313,12 +338,20 @@ impl Rescue {
                     _ => {}
                 }
             }
-            (status == Some(0) && output.as_slice() == expected.as_bytes()).then_some(())
+            Some(
+                if status == Some(0) && output.as_slice() == expected.as_bytes() {
+                    Ok(())
+                } else if status.is_some_and(|status| status != 0) {
+                    Err(failed_phase(&output).map_or(SshFailure::Installation, SshFailure::Phase))
+                } else {
+                    Err(SshFailure::Installation)
+                },
+            )
         })
         .await
         .ok()
         .flatten()
-        .ok_or(SshFailure::Installation)
+        .unwrap_or(Err(SshFailure::Installation))
     }
 }
 
