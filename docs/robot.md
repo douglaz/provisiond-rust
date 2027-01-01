@@ -86,11 +86,11 @@ as healthy. Three failed logins can lock the source address out for ten minutes.
 
 ## Included installation
 
-The engine reads the rescue system's disks. With one disk it installs directly. With two or more
-disks it uses the first pair by device name whose larger drive is at most 10 percent larger
-than the smaller drive. Software RAID 1 uses the smaller drive's capacity. If no pair fits, the
-installer uses the first drive by device name. Zero-sized drives are skipped and unused drives
-are left untouched.
+The engine reads the rescue system's disks: NVMe drives first, then the others, each in the order
+of their ports. With one disk it installs directly. With two or more disks it uses the first pair
+whose larger drive is at most 10 percent larger than the smaller drive. Software RAID 1 uses the
+smaller drive's capacity. If no pair fits, the installer uses the first drive. Zero-sized drives
+are skipped and unused drives are left untouched.
 The engine selects the newest matching Ubuntu 24.04 amd64 base image, keeps the installer's
 network configuration and gives root only the supplied public keys. Keep SSH reachable during
 the first boot. The engine checks the new SSH host key without logging in.
@@ -120,9 +120,10 @@ gone. A ready server after release is cancelled at the operator's cost.
 - `provider_delivery_identity_mismatch` calls for comparing the auction transaction's matched
   fingerprint and delivery number and address with the provider's direct server record.
 
-The stand-in exercises the protocol and disk handoff. The real rescue distribution, real disk
-layout, command paths, launch timing, billing and post-cancellation disk handling still require
-live verification.
+The stand-in exercises the protocol and disk handoff. A rehearsal in virtual machines covered the
+provider's published installer, software RAID, BIOS and UEFI starts and the first boot. The
+provider's own rescue system and image, real hardware, launch timing, billing and
+post-cancellation disk handling still require live verification.
 
 ## Cancellation and cleanup
 

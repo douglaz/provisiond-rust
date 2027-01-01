@@ -44,6 +44,8 @@ def tools(folder, name, args):
         if len(args) != 5 or args[:2] != ['-a', '-c'] or args[3] != '-x' or sys.stdin.read(1):
             append(folder, 'unexpected-installer-input')
             return 1
+        # The real installer's system files take this mask; apt and the customer's services must read them.
+        assert os.umask(0o022) == 0o022
         config, hook = Path(args[2]), Path(args[4])
         if disk.exists():
             shutil.rmtree(disk)

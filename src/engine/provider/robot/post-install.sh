@@ -1,7 +1,7 @@
 #!/bin/bash
 # RSC-47: this hook receives no customer seed.
 set -euo pipefail
-umask 077
+umask 022
 export DEBIAN_FRONTEND=noninteractive
 if ! command -v cloud-init >/dev/null; then
     apt-get -q update
@@ -24,4 +24,6 @@ AuthorizedKeysCommand none
 TrustedUserCAKeys none
 CFG
 passwd -l root
+# The installer renews only the types of host key that its image brings.
+ssh-keygen -A
 cloud-init clean --logs
