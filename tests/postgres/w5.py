@@ -72,7 +72,8 @@ def snapshot(w, op):
     """STO-3/23/28: compare complete durable status, machine and money rows."""
     import json
     return json.loads(w.h.sql(f"""SELECT jsonb_build_object(
-      'operation',to_jsonb(o)-'request', 'commitment',to_jsonb(c),
+      'operation',(to_jsonb(o)-'request'-'installation_request')||jsonb_build_object(
+          'installation_request',CASE WHEN o.installation_request IS NOT NULL THEN true END),'commitment',to_jsonb(c),
       'machines',COALESCE((SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM provisiond.machines m WHERE m.id=o.machine_id),'[]'),
       'ledger',COALESCE((SELECT jsonb_agg(to_jsonb(l) ORDER BY l.seq) FROM provisiond.ledger_entries l WHERE l.operation_id=o.id),'[]'),
       'meter_totals',COALESCE((SELECT jsonb_agg(to_jsonb(mt)) FROM provisiond.meter_totals mt WHERE mt.subject_id=o.machine_id),'[]'),

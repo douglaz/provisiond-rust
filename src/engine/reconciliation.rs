@@ -965,6 +965,8 @@ impl Engine {
                     "external_id":id,"channel":resource["channel"],"correlator":resource["correlator"]});
                 if resource["attachment"] == true {
                     details["address"] = resource["address"].clone();
+                } else if resource["channel"] == "server_market" {
+                    details["address"] = resource["public_ips"][0].clone();
                 }
                 json!({"kind":"machine","resource":id,"details":details})
             })
@@ -1306,6 +1308,8 @@ impl Engine {
                 }
                 record_search(tx, &id, &tenant, &evidence).await?;
                 if let Some(server) = matched {
+                    // Only provider visibility belongs in the existing visibility measurement.
+                    tx.record_visibility(&id, &read_at).await?;
                     tx.begin_installation(&id, &server, corroborated_transaction)
                         .await?;
                 }

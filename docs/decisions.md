@@ -9944,4 +9944,6 @@ starts from rescue.
 An open operation counts in both account caps through delivery and installation. Expiry
 and cancellation change the account's exposure only after a settled order outcome or a direct
 absence. The reserved customer money returns in full on absence. A delivered server's first
-billable unit is recorded as an operator deficiency.
+billable unit is recorded as an operator deficiency. After disappearance, the failed purchase
+still counts toward the monthly cap through the UTC month of its confirmed absence. Its
+operation is retained through that month so housekeeping cannot drop the cost.

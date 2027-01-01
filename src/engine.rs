@@ -636,7 +636,10 @@ impl Engine {
                 tx.rows("UPDATE provisiond.operations SET installation_request=NULL,installation_pins=NULL,
                     installation_step=NULL,installation_attempt=NULL,installation_step_at=NULL,
                     restore_markers_untrusted=true WHERE status='needs_reconciliation'
-                    AND (installation_request IS NOT NULL OR installation_step IS NOT NULL) RETURNING id", &[]).await?;
+                    AND kind='create' AND (request_summary ? 'ready_by'
+                        OR request_summary#>>'{offer,accepted_terms,pricing_descriptor,kind}'=$1
+                        OR installation_request IS NOT NULL OR installation_step IS NOT NULL) RETURNING id",
+                    &[&crate::terms::ROBOT]).await?;
                 // No money is released: surviving rows may already have acted.
                 let quarantined = tx.rows("UPDATE provisiond.operations SET status='needs_reconciliation',request=NULL,installation_request=NULL,error=COALESCE(error,jsonb_build_object('kind','internal','message','quarantined by recovery incident','retryable',false,'details',jsonb_build_object('incident_id',$1::text))),mutation_wait_ended_at=COALESCE(mutation_wait_ended_at,transaction_timestamp()),revision=revision+1,updated_at=transaction_timestamp() WHERE status='queued' AND kind IN ('create','install','rescue_inventory') RETURNING id", &[&id]).await?;
                 tx.rows("INSERT INTO provisiond.recovery_waiting_parents(incident_id,operation_id) SELECT $1::text::uuid,id FROM provisiond.operations WHERE kind='suspend_tenant' AND status IN ('queued','running','needs_reconciliation') ON CONFLICT DO NOTHING RETURNING operation_id", &[&id]).await?;

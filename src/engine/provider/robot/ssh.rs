@@ -64,6 +64,7 @@ impl Pin {
 struct Verify {
     pins: Vec<Pin>,
     installed: bool,
+    chosen: Option<russh::keys::PublicKey>,
     rejected: Arc<AtomicBool>,
 }
 
@@ -75,6 +76,9 @@ impl client::Handler for Verify {
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let accepted = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } if self.chosen.is_some() => {
+                self.chosen.as_ref() == Some(key)
+            }
             PublicKeyOrCertificate::PublicKey { key, .. } => {
                 let algorithm = key.algorithm();
                 let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
@@ -84,6 +88,9 @@ impl client::Handler for Verify {
                     // For the first start, even a rescue digest recorded under another algorithm is excluded.
                     same_digest && (self.installed || pin.algorithm == algorithm.as_str())
                 });
+                if !self.installed && matches {
+                    self.chosen = Some(key.clone());
+                }
                 self.installed != matches
             }
             PublicKeyOrCertificate::Certificate(_) => false,
@@ -148,6 +155,7 @@ async fn connect(
     let handler = Verify {
         pins: pins.to_vec(),
         installed,
+        chosen: None,
         rejected: rejected.clone(),
     };
     let config = client::Config {

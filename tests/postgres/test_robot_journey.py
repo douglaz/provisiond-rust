@@ -486,7 +486,7 @@ def private_seed_absent(w):
     marker = w.seed.splitlines()[-1].removeprefix('# ').encode()
     assert marker not in dump, 'first-boot text remained in the database'
     for log in w.h.root.rglob('*'):
-        if log.is_file() and log.suffix in ('.log', '.stderr', '.jsonl') and 'primary' not in log.parts:
+        if log.is_file() and log.suffix in ('.log', '.stderr', '.stdout', '.json', '.jsonl') and 'primary' not in log.parts:
             assert marker not in log.read_bytes(), f'first-boot text reached {log.name}'
 
 
@@ -515,7 +515,7 @@ class IncludedInstallation(unittest.TestCase):
             paused = snapshot(w, operation)
             self.assertEqual((paused['operation']['installation_step'], paused['commitment']['state'],
                               paused['machines'], paused['ledger']), ('restarting', 'open', [], []))
-            self.assertEqual(paused['operation']['installation_request']['user_data'], w.seed)
+            self.assertIs(paused['operation']['installation_request'], True)
             # An install in progress cannot make its purchased server look foreign to another order.
             second = w.order(tenant, 'during-installation', 2)
             eventually(lambda: len(w.robot.sent('POST', robot.ORDERS)) == 2)

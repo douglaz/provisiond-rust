@@ -57,6 +57,9 @@ fn operation_history(operations: &str, receipts: &str, retention_seconds: i64) -
 const SETTLED_RETENTION: &str = "(WITH candidates AS MATERIALIZED (
     SELECT o.id,o.updated_at FROM provisiond.operations o
     WHERE o.status IN ('succeeded','failed')
+      AND NOT (o.installation_step IS NOT DISTINCT FROM 'cancelling' AND o.resolution='absent'
+        AND o.resolution_evidence->>'first_unit_charged' IS NOT DISTINCT FROM 'true'
+        AND o.resolved_at >= date_trunc('month',statement_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
       AND NOT (o.kind='create'
         AND COALESCE(o.request_summary->'temporary_key_ids','[]'::jsonb)<>'[]'::jsonb
         AND EXISTS (SELECT 1 FROM provisiond.machines m WHERE m.provider_account=o.provider_account
