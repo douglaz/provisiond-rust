@@ -14,6 +14,7 @@ from time import monotonic
 from urllib.parse import parse_qs, unquote
 from zoneinfo import ZoneInfo
 
+from network import HOST
 from robot_ssh import Guest
 
 
@@ -382,7 +383,7 @@ class RobotLab:
 
         (self.folder / 'servers').mkdir(parents=True, mode=0o700)
         (self.folder / 'control/rates').mkdir(parents=True)
-        (self.folder / 'control/rates/venues').write_text(f'http://localhost:{self.rates_port}')
+        (self.folder / 'control/rates/venues').write_text(f'http://{HOST}:{self.rates_port}')
         (self.folder / 'machine.log').touch()
         self.exchange = Exchange(self.rates_port)
         self.server = Server(self.port, self.robot)
@@ -390,7 +391,7 @@ class RobotLab:
         self.thread.start()
 
     def account(self):
-        return descriptor(f'http://localhost:{self.port}', self.name)
+        return descriptor(f'http://{HOST}:{self.port}', self.name)
 
     def credential(self):
         return f'{self.name}\n{self.password}\n'

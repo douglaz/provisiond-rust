@@ -3533,7 +3533,7 @@ class Regeneration(RepoCase):
         universe = ec.load_universe(self.root)
         self.assertEqual((universe.added["CNF-378"], universe.added_states["CNF-378"]), ("demonstrated", "partial"))
         self.assertEqual(universe.added_shown, ("CNF-378", "CNF-385", "CNF-387"))
-        self.assertIn("and 13 of the 13 added since", self.docs()[ec.LAUNCH_GATE])
+        self.assertIn("and 16 of the 16 added since", self.docs()[ec.LAUNCH_GATE])
         self.assertEqual(self.compile(manifest)["counts"], self.compile()["counts"])
 
     def test_one_arm_cannot_close_an_item(self) -> None:
@@ -3560,7 +3560,7 @@ class Regeneration(RepoCase):
                       after[ec.OPEN_ITEMS])
         self.assertIn("| **Not demonstrated as a whole** | **203** |", after[ec.OPEN_ITEMS])
         self.assertIn("the map says that of\n1.", after[ec.OPEN_ITEMS])
-        self.assertIn("| Open items today | 203 of the 204 required first, and 13 of the 13", after[ec.LAUNCH_GATE])
+        self.assertIn("| Open items today | 203 of the 204 required first, and 16 of the 16", after[ec.LAUNCH_GATE])
         self.assertIn("Not met. 1 item is demonstrated as a whole.", after[ec.LAUNCH_GATE])
         for cid in ec.OWNER_GATED_REAL_ACCOUNT_ITEMS:
             self.assertNotRegex("".join(after.values()), rf"\b{cid}\b")
@@ -3588,7 +3588,7 @@ class Regeneration(RepoCase):
         self.assertEqual(self.cli("regenerate", "--manifest", manifest, "--write")[::2], (0, ""))
         after = self.docs()
         self.assertRegex(after[ec.OPEN_ITEMS], r"(?m)^\| \[CNF-378\]\(.* \| demonstrated \|$")
-        self.assertIn("204 of the 204 required first, and 12 of the 13 added since", after[ec.LAUNCH_GATE])
+        self.assertIn("204 of the 204 required first, and 15 of the 16 added since", after[ec.LAUNCH_GATE])
         self.assertEqual(self.compile(manifest)["added_since_sort"]["demonstrated"], ["CNF-378"])
 
     def test_regenerate_refuses_without_a_valid_run(self) -> None:

@@ -9889,8 +9889,8 @@ hold all 128.
 
 ### D-220. A rescue attempt owns an in-memory key
 
-RSC-19 says “the engine MUST retain the ephemeral private key in the operation's recovery
-directory” when the rescue exit is uncertain. OPS-52 has yet to hand the server over, so there is
+RSC-19 says “the private key MUST be persisted under the configured recovery directory” when
+the rescue exit is uncertain. OPS-52 has yet to hand the server over, so there is
 no customer machine to recover access to. Each attempt uses a fresh Ed25519 key in memory. A
 restart in the installation step starts with a new key and a fresh rescue boot. The rescue
 registration can remain at Robot and is identified by its operation and a unique suffix.
@@ -9934,13 +9934,17 @@ the order licence and expiry. The provider sender checks the deadline again at i
 boundary. Settlement arbitrates with commitment release under the tenant and operation locks.
 After expiry, an empty auction history alone leaves the operation open for later attribution.
 
-The cancellation licence is written once before its request. A crash between that write and the
-send can leave a cancellation that never left, with no durable proof of that fact. The pass reads
-until the server is gone and raises the unresolved-cancellation alarm. A restored history that
-may have lost a cancellation licence uses the same read-only disposition after fresh attribution.
-An operator compares the provider's records before taking over. A restart after the start step
-was recorded observes the boot within its bound. When no start was observed, the next attempt
-starts from rescue.
+OPS-52 says “In `cancelling` the engine sends one cancellation of that server and reads until
+it is gone.” The cancellation licence is written once before its request. A crash between that
+write and the send can leave a cancellation that never left, with no durable proof of that fact.
+The pass reads until the server is gone and raises the unresolved-cancellation alarm. A restored
+history that may have lost a cancellation licence uses the same read-only disposition after fresh
+attribution. An operator compares the provider's records before taking over. Automatic continuation
+across that gap requires authoritative provider evidence that distinguishes a request that never
+left from one that can still take effect.
+
+A restart after the start step was recorded observes the boot within its bound. When no start
+was observed, the next attempt starts from rescue.
 
 An open operation counts in both account caps through delivery and installation. Expiry
 and cancellation change the account's exposure only after a settled order outcome or a direct

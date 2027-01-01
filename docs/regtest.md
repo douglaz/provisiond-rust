@@ -348,9 +348,10 @@ at least one hour ahead. Select `image: "ubuntu-24.04"` or leave it null. Poll t
 until it succeeds, then read the machine for its main IPv4.
 
 The fixture's SSH port is the base plus eight. The account name for SSH is the local user who
-started the lab. The installed system's public host key is the last `host-*.pub` in
-`run/robot/provider/servers/<external_id>/`. Put that public key and the address and port in a
-private known-hosts file, then connect using the private half of the customer key you submitted.
+started the lab. Under `run/robot/provider/servers/`, find the server whose `sshd-*.conf`
+has the machine's IPv4 as its `ListenAddress`. Use the `host-*.pub` matching the highest
+configuration number. Put that public key and the address and port in a private known-hosts
+file, then connect using the private half of the customer key you submitted.
 The forced command accepts `true` as a login check. The fixture stores the seed on its simulated
 disk and executes no first-boot payload on the lab host. Cancel the machine using the same
 delete route as for a cloud machine and poll the deletion until it succeeds.

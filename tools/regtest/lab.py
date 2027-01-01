@@ -22,7 +22,7 @@ from service import REPOSITORY, Service
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--dir', type=Path, required=True, help='a new folder for all of it; this command makes it')
-    parser.add_argument('--port', type=int, default=25480, help='the first of 14 free ports (default: 25480)')
+    parser.add_argument('--port', type=int, default=25480, help='first of 14 free ports, or 15 for Robot (default: 25480)')
     parser.add_argument('--provider', choices=['lnvps', 'hetzner', 'robot'], default='lnvps',
                         help='real LNVPS in a virtual machine (default), or a stand-in for Hetzner Cloud or Robot')
     parser.add_argument('--lightning-only', action='store_true', help='use LND gRPC and require invitations')
