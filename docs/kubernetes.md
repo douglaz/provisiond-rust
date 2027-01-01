@@ -91,11 +91,14 @@ The certificate of the Lightning node in the overlay has an end: `openssl x509 -
 | Traefik's pods | API, port 8080. With the entrance on, also cert-manager's pod for the certificate, port 8089 |
 | The node itself | the status page, port 9090 |
 | API | database, engine's status port, the Lightning node |
-| Engine | database, port 443 of public addresses (the provider and the price venues) |
+| Engine | database, port 443 of public addresses (the provider and the price venues), port 22 of public IPv4 addresses (the installation of a dedicated server) |
 | `migrate`, `recovery`, dump | database |
 | Database | nothing |
 
 Everything else is refused by the policy `nothing-else`. The name server of the cluster answers all but the database.
+
+The rules for public addresses leave out the private ranges, and k3s takes its pod and service addresses from one of them. If your pods or services have public addresses,
+add these to `except` in the policy `engine` of the overlay. No network policy is a sure protection for the SSH port of the node that runs the pod: that takes the node's own firewall.
 
 **The address that a caller is charged for.** Traefik sees the caller's real address if its Service has `externalTrafficPolicy: Local`, and writes it as the last entry of
 `X-Forwarded-For`. The API believes that last entry, and only from `PROVISIOND_TRUSTED_PROXIES`. Traefik's pod changes its address with each start, so the

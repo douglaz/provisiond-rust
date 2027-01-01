@@ -118,7 +118,10 @@ fn offer_rows(
     let pay_first = pricing::pay_first(d);
     let mut out = Vec::new();
     for o in v["offers"].as_array().context("listing")? {
+        // D-223: a caller may pay before it orders, so what this account cannot order is not listed.
+        let ordering = pricing::capability(o["kind"].as_str().unwrap_or(""));
         if (!bare_metal && o["kind"] == "bare_metal")
+            || !pricing::has(d, ordering)
             || !crate::terms::sellable_at(o, d, now.date_naive())
         {
             continue;

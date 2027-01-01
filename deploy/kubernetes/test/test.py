@@ -405,9 +405,11 @@ def journey():
         database, engine, api, page = address("database", 5432), address("engine", 9090), address("api", 8080), address("api", 9090)
         lightning, provider = OUTSIDE + ":10001", OUTSIDE + ":4010"
         https, http, cluster = "203.0.113.10:443", "203.0.113.10:80", "10.43.0.1:443"
-        everything = (database, engine, api, page, lightning, provider, https, http, cluster)
+        # The engine installs a dedicated server over SSH, at a public address only.
+        ssh, private_ssh = "203.0.113.10:22", OUTSIDE + ":22"
+        everything = (database, engine, api, page, lightning, provider, https, http, cluster, ssh, private_ssh)
         others = lambda own: [target for target in everything if target not in own]
-        assert (got := reach(pod("engine"), *others((engine,)))) == {database, provider, https}, got
+        assert (got := reach(pod("engine"), *others((engine,)))) == {database, provider, https, ssh}, got
         assert (got := reach(pod("api"), *others((api, page)))) == {database, engine, lightning}, got
         assert (got := reach("database-0", *others((database,)), container="primary")) == set(), got
         # No pod has a token for the cluster's API, and no service account of the namespace could read a Secret with one.

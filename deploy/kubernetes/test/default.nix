@@ -81,6 +81,7 @@ pkgs.testers.runNixOSTest {
       forward-venues = forward "4011";
       # Any address of the public Internet, with a port that the engine may use and one that it may not.
       public-https = { wantedBy = [ "multi-user.target" ]; serviceConfig.ExecStart = "${pkgs.socat}/bin/socat TCP-LISTEN:443,fork,reuseaddr SYSTEM:true"; };
+      public-ssh = { wantedBy = [ "multi-user.target" ]; serviceConfig.ExecStart = "${pkgs.socat}/bin/socat TCP-LISTEN:22,fork,reuseaddr SYSTEM:true"; };
       public-http = { wantedBy = [ "multi-user.target" ]; serviceConfig.ExecStart = "${pkgs.socat}/bin/socat TCP-LISTEN:80,fork,reuseaddr SYSTEM:true"; };
     };
   };
