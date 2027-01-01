@@ -30,11 +30,11 @@ class RobotWorkflow(LnvpsWorkflow):
         h.release_port(h.ports[5])
         self.server = robot.Server(h.ports[5], self.robot)
         Thread(target=self.server.serve_forever, daemon=True).start()
-        self.account = robot.descriptor(f'http://{LOOPBACK}:{h.ports[5]}', 'auction', **settings)
-        self.credentials = h.root / 'credentials'
-        self.credentials.mkdir(mode=0o700)
-        (self.credentials / 'auction').write_text(f'auction-journey\n{password}\n')
         try:
+            self.account = robot.descriptor(f'http://{LOOPBACK}:{h.ports[5]}', 'auction', **settings)
+            self.credentials = h.root / 'credentials'
+            self.credentials.mkdir(mode=0o700)
+            (self.credentials / 'auction').write_text(f'auction-journey\n{password}\n')
             Workflow.__init__(self, h, operator=True,
                               parameters=dict(PARAMETERS, listing_refresh_seconds=2, rederivation_seconds=1))
         except BaseException:

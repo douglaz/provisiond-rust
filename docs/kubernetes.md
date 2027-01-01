@@ -1060,7 +1060,7 @@ The go-live step, and not before it. **It makes the host name public for good:**
 
 **To let only some addresses in, do steps 1 and 3 only, and this in place of step 2:** its Ingress has no address filter. Leave `- ../ingress` commented out, and put into the overlay an `IngressRoute` for the host that names a `Middleware` with `ipAllowList`, and a
 `Certificate` for its Secret, with a copy of `ingress/network.yaml` if the issuer proves the name over HTTP. Do not trust an annotation instead: one that the proxy does not know is ignored without an error, and the entrance is then open to everybody. Traefik reads `traefik.ingress.kubernetes.io/...` only with its
-`kubernetesIngress` provider, and not with `kubernetesIngressNGINX`, which serves the class `nginx`; an `IngressRoute` works beside both. Prove the filter before the name is in the DNS: from an address that is not on the list,
+`kubernetesIngress` provider, and not with `kubernetesIngressNGINX`, which serves the class `nginx`; an `IngressRoute` works beside both. Apply it with `kubectl apply -k "$OVERLAY"`, and prove the filter before the name is in the DNS: from an address that is not on the list,
 `curl -k --resolve YOUR.HOST:443:NODE-ADDRESS https://YOUR.HOST/v1/balance` must answer 403, also with an `X-Forwarded-For` that names an allowed one. `kubectl -n provisiond get ingress,ingressroute` must show the route and no Ingress.
 
 1. Check that Traefik keeps the caller's address. This must print `Local`; otherwise every caller has the same address and shares one limit.
