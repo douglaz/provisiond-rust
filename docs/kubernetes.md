@@ -97,6 +97,9 @@ The certificate of the Lightning node in the overlay has an end: `openssl x509 -
 
 Everything else is refused by the policy `nothing-else`. The name server of the cluster answers all but the database.
 
+The rules for public addresses leave out the private ranges, and k3s takes its pod and service addresses from one of them. If your pods or services have public addresses,
+add these to `except` in the policy `engine` of the overlay. No network policy is a sure protection for the SSH port of the node that runs the pod: that takes the node's own firewall.
+
 **The address that a caller is charged for.** Traefik sees the caller's real address if its Service has `externalTrafficPolicy: Local`, and writes it as the last entry of
 `X-Forwarded-For`. The API believes that last entry, and only from `PROVISIOND_TRUSTED_PROXIES`. Traefik's pod changes its address with each start, so the
 range has to be the node's whole pod range, and other pods share it. The range alone would therefore let any pod choose its address. The network

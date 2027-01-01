@@ -9992,3 +9992,11 @@ installed from it. The policy now has port 22 of public IPv4 addresses too. IPv6
 engine dials the IPv4 address and a pod can have a public IPv6 one. The machine test reaches such
 an address from the engine's pod with the policy in force, and is refused at a private address and
 from the other pods.
+
+**Checked 2027-01-01** on `68d05a476f60f73202430f1608815a44589d40ca`, with PostgreSQL 18.6, Rust 1.97.1,
+Python 3.14.7, k3s v1.35.8+k3s1 and Nix 2.35.6. Only documents changed after that commit.
+
+| Command | Exit | Evidence |
+|---|---:|---|
+| `nix develop --command python3 tests/postgres/harness.py --phase w6 --case w6_offer_kinds --evidence <private-evidence>/offer-kinds.json` | 0 | `<private-evidence>/offer-kinds.json`: both routes, for each of the two capabilities |
+| `nix build .#kubernetes-test` | 0 | `report.json` of the build output, step "the network policies hold" |
