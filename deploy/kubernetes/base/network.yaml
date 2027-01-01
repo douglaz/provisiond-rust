@@ -102,5 +102,11 @@ spec:
             except: [0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
         - ipBlock:
             cidr: 2000::/3
-      # SSH is for the installation of a dedicated server, whose address is known only after the order (docs/robot.md).
-      ports: [{port: 443}, {port: 22}]
+      ports: [{port: 443}]
+    # The installation of a dedicated server over SSH, at an address known only after the order (docs/robot.md).
+    # IPv4 only, as the engine dials it: a pod of a cluster with IPv6 can have a public IPv6 address.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+      ports: [{port: 22}]

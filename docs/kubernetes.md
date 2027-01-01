@@ -91,7 +91,7 @@ The certificate of the Lightning node in the overlay has an end: `openssl x509 -
 | Traefik's pods | API, port 8080. With the entrance on, also cert-manager's pod for the certificate, port 8089 |
 | The node itself | the status page, port 9090 |
 | API | database, engine's status port, the Lightning node |
-| Engine | database, port 443 of public addresses (the provider and the price venues), port 22 of public addresses (the installation of a dedicated server) |
+| Engine | database, port 443 of public addresses (the provider and the price venues), port 22 of public IPv4 addresses (the installation of a dedicated server) |
 | `migrate`, `recovery`, dump | database |
 | Database | nothing |
 

@@ -9988,6 +9988,7 @@ its capabilities. The choice holds for every kind of offer, because closing the 
 account has the same effect. WIR-29 and WIR-30 do not mention the case.
 
 The Kubernetes package let the engine reach only port 443, so no dedicated server could have been
-installed from it. The policy now has port 22 of public addresses too. The machine test reaches such
+installed from it. The policy now has port 22 of public IPv4 addresses too. IPv6 stays out, because the
+engine dials the IPv4 address and a pod can have a public IPv6 one. The machine test reaches such
 an address from the engine's pod with the policy in force, and is refused at a private address and
 from the other pods.
