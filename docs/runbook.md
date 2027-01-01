@@ -742,8 +742,10 @@ and invoice replay. Use the [invitation runbook](invitations.md) to admit custom
 
 `PROVISIOND_API_CONNECTIONS` defaults to 128 and `PROVISIOND_OPERATOR_CONNECTIONS` to 16. Each
 listener stops accepting while its own slots are occupied. Headers have a 16 KiB bound and the
-request must reach the API within five seconds. Bodies have an 8 KiB limit. Authenticated machine
-creation accepts up to 2 MiB. Replies have a five-second write deadline.
+request must reach the API within five seconds. One address
+holds at most an eighth of the customer connections, and at least four. Bodies have an 8 KiB limit.
+Authenticated machine creation accepts up to 2 MiB, one at a time for each customer and two for
+all. Replies have a five-second write deadline.
 
 Set `PROVISIOND_TRUSTED_PROXIES` to comma-separated CIDRs or `none`. Mainnet and non-loopback
 customer binds require an explicit value. The operator listener remains loopback. The trusted
@@ -768,7 +770,7 @@ three periodic write checkouts and one checked-message connection. Add all API r
 engine's budget and other ordinary users before setting PostgreSQL's connection limit. Keep the
 reserved administrative connections outside the sum. The checkout deadline remains 250 ms.
 
-`PROVISIOND_PENDING_DEPOSIT_LIMIT` defaults to 2 and `PROVISIOND_ACTIVE_DEPOSIT_LIMIT` to 10. The
+`PROVISIOND_PENDING_DEPOSIT_LIMIT` defaults to 2 and `PROVISIOND_ACTIVE_DEPOSIT_LIMIT` to 4. The
 limits include in-flight mint reservations. The Lightning rail watches 32 deposits for all customers. The
 last eight of them are for customers with a machine. The dual-rail regtest configuration can declare
 `watch_range_end` as the inclusive high index of the imported range, default 9999.

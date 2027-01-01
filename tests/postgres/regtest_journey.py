@@ -544,7 +544,9 @@ class LightningWorkflow(NodeWorkflow):
         env = super().api_env()
         del env['PROVISIOND_RAIL_NODES']
         self.h.release_port(self.h.ports[9])
+        # One customer fills the watched deposits below, past the default for an active one.
         return dict(env, PROVISIOND_RAIL_LIGHTNING=str(self.configuration), PROVISIOND_ENROLMENT='invitation',
+                    PROVISIOND_ACTIVE_DEPOSIT_LIMIT='10',
                     PROVISIOND_STATUS_LISTEN=f'127.0.0.1:{self.h.ports[9]}', PROVISIOND_STATUS_ENGINE='127.0.0.1:1',
                     PROVISIOND_STATUS_DUMP=str(self.control/'dump.json'),
                     PROVISIOND_STATUS_TEST_ALARM=str(self.control/'test-alarm'),
@@ -598,15 +600,20 @@ def lightning_permissions(w, net):
         ('tls_server_name', LIGHTNING_METHODS, dict(tls_server_name='wrong.invalid')),
         ('pinned certificate', LIGHTNING_METHODS, dict(certificate_file=str(net.router.folder/'tls.cert'))),
         ('public key', LIGHTNING_METHODS, dict(node_key=net.router.cli('getinfo')['identity_pubkey'])),
+        ('admission_capacity', LIGHTNING_METHODS, dict(network='bitcoin')),
         ('network differs', LIGHTNING_METHODS, dict(network='bitcoin')),
     ]
+    # D-219: with real money the start compares the room for used tokens before it asks the node.
+    roomy = w.h.root/'roomy-parameters.json'
+    roomy.write_text(json.dumps(dict(json.loads(w.parameters.read_text()), admission_capacity=16_384)))
     for reason, methods, settings in cases:
         macaroon = net.operator.cli('bakemacaroon', *('uri:'+m for m in methods))
         w.private.append(macaroon)
         private(lnd_file, macaroon)
         settings_path.write_text(json.dumps(dict(w.settings, **settings)))
         process = w.start('api', dict(w.api_env(), PROVISIOND_RAIL_LIGHTNING=str(settings_path),
-                                     CREDENTIALS_DIRECTORY=str(creds)))
+                                     CREDENTIALS_DIRECTORY=str(creds),
+                                     **(dict(PROVISIOND_LOCAL_PARAMETERS=str(roomy)) if reason == 'network differs' else {})))
         assert process.wait(timeout=8) == 1, reason
         assert 'api_listening' not in process.log.read_text() and reason in process.error.read_text(), reason
         w.reserve_api_ports()

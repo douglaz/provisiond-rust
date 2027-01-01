@@ -230,6 +230,8 @@ impl Engine {
         let outcome = delete_outcome(descriptor, result, observed_at)?;
         if matches!(outcome, Outcome::DeleteGone { .. }) {
             self.test_hold("hold-gone-write", &c.id).await?;
+        } else if matches!(outcome, Outcome::DeleteScheduled { .. }) {
+            self.test_hold("hold-scheduled-delete", &c.id).await?;
         }
         Ok(Some(outcome))
     }

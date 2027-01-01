@@ -30,11 +30,11 @@ class RobotWorkflow(LnvpsWorkflow):
         h.release_port(h.ports[5])
         self.server = robot.Server(h.ports[5], self.robot)
         Thread(target=self.server.serve_forever, daemon=True).start()
-        self.account = robot.descriptor(f'http://{LOOPBACK}:{h.ports[5]}', 'auction', **settings)
-        self.credentials = h.root / 'credentials'
-        self.credentials.mkdir(mode=0o700)
-        (self.credentials / 'auction').write_text(f'auction-journey\n{password}\n')
         try:
+            self.account = robot.descriptor(f'http://{LOOPBACK}:{h.ports[5]}', 'auction', **settings)
+            self.credentials = h.root / 'credentials'
+            self.credentials.mkdir(mode=0o700)
+            (self.credentials / 'auction').write_text(f'auction-journey\n{password}\n')
             Workflow.__init__(self, h, operator=True,
                               parameters=dict(PARAMETERS, listing_refresh_seconds=2, rederivation_seconds=1))
         except BaseException:
@@ -370,7 +370,18 @@ class RobotJourneys(unittest.TestCase):
                     meter_seed_at='{seed.isoformat()}' WHERE id='{machine['id']}';
                 UPDATE provisiond.meter_totals SET high_water_mark='{seed.isoformat()}',billing_period='{seed:%Y-%m}'
                     WHERE subject_id='{machine['id']}'""")
-            w.cancel(tenant, machine, 'already-gone-with-date')
+            # The account passes see the server gone while its deletion has not stored the accepted date.
+            hold = w.control / 'hold-scheduled-delete'
+            hold.touch()
+            operation = deletion(w, tenant, machine['id'], 'auction-already-gone-with-date')
+            eventually(lambda: any(e['subject'] == operation for e in w.events('engine', 'test_held')))
+            path = f"/server/{machine['external_id']}"
+            reads = len(w.robot.sent('GET', path))
+            charging = lambda: w.h.sql(f"SELECT meter_stopped_at IS NULL FROM provisiond.machines WHERE id='{machine['id']}'") == 't'
+            eventually(lambda: not charging() or len(w.robot.sent('GET', path)) >= reads + 3)
+            self.assertTrue(charging(), 'an account pass ended the charge before the deletion brought its date')
+            hold.unlink()
+            w.wait_status(operation, 'succeeded', 35)
             self.assertEqual(w.h.sql(f"""SELECT effective_cancellation_date='{exact}'::timestamptz
                 AND meter_stopped_at=effective_cancellation_date FROM provisiond.machines WHERE id='{machine['id']}'"""),
                              't', 'gone write charged beyond the accepted effective instant')
