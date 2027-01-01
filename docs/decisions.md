@@ -9840,10 +9840,14 @@ Three tables of the service have a fixed size and serve everybody. A review of t
   Mismatched identity keeps the create and its reservation open and produces one operation alarm.
 - A keyless non-cancelled row prevents the transaction list from proving absence. Without a
   positive match, the negative window releases the reserve while retaining the exclusion and
-  account capacity. A ready match keeps its identity when the list is unavailable or omits it.
+  account capacity. At 28 days the same release applies and automatic resolution ends, leaving
+  a margin inside the 30-day listing. A ready row needs an IPv4 before a direct read. A retained
+  ready identity survives omissions and failed reads. Multiple transactions with the same
+  fingerprint block attachment and raise the identity alarm.
 - STO-54 recovery probes use the Berlin offer day. When a restored order licence survives
-  without its fingerprint, a single valid registration named by that exact operation restores
-  the fingerprint. That recovery only reads the order channel.
+  without its fingerprint, recovery requires one valid registration named by the exact operation
+  and one transaction carrying that fingerprint for the accepted auction product. That recovery
+  only reads the order channel.
 
 ### D-218. Fund and meter dated cancellation through the accepted instant
 
@@ -9853,4 +9857,5 @@ Three tables of the service have a fixed size and serve everybody. A review of t
 - LDG-63 prices the unmetered span through the accepted cancellation instant at the current rate.
   An accepted date and periodic re-derivation can reserve available funds for that span. The
   remaining forward cost updates one `exception_branch` deficiency per machine. It is excluded
-  from incurred provider billing. The dated outcome is enabled only for Robot in the shared worker.
+  from incurred provider billing, retains its opening rate and clears when the machine is
+  confirmed gone. The dated outcome is enabled only for Robot in the shared worker.

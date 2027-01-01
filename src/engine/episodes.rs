@@ -464,6 +464,10 @@ impl Transaction {
             .as_ref()
             .map_or(stop, |grace| stop.min(grace.charge_until));
         self.meter_close(machine, &tenant, &charged).await?;
+        // LDG-66/74: the final meter supersedes the cancellation's forward exposure.
+        self.rows("UPDATE provisiond.operator_deficiencies SET native_minor=0
+            WHERE machine_id=$1::text::uuid AND cause='exception_branch' AND native_minor<>0 RETURNING id",
+            &[&machine]).await?;
         if let Some(grace) = &grace {
             self.close_grace(grace, machine, stop).await?;
         }

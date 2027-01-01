@@ -818,15 +818,22 @@ impl Client {
         let mut result = json!({"authoritative":complete,"resources":[],"in_progress":false});
         let [transaction] = matches.as_slice() else {
             if !matches.is_empty() {
-                return Err(failure(
+                let mut error = failure(
                     "provider",
                     "multiple Robot transactions match an order",
                     Some(200),
                     Some(false),
-                ));
+                );
+                error.0["details"]["reason"] = json!("duplicate_delivery_fingerprint");
+                return Err(error);
             }
             return Ok(result);
         };
+        result["product_id"] = json!(
+            transaction["product"]["id"]
+                .as_u64()
+                .map(|id| id.to_string())
+        );
         result["transaction_at"] = json!(
             transaction["date"]
                 .as_str()
@@ -837,15 +844,21 @@ impl Client {
             Some("cancelled") => result["cancelled"] = json!(true),
             Some("in process") => result["in_progress"] = json!(true),
             Some("ready") => {
+                let ip = transaction["server_ip"]
+                    .as_str()
+                    .filter(|ip| self.credential.safe_text(ip))
+                    .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+                let Some(ip) = ip else {
+                    result["in_progress"] = json!(true);
+                    return Ok(result);
+                };
                 let id = transaction["server_number"]
                     .as_u64()
                     .filter(|id| *id > 0)
                     .ok_or_else(bad_reply)?;
                 result["resources"] = json!([{"account":self.account,"channel":"server_market",
                     "correlator":correlator,"external_id":id.to_string(),
-                    "server_ip":transaction["server_ip"].as_str()
-                        .filter(|ip| self.credential.safe_text(ip))
-                        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())}]);
+                    "server_ip":ip}]);
             }
             _ => return Err(bad_reply()),
         }

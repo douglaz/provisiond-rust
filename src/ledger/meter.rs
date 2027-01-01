@@ -546,8 +546,7 @@ impl Transaction {
         // Outage rows always carry null; ON CONFLICT never backfills a null.
         self.rows("INSERT INTO provisiond.operator_deficiencies(provider_account,machine_id,subject_kind,subject_id,operation_id,cause,native_minor,currency,clamped_sats,rate_num,rate_den,idempotency_key,absorbed_seconds,absorbed_from) SELECT m.provider_account,m.id,'machine',m.id,COALESCE((SELECT id FROM provisiond.operations WHERE machine_id=m.id ORDER BY created_at DESC LIMIT 1),m.id),$2,$3::text::numeric,m.native_terms->'offer'->>'currency',$4::text::numeric,CASE WHEN $2<>'rate_outage' AND r.available THEN (r.value->>'rate_num')::bigint END,CASE WHEN $2<>'rate_outage' AND r.available THEN (r.value->>'rate_den')::bigint END,$5,0,$6::text::timestamptz FROM provisiond.machines m LEFT JOIN provisiond.current_rates r ON r.currency=m.native_terms->'offer'->>'currency' WHERE m.id=$1::text::uuid AND ($2<>'exception_branch' OR $3::text::numeric>0 OR EXISTS(
                     SELECT 1 FROM provisiond.operator_deficiencies WHERE idempotency_key=$5))
-                 ON CONFLICT(idempotency_key) DO UPDATE SET native_minor=EXCLUDED.native_minor,
-                    rate_num=EXCLUDED.rate_num,rate_den=EXCLUDED.rate_den
+                 ON CONFLICT(idempotency_key) DO UPDATE SET native_minor=EXCLUDED.native_minor
                  WHERE EXCLUDED.cause='exception_branch' RETURNING id",&[&machine,&cause,&native.to_string(),&clamped,&key,&from.map(|v|v.to_rfc3339())]).await?;
         Ok(())
     }
