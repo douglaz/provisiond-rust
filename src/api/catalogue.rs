@@ -44,8 +44,10 @@ impl State {
             .iter()
             .map(|(account, descriptor)| (account, descriptor["currency"].as_str()))
             .collect();
-        let rows = self.store.value(
-            r"SELECT COALESCE(jsonb_agg(jsonb_build_object(
+        // WIR-29: `now` is the clock that decides a create's ready_by (OPS-53).
+        let read = self.store.value(
+            r"SELECT jsonb_build_object('now', provisiond.wire_time(clock_timestamp()),
+                'accounts', COALESCE(jsonb_agg(jsonb_build_object(
                     'account', a.provider_account, 'offers', COALESCE(l.offers, '[]'::jsonb),
                     'read_at', provisiond.wire_time(l.read_at), 'rate', r.value,
                     'rate_available', r.available,
@@ -53,7 +55,7 @@ impl State {
                         SELECT max(extract(epoch FROM o.observed_at-o.dispatched_at))
                         FROM provisiond.provider_observations o WHERE o.provider_account=a.provider_account
                     ), 0))
-                ) ORDER BY a.provider_account), '[]'::jsonb)::text
+                ) ORDER BY a.provider_account), '[]'::jsonb))::text
                 FROM provisiond.tenant_provider_accounts a
                 JOIN provisiond.provider_account_status s USING (provider_account)
                 LEFT JOIN provisiond.offer_listings l USING (provider_account)
@@ -63,7 +65,7 @@ impl State {
                   AND ($2::text IS NULL OR a.provider_account=$2)",
             &[&tenant, &named, &json!(currencies).to_string()],
         ).await?;
-        let rows = rows.as_array().context("provider list")?;
+        let rows = read["accounts"].as_array().context("provider list")?;
         if named.is_some() && rows.is_empty() {
             return Err(Error::missing().into());
         }
@@ -101,9 +103,9 @@ impl State {
             offers.extend(offer_rows(account, &descriptor, row, now, bare_metal)?);
         }
         Ok(if named.is_some() {
-            json!({"offers":offers})
+            json!({"offers":offers,"now":read["now"]})
         } else {
-            json!({"providers":providers,"offers":offers})
+            json!({"providers":providers,"offers":offers,"now":read["now"]})
         })
     }
 }

@@ -8308,9 +8308,9 @@ single attempts.
 ### D-121. Metering and runway arithmetic run in the compiled Lean guard
 
 The rounding-credit step of
-[LDG-38](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L686)
+[LDG-38](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L686)
 and the runway derivation of
-[LDG-33](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L371),
+[LDG-33](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L371),
 with OPS-41's abort date, are evaluated by the specification's own Lean definitions,
 `Provisiond.Meter` and `Provisiond.Runway`, compiled into the service. They replace the same
 arithmetic written in SQL. The specification formalizes both; it does not say how an
@@ -8408,7 +8408,7 @@ versions and tested boundaries.
 
 ### D-123. Native usage costs keep their exact partition
 
-[LDG-31](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L280)
+[LDG-31](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L280)
 partitions a single increment's native cost in proportion to the satoshi debit actually covered.
 At a small conversion rate the native cost can exceed `bigint` while the satoshi debit fits the
 reservation. Migration 18 widens the internal native amounts in `ledger_entries` and
@@ -8432,7 +8432,7 @@ the corrected native-cost run and the migration case.
 ### D-124. Allowed repeats and the forward stress term
 
 **OPS-12, ADR-0059 and CNF-32.** The pinned
-[OPS-12](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/03-operation-lifecycle.md#L349)
+[OPS-12](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/03-operation-lifecycle.md#L349)
 lets the system repeat two requests after a lost reply. The mutation paths were read against that
 closed list:
 
@@ -8450,7 +8450,7 @@ a power call. This prototype can send neither, so the item stays partial.
 
 **LDG-76, OVR-19, ADR-0060 and CNF-311.** This replaces D-122's rule that only an empty deployment
 can clear a halt. `payables::coverage` adds
-[LDG-76](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L2350)'s
+[LDG-76](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L2350)'s
 term for each account whose descriptor holds `bitcoin_direct: true`, from the same snapshot as the
 payables. Amounts are checked 128-bit integers, rounded up once per part. An overflow makes the
 check incomplete and requires more than any held amount.
@@ -8501,11 +8501,11 @@ early. In the third the check did not run.
 
 | Input | Before | Now |
 |---|---|---|
-| Margin of an existing machine or an unsettled create | Only the accepted margin counted. The margin is configuration ([LDG-24](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L2019)), and `Transaction::exit_increment` meters at the account's current one. A margin lowered after the sale was missed once the listing no longer named the currency. | The lower of the accepted and the account's current margin. |
+| Margin of an existing machine or an unsettled create | Only the accepted margin counted. The margin is configuration ([LDG-24](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L2019)), and `Transaction::exit_increment` meters at the account's current one. A margin lowered after the sale was missed once the listing no longer named the currency. | The lower of the accepted and the account's current margin. |
 | Haircut of a pay-first account | The current rate's haircut was taken as cover. D-109 sells these offers at their own conversion, which has none. | Zero for that account. |
-| A stored offer without a readable currency | The facts could not be read, the alarm pass failed, and no shortfall could start a halt. | The offer is skipped and the check is incomplete. The rest is still valued ([LDG-40](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L1368)). |
+| A stored offer without a readable currency | The facts could not be read, the alarm pass failed, and no shortfall could start a halt. | The offer is skipped and the check is incomplete. The rest is still valued ([LDG-40](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L1368)). |
 
-[LDG-76](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L2350) does not say which of a machine's two margins is "in
+[LDG-76](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L2350) does not say which of a machine's two margins is "in
 force", nor what the haircut in force is for an account that never applies one. Both readings above
 ask for more cover.
 
@@ -8535,7 +8535,7 @@ unit at creation and the rest when it left. Now the engine charges it while it e
 - **Owner and cadence.** The rules are in `ledger::meter`. The pass (`Engine::meter_machines`) runs
   in the engine process on its own write checkout, beside the other periodic passes. The cadence is
   the account's stated `meter_seconds`, the number the wind-down already reserves for
-  ([PRV-13b](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/02-provider-contract.md#L537)). A second setting could disagree with it.
+  ([PRV-13b](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/02-provider-contract.md#L537)). A second setting could disagree with it.
 - **Source and billable states.** Elapsed time comes from the stored machine record, since no supported
   provider has a usage API. Every machine not recorded gone is billable, in whatever state the
   provider reports it, because the provider bills it until then. A scheduled cancellation is charged
@@ -8547,7 +8547,7 @@ unit at creation and the rest when it left. Now the engine charges it while it e
   cancellation. The mark is the latest `high_water_mark` of the machine. A powered-off machine
   stays due. Nothing about the schedule is kept in memory.
 - **Transaction and lock order.** One transaction for each machine: the generation fence, then the
-  tenant's advisory lock ([LDG-35](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L456)), then rows. No provider call. One
+  tenant's advisory lock ([LDG-35](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L456)), then rows. No provider call. One
   tenant's lock or one bad meter delays no other charge beyond that machine.
 - **No second charge.** The tick and the exit call one function, `Transaction::meter_increment`,
   which replaces `exit_increment`. State, stop boundary and mark are read again under the lock, and
@@ -8561,7 +8561,7 @@ unit at creation and the rest when it left. Now the engine charges it while it e
   not missed. An engine that was down longer than that alarms when it starts.
 - **No rate.** The mark moves and the customer pays nothing. One `rate_outage` row covers the span
   and stays open until the rate returns or the machine stops
-  ([LDG-64](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L1583)). LDG-64 has the accepting write close the row. No rate
+  ([LDG-64](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L1583)). LDG-64 has the accepting write close the row. No rate
   source exists yet, so the next tick closes it, at the instant the rate was accepted.
 - **Provider cost.** The debit does not depend on the cadence, but the recorded native cost would:
   each entry rounded it up. `meter_totals.native_carry` keeps the fraction, as LDG-38 keeps the
@@ -8588,7 +8588,7 @@ step 5, the outage bound.
 - **No date.** A machine attached while its currency had no rate stores none, so its date would never
   pass and nothing would end it. The sweep derives the date once a rate exists.
 - **Quarantine.** A machine whose meter is quarantined is not ended for funds: its mark cannot say how
-  much is left ([LDG-72](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L1103)). The alarm asks for a person.
+  much is left ([LDG-72](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L1103)). The alarm asks for a person.
 
 ### D-128. Extend-runway
 
@@ -8601,7 +8601,7 @@ of an earlier milestone. A tenant can now keep a late-attached machine by fundin
 - **Price.** The added seconds at the current rate, rounded up, from the account's stored descriptor,
   which also prices the wind-down. Opening a reservation adds the wind-down.
 - **Refusals the requirement leaves open.** A pay-first machine ends on a paid date
-  ([PRV-51](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/02-provider-contract.md#L275)), so extending it is `unsupported`. A machine whose meter
+  ([PRV-51](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/02-provider-contract.md#L275)), so extending it is `unsupported`. A machine whose meter
   stopped or is quarantined is `conflict` with reason `state`: its date could not be derived, and the
   balance would be reserved for nothing.
 - **Second reservations.** The unique index `commitment_machine_open` refuses the second open one
@@ -9498,11 +9498,11 @@ This departure ends when key ownership survives independently of the operation r
 A person who forgets to renew loses the machine and all its data at once. The operator has decided to bear the cost of a few days instead. This
 departs from the specification for an account whose descriptor states `grace_seconds`, which only a Hetzner Cloud account can.
 
-- **What it departs from.** [LDG-13](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L2060): "A machine whose funding fails MUST be cancelled, and cancellation is the only effective remedy —
+- **What it departs from.** [LDG-13](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L2060): "A machine whose funding fails MUST be cancelled, and cancellation is the only effective remedy —
   powering a machine off does not stop provider billing. There is no unfunded grace period, because `PRV-13d`'s runway is the grace period and it is
-  committed in advance." [LDG-14](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L2072): "At end of runway the machine MUST be cancelled and its disk destroyed with it".
-  [OPS-39](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/03-operation-lifecycle.md#L1094) opens the cancellation's episode when a sweep finds the condition, and here the sweep opens a grace and the episode follows at its end.
-  The rest stands: [OPS-41](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/03-operation-lifecycle.md#L1147)'s ordered decision and [OPS-42](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/03-operation-lifecycle.md#L1381)'s fence decide the deletion that ends a grace.
+  committed in advance." [LDG-14](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L2072): "At end of runway the machine MUST be cancelled and its disk destroyed with it".
+  [OPS-39](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/03-operation-lifecycle.md#L1094) opens the cancellation's episode when a sweep finds the condition, and here the sweep opens a grace and the episode follows at its end.
+  The rest stands: [OPS-41](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/03-operation-lifecycle.md#L1147)'s ordered decision and [OPS-42](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/03-operation-lifecycle.md#L1381)'s fence decide the deletion that ends a grace.
 - **The name.** "Grace" in the specification is the pause of cancellations after a restore (STO-56). This one is the *runway grace*, in the table
   `provisiond.runway_graces`. An open recovery incident whose pause has not ended also stops this one: no server is switched and no grace begins.
 - **When it begins.** The exhaustion sweep makes the same funding test as the deletion's worker, under the tenant's lock, and writes one row in place of the
@@ -9539,7 +9539,7 @@ in a grace at that moment keep the end that was written.
 - **One field is new in the machine view:** `grace` is `{"ends_at": "…"}` in a runway grace and `null` at all other times. The machine reads `stopped`, which is a state that
   exists already. It is also `null` from the moment when an extension is accepted, and once the deletion is fenced.
 - **`extend-runway` has the same checks and the price of a new commitment:** the added time at the present rate and the accepted terms, and the wind-down
-  ([LDG-62](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L2090)). The engine then switches the same server on. The bought time and the charge both start at the first reading that shows it running.
+  ([LDG-62](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L2090)). The engine then switches the same server on. The bought time and the charge both start at the first reading that shows it running.
   What the extension reserved pays for no time before that. If the old time costs more than what is left of the old reservation, the operator bears the rest.
 - **The tenant's lock orders it against the deletion, as before.** Either the extension is accepted and a queued deletion finds the machine funded, or the fence is there
   and the answer is `cancellation_committed`.
@@ -9626,22 +9626,22 @@ the other half ([why both](kubernetes.md#who-reaches-what)).
 
 ### D-201. A suspension is worked off by a periodic pass
 
-- **[API-58](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/04-api-contract.md#L656) as it stands:** the admission writes the status `suspended` and the parent operation `suspend_tenant` in one transaction, under the tenant's lock. Every write of the
+- **[API-58](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/04-api-contract.md#L656) as it stands:** the admission writes the status `suspended` and the parent operation `suspend_tenant` in one transaction, under the tenant's lock. Every write of the
   tenant takes the same lock and reads the status after it. An engine pass then fails what nobody began, opens or joins a deletion for each machine, and settles the parent when none of the
   tenant's operations is queued or running. Machines in a runway grace are included, and no server is switched on for a suspended tenant.
 - **The parent is no worker's operation.** It calls no provider, so a claim, a lease and an outcome would guard nothing. Each pass is one transaction that starts from what the
   database says, so a crash or a failover at any point is followed by the same pass. The deletions are the ordinary ones, with their fence and their reconciliation.
 - **A new request retries a deletion that had failed before it.** API-58 leaves that to `retry` on each episode
-  ([API-64](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/04-api-contract.md#L1212)). The person who answers a notice has one lever, and the same request with a new key is it. An operator who keeps a machine after the request keeps it.
+  ([API-64](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/04-api-contract.md#L1212)). The person who answers a notice has one lever, and the same request with a new key is it. An operator who keeps a machine after the request keeps it.
 - **A deletion that was lost is sent again by the pass.** If the engine dies between the fence and the provider's answer, or no answer comes, the outcome is unknown and nothing is sent until a reading. If that
   reading, after the account's window, shows the server still there, the attempt is `failed` with the resolution `not_applied` and the episode stalls. API-64 says "A `stalled` episode is never retried by a
   timer", because "the attempt settled `failed` because the provider rejected it and did not act". Nobody rejected this one, and a crash must not leave a machine of a suspended tenant running until
   somebody looks. So the pass opens a new attempt while the tenant is suspended, each only after the reading that settled the last one. A deletion that the provider refused waits for a person, as before.
   The departure ends if the specification lets a suspension repeat an attempt that is proven not applied.
-- **`reason` is a required field.** [WIR-39](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/13-wire-contract.md#L530) has only `{"acknowledge_destruction": true}`. The audit line needs what the request answers, so `reason` is an opaque reference like the other
+- **`reason` is a required field.** [WIR-39](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/13-wire-contract.md#L530) has only `{"acknowledge_destruction": true}`. The audit line needs what the request answers, so `reason` is an opaque reference like the other
   operator references, and prose is refused. The departure ends if the specification adopts a field.
-- **One ceiling for both verbs,** `operator_suspension_limit` ([SEC-39](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/07-security-requirements.md#L207)). It has no default, as the others.
-- **`resume` ([WIR-41](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/13-wire-contract.md#L585)) is built:** it is one status under the same lock, and it is refused while a suspension is at work and for a signup that nobody paid for: only a payment activates one (API-34).
+- **One ceiling for both verbs,** `operator_suspension_limit` ([SEC-39](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/07-security-requirements.md#L207)). It has no default, as the others.
+- **`resume` ([WIR-41](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/13-wire-contract.md#L585)) is built:** it is one status under the same lock, and it is refused while a suspension is at work and for a signup that nobody paid for: only a payment activates one (API-34).
 
 ### D-202. The operator's view of a suspension names each machine
 
@@ -9659,7 +9659,7 @@ token can do no more than the old one, because every write that buys, extends or
 
 - **The stand-in and the price table** use the prices and places that the provider's API gave to an account billed in USD on 2026-12-30. They are no quote. The stand-in starts with the stock of one moment of that day, which changes within hours. The engine reads its own.
   Traffic over the allowance costs $1.20 a TB there, a fifth more than the euro that [D-153](#d-153-a-machine-with-a-traffic-allowance-is-sold-and-deleted-at-half-of-it) counts with.
-- **The abuse cases of [WIR-43 to WIR-45](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/13-wire-contract.md#L1212) and the address route of [WIR-46](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/13-wire-contract.md#L1326) are not built:** no case with a deadline, and no `GET /v1/address-resolution`. For about ten customers the notice stays in the mailbox and the
+- **The abuse cases of [WIR-43 to WIR-45](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/13-wire-contract.md#L1219) and the address route of [WIR-46](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/13-wire-contract.md#L1333) are not built:** no case with a deadline, and no `GET /v1/address-resolution`. For about ten customers the notice stays in the mailbox and the
   audit line has its reference. The question that the address route answers is one documented query over `machines`, which keeps the addresses and times of a machine that is gone.
   It ends when notices come more often than one person can follow in a mailbox.
 

@@ -100,9 +100,17 @@ def offer_kinds(w):
         sale.declare('provision_' + own['kind'])
         sale.list(virtual, metal)
         # D-223: a caller that pays first sees only what the account can order, on both routes.
+        # CNF-393: each answer states the database's time, also without an offer. The database runs an hour ahead here.
+        wire_time = w.h.sql("SELECT pg_get_functiondef('provisiond.wire_time(timestamptz)'::regprocedure)")
+        assert wire_time.count('to_char(t ') == 1, wire_time
+        w.h.sql(wire_time.replace('to_char(t ', "to_char((t+interval '1 hour') "))
+        clock = lambda: w.h.sql('SELECT provisiond.wire_time(clock_timestamp())')
         for route in ('/v1/providers', f'/v1/providers/{sale.account}/offers'):
-            shown = w.request('GET', route + '?include_kinds=bare_metal', tenant=sale.tenant)['offers']
-            assert [o['id'] for o in shown if o['provider_account'] == sale.account] == [own['id']], (route, shown)
+            for query, ids in (('', [own['id']] if own is virtual else []), ('?include_kinds=bare_metal', [own['id']])):
+                before, answer, after = clock(), w.request('GET', route + query, tenant=sale.tenant), clock()
+                assert [o['id'] for o in answer['offers'] if o['provider_account'] == sale.account] == ids, (route, answer)
+                assert before <= answer['now'] <= after, (before, answer['now'], after)
+        w.h.sql(wire_time)
         # Before the tail, whatever the listing's age and the account's state.
         for age, health in ((0, 'healthy'), (7200, 'healthy'), (0, 'account_unreachable')):
             sale.list(virtual, metal, age=age)

@@ -507,7 +507,7 @@ in `accrued_months` until a provider invoice covers that month.
 
 `bitcoin_direct` in a provider account's descriptor is your statement that the held bitcoin pays
 that provider directly, with no exchange in between
-([LDG-76](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L2350)). The software cannot check it.
+([LDG-76](https://github.com/douglaz/provisiond/blob/575443e7d475a277dace8d072b408e24888b9fad/12-billing-and-ledger.md#L2350)). The software cannot check it.
 
 **A wrong `true` is dangerous.** The solvency check then passes, lifts a halt and takes new
 deposits although the held bitcoin could not pay that provider while an exchange is closed.
