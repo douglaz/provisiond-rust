@@ -9923,8 +9923,23 @@ disables password access and writes an attempt-specific completion marker last. 
 identifies the root filesystem by that marker, writes the root-only NoCloud seed, syncs and mounts
 again read-only. It verifies both digests, the marker, the exact authorized-keys file and effective
 SSH configuration before writing the hardware clock in UTC. The specification's first-boot VM
-verification exercised the seed and cloud-init. Real installer and disk behavior are pending a
-live run.
+verification exercised the seed and cloud-init.
+
+A rehearsal ran this script with installimage `65350f6` on blank disks in virtual machines, from a
+Debian 13 rescue system, and started the installed Ubuntu 24.04 from those disks. It covered BIOS
+with two SATA disks, UEFI with two NVMe disks, and two disks of unequal size. It found two faults
+that the stand-in could not show:
+
+- The installer copies the rescue system's resolver file for the hook with the mask of its caller.
+  Under `umask 077` apt's own user could not read it, and the hook failed on an image without
+  cloud-init. The installer and the hook now run under `umask 022`, as in the provider's own use.
+  The private work directory and the seed keep their own modes. The installer's temporary files,
+  among them a copy of the image's shadow file without root's entry, are then readable to other
+  users of the rescue system. That system has no user but root and is gone after the reset.
+- The installer renews only the types of host key that the image already has. The hook completes
+  the set with `ssh-keygen -A`.
+
+The provider's own rescue system and image archive, and real hardware, are pending a live run.
 
 ### D-222. Release and late cancellation share the existing charge boundary
 

@@ -120,9 +120,10 @@ gone. A ready server after release is cancelled at the operator's cost.
 - `provider_delivery_identity_mismatch` calls for comparing the auction transaction's matched
   fingerprint and delivery number and address with the provider's direct server record.
 
-The stand-in exercises the protocol and disk handoff. The real rescue distribution, real disk
-layout, command paths, launch timing, billing and post-cancellation disk handling still require
-live verification.
+The stand-in exercises the protocol and disk handoff. A rehearsal in virtual machines covered the
+provider's published installer, software RAID, BIOS and UEFI starts and the first boot. The
+provider's own rescue system and image, real hardware, launch timing, billing and
+post-cancellation disk handling still require live verification.
 
 ## Cancellation and cleanup
 

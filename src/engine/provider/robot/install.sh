@@ -79,7 +79,9 @@ HOOK
 printf 'printf "%%s\\n" "%s" > /root/post-install-finished\nsync\n' "$mark" >> "$work/hook"
 chmod 700 "$work/hook"
 # GNU timeout starts its own process group in non-foreground mode.
-timeout --kill-after=5 "${1}s" "$installer" -a -c "$work/config" -x "$work/hook" </dev/null >/dev/null || installer_failed=yes
+# The installer writes files with its caller's mask: with 077 apt's own user cannot read the
+# resolver file that the installer gives the hook.
+(umask 022; exec timeout --kill-after=5 "${1}s" "$installer" -a -c "$work/config" -x "$work/hook" </dev/null >/dev/null) || installer_failed=yes
 
 phase=mark
 # Find the installed root among the selected drives and their assembled arrays.
