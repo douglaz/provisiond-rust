@@ -862,6 +862,37 @@ impl Engine {
                 .is_none();
         }
         drop(exit_reads);
+        if robot {
+            // OPS-52: a delivered server has no known owner until the search matches its order. No
+            // more of them than recent orders without a match wait for that; a longer wait has the
+            // delivery alarm.
+            let waiting = self
+                .transaction(component, |tx| {
+                    let account = account.to_owned();
+                    let seconds = descriptor["delivery_alarm_seconds"].as_i64();
+                    Box::pin(async move {
+                        Ok(tx
+                            .rows(
+                                "SELECT count(*) FROM provisiond.operations
+                                 WHERE provider_account=$1 AND kind='create' AND installation_step IS NULL
+                                 AND status IN ('running','needs_reconciliation') AND resolution IS NULL
+                                 AND about_to_order_at>clock_timestamp()-$2::bigint*interval '1 second'",
+                                &[&account, &seconds],
+                            )
+                            .await?[0]
+                            .get::<_, i64>(0))
+                    })
+                })
+                .await?;
+            let unmatched: Vec<_> = resources
+                .iter()
+                .filter(|(id, r)| !known.contains(*id) && r["attachment"] != true)
+                .map(|(id, _)| id.clone())
+                .collect();
+            if unmatched.len() as i64 <= waiting {
+                known.extend(unmatched);
+            }
+        }
         let mut unowned = Vec::new();
         for (external, resource) in resources.iter().filter(|(id, _)| !known.contains(*id)) {
             unowned.push(Unowned::new("machine", resource));

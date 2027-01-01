@@ -637,7 +637,8 @@ class IncludedInstallation(unittest.TestCase):
                 op = w.order(tenant, phase, offer)
                 eventually(lambda: len(w.robot.sent('POST', robot.ORDERS)) == offer)
                 if phase == 'in-progress':
-                    eventually(lambda: snapshot(w, op)['operation']['error']['details']['reconciliation']['in_progress'])
+                    eventually(lambda: (snapshot(w, op)['operation']['error'] or {}).get('details', {})
+                               .get('reconciliation', {}).get('in_progress'))
                 elif phase == 'installing':
                     eventually(lambda: snapshot(w, op)['operation']['installation_step'] == 'installing')
                 # Set the stored instant due so the database clock and release transaction arbitrate.
@@ -674,7 +675,16 @@ class IncludedInstallation(unittest.TestCase):
                 self.assertFalse(w.robot.guests[100+offer].boots)
             w.robot.rescue_faults.extend(['seed', 'no-fingerprints'])
             w.robot.future_days = 1
+            # A delivered server that no search has matched yet is not reported as somebody else's.
+            w.robot.hide_orders = True
             late = w.order(tenant, 'seed-or-pins', 5)
+            eventually(lambda: 105 in w.robot.servers)
+            passes = len(w.events('engine', 'account_pass_complete'))
+            eventually(lambda: len(w.events('engine', 'account_pass_complete')) >= passes + 2, 30)
+            self.assertIsNone(snapshot(w, late)['operation']['installation_step'])
+            self.assertFalse([a for a in alarms(w, 'unrecorded_provider_resource')
+                              if a['details'].get('external_id') == '105'])
+            w.robot.hide_orders = False
             eventually(lambda: any(a['episode_id'] == late for a in
                                     alarms(w, 'provider_installation_cancellation_scheduled')), 45)
             self.assertEqual(w.status(late), 'needs_reconciliation')

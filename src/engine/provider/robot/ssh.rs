@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    net::SocketAddr,
+    net::{Shutdown, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -186,11 +186,14 @@ async fn connect(
         keepalive_max: 3,
         ..Default::default()
     };
+    // The library's own task outlives a caller that gives up during the key exchange.
+    let mut socket = None;
     let attempt = timeout_at(
         deadline.min(Instant::now() + Duration::from_secs(10)),
         async {
-            let stream = TcpStream::connect(address).await?;
-            let (read, write) = stream.into_split();
+            let stream = TcpStream::connect(address).await?.into_std()?;
+            socket = Some(stream.try_clone()?);
+            let (read, write) = TcpStream::from_std(stream)?.into_split();
             client::connect_stream(
                 Arc::new(config),
                 tokio::io::join(read.take(1_048_576), write),
@@ -200,10 +203,16 @@ async fn connect(
         },
     )
     .await;
-    match attempt {
-        Ok(Ok(session)) => Ok(session),
-        _ if rejected.load(Ordering::Relaxed) => Err(SshFailure::Integrity),
-        _ => Err(SshFailure::Unavailable),
+    if let Ok(Ok(session)) = attempt {
+        return Ok(session);
+    }
+    if let Some(socket) = socket {
+        let _ = socket.shutdown(Shutdown::Both);
+    }
+    if rejected.load(Ordering::Relaxed) {
+        Err(SshFailure::Integrity)
+    } else {
+        Err(SshFailure::Unavailable)
     }
 }
 

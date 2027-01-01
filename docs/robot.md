@@ -63,7 +63,8 @@ as healthy. Three failed logins can lock the source address out for ten minutes.
 - `allow_orders` defaults to false. The stand-in uses true to exercise ordering with disposable
   servers. Production requires CNF-180 for this channel and a live installation before sales.
 - `untouchable` lists pre-existing foreign server numbers. An unlisted foreign server raises
-  `unrecorded_provider_resource` and blocks new orders. Only a store-owned number with durable
+  `unrecorded_provider_resource` and blocks new orders. While a recent order has no matched server,
+  a new server is reported only when there are more of them than such orders. Only a store-owned number with durable
   auction transaction attribution is eligible for a changing request. Listed numbers can
   never attach to an order or be cancelled by the driver.
 - `max_servers` and `max_month_cents` are hard account caps. The caps count unsettled creates

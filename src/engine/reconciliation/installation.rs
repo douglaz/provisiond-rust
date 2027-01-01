@@ -334,10 +334,12 @@ impl Engine {
         d: &Dispatcher,
         descriptor: &Value,
         work: &Installation,
-        observed_at: DateTime<Utc>,
+        started_at: DateTime<Utc>,
     ) -> Result<()> {
         let mut body = work.body(descriptor["account"].as_str().context("account")?);
         body["resolution"] = json!(true);
+        // The machine's state is as old as this read, not as the start.
+        let observed_at = self.installation_clock(component).await?;
         let Ok(machine) = self
             .reconciliation_call(component, d, descriptor, "/get", &body)
             .await?
@@ -358,7 +360,8 @@ impl Engine {
             verb: "observed".into(),
             resolver: "engine".into(),
             automatic: true,
-            evidence: json!({"source":"auction_transactions","installation_attempt":work.attempt}),
+            evidence: json!({"source":"auction_transactions","installation_attempt":work.attempt,
+                "started_at":started_at.to_rfc3339()}),
             machine,
             earliest_date,
             observed_at,

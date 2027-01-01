@@ -29,7 +29,9 @@ class Guest:
         for mode in ('rescue', 'guest', 'lsblk', 'installimage', 'mount', 'umount', 'chroot', 'chown', 'hwclock'):
             wrapper = folder / 'bin' / mode
             command = shlex.join([sys.executable, '-B', str(SCRIPT), str(folder), mode])
-            wrapper.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
+            # A login session has the server's default path, which need not hold the shell's tools.
+            path = f'export PATH={shlex.quote(os.environ["PATH"])}\n' if mode == 'rescue' else ''
+            wrapper.write_text(f'#!/bin/sh\n{path}exec {command} "$@"\n')
             wrapper.chmod(0o700)
 
     def stop(self):

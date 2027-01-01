@@ -162,6 +162,12 @@ impl Transaction {
             .transpose()?
             .unwrap_or_default();
         let expired = old_error["details"]["reason"] == "not_ready_in_time";
+        // OPS-52: the start decides about the deadline; the read of the server came later.
+        let ready_at = r.evidence["started_at"]
+            .as_str()
+            .filter(|_| included && r.automatic)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map_or(r.observed_at, |at| at.to_utc());
         if kind == "create"
             && r.verb == "observed"
             && (included || summary["ready_by"].is_string())
@@ -170,7 +176,7 @@ impl Transaction {
                 || row.get::<_, bool>(8)
                 || crate::wire::ready_by(&summary).is_none_or(|instant| {
                     chrono::DateTime::parse_from_rfc3339(instant)
-                        .is_ok_and(|deadline| r.observed_at >= deadline)
+                        .is_ok_and(|deadline| ready_at >= deadline)
                 })
                 || included
                     && (row.get::<_, Option<&str>>(5) != Some("restarting")

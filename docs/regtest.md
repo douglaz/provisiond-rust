@@ -341,10 +341,12 @@ python3 tools/regtest/lab.py --dir run/robot --port 25500 --provider robot --lig
 ```
 
 Use the service and operator addresses printed by the lab. Create an invitation, enrol and fund
-a tenant as above. The dedicated offers appear at
+a tenant as above, with `run/robot` in place of `run/lab`: the operator's token is in
+`run/robot/service/operator-token`, and `network.py --dir run/robot/network` pays. The dedicated offers appear at
 `/v1/providers/robot/offers?include_kinds=bare_metal`. Send the offer's `id`, its region,
 `provider_account: "robot"`, your hostname and public SSH key, and a `ready_by` UTC timestamp
-at least one hour ahead. Select `image: "ubuntu-24.04"` or leave it null. Poll the operation
+at least one hour ahead, with some minutes to spare: the service checks the hour again just before
+it orders. Select `image: "ubuntu-24.04"` or leave it null. Poll the operation
 until it succeeds, then read the machine for its main IPv4.
 
 The fixture's SSH port is the base plus eight. The account name for SSH is the local user who
