@@ -26,6 +26,7 @@
             python3
             git
             postgresql_18
+            openssh
             # The regtest network of tools/regtest/network.py. Neither speaks to another network there.
             bitcoind
             lnd

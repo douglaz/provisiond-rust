@@ -16,6 +16,7 @@ import sys
 import time
 
 from hetzner import Hetzner
+from robot import RobotLab
 from network import HOST, NodeError, die_with_parent, interrupted, private, until
 import payer
 
@@ -125,8 +126,11 @@ class Service:
         self.database()
         wait()
         parameters = self.folder/'parameters.json'
-        venues = isinstance(self.provider, Hetzner)
-        parameters.write_text(json.dumps(dict(PARAMETERS, rates=self.provider.rates()) if venues else PARAMETERS))
+        venues = isinstance(self.provider, (Hetzner, RobotLab))
+        settings = dict(PARAMETERS, rates=self.provider.rates()) if venues else PARAMETERS
+        if isinstance(self.provider, RobotLab):
+            settings = dict(settings, listing_refresh_seconds=5)
+        parameters.write_text(json.dumps(settings))
         settings = dict(self.settings('app'), PROVISIOND_LOCAL_PARAMETERS=str(parameters))
         credentials = self.folder/'credentials'
         credentials.mkdir()

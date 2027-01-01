@@ -586,7 +586,7 @@ impl Engine {
                     tx.rows("INSERT INTO provisiond.recovery_waiting_parents(incident_id,operation_id) SELECT r.id,$1::text::uuid FROM provisiond.recovery_incidents r WHERE r.closed_at IS NULL AND (r.grace_ends_at IS NULL OR r.grace_ends_at>transaction_timestamp() OR EXISTS(SELECT 1 FROM provisiond.recovery_waiting_parents p WHERE p.incident_id=r.id AND p.disposition IS NULL)) ON CONFLICT DO NOTHING RETURNING operation_id", &[&id]).await?;
                 }
                 if rows.is_empty() {
-                    rows=tx.rows("UPDATE provisiond.operations SET status='failed',error=COALESCE(error,jsonb_build_object('kind','internal','message','interrupted by ordinary restart','retryable',true,'details','{}'::jsonb)),request=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND status='running' AND kind='create' AND about_to_order_at IS NULL AND NOT $2 RETURNING kind,status,commitment_id::text",&[&id,&recovering]).await?;
+                    rows=tx.rows("UPDATE provisiond.operations SET status='failed',error=COALESCE(error,jsonb_build_object('kind','internal','message','interrupted by ordinary restart','retryable',true,'details','{}'::jsonb)),request=NULL,installation_request=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND status='running' AND kind='create' AND about_to_order_at IS NULL AND NOT $2 RETURNING kind,status,commitment_id::text",&[&id,&recovering]).await?;
                 }
                 if rows.is_empty() {
                     // WIR-9b/API-51: unresolved mutations cannot safely be repeated;
@@ -594,7 +594,11 @@ impl Engine {
                     // OPS-33: startup is a conservative upper bound on when the
                     // interrupted wait ended. Persist it once, before evidence
                     // writes can move updated_at or a later restart can renew it.
-                    rows=tx.rows("UPDATE provisiond.operations SET status=CASE WHEN kind='refresh' THEN 'failed' ELSE 'needs_reconciliation' END,error=COALESCE(error,jsonb_build_object('kind','internal','message','interrupted by ordinary restart','retryable',kind='refresh','details','{}'::jsonb)),mutation_wait_ended_at=COALESCE(mutation_wait_ended_at,clock_timestamp()),request=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND status='running' RETURNING kind,status,commitment_id::text",&[&id]).await?;
+                    rows=tx.rows("UPDATE provisiond.operations SET status=CASE WHEN kind='refresh' THEN 'failed' ELSE 'needs_reconciliation' END,error=COALESCE(error,jsonb_build_object('kind','internal','message','interrupted by ordinary restart','retryable',kind='refresh','details','{}'::jsonb)),mutation_wait_ended_at=COALESCE(mutation_wait_ended_at,clock_timestamp()),
+                        installation_request=CASE WHEN NOT $2 AND kind='create'
+                            AND EXISTS(SELECT 1 FROM provisiond.commitments WHERE id=operations.commitment_id AND state='open')
+                            THEN provisiond.installation_input(request,request_summary) END,
+                        request=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1::text::uuid AND status='running' RETURNING kind,status,commitment_id::text",&[&id,&recovering]).await?;
                 }
                 if let Some(row) = rows.first() {
                     if row.get::<_, String>(0) == "create" && row.get::<_, String>(1) == "failed" {
@@ -628,8 +632,16 @@ impl Engine {
         if let Some(row) = incident.first() {
             let id: String = row.get(0);
             if row.get::<_, i32>(1) < 2 {
+                // STO-9/54: retained install data and restart proof are untrusted after recovery.
+                tx.rows("UPDATE provisiond.operations SET installation_request=NULL,installation_pins=NULL,
+                    installation_step=NULL,installation_attempt=NULL,installation_step_at=NULL,
+                    restore_markers_untrusted=true WHERE status='needs_reconciliation'
+                    AND kind='create' AND (request_summary ? 'ready_by'
+                        OR request_summary#>>'{offer,accepted_terms,pricing_descriptor,kind}'=$1
+                        OR installation_request IS NOT NULL OR installation_step IS NOT NULL) RETURNING id",
+                    &[&crate::terms::ROBOT]).await?;
                 // No money is released: surviving rows may already have acted.
-                let quarantined = tx.rows("UPDATE provisiond.operations SET status='needs_reconciliation',request=NULL,error=COALESCE(error,jsonb_build_object('kind','internal','message','quarantined by recovery incident','retryable',false,'details',jsonb_build_object('incident_id',$1::text))),mutation_wait_ended_at=COALESCE(mutation_wait_ended_at,transaction_timestamp()),revision=revision+1,updated_at=transaction_timestamp() WHERE status='queued' AND kind IN ('create','install','rescue_inventory') RETURNING id", &[&id]).await?;
+                let quarantined = tx.rows("UPDATE provisiond.operations SET status='needs_reconciliation',request=NULL,installation_request=NULL,error=COALESCE(error,jsonb_build_object('kind','internal','message','quarantined by recovery incident','retryable',false,'details',jsonb_build_object('incident_id',$1::text))),mutation_wait_ended_at=COALESCE(mutation_wait_ended_at,transaction_timestamp()),revision=revision+1,updated_at=transaction_timestamp() WHERE status='queued' AND kind IN ('create','install','rescue_inventory') RETURNING id", &[&id]).await?;
                 tx.rows("INSERT INTO provisiond.recovery_waiting_parents(incident_id,operation_id) SELECT $1::text::uuid,id FROM provisiond.operations WHERE kind='suspend_tenant' AND status IN ('queued','running','needs_reconciliation') ON CONFLICT DO NOTHING RETURNING operation_id", &[&id]).await?;
                 tx.rows("UPDATE provisiond.recovery_incidents SET steps_completed=2 WHERE id=$1::text::uuid AND steps_completed=1 RETURNING id", &[&id]).await?;
                 component.trace(json!({"event":"recovery_quarantine_prepared","incident":id,"queued_found":quarantined.len()}));

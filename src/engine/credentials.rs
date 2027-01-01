@@ -345,11 +345,22 @@ impl Engine {
                      AND m.meter_stopped_at IS NULL) END,
                 'fingerprint',CASE WHEN o.kind='create' AND o.about_to_order_at IS NOT NULL
                     AND o.correlator_kind='ssh_key_fingerprint' THEN o.correlator_value END,
+                'ready_by',o.request_summary->'ready_by',
                 'offer',o.request_summary#>'{offer,accepted_terms,offer}',
                 'servers',CASE WHEN o.kind='create' THEN
-                    (SELECT COALESCE(jsonb_agg(m.external_id),'[]') FROM provisiond.machines m
-                     WHERE m.provider_account=o.provider_account AND m.correlator_kind='ssh_key_fingerprint'
-                     AND m.meter_stopped_at IS NULL) ELSE '[]' END)
+                    (SELECT COALESCE(jsonb_agg(external_id),'[]') FROM (
+                        SELECT m.external_id FROM provisiond.machines m
+                        WHERE m.provider_account=o.provider_account AND m.correlator_kind='ssh_key_fingerprint'
+                        AND m.meter_stopped_at IS NULL
+                    ) owned) ELSE '[]' END,
+                'deliveries',CASE WHEN o.kind='create' THEN
+                    (SELECT COALESCE(jsonb_agg(jsonb_build_object('server',p.request_summary->>'external_id',
+                            'address',p.error#>>'{details,reconciliation,ready_ipv4}')),'[]')
+                        FROM provisiond.operations p WHERE p.provider_account=o.provider_account
+                        AND p.kind='create' AND p.status='needs_reconciliation'
+                        AND p.correlator_kind='ssh_key_fingerprint' AND p.installation_step IS NOT NULL
+                        AND (NOT p.restore_markers_untrusted OR p.installation_step='cancelling'))
+                    ELSE '[]' END)
               FROM provisiond.operations o WHERE o.id=$1::text::uuid AND o.claim_number=$2
                   AND o.provider_account=$3 AND o.status='running'),'null')::text",
             &[&c.id,&c.number,&account],
@@ -362,6 +373,19 @@ impl Engine {
             delete: (path == "/delete").then(|| parse(&row["delete"])).flatten(),
             fingerprint: row["fingerprint"].as_str().map(str::to_owned),
             offer: row["offer"].clone(),
+            ready_by: row["ready_by"].as_str().map(str::to_owned),
+            installation: None,
+            deliveries: row["deliveries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    Some((
+                        parse(&row["server"])?,
+                        row["address"].as_str()?.parse().ok()?,
+                    ))
+                })
+                .collect(),
             servers: row["servers"]
                 .as_array()
                 .into_iter()
@@ -550,4 +574,139 @@ fn mutation_not_sent(error: anyhow::Error) -> anyhow::Error {
     let mut error = provider::not_sent("internal", "state");
     error.0["retryable"] = json!(true);
     error.into()
+}
+
+impl Engine {
+    /// OPS-50/52: one fresh ownership read for each changing Robot call.
+    pub(super) async fn robot_installation_write(
+        &self,
+        component: &Component,
+        d: &Dispatcher,
+        descriptor: &Value,
+        path: &str,
+        body: &Value,
+        step: &str,
+    ) -> Result<std::result::Result<Value, Error>> {
+        let (account, id, server, ipv4, attempt) = (
+            body["account"].as_str().context("installation account")?,
+            body["operation"]
+                .as_str()
+                .context("installation operation")?,
+            body["external_id"]
+                .as_str()
+                .context("installation server")?,
+            body["delivery_ipv4"]
+                .as_str()
+                .context("installation address")?,
+            body["installation_attempt"]
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .context("installation attempt")?,
+        );
+        let driver = d.driver(account)?;
+        let credential = d.credential(account)?;
+        let turn = match self
+            .admit(component, credential, account, path, &ReadTiming::default())
+            .await?
+        {
+            Ok(turn) => turn,
+            Err(error) => return Ok(Err(error)),
+        };
+        let authority = provider::MutationAuthority {
+            installation: Some(provider::InstallationAuthority {
+                account: account.to_owned(),
+                server: crate::terms::decimal_id(server)?,
+                ipv4: ipv4.parse().context("installation IPv4")?,
+                step: step.into(),
+            }),
+            ..Default::default()
+        };
+        let fingerprint = body["correlator"]
+            .as_str()
+            .context("installation fingerprint")?;
+        let licence = self.transaction(component, |tx| {
+            let (id, account, server, ipv4, step, fingerprint) = (id.to_owned(),account.to_owned(),server.to_owned(),ipv4.to_owned(),step.to_owned(),fingerprint.to_owned());
+            Box::pin(async move {
+                let rows = tx.rows(
+                    "SELECT 1 FROM provisiond.operations o
+                     WHERE o.id=$1::text::uuid AND o.provider_account=$2 AND o.kind='create'
+                        AND o.status='needs_reconciliation' AND o.resolution IS NULL
+                        AND o.about_to_order_at IS NOT NULL AND o.correlator_kind='ssh_key_fingerprint'
+                        AND o.correlator_value=o.request_summary#>>'{correlator,value}'
+                        AND o.request_summary->>'external_id'=$3
+                        AND o.error#>>'{details,reconciliation,provider_identifiers,0}'=$3
+                        AND o.error#>>'{details,reconciliation,ready_ipv4}'=$4
+                        AND o.error#>>'{details,reconciliation,single_match}'='true'
+                        AND COALESCE(o.error#>>'{details,reconciliation,delivery_mismatch}','false')='false'
+                        AND o.installation_step=$5 AND o.installation_attempt=$6
+                        AND o.correlator_value=$7 AND NOT o.restore_markers_untrusted
+                        AND ($5<>'restarting' OR jsonb_typeof(o.installation_pins)='array')
+                        AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_incidents WHERE closed_at IS NULL)
+                        AND NOT EXISTS(SELECT 1 FROM provisiond.machines WHERE provider_account=$2
+                            AND external_id=$3 AND meter_stopped_at IS NULL)
+                        AND ($5='cancelling' OR (o.installation_request IS NOT NULL
+                            AND (o.request_summary->>'ready_by')::timestamptz>clock_timestamp()
+                            AND EXISTS(SELECT 1 FROM provisiond.commitments WHERE id=o.commitment_id AND state='open')))
+                     FOR UPDATE OF o",
+                    &[&id,&account,&server,&ipv4,&step,&attempt,&fingerprint],
+                ).await?;
+                if rows.is_empty() {
+                    return Ok(None);
+                }
+                if step != "cancelling" {
+                    return Ok(Some(None));
+                }
+                let written = tx.rows(
+                    "UPDATE provisiond.operations SET installation_cancel_sent_at=clock_timestamp()
+                     WHERE id=$1::text::uuid AND installation_cancel_sent_at IS NULL
+                     RETURNING installation_cancel_sent_at::text", &[&id],
+                ).await?;
+                Ok(written.first().map(|row| Some(row.get::<_, String>(0))))
+            })
+        }).await?;
+        let Some(marker) = licence else {
+            return Ok(Err(provider::not_sent("conflict", "state")));
+        };
+        let sent = match component.external(crate::store::ExternalKind::Provider) {
+            Ok(_permit) => {
+                let call =
+                    driver.call_entered_observing(descriptor, path, body, Some(&authority), None);
+                Ok(credential.exchange(driver, call).await)
+            }
+            Err(error) => Err(error),
+        };
+        drop(turn);
+        // OPS-12/52 and D-222: only this live sender can undo its own licence,
+        // and only when it can establish that the change did not happen.
+        if let Some(marker) = marker
+            && sent.as_ref().map_or(true, |sent| {
+                sent.result
+                    .as_ref()
+                    .is_err_and(provider::robot::installation_refused)
+            })
+        {
+            self.transaction(component, |tx| {
+                let (id, marker) = (id.to_owned(), marker.clone());
+                Box::pin(async move {
+                    tx.rows(
+                        "UPDATE provisiond.operations SET installation_cancel_sent_at=NULL
+                         WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL
+                           AND installation_step='cancelling' AND installation_attempt=$2
+                           AND installation_cancel_sent_at=$3::text::timestamptz
+                           AND NOT restore_markers_untrusted RETURNING id",
+                        &[&id,&attempt,&marker],
+                    ).await?;
+                    Ok(())
+                })
+            }).await?;
+        }
+        let sent = sent?;
+        if sent.refusal {
+            self.record_refusal(component, credential, account, path)
+                .await?;
+        }
+        self.retain_order_closure(component, descriptor, driver)
+            .await?;
+        Ok(sent.result)
+    }
 }

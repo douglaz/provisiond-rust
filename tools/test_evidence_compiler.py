@@ -615,8 +615,8 @@ class RealRepository(unittest.TestCase):
         self.assertEqual(compiled["documented_counts"], {
             "required_first_total": 204, "simulator_provable_required_first": 204, "owner_gated_real_account": 5,
             "owner_gated_overlap_with_required_first": 0, "demonstrated": 148, "partial": 53, "partial_named": 38,
-            "partial_cited": 15, "unrecorded": 3, "added_since_sort_total": 13, "added_since_sort_demonstrated": 2,
-            "added_since_sort_partial": 9, "added_since_sort_unrecorded": 2,
+            "partial_cited": 15, "unrecorded": 3, "added_since_sort_total": 16, "added_since_sort_demonstrated": 2,
+            "added_since_sort_partial": 9, "added_since_sort_unrecorded": 5,
         })
         self.assertEqual(compiled["counts"], {
             **compiled["documented_counts"], "demonstrated": 0, "partial": 201, "partial_named": 186,
@@ -1702,7 +1702,7 @@ class Accounting(RepoCase):
         named = len(ec.load_universe(self.root).required["partial_named"])
         for name, old, new in (
                 (ec.LAUNCH_GATE, "204 of the 204 required first", "203 of the 204 required first"),
-                (ec.LAUNCH_GATE, "13 of the 13 added since", "12 of the 13 added since"),
+                (ec.LAUNCH_GATE, "16 of the 16 added since", "15 of the 16 added since"),
                 (ec.LAUNCH_GATE, "No item is demonstrated as a whole.", "1 item is demonstrated as a whole."),
                 (ec.OPEN_ITEMS, f"a recorded run shows some of it | {named} |",
                  f"a recorded run shows some of it | {named - 1} |"),
@@ -3533,7 +3533,7 @@ class Regeneration(RepoCase):
         universe = ec.load_universe(self.root)
         self.assertEqual((universe.added["CNF-378"], universe.added_states["CNF-378"]), ("demonstrated", "partial"))
         self.assertEqual(universe.added_shown, ("CNF-378", "CNF-385", "CNF-387"))
-        self.assertIn("and 13 of the 13 added since", self.docs()[ec.LAUNCH_GATE])
+        self.assertIn("and 16 of the 16 added since", self.docs()[ec.LAUNCH_GATE])
         self.assertEqual(self.compile(manifest)["counts"], self.compile()["counts"])
 
     def test_one_arm_cannot_close_an_item(self) -> None:
@@ -3560,7 +3560,7 @@ class Regeneration(RepoCase):
                       after[ec.OPEN_ITEMS])
         self.assertIn("| **Not demonstrated as a whole** | **203** |", after[ec.OPEN_ITEMS])
         self.assertIn("the map says that of\n1.", after[ec.OPEN_ITEMS])
-        self.assertIn("| Open items today | 203 of the 204 required first, and 13 of the 13", after[ec.LAUNCH_GATE])
+        self.assertIn("| Open items today | 203 of the 204 required first, and 16 of the 16", after[ec.LAUNCH_GATE])
         self.assertIn("Not met. 1 item is demonstrated as a whole.", after[ec.LAUNCH_GATE])
         for cid in ec.OWNER_GATED_REAL_ACCOUNT_ITEMS:
             self.assertNotRegex("".join(after.values()), rf"\b{cid}\b")
@@ -3588,7 +3588,7 @@ class Regeneration(RepoCase):
         self.assertEqual(self.cli("regenerate", "--manifest", manifest, "--write")[::2], (0, ""))
         after = self.docs()
         self.assertRegex(after[ec.OPEN_ITEMS], r"(?m)^\| \[CNF-378\]\(.* \| demonstrated \|$")
-        self.assertIn("204 of the 204 required first, and 12 of the 13 added since", after[ec.LAUNCH_GATE])
+        self.assertIn("204 of the 204 required first, and 15 of the 16 added since", after[ec.LAUNCH_GATE])
         self.assertEqual(self.compile(manifest)["added_since_sort"]["demonstrated"], ["CNF-378"])
 
     def test_regenerate_refuses_without_a_valid_run(self) -> None:

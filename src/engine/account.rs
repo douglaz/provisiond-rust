@@ -114,7 +114,7 @@ impl Transaction {
         )
         .0
         .to_string();
-        for row in self.rows("UPDATE provisiond.operations SET status='failed',error=$2::text::jsonb,request=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE provider_account=$1 AND status='queued' AND claim_number=0 AND (kind='create' OR kind='delete' AND (requested_by='system' OR requested_by='operator' AND episode_id IS NOT NULL)) RETURNING id::text,commitment_id::text,kind", &[&account,&error]).await? {
+        for row in self.rows("UPDATE provisiond.operations SET status='failed',error=$2::text::jsonb,request=NULL,installation_request=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE provider_account=$1 AND status='queued' AND claim_number=0 AND (kind='create' OR kind='delete' AND (requested_by='system' OR requested_by='operator' AND episode_id IS NOT NULL)) RETURNING id::text,commitment_id::text,kind", &[&account,&error]).await? {
             if row.get::<_, String>(2) == "create" {
                 self.release_create(row.get(0), row.get(1)).await?;
             }

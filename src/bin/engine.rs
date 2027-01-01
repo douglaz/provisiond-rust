@@ -58,6 +58,7 @@ async fn main() {
         // claim COMMIT. Keep both futures alive until whole-process exit: neither
         // a pending claim receipt nor its sent transaction is a shutdown lever.
         let dispatch = dispatch(engine.clone(), dispatcher.clone());
+        let deadlines = release_dedicated_deadlines(engine.clone(), dispatcher.clone());
         let resolution = resolve_operations(
             engine.clone(),
             dispatcher.clone(),
@@ -71,6 +72,7 @@ async fn main() {
             settings.check_age_seconds,
         );
         let sweeps = sweep_accounts(engine.clone(), dispatcher.clone(), settings.account_sweep);
+        let installations = install_dedicated(engine.clone(), dispatcher.clone());
         let listings = refresh_listings(engine.clone(), dispatcher, settings.listings);
         let meter = meter_machines(engine.clone());
         let rates = read_rates(engine.clone(), settings.rates);
@@ -81,9 +83,11 @@ async fn main() {
             observation,
             controls,
             resolution,
+            deadlines,
             cancellations,
             graces,
             sweeps,
+            installations,
             listings,
             meter,
             rates
@@ -93,9 +97,11 @@ async fn main() {
             result = &mut observation => result,
             result = &mut controls => result,
             result = &mut resolution => result,
+            result = &mut deadlines => result,
             result = &mut cancellations => result,
             result = &mut graces => result,
             result = &mut sweeps => result,
+            result = &mut installations => result,
             result = &mut listings => result,
             result = &mut meter => result,
             result = &mut rates => result,
@@ -248,6 +254,45 @@ async fn sweep_accounts(
         engine.observe_lock().await?;
         return Err(error);
     }
+    std::future::pending().await
+}
+/// OPS-53: the database's ready-by release must advance while provider calls wait.
+async fn release_dedicated_deadlines(
+    engine: Arc<Engine>,
+    dispatcher: Arc<provisiond::engine::Dispatcher>,
+) -> anyhow::Result<()> {
+    loop {
+        if let Err(error) = engine.release_dedicated_deadlines(&dispatcher).await {
+            engine.observe_lock().await?;
+            return Err(error);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+/// OPS-52: one installation loop per provider account independent of its reads.
+async fn install_dedicated(
+    engine: Arc<Engine>,
+    dispatcher: Arc<provisiond::engine::Dispatcher>,
+) -> anyhow::Result<()> {
+    let passes = dispatcher
+        .accounts()
+        .flat_map(|account| ["installing", "restarting", "cancelling"].map(|step| (account, step)));
+    futures_util::future::try_join_all(passes.map(|(account, step)| {
+        let (engine, dispatcher) = (&engine, &dispatcher);
+        async move {
+            loop {
+                if let Err(error) = engine
+                    .reconcile_installation(dispatcher, account, step)
+                    .await
+                {
+                    engine.observe_lock().await?;
+                    return Err::<(), anyhow::Error>(error);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }))
+    .await?;
     std::future::pending().await
 }
 /// OPS-51 (D-94): the offer-listing refresh pass. Its first tick runs as soon as the engine has

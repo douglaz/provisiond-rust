@@ -1,8 +1,12 @@
 //! PRV-5/7/9/13/26/32/40/41/42/43: the dedicated auction driver.
 mod offers;
+pub(in crate::engine) mod ssh;
 use super::{MutationAuthority, not_sent};
 use crate::{http, terms::decimal_id, wire::Error};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use k256::elliptic_curve::zeroize::Zeroizing;
 use md5::Md5;
@@ -46,6 +50,8 @@ pub(in crate::engine) struct Client {
 struct State {
     proven: bool,
     server_calls: VecDeque<Instant>,
+    boot_calls: VecDeque<Instant>,
+    reset_calls: VecDeque<Instant>,
     direct_reads: BTreeMap<u64, Instant>,
     transactions: Option<(Instant, Vec<Value>)>,
     uploaded: BTreeMap<String, (String, Instant)>,
@@ -86,6 +92,16 @@ fn failure(kind: &str, message: &str, status: Option<u16>, accepted: Option<bool
 
 fn bad_reply() -> Error {
     failure("provider", "invalid Robot response", Some(200), Some(false))
+}
+
+/// OPS-12/52: retry only an established non-send or a definitive provider refusal.
+pub(in crate::engine) fn installation_refused(error: &Error) -> bool {
+    error.0["details"]["never_sent"] == true
+        || (error.0["details"]["accepted"] == false
+            && matches!(
+                error.0["details"]["status"].as_u64(),
+                Some(400 | 401 | 403 | 404 | 405 | 409 | 412 | 422 | 429)
+            ))
 }
 
 fn internal() -> Error {
@@ -153,6 +169,16 @@ impl Login {
             && !value.contains(self.password.as_str())
             && !value.contains(self.authorization.trim_start_matches("Basic "))
             && !value.contains(char::is_control)
+    }
+
+    fn safe_pin(&self, value: &str) -> bool {
+        let digest = value.strip_prefix("SHA256:").unwrap_or(value);
+        self.safe_text(value)
+            && STANDARD_NO_PAD.decode(digest).is_ok_and(|decoded| {
+                [self.user.as_bytes(), self.password.as_bytes()]
+                    .iter()
+                    .all(|secret| !decoded.windows(secret.len()).any(|part| part == *secret))
+            })
     }
 }
 
@@ -324,12 +350,45 @@ impl Client {
                 vec![],
             ),
             Request::Order(fields) => ("POST", TRANSACTIONS.into(), form(fields)),
+            Request::Rescue {
+                server,
+                action,
+                authority,
+            } => {
+                let step = match action {
+                    RescueWrite::Activate(_) | RescueWrite::Enter | RescueWrite::Clear => {
+                        "installing"
+                    }
+                    RescueWrite::End | RescueWrite::Restart => "restarting",
+                };
+                if !install_proof(authority, &self.account, server, step) {
+                    return Err(Failure {
+                        error: internal(),
+                        code: Code::Other,
+                    });
+                }
+                match action {
+                    RescueWrite::Activate(key) => (
+                        "POST",
+                        format!("/boot/{server}/rescue"),
+                        form(&[("os", "linux"), ("authorized_key[]", key)]),
+                    ),
+                    RescueWrite::Clear | RescueWrite::End => {
+                        ("DELETE", format!("/boot/{server}/rescue"), vec![])
+                    }
+                    RescueWrite::Enter | RescueWrite::Restart => {
+                        ("POST", format!("/reset/{server}"), form(&[("type", "hw")]))
+                    }
+                }
+            }
             Request::Cancel {
                 server,
                 authority,
                 day,
             } => {
-                if !authority.is_some_and(|proof| proof.delete == Some(server)) {
+                if !authority.is_some_and(|proof| proof.delete == Some(server))
+                    && !install_proof(authority, &self.account, server, "cancelling")
+                {
                     return Err(Failure {
                         error: not_sent("conflict", "state"),
                         code: Code::Other,
@@ -349,18 +408,43 @@ impl Client {
         if self.refused() {
             return Err(held(super::credential_stopped()));
         }
-        if !TEST && (path == "/server" || path.starts_with("/server/")) {
-            let now = Instant::now();
-            state
-                .server_calls
-                .retain(|at| now.duration_since(*at) < WINDOW);
-            let limit = if method == "GET" { 95 } else { 100 };
-            if state.server_calls.len() >= limit {
-                return Err(held(not_sent("rate_limited", "server_read_budget")));
+        if !TEST {
+            let budget = if path == "/server" || path.starts_with("/server/") {
+                Some((
+                    &mut state.server_calls,
+                    if method == "GET" { 95 } else { 100 },
+                    "server_read_budget",
+                ))
+            } else if path.starts_with("/boot/") {
+                Some((&mut state.boot_calls, 500, "boot_budget"))
+            } else if path.starts_with("/reset/") {
+                Some((&mut state.reset_calls, 50, "reset_budget"))
+            } else {
+                None
+            };
+            if let Some((calls, limit, reason)) = budget {
+                let now = Instant::now();
+                calls.retain(|at| now.duration_since(*at) < WINDOW);
+                if calls.len() >= limit {
+                    return Err(held(not_sent("rate_limited", reason)));
+                }
+                calls.push_back(now);
             }
-            state.server_calls.push_back(now);
         }
-        let change = matches!(request, Request::Order(_) | Request::Cancel { .. });
+        let change = matches!(
+            request,
+            Request::Register(_)
+                | Request::Order(_)
+                | Request::Cancel { .. }
+                | Request::Rescue { .. }
+        );
+        let activation = matches!(
+            request,
+            Request::Rescue {
+                action: RescueWrite::Activate(_),
+                ..
+            }
+        );
         let body = form;
         let mut headers = BTreeMap::from([
             ("Host".into(), self.endpoint.authority()),
@@ -414,6 +498,20 @@ impl Client {
                 accepted,
             )));
         }
+        // PRV-7/RSC-11: a successful activation contains a password. Drop the
+        // entire body without decoding or surfacing any of its fields.
+        if activation && matches!(reply.status, Some(200..=299)) {
+            if let Ok(body) = reply.body {
+                let _body = Zeroizing::new(body);
+                return Ok(Value::Null);
+            }
+            return Err(held(failure(
+                "provider",
+                "Robot activation reply was incomplete",
+                reply.status,
+                Some(true),
+            )));
+        }
         let error_code = reply
             .body
             .as_ref()
@@ -439,7 +537,13 @@ impl Client {
                     3600
                 });
             let until = Utc::now().timestamp_millis().saturating_add(seconds * 1000);
-            self.order_closed_until.fetch_max(until, Ordering::AcqRel);
+            if path.starts_with("/order/")
+                || path == "/server"
+                || path.starts_with("/server/")
+                || path.starts_with("/key")
+            {
+                self.order_closed_until.fetch_max(until, Ordering::AcqRel);
+            }
             self.alarm(
                 "provider_rate_limited",
                 "Robot request limit reached",
@@ -479,14 +583,12 @@ impl Client {
                 reply.status,
                 accepted,
             );
-            if !reply.sent
-                || !change && matches!(request.target.as_str(), "/key") && method == "POST"
-            {
+            if !reply.sent {
                 error.0["details"]["never_sent"] = json!(true);
             }
             held(error)
         })?;
-        if method == "DELETE" && bytes.is_empty() {
+        if matches!(request.method.as_str(), "DELETE" | "POST") && bytes.is_empty() {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&bytes).map_err(|_| {
@@ -928,6 +1030,7 @@ impl Client {
                 }).collect::<Vec<_>>()}))
             }
             "/keys" => {
+                check_ready_by(body["ready_by"].as_str())?;
                 let op = text("operation")?;
                 uuid::Uuid::parse_str(op).map_err(|_| internal())?;
                 let (public_key, expected) = ssh_key()?;
@@ -939,10 +1042,7 @@ impl Client {
                         None,
                     )
                     .await
-                    .map_err(|mut failure| {
-                        failure.error.0["details"]["never_sent"] = json!(true);
-                        failure.error
-                    })?;
+                    .map_err(|failure| before_mutation(failure.error))?;
                 if reply["key"]["fingerprint"] != expected || reply["key"]["name"] != op {
                     return Err(not_sent("provider", "invalid_key_registration"));
                 }
@@ -977,6 +1077,109 @@ impl Client {
             "/order" => {
                 self.order(state, settings, body, authority, deadline, on_accepted)
                     .await
+            }
+            "/install/last" | "/install/active" => {
+                let id = external()?;
+                let ip = text("delivery_ipv4")?.parse().map_err(|_| internal())?;
+                self.rescue_read(state, deadline, id, ip, path == "/install/last")
+                    .await
+            }
+            "/install/key" | "/install/activate" | "/install/clear" | "/install/reset"
+            | "/install/end" | "/install/reboot" | "/install/cancel" => {
+                let id = external()?;
+                let step = match path {
+                    "/install/end" | "/install/reboot" => "restarting",
+                    "/install/cancel" => "cancelling",
+                    _ => "installing",
+                };
+                let proof = authority
+                    .and_then(|a| a.installation.as_ref())
+                    .ok_or_else(internal)?;
+                if !install_proof(authority, &self.account, id, step) || untouchable(settings, id) {
+                    return Err(internal());
+                }
+                if path == "/install/cancel" {
+                    // The pass reads the numbered server and matches its address before licensing.
+                    let day = text("offer_day")?;
+                    if day != "now" && date(&json!(day), false).is_none() {
+                        return Err(internal());
+                    }
+                    let reply = self
+                        .send(
+                            state,
+                            Request::Cancel {
+                                server: id,
+                                authority,
+                                day,
+                            },
+                            deadline,
+                            None,
+                        )
+                        .await?;
+                    return Ok(self
+                        .scheduled(id, &reply["cancellation"])
+                        .unwrap_or(Value::Null));
+                }
+                if path == "/install/key" {
+                    check_ready_by(body["ready_by"].as_str())?;
+                    let name = text("key_name")?;
+                    let public = text("public_key")?;
+                    let key = text("key_fingerprint")?;
+                    if !fingerprint(key) || !name.starts_with("rescue-") {
+                        return Err(internal());
+                    }
+                    let reply = self
+                        .send(
+                            state,
+                            Request::Register(&[("name", name), ("data", public)]),
+                            deadline,
+                            None,
+                        )
+                        .await?;
+                    if reply["key"]["fingerprint"] != key || reply["key"]["name"] != name {
+                        return Err(bad_reply());
+                    }
+                    return Ok(Value::Null);
+                }
+                let current = self
+                    .rescue_read(state, deadline, id, proof.ipv4, false)
+                    .await
+                    .map_err(before_mutation)?;
+                let action = match path {
+                    "/install/clear" | "/install/end" if current["active"] == false => {
+                        return Ok(Value::Null);
+                    }
+                    "/install/clear" => RescueWrite::Clear,
+                    "/install/end" => RescueWrite::End,
+                    "/install/activate" if current["active"] == false => {
+                        let key = text("key_fingerprint")?;
+                        if !fingerprint(key) {
+                            return Err(internal());
+                        }
+                        RescueWrite::Activate(key)
+                    }
+                    "/install/reset"
+                        if current["active"] == true
+                            && current["keys"] == json!([body["key_fingerprint"]]) =>
+                    {
+                        RescueWrite::Enter
+                    }
+                    "/install/reboot" if current["active"] == false => RescueWrite::Restart,
+                    _ => return Err(internal()),
+                };
+                check_ready_by(body["ready_by"].as_str())?;
+                self.send(
+                    state,
+                    Request::Rescue {
+                        server: id,
+                        action,
+                        authority,
+                    },
+                    deadline,
+                    None,
+                )
+                .await?;
+                Ok(Value::Null)
             }
             "/search" => self.search(state, text("correlator")?, deadline).await,
             "/get" => {
@@ -1021,6 +1224,14 @@ impl Client {
                     return Err(mismatch());
                 }
                 let mut result = self.server(&server, &body["correlator"])?;
+                if TEST
+                    && expected.is_some_and(|ip| ip.is_loopback())
+                    && let Some(port) = server["fixture_ssh_port"]
+                        .as_u64()
+                        .filter(|p| *p > 1024 && *p <= 65535)
+                {
+                    result["fixture_ssh_port"] = json!(port);
+                }
                 if body["delete_resolution"] == true && result["cancelled"] == true {
                     let row = self.constraints(state, id, deadline).await?;
                     if let Some(scheduled) = self.scheduled(id, &row) {
@@ -1032,7 +1243,9 @@ impl Client {
             "/constraints" => {
                 let row = self.constraints(state, external()?, deadline).await?;
                 Ok(
-                    json!({"earliest_cancellation_date":date(&row["earliest_cancellation_date"],false)}),
+                    json!({"earliest_cancellation_date":date(&row["earliest_cancellation_date"],false),
+                        "earliest_cancellation_day": row["earliest_cancellation_date"].as_str()
+                            .filter(|day| NaiveDate::parse_from_str(day,"%Y-%m-%d").is_ok())}),
                 )
             }
             "/delete" => {
@@ -1052,6 +1265,63 @@ impl Client {
             }
             _ => Err(not_sent("unsupported", "capability")),
         }
+    }
+
+    /// PRV-15/19/20: boot records are scoped by both the purchased number and IP.
+    async fn rescue_read(
+        &self,
+        state: &mut State,
+        deadline: Instant,
+        id: u64,
+        ip: Ipv4Addr,
+        last: bool,
+    ) -> Result<Value> {
+        let suffix = if last { "/last" } else { "" };
+        let path = format!("/boot/{id}/rescue{suffix}");
+        let reply = match self.get(state, &path, deadline).await {
+            Ok(reply) => reply,
+            Err(failure) if last && failure.error.0["details"]["status"] == 404 => {
+                return Ok(Value::Null);
+            }
+            Err(failure) => return Err(failure.into()),
+        };
+        let record = &reply["rescue"];
+        if number(record)? != id
+            || record["server_ip"].as_str().and_then(|s| s.parse().ok()) != Some(ip)
+        {
+            return Err(not_sent("conflict", "delivery_identity"));
+        }
+        if !last {
+            let keys: Vec<_> = record["authorized_key"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    item["key"]["fingerprint"]
+                        .as_str()
+                        .filter(|key| fingerprint(key) && self.credential.safe_text(key))
+                })
+                .collect();
+            return Ok(
+                json!({"active":record["active"].as_bool().ok_or_else(bad_reply)?,"keys":keys}),
+            );
+        }
+        let time = record["boot_time"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 64 && self.credential.safe_text(s));
+        let pins: Vec<_> = record["host_key"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(32)
+            .filter(|row| {
+                row["key"]["fingerprint"]
+                    .as_str()
+                    .is_some_and(|pin| self.credential.safe_pin(pin))
+            })
+            .filter_map(|row| ssh::Pin::provider(&row["key"]))
+            .collect();
+        Ok(json!({"boot_time":time,"pins":pins}))
     }
 
     fn offer(&self, product: &Value, settings: &Value, today: &str) -> Option<offers::Offer> {
@@ -1102,8 +1372,12 @@ impl Client {
             .servers(state, deadline)
             .await
             .map_err(before_mutation)?;
-        for id in servers.keys() {
-            if !authority.servers.contains(id) && !untouchable(settings, *id) {
+        for (id, server) in &servers {
+            let address = server["server_ip"]
+                .as_str()
+                .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+            let delivered = address.is_some_and(|ip| authority.deliveries.contains(&(*id, ip)));
+            if !authority.servers.contains(id) && !delivered && !untouchable(settings, *id) {
                 self.alarm(
                     "unrecorded_provider_resource",
                     "Robot account contains a server outside the store",
@@ -1153,7 +1427,7 @@ impl Client {
             return Err(sold(None));
         }
         self.validate(request, &offer.view)?;
-        // PRV-30/32/34: never submit a comment or a caller's access data in RB-A.
+        // PRV-30/32/34: the order carries only the provider's correlator key.
         let test = if TEST && settings["allow_orders"] == true {
             "false"
         } else {
@@ -1165,6 +1439,7 @@ impl Client {
             ("addon[]", "primary_ipv4"),
             ("test", test),
         ];
+        check_ready_by(authority.ready_by.as_deref())?;
         let reply = self
             .send(state, Request::Order(&fields), deadline, on_accepted)
             .await;
@@ -1232,12 +1507,48 @@ impl Client {
     }
 }
 
+fn check_ready_by(instant: Option<&str>) -> Result<()> {
+    if instant.is_some_and(|instant| {
+        DateTime::parse_from_rfc3339(instant).map_or(true, |deadline| Utc::now() >= deadline)
+    }) {
+        return Err(before_mutation(crate::wire::not_ready_in_time()));
+    }
+    Ok(())
+}
+
+fn install_proof(
+    authority: Option<&MutationAuthority>,
+    account: &str,
+    server: u64,
+    step: &str,
+) -> bool {
+    authority
+        .and_then(|a| a.installation.as_ref())
+        .is_some_and(|proof| {
+            proof.account == account && proof.server == server && proof.step == step
+        })
+}
+
+#[derive(Clone, Copy)]
+enum RescueWrite<'a> {
+    Activate(&'a str),
+    Clear,
+    Enter,
+    End,
+    Restart,
+}
+
 #[derive(Clone, Copy)]
 enum Request<'a> {
     Get(&'a str),
     Register(&'a [(&'a str, &'a str)]),
     DropKey(&'a str),
     Order(&'a [(&'a str, &'a str)]),
+    Rescue {
+        server: u64,
+        action: RescueWrite<'a>,
+        authority: Option<&'a MutationAuthority>,
+    },
     Cancel {
         server: u64,
         authority: Option<&'a MutationAuthority>,

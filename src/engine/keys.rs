@@ -115,7 +115,13 @@ impl Transaction {
         self.rows(
             "WITH current AS (SELECT DISTINCT ON (r->>'kind',r->>'resource') r->>'kind' AS kind,
                     r->>'resource' AS resource,r->'details' AS details
-                FROM jsonb_array_elements($3::text::jsonb) r),
+                FROM jsonb_array_elements($3::text::jsonb) r
+                WHERE NOT (r->>'kind'='machine' AND EXISTS(
+                    SELECT 1 FROM provisiond.operations o WHERE o.provider_account=$1 AND o.kind='create'
+                        AND o.status='needs_reconciliation' AND o.installation_step IS NOT NULL
+                        AND o.correlator_kind='ssh_key_fingerprint'
+                        AND o.request_summary->>'external_id'=r->>'resource'
+                        AND o.error#>>'{details,reconciliation,ready_ipv4}'=r#>>'{details,address}'))),
              gone AS (DELETE FROM provisiond.cleanup_reports c WHERE c.provider_account=$1
                 AND c.resource_kind=ANY($2) AND NOT EXISTS (SELECT 1 FROM current
                     WHERE current.kind=c.resource_kind AND current.resource=c.resource_id))

@@ -30,6 +30,12 @@ const HELD: &str = "WITH month AS (
           AND c.status IN ('queued','running','needs_reconciliation')
           AND ($2::text IS NULL OR c.id::text<>$2 AND c.about_to_order_at IS NOT NULL)
         UNION ALL
+        SELECT c.request_summary#>'{offer,accepted_terms,offer}',c.about_to_order_at,c.resolved_at
+        FROM provisiond.operations c
+        WHERE c.provider_account=$1 AND c.kind='create' AND c.machine_id IS NULL
+          AND c.status='failed' AND c.resolution='absent' AND c.installation_step='cancelling'
+          AND c.resolution_evidence->>'first_unit_charged'='true'
+        UNION ALL
         SELECT $3::text::jsonb,transaction_timestamp(),NULL)
      SELECT h.offer->>'recurring_price',h.offer->>'month_limit',h.until IS NULL,
             GREATEST(1,ceil(extract(epoch FROM COALESCE(h.until,month.ends))/3600)
@@ -54,6 +60,11 @@ const UNKNOWN: &str = "SELECT 1 FROM provisiond.cleanup_reports r
                  (SELECT CASE WHEN count(*)=1 THEN min(c.resource_id) END FROM provisiond.cleanup_reports c
                   WHERE c.provider_account=$1 AND c.resource_kind='machine'
                     AND c.details->>'correlator'=o.id::text))=r.resource_id)
+       AND NOT EXISTS (SELECT 1 FROM provisiond.operations o
+           WHERE o.provider_account=$1 AND o.kind='create' AND o.status='needs_reconciliation'
+             AND o.installation_step IS NOT NULL AND o.correlator_kind='ssh_key_fingerprint'
+             AND o.request_summary->>'external_id'=r.resource_id
+             AND o.error#>>'{details,reconciliation,ready_ipv4}'=r.details->>'address')
      LIMIT 1";
 
 impl Transaction {

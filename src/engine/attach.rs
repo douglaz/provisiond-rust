@@ -44,6 +44,17 @@ impl Transaction {
             .await?[0]
             .get::<_, Option<String>>(0);
         let offer = serde_json::from_str(offer.as_deref().unwrap_or("null"))?;
+        // OPS-53: use the accepted minimum and the database clock in the licence transaction.
+        let ready = self.rows(
+            "SELECT CASE WHEN request_summary#>>'{offer,machine_kind}'='bare_metal' THEN COALESCE(
+                 (request_summary->>'ready_by')::timestamptz >= clock_timestamp() +
+                 (request_summary#>>'{offer,accepted_terms,offer,min_ready_seconds}')::bigint * interval '1 second',false)
+                 ELSE true END FROM provisiond.operations WHERE id=$1::text::uuid FOR UPDATE",
+            &[&c.id],
+        ).await?[0].get::<_, bool>(0);
+        if !ready {
+            return Err(crate::wire::not_ready_in_time().into());
+        }
         self.room_for(&account, Some(&c.id), &offer).await?;
         if without_correlator {
             // PRV-26/32/33: a pay-first create has no correlator. For a per-order key,

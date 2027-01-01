@@ -40,6 +40,9 @@ class Sale:
     def create(self, offer, status=202, **changes):
         self.number += 1
         body = {**self.w.create_body(self.tenant), 'offer': offer, 'max_commitment_sats': 1000, **changes}
+        if offer == 'test-metal':
+            deadline = datetime.now(timezone.utc) + timedelta(hours=2)
+            body['ready_by'] = deadline.strftime('%Y-%m-%dT%H:%M:%SZ')
         return self.w.request('POST', '/v1/machines', body, self.tenant, f'sale-{self.account}-{self.number}', status=status)
 
     def refused(self, offer, status, kind, *refusals, **details):
@@ -89,7 +92,7 @@ def offer_kinds(w):
     """CNF-19. The simulator's own ordering flag is permissive throughout."""
     sale = Sale(w, 'offer-kinds')
     assert w.h.sql("SELECT bool_and((descriptor->>'allow_orders')::boolean) FROM provisiond.provider_accounts") == 't'
-    virtual, metal = w.offer, dict(w.offer, id='test-metal', kind='bare_metal')
+    virtual, metal = w.offer, dict(w.offer, id='test-metal', kind='bare_metal', min_ready_seconds=3600)
     missing = lambda kind: dict(provider_account=sale.account, capability='provision_' + kind)
     w.provider_control(offers={sale.account: [virtual, metal]})
     admitted = {}
@@ -131,6 +134,12 @@ def offer_kinds(w):
     # What the claim reads: its own record first, and then the provider's present listing.
     sale.declare('provision_virtual', 'provision_bare_metal', offer_is_resource=True)
     sale.list(virtual, metal)
+    # OPS-53: a virtual offer refuses a dedicated readiness deadline at admission.
+    before = w.h.sql('SELECT count(*) FROM provisiond.commitments'), len(w.external()['events'])
+    deadline = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    error = sale.create(virtual['id'], 400, ready_by=deadline)['error']
+    assert (error['kind'], error['details'].get('field')) == ('invalid_request', '/ready_by'), error
+    assert (w.h.sql('SELECT count(*) FROM provisiond.commitments'), len(w.external()['events'])) == before
     kind = "request_summary=jsonb_set(request_summary,'{offer,machine_kind}','%s')"
     for change in ("request_summary=request_summary#-'{offer,machine_kind}'", kind % '"cluster"', kind % 'null'):
         op = sale.create('test-small')['id']

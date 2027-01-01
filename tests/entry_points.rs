@@ -370,7 +370,7 @@ fn launch_gate_rows_link_their_evidence_or_say_open() {
             "(exposure.md#acceptable-exposure)",
             "(exposure.md#no-such-heading)",
         ),
-        ("/00-overview.md#L613", "/no-such-file.md#L613"),
+        ("/00-overview.md#L614", "/no-such-file.md#L614"),
     ] {
         assert!(page.contains(good), "{good}");
         assert_eq!(

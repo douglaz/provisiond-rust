@@ -1,7 +1,7 @@
 //! PRV-44/47/50: independent local simulator driver, private to engine.
 mod hetzner;
 pub(in crate::engine) mod lnvps;
-mod robot;
+pub(in crate::engine) mod robot;
 use crate::{
     http, pricing,
     store::{Component, ExternalKind, Transaction},
@@ -23,12 +23,24 @@ pub(in crate::engine) enum Driver {
 pub(super) struct MutationAuthority {
     pub(super) delete: Option<u64>,
     pub(super) servers: Vec<u64>,
+    pub(super) deliveries: Vec<(u64, std::net::Ipv4Addr)>,
     pub(super) fingerprint: Option<String>,
     pub(super) offer: Value,
+    pub(super) ready_by: Option<String>,
+    pub(super) installation: Option<InstallationAuthority>,
+}
+
+pub(super) struct InstallationAuthority {
+    pub(super) account: String,
+    pub(super) server: u64,
+    pub(super) step: String,
+    pub(super) ipv4: std::net::Ipv4Addr,
 }
 
 /// The driver calls that change nothing at the provider.
-const READS: [&str; 6] = [
+const READS: [&str; 8] = [
+    "/install/active",
+    "/install/last",
     "/offers",
     "/search",
     "/get",
@@ -117,6 +129,10 @@ pub(in crate::engine) fn settle_failure(
     begun: bool,
     attempted: &str,
 ) -> &'static str {
+    if error["details"]["reason"] == "not_ready_in_time" {
+        error["retryable"] = json!(false);
+        return "failed";
+    }
     let accepted = error["details"]["accepted"] == true;
     if accepted && let Some(details) = error["details"].as_object_mut() {
         // PRV-5: a later request that was held back says nothing about the accepted one.

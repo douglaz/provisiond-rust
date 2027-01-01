@@ -412,7 +412,7 @@ fn robot_declaration(account: &str, config: &Value) -> Result<Map<String, Value>
         .context("Robot allow_orders must be boolean")?;
     ensure!(
         !allow_orders || cfg!(feature = "store-test-hooks"),
-        "Robot ordering requires operating system installation, which is missing"
+        "Robot ordering requires live verification of the auction channel and included installation"
     );
     let positive = |name: &str, max: u64| -> Result<u64> {
         config[name]
@@ -424,6 +424,21 @@ fn robot_declaration(account: &str, config: &Value) -> Result<Map<String, Value>
     positive("max_offer_month_cents", 100_000_000)?;
     positive("max_offers", i32::MAX as u64)?;
     positive("delivery_alarm_seconds", i32::MAX as u64)?;
+    let settings = [
+        "rescue_seconds",
+        "first_start_seconds",
+        "installation_seconds",
+        "min_ready_seconds",
+    ];
+    let mut times = Map::new();
+    for (name, default) in settings.into_iter().zip([900, 900, 3600, 3600]) {
+        let seconds = if config.get(name).is_some() {
+            positive(name, i32::MAX as u64)?
+        } else {
+            default
+        };
+        times.insert(name.into(), json!(seconds));
+    }
     ensure!(
         config["image"] == "ubuntu-24.04",
         "Robot image must be ubuntu-24.04"
@@ -451,7 +466,7 @@ fn robot_declaration(account: &str, config: &Value) -> Result<Map<String, Value>
     if allow_orders {
         capabilities.push("provision_bare_metal");
     }
-    Ok(serde_json::from_value(json!({
+    times.extend(serde_json::from_value::<Map<String, Value>>(json!({
         "account": account,
         "allow_orders": allow_orders,
         "capabilities": capabilities,
@@ -470,8 +485,34 @@ fn robot_declaration(account: &str, config: &Value) -> Result<Map<String, Value>
         "surviving_attachments": [{"kind":"additional_ip","cleanup":"api"},
                                   {"kind":"subnet","cleanup":"api"}],
         "traffic_stop": false,
-        "max_user_data_bytes": HETZNER_USER_DATA,
-    }))?)
+        "max_user_data_bytes": 1_048_576,
+        "rescue_address_family": "ipv4",
+    }))?);
+    Ok(times)
+}
+
+/// RSC-47: validate the accepted system and a single safe installer hostname.
+pub fn validate_included_install(request: &Value, offer: &Value) -> Result<(), wire::Error> {
+    let mut fields = Vec::new();
+    if let Some(image) = offer["included_install"].as_str() {
+        if !request["image"].is_null() && request["image"] != image {
+            fields.push("/image".into());
+        }
+        if !request["hostname"].as_str().is_some_and(|host| {
+            host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        }) {
+            fields.push("/hostname".into());
+        }
+    }
+    wire::least(fields)
 }
 
 /// PRV-47: a first-boot script that the provider would refuse, with its limit.
@@ -691,6 +732,10 @@ pub fn sellable_at(o: &Value, d: &Value, today: chrono::NaiveDate) -> bool {
         o["period_seconds"] == 3600
     };
     product
+        && (o["kind"] != "bare_metal"
+            || o["min_ready_seconds"]
+                .as_i64()
+                .is_some_and(|n| n > 0 && n <= i64::from(i32::MAX)))
         && pricing::traffic_sellable(o, d)
         && d["stop_cost"] == true
         && pricing::has(d, "delete_machine")

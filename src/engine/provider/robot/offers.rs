@@ -175,6 +175,8 @@ pub(super) fn read(product: &Value, settings: &Value, today: &str) -> Option<Off
             "install_strategies":[],"cancellation_bound":today,"attachments":[],
             "traffic_bound":"unlimited","sellable":true,
             "image":settings["image"],"architecture":"x86_64",
+            "included_install":settings["image"],"min_ready_seconds":settings["min_ready_seconds"],
+            "guest_requirements":"The SSH port must stay reachable during the first boot.",
             "metadata":{"processor":processor,"drive_count":product["hdd_count"],"drive_size_gb":product["hdd_size"]},
             "size":{"cpus":cores,"cpus_shared":false,"memory_gb":memory,"disk_gb":disks},
         }),

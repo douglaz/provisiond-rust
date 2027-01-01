@@ -332,10 +332,14 @@ pub fn validate_create_fields(v: &Value, min_runway: Option<i64>) -> Result<(), 
             "labels",
             "runway_seconds",
             "max_commitment_sats",
+            "ready_by",
             "acknowledge_purchase",
             "provider_options",
         ],
     );
+    if v.get("ready_by").is_some() && ready_by(v).is_none() {
+        bad.push(pointer("ready_by"));
+    }
     // WIR-17: an absent account delegates selection. A present value still must be a string.
     for (k, max) in [("provider_account", 256), ("offer", 256), ("hostname", 253)] {
         if k == "provider_account" && v.get(k).is_none() {
@@ -417,6 +421,25 @@ pub fn validate_create_fields(v: &Value, min_runway: Option<i64>) -> Result<(), 
         e
     })
 }
+/// WIR-1/17: UTC RFC 3339, to seconds.
+pub fn ready_by(body: &Value) -> Option<&str> {
+    let instant = body["ready_by"].as_str()?;
+    let stem = instant
+        .strip_suffix('Z')
+        .or_else(|| instant.strip_suffix("+00:00"))?;
+    (stem.len() == 19 && chrono::DateTime::parse_from_rfc3339(instant).is_ok()).then_some(instant)
+}
+
+/// OPS-53: the reason is shared by refusal before dispatch and release in reconciliation.
+pub(crate) fn not_ready_in_time() -> Error {
+    Error::new(
+        "provider",
+        "server not ready in time",
+        false,
+        json!({"reason":"not_ready_in_time"}),
+    )
+}
+
 /// DOM-6/18, SEC-3/4: scrub metadata/error objects before persistence or exposure.
 pub fn redact(mut value: Value) -> Value {
     match &mut value {

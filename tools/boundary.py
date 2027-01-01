@@ -58,7 +58,7 @@ CREDENTIAL = {'Client', 'Credential', 'Driver', 'SigningKey', 'credential', 'het
 # External crates with a power OVR-9/10a keeps in one place. `std::env` reads are placed below.
 CRATES = {
     'tokio_postgres': {'store'}, 'deadpool': {'store'}, 'socket2': {'store'},
-    'k256': {'provider', 'api'}, 'ring': {'provider'}, 'md5': {'provider'}, 'bech32': {'provider', 'api'}, 'lightning_invoice': {'provider'}, 'hmac': {'api'}, 'subtle': {'api'},
+    'k256': {'provider', 'api'}, 'ring': {'provider'}, 'russh': {'provider'}, 'md5': {'provider'}, 'bech32': {'provider', 'api'}, 'lightning_invoice': {'provider'}, 'hmac': {'api'}, 'subtle': {'api'},
     'tokio_rustls': {'http'}, 'h2': {'http'}, 'bytes': {'http'}, 'http_types': {'http'}, 'prost': {'api'}, 'webpki_roots': {'http'}, 'rustls': {'http', 'core'},
     'provisiond_guard_ffi': {'core', 'ledger', 'program'}}
 OPEN_CRATES = {'anyhow', 'base64', 'chrono', 'futures_util', 'serde', 'serde_json', 'sha2', 'tokio', 'uuid'}
@@ -78,7 +78,7 @@ CORE_NUMBERS = {
     'local.rs': {0, 1, 3, 999, 1000},       # milliseconds, and three fleet reads for one cadence
     'pricing.rs': {0, 1, 2, 6, 10, 11, 12,  # decimal places, and the months of a year
                    100, 1000, 10_000, 1_000_000},   # cents, millisatoshis, basis points, satoshis for a cent
-    'wire.rs': {0, 1, 2, 15, 200, 400, 401, 402, 403, 404, 409, 410, 422, 429, 500, 501, 502, 503,
+    'wire.rs': {0, 1, 2, 15, 19, 200, 400, 401, 402, 403, 404, 409, 410, 422, 429, 500, 501, 502, 503,
                 8, 16, 50, 64, 128, 253, 256, 16_384, 1_048_576, 2**53-1}}  # statuses, field lengths, page sizes
 CORE_CONSTANTS = {'MARK', 'OPEN', 'BTC_SCALE', 'SAFE_INTEGER', 'ALL', 'PARSES', 'REDACTED', 'CREDENTIAL_STEM', 'CREDENTIAL_HEX',
                   'CREDENTIAL_PIECE'}
@@ -90,12 +90,12 @@ COMPONENTS = {
     'meter_tick': 'ledger', 'accept_rate': 'ledger', 'prune_rates': 'ledger', 'due_runways': 'ledger',
     'rederive_runway': 'ledger', 'record_exclusions': 'ledger', 'leaves_wire_range': 'ledger', 'coverage': 'ledger',
     'route_exhausted': 'engine', 'route_outage_bound': 'engine', 'route_traffic_bound': 'engine', 'step_grace': 'engine', 'route_suspended_tenants': 'engine',
-    'reconcile_operations': 'engine',
+    'reconcile_operations': 'engine', 'reconcile_installation': 'engine', 'release_dedicated_deadlines': 'engine',
     'sweep_account': 'engine', 'refresh_listings': 'engine', 'startup_summary': 'engine', 'dispatch_next': 'engine',
     'housekeeping': 'api', 'retry_sightings': 'api', 'watch': 'api'}
 # Every call the engine program's loops make on the engine, and every task the API spawns.
 LOOPS = {
-    'dispatch_next', 'observe_lock', 'reconcile_operations', 'rederive_runways', 'route_cancellations', 'keep_graces',
+    'dispatch_next', 'observe_lock', 'reconcile_operations', 'reconcile_installation', 'release_dedicated_deadlines', 'rederive_runways', 'route_cancellations', 'keep_graces',
     'reconciliation_alarms', 'sweep_account', 'startup_summary', 'refresh_listings', 'meter_machines', 'read_rates',
     'record_stop', 'test_record', 'wait_records', 'is_fatal', 'clone'}
 TASKS = {'housekeeping', 'funding::retry_sightings', 'funding::watch'}

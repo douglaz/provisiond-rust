@@ -37,6 +37,7 @@ impl State {
         &self,
         tenant: &str,
         named: Option<&str>,
+        bare_metal: bool,
     ) -> Result<Value> {
         let currencies: BTreeMap<_, _> = self
             .catalog
@@ -97,7 +98,7 @@ impl State {
                 descriptor,
                 row["effective_visibility"].as_i64().unwrap_or(0),
             );
-            offers.extend(offer_rows(account, &descriptor, row, now)?);
+            offers.extend(offer_rows(account, &descriptor, row, now, bare_metal)?);
         }
         Ok(if named.is_some() {
             json!({"offers":offers})
@@ -112,11 +113,14 @@ fn offer_rows(
     d: &Value,
     v: &Value,
     now: chrono::DateTime<chrono::Utc>,
+    bare_metal: bool,
 ) -> Result<Vec<Value>> {
     let pay_first = pricing::pay_first(d);
     let mut out = Vec::new();
     for o in v["offers"].as_array().context("listing")? {
-        if !crate::terms::sellable_at(o, d, now.date_naive()) {
+        if (!bare_metal && o["kind"] == "bare_metal")
+            || !crate::terms::sellable_at(o, d, now.date_naive())
+        {
             continue;
         }
         let min = pricing::wind_seconds(d)?;
@@ -140,7 +144,7 @@ fn offer_rows(
         };
         let (traffic, disclosure) = pricing::traffic_disclosure(o, d);
         let unit = pricing::declared_billing_unit(o, d).context("listed billing unit")?;
-        out.push(json!({"provider_account":account,"id":o["id"],"name":o["name"],"kind":o["kind"],"architecture":o["architecture"],"image":o["image"],"size":o["size"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":unit["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":bound,"traffic_bound":traffic,"traffic_disclosure":disclosure,"install_strategies":o["install_strategies"],"max_image_bytes":null,"guest_requirements":null}));
+        out.push(json!({"provider_account":account,"id":o["id"],"name":o["name"],"kind":o["kind"],"architecture":o["architecture"],"image":o["image"],"size":o["size"],"regions":o["regions"],"recurring_price":{"amount_sats":price.recurring_sats,"period":if pay_first {"month"} else {"hour"}},"setup_fee_sats":price.setup["sats"],"first_unit_sats":price.unit.as_ref().map_or(json!(0),|u|u["sats"].clone()),"billing_unit_seconds":unit["seconds"],"min_runway_seconds":min,"quoted_at":v["read_at"],"binding":false,"max_rate_outage_seconds":bound,"traffic_bound":traffic,"traffic_disclosure":disclosure,"install_strategies":o["install_strategies"],"max_image_bytes":null,"included_install":o["included_install"],"min_ready_seconds":o["min_ready_seconds"],"guest_requirements":o["guest_requirements"]}));
     }
     Ok(out)
 }

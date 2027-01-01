@@ -40,7 +40,7 @@ The operator who sells machines publishes them with the rest of the terms.
 - **`end_reason` in the machine view says why a machine ended:** `customer`, `runway_over`, `rate_outage`, `traffic_limit` or `other`.
 
 The operator who publishes these terms states the number behind `max_rate_outage_seconds`
-([LDG-64](https://github.com/douglaz/provisiond/blob/faa3d3e04c6377ce6ae703a92482a42c6d6a0371/12-billing-and-ledger.md#L1583)) and the
+([LDG-64](https://github.com/douglaz/provisiond/blob/b3e9134211f767632110e7ebdb17a9142608efe2/12-billing-and-ledger.md#L1583)) and the
 re-derivation interval. The software has no default for either.
 
 

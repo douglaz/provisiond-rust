@@ -103,7 +103,7 @@ impl Transaction {
         let error = crate::wire::Error::conflict(crate::wire::Reason::TenantSuspended).0;
         let failed = self
             .rows(
-                "UPDATE provisiond.operations SET status='failed',request=NULL,error=$2::text::jsonb,
+                "UPDATE provisiond.operations SET status='failed',request=NULL,installation_request=NULL,error=$2::text::jsonb,
                     revision=revision+1,updated_at=clock_timestamp()
                  WHERE tenant_id=$1 AND status='queued' AND requested_by='caller' AND claim_number=0
                  RETURNING id::text,commitment_id::text,kind='create'",

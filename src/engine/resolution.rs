@@ -33,6 +33,38 @@ impl Transaction {
         self.rows("UPDATE provisiond.episodes SET current_operation_id=$2::text::uuid WHERE id=$1::text::uuid RETURNING id",&[&episode,&id]).await?;
         Ok(episode)
     }
+    /// OPS-53: release money even when the order or installation is in progress.
+    pub(super) async fn release_ready_by(&mut self, id: &str, tenant: &str) -> Result<bool> {
+        ensure!(
+            self.engine_fenced,
+            "engine resolution requires generation fence"
+        );
+        ledger::serialize(self, &[tenant]).await?;
+        let error = crate::wire::not_ready_in_time().0.to_string();
+        let rows = self.rows(
+            "UPDATE provisiond.operations o SET installation_request=NULL,
+                status=CASE WHEN status='queued' AND about_to_order_at IS NULL THEN 'failed' ELSE status END,
+                request=CASE WHEN status='queued' AND about_to_order_at IS NULL THEN NULL ELSE request END,
+                error=$3::text::jsonb || jsonb_build_object('details', COALESCE(o.error->'details','{}') || ($3::text::jsonb->'details')),
+                revision=revision+1,updated_at=clock_timestamp()
+             WHERE id=$1::text::uuid AND tenant_id=$2 AND kind='create' AND resolution IS NULL
+                AND status IN ('queued','running','needs_reconciliation')
+                AND clock_timestamp()>=(request_summary->>'ready_by')::timestamptz
+                AND COALESCE(error#>>'{details,reason}','')<>'not_ready_in_time'
+             RETURNING commitment_id::text,status",
+            &[&id, &tenant, &error],
+        ).await?;
+        let Some(row) = rows.first() else {
+            return Ok(false);
+        };
+        let commitment: Option<String> = row.get(0);
+        if row.get::<_, &str>(1) == "failed" {
+            self.release_create(id, commitment.as_deref()).await?;
+            return Ok(true);
+        }
+        self.release_open_create(commitment).await
+    }
+
     /// OPS-33: release money only. STO-58's exclusion survives an unresolved outcome.
     pub(in crate::engine) async fn release_negative(
         &mut self,
@@ -46,7 +78,7 @@ impl Transaction {
         ledger::serialize(self, &[tenant]).await?;
         // OPS-33/PRV-51: protect a matched payment during its delivery wait
         // and keep protecting a known in-progress or delivered machine.
-        let rows=self.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp() WHERE id=$1::text::uuid AND tenant_id=$2 AND status='needs_reconciliation' AND kind='create' AND resolution IS NULL AND COALESCE(error->'details'->'reconciliation'->>'in_progress','false')<>'true' AND COALESCE(error->'details'->'reconciliation'->>'single_match','false')<>'true' AND NOT (COALESCE(error->'details'->'reconciliation'->>'authoritative','false')='true' AND COALESCE(error->'details'->'reconciliation'->>'matches','0')='1')
+        let rows=self.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp(),installation_request=NULL WHERE id=$1::text::uuid AND tenant_id=$2 AND status='needs_reconciliation' AND kind='create' AND resolution IS NULL AND COALESCE(error->'details'->'reconciliation'->>'in_progress','false')<>'true' AND COALESCE(error->'details'->'reconciliation'->>'single_match','false')<>'true' AND NOT (COALESCE(error->'details'->'reconciliation'->>'authoritative','false')='true' AND COALESCE(error->'details'->'reconciliation'->>'matches','0')='1')
              AND NOT EXISTS (SELECT 1 FROM provisiond.pay_first_steps s WHERE s.operation_id=$1::text::uuid AND (
                 (s.step='delivery' AND s.outcome->>'status'='delivered') OR
                 (s.step='resolution_read' AND (s.outcome->>'recorded_invoice_paid'='true'
@@ -66,11 +98,16 @@ impl Transaction {
                     + (a.descriptor->>'delivery_seconds')::bigint*interval '1 second'
                 ELSE false END)
              RETURNING commitment_id::text",&[&id,&tenant]).await?;
-        if let Some(row) = rows.first() {
-            self.rows("UPDATE provisiond.commitments SET state='closed',reserved_sats=0,closed_at=clock_timestamp(),version=version+1 WHERE id=$1::text::uuid AND state='open' RETURNING id",&[&row.get::<_,Option<String>>(0)]).await?;
-            return Ok(true);
-        }
-        Ok(false)
+        self.release_open_create(rows.first().map(|r| r.get(0)))
+            .await
+    }
+
+    async fn release_open_create(&mut self, commitment: Option<String>) -> Result<bool> {
+        let Some(commitment) = commitment else {
+            return Ok(false);
+        };
+        let closed = self.rows("UPDATE provisiond.commitments SET state='closed',reserved_sats=0,closed_at=clock_timestamp(),version=version+1 WHERE id=$1::text::uuid AND state='open' RETURNING id",&[&commitment]).await?;
+        Ok(!closed.is_empty())
     }
     /// OPS-27/STO-19: caller already owns an engine fence or API receipt transaction.
     /// A lost-reply repeat short-circuits before money; no claim-number predicate.
@@ -95,7 +132,11 @@ impl Transaction {
         };
         let rows = self
             .rows(
-                "SELECT kind,provider_account,commitment_id::text,request_summary::text,error::text
+                "SELECT kind,provider_account,commitment_id::text,request_summary::text,error::text,
+                    installation_step,installation_attempt,
+                    EXISTS(SELECT 1 FROM provisiond.commitments c WHERE c.id=operations.commitment_id AND c.state='open')
+                        AS reserve_open,
+                    restore_markers_untrusted
              FROM provisiond.operations WHERE id=$1::text::uuid AND tenant_id=$2
                AND status='needs_reconciliation' AND resolution IS NULL
                AND ((kind='create' AND $3 IN ('observed','absent','abandoned'))
@@ -112,6 +153,40 @@ impl Transaction {
         } else {
             Value::Null
         };
+        // OPS-52/53: only the witnessed start of the recorded attempt may attach an
+        // included installation, and release and settlement serialize on this row.
+        let included = summary["offer"]["accepted_terms"]["offer"]["included_install"].is_string();
+        let old_error: Value = row
+            .get::<_, Option<&str>>(4)
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        let expired = old_error["details"]["reason"] == "not_ready_in_time";
+        // OPS-52: the start decides about the deadline; the read of the server came later.
+        let ready_at = r.evidence["started_at"]
+            .as_str()
+            .filter(|_| included && r.automatic)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map_or(r.observed_at, |at| at.to_utc());
+        if kind == "create"
+            && r.verb == "observed"
+            && (included || summary["ready_by"].is_string())
+            && (expired
+                || !row.get::<_, bool>(7)
+                || row.get::<_, bool>(8)
+                || crate::wire::ready_by(&summary).is_none_or(|instant| {
+                    chrono::DateTime::parse_from_rfc3339(instant)
+                        .is_ok_and(|deadline| ready_at >= deadline)
+                })
+                || included
+                    && (row.get::<_, Option<&str>>(5) != Some("restarting")
+                        || r.evidence["installation_attempt"].as_i64()
+                            != row.get::<_, Option<i32>>(6).map(i64::from)
+                        || r.machine["external_id"] != summary["external_id"]
+                        || !r.automatic))
+        {
+            return Ok(false);
+        }
         let pay_first =
             pricing::pay_first(&summary["offer"]["accepted_terms"]["pricing_descriptor"]);
         // OPS-27, PRV-51: no pass resolves a pay-first create, whatever its account's descriptor says now.
@@ -154,11 +229,7 @@ impl Transaction {
         // waiting message with the auction's terminal outcome.
         let auction = r.automatic && r.evidence["source"] == "auction_transactions";
         let final_error = if auction {
-            evidence["initial_error"] = row
-                .get::<_, Option<&str>>(4)
-                .map(serde_json::from_str)
-                .transpose()?
-                .unwrap_or(Value::Null);
+            evidence["initial_error"] = old_error.clone();
             if r.verb == "observed" {
                 None
             } else {
@@ -171,7 +242,9 @@ impl Transaction {
                 } else {
                     ("the auction order is absent", None)
                 };
-                Some(
+                Some(if expired {
+                    old_error.to_string()
+                } else {
                     crate::wire::Error::new(
                         "provider",
                         message,
@@ -179,8 +252,8 @@ impl Transaction {
                         json!({"accepted":accepted}),
                     )
                     .0
-                    .to_string(),
-                )
+                    .to_string()
+                })
             }
         } else {
             None
@@ -189,7 +262,7 @@ impl Transaction {
         self.rows(
             "UPDATE provisiond.operations SET status=$3,resolution=$4,resolved_by=$5,
              resolution_evidence=$6::text::jsonb,resolved_at=transaction_timestamp(),
-             result=$7::text::jsonb,error=CASE WHEN $8 THEN $9::text::jsonb ELSE error END,
+             result=$7::text::jsonb,installation_request=NULL,installation_pins=NULL,error=CASE WHEN $8 THEN $9::text::jsonb ELSE error END,
              revision=revision+1,updated_at=clock_timestamp()
              WHERE id=$1::text::uuid AND tenant_id=$2 RETURNING id",
             &[
