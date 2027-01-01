@@ -227,10 +227,50 @@ impl Engine {
             )
             .await?;
         let observed_at = chrono::Utc::now();
-        if result["gone"] == true {
+        let outcome = delete_outcome(descriptor, result, observed_at)?;
+        if matches!(outcome, Outcome::DeleteGone { .. }) {
             self.test_hold("hold-gone-write", &c.id).await?;
-            return Ok(Some(Outcome::DeleteGone { observed_at }));
         }
-        Err(Error::new("provider","delete outcome requires non-mutating evidence",false,json!({"accepted":if result["accepted"]==true{json!(true)}else{Value::Null},"attempted":"delete_machine"})).into())
+        Ok(Some(outcome))
+    }
+}
+
+fn delete_outcome(
+    descriptor: &Value,
+    result: Value,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> std::result::Result<Outcome, Error> {
+    if result["effective_cancellation_date"].is_string() {
+        if descriptor["kind"] == crate::terms::ROBOT {
+            return Ok(Outcome::DeleteScheduled {
+                gone: result["gone"] == true,
+                dates: result,
+                observed_at,
+            });
+        }
+    } else if result["gone"] == true {
+        return Ok(Outcome::DeleteGone { observed_at });
+    }
+    Err(Error::new(
+        "provider",
+        "delete outcome requires non-mutating evidence",
+        false,
+        json!({"accepted":if result["accepted"]==true{json!(true)}else{Value::Null},"attempted":"delete_machine"}),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prv13_only_robot_can_settle_a_dated_delete() {
+        let reply = json!({"accepted":true,"gone":true,"effective_cancellation_date":"2026-12-01T00:00:00Z"});
+        let at = chrono::Utc::now();
+        assert!(delete_outcome(&json!({"kind":"local_simulator"}), reply.clone(), at).is_err());
+        assert!(matches!(
+            delete_outcome(&json!({"kind":crate::terms::ROBOT}), reply, at),
+            Ok(Outcome::DeleteScheduled { gone: true, .. })
+        ));
     }
 }

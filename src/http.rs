@@ -506,7 +506,7 @@ async fn public_exchange(
     }
     let mut seen = Seen::default();
     let reply = head.as_slice().chain(stream);
-    let body = read_provider_reply_observing(reply, false, &mut seen, None).await?;
+    let body = read_provider_reply_observing(reply, ReplyMode::Status, &mut seen, None).await?;
     Ok(PublicReply {
         // That reader gives no status for a 404 (PRV-12).
         status: seen.status.unwrap_or(404),
@@ -604,13 +604,51 @@ pub(crate) async fn call_provider(
     confirms_absence: bool,
     on_accepted: StatusObserver<'_>,
 ) -> ProviderReply {
+    let mode = if confirms_absence {
+        ReplyMode::Absence
+    } else {
+        ReplyMode::Status
+    };
+    provider_exchange(endpoint, request, deadline, mode, on_accepted).await
+}
+
+pub(crate) async fn call_provider_json_errors(
+    endpoint: &Endpoint,
+    request: &Request,
+    deadline: Instant,
+    on_accepted: StatusObserver<'_>,
+) -> ProviderReply {
+    provider_exchange(
+        endpoint,
+        request,
+        deadline,
+        ReplyMode::JsonErrors,
+        on_accepted,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyMode {
+    Status,
+    Absence,
+    JsonErrors,
+}
+
+async fn provider_exchange(
+    endpoint: &Endpoint,
+    request: &Request,
+    deadline: Instant,
+    mode: ReplyMode,
+    on_accepted: StatusObserver<'_>,
+) -> ProviderReply {
     let mut seen = Seen::default();
     let mut sent = false;
     let body = tokio::time::timeout_at(deadline, async {
         check_deadline(deadline)?;
         // VM absence and hosted requests use HTTP/1.1. Keep HTTP/1.0 for
         // other plaintext requests to avoid chunking on the local stack.
-        let version = if confirms_absence || endpoint.is_https() {
+        let version = if mode != ReplyMode::Status || endpoint.is_https() {
             "HTTP/1.1"
         } else {
             "HTTP/1.0"
@@ -627,7 +665,7 @@ pub(crate) async fn call_provider(
                     stream,
                     [head.as_bytes(), &request.body],
                     deadline,
-                    confirms_absence,
+                    mode,
                     &mut sent,
                     &mut seen,
                     on_accepted,
@@ -652,7 +690,7 @@ pub(crate) async fn call_provider(
                         stream,
                         [head.as_bytes(), &request.body],
                         deadline,
-                        confirms_absence,
+                        mode,
                         &mut sent,
                         &mut seen,
                         on_accepted,
@@ -684,7 +722,7 @@ async fn exchange(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     buffers: [&[u8]; 2],
     deadline: Instant,
-    confirms_absence: bool,
+    mode: ReplyMode,
     sent: &mut bool,
     seen: &mut Seen,
     on_accepted: StatusObserver<'_>,
@@ -712,7 +750,7 @@ async fn exchange(
         Pin::new(&mut stream).poll_flush(cx)
     })
     .await?;
-    read_provider_reply_observing(stream, confirms_absence, seen, on_accepted).await
+    read_provider_reply_observing(stream, mode, seen, on_accepted).await
 }
 
 const MAX_HEADERS: u64 = 16_384;
@@ -745,14 +783,19 @@ async fn read_provider_reply(
     status: &mut Option<u16>,
 ) -> std::io::Result<Vec<u8>> {
     let mut seen = Seen::default();
-    let reply = read_provider_reply_observing(stream, confirms_absence, &mut seen, None).await;
+    let mode = if confirms_absence {
+        ReplyMode::Absence
+    } else {
+        ReplyMode::Status
+    };
+    let reply = read_provider_reply_observing(stream, mode, &mut seen, None).await;
     *status = seen.status;
     reply
 }
 
 async fn read_provider_reply_observing(
     stream: impl AsyncRead + Unpin,
-    confirms_absence: bool,
+    mode: ReplyMode,
     seen: &mut Seen,
     on_accepted: StatusObserver<'_>,
 ) -> std::io::Result<Vec<u8>> {
@@ -783,7 +826,7 @@ async fn read_provider_reply_observing(
         {
             accepted();
         }
-    } else if confirms_absence {
+    } else if mode != ReplyMode::Status {
         // PRV-12: require the status separator and reject controls in the reason phrase.
         let reason = parts.next().ok_or_else(invalid)?;
         if !is_http11
@@ -794,7 +837,10 @@ async fn read_provider_reply_observing(
             return Err(invalid());
         }
     }
-    if code != 404 && !(200..300).contains(&code) {
+    if code != 404
+        && !(200..300).contains(&code)
+        && !(mode == ReplyMode::JsonErrors && matches!(code, 403 | 409 | 412))
+    {
         // PRV-7: an HTTP error needs only the status. Discard all provider text.
         return Ok(Vec::new());
     }
@@ -856,7 +902,9 @@ async fn read_provider_reply_observing(
         // PRV-12: the last chunk ends the reply as surely as a length does.
         if code == 404 {
             seen.status = Some(code);
-            body.clear();
+            if mode != ReplyMode::JsonErrors {
+                body.clear();
+            }
         }
         return Ok(body);
     }
@@ -876,7 +924,9 @@ async fn read_provider_reply_observing(
     // PRV-12: a 404 can prove the resource gone only with complete framing.
     if code == 404 {
         seen.status = Some(code);
-        body.clear();
+        if mode != ReplyMode::JsonErrors {
+            body.clear();
+        }
     }
     Ok(body)
 }

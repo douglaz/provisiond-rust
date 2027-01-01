@@ -2,7 +2,7 @@
 use super::serialize;
 use crate::{
     pricing,
-    store::{PgInstant, Transaction},
+    store::{PgInstant, Transaction, parse_pg_time},
 };
 use anyhow::{Context, Result, ensure};
 use provisiond_guard_ffi::BigNat;
@@ -11,19 +11,24 @@ use serde_json::Value;
 impl Transaction {
     /// PRV-13e: the machines whose stored date is older than `oldest_ms`, or that have none, and
     /// that a derivation can answer for now. A pay-first or scheduled end is a date of its own.
-    pub(crate) async fn due_runways(&mut self, oldest_ms: i64) -> Result<Vec<(String, String)>> {
+    pub(crate) async fn due_runways(
+        &mut self,
+        oldest_ms: i64,
+        scheduled_kind: &str,
+    ) -> Result<Vec<(String, String)>> {
         let rows = self
             .rows(
                 "SELECT m.id::text,m.tenant_id FROM provisiond.machines m
                  JOIN provisiond.provider_accounts p ON p.account=m.provider_account
                  JOIN provisiond.current_rates r ON r.currency=m.native_terms->'offer'->>'currency' AND r.available
                  WHERE m.meter_stopped_at IS NULL AND NOT m.meter_quarantined
-                   AND m.effective_cancellation_date IS NULL
+                   AND (m.effective_cancellation_date IS NULL OR (p.descriptor->>'kind'=$2
+                        AND m.state='cancellation_scheduled' AND m.effective_cancellation_date>transaction_timestamp()))
                    AND p.descriptor->>'kind' IS DISTINCT FROM 'lnvps'
                    AND NOT provisiond.in_runway_grace(m.id)
                    AND COALESCE(m.runway_derived_at<=transaction_timestamp()-$1::bigint*interval '1 millisecond',true)
                  ORDER BY m.runway_derived_at NULLS FIRST,m.id",
-                &[&oldest_ms],
+                &[&oldest_ms, &scheduled_kind],
             )
             .await?;
         Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
@@ -39,7 +44,9 @@ impl Transaction {
         if !self
             .rows(
                 "SELECT id FROM provisiond.machines WHERE id=$1::text::uuid
-                   AND meter_stopped_at IS NULL AND effective_cancellation_date IS NULL
+                   AND meter_stopped_at IS NULL
+                   AND (effective_cancellation_date IS NULL OR (state='cancellation_scheduled'
+                        AND effective_cancellation_date>transaction_timestamp()))
                    AND NOT provisiond.in_runway_grace(id)",
                 &[&machine],
             )
@@ -50,9 +57,48 @@ impl Transaction {
         }
         Ok(())
     }
+    /// LDG-33/PRV-13c: the permitted-from instant is separate from its priced
+    /// local day end. Price the later cancellation obligation and keep it out
+    /// of spendable runway without increasing the customer's commitment.
+    pub async fn protected_runway_price(
+        &mut self,
+        machine: &str,
+        offer: &Value,
+        descriptor: &Value,
+        rate: &Value,
+    ) -> Result<pricing::RunwayPrice> {
+        let mut price = pricing::runway_price(offer, descriptor, rate)?;
+        let Some(zone) = descriptor["cancellation_date_zone"].as_str() else {
+            return Ok(price);
+        };
+        let rows = self.rows("WITH dates AS (SELECT
+                (COALESCE(earliest_cancellation_date,declared_cancellation_bound) AT TIME ZONE $2::text)::date AS permitted,
+                (transaction_timestamp() AT TIME ZONE $2::text)::date AS today,effective_cancellation_date AS effective
+            FROM provisiond.machines WHERE id=$1::text::uuid)
+            SELECT GREATEST(0,ceil(extract(epoch FROM (GREATEST(effective,
+                CASE WHEN permitted>today THEN (permitted+1)::timestamp AT TIME ZONE $2::text END)
+                -transaction_timestamp()))))::bigint FROM dates", &[&machine,&zone]).await?;
+        let seconds: i64 = rows
+            .first()
+            .context("cancellation exposure machine")?
+            .get(0);
+        if seconds > 0 {
+            let added = price
+                .extension_sats(seconds, false)
+                .unwrap_or(crate::wire::SAFE_INTEGER);
+            price.wind_sats = price
+                .wind_sats
+                .saturating_add(added)
+                .min(crate::wire::SAFE_INTEGER);
+        }
+        Ok(price)
+    }
+
     /// LDG-33/65/72: quarantine or no rate leaves the stored date unchanged, never a stale reprice.
     pub async fn derive_runway(&mut self, machine: &str) -> Result<Option<bool>> {
-        let rows=self.rows("SELECT m.native_terms::text,m.provider_account FROM provisiond.machines m JOIN provisiond.provider_accounts p ON p.account=m.provider_account WHERE m.id=$1::text::uuid AND m.native_terms IS NOT NULL AND NOT m.meter_quarantined",&[&machine]).await?;
+        let rows=self.rows("SELECT m.native_terms::text,m.provider_account,m.effective_cancellation_date IS NOT NULL
+            FROM provisiond.machines m WHERE m.id=$1::text::uuid AND m.native_terms IS NOT NULL AND NOT m.meter_quarantined",
+            &[&machine]).await?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
@@ -75,7 +121,14 @@ impl Transaction {
             return Ok(None);
         };
         let rate = serde_json::from_str(&rate.get::<_, String>(0))?;
-        let price = pricing::runway_price(&terms["offer"], &descriptor, &rate)?;
+        if descriptor["cancellation_date_zone"].is_string() && row.get::<_, bool>(2) {
+            self.fund_scheduled_cancellation(machine, &terms, &descriptor, &rate)
+                .await?;
+            return Ok(None);
+        }
+        let price = self
+            .protected_runway_price(machine, &terms["offer"], &descriptor, &rate)
+            .await?;
         // LDG-33, LDG-16, OPS-41, ADR-0033: derive runway_until and abort_date via the compiled
         // Lean guard inside the advisory-locked transaction using exact transaction_timestamp().
         let runway_row = self
@@ -110,6 +163,99 @@ impl Transaction {
             .await?;
         ensure!(updated.len() == 1, "machine missing during runway update");
         Ok(Some(funded))
+    }
+
+    /// LDG-62/63: both reservation growth paths use the tenant's existing commitment.
+    pub async fn reserve_runway(
+        &mut self,
+        tenant: &str,
+        machine: &str,
+        commitment: Option<&str>,
+        sats: i64,
+    ) -> Result<()> {
+        if let Some(commitment) = commitment {
+            self.rows(
+                "UPDATE provisiond.commitments SET reserved_sats=reserved_sats+$2,version=version+1
+                WHERE id=$1::text::uuid AND state='open' RETURNING id",
+                &[&commitment, &sats],
+            )
+            .await?;
+        } else {
+            self.rows(
+                "INSERT INTO provisiond.commitments(tenant_id,machine_id,reserved_sats,state)
+                VALUES($1,$2::text::uuid,$3,'open') RETURNING id",
+                &[&tenant, &machine, &sats],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// LDG-63: price the unmetered tail under the tenant lock and grow the commitment only
+    /// from available balance. A forward shortfall is kept separately from incurred meter clamps.
+    async fn fund_scheduled_cancellation(
+        &mut self,
+        machine: &str,
+        terms: &Value,
+        descriptor: &Value,
+        rate: &Value,
+    ) -> Result<()> {
+        let rows = self.rows("SELECT m.tenant_id,c.id::text,COALESCE(c.reserved_sats,0),
+                COALESCE((SELECT max(high_water_mark) FROM provisiond.meter_totals
+                    WHERE subject_kind='machine' AND subject_id=m.id),m.meter_seed_at,transaction_timestamp())::text,
+                m.effective_cancellation_date::text
+            FROM provisiond.machines m LEFT JOIN provisiond.commitments c ON c.machine_id=m.id AND c.state='open'
+            WHERE m.id=$1::text::uuid AND m.state='cancellation_scheduled' AND m.meter_stopped_at IS NULL
+                AND m.effective_cancellation_date>transaction_timestamp()", &[&machine]).await?;
+        let Some(row) = rows.first() else {
+            return Ok(());
+        };
+        let start = parse_pg_time(row.get(3))?;
+        let end = parse_pg_time(row.get(4))?;
+        let micros = (end - start)
+            .num_microseconds()
+            .context("scheduled cancellation span")?
+            .max(0);
+        let (num, den) = pricing::customer_rate(&terms["offer"], descriptor, rate)?;
+        let num = num
+            .mul(&BigNat::from_u64(u64::try_from(micros)?))
+            .to_decimal();
+        let den = den.mul(&BigNat::from_u64(1_000_000)).to_decimal();
+        let (native_num, native_den) = pricing::native_usage(terms, start, end)?;
+        let tenant = row.get::<_, &str>(0);
+        let (_, available) = super::balance(self, tenant).await?;
+        // Use the meter's wide rate. A provider can accept a date even if the current rate
+        // cannot fit in the machine's stored runway fraction.
+        let coverage = self.rows("WITH exposure AS (
+                SELECT div($1::text::numeric+$2::text::numeric-1,$2::text::numeric) AS required,
+                    $3::bigint AS reserved,$4::bigint AS available
+            ), shortfall AS (
+                SELECT required,LEAST(GREATEST(required-reserved,0),available)::bigint AS top_up,
+                    GREATEST(required-reserved-available,0) AS missing FROM exposure
+            )
+            SELECT top_up,CASE WHEN missing>0 THEN
+                div($5::text::numeric*missing+$6::text::numeric*required-1,$6::text::numeric*required)::text
+                ELSE '0' END FROM shortfall",
+            &[&num,&den,&row.get::<_,i64>(2),&available,&native_num.to_string(),&native_den.to_string()]).await?;
+        let top_up = coverage[0].get::<_, i64>(0);
+        if top_up > 0 {
+            self.reserve_runway(tenant, machine, row.get(1), top_up)
+                .await?;
+        }
+        let native = coverage[0].get::<_, &str>(1).parse()?;
+        self.meter_deficiency(
+            machine,
+            "exception_branch",
+            native,
+            None,
+            &format!("exception_branch:{machine}"),
+            None,
+        )
+        .await?;
+        // Keep the accepted date and runnable runway intact. The runway trigger stamps the pass.
+        self.rows("UPDATE provisiond.machines SET runway_until=runway_until WHERE id=$1::text::uuid RETURNING id",
+            &[&machine]).await?;
+        Ok(())
     }
 }
 

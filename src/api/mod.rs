@@ -205,19 +205,22 @@ impl State {
                 )
                 .into());
             }
-            // A burst of distinct sources must not close admission to a new caller.
+            // A burst of distinct sources must not close admission to a new caller, nor end the
+            // pause of a source that used up its allowance while another can make room.
             let oldest = rates
                 .iter()
-                .min_by_key(|(_, (start, _))| *start)
+                .min_by_key(|(_, (start, left))| (*left == 0, *start))
                 .map(|(key, _)| key.clone())
                 .expect("full source rates");
             rates.remove(&oldest);
         }
-        let entry = rates.entry(key).or_insert((Instant::now(), 0));
-        if entry.1 >= self.p.pacing(source, write) {
+        let entry = rates
+            .entry(key)
+            .or_insert((Instant::now(), self.p.pacing(source, write)));
+        if entry.1 <= 0 {
             return Err(Error::new("rate_limited","request pacing",true,json!({"retry_after_ms":(interval-entry.0.elapsed().min(interval)).as_millis().max(1) as u64})).into());
         }
-        entry.1 += 1;
+        entry.1 -= 1;
         Ok(())
     }
     async fn authenticate(&self, r: &Request) -> Result<Value> {
@@ -963,8 +966,7 @@ impl State {
         }
         // D-152: under the same row lock, and before any money is set aside.
         tx.room_for(account, None, &o).await?;
-        let declared =
-            pricing::cancellation_date(&o, descriptor)?.map(|date| format!("{date}T00:00:00Z"));
+        let declared = pricing::cancellation_bound_stamp(&o, descriptor)?;
         let request = CreateRequest {
             tenant: tenant.into(),
             scope_kind: "tenant".into(),
@@ -2078,20 +2080,22 @@ mod reply_tests {
     #[tokio::test]
     async fn a_full_source_table_does_not_close_customer_admission() {
         let mut process = Process::new(Arc::new(|_| {}));
-        let (first, second, entries, tenant) = {
+        let (first, second, entries, paused, tenant) = {
             let state = state(&process).unwrap();
             let mut sources = state.source_rates.lock().unwrap();
             let now = Instant::now();
             sources.extend((0..4096u128).map(|n| {
                 let ip = std::net::Ipv6Addr::from(n << 64).into();
-                ((ip, false), (now, 1))
+                ((ip, false), (now, i64::from(n != 0)))
             }));
             drop(sources);
             let caller = std::net::Ipv6Addr::from(4096u128 << 64).into();
             let first = state.source_rate(caller, false, false);
             let second = state.source_rate(caller, false, false);
             let entries = state.source_rates.lock().unwrap().len();
-            (first, second, entries, state.rate("tenant", false))
+            let paused = std::net::Ipv6Addr::from(0).into();
+            let paused = state.source_rate(paused, false, false);
+            (first, second, entries, paused, state.rate("tenant", false))
         };
         Arc::get_mut(&mut process)
             .unwrap()
@@ -2101,6 +2105,7 @@ mod reply_tests {
         assert!(first.is_ok(), "full source table refused a new caller");
         assert!(second.is_err());
         assert_eq!(entries, 4096);
+        assert!(paused.is_err(), "a burst ended the pause of a source");
         assert!(tenant.is_ok());
     }
 

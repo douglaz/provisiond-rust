@@ -28,18 +28,21 @@ impl Credential {
     /// One admitted request and what its reply says about the credential.
     async fn exchange(
         &self,
+        driver: &provider::Driver,
         call: impl Future<Output = std::result::Result<Value, Error>>,
     ) -> Sent {
         let dispatched = (Instant::now(), chrono::Utc::now());
         let result = call.await;
-        let mut refusal = false;
-        match &result {
-            Ok(_) => self.accepted.store(true, Ordering::Release),
-            Err(error) if error.0["kind"] == "authentication" && !provider::was_not_sent(error) => {
-                refusal = !self.refused.swap(true, Ordering::AcqRel);
+        let refusal = driver.auth_refused()
+            || matches!(&result, Err(error) if error.0["kind"] == "authentication" && !provider::was_not_sent(error));
+        let refusal = if refusal {
+            !self.refused.swap(true, Ordering::AcqRel)
+        } else {
+            if result.is_ok() {
+                self.accepted.store(true, Ordering::Release);
             }
-            Err(_) => (),
-        }
+            false
+        };
         Sent {
             result,
             dispatched,
@@ -137,11 +140,12 @@ impl Engine {
                 return Ok((Err(prevented), None));
             }
         };
+        let body = self.provider_day(component, descriptor, path, body).await?;
         let read = read_before(timing.deadline, async {
             // Boxed: every wrapper up to the dispatch task would otherwise hold its own copy of the
             // driver's large state.
-            let call = Box::pin(driver.call(component, descriptor, path, body));
-            Ok(credential.exchange(call).await)
+            let call = Box::pin(driver.call(component, descriptor, path, &body));
+            Ok(credential.exchange(driver, call).await)
         });
         let sent = if let Some(execution) = timing.execution {
             provider_io(execution, async { Ok(read.await) }).await?
@@ -160,6 +164,8 @@ impl Engine {
         if let Err(error) = &sent.result {
             trace_prevented(component, account, path, error);
         }
+        self.retain_order_closure(component, descriptor, driver)
+            .await?;
         Ok((sent.result, Some(sent.dispatched)))
     }
     /// PRV-41/OPS-12: store checks and the stop's record surround one external permit. Neither a
@@ -184,6 +190,18 @@ impl Engine {
         };
         let (account, descriptor, driver, credential, turn) =
             admission.await.map_err(mutation_not_sent)?;
+        let authority =
+            if descriptor["kind"] == crate::terms::ROBOT && matches!(path, "/order" | "/delete") {
+                Box::pin(self.robot_authority(c, component, execution, account, path))
+                    .await
+                    .map_err(mutation_not_sent)?
+            } else {
+                None
+            };
+        let body = self
+            .provider_day(component, descriptor, path, body)
+            .await
+            .map_err(mutation_not_sent)?;
         let permit = || {
             let workers = self.workers.lock().expect("workers");
             let w = workers.get(&c.id).context("mutation worker")?;
@@ -218,8 +236,14 @@ impl Engine {
                             json!({"event":"provider_mutation_2xx","operation":c.id,"path":path}),
                         );
                     };
-                    Box::pin(driver.call_entered_observing(descriptor, path, body, Some(&observed)))
-                        .await
+                    Box::pin(driver.call_entered_observing(
+                        descriptor,
+                        path,
+                        &body,
+                        authority.as_ref(),
+                        Some(&observed),
+                    ))
+                    .await
                 }
                 Err(error) => {
                     unpermitted = Some(error);
@@ -227,7 +251,10 @@ impl Engine {
                 }
             }
         };
-        let sent = provider_io(execution, async { Ok(credential.exchange(call).await) }).await;
+        let sent = provider_io(execution, async {
+            Ok(credential.exchange(driver, call).await)
+        })
+        .await;
         drop(turn);
         if let Some(error) = unpermitted {
             return Err(mutation_not_sent(error));
@@ -266,7 +293,115 @@ impl Engine {
             self.record_refusal(component, credential, account, path)
                 .await?;
         }
+        self.retain_order_closure(component, descriptor, driver)
+            .await?;
         Ok(sent.result?)
+    }
+
+    async fn provider_day<'a>(
+        &self,
+        component: &Component,
+        descriptor: &Value,
+        path: &str,
+        body: &'a Value,
+    ) -> Result<std::borrow::Cow<'a, Value>> {
+        if descriptor["kind"] != crate::terms::ROBOT
+            || !matches!(path, "/offers" | "/order" | "/delete")
+        {
+            return Ok(std::borrow::Cow::Borrowed(body));
+        }
+        let mut body = body.clone();
+        // Periodic components have a reserved transaction checkout. They
+        // cannot use the worker's autocommit read pool.
+        body["offer_day"] = self
+            .transaction(component, |tx| {
+                Box::pin(async move {
+                    let rows = tx.rows(
+                    "SELECT to_char(clock_timestamp() AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD')",
+                    &[],
+                ).await?;
+                    Ok(json!(rows[0].get::<_, &str>(0)))
+                })
+            })
+            .await?;
+        Ok(std::borrow::Cow::Owned(body))
+    }
+
+    /// PRV-13/26/42: use provider identities earned by a fingerprint match.
+    /// A manually observed machine does not have a stored Robot fingerprint.
+    async fn robot_authority(
+        &self,
+        c: &Claim,
+        component: &Component,
+        execution: &Execution,
+        account: &str,
+        path: &str,
+    ) -> Result<Option<provider::MutationAuthority>> {
+        let row = self.preflight_value(c, component, execution, "store_provider_identity",
+            "SELECT COALESCE((SELECT jsonb_build_object(
+                'delete',CASE WHEN o.kind='delete' AND o.write_started_at IS NOT NULL THEN
+                    (SELECT m.external_id FROM provisiond.machines m WHERE m.id=o.machine_id
+                     AND m.provider_account=o.provider_account AND m.correlator_kind='ssh_key_fingerprint'
+                     AND m.meter_stopped_at IS NULL) END,
+                'fingerprint',CASE WHEN o.kind='create' AND o.about_to_order_at IS NOT NULL
+                    AND o.correlator_kind='ssh_key_fingerprint' THEN o.correlator_value END,
+                'offer',o.request_summary#>'{offer,accepted_terms,offer}',
+                'servers',CASE WHEN o.kind='create' THEN
+                    (SELECT COALESCE(jsonb_agg(m.external_id),'[]') FROM provisiond.machines m
+                     WHERE m.provider_account=o.provider_account AND m.correlator_kind='ssh_key_fingerprint'
+                     AND m.meter_stopped_at IS NULL) ELSE '[]' END)
+              FROM provisiond.operations o WHERE o.id=$1::text::uuid AND o.claim_number=$2
+                  AND o.provider_account=$3 AND o.status='running'),'null')::text",
+            &[&c.id,&c.number,&account],
+        ).await?;
+        if row.is_null() {
+            return Ok(None);
+        }
+        let parse = |s: &Value| s.as_str().and_then(|s| crate::terms::decimal_id(s).ok());
+        Ok(Some(provider::MutationAuthority {
+            delete: (path == "/delete").then(|| parse(&row["delete"])).flatten(),
+            fingerprint: row["fingerprint"].as_str().map(str::to_owned),
+            offer: row["offer"].clone(),
+            servers: row["servers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(parse)
+                .collect(),
+        }))
+    }
+
+    /// PRV-40: a provider-reported closure survives the worker and the process.
+    /// A throttle absorbed during read-back is also retained here.
+    async fn retain_order_closure(
+        &self,
+        component: &Component,
+        descriptor: &Value,
+        driver: &provider::Driver,
+    ) -> Result<()> {
+        let until = driver.order_closed_until();
+        if until <= chrono::Utc::now().timestamp_millis() {
+            return Ok(());
+        }
+        let account = descriptor["account"]
+            .as_str()
+            .context("provider account")?
+            .to_owned();
+        let channel = descriptor["channel"]
+            .as_str()
+            .context("provider channel")?
+            .to_owned();
+        self.transaction(component, move |tx| {
+            let (account, channel) = (account.clone(), channel.clone());
+            Box::pin(async move {
+                tx.rows("INSERT INTO provisiond.channel_closures(provider_account,channel,closed_until)
+                    VALUES($1,$2,to_timestamp($3::bigint::numeric/1000))
+                    ON CONFLICT (provider_account,channel) DO UPDATE SET closed_until=EXCLUDED.closed_until
+                    WHERE provisiond.channel_closures.closed_until<EXCLUDED.closed_until",
+                    &[&account,&channel,&until]).await?;
+                Ok(())
+            })
+        }).await
     }
     /// PRV-41: the decision to send. Until the provider accepts the credential one request at a
     /// time is outstanding on it, so a request first waits its turn, which the worker's stop or the

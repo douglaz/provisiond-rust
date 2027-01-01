@@ -119,8 +119,10 @@ pub fn engine_descriptor(account: &str, config: &Value) -> Result<Value> {
     let mut descriptor = config.clone();
     ensure!(
         config["kind"] == "lnvps"
-            || matches!(config["kind"].as_str(), Some("local_simulator" | HETZNER))
-                && !pricing::pay_first(config),
+            || matches!(
+                config["kind"].as_str(),
+                Some("local_simulator" | HETZNER | ROBOT)
+            ) && !pricing::pay_first(config),
         "unsupported provider account kind"
     );
     if config["kind"] == "lnvps" {
@@ -171,8 +173,12 @@ pub fn engine_descriptor(account: &str, config: &Value) -> Result<Value> {
                 "currency": currency,
             }))?,
         );
-    } else if config["kind"] == HETZNER {
-        let declared = hetzner_declaration(account, config)?;
+    } else if matches!(config["kind"].as_str(), Some(HETZNER | ROBOT)) {
+        let declared = if config["kind"] == ROBOT {
+            robot_declaration(account, config)?
+        } else {
+            hetzner_declaration(account, config)?
+        };
         descriptor
             .as_object_mut()
             .context("Hetzner account configuration")?
@@ -183,6 +189,16 @@ pub fn engine_descriptor(account: &str, config: &Value) -> Result<Value> {
         // DOM-16: a simulator configuration lists the capabilities it supports.
         // The effective descriptor exposes ordering only while the account has opted in.
         capabilities.retain(|capability| capability != "provision_virtual");
+    }
+    if config["kind"] != ROBOT {
+        ensure!(
+            descriptor["correlator"] != "per_order_key",
+            "unsupported correlator"
+        );
+        descriptor
+            .as_object_mut()
+            .context("descriptor fields")?
+            .remove("cancellation_date_zone");
     }
     pricing::validate_descriptor(&descriptor)?;
     // PRV-44, DOM-15: project the validated deployment inputs into the same
@@ -239,6 +255,7 @@ pub fn decimal_id(id: &str) -> Result<u64, wire::Error> {
 }
 
 pub const HETZNER: &str = "hetzner_cloud";
+pub const ROBOT: &str = "hetzner_robot";
 /// Published limit of a server's `user_data` (read 2026-12-29).
 const HETZNER_USER_DATA: usize = 32 * 1024;
 
@@ -288,7 +305,7 @@ pub struct Caps {
 
 /// D-152: both caps, which a Hetzner account must state. Zero is a cap too: it sells nothing.
 pub fn caps(config: &Value) -> Result<Option<Caps>> {
-    if config["kind"] != HETZNER {
+    if !matches!(config["kind"].as_str(), Some(HETZNER | ROBOT)) {
         return Ok(None);
     }
     let cap = |name: &str| {
@@ -307,6 +324,10 @@ pub fn caps(config: &Value) -> Result<Option<Caps>> {
 /// deleted at once.
 pub fn grace_seconds(config: &Value) -> Result<Option<i64>> {
     let stated = &config["grace_seconds"];
+    ensure!(
+        config["kind"] != ROBOT || config.get("grace_seconds").is_none(),
+        "Robot does not support grace_seconds"
+    );
     if config["kind"] != HETZNER || stated.is_null() {
         return Ok(None);
     }
@@ -377,6 +398,78 @@ fn hetzner_declaration(account: &str, config: &Value) -> Result<Map<String, Valu
         // PRV-31: an hourly server has no minimum term, so any day will do.
         "cancellation_bound": "2000-01-01",
         "traffic_stop": true,
+        "max_user_data_bytes": HETZNER_USER_DATA,
+    }))?)
+}
+
+/// PRV-32/34/38/40/42/44: only the auction market is reachable.
+fn robot_declaration(account: &str, config: &Value) -> Result<Map<String, Value>> {
+    caps(config)?;
+    grace_seconds(config)?;
+    let allow_orders = config
+        .get("allow_orders")
+        .map_or(Some(false), Value::as_bool)
+        .context("Robot allow_orders must be boolean")?;
+    ensure!(
+        !allow_orders || cfg!(feature = "store-test-hooks"),
+        "Robot ordering requires operating system installation, which is missing"
+    );
+    let positive = |name: &str, max: u64| -> Result<u64> {
+        config[name]
+            .as_u64()
+            .filter(|n| (1..=max).contains(n))
+            .with_context(|| format!("invalid Robot {name}"))
+    };
+    positive("min_memory_gb", i32::MAX as u64)?;
+    positive("max_offer_month_cents", 100_000_000)?;
+    positive("max_offers", i32::MAX as u64)?;
+    positive("delivery_alarm_seconds", i32::MAX as u64)?;
+    ensure!(
+        config["image"] == "ubuntu-24.04",
+        "Robot image must be ubuntu-24.04"
+    );
+    ensure!(
+        config["currency"] == "EUR"
+            && matches!(config["price_basis"].as_str(), Some("net" | "gross")),
+        "Robot auction prices are in EUR and require price_basis net or gross"
+    );
+    ensure!(
+        config["project_marker"]
+            .as_str()
+            .is_some_and(|name| valid_offer_name(name)
+                && name.len() <= 63
+                && uuid::Uuid::parse_str(name).is_err()),
+        "Robot requires a project_marker key name"
+    );
+    ensure!(
+        config.get("untouchable").is_none_or(|v| v
+            .as_array()
+            .is_some_and(|a| a.iter().all(|n| n.as_u64().is_some_and(|n| n > 0)))),
+        "Robot untouchable must list positive server numbers"
+    );
+    let mut capabilities = vec!["list_offers", "delete_machine"];
+    if allow_orders {
+        capabilities.push("provision_bare_metal");
+    }
+    Ok(serde_json::from_value(json!({
+        "account": account,
+        "allow_orders": allow_orders,
+        "capabilities": capabilities,
+        "channel": "server_market",
+        "channels": ["server_market"],
+        "provider_payment": "invoiced_later",
+        "correlator": "per_order_key",
+        "offer_is_resource": true,
+        "order_budget": {"limit": 20, "per_seconds": 86400},
+        "temporary_keys": true,
+        "key_identity": "fingerprint",
+        "stop_cost": true,
+        "delete_shape": "scheduled_cancellation",
+        "cancellation_date_zone": "Europe/Berlin",
+        "cancellation_bound": null,
+        "surviving_attachments": [{"kind":"additional_ip","cleanup":"api"},
+                                  {"kind":"subnet","cleanup":"api"}],
+        "traffic_stop": false,
         "max_user_data_bytes": HETZNER_USER_DATA,
     }))?)
 }
@@ -603,7 +696,13 @@ pub fn sellable_at(o: &Value, d: &Value, today: chrono::NaiveDate) -> bool {
         && pricing::has(d, "delete_machine")
         && o["attachments"].as_array().is_some_and(|a| a.is_empty())
         && o["sellable"] == true
-        && pricing::cancellation_date(o, d).is_ok_and(|date| date.is_some_and(|date| date <= today))
+        && pricing::cancellation_date(o, d).is_ok_and(|date| {
+            date.is_some_and(|date| {
+                // The auction's offer date is read in Berlin, which can be a
+                // civil day ahead of UTC. The driver stamps the current day.
+                date <= today || d["kind"] == ROBOT && today.succ_opt() == Some(date)
+            })
+        })
 }
 
 pub fn lnvps_currency(descriptor: &Value) -> Option<&str> {

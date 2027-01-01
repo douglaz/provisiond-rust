@@ -216,6 +216,17 @@ pub fn cancellation_date(offer: &Value, descriptor: &Value) -> Result<Option<chr
     Ok(date(declared)?.max(date(&offer["cancellation_bound"])?))
 }
 
+/// PRV-13c: the permitted-from bound begins at midnight in the date's zone.
+pub fn cancellation_bound_stamp(offer: &Value, descriptor: &Value) -> Result<Option<String>> {
+    Ok(cancellation_date(offer, descriptor)?.map(|date| {
+        if let Some(zone) = descriptor["cancellation_date_zone"].as_str() {
+            format!("{date} 00:00:00 {zone}")
+        } else {
+            format!("{date}T00:00:00Z")
+        }
+    }))
+}
+
 /// PRV-44: the order channel that is paid before the machine exists.
 pub fn pay_first(descriptor: &Value) -> bool {
     descriptor["provider_payment"] == "pay_first"
@@ -853,11 +864,14 @@ pub(crate) fn native_coverage_shortfall(
 /// PRV-44/OVR-19: explicit simulator ordering channels and immediate destruction.
 pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
     ensure!(
-        d["delete_shape"] == "immediate_destroy"
+        (d["delete_shape"] == "immediate_destroy"
             && d["surviving_attachments"]
                 .as_array()
-                .is_some_and(|a| a.is_empty()),
-        "local deletion requires an explicit no-survivor immediate-destroy declaration"
+                .is_some_and(|a| a.is_empty()))
+            || (d["correlator"] == "per_order_key"
+                && d["delete_shape"] == "scheduled_cancellation"
+                && d["surviving_attachments"].is_array()),
+        "unsupported provider deletion declaration"
     );
     ensure!(
         d["negative_seconds"]
@@ -878,8 +892,10 @@ pub(crate) fn validate_descriptor(d: &Value) -> Result<()> {
         "unsupported local ordering-channel declaration"
     );
     ensure!(
-        matches!(d["correlator"].as_str(), Some("operation_id" | "none"))
-            && d["temporary_keys"].is_boolean()
+        matches!(
+            d["correlator"].as_str(),
+            Some("operation_id" | "per_order_key" | "none")
+        ) && d["temporary_keys"].is_boolean()
             && d.get("key_identity").is_none_or(|identity| {
                 matches!(identity.as_str(), Some("registration" | "fingerprint"))
             })

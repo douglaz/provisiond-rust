@@ -88,12 +88,14 @@ impl Transaction {
         };
         let result = if r.verb == "observed" {
             json!({"external_id":r.machine["external_id"]})
+        } else if r.verb == "applied" && r.automatic && r.evidence["scheduled"].is_object() {
+            json!({})
         } else {
             Value::Null
         };
         let rows = self
             .rows(
-                "SELECT kind,provider_account,commitment_id::text,request_summary::text
+                "SELECT kind,provider_account,commitment_id::text,request_summary::text,error::text
              FROM provisiond.operations WHERE id=$1::text::uuid AND tenant_id=$2
                AND status='needs_reconciliation' AND resolution IS NULL
                AND ((kind='create' AND $3 IN ('observed','absent','abandoned'))
@@ -148,11 +150,47 @@ impl Transaction {
         } else {
             None
         };
+        // OPS-13: keep the original delivery evidence while replacing the
+        // waiting message with the auction's terminal outcome.
+        let auction = r.automatic && r.evidence["source"] == "auction_transactions";
+        let final_error = if auction {
+            evidence["initial_error"] = row
+                .get::<_, Option<&str>>(4)
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or(Value::Null);
+            if r.verb == "observed" {
+                None
+            } else {
+                let (message, accepted) = if evidence["order_cancelled"] == true {
+                    ("the provider cancelled the order", Some(true))
+                } else if evidence["order_never_sent"] == true {
+                    ("the order request never left", Some(false))
+                } else if evidence["direct_absence"] == true {
+                    ("the delivered server is absent", Some(true))
+                } else {
+                    ("the auction order is absent", None)
+                };
+                Some(
+                    crate::wire::Error::new(
+                        "provider",
+                        message,
+                        false,
+                        json!({"accepted":accepted}),
+                    )
+                    .0
+                    .to_string(),
+                )
+            }
+        } else {
+            None
+        };
         // STO-19: include the provider proof in the original write-once resolution.
         self.rows(
             "UPDATE provisiond.operations SET status=$3,resolution=$4,resolved_by=$5,
              resolution_evidence=$6::text::jsonb,resolved_at=transaction_timestamp(),
-             result=$7::text::jsonb,revision=revision+1,updated_at=clock_timestamp()
+             result=$7::text::jsonb,error=CASE WHEN $8 THEN $9::text::jsonb ELSE error END,
+             revision=revision+1,updated_at=clock_timestamp()
              WHERE id=$1::text::uuid AND tenant_id=$2 RETURNING id",
             &[
                 &r.id,
@@ -162,14 +200,26 @@ impl Transaction {
                 &r.resolver,
                 &evidence.to_string(),
                 &result.to_string(),
+                &auction,
+                &final_error,
             ],
         )
         .await?;
         if kind == "delete" {
             if r.verb == "applied" {
                 let machine:String=self.rows("SELECT machine_id::text FROM provisiond.operations WHERE id=$1::text::uuid",&[&r.id]).await?[0].get(0);
-                self.record_gone(&machine, &r.observed_at).await?;
-                if r.automatic {
+                if r.automatic && r.evidence["scheduled"].is_object() {
+                    self.record_cancellation(
+                        &r.id,
+                        &r.evidence["scheduled"],
+                        &r.observed_at,
+                        false,
+                    )
+                    .await?;
+                } else {
+                    self.record_gone(&machine, &r.observed_at).await?;
+                }
+                if r.automatic && r.evidence["scheduled"].is_null() {
                     self.record_visibility(&r.id, &r.observed_at).await?;
                 }
             } else {

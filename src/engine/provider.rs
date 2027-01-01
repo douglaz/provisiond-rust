@@ -1,6 +1,7 @@
 //! PRV-44/47/50: independent local simulator driver, private to engine.
 mod hetzner;
 pub(in crate::engine) mod lnvps;
+mod robot;
 use crate::{
     http, pricing,
     store::{Component, ExternalKind, Transaction},
@@ -13,6 +14,17 @@ pub(in crate::engine) enum Driver {
     Simulator(Client),
     Lnvps(Box<lnvps::Client>),
     Hetzner(Box<hetzner::Client>),
+    Robot(Box<robot::Client>),
+}
+
+/// Store evidence for a licensed provider request. A server number in the
+/// request itself does not grant permission to change it.
+#[derive(Default)]
+pub(super) struct MutationAuthority {
+    pub(super) delete: Option<u64>,
+    pub(super) servers: Vec<u64>,
+    pub(super) fingerprint: Option<String>,
+    pub(super) offer: Value,
 }
 
 /// The driver calls that change nothing at the provider.
@@ -203,10 +215,19 @@ fn project_alarm(account: &str, unproven: bool) {
         "engine",
         "provider_project_unproven",
         &uuid::Uuid::new_v4().to_string(),
-        "the project of this account's token has no key with the name in project_marker; nothing that it \
-         answers is believed, and nothing is bought or deleted, until an account pass finds the key",
+        "the provider account has no key named by project_marker; orders and changes are held \
+         until an account pass finds the marker",
         &json!({"provider_account":account}),
     );
+}
+
+/// D-214: the operator's known foreign numbers are exempt from the buying
+/// alarm only. Neither listing nor exemption creates write authority.
+pub(super) fn untouchable(descriptor: &Value, external: &str) -> bool {
+    descriptor["kind"] == crate::terms::ROBOT
+        && external
+            .parse::<u64>()
+            .is_ok_and(|id| robot::untouchable(descriptor, id))
 }
 
 /// D-205: read one account at its provider, with a client that cannot change anything there.
@@ -219,6 +240,17 @@ pub(in crate::engine) async fn check(account: &str, config: &Value) -> anyhow::R
 }
 
 impl Driver {
+    pub(super) fn auth_refused(&self) -> bool {
+        matches!(self, Self::Robot(client) if client.refused())
+    }
+
+    pub(super) fn order_closed_until(&self) -> i64 {
+        match self {
+            Self::Robot(client) => client.order_closed_until(),
+            _ => 0,
+        }
+    }
+
     /// PRV-44/STO-54: ordinary dispatch and recovery use the same account configuration.
     pub(in crate::engine) fn configured(
         component: &Component,
@@ -250,6 +282,17 @@ impl Driver {
                 },
                 move |unproven| project_alarm(&owner, unproven),
             )?))
+        } else if descriptor["kind"] == crate::terms::ROBOT {
+            let component = component.clone();
+            let account = account.to_owned();
+            Self::Robot(Box::new(robot::Client::configured(
+                &descriptor,
+                move |request| {
+                    component.trace(
+                        json!({"event":"robot_request","account":account,"request":request}),
+                    );
+                },
+            )?))
         } else {
             Self::Simulator(Client::configured()?)
         };
@@ -260,6 +303,7 @@ impl Driver {
     pub(in crate::engine) fn has_key_registration_ids(&self, descriptor: &Value) -> bool {
         match self {
             Self::Lnvps(_) | Self::Hetzner(_) => true,
+            Self::Robot(_) => false,
             Self::Simulator(_) => descriptor["key_identity"] != "fingerprint",
         }
     }
@@ -270,6 +314,7 @@ impl Driver {
         match self {
             Self::Lnvps(client) => format!("lnvps:{}", client.credential_id()),
             Self::Hetzner(client) => format!("hetzner:{}", client.credential_id()),
+            Self::Robot(client) => format!("robot:{}", client.credential_id()),
             Self::Simulator(_) => format!(
                 "simulator:{}",
                 descriptor["simulator_credential"]
@@ -291,7 +336,7 @@ impl Driver {
                 .call(component, descriptor, path, body)
                 .await
                 .and_then(|reply| readable(path, reply)),
-            Self::Lnvps(_) | Self::Hetzner(_) => {
+            Self::Lnvps(_) | Self::Hetzner(_) | Self::Robot(_) => {
                 let _permit = component.external(ExternalKind::Provider).map_err(|_| {
                     Error::new(
                         "internal",
@@ -311,7 +356,7 @@ impl Driver {
         path: &str,
         body: &Value,
     ) -> Result<Value, Error> {
-        self.call_entered_observing(descriptor, path, body, None)
+        self.call_entered_observing(descriptor, path, body, None, None)
             .await
     }
 
@@ -320,6 +365,7 @@ impl Driver {
         descriptor: &Value,
         path: &str,
         body: &Value,
+        authority: Option<&MutationAuthority>,
         on_accepted: http::StatusObserver<'_>,
     ) -> Result<Value, Error> {
         let reply = match self {
@@ -330,6 +376,9 @@ impl Driver {
             }
             Self::Lnvps(client) => lnvps_call(client, descriptor, path, body, on_accepted).await,
             Self::Hetzner(client) => client.call(descriptor, path, body, on_accepted).await,
+            Self::Robot(client) => {
+                Box::pin(client.call(descriptor, path, body, authority, on_accepted)).await
+            }
         };
         readable(path, reply?)
     }
@@ -345,6 +394,7 @@ impl Driver {
             Self::Simulator(client) => client.validate(request, descriptor, offer, operation),
             Self::Lnvps(_) => lnvps::validate_create(request, descriptor, offer),
             Self::Hetzner(client) => client.validate(request, offer),
+            Self::Robot(client) => client.validate(request, offer),
         }
     }
 }

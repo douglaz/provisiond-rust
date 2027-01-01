@@ -364,13 +364,15 @@ impl Engine {
             )
             .into());
         }
+        let robot = descriptor["kind"] == crate::terms::ROBOT;
         let offers = self
             .credential_read(
                 component,
                 d,
                 descriptor,
                 "/offers",
-                &json!({"account":account,"operation":c.id}),
+                &json!({"account":account,"operation":c.id,
+                    "offer_id":robot.then_some(&r["offer"])}),
                 e.into(),
             )
             .await??;
@@ -381,7 +383,7 @@ impl Engine {
         if !current.is_some_and(|o| {
             Some(o["kind"].as_str().unwrap_or("")) == kind && crate::terms::sellable(o, descriptor)
         }) {
-            if current.is_some_and(|offer| offer["sold_out"] == true) {
+            if robot || current.is_some_and(|offer| offer["sold_out"] == true) {
                 return Err(Error::sold_out().into());
             }
             return Err(Error::new(
@@ -450,13 +452,16 @@ impl Engine {
         }
         let claim = c.clone();
         let licensed_channel = channel.to_owned();
+        let without_correlator = pay_first || robot;
         let licensed = self
             .transaction_stoppable(
                 component,
                 &mut move |tx| {
                     let claim = claim.clone();
                     let channel = licensed_channel.clone();
-                    Box::pin(async move { tx.license_order(&claim, &channel, pay_first).await })
+                    Box::pin(
+                        async move { tx.license_order(&claim, &channel, without_correlator).await },
+                    )
                 },
                 Some(&e.stopped),
                 None,
@@ -476,6 +481,7 @@ impl Engine {
         // OPS-21: same arbitration as the W3 executor; position changes at invocation.
         let forwarded: serde_json::Map<String, Value> = [
             "offer",
+            "acknowledge_purchase",
             "hostname",
             "region",
             "image",
@@ -488,6 +494,89 @@ impl Engine {
         .filter_map(|key| r.get(key).map(|value| (key.to_owned(), value.clone())))
         .collect();
         let mut command = json!({"account":account,"operation":c.id,"correlator":c.id,"channel":channel,"request":forwarded});
+        if robot {
+            // PRV-26/32: Robot attributes the order through the fingerprint on
+            // its transaction. The verifier can keep an accepted delivery open
+            // independently of this worker and its short request deadline.
+            let registration = self
+                .credential_mutation(c, component, d, "/keys", &command, e)
+                .await?;
+            self.test_hold("hold-robot-key", &c.id).await?;
+            let fingerprint = registration["fingerprint"]
+                .as_str()
+                .context("Robot fingerprint")?
+                .to_owned();
+            let (claim, licensed_channel, recorded) =
+                (c.clone(), channel.to_owned(), fingerprint.clone());
+            let bound = self
+                .transaction_stoppable(
+                    component,
+                    &mut move |tx| {
+                        let (claim, channel, fingerprint) =
+                            (claim.clone(), licensed_channel.clone(), recorded.clone());
+                        Box::pin(async move {
+                            tx.record_order_fingerprint(
+                                &claim.id,
+                                claim.number,
+                                &fingerprint,
+                                &channel,
+                            )
+                            .await
+                        })
+                    },
+                    Some(&e.stopped),
+                    None,
+                )
+                .await?;
+            if !bound {
+                return Err(provider::not_sent("conflict", "state").into());
+            }
+            e.evidence.lock().expect("mutation evidence").fingerprint = Some(fingerprint.clone());
+            let reply = match self
+                .credential_mutation(c, component, d, "/order", &command, e)
+                .await
+            {
+                Err(mut error) => {
+                    if let Some(error) = error.downcast_mut::<Error>() {
+                        error.0["details"]["key_fingerprint"] = json!(fingerprint);
+                    }
+                    if error
+                        .downcast_ref::<Error>()
+                        .is_some_and(|e| provider::order_refused(&e.0))
+                    {
+                        command["key_id"] = json!(fingerprint);
+                        let _ = self
+                            .credential_mutation(c, component, d, "/keys/delete", &command, e)
+                            .await;
+                    }
+                    return Err(error);
+                }
+                Ok(reply) => reply,
+            };
+            self.test_hold("hold-robot-order", &c.id).await?;
+            if reply["cancelled"] == true {
+                return Ok(Some(Outcome::Settled {
+                    status: "failed".into(),
+                    result: Value::Null,
+                    error: Error::new(
+                        "provider",
+                        "Robot cancelled the order",
+                        false,
+                        json!({"status":201,"accepted":true,"reason":"order_cancelled"}),
+                    )
+                    .0,
+                }));
+            }
+            let matched = reply["delivery_pending"] == true;
+            return Err(Error::new(
+                "provider",
+                "Robot is delivering the server",
+                false,
+                json!({"accepted":true,"key_fingerprint":fingerprint,"reconciliation":{"in_progress":matched,
+                    "in_progress_channels":if matched { json!([channel]) } else { json!([]) }}}),
+            )
+            .into());
+        }
         // PRV-9 temporary-key mode is a real branch; it is separately exercised.
         let owned_key = if descriptor["temporary_keys"] == true {
             let key = self
@@ -856,8 +945,7 @@ fn validate_admission_fields(
         "accepted unit conversion mismatch"
     );
     let descriptor = &snapshot["accepted_terms"]["pricing_descriptor"];
-    let declared =
-        pricing::cancellation_date(accepted, descriptor)?.map(|date| format!("{date}T00:00:00Z"));
+    let declared = pricing::cancellation_bound_stamp(accepted, descriptor)?;
     // Earlier workers copied the offer date when both date sources were set.
     // Both had to pass the same v1 sale gate. Keep those admitted rows readable.
     let earlier_copy = accepted["cancellation_bound"]

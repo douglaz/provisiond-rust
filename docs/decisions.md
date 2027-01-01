@@ -9735,7 +9735,7 @@ the offer is sold with. Both are `null` where a driver does not state them. A cu
 - [D-176](#d-176-listener-budgets-and-temporary-key-retention) gave an address the same allowance as a customer. Customers behind one address, as in a mobile network, share it, so one of them could use it up and the others were refused although
   each kept to its own. `source_read_limit` and `source_write_limit` now state the allowance of an address. They are optional: without them an address has the allowance of one customer, as before, and a value below that is refused at the start.
 - The package gives a customer 300 reads and 60 writes a minute, where it gave 600 and 120, and an address eight times that. A customer's page makes about one read every three seconds for each thing that it watches.
-- The check of the address still comes before the credential is looked up, so a caller without a credential costs at most 40 lookups a second. The address keeps a limit, so API-50's promise to each paced customer still ends where the
+- The check of the address still comes before the credential is looked up, so a caller without a credential costs at most 2400 lookups by reads and 480 by writes in a minute, also in one burst. The address keeps a limit, so API-50's promise to each paced customer still ends where the
   combined traffic of an address passes it, as D-176 says. Eight customers at their full allowance now fit.
 - Evidence. PostgreSQL 18.6, Rust 1.97.1, Cargo 1.97.0, Python 3.14.7, Nix 2.35.6 and k3s 1.35.8+k3s1, on 2026-12-31, in the environment that [testing.md](testing.md) describes. Each command ended with exit status 0. The raw records stay outside this repository.
   - `cargo test --locked --offline --all-features --lib --bins` at commit `206b0bb`, with `one_customer_does_not_use_up_the_address_of_another` and `the_allowance_of_an_address_is_never_below_that_of_a_customer`.
@@ -9755,3 +9755,114 @@ Three tables of the service have a fixed size and serve everybody. A review of t
   - `python3 -B tests/postgres/harness.py --phase regtest --case regtest_lightning --evidence FILE`, against real Lightning nodes: the fourth pending signup of an invitation is refused, a customer without a machine is refused at 24 watched
     deposits, and the same customer gets an invoice as soon as it has a machine.
   - `cargo test --locked --offline --all-features --lib --bins`, with `a_full_table_of_used_codes_is_no_fault_of_the_token`.
+
+### D-213. Auction identity survives the worker
+
+- PRV-26 and PRV-32 use an independent Ed25519 key per operation. The provider's registration is
+  named by the operation UUID. The key pair is generated in memory and only the public half is
+  uploaded. The worker checks Robot's fingerprint against the public key and acknowledges a
+  store write of `ssh_key_fingerprint` before the one permitted order POST. The existing operation
+  and machine columns suffice.
+- Before the fingerprint write, a restarted worker has proof that it could have uploaded a key
+  but could not have sent an order. After that write, a lost reply is resolved only by exact
+  fingerprint matching on the auction transaction list. A later worker never retries the POST.
+  The offer number supplies no server identity. A ready transaction supplies the server number,
+  and the separate direct server read confirms the resource. A direct absence after ready has
+  its own visibility window starting at the first ready observation.
+- A matching in-process transaction retains the reservation regardless of the negative window.
+  A cancelled transaction releases it. The alarm threshold sends the operation to human attention
+  while polls continue. The documented transaction history covers 30 days. Incomplete or
+  disappearing listings cannot erase a retained positive match.
+- PRV-9 and ADR-0056 give a fingerprint no authority over a registration after settlement.
+  Robot keys are reported for manual cleanup. If the same live worker received a registration
+  acknowledgement and then a certain pre-order refusal, it may delete that temporary key once.
+
+### D-214. The auction has a separate account and a shared server budget
+
+- Robot authenticates to the designated HTTPS origin, recognizes the account by its marker, and
+  consults the store for server-write authority. The sender checks every server cancellation,
+  including the dated fallback. `untouchable` keeps a foreign server out of the sale gate, and
+  bars attribution and cancellation (D-217).
+- A sweep takes one account-wide server read regardless of the number of running servers. With
+  five servers, one order in delivery and one deletion at work, a 60-second sweep and 120-second
+  direct-reconciliation pace budget 60 list reads + 1 pre-order inventory + 30 delete confirmation
+  polls + 1 cancellation + 1 read-back + 2 delivery confirmation and constraint reads = 95
+  requests per hour across the server paths. A rejected immediate cancellation can add a
+  constraint read and one dated POST, bringing this to 97. Polling an in-process transaction
+  uses the separately budgeted auction listing. Its 15-second cache limits it to 240 reads an hour.
+- The driver also applies a rolling, per-process ceiling of 95 server-family reads before
+  reserving the last five of its 100 requests for writes. This leaves half the provider's
+  200-per-hour allowance free while the process runs. This local counter resets at process
+  restart. The provider's own rate limit is authoritative across restarts.
+- Every documented throttle alarms with the account and path. A server-family throttle also
+  closes the local auction channel, because a new purchase would consume more server-family
+  capacity on that account. The reported interval is stored on the auction channel and reads,
+  recovery and previously accepted changes retain their own semantics.
+
+### D-215. Auction terms and cancellation come from current readings
+
+- The driver uses the reference's auction price and per-region add-on fields. It adds the
+  hourly prices and adds the monthly limits in eight-decimal fixed-point units. An unreadable
+  amount, nonzero fee or missing payable IPv4 add-on makes the offer ineligible. The final direct
+  product read requires the accepted region, processor, disk configuration, memory and image,
+  and refuses an increase in either price component of the quote.
+- The published examples show limited traffic and a generic transaction can have no key listed
+  during provisioning. The measured notes identify unlimited 1 Gbit terms as eligible and
+  confirm that a placed auction order did return its authorized fingerprint while in process.
+  The driver requires the explicit unlimited traffic term and matches only a returned
+  fingerprint. Test transactions return cancelled and are absent from history, as measured.
+- The provider's local day supplies the auction cancellation bound. PostgreSQL interprets
+  permitted-from dates at Berlin midnight and effective day-only dates at the end of the
+  Berlin day. Future permitted dates are included in protected runway. A refusal of `now`
+  leads to a read of the constraint and a dated request only when
+  that read proves an eligible future date. The accepted date survives a failed post-write read.
+  A later direct absence stops the meter.
+
+### D-216. RB-A departures and launch limits
+
+- PRV-32 says “Until a driver's own channel passes `CNF-180`, it MUST declare no correlator”.
+  RB-A declares and exercises the measured auction fingerprint mechanism in the stand-in so
+  recovery can be tested end to end. Production refuses `allow_orders=true`, and this driver has
+  made no live call. A separately authorized live verification ends this departure.
+- PRV-32 also says “the order MUST name it in `authorized_key[]` beside the caller's keys”.
+  Only the throwaway key is forwarded in RB-A. There is no approved caller access to the
+  provider's initial system. RB-B must provide customer-key installation before sales.
+- PRV-13a says a driver “MUST expose cleanup for every such resource the provider's API can
+  delete”. RB-A orders only the Primary IPv4 add-on and observes the included network. It
+  reports any surviving known address for manual follow-up. It declares Robot's additional IP
+  and subnet cleanup classification without enabling their purchase or a separate cleanup
+  mutation. An attachment follow-up must implement and verify cleanup before accepting any
+  product that can leave a billable address behind.
+
+### D-217. A ready auction order is attributed by number and main IPv4
+
+- PRV-42/43 and OPS-33 require the retained transaction's number and main IPv4 to agree with
+  the direct server read. The driver's untouchable list bars both attribution and cancellation.
+  Mismatched identity keeps the create and its reservation open and produces one operation alarm.
+  A transaction that later names another number or address is a mismatch too: nothing attaches
+  while it does, and the automatic absence of that order is off.
+- A keyless non-cancelled row prevents the transaction list from proving absence. Without a
+  positive match, the negative window releases the reserve while retaining the exclusion and
+  account capacity. From 28 days on, a margin inside the 30-day listing, a missing row proves
+  nothing. An order seen in process or matched before keeps its reserve, and a row that is still
+  shown or the direct read of its server can settle it; otherwise an operator does. A ready row
+  needs an IPv4 before a direct read. A retained ready identity survives omissions and failed
+  reads. Multiple transactions with the same fingerprint block attachment and raise the identity
+  alarm.
+- STO-54 recovery probes use the Berlin offer day. When a restored order licence survives
+  without its fingerprint, recovery requires one valid registration named by the exact operation
+  and one transaction carrying that fingerprint for the accepted auction product. That recovery
+  only reads the order channel.
+
+### D-218. Fund and meter dated cancellation through the accepted instant
+
+- PRV-13 and LDG-38/74 put the accepted instant in the gone settlement before it closes the
+  meter. An accepted date stays in force while Robot continues to show the server, until a later
+  cancellation is accepted with another date. An account pass leaves a missing server to the
+  deletion at work, which brings that date. The direct absence proof still controls when the
+  server ceases to count toward the account caps.
+- LDG-63 prices the unmetered span through the accepted cancellation instant at the current rate.
+  An accepted date and periodic re-derivation can reserve available funds for that span. The
+  remaining forward cost updates one `exception_branch` deficiency per machine. It is excluded
+  from incurred provider billing, retains its opening rate and clears when the machine is
+  confirmed gone. The dated outcome is enabled only for Robot in the shared worker.

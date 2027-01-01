@@ -200,7 +200,14 @@ impl Engine {
                 .as_u64()
                 .context("LNVPS delivery bound")?,
         );
-        run(&worker, terms, network, delivery, Duration::from_secs(1)).await
+        Box::pin(run(
+            &worker,
+            terms,
+            network,
+            delivery,
+            Duration::from_secs(1),
+        ))
+        .await
     }
 }
 

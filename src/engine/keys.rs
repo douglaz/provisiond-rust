@@ -39,6 +39,27 @@ impl Transaction {
             .is_empty())
     }
 
+    /// PRV-26/32: an acknowledged fingerprint is durably bound to this order
+    /// before its only POST. Without it, even after a lost key reply, no order left.
+    pub(super) async fn record_order_fingerprint(
+        &mut self,
+        id: &str,
+        claim: i64,
+        fingerprint: &str,
+        channel: &str,
+    ) -> Result<bool> {
+        Ok(!self.rows(
+            "UPDATE provisiond.operations SET correlator_kind='ssh_key_fingerprint',correlator_value=$3,
+                request_summary=jsonb_set(request_summary,'{correlator}',
+                    jsonb_build_object('kind','ssh_key_fingerprint','value',$3::text,'channel',$4::text))
+             WHERE id=$1::text::uuid AND claim_number=$2 AND status='running' AND kind='create'
+               AND about_to_order_at IS NOT NULL
+               AND (correlator_kind IS NULL OR (correlator_kind='ssh_key_fingerprint'
+                   AND correlator_value=$3 AND request_summary#>>'{correlator,channel}'=$4))
+             RETURNING id", &[&id,&claim,&fingerprint,&channel],
+        ).await?.is_empty())
+    }
+
     /// PRV-9: each listed key's binding, in listing order. `keys` holds objects with `operation`
     /// (the tag, a UUID or null) and `registration` (the identifier, or null). The reply gives,
     /// for each, `bound` (the store binds that registration to that operation on this account),

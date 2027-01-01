@@ -11,7 +11,7 @@ impl Transaction {
         &mut self,
         c: &Claim,
         channel: &str,
-        pay_first: bool,
+        without_correlator: bool,
     ) -> Result<bool> {
         anyhow::ensure!(
             self.engine_fenced,
@@ -45,8 +45,9 @@ impl Transaction {
             .get::<_, Option<String>>(0);
         let offer = serde_json::from_str(offer.as_deref().unwrap_or("null"))?;
         self.room_for(&account, Some(&c.id), &offer).await?;
-        if pay_first {
-            // PRV-33: no provider correlator. The claim still gets the OPS-43 licence.
+        if without_correlator {
+            // PRV-26/32/33: a pay-first create has no correlator. For a per-order key,
+            // this licence reserves capacity before upload, and the fingerprint is written separately.
             return Ok(!self.rows(
                 "UPDATE provisiond.operations SET
                    about_to_order_at=COALESCE(about_to_order_at,transaction_timestamp()),
@@ -125,9 +126,14 @@ impl Transaction {
         };
         // LDG-33/40: settle the accepted effect even without a current rate,
         // but halt re-derivation rather than publishing a stale-rate runway.
-        let price = (rate["available"] == true)
-            .then(|| crate::pricing::runway_price(offer, &descriptor, &rate["value"]))
-            .transpose()?;
+        let price = if rate["available"] == true {
+            Some(
+                self.protected_runway_price(&id, offer, &descriptor, &rate["value"])
+                    .await?,
+            )
+        } else {
+            None
+        };
         let customer_num = price.as_ref().map(|p| p.per_second_num);
         let customer_den = price.as_ref().map(|p| p.per_second_den);
         let protected = price.as_ref().map(|p| p.wind_sats);
@@ -141,8 +147,21 @@ impl Transaction {
         } else {
             machine["state"].as_str().unwrap_or("unknown")
         };
-        let correlator = (!pay_first).then_some(c.id.as_str());
-        self.rows("UPDATE provisiond.machines SET name=$2,region=$3,public_ips=$4::text::jsonb,state=$5,state_observed_at=$11::text::timestamptz,correlator_kind=CASE WHEN $6::text IS NOT NULL THEN 'operation_uuid' END,correlator_value=$6,customer_rate_num=$7,customer_rate_den=$8,protected_sats=$9,meter_seed_at=transaction_timestamp()+$10::bigint*interval '1 second',effective_cancellation_date=COALESCE($12::text::timestamptz,effective_cancellation_date) WHERE id=$1::text::uuid AND state_observed_at IS NULL RETURNING id",&[&id,&machine["name"].as_str(),&machine["region"].as_str(),&machine["public_ips"].to_string(),&state,&correlator,&customer_num,&customer_den,&protected,&seed_seconds,&observed_at,&paid_expiry]).await?;
+        // PRV-26/32: a provider read attests the exact transaction match. A
+        // manual observation has no such match and cannot license a Robot write.
+        let robot = descriptor["kind"] == crate::terms::ROBOT;
+        let restriction = robot
+            .then(|| machine["provider_restricted"].as_bool())
+            .flatten();
+        let (correlator_kind, correlator) = if robot {
+            ("ssh_key_fingerprint", machine["correlator"].as_str())
+        } else {
+            ("operation_uuid", (!pay_first).then_some(c.id.as_str()))
+        };
+        self.rows("UPDATE provisiond.machines SET name=$2,region=$3,public_ips=$4::text::jsonb,state=$5,state_observed_at=$11::text::timestamptz,
+            provider_restricted=COALESCE($14,provider_restricted),provider_observed_at=CASE
+                WHEN $14::boolean IS NOT NULL THEN $11::text::timestamptz ELSE provider_observed_at END,
+            correlator_kind=CASE WHEN $6::text IS NOT NULL THEN $13::text END,correlator_value=$6,customer_rate_num=$7,customer_rate_den=$8,protected_sats=$9,meter_seed_at=transaction_timestamp()+$10::bigint*interval '1 second',effective_cancellation_date=COALESCE($12::text::timestamptz,effective_cancellation_date) WHERE id=$1::text::uuid AND state_observed_at IS NULL RETURNING id",&[&id,&machine["name"].as_str(),&machine["region"].as_str(),&machine["public_ips"].to_string(),&state,&correlator,&customer_num,&customer_den,&protected,&seed_seconds,&observed_at,&paid_expiry,&correlator_kind,&restriction]).await?;
         self.rows("INSERT INTO provisiond.meter_totals(subject_kind,subject_id,billing_period,high_water_mark) SELECT 'machine',id,to_char(transaction_timestamp() AT TIME ZONE 'UTC','YYYY-MM'),meter_seed_at FROM provisiond.machines WHERE id=$1::text::uuid ON CONFLICT DO NOTHING RETURNING subject_id",&[&id]).await?;
         if price.is_some() {
             // LDG-33, ADR-0033: derive initial runway_until via the compiled Lean guard inside

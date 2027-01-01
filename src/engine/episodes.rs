@@ -334,6 +334,72 @@ impl Transaction {
         self.record_visibility(&c.id, observed).await?;
         Ok(true)
     }
+    /// PRV-13/13c: the accepted date and the outcome commit together. Only a
+    /// complete direct absence proof runs the gone-write.
+    pub(super) async fn settle_scheduled_delete(
+        &mut self,
+        c: &Claim,
+        dates: &Value,
+        gone: bool,
+        observed: &DateTime<Utc>,
+    ) -> Result<bool> {
+        ensure!(
+            self.engine_fenced && c.kind == "delete",
+            "scheduled deletion requires delete claim"
+        );
+        if !self
+            .settle_inner(c, "succeeded", &json!({}), &Value::Null)
+            .await?
+        {
+            return Ok(false);
+        }
+        let machine = self
+            .record_cancellation(&c.id, dates, observed, gone)
+            .await?;
+        if gone {
+            self.record_gone(&machine, observed).await?;
+            self.record_visibility(&c.id, observed).await?;
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn record_cancellation(
+        &mut self,
+        operation: &str,
+        dates: &Value,
+        observed: &DateTime<Utc>,
+        gone: bool,
+    ) -> Result<String> {
+        let effective = dates["effective_cancellation_date"]
+            .as_str()
+            .context("cancellation date")?;
+        let rows = self.rows("UPDATE provisiond.machines m SET
+                effective_cancellation_date=$2::text::timestamptz,
+                earliest_cancellation_date=COALESCE($3::text::timestamptz,m.earliest_cancellation_date),
+                state=CASE WHEN meter_stopped_at IS NULL THEN 'cancellation_scheduled' ELSE state END,
+                state_observed_at=GREATEST(state_observed_at,$4::text::timestamptz)
+             FROM provisiond.operations o WHERE o.id=$1::text::uuid AND m.id=o.machine_id
+             RETURNING m.provider_account,m.external_id,m.meter_stopped_at IS NULL
+                 AND (m.effective_cancellation_date AT TIME ZONE 'Europe/Berlin')::date
+                     > ($4::text::timestamptz AT TIME ZONE 'Europe/Berlin')::date,m.id::text",
+             &[&operation,&effective,&dates["earliest_cancellation_date"].as_str(),&observed.to_rfc3339()]).await?;
+        let row = rows.first().context("scheduled cancellation machine")?;
+        let machine: String = row.get(3);
+        if !gone {
+            self.derive_runway(&machine).await?;
+        }
+        if !gone && row.get::<_, bool>(2) {
+            crate::alarm::named_alarm(
+                "engine",
+                "provider_cancellation_delayed",
+                operation,
+                "provider cancellation is dated in the future and the server still costs money",
+                &json!({"provider_account":row.get::<_,&str>(0),"external_id":row.get::<_,&str>(1),"effective_cancellation_date":effective}),
+            );
+        }
+        Ok(machine)
+    }
+
     /// API-64/68: all effects and the caller's receipt share one transaction.
     pub(in crate::engine) async fn episode_action(
         &mut self,
@@ -398,6 +464,10 @@ impl Transaction {
             .as_ref()
             .map_or(stop, |grace| stop.min(grace.charge_until));
         self.meter_close(machine, &tenant, &charged).await?;
+        // LDG-66/74: the final meter supersedes the cancellation's forward exposure.
+        self.rows("UPDATE provisiond.operator_deficiencies SET native_minor=0
+            WHERE machine_id=$1::text::uuid AND cause='exception_branch' AND native_minor<>0 RETURNING id",
+            &[&machine]).await?;
         if let Some(grace) = &grace {
             self.close_grace(grace, machine, stop).await?;
         }

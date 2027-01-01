@@ -54,11 +54,11 @@ SIGNATURE = TRAIT | {
     'BoxFuture', 'Option', 'Result', 'Send', 'String', 'Sync', 'Transaction', 'Value', 'bool', 'str', 'i64',
     'DateTime', 'Utc', 'chrono', 'crate', 'fn', 'for', 'impl', 'mut', 'pub', 'self', 'struct', 'trait'}
 # What owns or borrows a provider credential: no public item of the engine may name one of these.
-CREDENTIAL = {'Client', 'Credential', 'Driver', 'SigningKey', 'credential', 'hetzner', 'lnvps', 'provider'}
+CREDENTIAL = {'Client', 'Credential', 'Driver', 'SigningKey', 'credential', 'hetzner', 'lnvps', 'provider', 'robot'}
 # External crates with a power OVR-9/10a keeps in one place. `std::env` reads are placed below.
 CRATES = {
     'tokio_postgres': {'store'}, 'deadpool': {'store'}, 'socket2': {'store'},
-    'k256': {'provider', 'api'}, 'bech32': {'provider', 'api'}, 'lightning_invoice': {'provider'}, 'hmac': {'api'}, 'subtle': {'api'},
+    'k256': {'provider', 'api'}, 'ring': {'provider'}, 'md5': {'provider'}, 'bech32': {'provider', 'api'}, 'lightning_invoice': {'provider'}, 'hmac': {'api'}, 'subtle': {'api'},
     'tokio_rustls': {'http'}, 'h2': {'http'}, 'bytes': {'http'}, 'http_types': {'http'}, 'prost': {'api'}, 'webpki_roots': {'http'}, 'rustls': {'http', 'core'},
     'provisiond_guard_ffi': {'core', 'ledger', 'program'}}
 OPEN_CRATES = {'anyhow', 'base64', 'chrono', 'futures_util', 'serde', 'serde_json', 'sha2', 'tokio', 'uuid'}

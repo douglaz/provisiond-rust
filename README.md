@@ -104,6 +104,7 @@ root on [memory-backed storage](docs/testing.md#where-the-harness-root-lives).
   APIs, retention and reconciliation behaviour
 - [Hetzner Cloud](docs/hetzner.md): sell its servers from one project, with hard limits on what they cost.
   The limits leave out traffic over the allowance and later price rises
+- [Hetzner Robot](docs/robot.md): dedicated auction orders, account limits and cancellation
 - [Kubernetes](docs/kubernetes.md): run it on a small cluster, step by step, for an internal test
 - [Release](docs/release.md): install or upgrade offline, step by step
 - [Operator runbook](docs/runbook.md): stop orders, resolve operations, record billing, answer alarms

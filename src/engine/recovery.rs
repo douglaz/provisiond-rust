@@ -188,7 +188,13 @@ pub async fn prepare(store: std::sync::Arc<Store>) -> Result<()> {
             statuses.push((name.clone(), "credentials_rejected"));
             continue;
         }
-        let probe = json!({"account":name,"recovery":true});
+        let mut probe = json!({"account":name,"recovery":true});
+        if descriptor["kind"] == crate::terms::ROBOT {
+            probe["offer_day"] = store.value(
+                "SELECT to_jsonb(to_char(clock_timestamp() AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD'))::text",
+                &[],
+            ).await?;
+        }
         let reply = driver.call(&component, descriptor, "/offers", &probe).await;
         let status = match reply {
             Ok(v) if v.is_array() => "healthy",

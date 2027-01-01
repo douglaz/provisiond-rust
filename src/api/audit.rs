@@ -334,7 +334,10 @@ mod tests {
             "refused"
         );
         assert_eq!(
-            commit(CommitOutcome::Rejected { reason: reason() }),
+            commit(CommitOutcome::Rejected {
+                code: String::new(),
+                reason: reason()
+            }),
             "refused"
         );
         assert_eq!(

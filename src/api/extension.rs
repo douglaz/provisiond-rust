@@ -36,7 +36,8 @@ impl State {
         // LDG-40: this one statement, after the lock, supplies the solvency verdict, its age and the rate.
         let rows = tx
             .rows(
-                "SELECT m.native_terms::text,m.provider_account,m.destroy_committed IS NOT NULL,
+                "SELECT m.native_terms::text,m.provider_account,
+                    m.destroy_committed IS NOT NULL OR (m.state='cancellation_scheduled' AND m.effective_cancellation_date IS NOT NULL),
                     m.meter_stopped_at IS NOT NULL OR m.meter_quarantined,
                     c.id::text,f.halted OR NOT s.ledger_valid,
                     (SELECT value::text FROM provisiond.current_rates r
@@ -82,8 +83,14 @@ impl State {
         let mut unchecked = Vec::new();
         let mut reserve = 0;
         if let Some(rate) = row.get::<_, Option<&str>>(6) {
-            let price =
-                pricing::runway_price(&terms["offer"], &descriptor, &serde_json::from_str(rate)?)?;
+            let price = tx
+                .protected_runway_price(
+                    machine,
+                    &terms["offer"],
+                    &descriptor,
+                    &serde_json::from_str(rate)?,
+                )
+                .await?;
             // LDG-62: the added time at the current rate, rounded up; a commitment this opens also
             // covers what the wind-down needs, or that would be sold as runnable time.
             reserve = price
@@ -132,11 +139,8 @@ impl State {
                 tail_error(vec![Error::conflict(Reason::CancellationCommitted)], vec![]).into(),
             );
         }
-        if let Some(commitment) = commitment {
-            tx.rows("UPDATE provisiond.commitments SET reserved_sats=reserved_sats+$2,version=version+1 WHERE id=$1::text::uuid AND state='open' RETURNING id",&[&commitment,&reserve]).await?;
-        } else {
-            tx.rows("INSERT INTO provisiond.commitments(tenant_id,machine_id,reserved_sats,state) VALUES($1,$2::text::uuid,$3,'open') RETURNING id",&[&tenant,&machine,&reserve]).await?;
-        }
+        tx.reserve_runway(tenant, machine, commitment.as_deref(), reserve)
+            .await?;
         if let Some(grace) = &grace {
             // A second extension before the server is on adds to the first one's reservation.
             tx.rows("UPDATE provisiond.runway_graces SET revive_at=COALESCE(revive_at,transaction_timestamp()),revive_sats=COALESCE(revive_sats,0)+$2,step_at=transaction_timestamp() WHERE id=$1::text::uuid RETURNING id",&[grace,&reserve]).await?;

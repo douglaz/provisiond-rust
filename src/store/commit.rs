@@ -13,7 +13,9 @@ pub enum CommitOutcome {
     NotDispatched {
         reason: String,
     },
+    /// `code` is the SQLSTATE of the refusal, empty when the server answered with a ROLLBACK.
     Rejected {
+        code: String,
         reason: String,
     },
     Unresolved {
@@ -258,6 +260,7 @@ async fn own_commit(
         && reply.command == "ROLLBACK"
     {
         CommitOutcome::Rejected {
+            code: String::new(),
             reason: "server explicitly completed ROLLBACK".into(),
         }
     } else if let Err(error) = &result {
@@ -268,6 +271,7 @@ async fn own_commit(
             && (code.starts_with("23") || matches!(code, "40001" | "40P01"))
         {
             CommitOutcome::Rejected {
+                code: code.into(),
                 reason: format!("server rejected COMMIT with {code} and returned idle"),
             }
         } else {
