@@ -9927,8 +9927,9 @@ verification exercised the seed and cloud-init.
 
 A rehearsal ran this script with installimage `65350f6` on blank disks in virtual machines, from a
 Debian 13 rescue system, and started the installed Ubuntu 24.04 from those disks. It covered BIOS
-with two SATA disks, UEFI with two NVMe disks, and two disks of unequal size. It found two faults
-that the stand-in could not show:
+with two SATA disks, UEFI with two NVMe disks, and two disks of unequal size. The
+[record](../evidence/robot-rehearsal.md) has the versions, the steps and every result. It found
+three faults that the stand-in could not show:
 
 - The installer copies the rescue system's resolver file for the hook with the mask of its caller.
   Under `umask 077` apt's own user could not read it, and the hook failed on an image without
@@ -9938,6 +9939,10 @@ that the stand-in could not show:
   users of the rescue system. That system has no user but root and is gone after the reset.
 - The installer renews only the types of host key that the image already has. The hook completes
   the set with `ssh-keygen -A`.
+- The kernel names drives in the order of its probes, which changed between starts of one machine.
+  With unequal disks the script could install on the second port while the BIOS started the first,
+  and the system never came up. The script now takes NVMe drives first and then the order of the
+  ports, and ignores compressed-memory devices.
 
 The provider's own rescue system and image archive, and real hardware, are pending a live run.
 

@@ -31,10 +31,20 @@ printf '%s' "$line" | base64 -d > "$work/keys"
 unset line
 test -s "$work/keys"
 
-# Select the first pair in device-name order. A single drive has no RAID.
+# Select the first pair, NVMe drives first and then in the order of the ports. The kernel gives
+# names in the order of its probes, which changes between starts, and a BIOS starts the first
+# port: a lone boot drive chosen by name may not start. A single drive has no RAID.
 phase=disks
 inventory=$(lsblk -dnpo NAME,SIZE,TYPE -b)
-mapfile -t disks < <(printf '%s\n' "$inventory" | awk '$3=="disk" && $2>0 && $1 ~ /^\/dev\/[a-z0-9]+$/ {print $1 " " $2}' | sort)
+ordered=$(printf '%s\n' "$inventory" | awk '$3=="disk" && $2>0 && $1 ~ /^\/dev\/[a-z0-9]+$/ && $1 !~ /zram/ {print $1 " " $2}' |
+    while read -r name size; do
+        kind=1
+        if [[ $name == /dev/nvme* ]]; then kind=0; fi
+        port=$(readlink -f "/sys/block/${name##*/}") || exit 1
+        printf '%s %s %s %s\n' "$kind" "$port" "$name" "$size"
+    done | sort -V | cut -d' ' -f3-)
+test -n "$ordered"
+mapfile -t disks <<< "$ordered"
 selected=()
 for ((i=0; i<${#disks[@]}; i++)); do
     read -r first size <<< "${disks[i]}"
@@ -47,7 +57,6 @@ for ((i=0; i<${#disks[@]}; i++)); do
         fi
     done
 done
-test "${#disks[@]}" -gt 0
 if (( ${#selected[@]} == 0 )); then selected=("${disks[0]%% *}"); fi
 raid=$((${#selected[@]} - 1))
 
