@@ -81,7 +81,8 @@ as healthy. Three failed logins can lock the source address out for ten minutes.
   offer. Customers opt in on either list route with `include_kinds=bare_metal`.
 - Set `account_sweep_seconds` to 60. Keep PostgreSQL's clock synchronized with a public time
   source. Each create names a UTC `ready_by` at least `min_ready_seconds` ahead at admission
-  and again when the engine licenses it.
+  and again when the engine licenses it. Both list routes state that clock as `now`, so a customer's
+  client can correct its own.
 - Omit `grace_seconds`. At the end of a machine's runway, the engine routes it for cancellation.
 
 ## Included installation
