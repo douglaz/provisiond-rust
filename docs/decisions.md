@@ -9883,5 +9883,6 @@ hold all 128.
   when it is read. The third is answered `overloaded` and may be sent again. The suspension of a
   customer is still checked after the body, because a repeated request gets its first answer.
 - D-212's room for used admission tokens depends on three settings. With real money the start is
-  refused when `admission_capacity` is less than all connections can obtain while a token is valid.
+  refused when `admission_capacity` is less than all connections can obtain while a token is valid,
+  counted for each connection and rounded up, because all may finish their wait together.
 - An active customer's default is four open deposits, as the package has it, and no longer ten.

@@ -1393,12 +1393,12 @@ async fn run(store: Arc<Store>, trace: Trace) -> Result<()> {
     }
     let connections = crate::environment::positive("PROVISIOND_API_CONNECTIONS", 128, 4096)?;
     // D-219: used admission tokens are kept for as long as they are valid. With real money the
-    // table has room for all that the connections can obtain in that time.
+    // table has room for all that the connections can obtain in that time, each a whole number.
     ensure!(
         !rail.real_money()
-            || p.n("admission_capacity") * p.n("admission_delay_ms")
-                >= connections as i64 * p.n("admission_validity_seconds") * 1000,
-        "admission_capacity must be at least PROVISIOND_API_CONNECTIONS * admission_validity_seconds * 1000 / admission_delay_ms"
+            || p.n("admission_capacity") / connections as i64 * p.n("admission_delay_ms")
+                >= p.n("admission_validity_seconds") * 1000,
+        "admission_capacity must be at least PROVISIOND_API_CONNECTIONS * (admission_validity_seconds * 1000 / admission_delay_ms, rounded up)"
     );
     let customer_connections = Arc::new(Semaphore::new(connections));
     let operator_connections = Arc::new(Semaphore::new(crate::environment::positive(
