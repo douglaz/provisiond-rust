@@ -458,8 +458,25 @@ impl Engine {
         let external = component.external(crate::store::ExternalKind::Rescue)?;
         let remote = rescue.clock(deadline).await;
         drop(external);
-        let now = self.installation_clock(component).await?.timestamp();
-        if !remote.is_ok_and(|remote| remote.abs_diff(now) <= 10) {
+        let clock = self.transaction(component, |tx| {
+            let (id, attempt) = (work.id.clone(), work.attempt);
+            Box::pin(async move {
+                let rows = tx.rows(
+                    "SELECT clock_timestamp()::text FROM provisiond.operations o
+                     WHERE id=$1::text::uuid AND status='needs_reconciliation' AND resolution IS NULL
+                         AND installation_step='installing' AND installation_attempt=$2
+                         AND installation_request IS NOT NULL
+                         AND (request_summary->>'ready_by')::timestamptz>clock_timestamp()
+                         AND EXISTS(SELECT 1 FROM provisiond.commitments c WHERE c.id=o.commitment_id AND state='open')",
+                    &[&id,&attempt],
+                ).await?;
+                rows.first().map(|row| parse_pg_time(row.get(0))).transpose()
+            })
+        }).await?;
+        let Some(now) = clock else {
+            return Ok(Err(ssh::SshFailure::Unavailable));
+        };
+        if !remote.is_ok_and(|remote| remote.abs_diff(now.timestamp()) <= 10) {
             return Ok(Err(ssh::SshFailure::Clock));
         }
         let external = component.external(crate::store::ExternalKind::Rescue)?;

@@ -497,8 +497,10 @@ class IncludedInstallation(unittest.TestCase):
     def test_robot_first_start(self):
         with robot_workflow(negative_seconds=2, first_start_seconds=25) as w:
             tenant = funded(w, 'installed', 5000)
+            short = (datetime.now(timezone.utc)+timedelta(seconds=4)).strftime('%Y-%m-%dT%H:%M:%SZ')
             for key, changes, field in [('wrong-image', dict(image='unknown'), '/image'),
-                                        ('no-deadline', dict(ready_by=None), '/ready_by')]:
+                                        ('no-deadline', dict(ready_by=None), '/ready_by'),
+                                        ('short-deadline', dict(ready_by=short), '/ready_by')]:
                 code, refusal = w.ask(tenant, key, **changes)
                 self.assertEqual((code, refusal['error']['details']['field']), (400, field))
             for route in ('/v1/providers', '/v1/providers/lab/offers'):
@@ -614,7 +616,8 @@ class IncludedInstallation(unittest.TestCase):
             w.robot.rescue_faults.extend(['seed', 'no-fingerprints'])
             w.robot.future_days = 1
             late = w.order(tenant, 'seed-or-pins', 5)
-            eventually(lambda: alarms(w, 'provider_installation_cancellation_scheduled'), 45)
+            eventually(lambda: any(a['episode_id'] == late for a in
+                                    alarms(w, 'provider_installation_cancellation_scheduled')), 45)
             self.assertEqual(w.status(late), 'needs_reconciliation')
             self.assertEqual(len(w.robot.sent('POST', '/server/105/cancellation')), 1)
             guest = w.robot.guests[105]
@@ -631,6 +634,23 @@ class IncludedInstallation(unittest.TestCase):
             self.assertEqual((w.robot.guests[106].folder/'events').read_text().splitlines(),
                              ['rescue-login', 'rescue-login', 'installation', 'utc-clock'])
             self.assertEqual(len(w.robot.sent('POST', '/server/106/cancellation')), 1)
+
+            # The licence was acknowledged while the minimum fit. Crossing the
+            # actual accepted deadline before step 9 must leave no key or order.
+            hold = w.control / 'hold-step-9'
+            hold.touch()
+            deadline = (datetime.now(timezone.utc)+timedelta(seconds=18)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            code, body = w.ask(tenant, 'ready-expired-after-licence', 7, ready_by=deadline)
+            self.assertEqual(code, 202)
+            paused = body['id']
+            eventually(lambda: any(e['operation'] == paused and e['step'] == 9
+                                    for e in w.events('engine', 'dispatch_step_held')))
+            before = (len(w.robot.sent('POST', '/key')), len(w.robot.sent('POST', robot.ORDERS)))
+            eventually(lambda: snapshot(w, paused)['commitment']['state'] == 'closed', 25)
+            hold.unlink()
+            w.wait_status(paused, 'failed')
+            self.assertEqual(w.operation_reads(tenant, paused, kind='provider')['error']['details']['reason'], 'not_ready_in_time')
+            self.assertEqual((len(w.robot.sent('POST', '/key')), len(w.robot.sent('POST', robot.ORDERS))), before)
             private_seed_absent(w)
             w.clean()
 
