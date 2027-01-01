@@ -3,7 +3,10 @@ mod offers;
 pub(in crate::engine) mod ssh;
 use super::{MutationAuthority, not_sent};
 use crate::{http, terms::decimal_id, wire::Error};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use k256::elliptic_curve::zeroize::Zeroizing;
 use md5::Md5;
@@ -156,6 +159,16 @@ impl Login {
             && !value.contains(self.password.as_str())
             && !value.contains(self.authorization.trim_start_matches("Basic "))
             && !value.contains(char::is_control)
+    }
+
+    fn safe_pin(&self, value: &str) -> bool {
+        let digest = value.strip_prefix("SHA256:").unwrap_or(value);
+        self.safe_text(value)
+            && STANDARD_NO_PAD.decode(digest).is_ok_and(|decoded| {
+                [self.user.as_bytes(), self.password.as_bytes()]
+                    .iter()
+                    .all(|secret| !decoded.windows(secret.len()).any(|part| part == *secret))
+            })
     }
 }
 
@@ -1146,7 +1159,12 @@ impl Client {
                         }
                         RescueWrite::Activate(key)
                     }
-                    "/install/reset" if current["active"] == true => RescueWrite::Enter,
+                    "/install/reset"
+                        if current["active"] == true
+                            && current["keys"] == json!([body["key_fingerprint"]]) =>
+                    {
+                        RescueWrite::Enter
+                    }
                     "/install/reboot" if current["active"] == false => RescueWrite::Restart,
                     _ => return Err(internal()),
                 };
@@ -1275,7 +1293,19 @@ impl Client {
             return Err(not_sent("conflict", "delivery_identity"));
         }
         if !last {
-            return Ok(json!({"active":record["active"].as_bool().ok_or_else(bad_reply)?}));
+            let keys: Vec<_> = record["authorized_key"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    item["key"]["fingerprint"]
+                        .as_str()
+                        .filter(|key| fingerprint(key) && self.credential.safe_text(key))
+                })
+                .collect();
+            return Ok(
+                json!({"active":record["active"].as_bool().ok_or_else(bad_reply)?,"keys":keys}),
+            );
         }
         let time = record["boot_time"]
             .as_str()
@@ -1285,6 +1315,11 @@ impl Client {
             .into_iter()
             .flatten()
             .take(32)
+            .filter(|row| {
+                row["key"]["fingerprint"]
+                    .as_str()
+                    .is_some_and(|pin| self.credential.safe_pin(pin))
+            })
             .filter_map(|row| ssh::Pin::provider(&row["key"]))
             .collect();
         Ok(json!({"boot_time":time,"pins":pins}))

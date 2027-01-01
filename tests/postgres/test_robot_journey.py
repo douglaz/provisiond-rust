@@ -28,6 +28,7 @@ import robot
 class RobotWorkflow(LnvpsWorkflow):
     def __init__(self, h, **settings):
         password = token_hex(24)
+        self.case = 'robot'
         self.customer_key = h.root / 'customer-key'
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(self.customer_key)],
                        check=True, timeout=5)
@@ -216,6 +217,7 @@ class RobotJourneys(unittest.TestCase):
             # The real time again: the delivery counts as a sample of the account's visibility.
             w.h.sql(f"UPDATE provisiond.operations SET about_to_order_at='{ordered}' WHERE id='{op}'")
             w.robot.servers[101]['readable'] = 0
+            w.robot.hide_orders = False
             machine = w.machine(op)
             self.assertEqual(len(alarms(w, 'provider_delivery_identity_mismatch')), 1)
             self.assertEqual(machine['external_id'], '101')
@@ -507,9 +509,9 @@ class IncludedInstallation(unittest.TestCase):
 
             (w.control / 'hold-robot-installing').touch()
             operation = w.order(tenant, 'initial')
-            w.restart_at('hold-robot-installing', operation)
             (w.control / 'hold-robot-after-reboot').touch()
             w.robot.keep_rescue_active = True
+            w.restart_at('hold-robot-installing', operation)
             eventually(lambda: any(e.get('hold') == 'hold-robot-after-reboot' and e.get('subject') == operation
                                     for e in w.events('engine', 'test_held')), 35)
             paused = snapshot(w, operation)
@@ -569,12 +571,18 @@ class IncludedInstallation(unittest.TestCase):
                               row['machines'], row['ledger']), ('absent', 0, [], []))
             self.assertIsNone(row['operation']['installation_request'])
             self.assertEqual(len(w.robot.sent('POST', '/server/101/cancellation')), 1)
+            w.h.sql("UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(descriptor,'{max_month_cents}','3170')")
+            code, refusal = w.ask(tenant, 'monthly-cap-after-absence', 9)
+            self.assertEqual((code, refusal['error']['details'].get('sold_out')), (400, True))
+            w.h.sql(f"UPDATE provisiond.provider_accounts SET descriptor=jsonb_set(descriptor,'{{max_month_cents}}','{w.account['max_month_cents']}')")
 
             for offer, phase in enumerate(('unfound', 'in-progress', 'installing'), 2):
                 w.robot.hide_orders = phase == 'unfound'
                 w.robot.delivery = 0 if phase == 'installing' else 90
                 if phase == 'installing':
                     (w.control/'hold-robot-installing').touch()
+                if phase == 'unfound':
+                    w.robot.fault('POST', robot.ORDERS, 'lost')
                 op = w.order(tenant, phase, offer)
                 eventually(lambda: len(w.robot.sent('POST', robot.ORDERS)) == offer)
                 if phase == 'in-progress':
@@ -603,6 +611,26 @@ class IncludedInstallation(unittest.TestCase):
                 self.assertEqual(w.operation_reads(tenant, op, kind='provider')['error']['details']['reason'], 'not_ready_in_time')
                 self.assertEqual(len(w.robot.sent('POST', f'/server/{100+offer}/cancellation')), 1)
                 self.assertFalse(w.robot.guests[100+offer].boots)
+            w.robot.rescue_faults.extend(['seed', 'no-fingerprints'])
+            w.robot.future_days = 1
+            late = w.order(tenant, 'seed-or-pins', 5)
+            eventually(lambda: alarms(w, 'provider_installation_cancellation_scheduled'), 45)
+            self.assertEqual(w.status(late), 'needs_reconciliation')
+            self.assertEqual(len(w.robot.sent('POST', '/server/105/cancellation')), 1)
+            guest = w.robot.guests[105]
+            self.assertFalse(any('Connection from' in log.read_text() for log in guest.folder.glob('rescue-2.log')))
+            with w.robot.lock:
+                w.robot.remove_server(105)
+            w.wait_status(late, 'failed')
+
+            w.robot.future_days = 0
+            w.robot.rescue_faults.append('clock')
+            w.robot.start_faults.append('silent')
+            clock = w.order(tenant, 'clock-or-start', 6)
+            w.wait_status(clock, 'failed', 35)
+            self.assertEqual((w.robot.guests[106].folder/'events').read_text().splitlines(),
+                             ['rescue-login', 'rescue-login', 'installation', 'utc-clock'])
+            self.assertEqual(len(w.robot.sent('POST', '/server/106/cancellation')), 1)
             private_seed_absent(w)
             w.clean()
 

@@ -474,16 +474,23 @@ impl Engine {
         }
         self.database.ensure_new_work()?;
         let component = self.database.reconciliation_component();
-        let due = self.transaction(&component, |tx| Box::pin(async move {
-            let rows = tx.rows(
+        let due = self
+            .transaction(&component, |tx| {
+                Box::pin(async move {
+                    let rows = tx.rows(
                 "SELECT o.id::text,o.tenant_id FROM provisiond.operations o WHERE kind='create'
-                 AND (status='needs_reconciliation' OR (status='running' AND about_to_order_at IS NOT NULL))
+                 AND status IN ('queued','running','needs_reconciliation')
                  AND clock_timestamp()>=(request_summary->>'ready_by')::timestamptz
                  AND COALESCE(error#>>'{details,reason}','')<>'not_ready_in_time'
                  ORDER BY tenant_id,id", &[],
             ).await?;
-            Ok(rows.iter().map(|r| (r.get::<_,String>(0),r.get::<_,String>(1))).collect::<Vec<_>>())
-        })).await?;
+                    Ok(rows
+                        .iter()
+                        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+                        .collect::<Vec<_>>())
+                })
+            })
+            .await?;
         for (id, tenant) in due {
             self.transaction(&component, move |tx| {
                 let (id, tenant) = (id.clone(), tenant.clone());

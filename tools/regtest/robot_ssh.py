@@ -22,7 +22,7 @@ class Guest:
         self.active = False
         self.last = None
         self.boots = 0
-        self.authorization = None
+        self.activation_fingerprint = None
         for directory in ('bin', 'images', 'scratch'):
             (folder / directory).mkdir(parents=True, mode=0o700)
         (folder / 'images/Ubuntu-24.04-amd64-base.tar.gz').touch()
@@ -96,7 +96,7 @@ ForceCommand {shlex.quote(str(self.folder / 'bin' / mode))}
             self.process = subprocess.Popen([shutil.which('sshd'), '-D', '-e', '-f', str(config)],
                                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
 
-    def activate(self, public):
+    def activate(self, public, fingerprint):
         self.active = True
-        self.authorization = public
+        self.activation_fingerprint = fingerprint
         (self.folder / 'activation.pub').write_text(public + '\n')

@@ -72,7 +72,12 @@ impl Transaction {
 
 impl Engine {
     /// OPS-52: one independently scheduled installation per account.
-    pub async fn reconcile_installation(&self, d: &Dispatcher, account: &str) -> Result<()> {
+    pub async fn reconcile_installation(
+        &self,
+        d: &Dispatcher,
+        account: &str,
+        cancelling: bool,
+    ) -> Result<()> {
         self.database.ensure_new_work()?;
         let descriptor = d.catalog.get(account).context("configured account")?;
         if descriptor["kind"] != crate::terms::ROBOT {
@@ -93,14 +98,21 @@ impl Engine {
                      FROM provisiond.operations o JOIN provisiond.provider_account_status s USING(provider_account)
                      WHERE provider_account=$1 AND s.status NOT IN ('credentials_rejected','terminated')
                         AND o.kind='create' AND o.status='needs_reconciliation' AND o.resolution IS NULL
-                        AND installation_step IS NOT NULL
+                        AND installation_step IS NOT NULL AND (installation_step='cancelling')=$2
                         AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_incidents WHERE closed_at IS NULL)
-                     ORDER BY installation_step='cancelling' AND installation_cancel_sent_at IS NOT NULL,installation_step_at,id LIMIT 1",
-                    &[&account],
+                     ORDER BY CASE WHEN $2 THEN COALESCE(resolution_attempted_at,installation_step_at)
+                                   ELSE installation_step_at END,id LIMIT 1",
+                    &[&account,&cancelling],
                 ).await?;
                 let Some(row) = rows.first() else { return Ok(None); };
+                let id: String = row.get(0);
+                if cancelling {
+                    tx.rows("UPDATE provisiond.operations SET resolution_attempted_at=clock_timestamp()
+                        WHERE id=$1::text::uuid AND status='needs_reconciliation' AND installation_step='cancelling'
+                        AND installation_attempt=$2 RETURNING id", &[&id,&row.get::<_,i32>(5)]).await?;
+                }
                 Ok(Some(Installation {
-                    id: row.get(0), tenant: row.get(1), server: row.get(2), ipv4: row.get(3),
+                    id, tenant: row.get(1), server: row.get(2), ipv4: row.get(3),
                     step: row.get(4), attempt: row.get(5), age: row.get(6), cancel_sent: row.get(7),
                     request: serde_json::from_str(row.get(8))?, pins: serde_json::from_str(row.get(9))?,
                     ready_by: row.get(10), seconds_left: row.get(11), fingerprint: row.get(12),
@@ -384,6 +396,21 @@ impl Engine {
                     .await?
                     .is_err()
             {
+                // PRV-18: an ambiguous activation/reset may still have left the next boot armed.
+                if matches!(path, "/install/activate" | "/install/reset")
+                    && Deadline::now() < rescue_deadline
+                {
+                    let _ = self
+                        .robot_installation_write(
+                            component,
+                            d,
+                            descriptor,
+                            "/install/clear",
+                            &body,
+                            "installing",
+                        )
+                        .await?;
+                }
                 return Ok(Err(ssh::SshFailure::Unavailable));
             }
         }

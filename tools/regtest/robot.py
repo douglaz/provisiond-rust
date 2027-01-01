@@ -217,7 +217,9 @@ class Robot:
                 return error(404, 'SERVER_NOT_FOUND')
             guest = self.guests[number]
             ip = self.servers[number]['view']['server_ip']
-            record = dict(server_number=number, server_ip=ip, active=guest.active)
+            record = dict(server_number=number, server_ip=ip, active=guest.active,
+                          authorized_key=[dict(key=dict(fingerprint=guest.activation_fingerprint))]
+                          if guest.active else [])
             if family == 'reset' and not tail and method == 'POST':
                 if args != {'type': ['hw']}:
                     return self.refuse('non-hardware reset')
@@ -234,7 +236,7 @@ class Robot:
                     key = self.keys.get(keys[0], {})
                     if not key.get('name', '').startswith('rescue-'):
                         return self.refuse('activation reused an order or customer key')
-                    guest.activate(key['data'])
+                    guest.activate(key['data'], keys[0])
                     record.update(active=True, password=secrets.token_hex(16))
                 elif method == 'DELETE':
                     guest.active = False

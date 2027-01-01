@@ -43,17 +43,26 @@ impl Transaction {
         let error = crate::wire::not_ready_in_time().0.to_string();
         let rows = self.rows(
             "UPDATE provisiond.operations o SET installation_request=NULL,
+                status=CASE WHEN status='queued' AND about_to_order_at IS NULL THEN 'failed' ELSE status END,
+                request=CASE WHEN status='queued' AND about_to_order_at IS NULL THEN NULL ELSE request END,
                 error=$3::text::jsonb || jsonb_build_object('details', COALESCE(o.error->'details','{}') || ($3::text::jsonb->'details')),
                 revision=revision+1,updated_at=clock_timestamp()
              WHERE id=$1::text::uuid AND tenant_id=$2 AND kind='create' AND resolution IS NULL
-                AND (status='needs_reconciliation' OR (status='running' AND about_to_order_at IS NOT NULL))
+                AND status IN ('queued','running','needs_reconciliation')
                 AND clock_timestamp()>=(request_summary->>'ready_by')::timestamptz
                 AND COALESCE(error#>>'{details,reason}','')<>'not_ready_in_time'
-             RETURNING commitment_id::text",
+             RETURNING commitment_id::text,status",
             &[&id, &tenant, &error],
         ).await?;
-        self.release_open_create(rows.first().map(|r| r.get(0)))
-            .await
+        let Some(row) = rows.first() else {
+            return Ok(false);
+        };
+        let commitment: Option<String> = row.get(0);
+        if row.get::<_, &str>(1) == "failed" {
+            self.release_create(id, commitment.as_deref()).await?;
+            return Ok(true);
+        }
+        self.release_open_create(commitment).await
     }
 
     /// OPS-33: release money only. STO-58's exclusion survives an unresolved outcome.

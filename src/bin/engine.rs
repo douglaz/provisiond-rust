@@ -274,11 +274,17 @@ async fn install_dedicated(
     engine: Arc<Engine>,
     dispatcher: Arc<provisiond::engine::Dispatcher>,
 ) -> anyhow::Result<()> {
-    futures_util::future::try_join_all(dispatcher.accounts().map(|account| {
+    let passes = dispatcher
+        .accounts()
+        .flat_map(|account| [(account, false), (account, true)]);
+    futures_util::future::try_join_all(passes.map(|(account, cancelling)| {
         let (engine, dispatcher) = (&engine, &dispatcher);
         async move {
             loop {
-                if let Err(error) = engine.reconcile_installation(dispatcher, account).await {
+                if let Err(error) = engine
+                    .reconcile_installation(dispatcher, account, cancelling)
+                    .await
+                {
                     engine.observe_lock().await?;
                     return Err::<(), anyhow::Error>(error);
                 }

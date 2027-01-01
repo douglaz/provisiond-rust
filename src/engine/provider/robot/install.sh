@@ -42,7 +42,7 @@ installer=$(readlink -f "$installer")
 test -x "$installer"
 images=$(dirname "$installer")/../images
 image=$(find "$images/" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' |
-    awk 'tolower($0) ~ /^ubuntu-(24\.04(\.[0-9]+)?|2404)(-noble)?-(amd64|64)-(base|minimal)\.tar\.(gz|zst|xz)$/' |
+    awk 'tolower($0) ~ /^ubuntu-(24\.04(\.[0-9]+)?|2404)(-noble)?-(amd64|64)-base\.tar\.(gz|zst|xz)$/' |
     sort -V | tail -n 1)
 test -n "$image"
 {
@@ -89,6 +89,9 @@ install -d -m 755 "$target/run/sshd"
 # Only now may the caller send the seed. Decode it directly to the installed filesystem.
 printf 'ready\n'
 seed=$target/var/lib/cloud/seed/nocloud
+test "$(realpath -m "$seed")" = "$(readlink -f "$target")/var/lib/cloud/seed/nocloud"
+[[ ! -e $seed/meta-data && ! -L $seed/meta-data ]]
+[[ ! -e $seed/user-data && ! -L $seed/user-data ]]
 install -d -m 700 "$seed"
 IFS= read -r line
 printf '%s' "$line" | base64 -d > "$seed/meta-data"
