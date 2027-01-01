@@ -9812,8 +9812,8 @@ Three tables of the service have a fixed size and serve everybody. A review of t
   fingerprint. Test transactions return cancelled and are absent from history, as measured.
 - The provider's local day supplies the auction cancellation bound. PostgreSQL interprets
   permitted-from dates at Berlin midnight and effective day-only dates at the end of the
-  Berlin day. Future permitted dates are included in protected runway, and the commitment is
-  unchanged. A refusal of `now` leads to a read of the constraint and a dated request only when
+  Berlin day. Future permitted dates are included in protected runway. A refusal of `now`
+  leads to a read of the constraint and a dated request only when
   that read proves an eligible future date. The accepted date survives a failed post-write read.
   A later direct absence stops the meter.
 
@@ -9832,3 +9832,25 @@ Three tables of the service have a fixed size and serve everybody. A review of t
   and subnet cleanup classification without enabling their purchase or a separate cleanup
   mutation. An attachment follow-up must implement and verify cleanup before accepting any
   product that can leave a billable address behind.
+
+### D-217. A ready auction order is attributed by number and main IPv4
+
+- PRV-42/43 and OPS-33 require the retained transaction's number and main IPv4 to agree with
+  the direct server read. The driver's untouchable list bars both attribution and cancellation.
+  Mismatched identity keeps the create and its reservation open and produces one operation alarm.
+- A keyless non-cancelled row prevents the transaction list from proving absence. Without a
+  positive match, the negative window releases the reserve while retaining the exclusion and
+  account capacity. A ready match keeps its identity when the list is unavailable or omits it.
+- STO-54 recovery probes use the Berlin offer day. When a restored order licence survives
+  without its fingerprint, a single valid registration named by that exact operation restores
+  the fingerprint. That recovery only reads the order channel.
+
+### D-218. Fund and meter dated cancellation through the accepted instant
+
+- PRV-13 and LDG-38/74 put the accepted instant in the gone settlement before it closes the
+  meter. An accepted date stays in force while Robot continues to show the server. The direct
+  absence proof still controls when the server ceases to count toward the account caps.
+- LDG-63 prices the unmetered span through the accepted cancellation instant at the current rate.
+  An accepted date and periodic re-derivation can reserve available funds for that span. The
+  remaining forward cost updates one `exception_branch` deficiency per machine. It is excluded
+  from incurred provider billing. The dated outcome is enabled only for Robot in the shared worker.

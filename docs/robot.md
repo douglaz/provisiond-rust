@@ -59,7 +59,8 @@ as healthy. Three failed logins can lock the source address out for ten minutes.
   true to exercise real-order behavior using disposable fixtures.
 - `untouchable` lists pre-existing foreign server numbers. An unlisted foreign server raises
   `unrecorded_provider_resource` and blocks new orders. Only a store-owned number with durable
-  auction transaction attribution is eligible for a changing request.
+  auction transaction attribution is eligible for a changing request. Listed numbers can
+  never attach to an order or be cancelled by the driver.
 - `max_servers` and `max_month_cents` are hard account caps. The caps count unsettled creates
   and machines whose disappearance has yet to be confirmed. A cap of zero stops new orders.
   Robot's order channel has 20 requests per day. A provider throttle closes the local channel for
@@ -85,6 +86,8 @@ server remains visible and billable. Read the machine state and `effective_cance
 Dates use Europe/Berlin. A future date raises `provider_cancellation_delayed`. A direct
 `SERVER_NOT_FOUND` response is the proof of absence. The Primary IPv4 and included IPv6 network
 are expected to go with the server. Review any surviving address reported by the account pass.
+While a dated cancellation is pending, the engine reserves available funds at the current rate
+through the effective instant and records any remaining cost as an operator deficiency.
 
 After the last cancellation, check the account's servers, IPs, subnets and active auction
 transactions in Robot. The transaction history can still show a ready order for a machine

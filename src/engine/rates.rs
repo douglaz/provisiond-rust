@@ -339,7 +339,7 @@ impl Engine {
         let oldest = i64::try_from(interval.as_millis() / 2)?;
         let due = self
             .transaction(&component, move |tx| {
-                Box::pin(async move { tx.due_runways(oldest).await })
+                Box::pin(async move { tx.due_runways(oldest, crate::terms::ROBOT).await })
             })
             .await?;
         for (id, tenant) in &due {

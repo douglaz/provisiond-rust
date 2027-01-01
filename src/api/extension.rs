@@ -139,11 +139,8 @@ impl State {
                 tail_error(vec![Error::conflict(Reason::CancellationCommitted)], vec![]).into(),
             );
         }
-        if let Some(commitment) = commitment {
-            tx.rows("UPDATE provisiond.commitments SET reserved_sats=reserved_sats+$2,version=version+1 WHERE id=$1::text::uuid AND state='open' RETURNING id",&[&commitment,&reserve]).await?;
-        } else {
-            tx.rows("INSERT INTO provisiond.commitments(tenant_id,machine_id,reserved_sats,state) VALUES($1,$2::text::uuid,$3,'open') RETURNING id",&[&tenant,&machine,&reserve]).await?;
-        }
+        tx.reserve_runway(tenant, machine, commitment.as_deref(), reserve)
+            .await?;
         if let Some(grace) = &grace {
             // A second extension before the server is on adds to the first one's reservation.
             tx.rows("UPDATE provisiond.runway_graces SET revive_at=COALESCE(revive_at,transaction_timestamp()),revive_sats=COALESCE(revive_sats,0)+$2,step_at=transaction_timestamp() WHERE id=$1::text::uuid RETURNING id",&[grace,&reserve]).await?;

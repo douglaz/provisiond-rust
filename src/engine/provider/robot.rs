@@ -151,7 +151,7 @@ impl Login {
     fn safe_text(&self, value: &str) -> bool {
         !value.contains(self.user.as_str())
             && !value.contains(self.password.as_str())
-            && !value.contains(self.authorization.as_str())
+            && !value.contains(self.authorization.trim_start_matches("Basic "))
             && !value.contains(char::is_control)
     }
 }
@@ -571,6 +571,9 @@ impl Client {
                             json!(locked || server["provider_restricted"] == true);
                     }
                 } else {
+                    if !self.credential.safe_text(&address.to_string()) {
+                        return Err(bad_reply());
+                    }
                     let key = match address {
                         IpAddr::V4(ip) => format!("{kind}-v4-{:08x}", u32::from(ip)),
                         IpAddr::V6(ip) => format!("{kind}-v6-{:032x}", u128::from(ip)),
@@ -599,6 +602,7 @@ impl Client {
         let region = s["dc"]
             .as_str()
             .and_then(offers::region)
+            .filter(|region| self.credential.safe_text(region))
             .ok_or_else(bad_reply)?;
         let cancelled = s["cancelled"].as_bool().ok_or_else(bad_reply)?;
         let state = if cancelled {
@@ -614,12 +618,14 @@ impl Client {
         if let Some(v4) = s["server_ip"]
             .as_str()
             .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            .filter(|ip| self.credential.safe_text(&ip.to_string()))
         {
             ips.push(IpAddr::V4(v4));
         }
         if let Some(v6) = s["server_ipv6_net"]
             .as_str()
             .and_then(|s| s.parse::<Ipv6Addr>().ok())
+            .filter(|ip| self.credential.safe_text(&ip.to_string()))
         {
             ips.push(IpAddr::V6(v6));
         }
@@ -640,10 +646,14 @@ impl Client {
             .get(state, &format!("/server/{server}"), deadline)
             .await
         {
-            Ok(mut value) if number(&value["server"])? == server => {
+            Ok(mut value) if number(&value["server"]).ok() == Some(server) => {
                 Ok(Some(value["server"].take()))
             }
-            Ok(_) => Err(bad_reply()),
+            Ok(_) => {
+                let mut error = bad_reply();
+                error.0["details"]["reason"] = json!("server_number_mismatch");
+                Err(error)
+            }
             Err(failure) if failure.code == Code::ServerMissing => Ok(None),
             Err(failure) => Err(failure.into()),
         }
@@ -690,28 +700,35 @@ impl Client {
                 if original.error.0["details"]["status"] == 409
                     || original.error.0["details"]["status"] == 400 =>
             {
-                let row = match self.constraints(state, id, deadline).await {
-                    Ok(row) => row,
-                    Err(refusal) if refusal.code == Code::ServerMissing => {
-                        return Ok(json!({"gone":true}));
-                    }
-                    Err(_) => return Err(original.into()),
-                };
-                if row["cancelled"] == true {
-                    Some(row)
-                } else {
+                let delayed = || {
                     self.alarm(
                         "provider_cancellation_delayed",
                         "Robot refused immediate cancellation",
                         json!({"provider_account":self.account,"external_id":id.to_string()}),
                     );
+                };
+                let row = match self.constraints(state, id, deadline).await {
+                    Ok(row) => row,
+                    Err(refusal) if refusal.code == Code::ServerMissing => {
+                        return Ok(json!({"gone":true}));
+                    }
+                    Err(_) => {
+                        delayed();
+                        return Err(original.into());
+                    }
+                };
+                if row["cancelled"] == true {
+                    Some(row)
+                } else {
                     let Some(day) = row["earliest_cancellation_date"]
                         .as_str()
                         .filter(|_| date(&row["earliest_cancellation_date"], false).is_some())
                     else {
+                        delayed();
                         return Err(original.into());
                     };
                     if NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err() || day <= today {
+                        delayed();
                         return Err(original.into());
                     }
                     match self.send(state, request(day), deadline, on_accepted).await {
@@ -719,7 +736,10 @@ impl Client {
                         Err(error) if error.code == Code::ServerMissing => {
                             return Ok(json!({"gone":true}));
                         }
-                        Err(error) => return Err(error.into()),
+                        Err(error) => {
+                            delayed();
+                            return Err(error.into());
+                        }
                     }
                 }
             }
@@ -775,9 +795,19 @@ impl Client {
             .as_ref()
             .expect("filled transaction listing");
         let mut matches = Vec::new();
+        let mut complete = true;
         for row in rows {
             let t = &row["transaction"];
-            let keys = t["authorized_key"].as_array().ok_or_else(bad_reply)?;
+            let keys = t["authorized_key"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            if t["status"] != "cancelled"
+                && !keys
+                    .iter()
+                    .any(|key| key["key"]["fingerprint"].as_str().is_some_and(fingerprint))
+            {
+                complete = false;
+            }
             if keys
                 .iter()
                 .any(|key| key["key"]["fingerprint"] == correlator)
@@ -785,7 +815,7 @@ impl Client {
                 matches.push(t);
             }
         }
-        let mut result = json!({"authoritative":true,"resources":[],"in_progress":false});
+        let mut result = json!({"authoritative":complete,"resources":[],"in_progress":false});
         let [transaction] = matches.as_slice() else {
             if !matches.is_empty() {
                 return Err(failure(
@@ -812,7 +842,10 @@ impl Client {
                     .filter(|id| *id > 0)
                     .ok_or_else(bad_reply)?;
                 result["resources"] = json!([{"account":self.account,"channel":"server_market",
-                    "correlator":correlator,"external_id":id.to_string()}]);
+                    "correlator":correlator,"external_id":id.to_string(),
+                    "server_ip":transaction["server_ip"].as_str()
+                        .filter(|ip| self.credential.safe_text(ip))
+                        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())}]);
             }
             _ => return Err(bad_reply()),
         }
@@ -935,6 +968,14 @@ impl Client {
             "/search" => self.search(state, text("correlator")?, deadline).await,
             "/get" => {
                 let id = external()?;
+                let delivery = body.get("delivery_ipv4");
+                let expected = delivery
+                    .and_then(Value::as_str)
+                    .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+                let mismatch = || not_sent("conflict", "delivery_identity");
+                if delivery.is_some() && (expected.is_none() || untouchable(settings, id)) {
+                    return Err(mismatch());
+                }
                 if body["resolution"] == true && !TEST {
                     let interval = Duration::from_secs(120);
                     state.direct_reads.retain(|_, at| at.elapsed() < interval);
@@ -943,9 +984,29 @@ impl Client {
                     }
                     state.direct_reads.insert(id, Instant::now());
                 }
-                let Some(server) = self.server_read(state, id, deadline).await? else {
+                let Some(server) =
+                    self.server_read(state, id, deadline)
+                        .await
+                        .map_err(|error| {
+                            if delivery.is_some()
+                                && error.0["details"]["reason"] == "server_number_mismatch"
+                            {
+                                mismatch()
+                            } else {
+                                error
+                            }
+                        })?
+                else {
                     return Ok(Value::Null);
                 };
+                if let Some(expected) = expected
+                    && server["server_ip"]
+                        .as_str()
+                        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+                        != Some(expected)
+                {
+                    return Err(mismatch());
+                }
                 let mut result = self.server(&server, &body["correlator"])?;
                 if body["delete_resolution"] == true && result["cancelled"] == true {
                     let row = self.constraints(state, id, deadline).await?;
@@ -962,9 +1023,13 @@ impl Client {
                 )
             }
             "/delete" => {
+                let server = external()?;
+                if untouchable(settings, server) {
+                    return Err(not_sent("conflict", "state"));
+                }
                 self.delete(
                     state,
-                    external()?,
+                    server,
                     authority,
                     text("offer_day")?,
                     deadline,
@@ -1178,4 +1243,21 @@ pub(super) fn untouchable(settings: &Value, id: u64) -> bool {
     settings["untouchable"]
         .as_array()
         .is_some_and(|a| a.contains(&json!(id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prv7_robot_rejects_bare_basic_payload_in_provider_text() {
+        let payload = STANDARD.encode("fixture-user:fixture-password");
+        let login = Login {
+            authorization: Zeroizing::new(format!("Basic {payload}")),
+            user: Zeroizing::new("fixture-user".into()),
+            password: Zeroizing::new("fixture-password".into()),
+        };
+        assert!(!login.safe_text(&format!("provider echoed {payload}")));
+        assert!(login.safe_text("ordinary provider text"));
+    }
 }

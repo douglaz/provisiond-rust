@@ -1,11 +1,13 @@
 """RB-A, PRV-9/13/26/32/40/41/42/43 and OPS-33 on the real store."""
 from contextlib import contextmanager
+from datetime import datetime, time, timedelta, timezone
 import json
 from pathlib import Path
 from secrets import token_hex
 import sys
 from threading import Thread
 import unittest
+from zoneinfo import ZoneInfo
 
 from harness import LOOPBACK, eventually
 from journey import LnvpsWorkflow
@@ -14,6 +16,7 @@ from test_lnvps_journey import cleanup_reports, iteration_only, journey_database
 from w4_regressions import funded
 from w5 import snapshot
 from w6 import deletion
+from w7 import establish, operator
 from workflow import PARAMETERS, Workflow, http, trace_events
 
 sys.path.insert(0, str(Path(__file__).parents[2] / 'tools/regtest'))
@@ -59,7 +62,7 @@ class RobotWorkflow(LnvpsWorkflow):
         assert machine['correlator_value'] == row['operation']['correlator_value']
         return machine
 
-    def restart_at(self, event=None, operation=None):
+    def restart_at(self, event=None, operation=None, restored=False):
         if event:
             eventually(lambda: any(e.get('subject') == operation and e.get('hold') == event
                                     for e in self.events('engine', 'test_held')))
@@ -68,6 +71,9 @@ class RobotWorkflow(LnvpsWorkflow):
         self.engine = None
         if event:
             (self.control / event).unlink()
+        if restored:
+            self.h.sql(f"""UPDATE provisiond.operations SET correlator_kind=NULL,correlator_value=NULL,
+                request_summary=request_summary-'correlator',restore_markers_untrusted=true WHERE id='{operation}'""")
         self.start_engine()
         self.converged('lab')
 
@@ -107,9 +113,28 @@ def robot_workflow(**settings):
 @iteration_only
 class RobotJourneys(unittest.TestCase):
     def test_one_offer_two_customers_delivery_caps_and_cleanup(self):
+        with robot_workflow(max_servers=1) as w:
+            a, b = (funded(w, key, 5000) for key in ('keyless-a', 'keyless-b'))
+            w.robot.delivery, w.robot.keyless = 90, True
+            w.robot.fault('POST', robot.ORDERS, 'lost')
+            op = w.order(a, 'keyless')
+            eventually(lambda: snapshot(w, op)['commitment']['state'] == 'closed', 16)
+            pending = snapshot(w, op)
+            self.assertEqual((pending['operation']['status'], len(pending['exclusions'])),
+                             ('needs_reconciliation', 1), 'keyless history released money but also decided the order')
+            status, reply = w.ask(b, 'keyless-cap', 2)
+            self.assertEqual((status, reply['error']['details'].get('sold_out')), (400, True))
+            with w.robot.lock:
+                (order,) = w.robot.orders.values()
+                order['due'] = 0
+                w.robot.keyless = False
+            self.assertEqual(w.machine(op)['external_id'], '101')
+            eventually(lambda: w.h.sql("SELECT count(*) FROM provisiond.machines WHERE state='deleted'") == '1', 30)
+            w.clean()
+
         with robot_workflow(delivery_alarm_seconds=3, visibility_seconds=3) as w:
             a, b = (funded(w, key, 5000) for key in ('auction-a', 'auction-b'))
-            w.robot.delivery, w.robot.hide_list, w.robot.hide_read = 90, 11, 2
+            w.robot.delivery, w.robot.hide_list, w.robot.hide_read = 90, 11, 30
             w.stop_engine()
             op = w.order(a, 'first')
             status, refused = w.ask(b, 'same-offer')
@@ -130,6 +155,10 @@ class RobotJourneys(unittest.TestCase):
             with w.robot.lock:
                 (order,) = w.robot.orders.values()
                 order['due'] = 0
+            eventually(lambda: snapshot(w, op)['operation']['error']['details']['reconciliation'].get('ready_seen_at'))
+            with w.robot.lock:
+                w.robot.hide_orders = True
+                w.robot.servers[101]['readable'] = 0
             machine = w.machine(op)
             self.assertEqual(machine['external_id'], '101')
             self.assertEqual(machine['state'], 'running')
@@ -156,7 +185,7 @@ class RobotJourneys(unittest.TestCase):
             for index, event in enumerate(('hold-robot-key', 'hold-robot-order'), 1):
                 (w.control / event).touch()
                 operation = w.order(tenant, event, index)
-                w.restart_at(event, operation)
+                w.restart_at(event, operation, restored=index == 2)
                 if index == 1:
                     w.wait_status(operation, 'failed')
                     self.assertFalse(w.robot.sent('POST', robot.ORDERS))
@@ -180,8 +209,39 @@ class RobotJourneys(unittest.TestCase):
             self.assertTrue(row['operation']['resolution_evidence']['order_cancelled'])
             self.assertEqual(len(w.robot.sent('POST', robot.ORDERS)), 3)
             w.clean()
+            w.stop_engine()
+            w.stop_api()
+            establish(w)
+            operator(w, 'prepare', extra={'CREDENTIALS_DIRECTORY': str(w.credentials)})
+            self.assertEqual(w.h.sql("SELECT status FROM provisiond.provider_account_status WHERE provider_account='lab'"), 'healthy')
 
     def test_foreign_servers_offer_changes_and_credential_stop(self):
+        with robot_workflow(untouchable=[71]) as w:
+            tenant = funded(w, 'mismatched', 5000)
+            w.robot.delivery = 90
+            orders = [w.order(tenant, f'mismatched-{offer}', offer) for offer in (1, 2)]
+            eventually(lambda: len(w.robot.orders) == 2)
+            w.robot.add_foreign(73)
+            w.robot.add_foreign(71)
+            with w.robot.lock:
+                for order in w.robot.orders.values():
+                    order['due'] = 0
+                w.robot.advance()
+                for order in w.robot.orders.values():
+                    transaction = order['transaction']
+                    if transaction['product']['id'] == 1:
+                        transaction['server_number'] = 73
+                    else:
+                        transaction.update(server_number=71, server_ip=w.robot.servers[71]['view']['server_ip'])
+            for op in orders:
+                eventually(lambda: (snapshot(w, op)['operation']['error'] or {}).get('details', {})
+                           .get('reconciliation', {}).get('identity_alarm')
+                           or w.status(op) == 'succeeded', 16)
+                row = snapshot(w, op)
+                self.assertEqual((row['operation']['status'], row['commitment']['state'], row['machines']),
+                                 ('needs_reconciliation', 'open', []), 'mismatched transaction granted server ownership')
+            eventually(lambda: len(alarms(w, 'provider_delivery_identity_mismatch')) == 2)
+
         with robot_workflow(untouchable=[71]) as w:
             tenant = funded(w, 'guarded', 5000)
             w.robot.add_foreign(71)
@@ -204,7 +264,8 @@ class RobotJourneys(unittest.TestCase):
             # A manually attached row is not proof this store bought the number.
             for number in (71, 72):
                 w.robot.add_foreign(number)
-                w.h.sql(f"""UPDATE provisiond.machines SET external_id='{number}',correlator_kind=NULL
+                correlator = "'ssh_key_fingerprint'" if number == 71 else "NULL"
+                w.h.sql(f"""UPDATE provisiond.machines SET external_id='{number}',correlator_kind={correlator}
                     WHERE id='{machine['id']}'""")
                 refused = deletion(w, tenant, machine['id'], f'foreign-{number}')
                 w.wait_status(refused, 'failed')
@@ -237,13 +298,43 @@ class RobotJourneys(unittest.TestCase):
     def test_throttles_and_future_cancellation(self):
         with robot_workflow() as w:
             tenant = funded(w, 'throttle', 5000)
+            berlin = ZoneInfo('Europe/Berlin')
+            day = datetime.now(berlin).date() - timedelta(days=1)
+            end = datetime.combine(day, time(0, 15), berlin)
+            utc = end.astimezone(timezone.utc)
+            self.assertNotEqual(utc.date(), end.date())
+            w.robot.effective_override = end.isoformat()
+            machine = w.machine(w.order(tenant, 'gone-with-date', 5))
+            gone = w.cancel(tenant, machine, 'already-gone-with-date')
+            exact = utc.isoformat()
+            self.assertEqual(w.h.sql(f"""SELECT effective_cancellation_date='{exact}'::timestamptz
+                AND meter_stopped_at=effective_cancellation_date FROM provisiond.machines WHERE id='{machine['id']}'"""),
+                             't', 'gone write charged beyond the accepted effective instant')
+            self.assertFalse(any(a.get('episode_id') == gone for a in alarms(w, 'provider_cancellation_delayed')))
+
+            machine = w.machine(w.order(tenant, 'listed-after-date', 6))
+            w.robot.cancel_delay = 60
+            w.cancel(tenant, machine, 'past-date-listed')
+            self.assertIn(int(machine['external_id']), w.robot.servers)
+            self.assertEqual(w.h.sql(f"""SELECT effective_cancellation_date='{exact}'::timestamptz
+                AND state='cancellation_scheduled' FROM provisiond.machines WHERE id='{machine['id']}'"""), 't')
+            # The meter's already posted seed precedes any further read. Place the test
+            # mark one second before the accepted date and let the periodic meter reach it.
+            seed = (utc - timedelta(seconds=1)).isoformat()
+            w.h.sql(f"""UPDATE provisiond.meter_totals SET high_water_mark='{seed}',billing_period='{utc:%Y-%m}'
+                WHERE subject_id='{machine['id']}'""")
+            eventually(lambda: w.h.sql(f"""SELECT max(high_water_mark)='{exact}'::timestamptz
+                FROM provisiond.meter_totals WHERE subject_id='{machine['id']}'""") == 't', 15)
+            with w.robot.lock:
+                w.robot.remove_server(int(machine['external_id']))
+            w.robot.effective_override = None
             w.robot.fault('POST', robot.ORDERS, 'throttle')
             refused = w.order(tenant, 'order-throttle', 1)
             w.wait_status(refused, 'failed')
             self.assertEqual(snapshot(w, refused)['operation']['error']['details']['status'], 403)
             status, reply = w.ask(tenant, 'stopped-by-order-limit', 2)
             self.assertEqual((status, reply['error']['kind']), (429, 'rate_limited'))
-            self.assertEqual(len(w.robot.sent('POST', robot.ORDERS)), 1)
+            self.assertEqual(len(w.robot.sent('POST', robot.ORDERS)), 3)
             eventually(lambda: w.h.sql("SELECT count(*) FROM provisiond.channel_closures WHERE closed_until>now()") == '0')
             machine = w.machine(w.order(tenant, 'future-cancellation', 2))
             w.robot.future_days, w.robot.refuse_now = 1, True
@@ -254,8 +345,31 @@ class RobotJourneys(unittest.TestCase):
             self.assertEqual(w.h.sql(f"SELECT state FROM provisiond.machines WHERE id='{machine['id']}'"), 'cancellation_scheduled')
             self.assertEqual({entry['details']['path'] for entry in alarms(w, 'provider_rate_limited')}, {robot.ORDERS, path})
             self.assertTrue(alarms(w, 'provider_cancellation_delayed'))
+            def coverage(machine):
+                return json.loads(w.h.sql(f"""SELECT jsonb_build_object('reserved',c.reserved_sats,
+                    'date',m.effective_cancellation_date,'deficiencies',
+                    (SELECT COALESCE(jsonb_object_agg(id,native_minor),'{{}}') FROM provisiond.operator_deficiencies
+                     WHERE machine_id=m.id AND cause='exception_branch')) FROM provisiond.machines m
+                    JOIN provisiond.commitments c ON c.machine_id=m.id AND c.state='open'
+                    WHERE m.id='{machine['id']}'"""))
+            covered = coverage(machine)
+            self.assertGreater(covered['reserved'], 500)
+            self.assertEqual(covered['deficiencies'], {})
+            eventually(lambda: w.h.sql("SELECT count(*) FROM provisiond.channel_closures WHERE closed_until>now()") == '0')
+            low = funded(w, 'cancellation-shortfall', 300)
+            another = w.machine(w.order(low, 'shortfall', 3))
+            w.cancel(low, another, 'insufficient-funds')
+            short = coverage(another)
+            (deficiency,) = short['deficiencies']
+            self.assertGreater(short['deficiencies'][deficiency], 0)
+            self.assertEqual(w.request('GET', '/v1/balance', tenant=low)['available_sats'], 0)
+            # This valid rate no longer fits in the machine's i64 runway fraction.
+            w.h.sql("UPDATE provisiond.rates SET value=jsonb_set(value,'{rate_num}','9007199254740881') WHERE currency='EUR'")
+            eventually(lambda: coverage(another)['deficiencies'].get(deficiency, 0) > short['deficiencies'][deficiency])
+            self.assertEqual(coverage(another)['date'], short['date'])
             with w.robot.lock:
                 w.robot.remove_server(int(machine['external_id']))
+                w.robot.remove_server(int(another['external_id']))
             eventually(lambda: w.h.sql("SELECT count(*) FROM provisiond.machines WHERE meter_stopped_at IS NULL") == '0')
             w.clean()
 

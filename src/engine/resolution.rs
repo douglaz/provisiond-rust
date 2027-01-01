@@ -209,8 +209,13 @@ impl Transaction {
             if r.verb == "applied" {
                 let machine:String=self.rows("SELECT machine_id::text FROM provisiond.operations WHERE id=$1::text::uuid",&[&r.id]).await?[0].get(0);
                 if r.automatic && r.evidence["scheduled"].is_object() {
-                    self.record_cancellation(&r.id, &r.evidence["scheduled"], &r.observed_at)
-                        .await?;
+                    self.record_cancellation(
+                        &r.id,
+                        &r.evidence["scheduled"],
+                        &r.observed_at,
+                        false,
+                    )
+                    .await?;
                 } else {
                     self.record_gone(&machine, &r.observed_at).await?;
                 }

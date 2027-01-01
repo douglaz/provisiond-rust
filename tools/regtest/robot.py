@@ -60,6 +60,9 @@ class Robot:
         self.delivery = 0
         self.hide_list = 0
         self.hide_read = 0
+        self.keyless = False
+        self.hide_orders = False
+        self.effective_override = None
         self.cancel_order = False
         self.keep_address = False
         self.cancel_delay = 0
@@ -146,7 +149,10 @@ class Robot:
             offer = self.offers.get(int(path.rsplit('/', 1)[1]))
             return (200, dict(product=offer)) if offer else error(404, 'NOT_FOUND')
         if path == ORDERS and method == 'GET':
-            return (200, [dict(transaction=o['transaction']) for o in self.orders.values()]) if self.orders else error(404, 'NOT_FOUND')
+            if self.hide_orders or not self.orders:
+                return error(404, 'NOT_FOUND')
+            return 200, [dict(transaction=dict(o['transaction'], authorized_key=[])
+                              if self.keyless else o['transaction']) for o in self.orders.values()]
         if path == ORDERS and method == 'POST':
             if 'comment' in args or set(args) != {'product_id', 'authorized_key[]', 'addon[]', 'test'}:
                 return self.refuse('unexpected auction fields')
@@ -201,7 +207,7 @@ class Robot:
                     if choice not in ('now', earliest):
                         return self.refuse('invalid cancellation date')
                     view['cancelled'] = True
-                    item['effective'] = earliest
+                    item['effective'] = self.effective_override or earliest
                     if not self.future_days:
                         item['gone'] = now + self.cancel_delay
                 return 200, dict(cancellation=dict(server_number=number, cancelled=view['cancelled'],
