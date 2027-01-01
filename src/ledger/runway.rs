@@ -50,6 +50,43 @@ impl Transaction {
         }
         Ok(())
     }
+    /// LDG-33/PRV-13c: the permitted-from instant is separate from its priced
+    /// local day end. Price the later cancellation obligation and keep it out
+    /// of spendable runway without increasing the customer's commitment.
+    pub async fn protected_runway_price(
+        &mut self,
+        machine: &str,
+        offer: &Value,
+        descriptor: &Value,
+        rate: &Value,
+    ) -> Result<pricing::RunwayPrice> {
+        let mut price = pricing::runway_price(offer, descriptor, rate)?;
+        let Some(zone) = descriptor["cancellation_date_zone"].as_str() else {
+            return Ok(price);
+        };
+        let rows = self.rows("WITH dates AS (SELECT
+                (COALESCE(earliest_cancellation_date,declared_cancellation_bound) AT TIME ZONE $2::text)::date AS permitted,
+                (transaction_timestamp() AT TIME ZONE $2::text)::date AS today,effective_cancellation_date AS effective
+            FROM provisiond.machines WHERE id=$1::text::uuid)
+            SELECT GREATEST(0,ceil(extract(epoch FROM (GREATEST(effective,
+                CASE WHEN permitted>today THEN (permitted+1)::timestamp AT TIME ZONE $2::text END)
+                -transaction_timestamp()))))::bigint FROM dates", &[&machine,&zone]).await?;
+        let seconds: i64 = rows
+            .first()
+            .context("cancellation exposure machine")?
+            .get(0);
+        if seconds > 0 {
+            let added = price
+                .extension_sats(seconds, false)
+                .unwrap_or(crate::wire::SAFE_INTEGER);
+            price.wind_sats = price
+                .wind_sats
+                .saturating_add(added)
+                .min(crate::wire::SAFE_INTEGER);
+        }
+        Ok(price)
+    }
+
     /// LDG-33/65/72: quarantine or no rate leaves the stored date unchanged, never a stale reprice.
     pub async fn derive_runway(&mut self, machine: &str) -> Result<Option<bool>> {
         let rows=self.rows("SELECT m.native_terms::text,m.provider_account FROM provisiond.machines m JOIN provisiond.provider_accounts p ON p.account=m.provider_account WHERE m.id=$1::text::uuid AND m.native_terms IS NOT NULL AND NOT m.meter_quarantined",&[&machine]).await?;
@@ -75,7 +112,9 @@ impl Transaction {
             return Ok(None);
         };
         let rate = serde_json::from_str(&rate.get::<_, String>(0))?;
-        let price = pricing::runway_price(&terms["offer"], &descriptor, &rate)?;
+        let price = self
+            .protected_runway_price(machine, &terms["offer"], &descriptor, &rate)
+            .await?;
         // LDG-33, LDG-16, OPS-41, ADR-0033: derive runway_until and abort_date via the compiled
         // Lean guard inside the advisory-locked transaction using exact transaction_timestamp().
         let runway_row = self

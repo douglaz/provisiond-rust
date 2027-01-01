@@ -36,7 +36,8 @@ impl State {
         // LDG-40: this one statement, after the lock, supplies the solvency verdict, its age and the rate.
         let rows = tx
             .rows(
-                "SELECT m.native_terms::text,m.provider_account,m.destroy_committed IS NOT NULL,
+                "SELECT m.native_terms::text,m.provider_account,
+                    m.destroy_committed IS NOT NULL OR (m.state='cancellation_scheduled' AND m.effective_cancellation_date IS NOT NULL),
                     m.meter_stopped_at IS NOT NULL OR m.meter_quarantined,
                     c.id::text,f.halted OR NOT s.ledger_valid,
                     (SELECT value::text FROM provisiond.current_rates r
@@ -82,8 +83,14 @@ impl State {
         let mut unchecked = Vec::new();
         let mut reserve = 0;
         if let Some(rate) = row.get::<_, Option<&str>>(6) {
-            let price =
-                pricing::runway_price(&terms["offer"], &descriptor, &serde_json::from_str(rate)?)?;
+            let price = tx
+                .protected_runway_price(
+                    machine,
+                    &terms["offer"],
+                    &descriptor,
+                    &serde_json::from_str(rate)?,
+                )
+                .await?;
             // LDG-62: the added time at the current rate, rounded up; a commitment this opens also
             // covers what the wind-down needs, or that would be sold as runnable time.
             reserve = price

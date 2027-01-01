@@ -53,6 +53,11 @@ pub enum Outcome {
     DeleteGone {
         observed_at: chrono::DateTime<chrono::Utc>,
     },
+    DeleteScheduled {
+        dates: Value,
+        gone: bool,
+        observed_at: chrono::DateTime<chrono::Utc>,
+    },
     DeleteFailure {
         error: Value,
     },
@@ -1288,6 +1293,14 @@ async fn apply_outcome(tx: &mut Transaction, c: &Claim, outcome: &Outcome) -> Re
     match outcome {
         Outcome::DeleteGone { observed_at } => tx.settle_delete_gone(c, observed_at).await,
         Outcome::DeleteFailure { error } => tx.delete_failure(c, error).await,
+        Outcome::DeleteScheduled {
+            dates,
+            gone,
+            observed_at,
+        } => {
+            tx.settle_scheduled_delete(c, dates, *gone, observed_at)
+                .await
+        }
         Outcome::VerifiedCreateDetails {
             external_id,
             earliest_date,

@@ -966,8 +966,7 @@ impl State {
         }
         // D-152: under the same row lock, and before any money is set aside.
         tx.room_for(account, None, &o).await?;
-        let declared =
-            pricing::cancellation_date(&o, descriptor)?.map(|date| format!("{date}T00:00:00Z"));
+        let declared = pricing::cancellation_bound_stamp(&o, descriptor)?;
         let request = CreateRequest {
             tenant: tenant.into(),
             scope_kind: "tenant".into(),

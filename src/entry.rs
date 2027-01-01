@@ -143,7 +143,7 @@ pub fn internal_test_accounts<'a>(
     for (account, descriptor) in descriptors {
         ensure!(
             crate::terms::caps(descriptor)?.is_some(),
-            "PROVISIOND_PROFILE=internal-test refuses provider account {account}: only a Hetzner Cloud account with both caps"
+            "PROVISIOND_PROFILE=internal-test refuses provider account {account}: expected a capped provider account"
         );
         accounts += 1;
     }

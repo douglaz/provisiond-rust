@@ -227,6 +227,13 @@ impl Engine {
             )
             .await?;
         let observed_at = chrono::Utc::now();
+        if result["effective_cancellation_date"].is_string() {
+            return Ok(Some(Outcome::DeleteScheduled {
+                gone: result["gone"] == true,
+                dates: result,
+                observed_at,
+            }));
+        }
         if result["gone"] == true {
             self.test_hold("hold-gone-write", &c.id).await?;
             return Ok(Some(Outcome::DeleteGone { observed_at }));

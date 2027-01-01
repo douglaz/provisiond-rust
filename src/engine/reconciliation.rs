@@ -253,6 +253,8 @@ impl Engine {
             .context("retained delete identity")?;
         let machine = row["machine_id"].as_str().context("delete machine")?;
         let _exit_read = self.begin_exit_read(machine);
+        let mut scheduled = Value::Null;
+        let robot = descriptor["kind"] == crate::terms::ROBOT;
         let (verb, observed_at) = if crate::pricing::pay_first(descriptor) {
             let at = self
                 .read_pay_first_delete_resolution(component, d, row)
@@ -265,7 +267,8 @@ impl Engine {
                     d,
                     descriptor,
                     "/get",
-                    &json!({"account":account,"operation":id,"external_id":external,"resolution":true}),
+                    &json!({"account":account,"operation":id,"external_id":external,"resolution":true,
+                        "delete_resolution":robot}),
                 )
                 .await?;
             let verb = match result {
@@ -274,6 +277,13 @@ impl Engine {
                 Ok(v) if v["external_id"] == external && v["account"] == account => {
                     match v["present"].as_bool() {
                         Some(false) => Some("applied"),
+                        Some(true) if robot && v["scheduled"].is_object() => {
+                            scheduled = v["scheduled"].clone();
+                            Some("applied")
+                        }
+                        // Robot can keep showing the server after accepting an
+                        // immediate cancellation. Presence alone settles nothing.
+                        Some(true) if robot => None,
                         Some(true) => Some("not_applied"),
                         None => None,
                     }
@@ -293,7 +303,7 @@ impl Engine {
                 verb: verb.into(),
                 resolver: "engine".into(),
                 automatic: true,
-                evidence: json!({"source":"direct_read","external_id":external,"past_effective_window":true}),
+                evidence: json!({"source":"direct_read","external_id":external,"past_effective_window":true,"scheduled":scheduled}),
                 machine: Value::Null,
                 earliest_date: None,
                 observed_at,
@@ -351,7 +361,8 @@ impl Engine {
                 tx.rows("UPDATE provisiond.operations SET mutation_wait_ended_at=updated_at WHERE id=$1::text::uuid AND tenant_id=$2 AND status='needs_reconciliation' AND mutation_wait_ended_at IS NULL RETURNING id",&[&id,&tenant]).await?;
             }
             // OPS-27: a durable LNVPS absence is usable even after credential rejection.
-            let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(o)||jsonb_build_object('wait_ended',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_visibility_ms',ceil(1000*greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))::bigint)),'[]')::text
+            let rows=tx.rows("SELECT COALESCE(jsonb_agg(to_jsonb(o)||jsonb_build_object(
+                'restoring',EXISTS(SELECT 1 FROM provisiond.recovery_incidents WHERE closed_at IS NULL),'wait_ended',COALESCE(o.mutation_wait_ended_at,o.updated_at),'effective_visibility_ms',ceil(1000*greatest(COALESCE((a.descriptor->>'visibility_seconds')::numeric,1),COALESCE((SELECT max(extract(epoch FROM p.observed_at-p.dispatched_at)) FROM provisiond.provider_observations p WHERE p.provider_account=o.provider_account),0)))::bigint)),'[]')::text
              FROM provisiond.operations o JOIN provisiond.provider_accounts a ON a.account=o.provider_account
              WHERE o.status='needs_reconciliation' AND o.resolution IS NULL AND (
                 EXISTS(SELECT 1 FROM provisiond.provider_account_status s WHERE s.provider_account=o.provider_account AND s.status NOT IN ('credentials_rejected','terminated'))
@@ -381,7 +392,9 @@ impl Engine {
             };
             let resolution = async {
                 if row["kind"] == "create" {
-                    if crate::pricing::pay_first(descriptor) {
+                    if descriptor["kind"] == crate::terms::ROBOT {
+                        Box::pin(self.reconcile_delivery(&component, d, descriptor, row)).await?;
+                    } else if crate::pricing::pay_first(descriptor) {
                         self.read_pay_first_resolution(&component, d, account, id, true)
                             .await?;
                     } else {
@@ -611,6 +624,30 @@ impl Engine {
             })
             .await?;
         let mut known: std::collections::BTreeSet<_> = ordered.into_iter().collect();
+        let robot = descriptor["kind"] == crate::terms::ROBOT;
+        if robot {
+            // Only report a remaining address that this account recorded on a machine.
+            // The untouchable exception affects the account report, never write authority.
+            let addresses: BTreeSet<_> = managed
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|m| {
+                    m["public_ips"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                })
+                .collect();
+            resources.retain(|id, resource| {
+                !provider::untouchable(descriptor, id)
+                    && (resource["attachment"] != true
+                        || resource["address"]
+                            .as_str()
+                            .is_some_and(|ip| addresses.contains(ip)))
+            });
+        }
         let capped = crate::terms::caps(descriptor)?.is_some();
         let pay_first = crate::pricing::pay_first(descriptor);
         let mut observations = Vec::new();
@@ -718,7 +755,11 @@ impl Engine {
                         tx.record_pay_first_observation(&id,&evidence,&at).await?;
                     }
                     if gone {tx.record_gone(&id,&at).await?;} else if !pay_first && resource["present"]==true {
-                        tx.rows("UPDATE provisiond.machines SET state=$2,state_observed_at=$3::text::timestamptz WHERE id=$1::text::uuid AND meter_stopped_at IS NULL AND (state_observed_at IS NULL OR state_observed_at<=$3::text::timestamptz) RETURNING id",&[&id,&resource["state"].as_str().unwrap_or("unknown"),&at.to_rfc3339()]).await?;
+                        tx.rows("UPDATE provisiond.machines SET state=CASE WHEN $4 AND effective_cancellation_date IS NOT NULL
+                            THEN 'cancellation_scheduled' ELSE $2 END,state_observed_at=$3::text::timestamptz
+                            WHERE id=$1::text::uuid AND meter_stopped_at IS NULL
+                            AND (state_observed_at IS NULL OR state_observed_at<=$3::text::timestamptz)
+                            RETURNING id",&[&id,&resource["state"].as_str().unwrap_or("unknown"),&at.to_rfc3339(),&robot]).await?;
                     }
                     // D-153: the provider gives no time for its counter, so this is the time of the read.
                     if !gone && let Some(allowance)=resource["traffic_allowance_bytes"].as_i64() {
@@ -858,9 +899,12 @@ impl Engine {
             .iter()
             .filter(|(id, _)| !known.contains(*id))
             .map(|(id, resource)| {
-                json!({"kind":"machine","resource":id,"details":{"provider_account":account,
-                    "resource_kind":"machine","external_id":id,"channel":resource["channel"],
-                    "correlator":resource["correlator"]}})
+                let mut details = json!({"provider_account":account,"resource_kind":"machine",
+                    "external_id":id,"channel":resource["channel"],"correlator":resource["correlator"]});
+                if resource["attachment"] == true {
+                    details["address"] = resource["address"].clone();
+                }
+                json!({"kind":"machine","resource":id,"details":details})
             })
             .collect();
         let (mut deletions, mut unowned) = (Vec::new(), Vec::new());
@@ -914,6 +958,213 @@ impl Engine {
             }
         }
         Ok((reports, deletions, unowned))
+    }
+
+    /// PRV-32/42/43 and OPS-33: transaction attribution and current server
+    /// presence are separate proofs. A ready transaction gets its own
+    /// visibility window, starting when we first read it as ready.
+    async fn reconcile_delivery(
+        &self,
+        component: &Component,
+        d: &Dispatcher,
+        descriptor: &Value,
+        row: &Value,
+    ) -> Result<()> {
+        let id = row["id"].as_str().context("operation")?;
+        let tenant = row["tenant_id"].as_str().context("tenant")?;
+        let account = row["provider_account"].as_str().context("account")?;
+        let wait_ended = row["wait_ended"].as_str().context("wait end")?;
+        let previous = &row["error"]["details"]["reconciliation"];
+        let read_at = chrono::Utc::now();
+        let wait = chrono::DateTime::parse_from_rfc3339(wait_ended)?;
+        let age = (read_at - wait.with_timezone(&chrono::Utc)).num_milliseconds();
+        let visibility = row["effective_visibility_ms"]
+            .as_i64()
+            .context("visibility window")?;
+        let fingerprint = row["correlator_value"]
+            .as_str()
+            .filter(|_| row["correlator_kind"] == "ssh_key_fingerprint");
+        let channel = "server_market";
+        // Without the acknowledged fingerprint the POST was never licensed.
+        let mut certain_absence = fingerprint.is_none()
+            && row["about_to_order_at"].is_string()
+            && row["restore_markers_untrusted"] != true
+            && row["restoring"] != true
+            && row["error"]["details"]["incident_id"].is_null();
+        let mut evidence = json!({
+            "source":"auction_transactions","authoritative":false,"matches":0,
+            "provider_identifiers":previous["provider_identifiers"].as_array().cloned().unwrap_or_default(),
+            "in_progress":previous["in_progress"] == true,
+            "single_match":previous["single_match"] == true,
+            "ready_seen_at":previous["ready_seen_at"],
+            "delivery_alarm":previous["delivery_alarm"] == true,
+        });
+        let mut machine = Value::Null;
+        let mut earliest_date = None;
+        let mut observed_at = read_at;
+        if let Some(fingerprint) = fingerprint {
+            let input = json!({"account":account,"operation":id,"channel":channel,
+                "correlator":fingerprint,"resolution":true});
+            if let Ok(found) = self
+                .reconciliation_call(component, d, descriptor, "/search", &input)
+                .await?
+            {
+                let authoritative = found["authoritative"] == true;
+                evidence["authoritative"] = json!(authoritative);
+                if authoritative && found["cancelled"] == true {
+                    certain_absence = true;
+                    evidence["order_cancelled"] = json!(true);
+                    evidence["in_progress"] = json!(false);
+                    evidence["single_match"] = json!(false);
+                } else if authoritative && found["in_progress"] == true {
+                    evidence["in_progress"] = json!(true);
+                } else if authoritative
+                    && let Some([resource]) = found["resources"].as_array().map(Vec::as_slice)
+                    && resource["account"] == account
+                    && resource["channel"] == channel
+                    && resource["correlator"] == fingerprint
+                    && let Some(external) = resource["external_id"]
+                        .as_str()
+                        .filter(|n| safe_identity(n))
+                {
+                    let prior = previous["provider_identifiers"][0].as_str();
+                    // A later listing with a different identity cannot overwrite a positive match.
+                    if prior.is_none_or(|prior| external == prior) {
+                        let ready_seen = previous["ready_seen_at"]
+                            .as_str()
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|at| at.with_timezone(&chrono::Utc))
+                            .unwrap_or_else(chrono::Utc::now);
+                        evidence["ready_seen_at"] = json!(ready_seen);
+                        evidence["matches"] = json!(1);
+                        evidence["provider_identifiers"] = json!([external]);
+                        evidence["in_progress"] = json!(false);
+                        evidence["single_match"] = json!(true);
+                        let get = json!({"account":account,"operation":id,"external_id":external,
+                            "correlator":fingerprint,"resolution":true});
+                        if let Ok(got) = self
+                            .reconciliation_call(component, d, descriptor, "/get", &get)
+                            .await?
+                        {
+                            observed_at = chrono::Utc::now();
+                            if got["present"] == true
+                                && got["account"] == account
+                                && got["external_id"] == external
+                                && got["correlator"] == fingerprint
+                                && got["state"] == "running"
+                                && got["public_ips"].as_array().is_some_and(|ips| {
+                                    ips.iter().any(|ip| {
+                                        ip.as_str().is_some_and(|ip| {
+                                            ip.parse::<std::net::Ipv4Addr>().is_ok()
+                                        })
+                                    })
+                                })
+                            {
+                                earliest_date = self
+                                    .reconciliation_call(
+                                        component,
+                                        d,
+                                        descriptor,
+                                        "/constraints",
+                                        &get,
+                                    )
+                                    .await?
+                                    .ok()
+                                    .and_then(|v| {
+                                        v["earliest_cancellation_date"].as_str().map(str::to_owned)
+                                    });
+                                machine = got;
+                            } else if got.is_null()
+                                && (read_at - ready_seen).num_milliseconds() >= visibility
+                            {
+                                evidence["direct_absence"] = json!(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !self.reconciliation_read_boundary(component, id).await? {
+            return Ok(());
+        }
+        let negative = descriptor["negative_seconds"]
+            .as_i64()
+            .context("negative window")?
+            * 1000;
+        let absent = certain_absence
+            || evidence["direct_absence"] == true
+            || evidence["authoritative"] == true
+                && evidence["matches"] == 0
+                && evidence["in_progress"] == false
+                && evidence["single_match"] == false
+                && age >= negative
+                && age >= visibility;
+        if !absent && machine.is_null() && evidence["delivery_alarm"] == false {
+            let begin = row["about_to_order_at"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .unwrap_or(wait);
+            let alarm_seconds = descriptor["delivery_alarm_seconds"]
+                .as_i64()
+                .context("delivery alarm")?;
+            if (read_at - begin.with_timezone(&chrono::Utc)).num_seconds() >= alarm_seconds {
+                crate::alarm::named_alarm(
+                    "engine",
+                    "provider_delivery_overdue",
+                    id,
+                    "Robot order is still unresolved; check the auction transactions",
+                    &json!({"provider_account":account,"operation":id}),
+                );
+                evidence["delivery_alarm"] = json!(true);
+            }
+        }
+        if certain_absence && fingerprint.is_none() {
+            evidence["order_never_sent"] = json!(true);
+        }
+        let (id, tenant, account, wait_ended) = (
+            id.to_owned(),
+            tenant.to_owned(),
+            account.to_owned(),
+            wait_ended.to_owned(),
+        );
+        let resolution = (absent || !machine.is_null()).then(|| Resolution {
+            id: id.clone(),
+            tenant: tenant.clone(),
+            verb: if absent { "absent" } else { "observed" }.into(),
+            resolver: "engine".into(),
+            automatic: true,
+            evidence: evidence.clone(),
+            machine,
+            earliest_date,
+            observed_at,
+        });
+        self.transaction(component, move |tx| {
+            let (id, tenant, account, wait_ended, evidence, resolution) = (
+                id.clone(),
+                tenant.clone(),
+                account.clone(),
+                wait_ended.clone(),
+                evidence.clone(),
+                resolution.clone(),
+            );
+            Box::pin(async move {
+                if let Some(r) = resolution {
+                    if certain_absence {
+                        tx.resolve(&r).await?;
+                        return Ok(());
+                    }
+                    if resolve_past_window(tx, &account, &read_at, &wait_ended, &r)
+                        .await?
+                        .is_some()
+                    {
+                        return Ok(());
+                    }
+                }
+                record_search(tx, &id, &tenant, &evidence).await
+            })
+        })
+        .await?;
+        Ok(())
     }
 
     async fn reconcile_create(
