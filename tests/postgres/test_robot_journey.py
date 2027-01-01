@@ -34,8 +34,13 @@ class RobotWorkflow(LnvpsWorkflow):
         self.credentials = h.root / 'credentials'
         self.credentials.mkdir(mode=0o700)
         (self.credentials / 'auction').write_text(f'auction-journey\n{password}\n')
-        Workflow.__init__(self, h, operator=True,
-                          parameters=dict(PARAMETERS, listing_refresh_seconds=2, rederivation_seconds=1))
+        try:
+            Workflow.__init__(self, h, operator=True,
+                              parameters=dict(PARAMETERS, listing_refresh_seconds=2, rederivation_seconds=1))
+        except BaseException:
+            self.server.shutdown()
+            self.server.server_close()
+            raise
 
     def launch_api(self):
         if self.children[-1:] == [self.rail]:
@@ -170,9 +175,29 @@ class RobotJourneys(unittest.TestCase):
                 w.robot.servers[101]['readable'] = 0
             eventually(lambda: alarms(w, 'provider_delivery_identity_mismatch'))
             self.assertEqual(w.status(op), 'needs_reconciliation')
+            def two_attempts():
+                for _ in range(2):
+                    attempted = snapshot(w, op)['operation']['resolution_attempted_at']
+                    eventually(lambda: snapshot(w, op)['operation']['resolution_attempted_at'] != attempted)
             with w.robot.lock:
                 del w.robot.orders['duplicate']
+                transaction['server_number'] = 199
+            two_attempts()
+            self.assertEqual(w.status(op), 'needs_reconciliation', 'a changed server number still granted ownership')
+            with w.robot.lock:
+                transaction['server_number'] = 101
+                w.robot.servers[101]['readable'] = float('inf')
                 w.robot.hide_orders = True
+            # Past the provider's history the matched order keeps its reserve, and only the server itself can settle it.
+            ordered = w.h.sql(f"SELECT about_to_order_at FROM provisiond.operations WHERE id='{op}'")
+            w.h.sql(f"UPDATE provisiond.operations SET about_to_order_at=about_to_order_at-interval '29 days' WHERE id='{op}'")
+            two_attempts()
+            kept = snapshot(w, op)
+            self.assertEqual((kept['operation']['status'], kept['commitment']['state']), ('needs_reconciliation', 'open'))
+            self.assertTrue(kept['operation']['error']['details']['reconciliation']['single_match'])
+            # The real time again: the delivery counts as a sample of the account's visibility.
+            w.h.sql(f"UPDATE provisiond.operations SET about_to_order_at='{ordered}' WHERE id='{op}'")
+            w.robot.servers[101]['readable'] = 0
             machine = w.machine(op)
             self.assertEqual(len(alarms(w, 'provider_delivery_identity_mismatch')), 1)
             self.assertEqual(machine['external_id'], '101')
@@ -345,10 +370,7 @@ class RobotJourneys(unittest.TestCase):
                     meter_seed_at='{seed.isoformat()}' WHERE id='{machine['id']}';
                 UPDATE provisiond.meter_totals SET high_water_mark='{seed.isoformat()}',billing_period='{seed:%Y-%m}'
                     WHERE subject_id='{machine['id']}'""")
-            gone_hold = w.control / 'hold-gone-write'
-            gone_hold.touch()
             w.cancel(tenant, machine, 'already-gone-with-date')
-            gone_hold.unlink()
             self.assertEqual(w.h.sql(f"""SELECT effective_cancellation_date='{exact}'::timestamptz
                 AND meter_stopped_at=effective_cancellation_date FROM provisiond.machines WHERE id='{machine['id']}'"""),
                              't', 'gone write charged beyond the accepted effective instant')

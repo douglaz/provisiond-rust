@@ -374,7 +374,7 @@ impl Transaction {
             .as_str()
             .context("cancellation date")?;
         let rows = self.rows("UPDATE provisiond.machines m SET
-                effective_cancellation_date=COALESCE(m.effective_cancellation_date,$2::text::timestamptz),
+                effective_cancellation_date=$2::text::timestamptz,
                 earliest_cancellation_date=COALESCE($3::text::timestamptz,m.earliest_cancellation_date),
                 state=CASE WHEN meter_stopped_at IS NULL THEN 'cancellation_scheduled' ELSE state END,
                 state_observed_at=GREATEST(state_observed_at,$4::text::timestamptz)

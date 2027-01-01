@@ -56,9 +56,11 @@ fn x86(product: &Value) -> bool {
         "Intel Core i5",
         "Intel Core i7",
         "Intel Core i9",
+        "Intel Xeon E-",
         "Intel Xeon E3",
         "Intel Xeon E5",
         "Intel Xeon E7",
+        "Intel Xeon W-",
         "Intel Xeon Gold",
         "Intel Xeon Silver",
         "Intel Xeon Platinum",
@@ -66,11 +68,14 @@ fn x86(product: &Value) -> bool {
         "AMD EPYC ",
         "AMD Athlon 64 ",
     ];
-    x86_64_families.iter().any(|prefix| cpu.starts_with(prefix))
-        && product
-            .get("arch")
-            .or_else(|| product.get("@deprecated arch"))
-            .is_none_or(|v| v == &json!([64]))
+    // The market writes both "Xeon" and "XEON".
+    x86_64_families.iter().any(|prefix| {
+        cpu.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    }) && product
+        .get("arch")
+        .or_else(|| product.get("@deprecated arch"))
+        .is_none_or(|v| v == &json!([64]))
 }
 
 pub(super) fn read(product: &Value, settings: &Value, today: &str) -> Option<Offer> {

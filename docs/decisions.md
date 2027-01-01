@@ -9781,7 +9781,8 @@ Three tables of the service have a fixed size and serve everybody. A review of t
 
 - Robot authenticates to the designated HTTPS origin, recognizes the account by its marker, and
   consults the store for server-write authority. The sender checks every server cancellation,
-  including the dated fallback. `untouchable` affects only the foreign-server sale gate.
+  including the dated fallback. `untouchable` keeps a foreign server out of the sale gate, and
+  bars attribution and cancellation (D-217).
 - A sweep takes one account-wide server read regardless of the number of running servers. With
   five servers, one order in delivery and one deletion at work, a 60-second sweep and 120-second
   direct-reconciliation pace budget 60 list reads + 1 pre-order inventory + 30 delete confirmation
@@ -9838,12 +9839,16 @@ Three tables of the service have a fixed size and serve everybody. A review of t
 - PRV-42/43 and OPS-33 require the retained transaction's number and main IPv4 to agree with
   the direct server read. The driver's untouchable list bars both attribution and cancellation.
   Mismatched identity keeps the create and its reservation open and produces one operation alarm.
+  A transaction that later names another number or address is a mismatch too: nothing attaches
+  while it does, and the automatic absence of that order is off.
 - A keyless non-cancelled row prevents the transaction list from proving absence. Without a
   positive match, the negative window releases the reserve while retaining the exclusion and
-  account capacity. At 28 days the same release applies and automatic resolution ends, leaving
-  a margin inside the 30-day listing. A ready row needs an IPv4 before a direct read. A retained
-  ready identity survives omissions and failed reads. Multiple transactions with the same
-  fingerprint block attachment and raise the identity alarm.
+  account capacity. From 28 days on, a margin inside the 30-day listing, a missing row proves
+  nothing. An order seen in process or matched before keeps its reserve, and a row that is still
+  shown or the direct read of its server can settle it; otherwise an operator does. A ready row
+  needs an IPv4 before a direct read. A retained ready identity survives omissions and failed
+  reads. Multiple transactions with the same fingerprint block attachment and raise the identity
+  alarm.
 - STO-54 recovery probes use the Berlin offer day. When a restored order licence survives
   without its fingerprint, recovery requires one valid registration named by the exact operation
   and one transaction carrying that fingerprint for the accepted auction product. That recovery
@@ -9852,8 +9857,10 @@ Three tables of the service have a fixed size and serve everybody. A review of t
 ### D-218. Fund and meter dated cancellation through the accepted instant
 
 - PRV-13 and LDG-38/74 put the accepted instant in the gone settlement before it closes the
-  meter. An accepted date stays in force while Robot continues to show the server. The direct
-  absence proof still controls when the server ceases to count toward the account caps.
+  meter. An accepted date stays in force while Robot continues to show the server, until a later
+  cancellation is accepted with another date. An account pass leaves a missing server to the
+  deletion at work, which brings that date. The direct absence proof still controls when the
+  server ceases to count toward the account caps.
 - LDG-63 prices the unmetered span through the accepted cancellation instant at the current rate.
   An accepted date and periodic re-derivation can reserve available funds for that span. The
   remaining forward cost updates one `exception_branch` deficiency per machine. It is excluded

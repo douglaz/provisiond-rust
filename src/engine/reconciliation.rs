@@ -105,19 +105,19 @@ async fn ordered_machines(tx: &mut Transaction, account: &str) -> Result<Vec<Str
 }
 
 /// PRV-36: settle on a read begun at `read_at` only if that was past the effective window from
-/// `wait_ended`, which a sample committed meanwhile can have widened. A machine found settles anyway.
+/// `window_start`, which a sample committed meanwhile can have widened. A machine found settles anyway.
 /// `None`: deferred, and nothing written.
 async fn resolve_past_window(
     tx: &mut Transaction,
     account: &str,
     read_at: &chrono::DateTime<chrono::Utc>,
-    wait_ended: &str,
+    window_start: &str,
     resolution: &Resolution,
 ) -> Result<Option<bool>> {
     crate::ledger::serialize(tx, &[&resolution.tenant]).await?;
     let sql = format!("SELECT $2::text::timestamptz-$3::text::timestamptz>={WINDOW}");
     let rows = tx
-        .rows(&sql, &[&account, &read_at.to_rfc3339(), &wait_ended])
+        .rows(&sql, &[&account, &read_at.to_rfc3339(), &window_start])
         .await?;
     if resolution.verb != "observed" && !rows[0].get::<_, bool>(0) {
         return Ok(None);
@@ -748,6 +748,11 @@ impl Engine {
                     if gone && !absence_past_window(tx,&account,&started,&observed_at,&id).await? {
                         return Ok(());
                     }
+                    // PRV-13: a cancellation at work brings the instant at which the charge ends.
+                    if gone && robot && !tx.rows("SELECT 1 FROM provisiond.operations
+                        WHERE machine_id=$1::text::uuid AND kind='delete' AND status='running'",&[&id]).await?.is_empty() {
+                        return Ok(());
+                    }
                     if pay_first && (gone || resource["present"]==true) {
                         let evidence = json!({"source":source,"present":!gone,"observed_at":at,
                             "state":resource["state"],"expires":resource["expires"],
@@ -980,7 +985,8 @@ impl Engine {
         let ordered = row["about_to_order_at"]
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-        // OPS-33: leave a margin inside the provider's 30-day history.
+        // OPS-33: past this margin inside the provider's 30-day history, a missing row proves
+        // nothing. What was read before keeps its reserve, and a row that is still shown counts.
         let past_horizon = ordered.is_some_and(|at| {
             read_at - at.with_timezone(&chrono::Utc) >= chrono::TimeDelta::days(28)
         });
@@ -998,10 +1004,9 @@ impl Engine {
             || row["error"]["details"]["incident_id"].is_string();
         // Without the acknowledged fingerprint the POST was never licensed during an ordinary
         // restart. A restore can lose that write after Robot accepted it.
-        let mut certain_absence =
-            fingerprint.is_none() && ordered.is_some() && !untrusted && !past_horizon;
-        let mut duplicate = false;
-        if fingerprint.is_none() && ordered.is_some() && untrusted && !past_horizon {
+        let mut certain_absence = fingerprint.is_none() && ordered.is_some() && !untrusted;
+        let (mut duplicate, mut conflict) = (false, false);
+        if fingerprint.is_none() && ordered.is_some() && untrusted {
             (fingerprint, duplicate) = self
                 .recover_delivery_key(component, d, descriptor, account, row)
                 .await?;
@@ -1009,8 +1014,8 @@ impl Engine {
         let mut evidence = json!({
             "source":"auction_transactions","authoritative":false,"matches":0,
             "provider_identifiers":previous["provider_identifiers"].as_array().cloned().unwrap_or_default(),
-            "in_progress":!past_horizon && previous["in_progress"] == true,
-            "single_match":!past_horizon && previous["single_match"] == true,
+            "in_progress":previous["in_progress"] == true,
+            "single_match":previous["single_match"] == true,
             "ready_seen_at":previous["ready_seen_at"],
             "ready_ipv4":previous["ready_ipv4"],
             "identity_alarm":previous["identity_alarm"] == true,
@@ -1031,11 +1036,9 @@ impl Engine {
             duplicate = found.as_ref().is_err_and(|error| {
                 error.0["details"]["reason"] == "duplicate_delivery_fingerprint"
             });
-            if let Ok(found) = found
-                && !past_horizon
-            {
+            if let Ok(found) = found {
                 evidence["authoritative"] =
-                    json!(ordered.is_some() && found["authoritative"] == true);
+                    json!(ordered.is_some() && !past_horizon && found["authoritative"] == true);
                 if evidence["single_match"] == false && found["cancelled"] == true {
                     certain_absence = true;
                     evidence["order_cancelled"] = json!(true);
@@ -1049,22 +1052,34 @@ impl Engine {
                     && let Some(external) = resource["external_id"]
                         .as_str()
                         .filter(|n| safe_identity(n))
-                    && previous["provider_identifiers"][0]
-                        .as_str()
-                        .is_none_or(|prior| prior == external)
                 {
-                    if evidence["ready_ipv4"].is_null() {
-                        evidence["ready_seen_at"] = json!(read_at);
-                        evidence["ready_ipv4"] = resource["server_ip"].clone();
+                    // PRV-42: one order delivers one server. Another number or address than the
+                    // retained one is no proof of either.
+                    let differs =
+                        |prior: &Value, now: &str| prior.as_str().is_some_and(|p| p != now);
+                    conflict = differs(&previous["provider_identifiers"][0], external)
+                        || resource["server_ip"]
+                            .as_str()
+                            .is_some_and(|ip| differs(&evidence["ready_ipv4"], ip));
+                    if conflict {
+                        evidence["authoritative"] = json!(false);
+                        evidence["delivery_mismatch"] = json!(true);
+                        evidence["identity_alarm"] = json!(true);
+                    } else {
+                        if evidence["ready_ipv4"].is_null() {
+                            evidence["ready_seen_at"] = json!(read_at);
+                            evidence["ready_ipv4"] = resource["server_ip"].clone();
+                        }
+                        evidence["provider_identifiers"] = json!([external]);
+                        evidence["in_progress"] = json!(false);
+                        evidence["single_match"] = json!(true);
                     }
-                    evidence["provider_identifiers"] = json!([external]);
-                    evidence["in_progress"] = json!(false);
-                    evidence["single_match"] = json!(true);
                 }
             }
             // The ready identity survives omissions, a failed list read and contrary transaction
             // states. Only a direct read can attach or establish absence.
             if !duplicate
+                && !conflict
                 && evidence["single_match"] == true
                 && evidence["ready_ipv4"].is_string()
                 && let Some(external) = evidence["provider_identifiers"][0].as_str()
@@ -1148,11 +1163,16 @@ impl Engine {
                 "external_id":evidence["provider_identifiers"][0]})
             });
         let alarm_id = id;
-        let (id, tenant, account, wait_ended) = (
+        // The window of a delivered server starts when its transaction was first read as ready.
+        let window_start = evidence["ready_seen_at"]
+            .as_str()
+            .filter(|_| evidence["direct_absence"] == true)
+            .unwrap_or(wait_ended);
+        let (id, tenant, account, window_start) = (
             id.to_owned(),
             tenant.to_owned(),
             account.to_owned(),
-            wait_ended.to_owned(),
+            window_start.to_owned(),
         );
         let resolution = (absent || !machine.is_null()).then(|| Resolution {
             id: id.clone(),
@@ -1166,11 +1186,11 @@ impl Engine {
             observed_at,
         });
         self.transaction(component, move |tx| {
-            let (id, tenant, account, wait_ended, evidence, resolution) = (
+            let (id, tenant, account, window_start, evidence, resolution) = (
                 id.clone(),
                 tenant.clone(),
                 account.clone(),
-                wait_ended.clone(),
+                window_start.clone(),
                 evidence.clone(),
                 resolution.clone(),
             );
@@ -1180,7 +1200,7 @@ impl Engine {
                         tx.resolve(&r).await?;
                         return Ok(());
                     }
-                    if resolve_past_window(tx, &account, &read_at, &wait_ended, &r)
+                    if resolve_past_window(tx, &account, &read_at, &window_start, &r)
                         .await?
                         .is_some()
                     {
