@@ -94,6 +94,9 @@ are skipped and unused drives are left untouched.
 The engine selects the newest matching Ubuntu 24.04 amd64 base image, keeps the installer's
 network configuration and gives root only the supplied public keys. Keep SSH reachable during
 the first boot. The engine checks the new SSH host key without logging in.
+The engine needs outbound TCP 22 to the server's public address, for the rescue login and for that
+check. The Kubernetes package allows it. A firewall of your own has to allow it too, or every order
+is bought, fails twice and is cancelled at the operator's cost.
 
 Cloud-init reads the customer's unchanged `user_data` from the root-only
 `/var/lib/cloud/seed/nocloud/` directory. The seed identifies the same instance on every

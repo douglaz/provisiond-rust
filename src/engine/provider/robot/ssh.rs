@@ -8,7 +8,7 @@ use k256::elliptic_curve::zeroize::Zeroizing;
 use md5::Md5;
 use ring::rand::{SecureRandom, SystemRandom};
 use russh::{
-    ChannelMsg, client,
+    ChannelMsg, Preferred, client,
     keys::{
         HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate,
         ssh_key::private::Ed25519Keypair,
@@ -184,6 +184,11 @@ async fn connect(
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(20)),
         keepalive_max: 3,
+        // The pins are of plain keys. A customer's first boot may give the server a certificate too.
+        preferred: Preferred {
+            host_key_certificates: (&[]).into(),
+            ..Default::default()
+        },
         ..Default::default()
     };
     // The library's own task outlives a caller that gives up during the key exchange.
@@ -297,7 +302,8 @@ impl Rescue {
         let keys =
             checked_keys(&request["ssh_public_keys"]).map_err(|_| SshFailure::Installation)?;
         let user_data = request["user_data"].as_str().unwrap_or_default();
-        let metadata = format!("instance-id: {operation}\nlocal-hostname: {hostname}\n");
+        // Quoted: a label such as `true` or `123` is text.
+        let metadata = format!("instance-id: {operation}\nlocal-hostname: \"{hostname}\"\n");
         let seconds = timeout.as_secs().max(1);
         let script = SCRIPT.replace("@POST_INSTALL@", HOOK);
         let command = format!("bash -c '{}' -- {seconds}", script.replace('\'', "'\\''"));

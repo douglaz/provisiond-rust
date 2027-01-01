@@ -94,7 +94,7 @@ spec:
             matchLabels: {app.kubernetes.io/component: api}
       ports: [{port: 9090}]
   egress:
-    # The provider and the price venues change their addresses, so the rule is HTTPS to the public Internet:
+    # The provider and the price venues change their addresses, so the rule is for the public Internet:
     # no pod, no service, no host of a private network and no metadata service.
     - to:
         - ipBlock:
@@ -102,4 +102,5 @@ spec:
             except: [0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
         - ipBlock:
             cidr: 2000::/3
-      ports: [{port: 443}]
+      # SSH is for the installation of a dedicated server, whose address is known only after the order (docs/robot.md).
+      ports: [{port: 443}, {port: 22}]

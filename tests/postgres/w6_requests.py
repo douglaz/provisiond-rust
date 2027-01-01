@@ -98,6 +98,11 @@ def offer_kinds(w):
     admitted = {}
     for own, other in ((virtual, metal), (metal, virtual)):
         sale.declare('provision_' + own['kind'])
+        sale.list(virtual, metal)
+        # D-223: a caller that pays first sees only what the account can order, on both routes.
+        for route in ('/v1/providers', f'/v1/providers/{sale.account}/offers'):
+            shown = w.request('GET', route + '?include_kinds=bare_metal', tenant=sale.tenant)['offers']
+            assert [o['id'] for o in shown if o['provider_account'] == sale.account] == [own['id']], (route, shown)
         # Before the tail, whatever the listing's age and the account's state.
         for age, health in ((0, 'healthy'), (7200, 'healthy'), (0, 'account_unreachable')):
             sale.list(virtual, metal, age=age)

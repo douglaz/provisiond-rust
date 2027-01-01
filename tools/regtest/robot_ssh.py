@@ -70,6 +70,15 @@ class Guest:
         elif fault == 'old-key':
             private = self.rescue_key
         self.current_key = private
+        certificate = ''
+        if not rescue:  # As a client's first boot may do. The engine's probe must still see the plain key.
+            authority = self.folder / 'authority'
+            if not authority.exists():
+                subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(authority)],
+                               check=True, stdin=subprocess.DEVNULL, timeout=5)
+            subprocess.run(['ssh-keygen', '-q', '-s', str(authority), '-I', 'guest', '-h', str(private) + '.pub'],
+                           check=True, stdin=subprocess.DEVNULL, timeout=5)
+            certificate = f'HostCertificate {private}-cert.pub\n'
         self.active = keep_active and not rescue
         if fault == ('no-port' if rescue else 'silent'):
             return
@@ -79,7 +88,7 @@ class Guest:
         config.write_text(f"""Port {self.port}
 ListenAddress {self.ip}
 HostKey {private}
-PidFile {self.folder / 'sshd.pid'}
+{certificate}PidFile {self.folder / 'sshd.pid'}
 AuthorizedKeysFile {authorized}
 AllowUsers {self.user}
 PubkeyAuthentication yes

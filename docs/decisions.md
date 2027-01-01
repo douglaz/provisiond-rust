@@ -9976,3 +9976,18 @@ absence. The reserved customer money returns in full on absence. A delivered ser
 billable unit is recorded as an operator deficiency. After disappearance, the failed purchase
 still counts toward the monthly cap through the UTC month of its confirmed absence. Its
 operation is retained through that month so housekeeping cannot drop the cost.
+
+### D-223. The offer list leaves out what the account cannot order
+
+`DOM-16` withholds an ordering capability from an account whose `allow_orders` is false, and a create
+is then refused with `unsupported`. The offer list did not look at it. A client that takes a payment
+before it orders could therefore collect the price of a server that nobody could buy, and a balance
+is not paid out. Both list routes now leave out an offer whose `provision_virtual` or
+`provision_bare_metal` the account does not declare. `GET /v1/providers` still shows the account with
+its capabilities. The choice holds for every kind of offer, because closing the orders of a cloud
+account has the same effect. WIR-29 and WIR-30 do not mention the case.
+
+The Kubernetes package let the engine reach only port 443, so no dedicated server could have been
+installed from it. The policy now has port 22 of public addresses too. The machine test reaches such
+an address from the engine's pod with the policy in force, and is refused at a private address and
+from the other pods.
