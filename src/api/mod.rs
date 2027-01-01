@@ -103,6 +103,12 @@ struct State {
     source_rates: Mutex<BTreeMap<(IpAddr, bool), (Instant, i64)>>,
     operator_sources: Mutex<BTreeMap<(IpAddr, bool), (Instant, i64)>>,
     proxies: entrance::Proxies,
+    /// D-219: the requests that one address holds, and how many it may.
+    places: entrance::Places<IpAddr>,
+    share: usize,
+    /// D-219: the customers that are sending a large body, and the room for all of them.
+    senders: entrance::Places<String>,
+    large_bodies: Arc<Semaphore>,
     enrolment: invitations::Mode,
     deposit_limits: deposit_mint::Limits,
     trace: Trace,
@@ -150,6 +156,8 @@ fn gate(name: &str) -> Error {
         json!({"gate":name,"retry_after_ms":1000}),
     )
 }
+/// D-219: how many large bodies are in memory at once.
+const LARGE_BODIES: usize = 2;
 fn overload() -> Error {
     Error::new(
         "overloaded",
@@ -1383,11 +1391,16 @@ async fn run(store: Arc<Store>, trace: Trace) -> Result<()> {
             "Lightning invoice_expiry_seconds must fit inside the signup window"
         );
     }
-    let customer_connections = Arc::new(Semaphore::new(crate::environment::positive(
-        "PROVISIOND_API_CONNECTIONS",
-        128,
-        4096,
-    )?));
+    let connections = crate::environment::positive("PROVISIOND_API_CONNECTIONS", 128, 4096)?;
+    // D-219: used admission tokens are kept for as long as they are valid. With real money the
+    // table has room for all that the connections can obtain in that time.
+    ensure!(
+        !rail.real_money()
+            || p.n("admission_capacity") * p.n("admission_delay_ms")
+                >= connections as i64 * p.n("admission_validity_seconds") * 1000,
+        "admission_capacity must be at least PROVISIOND_API_CONNECTIONS * admission_validity_seconds * 1000 / admission_delay_ms"
+    );
+    let customer_connections = Arc::new(Semaphore::new(connections));
     let operator_connections = Arc::new(Semaphore::new(crate::environment::positive(
         "PROVISIOND_OPERATOR_CONNECTIONS",
         16,
@@ -1460,6 +1473,10 @@ async fn run(store: Arc<Store>, trace: Trace) -> Result<()> {
         source_rates: Mutex::default(),
         operator_sources: Mutex::default(),
         proxies,
+        places: entrance::Places::default(),
+        share: (connections / 8).max(4),
+        senders: entrance::Places::default(),
+        large_bodies: Arc::new(Semaphore::new(LARGE_BODIES)),
         enrolment,
         deposit_limits,
         trace: trace.clone(),
@@ -1645,8 +1662,21 @@ async fn connection(
     } else {
         state.proxies.source(peer.ip(), &r)
     };
+    // D-219: taken before anything is waited for, and held until the reply is written.
+    let (_place, crowded) = match &source {
+        Ok(ip) if !operator => match state.places.take(*ip, state.share) {
+            Ok(place) => (Some(place), None),
+            Err(error) => (None, Some(error)),
+        },
+        _ => (None, None),
+    };
+    let placed = crowded.is_none();
+    let mut _large = None;
     let prepared = async {
         let ip = *source.as_ref().map_err(|_| Error::field("/source"))?;
+        if let Some(error) = crowded {
+            return Err(error);
+        }
         if !preflight && (operator || r.method == "OPTIONS" || (!hidden && act != Some(Act::Token)))
         {
             state.source_rate(ip, r.method != "GET", operator)?;
@@ -1667,6 +1697,11 @@ async fn connection(
             )
             .into());
         }
+        // D-219: a large body and its value tree are the most memory that a request takes.
+        let id = tenant["id"].as_str().context("tenant")?.to_owned();
+        let sender = state.senders.take(id, 1)?;
+        let room = state.large_bodies.clone().try_acquire_owned();
+        _large = Some((sender, room.map_err(|_| overload())?));
         // Authorize again at the normal handler entry after receiving the body. The credential
         // and tenant state can change while the sender is still transmitting.
         Ok(http::LARGE_BODY)
@@ -1678,6 +1713,7 @@ async fn connection(
         // parsing its body. The same size and read deadline still apply.
         Err(_)
             if !operator
+                && placed
                 && act == Some(Act::Enrol)
                 && source.is_ok()
                 && len <= entrance::SMALL_BODY =>
@@ -2069,6 +2105,10 @@ mod reply_tests {
             source_rates: Mutex::default(),
             operator_sources: Mutex::default(),
             proxies: entrance::Proxies::default(),
+            places: entrance::Places::default(),
+            share: 2,
+            senders: entrance::Places::default(),
+            large_bodies: Arc::new(Semaphore::new(LARGE_BODIES)),
             enrolment: invitations::Mode::Open,
             deposit_limits: deposit_mint::Limits::load()?,
             trace: process.trace(),
@@ -2183,6 +2223,69 @@ mod reply_tests {
             .await;
         stopped.unwrap();
         seen.unwrap()
+    }
+
+    /// D-219: requests without their body take the places of their own address only, also on a path
+    /// that no allowance counts.
+    #[tokio::test]
+    async fn an_address_holds_only_its_share_of_the_connections() {
+        let mut process = Process::new(Arc::new(|_| {}));
+        let replies = async {
+            let state = state(&process)?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let mut held = tokio::task::JoinSet::new();
+            let mut replies = Vec::new();
+            for (address, target) in [
+                (1, "/v1/tenants/t/actions/suspend"),
+                (1, "/v1/enrol/token"),
+                (1, "/v1/tenants/t/actions/suspend"),
+                (1, "/v1/enrol/token"),
+                (1, "/v1/enrol"),
+                (2, "/v1/tenants/t/actions/suspend"),
+            ] {
+                let mut client = TcpStream::connect(listener.local_addr()?).await?;
+                let (socket, _) = listener.accept().await?;
+                let peer = (std::net::Ipv4Addr::new(192, 0, 2, address), 1).into();
+                let served = state.clone();
+                held.spawn(async move { connection(socket, peer, served, false).await });
+                client
+                    .write_all(
+                        format!("POST {target} HTTP/1.1\r\nContent-Length: 1\r\n\r\n").as_bytes(),
+                    )
+                    .await?;
+                let mut reply = [0; 12];
+                let answered =
+                    tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut reply))
+                        .await;
+                replies.push(
+                    answered
+                        .is_ok()
+                        .then(|| String::from_utf8_lossy(&reply).into_owned()),
+                );
+                // The caller stays: a closed connection would end the wait for its body.
+                held.spawn(async move {
+                    let _client = client;
+                    std::future::pending().await
+                });
+            }
+            held.shutdown().await;
+            ensure!(
+                state.places.take([192, 0, 2, 1].into(), 1).is_ok(),
+                "a place was not freed"
+            );
+            Ok::<_, anyhow::Error>(replies)
+        }
+        .await;
+        Arc::get_mut(&mut process)
+            .unwrap()
+            .shutdown(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let refused = Some("HTTP/1.1 429".to_owned());
+        assert_eq!(
+            replies.unwrap(),
+            [None, None, refused.clone(), refused.clone(), refused, None]
+        );
     }
 
     fn names(events: &[Value]) -> Vec<&str> {

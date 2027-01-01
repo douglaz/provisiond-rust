@@ -1,6 +1,6 @@
 # provisiond-rust
 
-A control plane that sells and runs VPS and bare-metal machines across several providers. Tenants
+A control plane that sells and runs VPS across several providers; dedicated servers are in work. Tenants
 pay first, order a machine and delete it when they are done. Operators keep one ledger, one operation
 history and one place to stop spending. This is the Rust implementation of the
 [provisiond](https://github.com/douglaz/provisiond) specification.

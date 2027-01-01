@@ -15,7 +15,7 @@ impl Limits {
             |name, default| crate::environment::positive(name, default, 1000).map(|n| n as i64);
         Ok(Self {
             pending: limit("PROVISIOND_PENDING_DEPOSIT_LIMIT", 2)?,
-            active: limit("PROVISIOND_ACTIVE_DEPOSIT_LIMIT", 10)?,
+            active: limit("PROVISIOND_ACTIVE_DEPOSIT_LIMIT", 4)?,
         })
     }
 

@@ -9866,3 +9866,22 @@ Three tables of the service have a fixed size and serve everybody. A review of t
   remaining forward cost updates one `exception_branch` deficiency per machine. It is excluded
   from incurred provider billing, retains its opening rate and clears when the machine is
   confirmed gone. The dated outcome is enabled only for Robot in the shared worker.
+
+### D-219. One address holds only its share of the connections
+
+D-212 left out one more thing that serves everybody: the connections of the customer API. A request
+holds its connection for up to five seconds while its body is awaited. Hidden paths and the token
+route are not counted against the address before that, so one caller without a credential could
+hold all 128.
+
+- An address holds at most an eighth of `PROVISIOND_API_CONNECTIONS` at once, and at least four.
+  The place is taken when the headers have been read and given back after the reply. One more
+  request is answered 429 at once, and its body is not awaited. The limit needs the address, so it
+  starts after the headers: only the HTTPS proxy should reach the port, and it sends whole headers.
+- Only a machine creation may send more than 8 KiB. Each customer sends one such body at a time,
+  and two are in memory at once for all of them, because a body of 2 MiB can need tens of megabytes
+  when it is read. The third is answered `overloaded` and may be sent again. The suspension of a
+  customer is still checked after the body, because a repeated request gets its first answer.
+- D-212's room for used admission tokens depends on three settings. With real money the start is
+  refused when `admission_capacity` is less than all connections can obtain while a token is valid.
+- An active customer's default is four open deposits, as the package has it, and no longer ten.

@@ -29,7 +29,6 @@ link fails to resolve, or when a pinned specification file is missing from the l
 | **Stored quarantine and halt** (`pv-ca0g`). | Both survive ordinary restart in the machine-only profile. | [Restart evidence](../evidence/m16b.md) |
 | **Forward stress valuation.** | Built, and run on loopback. A funded halt lifts once every account is [declared](runbook.md#declare-an-account-paid-directly-in-bitcoin) and every input exists. Each real account still needs the operator's declaration. How often the check must run is not specified (`pv-rkf3`). | [D-124](decisions.md#d-124-allowed-repeats-and-the-forward-stress-term) |
 | **Fixed BTC unit conversion** (`pv-7zgx`, P1). | The conversion is specified, built and tested on loopback. What is open is a demonstration on the pilot's exact profile. No code is missing. | open |
-| **Test gate gap** (`pvr-ic6h`, P1). | One late-attachment test can stop before its witness appears. Its cause is not known. | open |
 | **Security items.** | Security items tracked privately: open. | open |
 | **Who is called.** | No person, role or contact is named ([escalation ownership](exposure.md#escalation-ownership)). The operator answers this. | open |
 | **Exposure accepted.** | No figure and no rule for one ([acceptable exposure](exposure.md#acceptable-exposure)). The operator answers this. | open |

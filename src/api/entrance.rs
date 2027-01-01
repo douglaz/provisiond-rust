@@ -5,6 +5,45 @@ use std::net::Ipv6Addr;
 const PROXIES: &str = "PROVISIOND_TRUSTED_PROXIES";
 pub(super) const SMALL_BODY: usize = 8192;
 
+/// D-219: how many requests each caller holds at this moment. A place is free again when it is dropped.
+pub(super) struct Places<K: Ord>(Arc<Mutex<BTreeMap<K, usize>>>);
+pub(super) struct Place<K: Ord>(Places<K>, K);
+
+impl<K: Ord> Default for Places<K> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+impl<K: Ord + Clone> Places<K> {
+    pub(super) fn take(&self, caller: K, most: usize) -> Result<Place<K>> {
+        let mut held = self.0.lock().expect("places");
+        let count = held.entry(caller.clone()).or_default();
+        if *count >= most {
+            return Err(Error::new(
+                "rate_limited",
+                "too many requests at once",
+                true,
+                json!({"retry_after_ms":1000}),
+            )
+            .into());
+        }
+        *count += 1;
+        drop(held);
+        Ok(Place(Self(self.0.clone()), caller))
+    }
+}
+impl<K: Ord> Drop for Place<K> {
+    fn drop(&mut self) {
+        let mut held = self.0.0.lock().expect("places");
+        if let Some(count) = held.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.1);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Proxies(Vec<(IpAddr, u32)>);
 
