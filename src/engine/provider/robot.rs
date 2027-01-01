@@ -1042,10 +1042,7 @@ impl Client {
                         None,
                     )
                     .await
-                    .map_err(|mut failure| {
-                        failure.error.0["details"]["never_sent"] = json!(true);
-                        failure.error
-                    })?;
+                    .map_err(|failure| before_mutation(failure.error))?;
                 if reply["key"]["fingerprint"] != expected || reply["key"]["name"] != op {
                     return Err(not_sent("provider", "invalid_key_registration"));
                 }

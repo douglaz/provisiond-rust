@@ -3,7 +3,7 @@ use super::*;
 use crate::engine::provider::robot::ssh;
 use chrono::{DateTime, Utc};
 use std::net::{Ipv4Addr, SocketAddr};
-use tokio::time::{Instant as Deadline, sleep, timeout_at};
+use tokio::time::{Instant as Deadline, sleep};
 
 const POLL_SECONDS: i64 = if cfg!(feature = "store-test-hooks") {
     1
@@ -371,7 +371,9 @@ impl Engine {
         Ok(())
     }
 
-    /// OPS-52: after a certain refusal or non-send, retry the same step inside its time bound.
+    /// OPS-52: repeat a certain non-send inside the step's time bound. The provider's own refusal
+    /// gets three requests: the account's allowance of resets serves every server on it. Each
+    /// request has the driver's own bound, and its outcome is always recorded.
     async fn retry_installation_write(
         &self,
         component: &Component,
@@ -385,23 +387,28 @@ impl Engine {
             "/install/end" | "/install/reboot" => "restarting",
             _ => "installing",
         };
+        let mut refusals = 0;
         while Deadline::now() < deadline {
-            let reply = timeout_at(
-                deadline,
-                self.robot_installation_write(component, d, descriptor, path, body, step),
-            )
-            .await;
-            match reply {
-                Ok(Ok(Ok(_))) => return Ok(true),
-                Ok(Err(error)) => return Err(error),
-                Ok(Ok(Err(error))) if provider::robot::installation_refused(&error) => {
-                    if Deadline::now() + POLL >= deadline {
-                        break;
-                    }
-                    sleep(POLL).await;
-                }
-                _ => break,
+            let Err(error) = self
+                .robot_installation_write(component, d, descriptor, path, body, step)
+                .await?
+            else {
+                return Ok(true);
+            };
+            let unsent = error.0["details"]["never_sent"] == true;
+            if !unsent {
+                refusals += 1;
             }
+            // The store withdrew the licence: this step is over.
+            let withdrawn = unsent && error.0["details"]["reason"] == "state";
+            if withdrawn
+                || refusals == 3
+                || !provider::robot::installation_refused(&error)
+                || Deadline::now() + POLL >= deadline
+            {
+                break;
+            }
+            sleep(POLL).await;
         }
         Ok(false)
     }
@@ -475,18 +482,15 @@ impl Engine {
         let rescue_deadline = work.deadline(rescue_seconds);
         // The baseline is read-only. Repeat failed reads without spending an attempt.
         let baseline = loop {
-            match timeout_at(
-                rescue_deadline,
-                self.reconciliation_call(component, d, descriptor, "/install/last", &body),
-            )
-            .await
+            match self
+                .reconciliation_call(component, d, descriptor, "/install/last", &body)
+                .await?
             {
-                Ok(Ok(Ok(baseline))) => break baseline,
-                Ok(Err(error)) => return Err(error),
-                _ if Deadline::now() + POLL >= rescue_deadline => {
+                Ok(baseline) => break baseline,
+                Err(_) if Deadline::now() + POLL >= rescue_deadline => {
                     return Ok(Err(ssh::SshFailure::Unavailable));
                 }
-                _ => sleep(POLL).await,
+                Err(_) => sleep(POLL).await,
             }
         };
         let key = ssh::Key::new()?;

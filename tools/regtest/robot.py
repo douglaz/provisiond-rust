@@ -82,6 +82,7 @@ class Robot:
         self.rescue_faults = deque()
         self.start_faults = deque()
         self.keep_rescue_active = False
+        self.manual_resets = set()
 
     def close_guests(self):
         with self.lock:
@@ -224,6 +225,8 @@ class Robot:
             if family == 'reset' and not tail and method == 'POST':
                 if args != {'type': ['hw']}:
                     return self.refuse('non-hardware reset')
+                if number in self.manual_resets:
+                    return error(409, 'RESET_MANUAL_ACTIVE')
                 faults = self.rescue_faults if guest.active else self.start_faults
                 guest.boot(faults.popleft() if faults else None, self.keep_rescue_active)
                 return 200, dict(reset=dict(server_number=number))

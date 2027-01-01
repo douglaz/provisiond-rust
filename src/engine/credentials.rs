@@ -640,6 +640,7 @@ impl Engine {
                         AND COALESCE(o.error#>>'{details,reconciliation,delivery_mismatch}','false')='false'
                         AND o.installation_step=$5 AND o.installation_attempt=$6
                         AND o.correlator_value=$7 AND NOT o.restore_markers_untrusted
+                        AND ($5<>'restarting' OR jsonb_typeof(o.installation_pins)='array')
                         AND NOT EXISTS(SELECT 1 FROM provisiond.recovery_incidents WHERE closed_at IS NULL)
                         AND NOT EXISTS(SELECT 1 FROM provisiond.machines WHERE provider_account=$2
                             AND external_id=$3 AND meter_stopped_at IS NULL)

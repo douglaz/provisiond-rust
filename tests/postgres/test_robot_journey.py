@@ -698,6 +698,13 @@ class IncludedInstallation(unittest.TestCase):
             self.assertTrue(any('Connection from' in log.read_text() for log in guest.folder.glob('guest-*.log')))
             self.assertEqual(len(w.robot.sent('POST', '/server/106/cancellation')), 1)
 
+            # A refused reset leaves the account's allowance to the other servers.
+            w.robot.manual_resets.add(108)
+            refused = w.order(tenant, 'refused-reset', 8)
+            w.wait_status(refused, 'failed', 35)
+            self.assertEqual(len(w.robot.sent('POST', '/reset/108')), 6)
+            self.assertFalse(w.robot.guests[108].boots)
+
             hold = w.control / 'hold-step-8'
             hold.touch()
             before = (len(w.robot.sent('POST', '/key')), len(w.robot.sent('POST', robot.ORDERS)))
